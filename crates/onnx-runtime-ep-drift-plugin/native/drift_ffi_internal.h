@@ -4,6 +4,7 @@
 
 #include "mldrift.h"
 #include "backend_internal.h"
+#include "ml_drift/common/gpu_model_builder.h"
 
 #include <algorithm>
 #include <mutex>
@@ -91,7 +92,7 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
                       const int32_t *, const int32_t *, NxrtDriftValue *,
                       NxrtDriftError);
 NxrtDriftStatus Pad(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
-                    const int32_t *, uint32_t, NxrtDriftValue *, NxrtDriftError);
+                    const int32_t *, uint32_t, uint32_t, NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Unary(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
                       NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Binary(NxrtDriftBuilder *, NxrtDriftBinary, NxrtDriftValue,
@@ -102,6 +103,19 @@ NxrtDriftStatus Softmax(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftValue *,
                         NxrtDriftError);
 NxrtDriftStatus Matmul(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftValue,
                        NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus RmsNormalization(NxrtDriftBuilder *, NxrtDriftValue, float,
+                                 NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus FullyConnected(NxrtDriftBuilder *, NxrtDriftValue, uint32_t, void *,
+                               NxrtDriftFillWeightsV1, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus CastWords(NxrtDriftBuilder *, NxrtDriftValue, int32_t, uint32_t, uint32_t,
+                          NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus ValueDesc(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftTensorDesc *,
+                          NxrtDriftError);
+ml_drift::TensorHandle LowerLog(ml_drift::GpuModelBuilder &, const ml_drift::TensorHandle &,
+                               const ml_drift::GpuInfo &);
+ml_drift::TensorHandle ImportI64Words(ml_drift::GpuModelBuilder &, const ml_drift::TensorHandle &);
+ml_drift::TensorHandle ConvertFloat16Words(ml_drift::GpuModelBuilder &,
+    const ml_drift::TensorHandle &, int32_t, bool, bool);
 NxrtDriftStatus Shader(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
                        NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Compile(NxrtDriftBuilder *, const NxrtDriftValue *, size_t,
@@ -114,13 +128,6 @@ NxrtDriftStatus Execute(NxrtDriftDevice *, const NxrtDriftDispatch *, size_t,
 
 struct NxrtDriftDevice {
   std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
-};
-
-struct NxrtDriftExecutable {
-  std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
-  std::unique_ptr<nxrt_drift::Backend> backend;
-  std::vector<nxrt_drift::TensorPort> input_ports, output_ports;
-  std::vector<ml_drift::ValueId> inputs, outputs;
 };
 
 #endif  // NXRT_ML_DRIFT_FFI_INTERNAL_H_

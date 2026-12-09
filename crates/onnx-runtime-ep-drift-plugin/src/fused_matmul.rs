@@ -330,7 +330,7 @@ impl Kernel for FusedMatMul {
                 None
             } else {
                 let api = &self.backend.builder_api;
-                let handle = if api.add_subgroup_shader.is_some()
+                let handle = if api.supports_subgroup()
                     && let Some(rhs_batch) =
                         plan.transposed_rhs_decode(&self.spec, [a.shape, b.shape])
                 {

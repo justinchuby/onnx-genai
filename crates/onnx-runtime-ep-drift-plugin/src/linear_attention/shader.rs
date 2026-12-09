@@ -333,7 +333,7 @@ MAIN_FUNCTION($0) {{
             gate: outputs[0].shape,
             source,
         });
-    let subgroup = api.add_subgroup_shader.is_some();
+    let subgroup = api.supports_subgroup();
     let projection_source = projection.map(|p| {
         let offset = shared_weights.map_or(0, |weights| weights.output_offset);
         let dot = crate::packed_matmul::q8_bank(p.block_bytes, p.row_bytes, offset, "column");

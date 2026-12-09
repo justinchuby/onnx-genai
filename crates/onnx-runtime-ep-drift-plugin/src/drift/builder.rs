@@ -442,6 +442,7 @@ impl Builder {
                     input.id,
                     before.as_ptr(),
                     after.as_ptr(),
+                    0,
                     fill_bits,
                     id,
                     error,

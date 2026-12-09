@@ -98,7 +98,7 @@ unsafe extern "C" fn execute(
 
 fn device() -> Device {
     // SAFETY: the generated table consists exclusively of optional function pointers.
-    let mut table: ffi::NxrtDriftApiV1 = unsafe { std::mem::zeroed() };
+    let mut table: ffi::NxrtDriftApiV2 = unsafe { std::mem::zeroed() };
     table.open_device = Some(open);
     table.release_device = Some(release);
     table.allocate_buffer = Some(allocate);
@@ -110,14 +110,7 @@ fn device() -> Device {
     table.compile = Some(compile);
     table.release_executable = Some(release);
     table.execute = Some(execute);
-    Device::open_device(
-        Api {
-            table,
-            _library: Arc::new(libloading::os::unix::Library::this().into()),
-        },
-        0,
-    )
-    .unwrap()
+    Device::open_device(Api::from_test_table(table), 0).unwrap()
 }
 
 #[test]
@@ -210,7 +203,7 @@ fn metal_device() -> anyhow::Result<Device> {
         .map(std::path::PathBuf::from)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "set {} to the built Drift v1 Metal backend",
+                "set {} to the built Drift v2 Metal backend",
                 crate::BACKEND_PATH
             )
         })?;
@@ -228,8 +221,8 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
-fn metal_v1_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v2 Metal backend and a Metal device"]
+fn metal_v2_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> {
     use super::builder::{Binary, Reduction, Unary};
 
     let device = metal_device()?;
@@ -268,8 +261,8 @@ fn metal_v1_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> 
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
-fn metal_v1_orders_multi_output_shader_and_consumer() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v2 Metal backend and a Metal device"]
+fn metal_v2_orders_multi_output_shader_and_consumer() -> anyhow::Result<()> {
     use super::builder::Binary;
 
     const SOURCE: &str = r#"
@@ -350,8 +343,8 @@ MAIN_FUNCTION($0) {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
-fn metal_v1_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v2 Metal backend and a Metal device"]
+fn metal_v2_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, WeightRef};
     use onnx_runtime_loader::WeightStore;
 
@@ -422,14 +415,14 @@ MAIN_FUNCTION($0) {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
-fn metal_v1_session_graph_moves_between_threads() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v2 Metal backend and a Metal device"]
+fn metal_v2_session_graph_moves_between_threads() -> anyhow::Result<()> {
     use super::{builder::Unary, session_graph::SessionGraph};
 
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     // SAFETY: the tests load the trusted Metal backend from the build.
     let api = unsafe { Api::query(Arc::new(libloading::Library::new(&path)?), &path)? }
-        .ok_or_else(|| anyhow::anyhow!("Metal backend lacks the v1 ABI"))?;
+        .ok_or_else(|| anyhow::anyhow!("Metal backend lacks the v2 ABI"))?;
     let tensor = Tensor::new([1, 1, 1, 2], Scalar::F32)?;
     let graph = SessionGraph::prepare(&api, 8, |builder| {
         let input = builder.input(tensor)?;
@@ -459,8 +452,8 @@ fn metal_v1_session_graph_moves_between_threads() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v1 Metal backend with ordered batch support"]
-fn metal_v1_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v2 Metal backend with ordered batch support"]
+fn metal_v2_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
     use super::builder::{Binary, Unary};
 
     let device = metal_device()?;

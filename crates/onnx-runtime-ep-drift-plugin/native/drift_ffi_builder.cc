@@ -387,32 +387,40 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *builder, NxrtDriftValue input,
 
 NxrtDriftStatus Pad(NxrtDriftBuilder *builder, NxrtDriftValue input,
                     const int32_t before[4], const int32_t after[4],
-                    uint32_t fill_bits, NxrtDriftValue *out,
+                    uint32_t reflect, uint32_t fill_bits, NxrtDriftValue *out,
                     NxrtDriftError error) {
   return Emit(builder, out, error, [&](auto &context, auto &graph) {
-    Require(before && after, "Drift pad requires before and after BHWC extents");
+    Require(before && after && reflect <= 1,
+            "Drift pad requires BHWC extents and mode 0 (constant) or 1 (reflect)");
     const auto &value = Value(context, input);
     auto shape = Dimensions(value.tensor_desc.GetBHWCShape());
     for (size_t axis = 0; axis < kAxes.size(); ++axis) {
       const int64_t size = int64_t(shape[axis]) + before[axis] + after[axis];
       Require(before[axis] >= 0 && after[axis] >= 0 && size <= kIndexLimit,
               "Drift pad requires nonnegative extents within the GPU index range");
+      if (reflect)
+        Require(before[axis] < shape[axis] && after[axis] < shape[axis],
+                "Drift reflect padding must be smaller than the input extent on each axis");
       shape[axis] = static_cast<int32_t>(size);
     }
     const auto output = Shape(shape.data());
     if (output == value.tensor_desc.GetBHWCShape()) return value;
-    RequireFloat(value, "Native Drift constant padding currently requires FP32 storage");
+    RequireFloat(value, "Native Drift padding currently requires FP32 storage");
     const float fill = std::bit_cast<float>(fill_bits);
     // Drift's native pad serializes the fill through std::to_string. Fall
     // back to a caller shader if that decimal spelling would change its bits.
-    if (!std::isfinite(fill) ||
-        std::bit_cast<uint32_t>(std::strtof(std::to_string(fill).c_str(), nullptr)) !=
-            fill_bits)
+    if (!reflect &&
+        (!std::isfinite(fill) ||
+         std::bit_cast<uint32_t>(std::strtof(std::to_string(fill).c_str(), nullptr)) !=
+             fill_bits))
       Unsupported("Native Drift padding cannot encode this fill exactly; add a typed shader");
     ml_drift::PadAttributes attr;
     attr.prepended = BHWC(before[0], before[1], before[2], before[3]);
     attr.appended = BHWC(after[0], after[1], after[2], after[3]);
-    attr.constant_values = fill;
+    if (reflect)
+      attr.type = ml_drift::PaddingContentType::kReflect;
+    else
+      attr.constant_values = fill;
     return graph.Padding(value, attr);
   });
 }
@@ -432,6 +440,8 @@ NxrtDriftStatus Unary(NxrtDriftBuilder *builder, NxrtDriftUnary operation,
     const auto kind = Primitive(operation, operations, "Unknown Drift unary primitive");
     const auto &value = Value(context, input);
     RequireFloat(value, "Native Drift unary primitives currently require FP32 storage");
+    if (operation == NXRT_DRIFT_FFI_LOG)
+      return LowerLog(graph, value, context.backend->Info());
     return graph.Elementwise(value, kind);
   });
 }
@@ -508,6 +518,87 @@ NxrtDriftStatus Matmul(NxrtDriftBuilder *builder, NxrtDriftValue left,
     auto value = graph.BatchedMatMul(a, b);
     nxrt_drift::Check("Build Drift batched matmul", value.status());
     return std::move(*value);
+  });
+}
+
+NxrtDriftStatus RmsNormalization(NxrtDriftBuilder *builder, NxrtDriftValue input,
+                                float epsilon, NxrtDriftValue *out,
+                                NxrtDriftError error) {
+  return Emit(builder, out, error, [&](auto &context, auto &graph) {
+    Require(std::isfinite(epsilon) && epsilon > 0.0f,
+            "Drift RMS normalization requires a finite positive epsilon");
+    const auto &value = Value(context, input);
+    RequireFloat(value, "Native Drift RMS normalization requires FP32 storage");
+    return graph.RMSNormalization(value, epsilon);
+  });
+}
+
+NxrtDriftStatus FullyConnected(NxrtDriftBuilder *builder, NxrtDriftValue input,
+                              uint32_t output_channels, void *weights_context,
+                              NxrtDriftFillWeightsV1 fill, NxrtDriftValue *out,
+                              NxrtDriftError error) {
+  return Emit(builder, out, error, [&](auto &context, auto &graph) {
+    Require(fill && output_channels > 0 && output_channels <= kIndexLimit,
+            "Drift fully connected requires an OHWI weight initializer and positive output channels");
+    const auto &value = Value(context, input);
+    RequireFloat(value, "Native Drift fully connected requires an FP32 activation");
+    const auto source = value.tensor_desc.GetBHWCShape();
+    const auto channels = static_cast<int32_t>(output_channels);
+    const std::array<int32_t, 4> output{source.b, source.h, source.w, channels};
+    const std::array<int32_t, 4> weights{channels, 1, 1, source.c};
+    Shape(output.data());
+    const auto weight_count = Shape(weights.data()).DimensionsProduct();
+    ml_drift::FullyConnectedAttributes attributes;
+    attributes.weights.shape = ml_drift::OHWI(channels, 1, 1, source.c);
+    attributes.weights.data.resize(weight_count);
+    Require(fill(weights_context, attributes.weights.data.data(), weight_count) == 0,
+            "Drift fully connected OHWI initializer failed; check its weight extent");
+    return graph.FullyConnected(value, attributes);
+  });
+}
+
+NxrtDriftStatus CastWords(NxrtDriftBuilder *builder, NxrtDriftValue input,
+                          int32_t elements, uint32_t format, uint32_t unpack,
+                          NxrtDriftValue *out, NxrtDriftError error) {
+  return Emit(builder, out, error, [&](auto &context, auto &graph) {
+    Require(elements > 0 && format >= 1 && format <= 3 && unpack <= 1,
+            "Drift word cast requires a positive extent, a supported format, and direction 0 or 1");
+    const auto &value = Value(context, input);
+    const auto extent = value.tensor_desc.GetBHWCShape();
+    const auto dtype = value.tensor_desc.GetDataType();
+    if (format == 3) {
+      Require(unpack && dtype == DataType::kInt32 &&
+                  elements <= kIndexLimit / 4 &&
+                  extent == BHWC(1, 1, elements, 2),
+              "Drift INT64 word import requires INT32 storage with shape [1,1,N,2] and unpack direction");
+      return ImportI64Words(graph, value);
+    }
+    const std::array<int32_t, 4> flat{1, 1, 1, elements};
+    Shape(flat.data());
+    const int32_t words = (elements - 1) / 2 + 1;
+    Require(extent == BHWC(1, 1, 1, unpack ? words : elements) &&
+                dtype == (unpack ? DataType::kInt32 : DataType::kFloat32),
+            "Drift FP16 or BF16 word cast requires a flat input of the declared storage and extent");
+    return ConvertFloat16Words(graph, value, elements, format == 2, unpack != 0);
+  });
+}
+
+NxrtDriftStatus ValueDesc(NxrtDriftBuilder *builder, NxrtDriftValue value,
+                          NxrtDriftTensorDesc *out, NxrtDriftError error) {
+  return Guard(error, [&] {
+    Require(builder && builder->graph && !builder->poisoned && out,
+            "Drift value descriptor requires an active builder and output storage");
+    const auto &tensor = Value(*builder, value).tensor_desc;
+    const auto dims = Dimensions(tensor.GetBHWCShape());
+    NxrtDriftScalar scalar;
+    switch (tensor.GetDataType()) {
+      case DataType::kFloat32: scalar = NXRT_DRIFT_FFI_F32; break;
+      case DataType::kInt32: scalar = NXRT_DRIFT_FFI_I32; break;
+      case DataType::kFloat16: scalar = NXRT_DRIFT_FFI_F16; break;
+      default: Unsupported("Drift value descriptor cannot represent this storage type");
+    }
+    std::copy(dims.begin(), dims.end(), out->bhwc);
+    out->scalar = scalar;
   });
 }
 

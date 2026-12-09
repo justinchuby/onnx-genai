@@ -187,7 +187,7 @@ type CompileRegion = unsafe extern "C" fn(
 ) -> *mut c_void;
 
 struct Backend {
-    primitive_api: Option<drift::Api>,
+    primitive_api: drift::Api,
     name: String,
     compile: Compile,
     compile_region: CompileRegion,
@@ -293,49 +293,25 @@ impl Backend {
             }
             let name = CStr::from_ptr(name).to_string_lossy().into_owned();
             let library = Arc::new(library);
-            let primitive_api = drift::Api::query(Arc::clone(&library), path)?;
+            let primitive_api = drift::Api::query(Arc::clone(&library), path)?
+                .ok_or_else(|| EpError::EpLoadFailed {
+                    path: path.to_path_buf(),
+                    reason: "backend does not export nxrt_drift_api_v2; rebuild the matching plugin and ML Drift backend".into(),
+                })?;
+            let builder_api =
+                region::builder::Api::new(primitive_api.clone()).map_err(|error| {
+                    EpError::EpLoadFailed {
+                        path: path.to_path_buf(),
+                        reason: format!("query ML Drift v2 builder capabilities: {error}"),
+                    }
+                })?;
             Ok(Self {
                 primitive_api,
                 name,
                 compile_region: *library
                     .get(b"nxrt_drift_compile_typed_region_v6")
                     .map_err(symbol_error)?,
-                builder_api: {
-                    let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v8")
-                        .map_err(symbol_error)?;
-                    let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
-                        path: path.to_path_buf(),
-                        reason: "Drift backend returned no v8 builder table; rebuild the matching plugin and backend".into(),
-                    })?;
-                    let mut api = region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
-                        path: path.to_path_buf(),
-                        reason: format!(
-                            "Drift v8 builder omits {name}; rebuild the matching plugin and backend"
-                        ),
-                    })?;
-                    api.add_subgroup_shader = library
-                        .get::<region::builder::GetSubgroupShader>(
-                            b"nxrt_drift_builder_subgroup_shader_v1",
-                        )
-                        .ok()
-                        .and_then(|get| get());
-                    let multi_output = library
-                        .get::<region::builder::GetMultiOutputShader>(
-                            b"nxrt_drift_builder_multi_output_shader_v1",
-                        )
-                        .map_err(symbol_error)?;
-                    api.add_multi_output_shader = Some(multi_output().ok_or_else(|| EpError::EpLoadFailed {
-                        path: path.to_path_buf(),
-                        reason: "Drift backend returned no multi-output shader primitive; rebuild the matching backend".into(),
-                    })?);
-                    api.cast_float16_words = Some(
-                        *library
-                            .get(b"nxrt_drift_builder_cast_float16_words_v1")
-                            .map_err(symbol_error)?,
-                    );
-                    api
-                },
+                builder_api,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
@@ -1410,7 +1386,7 @@ impl ExecutionProvider for DriftProvider {
                 ),
             ));
         }
-        if self.backend.builder_api.add_subgroup_shader.is_some() {
+        if self.backend.builder_api.supports_subgroup() {
             passes.push(Box::new(
                 onnx_runtime_optimizer::transpose_matmul::TransposeMatMulFusion,
             ));
@@ -1815,9 +1791,8 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if axis_math::matches_scan(node) {
-            if self.backend.builder_api.add_multi_output_shader.is_none()
-                || dtypes != [DataType::Float32]
-                    && self.backend.builder_api.cast_float16_words.is_none()
+            if !self.backend.builder_api.supports_multi_output()
+                || dtypes != [DataType::Float32] && !self.backend.builder_api.supports_packed_cast()
             {
                 return KernelMatch::unsupported(
                     "ML Drift LogCumSumExp requires the multi-output shader and packed float conversion primitives",
@@ -1848,7 +1823,7 @@ impl ExecutionProvider for DriftProvider {
         }
         if stable_unary::operation(node, opset).is_some() {
             if matches!(dtypes, [DataType::Float16 | DataType::BFloat16])
-                && self.backend.builder_api.cast_float16_words.is_none()
+                && !self.backend.builder_api.supports_packed_cast()
             {
                 return KernelMatch::unsupported(
                     "ML Drift Expm1/Log1p packed inputs require the float16 word conversion primitive",

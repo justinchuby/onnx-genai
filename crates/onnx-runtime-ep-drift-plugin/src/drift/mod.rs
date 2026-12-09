@@ -1,5 +1,4 @@
 //! Safe ownership and graph assembly for the primitive Drift ABI.
-//! The v8 loader remains the production entry point until a backend exports v1.
 
 use std::{
     ops::Range,
@@ -9,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use mldrift_sys::v1 as ffi;
+use mldrift_sys::v2 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 pub(crate) mod builder;
@@ -17,11 +16,11 @@ pub(crate) mod session_graph;
 use builder::{Executable, Tensor};
 
 fn invalid(message: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("ML Drift v1: {message}"))
+    EpError::KernelFailed(format!("ML Drift v2: {message}"))
 }
 
 fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
-    function.ok_or_else(|| invalid(format!("backend omits {name}; rebuild the v1 backend")))
+    function.ok_or_else(|| invalid(format!("backend omits {name}; rebuild the v2 backend")))
 }
 
 fn call(
@@ -83,11 +82,23 @@ impl<T> Drop for Owned<T> {
 
 #[derive(Clone)]
 pub(crate) struct Api {
-    table: ffi::NxrtDriftApiV1,
-    _library: Arc<libloading::Library>,
+    table: ffi::NxrtDriftApiV2,
+    _library: Option<Arc<libloading::Library>>,
 }
 
 impl Api {
+    pub(crate) fn table(&self) -> &ffi::NxrtDriftApiV2 {
+        &self.table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_table(table: ffi::NxrtDriftApiV2) -> Self {
+        Self {
+            table,
+            _library: None,
+        }
+    }
+
     /// # Safety
     /// The loaded library must be trusted and implement the ABI for any
     /// versioned symbol it defines.
@@ -98,18 +109,18 @@ impl Api {
         // SAFETY: the caller vouches for the native library and its ABI.
         let Ok(query) = (unsafe {
             library
-                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV1>(b"nxrt_drift_api_v1")
+                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV2>(b"nxrt_drift_api_v2")
         }) else {
             return Ok(None);
         };
         // SAFETY: the versioned query returns the static table for this live library.
         let table = unsafe { query().as_ref().copied() }.ok_or_else(|| EpError::EpLoadFailed {
             path: path.to_owned(),
-            reason: "ML Drift v1 returned a null API table".into(),
+            reason: "ML Drift v2 returned a null API table".into(),
         })?;
         Ok(Some(Self {
             table,
-            _library: library,
+            _library: Some(library),
         }))
     }
 }
@@ -134,14 +145,18 @@ impl Device {
         };
         // SAFETY: the caller vouches for the native library and its ABI.
         let library = unsafe { libloading::Library::new(path) }
-            .map_err(|error| failure(format!("load ML Drift v1: {error}")))?;
+            .map_err(|error| failure(format!("load ML Drift v2: {error}")))?;
         // SAFETY: same trust boundary as loading the backend.
         let api = unsafe { Api::query(Arc::new(library), path)? }
-            .ok_or_else(|| failure("backend does not export nxrt_drift_api_v1".into()))?;
+            .ok_or_else(|| failure("backend does not export nxrt_drift_api_v2".into()))?;
         Self::open_device(api, ordinal)
     }
 
-    fn open_device(api: Api, ordinal: u32) -> Result<Self> {
+    pub(crate) fn raw_device(&self) -> *mut ffi::NxrtDriftDevice {
+        self.0.handle.ptr()
+    }
+
+    pub(crate) fn open_device(api: Api, ordinal: u32) -> Result<Self> {
         let open = entry(api.table.open_device, "open_device")?;
         let release = entry(api.table.release_device, "release_device")?;
         let handle = Owned::new(&format!("open device {ordinal}"), release, |out, error| {
@@ -151,7 +166,7 @@ impl Device {
         Ok(Self(Rc::new(DeviceInner { handle, api })))
     }
 
-    fn table(&self) -> &ffi::NxrtDriftApiV1 {
+    fn table(&self) -> &ffi::NxrtDriftApiV2 {
         &self.0.api.table
     }
 
@@ -162,7 +177,7 @@ impl Device {
             // SAFETY: the device is live and info is writable.
             unsafe { function(self.0.handle.ptr(), info.as_mut_ptr(), error) }
         })?;
-        // SAFETY: the v1 contract initializes the descriptor on success.
+        // SAFETY: the v2 contract initializes the descriptor on success.
         Ok(unsafe { info.assume_init() })
     }
 

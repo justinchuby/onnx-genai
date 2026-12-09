@@ -28,6 +28,20 @@ cd "$repo"
 
 NXRT_DRIFT_BROWSER_JSPI=ON "$test_dir/../../native/build-browser-backend.sh" \
   "$1" "$output/nxrt_drift_browser_backend.wasm"
+node --input-type=module - "$output/nxrt_drift_browser_backend.wasm" <<'JS'
+import {readFileSync} from 'node:fs';
+
+const module = new WebAssembly.Module(readFileSync(process.argv[2]));
+const exports = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
+if (!exports.has('nxrt_drift_api_v2')) {
+  throw new Error('Drift Wasm backend is missing nxrt_drift_api_v2');
+}
+for (const symbol of ['nxrt_drift_api_v1', 'nxrt_drift_builder_api_v8',
+  'nxrt_drift_builder_subgroup_shader_v1', 'nxrt_drift_builder_multi_output_shader_v1',
+  'nxrt_drift_builder_cast_float16_words_v1']) {
+  if (exports.has(symbol)) throw new Error(`Drift Wasm backend exports retired ${symbol}`);
+}
+JS
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
 export CARGO_PROFILE_RELEASE_DEBUG=0

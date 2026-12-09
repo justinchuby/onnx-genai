@@ -3,8 +3,5 @@
 
 #![allow(non_camel_case_types)]
 
-/// Primitive ABI for the new bridge.
-pub mod v1;
-
-/// Builder ABI exported by the current native backend.
-pub mod builder_v8;
+/// Primitive ABI for graph construction and device execution.
+pub mod v2;

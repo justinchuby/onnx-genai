@@ -203,7 +203,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     // Split long reductions into groups of roughly two quantization blocks.
     // Short dots stay in one dispatch, and the cap bounds the partial tensor.
     let blocks = k / gate.format().block().0;
-    let subgroup = backend.builder_api.add_subgroup_shader.is_some();
+    let subgroup = backend.builder_api.supports_subgroup();
     let segments = if !subgroup && up.is_some() && blocks >= 8 {
         blocks.div_ceil(2).min(16)
     } else {

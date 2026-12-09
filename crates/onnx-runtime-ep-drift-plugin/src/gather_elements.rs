@@ -1,8 +1,4 @@
-use std::{
-    ffi::c_void,
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
@@ -100,31 +96,32 @@ impl GatherElements {
         let data_shape = [1, 1, 1, input_words];
         let indices_shape = [1, 1, 1, output_elements];
         let output_shape = [1, 1, 1, output_words];
-        if let Some(api) = &backend.primitive_api {
-            let graph =
-                SessionGraph::prepare(api, output_words as usize * size_of::<i32>(), |graph| {
-                    let data = graph.input(Tensor::new(data_shape, Scalar::I32)?)?;
-                    let indices = graph.input(Tensor::new(indices_shape, Scalar::I32)?)?;
-                    // SAFETY: grid/axis bounds guard the output, and Rust validates the
-                    // indices and dense word extent before executing the generated shader.
-                    let values = unsafe {
-                        graph.shader(
-                            &shader,
-                            &[(c"data", &data), (c"indices", &indices)],
-                            &[(c"output", Tensor::new(output_shape, Scalar::I32)?)],
-                            Some(grid.map(|n| n as u32)),
-                            None,
-                        )?
-                    };
-                    values.into_iter().next().ok_or_else(|| {
-                        EpError::KernelFailed(
-                            "ML Drift GatherElements shader returned no output".into(),
-                        )
-                    })
-                })?;
-            if let Some(graph) = graph {
-                return Ok(Compiled::Primitive(graph));
-            }
+        let graph = SessionGraph::prepare(
+            &backend.primitive_api,
+            output_words as usize * size_of::<i32>(),
+            |graph| {
+                let data = graph.input(Tensor::new(data_shape, Scalar::I32)?)?;
+                let indices = graph.input(Tensor::new(indices_shape, Scalar::I32)?)?;
+                // SAFETY: grid/axis bounds guard the output, and Rust validates the
+                // indices and dense word extent before executing the generated shader.
+                let values = unsafe {
+                    graph.shader(
+                        &shader,
+                        &[(c"data", &data), (c"indices", &indices)],
+                        &[(c"output", Tensor::new(output_shape, Scalar::I32)?)],
+                        Some(grid.map(|n| n as u32)),
+                        None,
+                    )?
+                };
+                values.into_iter().next().ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "ML Drift GatherElements shader returned no output".into(),
+                    )
+                })
+            },
+        )?;
+        if let Some(graph) = graph {
+            return Ok(Compiled::Primitive(graph));
         }
         let handle = builder::word_shader_grid(
             &backend.builder_api,

@@ -5,6 +5,8 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -98,4 +100,22 @@ void Download(const TensorPort &port, void *output, Read read,
 }
 
 } // namespace nxrt_drift
+namespace nxrt_drift_ffi {
+struct DeviceState;
+}
+
+struct NxrtDriftExecutable {
+  std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
+  std::mutex run_lock;
+  std::unique_ptr<nxrt_drift::Backend> backend;
+  std::vector<nxrt_drift::TensorPort> input_ports;
+  std::vector<nxrt_drift::TensorPort> output_ports;
+  std::vector<ml_drift::ValueId> inputs;
+  std::vector<ml_drift::ValueId> outputs;
+
+  NxrtDriftExecutable() = default;
+  explicit NxrtDriftExecutable(std::unique_ptr<nxrt_drift::Backend> backend)
+      : backend(std::move(backend)) {}
+};
+
 #endif

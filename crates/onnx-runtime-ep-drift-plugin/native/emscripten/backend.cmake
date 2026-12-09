@@ -33,7 +33,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${nxrt_drift_header}" "${nxrt_drift_primitive_header}")
 file(READ "${nxrt_drift_header}" nxrt_drift_declarations)
 file(READ "${nxrt_drift_primitive_header}" nxrt_drift_primitive_declarations)
-string(REGEX MATCHALL "nxrt_drift_(api_v[0-9]+|backend_name|builder_api_v8|compile[a-z_0-9]*|run|release)\\("
+string(REGEX MATCHALL "nxrt_drift_(api_v[0-9]+|backend_name|compile[a-z_0-9]*|run|release)\\("
   nxrt_drift_exports "${nxrt_drift_declarations}${nxrt_drift_primitive_declarations}")
 set(nxrt_drift_quoted_exports "")
 foreach(nxrt_drift_symbol IN LISTS nxrt_drift_exports)
@@ -59,11 +59,12 @@ endif()
 
 if(NXRT_DRIFT_BROWSER_TEST_DIR)
   add_executable(nxrt_drift_browser_smoke
+    ${nxrt_drift_primitive_sources}
     "${nxrt_drift_native}/drift_backend.cc"
     "${nxrt_drift_native}/webgpu_backend.cc"
     "${nxrt_drift_native}/../tests/browser/backend_smoke.cc"
   )
-  target_include_directories(nxrt_drift_browser_smoke PRIVATE "${nxrt_drift_native}")
+  target_include_directories(nxrt_drift_browser_smoke PRIVATE "${nxrt_drift_native}" "${nxrt_drift_sys_include}")
   target_link_libraries(nxrt_drift_browser_smoke PRIVATE
     mld_common_gpu_model_builder
     mld_common_kernels_strided_slice

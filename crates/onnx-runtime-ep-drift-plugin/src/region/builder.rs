@@ -1,18 +1,14 @@
 //! Synchronous Drift builder primitives and their Rust-owned graph assembly.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
 
-use mldrift_sys::builder_v8::{
-    NxrtDriftAddMultiOutputShader, NxrtDriftAddSubgroupShader, NxrtDriftBuilderApiV8,
-    NxrtDriftBuilderOutput, NxrtDriftFillWeights, NxrtDriftGraph,
-    NxrtDriftShaderInput as ShaderInput, NxrtDriftShaderOutput as ShaderOutput,
-};
+use mldrift_sys::v2 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
-use super::super::diagnostic;
 use super::super::lowering_binary::{ElementwiseOperation, Operation, expand_left};
 use super::super::shrink::Threshold;
+use super::super::{diagnostic, drift};
 use super::plan::{ValuePlan, elements};
 use super::{
     COMPARE_SELECT_CODE, CONCAT, EXPAND, I64_CAST_REGION_INPUT, MATMUL, MEAN, RESHAPE, RMS,
@@ -21,70 +17,75 @@ use super::{
 use super::{layout, layout_shader, matmul_shader, projection};
 
 type Shape = [i32; 4];
-type Handle = *mut c_void;
-type GeometryOp = unsafe extern "C" fn(Handle, u32, *const i32, *mut c_char, usize) -> u32;
-type Unary = unsafe extern "C" fn(Handle, u32, *mut c_char, usize) -> u32;
+type Handle = *mut ffi::NxrtDriftBuilder;
 
-macro_rules! builder_functions {
-    ($($name:ident: $ty:ty),+ $(,)?) => {
-        pub(crate) struct Api {
-            $($name: $ty,)+
-            pub(crate) add_subgroup_shader: NxrtDriftAddSubgroupShader,
-            pub(crate) add_multi_output_shader: NxrtDriftAddMultiOutputShader,
-            pub(crate) cast_float16_words: Option<CastFloat16Words>,
-        }
-
-        impl Api {
-            pub(crate) fn resolve(raw: &NxrtDriftBuilderApiV8) -> std::result::Result<Self, &'static str> {
-                Ok(Self {
-                    $($name: raw.$name.ok_or(stringify!($name))?,)+
-                    add_subgroup_shader: None,
-                    add_multi_output_shader: None,
-                    cast_float16_words: None,
-                })
-            }
-        }
-    };
+pub(crate) struct Api {
+    primitive: drift::Api,
+    subgroup: bool,
 }
 
-builder_functions! {
-    create: unsafe extern "C" fn(*mut c_char, usize) -> Handle,
-    release: unsafe extern "C" fn(Handle),
-    input: unsafe extern "C" fn(Handle, *const i32, *mut c_char, usize) -> u32,
-    constant: unsafe extern "C" fn(Handle, *const i32, *const f32, *mut c_char, usize) -> u32,
-    tile: GeometryOp,
-    reshape: GeometryOp,
-    transpose: GeometryOp,
-    elementwise: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
-    add_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const c_char, usize, *mut c_char, usize) -> u32,
-    finalize: unsafe extern "C" fn(Handle, *const NxrtDriftBuilderOutput, usize, *mut c_char, usize) -> *mut NxrtDriftGraph,
-    concat: unsafe extern "C" fn(Handle, *const u32, usize, u32, *mut c_char, usize) -> u32,
-    softmax: Unary,
-    reduce: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
-    rms_normalization: unsafe extern "C" fn(Handle, u32, f32, *mut c_char, usize) -> u32,
-    input_i32: unsafe extern "C" fn(Handle, *const i32, *mut c_char, usize) -> u32,
-    cast_i64_words_to_f32: Unary,
-    batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
-    fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, NxrtDriftFillWeights, *mut c_char, usize) -> u32,
-    add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
-    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
-    unary: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
-    strided_slice: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, *const i32, *const i32, *mut c_char, usize) -> u32,
-    padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
+impl Api {
+    pub(crate) fn new(primitive: drift::Api) -> Result<Self> {
+        let device = drift::Device::open_device(primitive.clone(), 0)?;
+        let subgroup =
+            device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+        Ok(Self {
+            primitive,
+            subgroup,
+        })
+    }
+
+    pub(crate) fn supports_subgroup(&self) -> bool {
+        self.subgroup && self.table().shader.is_some()
+    }
+
+    pub(crate) fn supports_multi_output(&self) -> bool {
+        self.table().shader.is_some()
+    }
+
+    pub(crate) fn supports_packed_cast(&self) -> bool {
+        self.table().cast_words.is_some()
+    }
+
+    fn table(&self) -> &ffi::NxrtDriftApiV2 {
+        self.primitive.table()
+    }
 }
 
-pub(crate) type GetSubgroupShader = unsafe extern "C" fn() -> NxrtDriftAddSubgroupShader;
-pub(crate) type CastFloat16Words =
-    unsafe extern "C" fn(Handle, u32, i32, u32, u32, *mut c_char, usize) -> u32;
-pub(crate) type GetMultiOutputShader = unsafe extern "C" fn() -> NxrtDriftAddMultiOutputShader;
+fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
+    function.ok_or_else(|| {
+        invalid(format!(
+            "backend omits {name}; rebuild the Drift v2 backend"
+        ))
+    })
+}
 
-pub(crate) type GetApi = unsafe extern "C" fn() -> *const NxrtDriftBuilderApiV8;
+fn invoke<R>(
+    action: &str,
+    out: &mut R,
+    emit: impl FnOnce(*mut R, ffi::NxrtDriftError) -> ffi::NxrtDriftStatus,
+) -> Result<()> {
+    let mut detail = [0; 1024];
+    let status = emit(
+        out,
+        ffi::NxrtDriftError {
+            data: detail.as_mut_ptr(),
+            capacity: detail.len(),
+        },
+    );
+    if status == ffi::NXRT_DRIFT_FFI_OK as ffi::NxrtDriftStatus {
+        Ok(())
+    } else {
+        Err(diagnostic(&format!("{action} (status {status})"), &detail))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub(crate) struct Value {
     id: u32,
     shape: Shape,
+    scalar: ffi::NxrtDriftScalar,
 }
 
 impl Value {
@@ -104,24 +105,35 @@ pub(crate) enum ReductionPrimitive {
 
 pub(crate) struct Builder<'a> {
     api: &'a Api,
-    handle: NonNull<c_void>,
+    handle: NonNull<ffi::NxrtDriftBuilder>,
+    release: unsafe extern "C" fn(Handle),
+    _device: drift::Device,
 }
 
 impl Drop for Builder<'_> {
     fn drop(&mut self) {
-        // SAFETY: this object uniquely owns the builder, even after finalize.
-        unsafe { (self.api.release)(self.handle.as_ptr()) };
+        // SAFETY: this object uniquely owns the builder, even after compilation.
+        unsafe { (self.release)(self.handle.as_ptr()) };
     }
 }
 
 impl<'a> Builder<'a> {
     pub(crate) fn new(api: &'a Api) -> Result<Self> {
-        let mut error = [0; 1024];
-        // SAFETY: the loaded API receives a writable diagnostic buffer.
-        let handle = unsafe { (api.create)(error.as_mut_ptr(), error.len()) };
+        let device = drift::Device::open_device(api.primitive.clone(), 0)?;
+        let create = entry(api.table().create_builder, "create_builder")?;
+        let release = entry(api.table().release_builder, "release_builder")?;
+        let mut raw = std::ptr::null_mut();
+        invoke("create builder", &mut raw, |out, error| {
+            // SAFETY: the device and writable handle slot remain live.
+            unsafe { create(device.raw_device(), out, error) }
+        })?;
+        let handle =
+            NonNull::new(raw).ok_or_else(|| invalid("create builder returned no handle"))?;
         Ok(Self {
             api,
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic("create builder", &error))?,
+            handle,
+            release,
+            _device: device,
         })
     }
 
@@ -129,60 +141,95 @@ impl<'a> Builder<'a> {
         &mut self,
         action: &str,
         shape: Shape,
-        emit: impl FnOnce(Handle, *mut c_char, usize) -> u32,
+        emit: impl FnOnce(Handle, *mut u32, ffi::NxrtDriftError) -> ffi::NxrtDriftStatus,
     ) -> Result<Value> {
-        let mut error = [0; 1024];
-        let id = emit(self.handle.as_ptr(), error.as_mut_ptr(), error.len());
+        self.typed_value(action, shape, ffi::NXRT_DRIFT_FFI_F32, emit)
+    }
+
+    fn typed_value(
+        &mut self,
+        action: &str,
+        shape: Shape,
+        scalar: ffi::NxrtDriftScalar,
+        emit: impl FnOnce(Handle, *mut u32, ffi::NxrtDriftError) -> ffi::NxrtDriftStatus,
+    ) -> Result<Value> {
+        let mut id = u32::MAX;
+        invoke(action, &mut id, |out, error| {
+            emit(self.handle.as_ptr(), out, error)
+        })?;
         if id == u32::MAX {
-            return Err(diagnostic(action, &error));
+            return Err(invalid(format!("{action} returned no value")));
         }
-        Ok(Value { id, shape })
+        Ok(Value { id, shape, scalar })
     }
 
     /// The constant must cover the full FP32 extent in `shape`.
     unsafe fn input(&mut self, shape: Shape, constant: Option<NonNull<f32>>) -> Result<Value> {
-        let api = self.api;
-        self.value("bind region input", shape, |builder, error, capacity| {
-            // SAFETY: descriptors and any constant span remain live for the call.
-            unsafe {
-                match constant {
-                    Some(ptr) => {
-                        (api.constant)(builder, shape.as_ptr(), ptr.as_ptr(), error, capacity)
-                    }
-                    None => (api.input)(builder, shape.as_ptr(), error, capacity),
+        let descriptor = ffi::NxrtDriftTensorDesc {
+            bhwc: shape,
+            scalar: ffi::NXRT_DRIFT_FFI_F32,
+        };
+        if let Some(pointer) = constant {
+            let bytes = elements(shape)
+                .and_then(|count| (count as usize).checked_mul(size_of::<f32>()))
+                .ok_or_else(|| invalid("FP32 constant exceeds the supported extent"))?;
+            let constant = entry(self.api.table().constant, "constant")?;
+            self.value("bind region constant", shape, |builder, out, error| {
+                // SAFETY: the caller proves the descriptor's full byte span is live.
+                unsafe {
+                    constant(
+                        builder,
+                        &descriptor,
+                        pointer.as_ptr().cast(),
+                        bytes,
+                        out,
+                        error,
+                    )
                 }
-            }
-        })
+            })
+        } else {
+            self.runtime_input(descriptor)
+        }
+    }
+
+    fn runtime_input(&mut self, descriptor: ffi::NxrtDriftTensorDesc) -> Result<Value> {
+        let input = entry(self.api.table().input, "input")?;
+        self.typed_value(
+            "bind region input",
+            descriptor.bhwc,
+            descriptor.scalar,
+            |builder, out, error| {
+                // SAFETY: the descriptor and result remain live through the call.
+                unsafe { input(builder, &descriptor, out, error) }
+            },
+        )
     }
 
     pub(crate) fn float_input(&mut self, shape: Shape) -> Result<Value> {
-        // SAFETY: no constant storage is bound for a runtime FP32 input.
-        unsafe { self.input(shape, None) }
+        self.runtime_input(ffi::NxrtDriftTensorDesc {
+            bhwc: shape,
+            scalar: ffi::NXRT_DRIFT_FFI_F32,
+        })
     }
 
     fn concat(&mut self, inputs: &[Value], output: Shape, axis: usize) -> Result<Value> {
         let ids: Vec<u32> = inputs.iter().map(|value| value.id).collect();
-        let api = self.api;
-        self.value("concat", output, |handle, error, capacity| {
-            // SAFETY: these IDs belong to this builder and their slice is live for the call.
-            unsafe {
-                (api.concat)(
-                    handle,
-                    ids.as_ptr(),
-                    ids.len(),
-                    axis as u32,
-                    error,
-                    capacity,
-                )
-            }
+        let concat = entry(self.api.table().concat, "concat")?;
+        let scalar = inputs
+            .first()
+            .ok_or_else(|| invalid("concat needs an input"))?
+            .scalar;
+        self.typed_value("concat", output, scalar, |handle, out, error| {
+            // SAFETY: the IDs belong to this builder and the slice remains live.
+            unsafe { concat(handle, ids.as_ptr(), ids.len(), axis as u32, out, error) }
         })
     }
 
     fn softmax(&mut self, input: Value) -> Result<Value> {
-        let api = self.api;
-        self.value("softmax", input.shape, |handle, error, capacity| {
+        let softmax = entry(self.api.table().softmax, "softmax")?;
+        self.value("softmax", input.shape, |handle, out, error| {
             // SAFETY: the operand belongs to this builder.
-            unsafe { (api.softmax)(handle, input.id, error, capacity) }
+            unsafe { softmax(handle, input.id, out, error) }
         })
     }
 
@@ -207,27 +254,18 @@ impl<'a> Builder<'a> {
                 *extent = 1;
             }
         }
-        let api = self.api;
-        self.value("reduce", shape, |handle, error, capacity| {
+        let reduce = entry(self.api.table().reduce, "reduce")?;
+        self.value("reduce", shape, |handle, out, error| {
             // SAFETY: the input belongs to this builder and the mask selects valid BHWC axes.
-            unsafe {
-                (api.reduce)(
-                    handle,
-                    input.id,
-                    operation as u32,
-                    axes_mask,
-                    error,
-                    capacity,
-                )
-            }
+            unsafe { reduce(handle, operation as u32, input.id, axes_mask, out, error) }
         })
     }
 
     pub(crate) fn unary(&mut self, input: Value, operation: UnaryPrimitive) -> Result<Value> {
-        let api = self.api;
-        self.value("unary", input.shape, |handle, error, capacity| {
+        let unary = entry(self.api.table().unary, "unary")?;
+        self.value("unary", input.shape, |handle, out, error| {
             // SAFETY: the operand belongs to this builder and the operation is ABI-typed.
-            unsafe { (api.unary)(handle, operation as u32, input.id, error, capacity) }
+            unsafe { unary(handle, operation as u32, input.id, out, error) }
         })
     }
 
@@ -238,42 +276,47 @@ impl<'a> Builder<'a> {
                 left.shape, right.shape
             )));
         }
-        let api = self.api;
-        self.value("add", left.shape, |handle, error, capacity| {
-            // SAFETY: both operands belong to this builder and have matching BHWC shapes.
-            unsafe {
-                (api.elementwise)(
-                    handle,
-                    ElementwiseOperation::Add as u32,
-                    left.id,
-                    right.id,
-                    error,
-                    capacity,
-                )
-            }
+        self.elementwise(ElementwiseOperation::Add, left, right, left.shape)
+    }
+
+    fn elementwise(
+        &mut self,
+        operation: ElementwiseOperation,
+        left: Value,
+        right: Value,
+        output: Shape,
+    ) -> Result<Value> {
+        let code = match operation {
+            ElementwiseOperation::Add => ffi::NXRT_DRIFT_FFI_ADD,
+            ElementwiseOperation::Mul => ffi::NXRT_DRIFT_FFI_MUL,
+            ElementwiseOperation::Div => ffi::NXRT_DRIFT_FFI_DIV,
+            ElementwiseOperation::Sub => ffi::NXRT_DRIFT_FFI_SUB,
+        };
+        let binary = entry(self.api.table().binary, "binary")?;
+        self.value("emit binary", output, |handle, out, error| {
+            // SAFETY: both operands belong to this builder.
+            unsafe { binary(handle, code, left.id, right.id, out, error) }
         })
     }
 
-    fn geometry(
-        &mut self,
-        action: &str,
-        input: Value,
-        data: Shape,
-        output: Shape,
-        emit: GeometryOp,
-    ) -> Result<Value> {
-        self.value(action, output, |builder, error, capacity| {
-            // SAFETY: input belongs to this builder and the descriptor lives through the call.
-            unsafe { emit(builder, input.id, data.as_ptr(), error, capacity) }
+    fn transpose(&mut self, input: Value, permutation: Shape, output: Shape) -> Result<Value> {
+        let transpose = entry(self.api.table().transpose, "transpose")?;
+        let axes = permutation.map(|axis| axis as u32);
+        self.typed_value("transpose", output, input.scalar, |handle, out, error| {
+            // SAFETY: input belongs to this builder and axes remains live.
+            unsafe { transpose(handle, input.id, axes.as_ptr(), out, error) }
         })
     }
 
     fn tile(&mut self, input: Value, output: Shape) -> Result<Value> {
         if input.shape == output {
-            Ok(input)
-        } else {
-            self.geometry("tile", input, output, output, self.api.tile)
+            return Ok(input);
         }
+        let tile = entry(self.api.table().tile, "tile")?;
+        self.typed_value("tile", output, input.scalar, |handle, out, error| {
+            // SAFETY: input belongs to this builder and the output shape remains live.
+            unsafe { tile(handle, input.id, output.as_ptr(), out, error) }
+        })
     }
 
     fn reshape(&mut self, input: Value, output: Shape) -> Result<Value> {
@@ -286,14 +329,17 @@ impl<'a> Builder<'a> {
                 input.shape
             )));
         }
-        self.geometry("reshape", input, output, output, self.api.reshape)
+        let reshape = entry(self.api.table().reshape, "reshape")?;
+        self.typed_value("reshape", output, input.scalar, |handle, out, error| {
+            // SAFETY: input belongs to this builder and the output shape remains live.
+            unsafe { reshape(handle, input.id, output.as_ptr(), out, error) }
+        })
     }
 
     pub(crate) fn word_input(&mut self, shape: Shape) -> Result<Value> {
-        let api = self.api;
-        self.value("bind INT32 words", shape, |handle, error, capacity| {
-            // SAFETY: the word shape is borrowed for this call.
-            unsafe { (api.input_i32)(handle, shape.as_ptr(), error, capacity) }
+        self.runtime_input(ffi::NxrtDriftTensorDesc {
+            bhwc: shape,
+            scalar: ffi::NXRT_DRIFT_FFI_I32,
         })
     }
 
@@ -303,15 +349,14 @@ impl<'a> Builder<'a> {
             .ok_or_else(|| {
                 invalid("INT64 input exceeds word cast capacity; use a smaller tensor")
             })?;
-        let wire = [1, 1, count, 2];
-        let input = self.word_input(wire)?;
-        let api = self.api;
+        let input = self.word_input([1, 1, count, 2])?;
+        let cast_words = entry(self.api.table().cast_words, "cast_words")?;
         let result = self.value(
             "cast INT64 words to FP32",
             [1, 1, count, 1],
-            |handle, error, capacity| {
-                // SAFETY: input is the word tensor just created in this builder.
-                unsafe { (api.cast_i64_words_to_f32)(handle, input.id, error, capacity) }
+            |handle, out, error| {
+                // SAFETY: input is the two-word tensor just created in this builder.
+                unsafe { cast_words(handle, input.id, count, 3, 1, out, error) }
             },
         )?;
         self.reshape(result, output)
@@ -329,7 +374,6 @@ impl<'a> Builder<'a> {
             MatrixRight::Packed { shape, .. } => shape,
         };
         let geometry = projection::Geometry::new(geometry, left.shape, right_shape, output)?;
-        let api = self.api;
         let result = match right {
             MatrixRight::Packed { data, .. } => {
                 let [_, batch, rows, inner] = geometry.left;
@@ -340,21 +384,21 @@ impl<'a> Builder<'a> {
                     output_channels: columns as usize,
                 };
                 let flat = self.reshape(left, [1, 1, batch * rows, inner])?;
+                let fully_connected = entry(self.api.table().fully_connected, "fully_connected")?;
                 self.value(
                     "fully connected",
                     [1, 1, batch * rows, columns],
-                    |handle, error, capacity| {
-                        // SAFETY: the primitive initializes its newly owned weights
-                        // by invoking fill_ohwi synchronously with the live context.
+                    |handle, out, error| {
+                        // SAFETY: the primitive invokes fill_ohwi synchronously with the live context.
                         unsafe {
-                            (api.fully_connected)(
+                            fully_connected(
                                 handle,
                                 flat.id,
                                 columns as u32,
                                 std::ptr::from_ref(&weights).cast_mut().cast(),
                                 Some(projection::fill_ohwi),
+                                out,
                                 error,
-                                capacity,
                             )
                         }
                     },
@@ -364,26 +408,10 @@ impl<'a> Builder<'a> {
                 let left = self.reshape(left, geometry.left)?;
                 let right = self.reshape(right, geometry.right)?;
                 if geometry.uses_direct_shader() {
-                    let source = matmul_shader::source(geometry.left, geometry.right);
-                    self.value(
-                        "add small MatMul shader",
+                    self.named_shader(
+                        [(c"left", left), (c"right", right)],
                         geometry.output,
-                        |handle, error, capacity| {
-                            // SAFETY: both operands are local. The primitive copies
-                            // the shape and shader source before returning.
-                            unsafe {
-                                (api.add_shaped_gpu_operation)(
-                                    handle,
-                                    left.id,
-                                    right.id,
-                                    geometry.output.as_ptr(),
-                                    source.as_ptr().cast(),
-                                    source.len(),
-                                    error,
-                                    capacity,
-                                )
-                            }
-                        },
+                        &matmul_shader::source(geometry.left, geometry.right),
                     )?
                 } else {
                     self.dynamic_matmul(left, right, geometry.output)?
@@ -393,9 +421,16 @@ impl<'a> Builder<'a> {
         self.reshape(result, output)
     }
 
+    fn batched_matmul(&mut self, left: Value, right: Value, output: Shape) -> Result<Value> {
+        let matmul = entry(self.api.table().matmul, "matmul")?;
+        self.value("batched MatMul", output, |handle, out, error| {
+            // SAFETY: both canonical operands belong to the live builder.
+            unsafe { matmul(handle, left.id, right.id, out, error) }
+        })
+    }
+
     fn dynamic_matmul(&mut self, left: Value, right: Value, output: Shape) -> Result<Value> {
-        let api = self.api;
-        if left.shape[2] == 1 && api.add_subgroup_shader.is_some() {
+        if left.shape[2] == 1 && self.api.supports_subgroup() {
             let grid = [32, output[1], (output[3] - 1) / 4 + 1];
             return self.subgroup_shader(
                 [(c"left", left), (c"right", right)],
@@ -404,10 +439,7 @@ impl<'a> Builder<'a> {
                 matmul_shader::DECODE,
             );
         }
-        self.value("batched MatMul", output, |handle, error, capacity| {
-            // SAFETY: both canonical operands belong to the live builder.
-            unsafe { (api.batched_matmul)(handle, left.id, right.id, error, capacity) }
-        })
+        self.batched_matmul(left, right, output)
     }
 
     fn subgroup_shader<const N: usize>(
@@ -417,30 +449,19 @@ impl<'a> Builder<'a> {
         grid: [i32; 3],
         source: &str,
     ) -> Result<Value> {
-        let add_shader = self
-            .api
-            .add_subgroup_shader
-            .ok_or_else(|| invalid("subgroup shader is unavailable"))?;
-        let inputs = inputs.map(|(name, value)| ShaderInput {
-            id: value.id,
-            name: name.as_ptr(),
-        });
-        self.value("add subgroup shader", output, |handle, error, capacity| {
-            // SAFETY: tensors belong to the builder, and grid/source are live through the call.
-            unsafe {
-                add_shader(
-                    handle,
-                    inputs.as_ptr(),
-                    inputs.len(),
-                    output.as_ptr(),
-                    grid.as_ptr(),
-                    source.as_ptr().cast(),
-                    source.len(),
-                    error,
-                    capacity,
-                )
-            }
-        })
+        if !self.api.supports_subgroup() {
+            return Err(invalid(
+                "32-wide subgroup shader is unavailable on this device",
+            ));
+        }
+        self.single_shader(
+            &inputs,
+            output,
+            ShaderStorage::Float32,
+            Some(grid),
+            [32, 1, 1],
+            source,
+        )
     }
 
     fn multi_output_shader(
@@ -450,58 +471,17 @@ impl<'a> Builder<'a> {
         grid: [i32; 3],
         source: &str,
     ) -> Result<Vec<Value>> {
-        let call = self
-            .api
-            .add_multi_output_shader
-            .ok_or_else(|| invalid("multi-output shader builder is unavailable"))?;
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|(name, value)| ShaderInput {
-                id: value.id,
-                name: name.as_ptr(),
-            })
-            .collect();
         let descriptors: Vec<_> = outputs
             .iter()
-            .map(|(name, shape)| ShaderOutput {
+            .map(|(name, shape)| ffi::NxrtDriftShaderOutputV1 {
                 name: name.as_ptr(),
-                shape: *shape,
+                tensor: ffi::NxrtDriftTensorDesc {
+                    bhwc: *shape,
+                    scalar: ffi::NXRT_DRIFT_FFI_F32,
+                },
             })
             .collect();
-        let mut error = [0; 1024];
-        // SAFETY: the live builder owns the source tensors, and the descriptors
-        // and shader bytes remain valid for the synchronous primitive call.
-        let first = unsafe {
-            call(
-                self.handle.as_ptr(),
-                inputs.as_ptr(),
-                inputs.len(),
-                descriptors.as_ptr(),
-                descriptors.len(),
-                grid.as_ptr(),
-                source.as_ptr().cast(),
-                source.len(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if first == u32::MAX {
-            return Err(diagnostic("add multi-output shader", &error));
-        }
-        outputs
-            .iter()
-            .enumerate()
-            .map(|(i, (_, shape))| {
-                let id = first
-                    .checked_add(
-                        u32::try_from(i)
-                            .map_err(|_| invalid("shader output index exceeds ABI capacity"))?,
-                    )
-                    .filter(|id| *id != u32::MAX)
-                    .ok_or_else(|| invalid("shader output identity exceeds ABI capacity"))?;
-                Ok(Value { id, shape: *shape })
-            })
-            .collect()
+        self.shader(inputs, &descriptors, Some(grid), [0; 3], source)
     }
 
     pub(crate) fn named_shader<const N: usize>(
@@ -510,7 +490,14 @@ impl<'a> Builder<'a> {
         output: Shape,
         source: &str,
     ) -> Result<Value> {
-        self.typed_shader(inputs, output, ShaderStorage::Float32, None, source)
+        self.single_shader(
+            &inputs,
+            output,
+            ShaderStorage::Float32,
+            None,
+            [0; 3],
+            source,
+        )
     }
 
     pub(crate) fn named_word_shader<const N: usize>(
@@ -520,40 +507,81 @@ impl<'a> Builder<'a> {
         grid: Option<[i32; 3]>,
         source: &str,
     ) -> Result<Value> {
-        self.typed_shader(inputs, output, ShaderStorage::Int32, grid, source)
+        self.single_shader(&inputs, output, ShaderStorage::Int32, grid, [0; 3], source)
     }
 
-    fn typed_shader<const N: usize>(
+    fn single_shader(
         &mut self,
-        inputs: [(&CStr, Value); N],
+        inputs: &[(&CStr, Value)],
         output: Shape,
         storage: ShaderStorage,
         grid: Option<[i32; 3]>,
+        group: [u32; 3],
         source: &str,
     ) -> Result<Value> {
-        let inputs = inputs.map(|(name, value)| ShaderInput {
-            id: value.id,
-            name: name.as_ptr(),
-        });
-        let call = self.api.add_shader;
-        self.value("add named shader", output, |handle, error, capacity| {
-            // SAFETY: all tensors belong to this builder. The descriptors,
-            // names, shape, and source are borrowed for this synchronous call.
-            unsafe {
-                call(
-                    handle,
-                    inputs.as_ptr(),
-                    inputs.len(),
-                    output.as_ptr(),
-                    storage as u32,
-                    grid.as_ref().map_or(std::ptr::null(), |grid| grid.as_ptr()),
-                    source.as_ptr().cast(),
-                    source.len(),
-                    error,
-                    capacity,
-                )
-            }
-        })
+        let descriptors = [ffi::NxrtDriftShaderOutputV1 {
+            name: c"output".as_ptr(),
+            tensor: ffi::NxrtDriftTensorDesc {
+                bhwc: output,
+                scalar: storage as u32,
+            },
+        }];
+        let values = self.shader(inputs, &descriptors, grid, group, source)?;
+        let [value] = values.as_slice() else {
+            return Err(invalid(
+                "single-output shader did not emit exactly one value",
+            ));
+        };
+        Ok(*value)
+    }
+
+    fn shader(
+        &mut self,
+        inputs: &[(&CStr, Value)],
+        outputs: &[ffi::NxrtDriftShaderOutputV1],
+        grid: Option<[i32; 3]>,
+        group: [u32; 3],
+        source: &str,
+    ) -> Result<Vec<Value>> {
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| ffi::NxrtDriftShaderInputV1 {
+                name: name.as_ptr(),
+                value: value.id,
+            })
+            .collect();
+        let shader = ffi::NxrtDriftShaderV1 {
+            source: source.as_ptr().cast(),
+            source_bytes: source.len(),
+            inputs: inputs.as_ptr(),
+            input_count: inputs.len(),
+            outputs: outputs.as_ptr(),
+            output_count: outputs.len(),
+            grid: grid.map_or([0; 3], |axes| axes.map(|axis| axis as u32)),
+            group,
+        };
+        let emit = entry(self.api.table().shader, "shader")?;
+        let mut values = vec![u32::MAX; outputs.len()];
+        let mut ids = values.as_mut_ptr();
+        invoke("add named shader", &mut ids, |out, error| {
+            // SAFETY: the live builder owns all input IDs. Descriptors, strings
+            // and writable output slots span the declared counts for this call.
+            unsafe { emit(self.handle.as_ptr(), &shader, *out, error) }
+        })?;
+        values
+            .into_iter()
+            .zip(outputs)
+            .map(|(id, output)| {
+                if id == u32::MAX {
+                    return Err(invalid("shader did not initialize every output value"));
+                }
+                Ok(Value {
+                    id,
+                    shape: output.tensor.bhwc,
+                    scalar: output.tensor.scalar,
+                })
+            })
+            .collect()
     }
 
     fn slice(&mut self, input: Value, instruction: &RegionNode) -> Result<Value> {
@@ -564,12 +592,10 @@ impl<'a> Builder<'a> {
         let slice = layout::Slice::new(input.shape, output, geometry)?;
         let swap = |builder: &mut Self, value: Value| {
             let permutation = layout::SWAP_WIDTH_CHANNELS;
-            builder.geometry(
-                "transpose width and channels for slice",
+            builder.transpose(
                 value,
                 permutation,
                 permutation.map(|axis| value.shape[axis as usize]),
-                builder.api.transpose,
             )
         };
         let input = if slice.swap {
@@ -577,23 +603,33 @@ impl<'a> Builder<'a> {
         } else {
             input
         };
-        let call = self.api.strided_slice;
-        let output = self.value("slice", slice.output, |handle, error, capacity| {
-            // SAFETY: the input belongs to this builder and the layout planner
-            // supplied validated, borrowed four-axis descriptors.
-            unsafe {
-                call(
-                    handle,
-                    input.id,
-                    slice.starts.as_ptr(),
-                    slice.ends.as_ptr(),
-                    slice.steps.as_ptr(),
-                    slice.output.as_ptr(),
-                    error,
-                    capacity,
-                )
+        let ends: Shape = std::array::from_fn(|axis| {
+            let step = slice.steps[axis];
+            if step < 0 {
+                // The planner validates the last selected index. v2 expects
+                // the normalized exclusive end, including -1 at index zero.
+                slice.starts[axis] + step * (slice.output[axis] - 1) - 1
+            } else {
+                slice.ends[axis]
             }
-        })?;
+        });
+        let call = entry(self.api.table().slice, "slice")?;
+        let output =
+            self.typed_value("slice", slice.output, input.scalar, |handle, out, error| {
+                // SAFETY: the input belongs to this builder and the layout planner
+                // supplied validated, borrowed four-axis descriptors.
+                unsafe {
+                    call(
+                        handle,
+                        input.id,
+                        slice.starts.as_ptr(),
+                        ends.as_ptr(),
+                        slice.steps.as_ptr(),
+                        out,
+                        error,
+                    )
+                }
+            })?;
         if slice.swap {
             swap(self, output)
         } else {
@@ -623,8 +659,15 @@ impl<'a> Builder<'a> {
                 } else {
                     0.0
                 };
-                let call = self.api.padding;
-                self.value("pad", output, |handle, error, capacity| {
+                if value.to_bits() != 0 {
+                    return self.named_shader(
+                        [(c"src", input)],
+                        output,
+                        &constant_pad_shader(pad.before, value.to_bits()),
+                    );
+                }
+                let call = entry(self.api.table().pad, "pad")?;
+                self.value("pad", output, |handle, out, error| {
                     // SAFETY: input, descriptors and error buffer remain live during the call.
                     unsafe {
                         call(
@@ -633,9 +676,9 @@ impl<'a> Builder<'a> {
                             pad.before.as_ptr(),
                             pad.after.as_ptr(),
                             u32::from(matches!(mode, Reflect)),
-                            value,
+                            value.to_bits(),
+                            out,
                             error,
-                            capacity,
                         )
                     }
                 })
@@ -644,24 +687,69 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
-        let outputs: Vec<_> = outputs
-            .iter()
-            .map(|&Value { id, shape }| NxrtDriftBuilderOutput { id, shape })
-            .collect();
-        let mut error = [0; 1024];
-        // SAFETY: output IDs, expected shapes and the diagnostic buffer remain live through
-        // synchronous compilation. The returned graph owns its native backend.
-        let graph = unsafe {
-            (self.api.finalize)(
-                self.handle.as_ptr(),
-                outputs.as_ptr(),
-                outputs.len(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        NonNull::new(graph.cast()).ok_or_else(|| diagnostic("finalize Rust region", &error))
+        let describe = entry(self.api.table().value_desc, "value_desc")?;
+        for (index, value) in outputs.iter().enumerate() {
+            let mut descriptor = ffi::NxrtDriftTensorDesc {
+                bhwc: [0; 4],
+                scalar: u32::MAX,
+            };
+            invoke("describe region output", &mut descriptor, |out, error| {
+                // SAFETY: the builder owns the value and the writable descriptor is live.
+                unsafe { describe(self.handle.as_ptr(), value.id, out, error) }
+            })?;
+            if descriptor.bhwc != value.shape || descriptor.scalar != value.scalar {
+                return Err(invalid(format!(
+                    "output {index} has shape {:?} and scalar {}, expected {:?} and scalar {}",
+                    descriptor.bhwc, descriptor.scalar, value.shape, value.scalar,
+                )));
+            }
+        }
+        let ids: Vec<_> = outputs.iter().map(|value| value.id).collect();
+        let compile = entry(self.api.table().compile, "compile")?;
+        let mut graph = std::ptr::null_mut();
+        invoke("compile Rust region", &mut graph, |out, error| {
+            // SAFETY: the output IDs belong to this builder and remain live.
+            // The compiled executable owns its backend and retains its device.
+            unsafe { compile(self.handle.as_ptr(), ids.as_ptr(), ids.len(), out, error) }
+        })?;
+        NonNull::new(graph.cast())
+            .ok_or_else(|| invalid("compile Rust region returned no executable"))
     }
+}
+
+/// Keep nonzero constant fills bit-exact across backends that format Pad scalars.
+fn constant_pad_shader(before: Shape, bits: u32) -> String {
+    let [pad_b, pad_h, pad_w, pad_c] = before;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  int src_b = b - {pad_b};
+  int src_y = y - {pad_h};
+  int src_x = x - {pad_w};
+  float4 result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{bits:08x}u));
+  if (src_b >= 0 && src_b < args.src.Batch() &&
+      src_y >= 0 && src_y < args.src.Height() &&
+      src_x >= 0 && src_x < args.src.Width()) {{
+    for (int lane = 0; lane < 4; ++lane) {{
+      int channel = s * 4 + lane;
+      int src_c = channel - {pad_c};
+      if (channel < args.output.Channels() && src_c >= 0 && src_c < args.src.Channels()) {{
+        float4 source = args.src.Read(src_x, src_y, src_c / 4, src_b);
+        result[lane] = source[src_c % 4];
+      }}
+    }}
+  }}
+  args.output.Write(result, x, y, s, b);
+}}
+"#
+    )
 }
 
 #[repr(u32)]
@@ -763,7 +851,7 @@ pub(crate) fn layout(
     let result = match primitive {
         LayoutPrimitive::Transpose(perm) => {
             let output = perm.map(|axis| shape[axis as usize]);
-            builder.geometry("transpose", input, perm, output, api.transpose)?
+            builder.transpose(input, perm, output)?
         }
         LayoutPrimitive::Softmax => builder.softmax(input)?,
         LayoutPrimitive::ChannelMean => builder.channel_mean(input)?,
@@ -847,14 +935,7 @@ pub(crate) fn transposed_half_matrix(
         [1, 1, activation[3], output[3]],
         shader,
     )?;
-    let result = builder.value(
-        "batched MatMul with widened weights",
-        output,
-        |handle, error, capacity| {
-            // SAFETY: both inputs belong to the live builder.
-            unsafe { (api.batched_matmul)(handle, x.id, rhs.id, error, capacity) }
-        },
-    )?;
+    let result = builder.batched_matmul(x, rhs, output)?;
     builder.finish(&[result])
 }
 
@@ -1005,26 +1086,29 @@ impl Builder<'_> {
         format: WordFormat,
         unpack: bool,
     ) -> Result<Value> {
-        let call = self
-            .api
-            .cast_float16_words
-            .ok_or_else(|| invalid("packed float16 word cast is unavailable"))?;
+        let cast_words = entry(self.api.table().cast_words, "cast_words")?;
         let width = if unpack { elements } else { (elements + 1) / 2 };
-        self.value(
+        let scalar = if unpack {
+            ffi::NXRT_DRIFT_FFI_F32
+        } else {
+            ffi::NXRT_DRIFT_FFI_I32
+        };
+        self.typed_value(
             "cast packed float16 words",
             [1, 1, 1, width],
-            |handle, error, capacity| {
-                // SAFETY: the source is a live value owned by the builder; the
-                // primitive validates its dtype and extent before conversion.
+            scalar,
+            |handle, out, error| {
+                // SAFETY: the source is owned by the builder. The primitive
+                // validates its dtype and extent before conversion.
                 unsafe {
-                    call(
+                    cast_words(
                         handle,
                         input.id,
                         elements,
                         format as u32,
                         u32::from(unpack),
+                        out,
                         error,
-                        capacity,
                     )
                 }
             },
@@ -1610,7 +1694,6 @@ impl Command {
         };
         let left = get(instruction.node.left)?;
         let output = instruction.output;
-        let api = builder.api;
         match self {
             Self::SmallAttention => {
                 // The Rust rewrite already admitted geometry and key capacity.
@@ -1677,29 +1760,14 @@ impl Command {
                 } else {
                     left
                 };
-                builder.value("emit binary", output, |handle, error, capacity| {
-                    // SAFETY: both operands belong to this builder. Native code
-                    // copies optional shader source before returning.
-                    unsafe {
-                        match op {
-                            Operation::Elementwise(op) => (api.elementwise)(
-                                handle, op as u32, left.id, right.id, error, capacity,
-                            ),
-                            Operation::Shader(shader) => {
-                                let source = shader.source(right.shape, output);
-                                (api.add_gpu_operation)(
-                                    handle,
-                                    left.id,
-                                    right.id,
-                                    source.as_ptr().cast(),
-                                    source.len(),
-                                    error,
-                                    capacity,
-                                )
-                            }
-                        }
-                    }
-                })
+                match op {
+                    Operation::Elementwise(op) => builder.elementwise(op, left, right, output),
+                    Operation::Shader(shader) => builder.named_shader(
+                        [(c"left", left), (c"right", right)],
+                        output,
+                        &shader.source(right.shape, output),
+                    ),
+                }
             }
             Self::MatMul => builder.matmul(
                 left,
@@ -1744,7 +1812,7 @@ impl Command {
                         left.shape
                     )));
                 }
-                builder.geometry("transpose", left, permutation, output, api.transpose)
+                builder.transpose(left, permutation, output)
             }
             Self::Concat => {
                 let right = get(instruction.node.right)?;
@@ -1777,16 +1845,16 @@ impl Command {
                 if matches!(self, Self::Softmax) {
                     return builder.softmax(left);
                 }
-                builder.value("RMS normalization", output, |handle, error, capacity| {
-                    // SAFETY: the operand belongs to this builder. RMS epsilon
-                    // was checked and encoded by the Rust rewrite.
+                let rms = entry(builder.api.table().rms_normalization, "rms_normalization")?;
+                builder.value("RMS normalization", output, |handle, out, error| {
+                    // SAFETY: the operand belongs to this builder. The Rust rewrite encoded epsilon.
                     unsafe {
-                        (api.rms_normalization)(
+                        rms(
                             handle,
                             left.id,
-                            f32::from_ne_bytes(instruction.geometry[0].to_ne_bytes()),
+                            f32::from_bits(instruction.geometry[0] as u32),
+                            out,
                             error,
-                            capacity,
                         )
                     }
                 })
@@ -1920,12 +1988,11 @@ mod tests {
         CastWords(u32),
         FullyConnected(u32, u32, Vec<f32>),
         BatchedMatMul(u32, u32),
-        ShapedShader(u32, u32, Shape),
         NamedShader(Vec<(u32, Vec<u8>)>, Shape),
         Unary(u32, u32),
         Slice(u32, Shape, Shape, Shape, Shape),
         Padding(u32, Shape, Shape, u32, f32),
-        Outputs(Vec<Value>),
+        Outputs(Vec<(u32, Shape)>),
     }
 
     thread_local! { static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) }; }
@@ -2004,38 +2071,85 @@ MAIN_FUNCTION($0) {
         assert_eq!(result, [13., 1., 21., 11.]);
     }
 
-    unsafe extern "C" fn create(_: *mut c_char, _: usize) -> Handle {
-        Box::into_raw(Box::new(Vec::<Event>::new())).cast()
+    #[derive(Default)]
+    struct MockBuilder {
+        events: Vec<Event>,
+        values: Vec<ffi::NxrtDriftTensorDesc>,
+    }
+
+    unsafe extern "C" fn open_device(
+        _: u32,
+        out: *mut *mut ffi::NxrtDriftDevice,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the mock device is opaque and never dereferenced by the fixture.
+        unsafe { *out = NonNull::<ffi::NxrtDriftDevice>::dangling().as_ptr() };
+        0
+    }
+
+    unsafe extern "C" fn release_device(_: *mut ffi::NxrtDriftDevice) {}
+
+    unsafe extern "C" fn create(
+        _: *mut ffi::NxrtDriftDevice,
+        out: *mut Handle,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the output slot belongs to the live fixture call.
+        unsafe { *out = Box::into_raw(Box::<MockBuilder>::default()).cast() };
+        0
     }
 
     unsafe extern "C" fn release(handle: Handle) {
         // SAFETY: the mock builder owns this allocation until its one release.
-        let events = unsafe { Box::from_raw(handle.cast::<Vec<Event>>()) };
-        EVENTS.with(|sink| *sink.borrow_mut() = *events);
+        let builder = unsafe { Box::from_raw(handle.cast::<MockBuilder>()) };
+        EVENTS.with(|sink| *sink.borrow_mut() = builder.events);
     }
 
-    unsafe fn record(handle: Handle, event: Event) -> u32 {
-        // SAFETY: test callbacks receive the unique, live mock builder.
-        let events = unsafe { &mut *handle.cast::<Vec<Event>>() };
-        let id = events.len() as u32;
-        events.push(event);
-        id
+    unsafe fn get(handle: Handle, value: u32) -> ffi::NxrtDriftTensorDesc {
+        // SAFETY: callbacks receive the live mock and only previously emitted IDs.
+        unsafe { (&*handle.cast::<MockBuilder>()).values[value as usize] }
     }
 
-    unsafe extern "C" fn input(h: Handle, shape: *const i32, _: *mut c_char, _: usize) -> u32 {
-        // SAFETY: the geometry pointer covers four dimensions.
-        unsafe { record(h, Event::Input(*shape.cast::<Shape>())) }
+    unsafe fn record(
+        handle: Handle,
+        out: *mut u32,
+        tensor: ffi::NxrtDriftTensorDesc,
+        event: Event,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: test callbacks receive the unique live mock and writable result.
+        let builder = unsafe { &mut *handle.cast::<MockBuilder>() };
+        unsafe { *out = builder.values.len() as u32 };
+        builder.values.push(tensor);
+        builder.events.push(event);
+        0
+    }
+
+    unsafe extern "C" fn input(
+        h: Handle,
+        tensor: *const ffi::NxrtDriftTensorDesc,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the descriptor is initialized and live through the call.
+        let tensor = unsafe { *tensor };
+        let event = if tensor.scalar == ffi::NXRT_DRIFT_FFI_I32 {
+            Event::InputWords(tensor.bhwc)
+        } else {
+            Event::Input(tensor.bhwc)
+        };
+        unsafe { record(h, out, tensor, event) }
     }
 
     unsafe extern "C" fn constant(
         h: Handle,
-        shape: *const i32,
-        _: *const f32,
-        _: *mut c_char,
+        tensor: *const ffi::NxrtDriftTensorDesc,
+        _: *const c_void,
         _: usize,
-    ) -> u32 {
-        // SAFETY: the geometry pointer covers four dimensions.
-        unsafe { record(h, Event::Constant(*shape.cast::<Shape>())) }
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the live descriptor and the result slot belong to the caller.
+        unsafe { record(h, out, *tensor, Event::Constant((*tensor).bhwc)) }
     }
 
     macro_rules! geometry_mock {
@@ -2044,183 +2158,182 @@ MAIN_FUNCTION($0) {
                 h: Handle,
                 id: u32,
                 data: *const i32,
-                _: *mut c_char,
-                _: usize,
-            ) -> u32 {
-                // SAFETY: the Rust builder borrows a four-element descriptor.
-                unsafe { record(h, Event::$variant(id, *data.cast::<Shape>())) }
+                out: *mut u32,
+                _: ffi::NxrtDriftError,
+            ) -> ffi::NxrtDriftStatus {
+                // SAFETY: the source ID and four-axis descriptor are live.
+                let mut tensor = unsafe { get(h, id) };
+                tensor.bhwc = unsafe { *data.cast::<Shape>() };
+                unsafe { record(h, out, tensor, Event::$variant(id, tensor.bhwc)) }
             }
         };
     }
     geometry_mock!(reshape, Reshape);
-    geometry_mock!(transpose, Transpose);
     geometry_mock!(tile, Tile);
+
+    unsafe extern "C" fn transpose(
+        h: Handle,
+        id: u32,
+        axes: *const u32,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: input ID and axes belong to the live mock invocation.
+        let mut tensor = unsafe { get(h, id) };
+        let permutation = unsafe { *axes.cast::<[u32; 4]>() }.map(|axis| axis as i32);
+        tensor.bhwc = permutation.map(|axis| tensor.bhwc[axis as usize]);
+        unsafe { record(h, out, tensor, Event::Transpose(id, permutation)) }
+    }
 
     unsafe extern "C" fn elementwise(
         h: Handle,
         primitive: u32,
         left: u32,
         right: u32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the mock builder handle is still live.
-        unsafe { record(h, Event::Elementwise(primitive, left, right)) }
-    }
-
-    unsafe extern "C" fn concat_mock(
-        h: Handle,
-        ids: *const u32,
-        count: usize,
-        axis: u32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the builder borrows the IDs for this call.
-        let ids = unsafe { std::slice::from_raw_parts(ids, count) };
-        unsafe { record(h, Event::Concat(axis, ids.to_vec())) }
-    }
-
-    unsafe extern "C" fn finalize(
-        h: Handle,
-        outputs: *const NxrtDriftBuilderOutput,
-        count: usize,
-        _: *mut c_char,
-        _: usize,
-    ) -> *mut NxrtDriftGraph {
-        // SAFETY: the Rust builder borrows exactly count output descriptors.
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the mock inputs belong to this builder.
         unsafe {
             record(
                 h,
-                Event::Outputs(
-                    std::slice::from_raw_parts(outputs, count)
-                        .iter()
-                        .map(|&NxrtDriftBuilderOutput { id, shape }| Value { id, shape })
-                        .collect(),
-                ),
+                out,
+                get(h, left),
+                Event::Elementwise(primitive, left, right),
             )
+        }
+    }
+
+    unsafe extern "C" fn describe(
+        h: Handle,
+        id: u32,
+        out: *mut ffi::NxrtDriftTensorDesc,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the live mock owns the value, and out is writable.
+        unsafe { *out = get(h, id) };
+        0
+    }
+
+    unsafe extern "C" fn compile(
+        h: Handle,
+        ids: *const u32,
+        count: usize,
+        out: *mut *mut ffi::NxrtDriftExecutable,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the mock builder borrows exactly count live value IDs.
+        let outputs = unsafe { std::slice::from_raw_parts(ids, count) }
+            .iter()
+            .map(|&id| (id, unsafe { get(h, id) }.bhwc))
+            .collect();
+        unsafe {
+            (&mut *h.cast::<MockBuilder>())
+                .events
+                .push(Event::Outputs(outputs))
         };
-        NonNull::<u8>::dangling().as_ptr().cast()
+        unsafe { *out = NonNull::<ffi::NxrtDriftExecutable>::dangling().as_ptr() };
+        0
     }
 
-    unsafe extern "C" fn shader(
-        _: Handle,
+    unsafe extern "C" fn cast_words(
+        h: Handle,
+        id: u32,
+        count: i32,
         _: u32,
         _: u32,
-        _: *const c_char,
-        _: usize,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        u32::MAX
-    }
-    unsafe extern "C" fn unary(_: Handle, _: u32, _: *mut c_char, _: usize) -> u32 {
-        u32::MAX
-    }
-    unsafe extern "C" fn reduce(
-        _: Handle,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        u32::MAX
-    }
-    unsafe extern "C" fn rms(_: Handle, _: u32, _: f32, _: *mut c_char, _: usize) -> u32 {
-        u32::MAX
-    }
-
-    unsafe extern "C" fn input_i32(h: Handle, shape: *const i32, _: *mut c_char, _: usize) -> u32 {
-        // SAFETY: the mock builder and four-dimensional input shape are live.
-        unsafe { record(h, Event::InputWords(*shape.cast::<Shape>())) }
-    }
-
-    unsafe extern "C" fn cast_words(h: Handle, value: u32, _: *mut c_char, _: usize) -> u32 {
-        // SAFETY: the mock builder handle is live.
-        unsafe { record(h, Event::CastWords(value)) }
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the mock is live and the fixture casts INT64 into this FP32 port.
+        unsafe {
+            record(
+                h,
+                out,
+                ffi::NxrtDriftTensorDesc {
+                    bhwc: [1, 1, count, 1],
+                    scalar: ffi::NXRT_DRIFT_FFI_F32,
+                },
+                Event::CastWords(id),
+            )
+        }
     }
 
     unsafe extern "C" fn fully_connected(
         h: Handle,
-        value: u32,
+        id: u32,
         columns: u32,
         context: *mut c_void,
-        fill: NxrtDriftFillWeights,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        let mut weights = vec![0.0; 2 * columns as usize];
+        fill: ffi::NxrtDriftFillWeightsV1,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        let mut tensor = unsafe { get(h, id) };
+        let mut weights = vec![0.0; tensor.bhwc[3] as usize * columns as usize];
         let fill = fill.expect("the builder supplies a weight callback");
-        // SAFETY: this fixture's dense input width is two, and the temporary
-        // writable span is disjoint from the caller's borrowed weights.
+        // SAFETY: the callback borrows a temporary buffer with the exact weight extent.
         if unsafe { fill(context, weights.as_mut_ptr(), weights.len()) } != 0 {
-            return u32::MAX;
+            return ffi::NXRT_DRIFT_FFI_DEVICE_ERROR as ffi::NxrtDriftStatus;
         }
-        // SAFETY: the mock builder handle is live.
-        unsafe { record(h, Event::FullyConnected(value, columns, weights)) }
+        tensor.bhwc[3] = columns as i32;
+        unsafe { record(h, out, tensor, Event::FullyConnected(id, columns, weights)) }
     }
 
     unsafe extern "C" fn batched_matmul(
         h: Handle,
         left: u32,
         right: u32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the mock builder handle is live.
-        unsafe { record(h, Event::BatchedMatMul(left, right)) }
-    }
-
-    unsafe extern "C" fn shaped_shader(
-        h: Handle,
-        left: u32,
-        right: u32,
-        output: *const i32,
-        _: *const c_char,
-        _: usize,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the mock builder and four-dimensional output shape are live.
-        unsafe { record(h, Event::ShapedShader(left, right, *output.cast::<Shape>())) }
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        let mut tensor = unsafe { get(h, left) };
+        tensor.bhwc[3] = unsafe { get(h, right) }.bhwc[3];
+        unsafe { record(h, out, tensor, Event::BatchedMatMul(left, right)) }
     }
 
     unsafe extern "C" fn named_shader(
         h: Handle,
-        inputs: *const ShaderInput,
-        count: usize,
-        output: *const i32,
-        _: u32,
-        _: *const i32,
-        _: *const c_char,
-        _: usize,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the mock receives the caller's live descriptor array and C strings.
-        let named = unsafe { std::slice::from_raw_parts(inputs, count) }
-            .iter()
-            .map(|input| {
-                (
-                    input.id,
-                    unsafe { CStr::from_ptr(input.name) }.to_bytes().to_vec(),
+        shader: *const ffi::NxrtDriftShaderV1,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: the mock receives initialized descriptors, outputs, and C string names.
+        let shader = unsafe { &*shader };
+        let named: Vec<_> =
+            unsafe { std::slice::from_raw_parts(shader.inputs, shader.input_count) }
+                .iter()
+                .map(|input| {
+                    (
+                        input.value,
+                        unsafe { CStr::from_ptr(input.name) }.to_bytes().to_vec(),
+                    )
+                })
+                .collect();
+        for (i, output) in
+            unsafe { std::slice::from_raw_parts(shader.outputs, shader.output_count) }
+                .iter()
+                .enumerate()
+        {
+            unsafe {
+                record(
+                    h,
+                    out.add(i),
+                    output.tensor,
+                    Event::NamedShader(named.clone(), output.tensor.bhwc),
                 )
-            })
-            .collect();
-        // SAFETY: output points to four initialized dimensions.
-        unsafe { record(h, Event::NamedShader(named, *output.cast::<Shape>())) }
+            };
+        }
+        0
     }
 
     unsafe extern "C" fn unary_primitive(
         h: Handle,
         op: u32,
         input: u32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: the mock builder handle is still live.
-        unsafe { record(h, Event::Unary(op, input)) }
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        unsafe { record(h, out, get(h, input), Event::Unary(op, input)) }
     }
 
     unsafe extern "C" fn strided_slice(
@@ -2229,21 +2342,27 @@ MAIN_FUNCTION($0) {
         starts: *const i32,
         ends: *const i32,
         steps: *const i32,
-        output: *const i32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: each live descriptor covers four initialized dimensions.
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: each live descriptor has four initialized axis coordinates.
+        let (starts, ends, steps) = unsafe {
+            (
+                *starts.cast::<Shape>(),
+                *ends.cast::<Shape>(),
+                *steps.cast::<Shape>(),
+            )
+        };
+        let mut tensor = unsafe { get(h, input) };
+        tensor.bhwc = std::array::from_fn(|axis| {
+            ((ends[axis] - starts[axis]).abs() - 1) / steps[axis].abs() + 1
+        });
         unsafe {
             record(
                 h,
-                Event::Slice(
-                    input,
-                    *starts.cast(),
-                    *ends.cast(),
-                    *steps.cast(),
-                    *output.cast(),
-                ),
+                out,
+                tensor,
+                Event::Slice(input, starts, ends, steps, tensor.bhwc),
             )
         }
     }
@@ -2254,47 +2373,51 @@ MAIN_FUNCTION($0) {
         before: *const i32,
         after: *const i32,
         reflect: u32,
-        value: f32,
-        _: *mut c_char,
-        _: usize,
-    ) -> u32 {
-        // SAFETY: each live descriptor covers four initialized dimensions.
+        value: u32,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> ffi::NxrtDriftStatus {
+        // SAFETY: each live pad descriptor covers four initialized dimensions.
+        let (before, after) = unsafe { (*before.cast::<Shape>(), *after.cast::<Shape>()) };
+        let mut tensor = unsafe { get(h, input) };
+        for axis in 0..4 {
+            tensor.bhwc[axis] += before[axis] + after[axis];
+        }
         unsafe {
             record(
                 h,
-                Event::Padding(input, *before.cast(), *after.cast(), reflect, value),
+                out,
+                tensor,
+                Event::Padding(input, before, after, reflect, f32::from_bits(value)),
             )
         }
     }
 
     fn mock_api() -> Api {
+        // SAFETY: the generated table contains only optional function pointers.
+        let mut table: ffi::NxrtDriftApiV2 = unsafe { std::mem::zeroed() };
+        table.open_device = Some(open_device);
+        table.release_device = Some(release_device);
+        table.create_builder = Some(create);
+        table.release_builder = Some(release);
+        table.input = Some(input);
+        table.constant = Some(constant);
+        table.reshape = Some(reshape);
+        table.transpose = Some(transpose);
+        table.tile = Some(tile);
+        table.binary = Some(elementwise);
+        table.cast_words = Some(cast_words);
+        table.fully_connected = Some(fully_connected);
+        table.matmul = Some(batched_matmul);
+        table.shader = Some(named_shader);
+        table.unary = Some(unary_primitive);
+        table.slice = Some(strided_slice);
+        table.pad = Some(padding);
+        table.value_desc = Some(describe);
+        table.compile = Some(compile);
         Api {
-            add_subgroup_shader: None,
-            add_multi_output_shader: None,
-            cast_float16_words: None,
-            create,
-            release,
-            input,
-            constant,
-            tile,
-            reshape,
-            transpose,
-            elementwise,
-            add_gpu_operation: shader,
-            finalize,
-            concat: concat_mock,
-            softmax: unary,
-            reduce,
-            rms_normalization: rms,
-            input_i32,
-            cast_i64_words_to_f32: cast_words,
-            batched_matmul,
-            fully_connected,
-            add_shaped_gpu_operation: shaped_shader,
-            add_shader: named_shader,
-            unary: unary_primitive,
-            strided_slice,
-            padding,
+            primitive: drift::Api::from_test_table(table),
+            subgroup: false,
         }
     }
 
@@ -2346,20 +2469,11 @@ MAIN_FUNCTION($0) {
                     Event::Reshape(0, [1, 1, 2, 3]),
                     Event::Transpose(2, [0, 3, 1, 2]),
                     Event::Tile(3, [2, 3, 1, 2]),
-                    Event::Elementwise(3, 4, 1),
+                    Event::Elementwise(ffi::NXRT_DRIFT_FFI_SUB, 4, 1),
                     Event::Outputs(vec![
-                        Value {
-                            id: 5,
-                            shape: [2, 3, 1, 2]
-                        },
-                        Value {
-                            id: 3,
-                            shape: [1, 3, 1, 2]
-                        },
-                        Value {
-                            id: 5,
-                            shape: [2, 3, 1, 2]
-                        },
+                        (5, [2, 3, 1, 2]),
+                        (3, [1, 3, 1, 2]),
+                        (5, [2, 3, 1, 2]),
                     ]),
                 ]
             )
@@ -2410,10 +2524,7 @@ MAIN_FUNCTION($0) {
                     Event::CastWords(0),
                     Event::Reshape(1, [1, 1, 1, 2]),
                     Event::FullyConnected(2, 3, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
-                    Event::Outputs(vec![Value {
-                        id: 3,
-                        shape: [1, 1, 1, 3]
-                    }]),
+                    Event::Outputs(vec![(3, [1, 1, 1, 3])]),
                 ]
             )
         });
@@ -2440,7 +2551,7 @@ MAIN_FUNCTION($0) {
             unsafe { commands.compile(&api, &inputs, &[None, None], &program, &plan, &[2]) }
                 .unwrap();
             let matrix_call = if rows == 4 {
-                Event::ShapedShader(0, 1, output)
+                Event::NamedShader(vec![(0, b"left".to_vec()), (1, b"right".to_vec())], output)
             } else {
                 Event::BatchedMatMul(0, 1)
             };
@@ -2451,10 +2562,7 @@ MAIN_FUNCTION($0) {
                         Event::Input(left),
                         Event::Input(right),
                         matrix_call,
-                        Event::Outputs(vec![Value {
-                            id: 2,
-                            shape: output
-                        }]),
+                        Event::Outputs(vec![(2, output)]),
                     ]
                 )
             });
@@ -2487,17 +2595,14 @@ MAIN_FUNCTION($0) {
                 .collect(),
             output,
         ));
-        expected.push(Event::Outputs(vec![Value {
-            id: 4,
-            shape: output,
-        }]));
+        expected.push(Event::Outputs(vec![(4, output)]));
         EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
     }
 
     #[test]
     fn rust_composes_constant_pad_reverse_slice_and_unary() {
         let inputs = [RegionInput::float([1, 1, 2, 3]), RegionInput::float([1; 4])];
-        let constant = 3.25;
+        let constant = 0.0;
         let output = [1, 1, 2, 3];
         let program = [
             instruction(52, 0, 1, [1, 1, 2, 5], [0, 0, 0, 1, 0, 0, 0, 1]),
@@ -2527,16 +2632,50 @@ MAIN_FUNCTION($0) {
                     Event::Constant([1; 4]),
                     Event::Padding(0, [0, 0, 0, 1], [0, 0, 0, 1], 0, constant),
                     Event::Transpose(2, [0, 1, 3, 2]),
-                    Event::Slice(3, [0, 0, 4, 0], [1, 1, 4, 2], [1, 1, -2, 1], [1, 1, 3, 2]),
+                    Event::Slice(3, [0, 0, 4, 0], [1, 1, -1, 2], [1, 1, -2, 1], [1, 1, 3, 2]),
                     Event::Transpose(4, [0, 1, 3, 2]),
                     Event::Unary(2, 5),
-                    Event::Outputs(vec![Value {
-                        id: 6,
-                        shape: output
-                    }]),
+                    Event::Outputs(vec![(6, output)]),
                 ]
             )
         });
+    }
+
+    #[test]
+    fn nonzero_constant_pad_uses_a_typed_shader() {
+        let api = mock_api();
+        let mut builder = Builder::new(&api).unwrap();
+        let input = builder.float_input([1, 1, 1, 3]).unwrap();
+        let output_shape = [1, 1, 1, 5];
+        let instruction = instruction(52, 0, 1, output_shape, [0, 0, 0, 1, 0, 0, 0, 1]);
+        let output = builder
+            .pad(input, layout::PadMode::Constant, &instruction, Some(-0.0))
+            .unwrap();
+        builder.finish(&[output]).unwrap();
+        EVENTS.with(|events| {
+            assert_eq!(
+                *events.borrow(),
+                [
+                    Event::Input([1, 1, 1, 3]),
+                    Event::NamedShader(vec![(0, b"src".to_vec())], output_shape),
+                    Event::Outputs(vec![(1, output_shape)]),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn compile_rejects_a_mismatched_native_port_descriptor() {
+        let api = mock_api();
+        let mut builder = Builder::new(&api).unwrap();
+        let input = builder.word_input([1, 1, 1, 4]).unwrap();
+        let incorrect = Value {
+            scalar: ffi::NXRT_DRIFT_FFI_F32,
+            ..input
+        };
+        let error = builder.finish(&[incorrect]).unwrap_err();
+        assert!(error.to_string().contains("output 0 has shape"));
+        EVENTS.with(|events| assert_eq!(*events.borrow(), [Event::InputWords([1, 1, 1, 4])]));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 #include "drift_ffi_internal.h"
 
-extern "C" const NxrtDriftApiV1 *nxrt_drift_api_v1() {
+extern "C" const NxrtDriftApiV2 *nxrt_drift_api_v2() {
   using namespace nxrt_drift_ffi;
-  static constexpr NxrtDriftApiV1 api{
+  static constexpr NxrtDriftApiV2 api{
       .backend_name = nxrt_drift_backend_name,
       .open_device = OpenDevice,
       .release_device = ReleaseDevice,
@@ -28,6 +28,10 @@ extern "C" const NxrtDriftApiV1 *nxrt_drift_api_v1() {
       .reduce = Reduce,
       .softmax = Softmax,
       .matmul = Matmul,
+      .rms_normalization = RmsNormalization,
+      .fully_connected = FullyConnected,
+      .cast_words = CastWords,
+      .value_desc = ValueDesc,
       .shader = Shader,
       .compile = Compile,
       .release_executable = ReleaseExecutable,

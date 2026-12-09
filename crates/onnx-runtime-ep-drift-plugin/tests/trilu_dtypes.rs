@@ -128,12 +128,11 @@ fn trilu_preserves_fixed_width_bits_and_runtime_diagonals() -> anyhow::Result<()
 }
 
 #[test]
-#[ignore = "requires a new Drift plugin and a backend with the previous builder ABI"]
-fn rejects_stale_builder_backend() -> anyhow::Result<()> {
-    let backend = PathBuf::from(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
-            .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the old Drift backend")?,
-    );
+#[ignore = "requires a v2 Drift plugin and a native backend from before the v2 primitive table"]
+fn rejects_stale_primitive_backend() -> anyhow::Result<()> {
+    let backend = PathBuf::from(std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").context(
+        "set NXRT_ML_DRIFT_BACKEND_LIBRARY to a native Drift backend without nxrt_drift_api_v2",
+    )?);
     let error = match InferenceSession::builder()
         .model_graph(
             trilu_graph(&[2, 2], DataType::Float32, true),
@@ -143,11 +142,13 @@ fn rejects_stale_builder_backend() -> anyhow::Result<()> {
         .build()
     {
         Err(error) => format!("{error:#}"),
-        Ok(_) => anyhow::bail!("the plugin unexpectedly accepted a stale builder backend"),
+        Ok(_) => anyhow::bail!(
+            "the plugin unexpectedly accepted a backend without the v2 primitive table"
+        ),
     };
     anyhow::ensure!(
         error.contains(&backend.display().to_string())
-            && error.contains("nxrt_drift_builder_api_v8")
+            && error.contains("nxrt_drift_api_v2")
             && error.contains("rebuild"),
         "stale backend error must name the library and explain how to rebuild it: {error}"
     );
