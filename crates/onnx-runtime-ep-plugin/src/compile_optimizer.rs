@@ -144,7 +144,7 @@ pub(crate) fn rewritten_whole_graph_claim(
     }))
 }
 
-/// Admit explicitly closed, single-output replacements before ordinary
+/// Admit explicitly closed replacements before ordinary
 /// partitioning. Unsupported source operators then stay inside their proved
 /// replacement instead of splitting the region at a capability boundary.
 pub(crate) fn rewritten_region_claims(
@@ -173,9 +173,19 @@ pub(crate) fn rewritten_region_claims(
     for proposal in proposals {
         let node = proposal.replacement;
         let region: HashSet<_> = proposal.source_nodes.iter().copied().collect();
-        let [Some(output)] = node.outputs.as_slice() else {
+        let outputs: Vec<_> = node.output_values().collect();
+        if outputs.is_empty()
+            || outputs.len() != node.outputs.len()
+            || outputs.iter().copied().collect::<HashSet<_>>().len() != outputs.len()
+            || outputs.iter().any(|&id| {
+                original
+                    .try_value(id)
+                    .and_then(|value| value.producer)
+                    .is_none_or(|id| !region.contains(&id))
+            })
+        {
             continue;
-        };
+        }
         let Some(version) = node.version.and_then(|raw| u64::try_from(raw).ok()) else {
             continue;
         };
@@ -188,7 +198,7 @@ pub(crate) fn rewritten_region_claims(
             .filter(|id| region.contains(id))
             .collect();
         if members.len() != region.len()
-            || matcher.first_escaping_use(&members, &[*output]).is_some()
+            || matcher.first_escaping_use(&members, &outputs).is_some()
             || members.iter().any(|&id| {
                 let source = original.node(id);
                 excludes_source(source, original, entries, exclusions)
@@ -209,7 +219,6 @@ pub(crate) fn rewritten_region_claims(
                 }
             }
         }
-        let outputs = vec![*output];
         if node.input_values().any(|id| !inputs.contains(&id))
             || inputs.iter().any(|&id| {
                 !node.input_values().any(|operand| operand == id)

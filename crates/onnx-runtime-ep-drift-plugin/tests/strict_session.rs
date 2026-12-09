@@ -764,6 +764,58 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             vec![Some(input), Some(rhs)],
             vec![output],
         ));
+        let second = if dtype == DataType::Uint8 {
+            let width = n - 2;
+            let length = width * k / 32 * 34;
+            let bank = &bytes[bytes.len() - length..];
+            let weight = graph.create_named_value("second", dtype, static_shape([length]));
+            if source == Source::Inline {
+                graph.initializers.insert(
+                    weight,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        dtype,
+                        vec![length],
+                        bank.to_vec(),
+                    ))),
+                );
+            } else {
+                graph.add_input(weight);
+            }
+            let decoded = graph.create_value(DataType::Float32, static_shape([width, k]));
+            let rhs = graph.create_value(DataType::Float32, static_shape([k, width]));
+            let result =
+                graph.create_named_value("z", DataType::Float32, vec![rows, Dim::Static(width)]);
+            graph.add_output(result);
+            let mut decode = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(weight)],
+                vec![decoded],
+            );
+            decode
+                .attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            decode.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![width as i64, k as i64]),
+            );
+            graph.insert_node(decode);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Transpose",
+                vec![Some(decoded)],
+                vec![rhs],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(input), Some(rhs)],
+                vec![result],
+            ));
+            Some(Tensor::from_raw(dtype, vec![length], bank)?)
+        } else {
+            None
+        };
         if dtype != DataType::Uint8 {
             let matmul = graph
                 .nodes
@@ -795,27 +847,57 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             .execution_provider(provider.clone())
             .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
             .build()?;
+        if second.is_some() {
+            assert_eq!(
+                session.graph().nodes.len(),
+                1,
+                "siblings must share a plugin partition"
+            );
+            let node = session
+                .graph()
+                .nodes
+                .values()
+                .next()
+                .context("missing plugin node")?;
+            let source = onnx_runtime_session::plugin_shape_graph(node)
+                .context("missing plugin source graph")?;
+            assert_eq!(source.nodes.len(), 6);
+        }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
         for rows in [1, 1, 19, 2, 2] {
             let values = (0..rows * k)
                 .map(|index| (index % 23) as f32 / 16.0 - 0.5)
                 .collect::<Vec<_>>();
             let x = Tensor::from_f32(&[rows, k], &values)?;
-            let inputs = [("x", &x), ("weights", &weights)];
-            let bindings = &inputs[..if source == Source::Runtime { 2 } else { 1 }];
-            let expected = reference.run(bindings)?[0].to_vec_f32();
+            let mut inputs = vec![("x", &x)];
+            if source == Source::Runtime {
+                inputs.push(("weights", &weights));
+                if let Some(second) = &second {
+                    inputs.push(("second", second));
+                }
+            }
+            let expected = reference.run(&inputs)?;
             let before = unsafe { runs() };
-            let actual = session.run(bindings)?[0].to_vec_f32();
-            anyhow::ensure!(
-                unsafe { runs() } == before + 1,
+            let actual = session.run(&inputs)?;
+            assert_eq!(
+                unsafe { runs() },
+                before + expected.len(),
                 "packed rewrite did not execute"
             );
-            assert_eq!(actual.len(), rows * n);
-            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-                anyhow::ensure!(
-                    (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                    "{dtype:?} rows={rows} output[{index}], expected {expected}, got {actual}"
-                );
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.shape, expected.shape);
+                for (index, (actual, expected)) in actual
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(expected.to_vec_f32())
+                    .enumerate()
+                {
+                    anyhow::ensure!(
+                        (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
+                        "{dtype:?} rows={rows} output[{index}], expected {expected}, got {actual}"
+                    );
+                }
             }
         }
     }

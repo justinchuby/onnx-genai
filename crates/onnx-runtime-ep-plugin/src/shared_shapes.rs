@@ -213,6 +213,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                     | onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP
                     | onnx_runtime_ir::packed_matmul::OP
                     | onnx_runtime_ir::packed_matmul::HALF_OP
+                    | onnx_runtime_ir::packed_matmul::PARALLEL_OP
                     | onnx_runtime_ir::routed_moe::OP
                     | onnx_runtime_ir::routed_moe::softmax_first::OP
             ))

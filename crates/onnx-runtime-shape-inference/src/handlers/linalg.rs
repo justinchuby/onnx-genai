@@ -120,6 +120,40 @@ fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
     quantized_matmul(ctx)
 }
 
+fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail: detail.into(),
+    };
+    let (depth, widths) =
+        onnx_runtime_ir::packed_matmul::parallel_metadata(ctx.node).map_err(invalid)?;
+    let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
+        return Ok(());
+    };
+    let Some(last) = shape.last() else {
+        return Err(invalid("activation requires a final K axis"));
+    };
+    if last.as_const().is_some_and(|k| k != depth as i64)
+        || ctx
+            .input_dtype(0)
+            .is_some_and(|dtype| dtype != DataType::Float32)
+    {
+        return Err(invalid("activation must be FP32 with the declared depth"));
+    }
+    let axis = shape.len() - 1;
+    for (index, width) in widths.into_iter().enumerate() {
+        if ctx
+            .input_dtype(index + 1)
+            .is_some_and(|dtype| dtype != DataType::Uint8)
+        {
+            return Err(invalid("packed weight banks must be UINT8"));
+        }
+        shape[axis] = DimExpr::constant(width as i64);
+        ctx.set_output(index, DataType::Float32, shape.clone());
+    }
+    Ok(())
+}
+
 fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail: String| ShapeInferError::Invalid {
         op: ctx.node.op_type.clone(),
@@ -927,6 +961,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         onnx_runtime_ir::packed_matmul::OP,
         1,
         packed_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        onnx_runtime_ir::packed_matmul::PARALLEL_OP,
+        1,
+        parallel_packed_matmul,
     );
     reg.register(
         "pkg.nxrt._private",
