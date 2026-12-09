@@ -12156,6 +12156,24 @@ fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
                 "Einsum {equation} {input_shapes:?}: got {actual}, expected {expected}"
             );
         }
+        if equation == "ii->i" {
+            let expected_bits = [0x8000_0000, 0x7fc0_0123, 0x0000_0001];
+            let mut data = [0.0; 9];
+            for (index, bits) in expected_bits.into_iter().enumerate() {
+                data[index * 4] = f32::from_bits(bits);
+            }
+            let input = Tensor::from_f32(&[3, 3], &data)?;
+            let output = drift.run(&[(names[0].as_str(), &input)])?;
+            let actual_bits = output[0]
+                .to_vec_f32()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual_bits, expected_bits,
+                "Einsum diagonal must preserve FP32 bits"
+            );
+        }
     }
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 22);

@@ -213,7 +213,6 @@ struct Backend {
     compile_random: random::Compile,
     compile_loss: loss::Compile,
     compile_sampler: sampler::Compile,
-    compile_einsum: einsum::Compile,
     compile_recurrent: recurrent::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
@@ -373,9 +372,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_sampler: *library
                     .get(b"nxrt_drift_compile_sampler")
-                    .map_err(symbol_error)?,
-                compile_einsum: *library
-                    .get(b"nxrt_drift_compile_einsum")
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")

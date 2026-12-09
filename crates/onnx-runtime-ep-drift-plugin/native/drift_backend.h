@@ -336,33 +336,6 @@ nxrt_drift_compile_recurrent(const NxrtDriftRecurrent *plan, char *error,
 
 // Maps a dense target to the source using element strides, including stride
 // zero for broadcast and combined strides for repeated labels.
-typedef struct NxrtDriftEinsumMap {
-  const int32_t *dimensions;
-  const int32_t *strides;
-  size_t rank;
-} NxrtDriftEinsumMap;
-
-typedef struct NxrtDriftEinsumGemm {
-  int32_t batch, rows, inner, columns;
-  NxrtDriftEinsumMap left, right, output;
-} NxrtDriftEinsumGemm;
-
-typedef struct NxrtDriftEinsum {
-  const int32_t *elements;
-  size_t operand_count;
-  const int32_t *dimensions;
-  size_t rank;
-  size_t output_rank;
-  const int32_t *strides;
-  int32_t output_elements;
-  int32_t reduction_elements;
-  const NxrtDriftEinsumGemm *gemm;
-} NxrtDriftEinsum;
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_einsum(const NxrtDriftEinsum *plan, char *error,
-                         size_t error_size);
-
 // Stable unary storage: 0 = FP32, 1 = packed FP16, 2 = packed BF16.
 typedef struct NxrtDriftNormalization {
   int32_t input[4];

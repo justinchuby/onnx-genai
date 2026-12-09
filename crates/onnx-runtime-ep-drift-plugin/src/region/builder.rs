@@ -245,7 +245,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn concat(&mut self, inputs: &[Value], output: Shape, axis: usize) -> Result<Value> {
+    pub(crate) fn concat(&mut self, inputs: &[Value], output: Shape, axis: usize) -> Result<Value> {
         let ids: Vec<u32> = inputs.iter().map(|value| value.id).collect();
         let concat = entry(self.api.table().concat, "concat")?;
         let scalar = inputs
