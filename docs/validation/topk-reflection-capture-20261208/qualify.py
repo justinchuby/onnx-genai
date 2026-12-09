@@ -4,7 +4,7 @@ source=Path("/private/tmp/nxrt-index-proof-mlx-source-20261208")
 fusion=source/"rust/src/ops/packed/fusion.rs"
 candidate=fusion.read_bytes()
 baseline=Path("/private/tmp/nxrt-qwen4-regional-mlx-source/rust/src/ops/packed/fusion.rs").read_bytes()
-out=Path("/tmp/nxrt-index-proof-qualified-20261208");out.mkdir(exist_ok=False)
+out=Path("/tmp/nxrt-index-proof-qualified-v2-20261208");out.mkdir(exist_ok=False)
 sha=lambda path:hashlib.sha256(Path(path).read_bytes()).hexdigest()
 receipt={"arms":{},"ir_source_sha256":sha("/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ir/src/index_provenance.rs")}
 command=["cargo","+1.100.1","build","--release","--offline","--message-format=json", "--config",'patch.crates-io.onnx-runtime-ir.path="/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ir"']

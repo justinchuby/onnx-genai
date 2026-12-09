@@ -101,7 +101,8 @@ impl TopKIndexProof {
                     let constant_value = graph
                         .try_value(constant)
                         .ok_or("index reflection constant is missing")?;
-                    if graph.inputs.contains(&constant) || constant_value.producer.is_some() {
+                    if !graph.is_constant_initializer(constant) || constant_value.producer.is_some()
+                    {
                         return Err("index reflection constant is overridable");
                     }
                     let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&constant) else {
@@ -305,6 +306,11 @@ mod tests {
         assert!(recognize(&boundary, out, &region).is_err());
         let mut overridden = graph.clone();
         overridden.add_input(constant);
+        assert!(recognize(&overridden, out, &region).is_err());
+        let mut legacy_constant = overridden.clone();
+        legacy_constant.ir_version = Some(3);
+        assert!(recognize(&legacy_constant, out, &region).is_ok());
+        overridden.ir_version = Some(11);
         assert!(recognize(&overridden, out, &region).is_err());
         let indices = graph.node(region[0]).outputs[1].unwrap();
         let mut boundary = graph.clone();

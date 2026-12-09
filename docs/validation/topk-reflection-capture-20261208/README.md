@@ -7,9 +7,12 @@ index output followed by integer views and immutable scalar reflections
 `C - index`. Each reflection requires C = the **live** bank extent - 1.
 Non-selection score dimensions bound each expert's occurrences, including after
 flattening. The consumer retains the actual score binding and validates live
-geometry. Views, TopK and reflections must execute in the same compiled region;
+geometry. Views, TopK and reflections must execute in the same owning EP compile scope;
+initializer constness follows the existing ONNX IR mutability classification;
 overridable constants, unknown transformations and changed programs cannot reuse
-the proof. This is metadata analysis and does not read live routing values.
+the proof. Private internal captures remain subordinate to that plan and its
+original bindings; they are not arbitrary-index entry points. This is metadata
+analysis and does not read live routing values.
 
 The isolated MLX consumer replaces its private matcher and extent arithmetic
 with this shared rule. One cold metadata adapter is built per compile scope;
