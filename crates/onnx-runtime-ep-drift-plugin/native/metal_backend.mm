@@ -263,10 +263,8 @@ SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
           target, packed_count * sizeof(uint32_t)};
 }
 
-// For flat, four-channel-aligned buffers the logical and Metal layouts
-// coincide. The previous Run has completed, so CPU writes to the graph's
-// shared input buffer are visible at the next submission.
-auto FlatSharedInput(ml_drift::metal::MetalSpatialTensor &tensor,
+// Flat, four-channel-aligned buffers have the same logical and Metal layout.
+auto FlatSharedBuffer(ml_drift::metal::MetalSpatialTensor &tensor,
                      const TensorPort &port, size_t bytes)
     -> std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter> {
   const auto descriptor = tensor.GetDescriptor();
@@ -278,7 +276,7 @@ auto FlatSharedInput(ml_drift::metal::MetalSpatialTensor &tensor,
     return std::nullopt;
   }
   ml_drift::metal::GPUResourcesWithValue resources;
-  Check("Resolve ML Drift flat input buffer",
+  Check("Resolve ML Drift flat shared buffer",
         tensor.GetGPUResources(&descriptor, &resources));
   if (resources.buffers.size() != 1) return std::nullopt;
   const auto &target = resources.buffers.front().second;
@@ -608,6 +606,8 @@ public:
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
+      std::vector<std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter>>
+          flat_outputs(output_ids.size());
       ScopedInputBinding binding{inference_, bindings_valid_};
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
@@ -625,7 +625,10 @@ public:
             size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
         auto *tensor = inference_.GetTensor(output_ids[i]);
         if (bytes >= kMinStagedBytes && tensor &&
+            tensor->GetDataType() == output_ports[i].dtype &&
             tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer) {
+          flat_outputs[i] = FlatSharedBuffer(*tensor, output_ports[i], bytes);
+          if (flat_outputs[i]) continue;
           auto &staging = output_staging_[i];
           EnsureStaging(bytes, staging);
           if (staging) {
@@ -676,7 +679,7 @@ public:
             tensor->GetDescriptor().GetBHWCShape() == port.shape &&
             (port.dtype == ml_drift::DataType::kFloat32 ||
              port.dtype == ml_drift::DataType::kInt32)) {
-          if (auto target = FlatSharedInput(*tensor, port, bytes)) {
+          if (auto target = FlatSharedBuffer(*tensor, port, bytes)) {
             auto *storage = static_cast<uint8_t *>(target->handle.contents) +
                             target->offset;
             if (storage == inputs[i])
@@ -791,6 +794,13 @@ public:
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (has_shared_output[i])
           continue;
+        if (const auto &flat = flat_outputs[i]) {
+          const auto *source = static_cast<const uint8_t *>(flat->handle.contents) + flat->offset;
+          const size_t bytes =
+              size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
+          std::memcpy(outputs[i], source, bytes);
+          continue;
+        }
         if (has_staged_output[i]) {
           const auto &staging = output_staging_[i];
           std::memcpy(outputs[i], staging->Data(), staging->buffer.length);
@@ -827,7 +837,7 @@ private:
                         ml_drift::metal::MetalSpatialTensor &idle,
                         const TensorPort &port, size_t bytes)
       -> ml_drift::metal::GPUResourcesWithValue::BufferParameter {
-    if (auto target = FlatSharedInput(idle, port, bytes)) return *target;
+    if (auto target = FlatSharedBuffer(idle, port, bytes)) return *target;
     id<MTLBuffer> buffer = [device_->device newBufferWithLength:bytes
                                                 options:MTLResourceStorageModeShared];
     if (!buffer || !buffer.contents)
@@ -837,7 +847,7 @@ private:
           ml_drift::metal::CreateTensorSharedBuffer(buffer, descriptor, &idle));
     bindings_valid_ = false;
     Check("Bind owned ML Drift Metal input", inference_.SetTensor(input_id, &idle));
-    auto target = FlatSharedInput(idle, port, bytes);
+    auto target = FlatSharedBuffer(idle, port, bytes);
     if (!target)
       throw std::runtime_error("Owned ML Drift Metal input disagrees with its flat buffer port");
     bindings_valid_ = true;
