@@ -20,6 +20,8 @@ use super::{
 
 const WEIGHT_TILE_BYTES: usize = 32 << 20;
 const ROW_TILE: usize = 16;
+const BLOCKS_PER_PARTIAL: usize = 8;
+const MAX_PARTIALS: usize = 32;
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -145,6 +147,7 @@ impl Kernel for PackedMatMul {
         let (block, bytes) = self.metadata.format().block();
         let row_bytes = k / block * bytes;
         let column_tile = WEIGHT_TILE_BYTES / row_bytes;
+        let partials = (k / block).div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
         let mut compiled = self
             .compiled
             .lock()
@@ -176,7 +179,8 @@ impl Kernel for PackedMatMul {
                             [1, 1, row_count as i32, k as i32],
                             [1, 1, 1, weights.len().div_ceil(4) as i32],
                             [1, 1, row_count as i32, columns as i32],
-                            &shader(columns, k, row_bytes),
+                            partials as i32,
+                            &shader(columns, k / block, bytes, row_bytes, partials),
                         )?;
                         &slot
                             .insert(CompiledTile {
@@ -239,36 +243,59 @@ impl Kernel for PackedMatMul {
     }
 }
 
-fn shader(columns: usize, k: usize, row_bytes: usize) -> String {
+fn shader(
+    columns: usize,
+    blocks: usize,
+    block_bytes: usize,
+    row_bytes: usize,
+    partials: usize,
+) -> String {
     let delta = packed_shader::read_half("delta", 0);
-    let code = packed_shader::read_byte("base + 2 + j + component");
+    let blocks_per_partial = blocks.div_ceil(partials);
     format!(
         r#"
 MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<0>();
+  int part = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
-  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  if (row >= args.output.Width() || part >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int first_block = part * {blocks_per_partial};
+  int last_block = min(first_block + {blocks_per_partial}, {blocks});
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
     if (column >= {columns}) continue;
     float total = 0.0f;
-    for (int block = 0; block < {k} / 32; ++block) {{
-      int base = column * {row_bytes} + block * 34;
+    for (int block = first_block; block < last_block; ++block) {{
+      int base = column * {row_bytes} + block * {block_bytes};
       {delta}
       float dot = 0.0f;
-      for (int j = 0; j < 32; j += 4) {{
-        float4 x = args.x.Read(row, 0, block * 8 + j / 4);
-        for (int component = 0; component < 4; ++component) {{
-          uint code = {code};
-          dot += x[component] * ucl::Convert<float>(ucl::Convert<int>(code ^ 128u) - 128);
+      for (int word = 0; word < 8; ++word) {{
+        int byte = base + 2 + 4 * word;
+        int i = byte / 4;
+        uint digits = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, i / 4)[i % 4]);
+        // A Q8_0 block's scale is two bytes and its data is either word-aligned
+        // or starts at the upper halfword. Gather all four digits together.
+        if (byte % 4 != 0) {{
+          int next = i + 1;
+          uint upper = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, next / 4)[next % 4]);
+          digits = (digits >> 16u) | (upper << 16u);
         }}
+        float4 x = args.x.Read(row, 0, block * 8 + word);
+        float4 q;
+        q.x = ucl::Convert<float>(ucl::Convert<int>((digits & 255u) ^ 128u) - 128);
+        q.y = ucl::Convert<float>(ucl::Convert<int>(((digits >> 8u) & 255u) ^ 128u) - 128);
+        q.z = ucl::Convert<float>(ucl::Convert<int>(((digits >> 16u) & 255u) ^ 128u) - 128);
+        q.w = ucl::Convert<float>(ucl::Convert<int>((digits >> 24u) ^ 128u) - 128);
+        float4 product = x * q;
+        dot += product.x + product.y + product.z + product.w;
       }}
       total += delta * dot;
     }}
     result[lane] = total;
   }}
-  args.output.Write(result, row, 0, slice);
+  args.output.Write(result, row, part, slice);
 }}
 "#
     )
