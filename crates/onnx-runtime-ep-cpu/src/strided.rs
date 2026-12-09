@@ -414,7 +414,7 @@ mod host_geometry_tests {
     #[test]
     fn readonly_host_origin_shares_unaligned_reversed_storage_with_scoped_readers() {
         let values = [3.5f32, -2., 7.];
-        let mut bytes = vec![0u8; 13];
+        let mut bytes = [0u8; 13];
         for (chunk, value) in bytes[1..].chunks_exact_mut(4).zip(values) {
             chunk.copy_from_slice(&value.to_ne_bytes());
         }

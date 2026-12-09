@@ -52,3 +52,13 @@ that actual packed target applications execute. Trace-enabled correctness runs
 are not matched latency comparisons. Multiple target experts still cross
 separate EP boundaries; batched applications and selective device paging remain
 separate work.
+
+
+## Handoff state
+
+Implementation is on `codex/overlap-hybrid-projection`. The
+[handoff status and archived logs](handoff/status.json) record 2,634 passing CPU
+and 663 passing Session tests. Strict Clippy passes after the test-only
+`vec![0u8; 13]` to `[0u8; 13]` cleanup. The full suites preceded that lint-only
+change. The real MLX overlap test and original-model candidate qualification
+have **not** run. No PR has been created or merged for this branch.

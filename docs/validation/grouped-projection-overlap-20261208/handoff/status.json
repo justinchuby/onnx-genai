@@ -1,0 +1,32 @@
+{
+  "implementation_commit": "e929010fbcbf62b2fdac0fe346a0e6d52fb9ca14",
+  "cpu_tests": {
+    "passed": 2634,
+    "failed": 0,
+    "ignored": 26
+  },
+  "session_tests": {
+    "passed": 663,
+    "failed": 0,
+    "ignored": 46
+  },
+  "strict_clippy": "passed after test-only vec-to-array lint fix; full suites above precede that lint-only change",
+  "gpu_overlap_validation": "not yet built or run",
+  "original_model_candidate_validation": "not yet built or run",
+  "pr": "not created",
+  "platform": "Apple M1 Max, 32 GiB, Rust 1.100.1",
+  "files": {
+    "cpu-tests.log.gz": {
+      "sha256": "703b305f8ed5e04f033b86512e71aefe5eb9ee61ed0ad80ee25bdbc7f2658b66",
+      "uncompressed_sha256": "d2507981de699b00614f76dbac5cf9ad0937371cf474760147c360e8d2affdb1"
+    },
+    "session-tests.log.gz": {
+      "sha256": "b74bf4513e15b0e346a055f689c6155c242f6e3cea6b88cb75ff9cb5b2a2f081",
+      "uncompressed_sha256": "9d79d6bbb53fec540d7a598d6a2c799c9742879bb15c6177617fe0d581631e54"
+    },
+    "clippy.log.gz": {
+      "sha256": "16045e18ce9859611836783afceeee75b7c8498f9dc56f01f718595bd36d63e9",
+      "uncompressed_sha256": "f24a9baaee4cbea8193d0c5391ad42234db34f519ebb7ea0a3d2256796453904"
+    }
+  }
+}
