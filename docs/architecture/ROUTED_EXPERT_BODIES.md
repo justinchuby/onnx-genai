@@ -822,3 +822,6 @@ per-token admission. Chosen sizes remain inspectable through each scope's
 capacity. A caller must supply a minimum adequate for its actual workload; this
 is not automatic workload sizing, selective paging, a device OOM recovery rule,
 or a total process/device memory ceiling.
+
+The scoped CPU and actual Metal evidence is in
+[`native-arena-capacity-20261208`](../validation/native-arena-capacity-20261208/README.md).
