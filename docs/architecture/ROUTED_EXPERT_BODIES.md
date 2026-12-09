@@ -77,6 +77,15 @@ steady-state median reduction is smaller than within-baseline variation, with
 A/A controls and all 2,880 numerical checks retained. Full capture is a validated
 capability here, not evidence to change placement policy or a full-model speedup.
 
+The [current-code original-model qualification](../validation/current-mlx-full-model-20261208/README.md)
+uses the merged upstream plugin on the original Qwen4 checkpoint, with a fresh
+current CPU reference. All four complete vocabulary rows match within tolerance,
+with identical argmax IDs, and the trace records 446 packed-region cache hits.
+The three device partitions admit 11,664 source nodes including all 120
+GroupedMatMul nodes; four source nodes remain on CPU. This short teacher-forced
+run validates actual full-model execution and internal capture, not throughput,
+free-running generation, bounded GPU residency or selective paging.
+
 ## Configuration
 
 Configure and initialize the Host CPU provider with the session's resources and

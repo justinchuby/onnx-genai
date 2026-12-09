@@ -1,0 +1,23 @@
+{
+  "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "status": "verified all three original members",
+  "files": [
+    {
+      "path": "/private/tmp/nxrt-qwen4-hybrid-model/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "path": "/private/tmp/nxrt-qwen4-hybrid-model/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "path": "/private/tmp/nxrt-qwen4-hybrid-model/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "reverified_elapsed_s": 19.877739666000707
+}

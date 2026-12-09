@@ -1,0 +1,38 @@
+{
+  "base_commit": "8f1f16263d3decad5141752296865ddc85fcc7cd",
+  "mlx_merge_commit": "d9f87534b1469b86e4ee122eaafeb929cda95c50",
+  "mlx_pull_request": "https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/189",
+  "probe_sha256": "aeb62d384c2872553629a917f09430f81ddb71241a807f3147407737dd499c82",
+  "plugin_sha256": "b247a621aab7b78a6d07920a57016bed604f1402c45d1f1c3f0ac1531102406a",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "host": "Apple M1 Max; 32 GiB; macOS 27.0.1",
+  "scope": "short teacher-forced full-model correctness and structural packed capture; no throughput or residency claim",
+  "source_sha256": {
+    "crates/onnx-genai-engine/examples/native_checkpoint_probe.rs": "2eb1c386b234d545361eb45d51449ebe71a9b78e032fa281b602d410f19d8c4e"
+  },
+  "sha256": {
+    "summary.json": "61029b09a1c41bbae6569bcc6088ec5eca4e3a641c86bbb19c9af74e8001714c",
+    "model.json": "44dea6229173df1d6453e899c6d0abea91149f7873990a35d9845bd7d0595ac2",
+    "probe-build.log.gz": "e8dd3c0ddfe1c6d17e02260192cd6fb93f04f5e55974d62a3c35fcf5a6a013d4",
+    "run.py": "55916b621878870aa11bd1ef03a10ab75025d825eac32c9781da4e09ce1fc64c",
+    "probe-build.json": "28d0e5da5a13d6e3893354c888f1371a2519a540865be3218eaf66188cd0c108",
+    "cohort.tar.gz": "86f81a3f093f5921dfba46cf4f1e78f9435aa24a013362896d9dd1423bc86e1a",
+    "summarize.py": "61b8115d185fac4a52117ad14650d33a29b2fd346bd096a0ebedbe9b00514723",
+    "logits-index.json": "921e521508562612bc6b3e8862638b636dd5954f27c542d839d4e0b9b5050658",
+    "README.md": "e73fa16634c26657704b4f483d773c3988751e92adb52bb7b75a0c0e2c4c7cad",
+    "darwin_usage.py": "a9f533c0c500e5aea6e14c4a5a7ff8eaa41ac6160698fcfc5ccff337e68dbce2",
+    "probe-build.jsonl.gz": "907397ca07e675998e62fa3d73c721984318f43465b908a13b7b662d78306b4e",
+    "verify.py": "caacca09dd7545a0c2c917662519a6cc51b3ff4bdd7c220c0c812f21c28349df",
+    "historical-cpu-check.json": "7e63b657316724173076eb800f9ad76dfddd27385b6f9fd36f03d9ea9ef2bade",
+    "probe-sha256.txt": "e5c21c4a8dd9ff5fb2e964b21f51e08c05b00eaf5e92aeee18a7b262b9c7a73e",
+    "logits/809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae.f32.gz": "f2b94d9e11d3652a0dd98ccb9af07667f19ff43e0549f02ab5004d7f9e94ae2d",
+    "logits/f172170d6797e4ba7f7a372c12a2b77adaff0bf02875315449b7397d2fdfc914.f32.gz": "3e340ac0cb8b3238e896314650d8bac917f4d9da7a7a09aa28867729b46b2147",
+    "logits/4f6d7b7d18f6b10e98572c18bfabaf8dc43c1c12e66072041175af25377c3e98.f32.gz": "11eebc87d9c3615d35998cc39eee27c0be229f7ae9d74b3e0106de9832ce7b40",
+    "logits/38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa.f32.gz": "22bfded71565f6c9a87215fa6627a64c0c204bd72762e59ff7d5d0dfcbe173a0"
+  },
+  "sdk_sha256": {
+    "libmlx.dylib": "8fc72c11fe0df77bbaf47dd42f1f40482ede7bf99780917eb4245e0cb8f9b2ec",
+    "libmlxc.dylib": "672d1f8f6e1217f652c789381df093445d4dace8fad8763b2487a3a57f04d46f",
+    "mlx.metallib": "c5834d516f78a9b858e1642fdabbd31dc30432a0ed8dc40d947f4981d0813481"
+  }
+}
