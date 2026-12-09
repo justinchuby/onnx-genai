@@ -2,8 +2,8 @@
 use super::projection::slice_last;
 use super::{
     CausalDepthwiseConv, GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, Linear,
-    ProjectionPair, ProjectionPairWeights, ShortConvActivation, ShortConvInputs, compute_dtype,
-    invalid, read_parameter,
+    ProjectionPair, ProjectionPairWeights, RmsNorm, ShortConvActivation, ShortConvInputs,
+    compute_dtype, invalid, read_parameter,
 };
 use crate::{
     Result,
@@ -398,19 +398,23 @@ impl Module for RmsNormGated {
                 "gated RMS needs same-shape configured dtype hidden/gate tensors with final axis matching effective scale",
             ));
         }
-        let x32 = op.cast(&input.hidden, DataType::Float32)?;
-        let square = op.mul(&x32, &x32)?;
-        let mean = op.onnx(
-            "ReduceMean",
-            &[(&square).into(), Input::Ints(&[-1])],
-            &[("keepdims", Attribute::Int(1))],
-        )?;
-        let variance = op.onnx("Add", &[(&mean).into(), Input::F32(self.epsilon)], &[])?;
-        let rms = op.unary("Sqrt", &variance)?;
-        let normalized = op.div(&x32, &rms)?;
-        let normalized = op.cast(&normalized, self.dtype)?;
-        let scale = read_parameter(op, &self.scale, self.dtype)?;
-        let weighted = op.mul(&normalized, &scale)?;
+        let weighted = if self.dtype == DataType::Float32 {
+            RmsNorm::new(self.scale.clone(), self.epsilon, self.dtype)?.forward(op, input.hidden)?
+        } else {
+            let x32 = op.cast(&input.hidden, DataType::Float32)?;
+            let square = op.mul(&x32, &x32)?;
+            let mean = op.onnx(
+                "ReduceMean",
+                &[(&square).into(), Input::Ints(&[-1])],
+                &[("keepdims", Attribute::Int(1))],
+            )?;
+            let variance = op.onnx("Add", &[(&mean).into(), Input::F32(self.epsilon)], &[])?;
+            let rms = op.unary("Sqrt", &variance)?;
+            let normalized = op.div(&x32, &rms)?;
+            let normalized = op.cast(&normalized, self.dtype)?;
+            let scale = read_parameter(op, &self.scale, self.dtype)?;
+            op.mul(&normalized, &scale)?
+        };
         let weighted32 = op.cast(&weighted, DataType::Float32)?;
         let gate = op.cast(&input.gate, DataType::Float32)?;
         let gate = op.unary(
