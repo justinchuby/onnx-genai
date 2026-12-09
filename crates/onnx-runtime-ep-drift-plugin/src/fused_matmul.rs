@@ -224,6 +224,32 @@ impl Plan {
         Ok(plan)
     }
 
+    fn transposed_rhs_decode(&self, spec: &Spec, raw: [&[usize]; 2]) -> Option<i32> {
+        let [batch, rows, inner, _] = self.matrix;
+        if self.storage != 0
+            || rows != 1
+            || inner == 0
+            || spec.alpha != 1.0
+            || spec.transpose != [false, true]
+            || spec.transpose_batch != [false, false]
+        {
+            return None;
+        }
+        let [prefix @ .., _, _] = raw[0] else {
+            return None;
+        };
+        let [rhs_prefix @ .., _, _] = raw[1] else {
+            return None;
+        };
+        if rhs_prefix.len() <= prefix.len() && rhs_prefix.iter().all(|&dim| dim == 1) {
+            Some(1)
+        } else if rhs_prefix == prefix {
+            Some(batch)
+        } else {
+            None
+        }
+    }
+
     fn descriptor(&self) -> Descriptor {
         let [batch, rows, inner, columns] = self.matrix;
         Descriptor {
@@ -303,16 +329,26 @@ impl Kernel for FusedMatMul {
             let graph = if plan.output_elements == 0 {
                 None
             } else {
-                // SAFETY: the descriptor and both maps live through synchronous compilation.
-                let handle = unsafe {
-                    (self.backend.compile_fused_matmul)(
-                        &plan.descriptor(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
+                let api = &self.backend.builder_api;
+                let handle = if api.add_subgroup_shader.is_some()
+                    && let Some(rhs_batch) =
+                        plan.transposed_rhs_decode(&self.spec, [a.shape, b.shape])
+                {
+                    let [batch, _, inner, columns] = plan.matrix;
+                    super::region::builder::transposed_rhs_decode(
+                        api, batch, rhs_batch, inner, columns,
+                    )?
+                } else {
+                    // SAFETY: the descriptor and both maps live through synchronous compilation.
+                    let raw = unsafe {
+                        (self.backend.compile_fused_matmul)(
+                            &plan.descriptor(),
+                            error.as_mut_ptr(),
+                            error.len(),
+                        )
+                    };
+                    NonNull::new(raw).ok_or_else(|| diagnostic("compile FusedMatMul", &error))?
                 };
-                let handle = NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile FusedMatMul", &error))?;
                 Some(DeviceGraph {
                     handle,
                     backend: Arc::clone(&self.backend),

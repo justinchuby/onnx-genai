@@ -52,3 +52,33 @@ MAIN_FUNCTION($0) {
   if (lane == 0) args.output.Write(sum, 0, batch, slice);
 }
 "#;
+
+/// Use a row-major [columns, inner] RHS without materializing its transpose.
+pub(super) const TRANSPOSED_RHS_DECODE: &str = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (batch >= args.output.Height() || slice >= args.output.Slices()) return;
+  int rhs_batch = args.right.Height() == 1 ? 0 : batch;
+  int inner = args.left.Channels();
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int k = lane * 4; k < inner; k += 128) {
+    float4 x = args.left.Read(0, batch, k / 4);
+    for (int out = 0; out < 4; ++out) {
+      int column = 4 * slice + out;
+      if (column >= args.output.Channels()) continue;
+      float4 weight = args.right.Read(column, rhs_batch, k / 4);
+      sum[out] += x.x * weight.x;
+      if (k + 1 < inner) sum[out] += x.y * weight.y;
+      if (k + 2 < inner) sum[out] += x.z * weight.z;
+      if (k + 3 < inner) sum[out] += x.w * weight.w;
+    }
+  }
+  sum.x = ucl::SubGroupReduceAdd(sum.x);
+  sum.y = ucl::SubGroupReduceAdd(sum.y);
+  sum.z = ucl::SubGroupReduceAdd(sum.z);
+  sum.w = ucl::SubGroupReduceAdd(sum.w);
+  if (lane == 0) args.output.Write(sum, 0, batch, slice);
+}
+"#;

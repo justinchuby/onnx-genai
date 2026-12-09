@@ -59,7 +59,7 @@ impl OptimizationPass for PackedMatMulFusion {
     }
 }
 
-fn projection(
+pub(crate) fn projection(
     graph: &Graph,
     source: &Node,
     captured: &std::collections::HashSet<onnx_runtime_ir::ValueId>,

@@ -482,6 +482,30 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void
     builder.finish(&[result])
 }
 
+pub(crate) fn transposed_rhs_decode(
+    api: &Api,
+    batch: i32,
+    rhs_batch: i32,
+    inner: i32,
+    columns: i32,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: both inputs are runtime ports without borrowed constants.
+    let (left, right) = unsafe {
+        (
+            builder.input([1, batch, 1, inner], None)?,
+            builder.input([1, rhs_batch, columns, inner], None)?,
+        )
+    };
+    let result = builder.subgroup_shader(
+        [(c"left", left), (c"right", right)],
+        [1, batch, 1, columns],
+        [32, batch, (columns - 1) / 4 + 1],
+        matmul_shader::TRANSPOSED_RHS_DECODE,
+    )?;
+    builder.finish(&[result])
+}
+
 pub(crate) fn transposed_half_matrix(
     api: &Api,
     activation: Shape,
