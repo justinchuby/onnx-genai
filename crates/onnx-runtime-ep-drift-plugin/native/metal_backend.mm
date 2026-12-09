@@ -261,6 +261,35 @@ SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
           target, packed_count * sizeof(uint32_t)};
 }
 
+// For flat, four-channel-aligned buffers the logical and Metal layouts
+// coincide. The previous Run has completed, so CPU writes to the graph's
+// shared input buffer are visible at the next submission.
+bool UploadFlatSharedInput(ml_drift::metal::MetalSpatialTensor &tensor,
+                           const TensorPort &port, const void *input,
+                           size_t bytes) {
+  const auto descriptor = tensor.GetDescriptor();
+  const auto shape = descriptor.GetBHWDCShape();
+  if (shape.b != 1 || shape.h != 1 || shape.w != 1 || shape.d != 1 ||
+      shape.c <= 0 || shape.c % 4 != 0 ||
+      descriptor.GetBHWCShape() != port.shape ||
+      tensor.GetMemorySizeInBytes() != bytes) {
+    return false;
+  }
+  ml_drift::metal::GPUResourcesWithValue resources;
+  Check("Resolve ML Drift flat input buffer",
+        tensor.GetGPUResources(&descriptor, &resources));
+  if (resources.buffers.size() != 1) return false;
+  const auto &target = resources.buffers.front().second;
+  if (!target.handle || target.handle.storageMode != MTLStorageModeShared ||
+      !target.handle.contents || target.offset > target.handle.length ||
+      bytes > target.handle.length - target.offset) {
+    return false;
+  }
+  std::memcpy(static_cast<uint8_t *>(target.handle.contents) + target.offset,
+              input, bytes);
+  return true;
+}
+
 // The Metal 3 argument buffer layout is the natural C layout of two GPU
 // addresses followed by the existing by-value transfer parameters.
 struct alignas(8) BatchCopyEntry {
@@ -510,6 +539,9 @@ public:
             tensor->GetDescriptor().GetBHWCShape() == port.shape &&
             (port.dtype == ml_drift::DataType::kFloat32 ||
              port.dtype == ml_drift::DataType::kInt32)) {
+          if (UploadFlatSharedInput(*tensor, port, inputs[i], bytes)) {
+            continue;
+          }
           auto &staging = input_staging_[i];
           EnsureStaging(bytes, staging);
           if (staging) {

@@ -461,15 +461,16 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
-    for dtype in [DataType::Uint8, DataType::Float16, DataType::BFloat16] {
+    for (dtype, k, n) in [
+        (DataType::Uint8, 352, 5),
+        (DataType::Float16, 9, 5),
+        (DataType::BFloat16, 9, 5),
+        // Cover the large, densely packed Metal input upload path.
+        (DataType::Float16, 512, 64),
+    ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 29);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
-        let (k, n) = if dtype == DataType::Uint8 {
-            (352, 5)
-        } else {
-            (9, 5)
-        };
         let mut bytes = Vec::new();
         if dtype == DataType::Uint8 {
             for block in 0..n * k / 32 {
@@ -482,7 +483,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             }
         } else {
             for index in 0..n * k {
-                let value = (index as f32 - 20.0) / 32.0;
+                let value = ((index % 127) as f32 - 20.0) / 32.0;
                 let bits = if dtype == DataType::Float16 {
                     if index == 0 {
                         0x8001
