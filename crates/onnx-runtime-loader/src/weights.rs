@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::{Mmap, MmapOptions};
-use onnx_runtime_ir::{DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef};
+use onnx_runtime_ir::{
+    DataType, ExternalMmapRegion, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef,
+};
 
 use crate::proto::onnx::{ModelProto, TensorProto, tensor_proto};
 use crate::{LoaderError, pathsafe::guarded_join};
@@ -69,6 +71,14 @@ struct MappedTensorBytes {
 impl TensorByteStorage for MappedTensorBytes {
     fn as_bytes(&self) -> &[u8] {
         &self.backing.mmap[self.range.clone()]
+    }
+
+    fn external_mmap_region(&self) -> Option<ExternalMmapRegion> {
+        Some(ExternalMmapRegion {
+            mapping_id: self.backing.id,
+            offset: self.range.start,
+            len: self.range.len(),
+        })
     }
 }
 
@@ -1439,6 +1449,15 @@ mod tests {
         };
         let original_pointer = store.bytes(&weight).unwrap().as_ptr();
         let source = store.retained_bytes(&weight).unwrap();
+        let (mapping_id, offset, len) = store.external_mmap_provenance(&weight).unwrap();
+        assert_eq!(
+            source.external_mmap_region(),
+            Some(ExternalMmapRegion {
+                mapping_id,
+                offset,
+                len,
+            })
+        );
         assert_eq!(
             source.as_ptr(),
             original_pointer,

@@ -3839,7 +3839,27 @@ mod tests {
                 meta_def: None,
             };
             let claimed =
-                HostGraph::new_for_claim(&graph, &claim, Some(domain), Some(&resolver)).unwrap();
+                HostGraph::new_for_claim(&graph, &claim, Some(domain.clone()), Some(&resolver))
+                    .unwrap();
+            let fixed = claimed.fixed_compute_input(w).unwrap();
+            if external {
+                let fixed = fixed.expect("original external initializer is a fixed compute input");
+                let view = fixed.view();
+                assert_eq!(view.data.0 as usize, pointer);
+                assert_eq!(view.backing, crate::TensorBacking::ExternalMmap(fixed.region));
+                assert_eq!(fixed.region.offset, 2);
+                assert_eq!(fixed.region.len, 4);
+                let resources = crate::resources::ExecutionResources::new(domain, vec![])
+                    .unwrap()
+                    .with_initializer_sources(resolver.0.retained_external_mappings())
+                    .unwrap();
+                let source = resources.input_source(&view).unwrap().unwrap();
+                assert_eq!(source.offset(), 2);
+                assert_eq!(source.len(), 4);
+                assert_eq!(source.backing_bytes().len(), 8);
+            } else {
+                assert!(fixed.is_none());
+            }
             let mut owners = Vec::new();
             claimed.retain_initializer_owners(&mut owners);
             assert_eq!(
