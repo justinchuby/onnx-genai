@@ -116,6 +116,7 @@ pub(super) struct Spec {
 struct GateInputs {
     groups: [i32; 3],
     beta_sigmoid: bool,
+    decay_softplus: bool,
 }
 
 struct Geometry {
@@ -152,12 +153,28 @@ impl Spec {
         let output = |index| node.outputs.get(index).is_some_and(Option::is_some);
         let present = output(1);
         let trajectory = output(2);
+        let projected = node.attr("readout_projection").is_some();
+        let decay_softplus = match node.attr("decay_softplus") {
+            None => false,
+            Some(value) if fused && slot(4) && value.as_int() == Some(1) => true,
+            _ => {
+                return Err(error(
+                    "decay_softplus requires a log decay operand and value 1",
+                ));
+            }
+        };
         if !(fused || matches(node, opset))
             || if fused {
-                node.inputs.len() != 8 + usize::from(node.attr("readout_projection").is_some())
+                let arity = if decay_softplus {
+                    11
+                } else {
+                    8 + usize::from(projected)
+                };
+                node.inputs.len() != arity
                     || !slot(6)
                     || !slot(7)
-                    || (node.inputs.len() == 9 && !slot(8))
+                    || slot(8) != projected
+                    || (decay_softplus && !(slot(9) && slot(10)))
             } else {
                 node.inputs.len() > 6
             }
@@ -186,6 +203,7 @@ impl Spec {
                 | "key_l2_epsilon"
                 | "gate_input_head_groups"
                 | "beta_sigmoid"
+                | "decay_softplus"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -308,6 +326,7 @@ impl Spec {
             gates: GateInputs {
                 groups,
                 beta_sigmoid,
+                decay_softplus,
             },
             projection: node
                 .attr("readout_projection")
@@ -354,6 +373,17 @@ impl Spec {
         {
             return Err(error(
                 "readout projection needs a packed UINT8 weight vector",
+            ));
+        }
+        if self.gates.decay_softplus
+            && (dtypes.get(9..11) != Some(&[DataType::Float32; 2])
+                || !matches!(shapes.get(9..11), Some([bias, multiplier])
+                    if [bias, multiplier].iter().all(|shape| **shape == [onnx_runtime_ir::Dim::Static(self.heads.state)]))
+                || !matches!(shapes.get(4).and_then(|shape| shape.last()), Some(dim)
+                    if dim.as_static() == Some(self.heads.state)))
+        {
+            return Err(error(
+                "Softplus decay requires FP32 bias and multiplier vectors matching the state heads",
             ));
         }
         let ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
@@ -617,7 +647,23 @@ impl Kernel for LinearAttention {
         } else {
             [None, None]
         };
-        let mut sources = Vec::with_capacity(8);
+        let decay_inputs = if self.spec.gates.decay_softplus {
+            let [Some(bias), Some(multiplier)] = [input(9), input(10)] else {
+                return Err(error("bind Softplus decay bias and multiplier"));
+            };
+            if geom.descriptor[7] != 1
+                || bias.shape != [self.spec.heads.state]
+                || multiplier.shape != [self.spec.heads.state]
+            {
+                return Err(error(
+                    "Softplus decay requires one bias and multiplier per state head",
+                ));
+            }
+            [Some(bias), Some(multiplier)]
+        } else {
+            [None, None]
+        };
+        let mut sources = Vec::with_capacity(10);
         for view in [
             Some(q),
             Some(k),
@@ -625,6 +671,8 @@ impl Kernel for LinearAttention {
             past,
             decay,
             beta,
+            decay_inputs[0],
+            decay_inputs[1],
             readout_inputs[0],
             readout_inputs[1],
         ]
