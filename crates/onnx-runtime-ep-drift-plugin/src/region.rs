@@ -947,7 +947,7 @@ impl Kernel for RegionKernel {
                         self.instructions.len(),
                         self.output_slots.as_ptr(),
                         self.output_slots.len(),
-                        super::lowering_add::lower_region_add,
+                        super::lowering_binary::lower_region_binary,
                         error.as_mut_ptr(),
                         error.len(),
                     )
@@ -1301,7 +1301,7 @@ impl RegionProgram {
                 self.nodes.len(),
                 results.as_ptr(),
                 results.len(),
-                super::lowering_add::lower_region_add,
+                super::lowering_binary::lower_region_binary,
                 error.as_mut_ptr(),
                 error.len(),
             )

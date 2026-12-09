@@ -151,28 +151,28 @@ typedef struct NxrtDriftLoweringBuilder NxrtDriftLoweringBuilder;
 typedef struct NxrtDriftLoweringValue NxrtDriftLoweringValue;
 
 // The builder and value handles are borrowed only for the lowering callback.
-// Tile and add return builder-owned values valid until that callback returns.
+// Tile and binary return builder-owned values valid until that callback returns.
 typedef struct NxrtDriftLoweringApi {
   const NxrtDriftLoweringValue *(*tile)(
       NxrtDriftLoweringBuilder *, const NxrtDriftLoweringValue *,
       const int32_t shape[4], char *, size_t);
-  const NxrtDriftLoweringValue *(*add)(
-      NxrtDriftLoweringBuilder *, const NxrtDriftLoweringValue *,
+  const NxrtDriftLoweringValue *(*binary)(
+      NxrtDriftLoweringBuilder *, uint32_t op, const NxrtDriftLoweringValue *,
       const NxrtDriftLoweringValue *, char *, size_t);
 } NxrtDriftLoweringApi;
 
-typedef int32_t (*NxrtDriftLowerRegionAdd)(
-    const NxrtDriftLoweringApi *, NxrtDriftLoweringBuilder *,
+typedef int32_t (*NxrtDriftLowerRegionBinary)(
+    const NxrtDriftLoweringApi *, NxrtDriftLoweringBuilder *, uint32_t op,
     const NxrtDriftLoweringValue *, const NxrtDriftLoweringValue *,
     const int32_t left[4], const int32_t right[4], const int32_t output[4],
     const NxrtDriftLoweringValue **result, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v2(
+nxrt_drift_compile_typed_region_v3(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
     size_t node_count, const uint32_t *outputs, size_t output_count,
-    NxrtDriftLowerRegionAdd lower_add, char *error, size_t error_size);
+    NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size);
 
 // Shapes are four positive BHWC dimensions. Singleton dimensions broadcast.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

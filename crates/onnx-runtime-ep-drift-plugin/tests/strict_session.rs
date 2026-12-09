@@ -16815,10 +16815,13 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_fused_add_broadcast(
+fn check_fused_binary_broadcast(
+    op: &str,
+    reference: fn(f32, f32) -> f32,
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     region_count: unsafe extern "C" fn() -> usize,
 ) -> anyhow::Result<()> {
+    let right_data = [10.0, 20.0, 30.0];
     for (left_shape, left_data) in [
         (vec![2, 1], vec![1.0, 4.0]),
         (vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
@@ -16831,21 +16834,21 @@ fn check_fused_add_broadcast(
             static_shape(left_shape.iter().copied()),
         );
         let right = graph.create_named_value("right", DataType::Float32, static_shape([1, 3]));
-        let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2, 3]));
+        let binary = graph.create_named_value("binary", DataType::Float32, static_shape([2, 3]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 3]));
         graph.add_input(left);
         graph.add_input(right);
         graph.add_output(output);
         graph.insert_node(Node::new(
             NodeId(0),
-            "Add",
+            op,
             vec![Some(left), Some(right)],
-            vec![sum],
+            vec![binary],
         ));
         graph.insert_node(Node::new(
             NodeId(1),
             "Mul",
-            vec![Some(sum), Some(sum)],
+            vec![Some(binary), Some(right)],
             vec![output],
         ));
 
@@ -16859,10 +16862,10 @@ fn check_fused_add_broadcast(
                     .nodes
                     .values()
                     .all(|node| node.op_type == "NativePluginFused"),
-            "Add and Mul must be compiled into one strict Drift partition"
+            "{op} and Mul must compile into one strict Drift partition"
         );
         let a = Tensor::from_f32(&left_shape, &left_data)?;
-        let b = Tensor::from_f32(&[1, 3], &[10.0, 20.0, 30.0])?;
+        let b = Tensor::from_f32(&[1, 3], &right_data)?;
         let expected = (0..6)
             .map(|index| {
                 let lhs = if left_shape[1] == 1 {
@@ -16870,24 +16873,24 @@ fn check_fused_add_broadcast(
                 } else {
                     left_data[index]
                 };
-                let sum = lhs + [10.0, 20.0, 30.0][index % 3];
-                sum * sum
+                let rhs = right_data[index % 3];
+                reference(lhs, rhs) * rhs
             })
             .collect::<Vec<_>>();
         for _ in 0..3 {
             let actual = session.run(&[("left", &a), ("right", &b)])?;
             anyhow::ensure!(
                 actual[0].to_vec_f32() == expected,
-                "strict Drift broadcast Add differs from the CPU result"
+                "strict Drift broadcast {op} differs from the reference for left shape {left_shape:?}"
             );
         }
         // SAFETY: the diagnostic symbol is backed by the live plugin library.
         anyhow::ensure!(
             unsafe { region_count() } == before + 1,
-            "the region must compile exactly once across repeated runs"
+            "the {op} region must compile exactly once across repeated runs"
         );
     }
-    println!("PASS: strict fused FP32 Add broadcasts and compiles once per region");
+    println!("PASS: strict fused FP32 {op} broadcasts and compiles once per region");
     Ok(())
 }
 
@@ -16955,7 +16958,8 @@ fn strict_session() -> anyhow::Result<()> {
         check_metal_shared_tensor_batch(build, &backend)?;
     }
 
-    check_fused_add_broadcast(build, *region_count)?;
+    check_fused_binary_broadcast("Add", |a, b| a + b, build, *region_count)?;
+    check_fused_binary_broadcast("Sub", |a, b| a - b, build, *region_count)?;
 
     for channels in [5, 16] {
         // SAFETY: diagnostic symbols remain backed by the live library.

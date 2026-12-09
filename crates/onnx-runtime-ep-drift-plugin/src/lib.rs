@@ -45,7 +45,7 @@ mod label_encoder;
 mod layer_normalization;
 mod linear_attention;
 mod loss;
-mod lowering_add;
+mod lowering_binary;
 mod matmul_integer;
 mod matmul_nbits;
 mod matrix_ops;
@@ -144,7 +144,7 @@ type CompileRegion = unsafe extern "C" fn(
     usize,
     *const u32,
     usize,
-    lowering_add::LowerRegionAdd,
+    lowering_binary::LowerRegionBinary,
     *mut c_char,
     usize,
 ) -> *mut c_void;
@@ -274,7 +274,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region_v2")
+                    .get(b"nxrt_drift_compile_typed_region_v3")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
@@ -540,10 +540,23 @@ impl Backend {
     }
 }
 
+fn native_detail(error: &[c_char]) -> std::borrow::Cow<'_, str> {
+    // SAFETY: c_char and u8 are one-byte types with identical valid bit patterns.
+    // Keep the byte view bounded by the supplied buffer, even without a terminator.
+    let bytes = unsafe { std::slice::from_raw_parts(error.as_ptr().cast(), error.len()) };
+    let length = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    if length == 0 {
+        "backend supplied no diagnostic".into()
+    } else {
+        String::from_utf8_lossy(&bytes[..length])
+    }
+}
+
 fn diagnostic(action: &str, error: &[c_char]) -> EpError {
-    // SAFETY: the buffer is initially zeroed and the backend writes with snprintf.
-    let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-    EpError::KernelFailed(format!("ML Drift {action}: {detail}"))
+    EpError::KernelFailed(format!("ML Drift {action}: {}", native_detail(error)))
 }
 
 #[derive(Clone, Copy)]
