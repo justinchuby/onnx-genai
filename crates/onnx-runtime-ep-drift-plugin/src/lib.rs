@@ -218,7 +218,6 @@ struct Backend {
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
     compile_roi_pool: roi_align::Compile,
-    compile_word_gather: word_gather::Compile,
     compile_nonzero: nonzero::Compile,
     compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
@@ -257,7 +256,6 @@ struct Backend {
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
-    compile_word_permutation: transpose::Compile,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
@@ -303,7 +301,7 @@ impl Backend {
                     .map_err(symbol_error)?,
                 builder_api: {
                     let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v5")
+                        .get(b"nxrt_drift_builder_api_v6")
                         .map_err(symbol_error)?;
                     let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
@@ -494,9 +492,6 @@ impl Backend {
                 compile_nonzero: *library
                     .get(b"nxrt_drift_compile_nonzero")
                     .map_err(symbol_error)?,
-                compile_word_gather: *library
-                    .get(b"nxrt_drift_compile_word_gather")
-                    .map_err(symbol_error)?,
                 compile_roi_pool: *library
                     .get(b"nxrt_drift_compile_roi_pool")
                     .map_err(symbol_error)?,
@@ -535,9 +530,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")
-                    .map_err(symbol_error)?,
-                compile_word_permutation: *library
-                    .get(b"nxrt_drift_compile_word_permutation")
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")

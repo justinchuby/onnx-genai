@@ -1,17 +1,10 @@
 //! Bit-preserving axis gather, with -1 selecting an all-zero output slot.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Result};
 
-use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, region::builder, word_buffer::with_word_buffers};
 
 pub(super) struct WordGather {
     backend: Arc<Backend>,
@@ -81,22 +74,30 @@ impl WordGather {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                // SAFETY: the geometry and live diagnostic buffer meet the backend contract.
-                let handle = unsafe {
-                    (self.backend.compile_word_gather)(
-                        key.as_ptr(),
-                        key[3],
-                        key[4],
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let grid = builder::word_grid(output_words);
+                let [gx, gy, _] = grid;
+                let shader = SOURCE
+                    .replace("GRID_X", &gx.to_string())
+                    .replace("GRID_Y", &gy.to_string())
+                    .replace("WIDTH_BYTES", &width.to_string())
+                    .replace("ELEMENTS", &output_count.to_string())
+                    .replace("INPUT_ROWS", &rows.to_string())
+                    .replace("INNER", &inner.to_string());
+                let handle = builder::word_shader_grid(
+                    &self.backend.builder_api,
+                    [
+                        (c"input", [1, 1, 1, input_words as i32]),
+                        (c"lookup", [1, 1, 1, key[3]]),
+                    ],
+                    [1, 1, 1, output_words as i32],
+                    Some(grid),
+                    &shader,
+                )?;
                 &cache
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile word gather", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -121,5 +122,79 @@ impl WordGather {
         };
         // SAFETY: the mutable slice covers the dense result and does not alias the input.
         unsafe { with_word_buffers(input, output.as_mut_ptr(), output.len(), run) }
+    }
+}
+
+const SOURCE: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int width = WIDTH_BYTES;
+    if (width < 4) {
+      uint packed_bits = 0u;
+      int per_word = 4 / width;
+      uint bits_per_element = ucl::Convert<uint>(8 * width);
+      uint mask = (1u << bits_per_element) - 1u;
+      for (int part = 0; part < per_word; ++part) {
+        int element = word * per_word + part;
+        if (element >= ELEMENTS) continue;
+        int flat_row = element / INNER;
+        int row = flat_row % args.lookup.Channels();
+        int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
+        if (selected < 0) continue;
+        int batch = flat_row / args.lookup.Channels();
+        int source = (batch * INPUT_ROWS + selected) * INNER + element % INNER;
+        int source_word = source / per_word;
+        int bits = args.input.Read(0, 0, source_word / 4)[source_word % 4];
+        uint shift = ucl::Convert<uint>(source % per_word) * bits_per_element;
+        uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & mask;
+        packed_bits |= value << (ucl::Convert<uint>(part) * bits_per_element);
+      }
+      result[lane] = ucl::Reinterpret<uint, int>(packed_bits);
+    } else {
+      int words_per_element = width / 4;
+      int element = word / words_per_element;
+      int flat_row = element / INNER;
+      int row = flat_row % args.lookup.Channels();
+      int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
+      if (selected < 0) continue;
+      int batch = flat_row / args.lookup.Channels();
+      int source = (batch * INPUT_ROWS + selected) * INNER + element % INNER;
+      int source_word = source * words_per_element + word % words_per_element;
+      result[lane] = args.input.Read(0, 0, source_word / 4)[source_word % 4];
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires a built Drift Metal backend and a Metal device"]
+    fn word_gather_rolls_over_into_third_dispatch_axis() {
+        let path =
+            PathBuf::from(std::env::var_os(crate::BACKEND_PATH).expect("select the Metal backend"));
+        let kernel = WordGather::new(Arc::new(Backend::load(&path).unwrap()));
+        // Four words per slice, two words per element. One slice beyond the XY plane.
+        let elements = 2 * (1024 * 1024 + 1);
+        let input: Vec<_> = (0..elements as u64)
+            .flat_map(|i| (i ^ 0xfedc_ba98_7654_3210).to_le_bytes())
+            .collect();
+        let mut output = vec![0; input.len()];
+        kernel
+            .run(&input, &mut output, [1, 1, elements], &[0], 8)
+            .unwrap();
+        assert_eq!(output, input);
     }
 }

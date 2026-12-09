@@ -147,7 +147,7 @@ fn rejects_stale_builder_backend() -> anyhow::Result<()> {
     };
     anyhow::ensure!(
         error.contains(&backend.display().to_string())
-            && error.contains("nxrt_drift_builder_api_v5")
+            && error.contains("nxrt_drift_builder_api_v6")
             && error.contains("rebuild"),
         "stale backend error must name the library and explain how to rebuild it: {error}"
     );
