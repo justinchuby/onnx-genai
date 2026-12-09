@@ -464,7 +464,7 @@ fn packed_q8_projection() -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 29);
     let rows = Dim::Symbolic(graph.intern_symbol("rows"));
-    let (k, n) = (96, 5);
+    let (k, n) = (352, 5);
     let mut bytes = Vec::new();
     for block in 0..n * k / 32 {
         bytes.extend_from_slice(

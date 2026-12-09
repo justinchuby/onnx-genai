@@ -432,15 +432,41 @@ pub(crate) fn packed_matrix(
     activation: Shape,
     weights: Shape,
     output: Shape,
+    partials: i32,
     shader: &str,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input without reading data.
     let activation = unsafe { builder.input(activation, None)? };
     let weights = builder.word_input(weights)?;
-    let output =
-        builder.named_shader([(c"x", activation), (c"weights", weights)], output, shader)?;
-    builder.finish(&[output])
+    let mut partial_shape = output;
+    partial_shape[1] = partials;
+    let partial = builder.named_shader(
+        [(c"x", activation), (c"weights", weights)],
+        partial_shape,
+        shader,
+    )?;
+    let result = if partials == 1 {
+        partial
+    } else {
+        builder.named_shader(
+            [(c"partial", partial)],
+            output,
+            r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int part = 0; part < args.partial.Height(); ++part) {
+    sum += args.partial.Read(row, part, slice);
+  }
+  args.output.Write(sum, row, 0, slice);
+}
+"#,
+        )?
+    };
+    builder.finish(&[result])
 }
 
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.
