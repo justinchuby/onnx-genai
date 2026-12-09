@@ -2486,7 +2486,10 @@ impl ExecutionProvider for DriftProvider {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));
         }
         if range::matches(node, opset, shapes) {
-            return Ok(range::prepare(Arc::clone(&self.backend)));
+            return Ok(range::prepare(
+                Arc::clone(&self.backend),
+                self.host.get_kernel(node, shapes, opset)?,
+            ));
         }
         if onnx_runtime_ep_api::rnn::CellKind::from_node(node).is_some() {
             return recurrent::prepare(node, Arc::clone(&self.backend));
@@ -4518,6 +4521,17 @@ impl Kernel for WordLayoutKernel {
         let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
             EpError::KernelFailed("ML Drift layout copy requires FP32 or INT64 data".into())
         })?;
+        // Both ends of a layout-only copy are host-accessible. For a short
+        // span, copying the preserved words avoids a synchronous GPU round trip.
+        const MAX_HOST_LAYOUT_BYTES: usize = 32 * 1024;
+        if words as usize <= MAX_HOST_LAYOUT_BYTES / size_of::<u32>() {
+            data.validate()?;
+            output.validate()?;
+            // SAFETY: validation and the shape check above establish each
+            // dense span. Copy permits aliased source/output views.
+            unsafe { std::ptr::copy(source, destination, words as usize) };
+            return Ok(());
+        }
         let mut cache = self
             .compiled
             .lock()
