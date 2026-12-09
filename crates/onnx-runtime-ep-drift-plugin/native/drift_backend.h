@@ -303,11 +303,6 @@ nxrt_drift_compile_svm_classifier(
     const float *parameters, const float *probability, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
-                                     const int32_t *capacities, size_t count,
-                                     char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
                            int32_t inverse,
                        int32_t real_inverse, const float *twiddles,

@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -9,18 +9,9 @@ use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    region::builder::{Api, Builder},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile = unsafe extern "C" fn(
-    i32,
-    i32,
-    *const i32,
-    *const i32,
-    usize,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "ai.onnx.ml" && opset >= 1 && node.op_type == "FeatureVectorizer"
@@ -207,25 +198,13 @@ impl Kernel for Vectorizer {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if cached == &geometry => graph,
             _ => {
-                // SAFETY: the width arrays have one live entry per input for compilation.
-                let handle = unsafe {
-                    (self.backend.compile_feature_vectorizer)(
-                        geometry.rows,
-                        geometry.storage,
-                        geometry.widths.as_ptr(),
-                        self.widths.capacities.as_ptr(),
-                        geometry.widths.len(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(&self.backend.builder_api, &geometry, &self.widths)?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
                             backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile FeatureVectorizer", &error))?,
+                            handle,
                         },
                     ))
                     .1
@@ -263,3 +242,68 @@ impl Kernel for Vectorizer {
         }
     }
 }
+
+fn compile(api: &Api, geometry: &Geometry, widths: &Widths) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let mut parts = Vec::with_capacity(geometry.widths.len());
+    let rows = geometry.rows;
+    for (&width, &capacity) in geometry.widths.iter().zip(&widths.capacities) {
+        let shape = [1, 1, rows, width];
+        let (input, read) = match geometry.storage {
+            0 => (builder.float_input(shape)?, READ_FLOAT),
+            1 => (builder.word_input(shape)?, READ_INT),
+            _ => (builder.word_input([1, 1, rows * width, 2])?, READ_WIDE_INT),
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 value = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {width} || column >= args.output.Channels()) continue;
+    {read}
+  }}
+  args.output.Write(value, row, 0, slice);
+}}
+"#
+        );
+        parts.push(builder.named_shader([(c"source", input)], [1, 1, rows, capacity], &source)?);
+    }
+    let output = match parts.as_slice() {
+        [only] => *only,
+        _ => builder.concat(&parts, [1, 1, rows, widths.output as i32], 3)?,
+    };
+    builder.finish(&[output])
+}
+
+const READ_FLOAT: &str = "value[lane] = args.source.Read(row, 0, slice)[lane];";
+const READ_INT: &str = "value[lane] = ucl::Convert<float>(args.source.Read(row, 0, slice)[lane]);";
+
+// Reduce the two-word magnitude to a 24-bit significand with ties-to-even.
+const READ_WIDE_INT: &str = r#"
+    int4 words = args.source.Read(row * (args.source.Width() / args.output.Width()) + column, 0, 0);
+    bool negative = words.y < 0;
+    uint low = ucl::Reinterpret<int, uint>(words.x);
+    uint high = ucl::Reinterpret<int, uint>(words.y);
+    if (negative) {
+      low = ~low + 1u;
+      high = ~high;
+      if (low == 0u) high += 1u;
+    }
+    uint guard_bit = 0u;
+    uint sticky = 0u;
+    float scale = 1.0f;
+    while (high != 0u || low >= 16777216u) {
+      sticky |= guard_bit;
+      guard_bit = low & 1u;
+      low = (low >> 1u) | (high << 31u);
+      high >>= 1u;
+      scale *= 2.0f;
+    }
+    low += guard_bit & (sticky | (low & 1u));
+    float magnitude = ucl::Convert<float>(low) * scale;
+    value[lane] = negative ? -magnitude : magnitude;
+"#;
