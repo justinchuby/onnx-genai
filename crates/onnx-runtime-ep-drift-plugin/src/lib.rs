@@ -1438,6 +1438,11 @@ impl ExecutionProvider for DriftProvider {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
         if self.backend.name == "metal" {
             passes.push(Box::new(
+                onnx_runtime_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+                    packed_matmul::parallel::accepts,
+                ),
+            ));
+            passes.push(Box::new(
                 onnx_runtime_optimizer::packed_matmul::PackedMatMulFusion::selecting(
                     packed_matmul::accepts,
                 ),
@@ -1784,6 +1789,23 @@ impl ExecutionProvider for DriftProvider {
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
+        if packed_matmul::parallel::matches(node) {
+            if self.backend.name != "metal" {
+                return KernelMatch::unsupported("ML Drift parallel PackedMatMul requires Metal");
+            }
+            return match packed_matmul::parallel::admit(node, shapes, dtypes) {
+                Ok(()) => KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs.len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                },
+                Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
         if packed_matmul::matches(node) {
@@ -2514,6 +2536,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_codecs::is_packing(node, opset) {
             return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));
+        }
+        if packed_matmul::parallel::matches(node) {
+            return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
         }
         if packed_matmul::matches(node) {
             return packed_matmul::prepare(node, Arc::clone(&self.backend));

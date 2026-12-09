@@ -1,7 +1,13 @@
 //! Provider-selected dense projections over packed and half-precision weights.
 
+use std::collections::BTreeMap;
+
 use onnx_runtime_ir::{
-    Graph, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format, packed_matmul,
+    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN,
+    dequantize_packed::{Format, Metadata},
+    graph_rewrite::ClosedReplacement,
+    packed_matmul,
+    pattern::MatchSession,
 };
 
 use crate::{OptimizationPass, PassContext, Result};
@@ -36,36 +42,184 @@ impl OptimizationPass for PackedMatMulFusion {
             .collect();
         for id in anchors {
             let source = graph.node(id);
-            let (removed, replacement) = if let Ok(pattern) =
-                packed_matmul::PackedMatMul::recognize_dynamic(graph, source, &captured, |name| {
-                    Format::parse(name).map(Format::block)
-                }) {
-                let decode =
-                    graph.node(*pattern.removed.last().expect("recognizer includes decode"));
-                let mut replacement = source.clone();
-                replacement.domain = RUNTIME_DOMAIN.into();
-                replacement.op_type = packed_matmul::OP.into();
-                replacement.version = Some(1);
-                replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
-                replacement.attributes = decode.attributes.clone();
-                (pattern.removed, replacement)
-            } else if let Ok(half) = packed_matmul::recognize_half(graph, source, &captured) {
-                half
-            } else {
+            let Some((removed, replacement)) = projection(graph, source, &captured) else {
                 continue;
             };
-            if source.has_runtime_artifact()
-                || removed
-                    .iter()
-                    .any(|&node| graph.node(node).has_runtime_artifact())
-            {
-                continue;
-            }
             if !(self.accepts)(&replacement) {
                 continue;
             }
             graph.replace_node(id, replacement);
             graph.remove_nodes(&removed);
+            graph
+                .opset_imports
+                .entry(RUNTIME_DOMAIN.into())
+                .or_insert(1);
+        }
+        Ok(())
+    }
+}
+
+fn projection(
+    graph: &Graph,
+    source: &Node,
+    captured: &std::collections::HashSet<onnx_runtime_ir::ValueId>,
+) -> Option<(Vec<NodeId>, Node)> {
+    let (removed, replacement) = if let Ok(pattern) =
+        packed_matmul::PackedMatMul::recognize_dynamic(graph, source, captured, |name| {
+            Format::parse(name).map(Format::block)
+        }) {
+        let decode = graph.node(*pattern.removed.last().expect("recognizer includes decode"));
+        let mut replacement = source.clone();
+        replacement.domain = RUNTIME_DOMAIN.into();
+        replacement.op_type = packed_matmul::OP.into();
+        replacement.version = Some(1);
+        replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
+        replacement.attributes = decode.attributes.clone();
+        (pattern.removed, replacement)
+    } else {
+        packed_matmul::recognize_half(graph, source, captured).ok()?
+    };
+    if source.has_runtime_artifact()
+        || removed
+            .iter()
+            .any(|&id| graph.node(id).has_runtime_artifact())
+    {
+        return None;
+    }
+    Some((removed, replacement))
+}
+
+/// Collect independent Q8_0 projections with a common activation.
+pub struct ParallelPackedMatMulFusion {
+    accepts: fn(&Node) -> bool,
+}
+
+impl ParallelPackedMatMulFusion {
+    pub fn selecting(accepts: fn(&Node) -> bool) -> Self {
+        Self { accepts }
+    }
+}
+
+impl OptimizationPass for ParallelPackedMatMulFusion {
+    fn name(&self) -> &str {
+        "ParallelPackedMatMulFusion"
+    }
+
+    fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
+        let matcher = MatchSession::new(graph)?;
+        let captured = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let mut by_activation = BTreeMap::<_, Vec<_>>::new();
+        for source in graph.nodes.values() {
+            let lowered = if source.domain == RUNTIME_DOMAIN && source.op_type == packed_matmul::OP
+            {
+                (Vec::new(), source.clone())
+            } else if source.is_default_domain() && source.op_type == "MatMul" {
+                let Some(lowered) = projection(graph, source, &captured) else {
+                    continue;
+                };
+                lowered
+            } else {
+                continue;
+            };
+            let (mut members, packed) = lowered;
+            let [Some(activation), Some(weight)] = packed.inputs.as_slice() else {
+                continue;
+            };
+            let [Some(output)] = packed.outputs.as_slice() else {
+                continue;
+            };
+            let Ok(metadata) = Metadata::from_node(&packed) else {
+                continue;
+            };
+            let &[width, depth] = metadata.shape() else {
+                continue;
+            };
+            if packed.op_type != packed_matmul::OP
+                || metadata.format() != Format::Q8_0
+                || metadata.dtype() != DataType::Float32
+                || graph.value(*weight).producer.is_some()
+                || source.has_runtime_artifact()
+            {
+                continue;
+            }
+            members.push(source.id);
+            by_activation
+                .entry((*activation, depth))
+                .or_default()
+                .push((members, *weight, *output, width));
+        }
+        let mut proposals = Vec::new();
+        for ((activation, depth), siblings) in by_activation {
+            // Bound the group to keep staging allocations proportional to one projection.
+            for siblings in siblings.chunks(4) {
+                if siblings.len() < 2 {
+                    continue;
+                }
+                let Some(depth) = i64::try_from(depth).ok() else {
+                    continue;
+                };
+                let Some(widths) = siblings
+                    .iter()
+                    .map(|(_, _, _, width)| i64::try_from(*width).ok())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let mut members: Vec<_> = siblings
+                    .iter()
+                    .flat_map(|(members, _, _, _)| members.iter().copied())
+                    .collect();
+                let root = *siblings[0]
+                    .0
+                    .last()
+                    .expect("the projection includes its anchor");
+                members.sort_unstable();
+                members.dedup();
+                let outputs: Vec<_> = siblings.iter().map(|(_, _, output, _)| *output).collect();
+                let inputs = std::iter::once(Some(activation))
+                    .chain(siblings.iter().map(|(_, weight, _, _)| Some(*weight)))
+                    .collect();
+                let mut fused =
+                    Node::new(root, packed_matmul::PARALLEL_OP, inputs, outputs.clone());
+                fused.domain = RUNTIME_DOMAIN.into();
+                fused.version = Some(1);
+                fused
+                    .attributes
+                    .insert("depth".into(), Attribute::Int(depth));
+                fused
+                    .attributes
+                    .insert("widths".into(), Attribute::Ints(widths));
+                if matcher.first_escaping_use(&members, &outputs).is_none()
+                    && (self.accepts)(&fused)
+                {
+                    proposals.push(ClosedReplacement {
+                        source_nodes: members,
+                        replacement: fused,
+                    });
+                }
+            }
+        }
+        Ok(proposals)
+    }
+
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+        for ClosedReplacement {
+            source_nodes,
+            replacement,
+        } in self.closed_replacements(graph)?
+        {
+            let root = replacement.id;
+            graph.replace_node(root, replacement);
+            graph.remove_nodes(
+                &source_nodes
+                    .into_iter()
+                    .filter(|&id| id != root)
+                    .collect::<Vec<_>>(),
+            );
             graph
                 .opset_imports
                 .entry(RUNTIME_DOMAIN.into())

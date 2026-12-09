@@ -152,11 +152,11 @@ struct CompiledTile {
 }
 
 struct FillWeights<'a> {
-    weights: &'a [u8],
+    banks: &'a [&'a [u8]],
     resident: &'a mut Option<usize>,
 }
 
-unsafe extern "C" fn fill_immutable_weights(
+unsafe extern "C" fn fill_weights(
     context: *mut c_void,
     destination: *mut c_void,
     bytes: usize,
@@ -164,22 +164,27 @@ unsafe extern "C" fn fill_immutable_weights(
     // SAFETY: RunFilled borrows the context and provides exclusive writable storage
     // for this graph port throughout the callback.
     let fill = unsafe { &mut *context.cast::<FillWeights<'_>>() };
-    let len = fill.weights.len();
+    let len: usize = fill.banks.iter().map(|bank| bank.len()).sum();
     if destination.is_null() || bytes < len || bytes - len >= 4 {
         return 1;
     }
     let address = destination as usize;
     if *fill.resident != Some(address) {
-        // SAFETY: the complete source and destination are disjoint, and the
-        // excess bytes are only the padding for the final word.
-        unsafe {
-            let dst = destination.cast::<u8>();
-            std::ptr::copy_nonoverlapping(fill.weights.as_ptr(), dst, len);
-            std::ptr::write_bytes(dst.add(len), 0, bytes - len);
-        }
+        // SAFETY: the callback provides a writable span disjoint from the bank sources.
+        let output = unsafe { std::slice::from_raw_parts_mut(destination.cast::<u8>(), bytes) };
+        copy_banks(fill.banks, output);
         *fill.resident = Some(address);
     }
     0
+}
+
+fn copy_banks(banks: &[&[u8]], mut destination: &mut [u8]) {
+    for bank in banks {
+        let (target, rest) = destination.split_at_mut(bank.len());
+        target.copy_from_slice(bank);
+        destination = rest;
+    }
+    destination.fill(0);
 }
 
 impl Kernel for PackedMatMul {
@@ -343,7 +348,7 @@ impl Kernel for PackedMatMul {
                         && let Some(run_filled) = graph.backend.run_filled
                     {
                         let mut fill = FillWeights {
-                            weights,
+                            banks: std::slice::from_ref(&weights),
                             resident: &mut tile.resident_weights,
                         };
                         // SAFETY: the callback context and activation are valid
@@ -355,7 +360,7 @@ impl Kernel for PackedMatMul {
                                 [activation.as_ptr().cast(), std::ptr::null()].as_ptr(),
                                 outputs.as_ptr(),
                                 1,
-                                fill_immutable_weights,
+                                fill_weights,
                                 (&mut fill as *mut FillWeights<'_>).cast(),
                                 error.as_mut_ptr(),
                                 error.len(),
@@ -598,4 +603,297 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     )
+}
+pub(super) mod parallel {
+    use super::*;
+    use onnx_runtime_ir::packed_matmul::{PARALLEL_OP, parallel_metadata};
+
+    pub(crate) fn matches(node: &Node) -> bool {
+        node.domain == RUNTIME_DOMAIN && node.op_type == PARALLEL_OP && node.version == Some(1)
+    }
+
+    struct Geometry {
+        depth: usize,
+        widths: Vec<usize>,
+        row_bytes: usize,
+    }
+
+    impl Geometry {
+        fn parse(node: &Node) -> Result<Self> {
+            let (depth, widths) = parallel_metadata(node).map_err(invalid)?;
+            let (block, bytes) = Format::Q8_0.block();
+            let row_bytes = (depth / block)
+                .checked_mul(bytes)
+                .ok_or_else(|| invalid("packed row size overflows"))?;
+            let columns = widths
+                .iter()
+                .try_fold(0usize, |sum, &width| sum.checked_add(width));
+            if !cfg!(target_endian = "little")
+                || !depth.is_multiple_of(block)
+                || checked_dims(&[depth, ROW_TILE]).is_none()
+                || columns
+                    .and_then(|n| n.checked_mul(row_bytes))
+                    .is_none_or(|size| size > WEIGHT_TILE_BYTES)
+            {
+                return Err(invalid(
+                    "parallel Q8_0 banks must fit the shared 32 MiB tile",
+                ));
+            }
+            Ok(Self {
+                depth,
+                widths,
+                row_bytes,
+            })
+        }
+
+        fn compile(
+            &self,
+            backend: &Arc<Backend>,
+            rows: usize,
+            columns: usize,
+        ) -> Result<CompiledTile> {
+            let (block, bytes) = Format::Q8_0.block();
+            let blocks = self.depth / block;
+            let partials = blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
+            let api = &backend.builder_api;
+            let subgroup = rows == 1 && partials > 1 && api.add_subgroup_shader.is_some();
+            let source = shader(columns, blocks, bytes, self.row_bytes, partials, subgroup);
+            let activation = [1, 1, rows as i32, self.depth as i32];
+            let weights = [1, 1, 1, (columns * self.row_bytes).div_ceil(4) as i32];
+            let output = [1, 1, rows as i32, columns as i32];
+            let handle = if subgroup {
+                builder::subgroup_matrix(api, activation, weights, output, &source)?
+            } else {
+                builder::packed_matrix(api, activation, weights, output, partials as i32, &source)?
+            };
+            Ok(CompiledTile {
+                dimensions: [rows, columns],
+                graph: DeviceGraph {
+                    handle,
+                    backend: Arc::clone(backend),
+                },
+                resident_weights: None,
+            })
+        }
+    }
+
+    pub(crate) fn accepts(node: &Node) -> bool {
+        matches(node) && Geometry::parse(node).is_ok()
+    }
+
+    pub(crate) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+        let geometry = Geometry::parse(node)?;
+        if shapes.len() != geometry.widths.len() + 1
+            || dtypes.len() != shapes.len()
+            || dtypes[0] != DataType::Float32
+            || shapes[0].last().and_then(|dim| dim.as_static()) != Some(geometry.depth)
+            || geometry.widths.iter().zip(shapes[1..].iter().zip(&dtypes[1..]))
+                .any(|(&width, (shape, &dtype))| {
+                    dtype != DataType::Uint8
+                        || !matches!(shape.as_slice(), [bytes] if bytes.as_static() == Some(width * geometry.row_bytes))
+                })
+        {
+            return Err(invalid("parallel Q8_0 projections require FP32 [...,K] and one packed bank per output"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(ParallelPackedMatMul {
+            geometry: Geometry::parse(node)?,
+            backend,
+            compiled: Mutex::new([None, None]),
+            immutable_weights: false,
+        }))
+    }
+
+    struct ParallelPackedMatMul {
+        geometry: Geometry,
+        backend: Arc<Backend>,
+        compiled: Mutex<[Option<CompiledTile>; 2]>,
+        immutable_weights: bool,
+    }
+
+    impl Kernel for ParallelPackedMatMul {
+        fn set_constant_inputs(&mut self, constants: &[bool]) {
+            self.immutable_weights = constants.len() == self.geometry.widths.len() + 1
+                && constants[1..].iter().all(|&immutable| immutable);
+        }
+
+        fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+            let geometry = &self.geometry;
+            let Some((activation, banks)) = inputs.split_first() else {
+                return Err(invalid("parallel projection is missing its activation"));
+            };
+            let Some((&depth, leading)) = activation.shape.split_last() else {
+                return Err(invalid(
+                    "parallel projection activation requires a final K axis",
+                ));
+            };
+            if depth != geometry.depth
+                || banks.len() != geometry.widths.len()
+                || outputs.len() != banks.len()
+                || activation.dtype != DataType::Float32
+                || inputs.iter().any(|input| {
+                    input.is_absent()
+                        || !input.is_contiguous()
+                        || !input.device.is_host_accessible()
+                })
+                || banks.iter().zip(&geometry.widths).any(|(bank, &width)| {
+                    bank.dtype != DataType::Uint8 || bank.shape != [width * geometry.row_bytes]
+                })
+                || outputs
+                    .iter()
+                    .zip(&geometry.widths)
+                    .any(|(output, &width)| {
+                        output.dtype != DataType::Float32
+                            || output.is_absent()
+                            || !output.is_contiguous()
+                            || !output.device.is_host_accessible()
+                            || output.shape.split_last() != Some((&width, leading))
+                    })
+            {
+                return Err(invalid(
+                    "parallel projection tensors do not match the compiled dense host geometry",
+                ));
+            }
+            for input in inputs {
+                input.validate()?;
+            }
+            for output in outputs.iter() {
+                output.validate()?;
+            }
+            let rows = onnx_runtime_ir::checked_numel(leading)
+                .ok_or_else(|| invalid("parallel projection row count overflows"))?;
+            if rows == 0 {
+                return Ok(());
+            }
+            if activation.byte_size() > isize::MAX as usize
+                || outputs
+                    .iter()
+                    .any(|out| out.byte_size() > isize::MAX as usize)
+            {
+                return Err(invalid(
+                    "parallel projection tensor exceeds the addressable host span",
+                ));
+            }
+            // SAFETY: validated dense views cover the full bounded bank byte spans.
+            let weights: Vec<_> = banks
+                .iter()
+                .map(|bank| unsafe {
+                    std::slice::from_raw_parts(bank.data_ptr::<u8>(), bank.byte_size())
+                })
+                .collect();
+            let columns: usize = geometry.widths.iter().sum();
+            let mut joined_output = vec![0.0f32; rows.min(ROW_TILE) * columns];
+            let mut staged_bank = None;
+            let mut compiled = self
+                .compiled
+                .lock()
+                .map_err(|_| invalid("parallel projection cache is poisoned"))?;
+            for row in (0..rows).step_by(ROW_TILE) {
+                let count = ROW_TILE.min(rows - row);
+                // SAFETY: the validated dense activation spans the selected row tile.
+                let activation = WordInput::new(unsafe {
+                    std::slice::from_raw_parts(
+                        activation.data_ptr::<u8>().add(row * depth * 4),
+                        count * depth * 4,
+                    )
+                });
+                let slot = &mut compiled[usize::from(count != ROW_TILE)];
+                if slot.as_ref().is_none_or(|tile| tile.dimensions[0] != count) {
+                    *slot = Some(geometry.compile(&self.backend, count, columns)?);
+                }
+                let tile = slot.as_mut().expect("tile was compiled");
+                let mut run = || -> Result<()> {
+                    let destinations = [joined_output.as_mut_ptr().cast()];
+                    let graph = &tile.graph;
+                    let mut error = [0; 1024];
+                    let mut sources = [activation.as_ptr().cast(), std::ptr::null()];
+                    if let Some(run_filled) = graph.backend.run_filled {
+                        let mut transient = None;
+                        let mut fill = FillWeights {
+                            banks: &weights,
+                            resident: if self.immutable_weights {
+                                &mut tile.resident_weights
+                            } else {
+                                &mut transient
+                            },
+                        };
+                        // SAFETY: buffers and the callback context remain valid through the synchronous run.
+                        let status = unsafe {
+                            run_filled(
+                                graph.handle.as_ptr(),
+                                sources.as_ptr(),
+                                destinations.as_ptr(),
+                                1,
+                                fill_weights,
+                                (&mut fill as *mut FillWeights<'_>).cast(),
+                                error.as_mut_ptr(),
+                                error.len(),
+                            )
+                        };
+                        match status {
+                            0 => return Ok(()),
+                            2 => {}
+                            _ => {
+                                return Err(diagnostic("execute parallel Q8_0 projection", &error));
+                            }
+                        }
+                    }
+                    let bank = staged_bank.get_or_insert_with(|| {
+                        let len: usize = weights.iter().map(|bank| bank.len()).sum();
+                        let mut words = vec![0u32; len.div_ceil(4)];
+                        // SAFETY: the initialized vector spans the full bank and final word padding.
+                        let output = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                words.as_mut_ptr().cast::<u8>(),
+                                words.len() * 4,
+                            )
+                        };
+                        copy_banks(&weights, output);
+                        words
+                    });
+                    sources[1] = bank.as_ptr().cast();
+                    // SAFETY: input and output pointers match the compiled ports and remain live.
+                    let status = unsafe {
+                        (graph.backend.run)(
+                            graph.handle.as_ptr(),
+                            sources.as_ptr(),
+                            destinations.as_ptr(),
+                            error.as_mut_ptr(),
+                            error.len(),
+                        )
+                    };
+                    if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(diagnostic("execute parallel Q8_0 projection", &error))
+                    }
+                };
+                run()?;
+                for (local_row, joined) in joined_output[..count * columns]
+                    .chunks_exact(columns)
+                    .enumerate()
+                {
+                    let mut offset = 0;
+                    for (output, &width) in outputs.iter_mut().zip(&geometry.widths) {
+                        let source = &joined[offset..offset + width];
+                        let start = (row + local_row) * width * 4;
+                        // SAFETY: the staging row is disjoint from every validated dense output.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source.as_ptr().cast::<u8>(),
+                                output.data_ptr_mut::<u8>().add(start),
+                                width * 4,
+                            );
+                        }
+                        offset += width;
+                    }
+                }
+            }
+            EXECUTIONS.fetch_add(outputs.len(), Ordering::Relaxed);
+            Ok(())
+        }
+    }
 }

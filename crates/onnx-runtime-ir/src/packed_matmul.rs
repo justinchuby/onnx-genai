@@ -6,6 +6,38 @@ use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_sh
 
 pub const OP: &str = "PackedMatMul";
 pub const HALF_OP: &str = "TransposedHalfMatMul";
+pub const PARALLEL_OP: &str = "ParallelPackedMatMul";
+
+/// Depth and output widths for projections sharing one activation.
+pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<usize>), &'static str> {
+    let positive = |value: i64| usize::try_from(value).ok().filter(|&value| value != 0);
+    let depth = node
+        .attr("depth")
+        .and_then(Attribute::as_int)
+        .and_then(positive)
+        .ok_or("parallel projection requires a positive depth")?;
+    let widths = node
+        .attr("widths")
+        .and_then(Attribute::as_ints)
+        .and_then(|values| {
+            values
+                .iter()
+                .copied()
+                .map(positive)
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or("parallel projection requires positive output widths")?;
+    if widths.len() < 2
+        || widths.len() != node.outputs.len()
+        || node.inputs.len() != widths.len() + 1
+        || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
+    {
+        return Err(
+            "parallel projection requires one activation, a bank per output, and at least two outputs",
+        );
+    }
+    Ok((depth, widths))
+}
 
 pub struct PackedMatMul {
     pub activation: ValueId,
