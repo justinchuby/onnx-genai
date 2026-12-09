@@ -126,13 +126,9 @@ impl Context<'_> {
     }
 
     pub fn is_valid_keyword(&self, keyword: &str) -> bool {
-        if !self.draft.is_known_keyword(keyword)
+        !self.draft.is_known_keyword(keyword)
             || IMPLEMENTED.contains(&keyword)
             || META_AND_ANNOTATIONS.contains(&keyword)
-        {
-            return true;
-        }
-        false
     }
 
     pub fn increment(&self) -> Result<()> {
