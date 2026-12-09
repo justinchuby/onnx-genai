@@ -282,7 +282,14 @@ impl Module for RoutedMlp {
             &[(&input).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        let logits = self.router.forward(op, flat.clone())?;
+        // A linear projection acts on the last axis, so preserve the input
+        // edge for other projections and flatten only the routing scores.
+        let logits = self.router.forward(op, input)?;
+        let logits = op.onnx(
+            "Flatten",
+            &[(&logits).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
         let probabilities = match self.score {
             RouterScore::Softmax => op.onnx(
                 "Softmax",
@@ -412,6 +419,41 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn router_projects_the_original_activation_before_flattening_scores() -> Result<()> {
+        let module = module(false)?;
+        let mut task = GraphBuilder::new(Limits {
+            max_nodes: 128,
+            max_inline_bytes: 4096,
+        });
+        let batch = task.symbol("batch")?;
+        let sequence = task.symbol("sequence")?;
+        let x = task.input("x", DataType::Float32, vec![batch, sequence, 32.into()])?;
+        let y = module.forward(&mut task.ops(), x)?;
+        task.output("y", &y)?;
+        let graph = task.finish()?;
+        let softmax = graph
+            .nodes
+            .values()
+            .find(|node| node.op_type == "Softmax")
+            .unwrap();
+        let producer = |id| graph.node(graph.value(id).producer.unwrap());
+        let flattened = producer(softmax.inputs[0].unwrap());
+        assert_eq!(flattened.op_type, "Flatten");
+        let router = producer(flattened.inputs[0].unwrap());
+        assert_eq!(router.op_type, "MatMul");
+        assert_eq!(router.inputs[0], Some(graph.inputs[0]));
+        assert_eq!(
+            graph
+                .value(flattened.outputs[0].unwrap())
+                .tensor_shape()
+                .unwrap()
+                .len(),
+            2,
+        );
+        Ok(())
+    }
+
     #[test]
     fn routed_module_reuses_original_parameters_across_calls_and_graphs() -> Result<()> {
         let module = module(false)?;
