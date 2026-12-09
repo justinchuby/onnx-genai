@@ -394,36 +394,7 @@ impl Kernel for CausalConv {
         };
         let y_bytes = y.byte_size();
         if let Some(present) = present.filter(|_| history != 0) {
-            let element = if dtype == DataType::Float32 { 4 } else { 2 };
-            let history_bytes = history * element;
-            let current_bytes = length * element;
-            let from_current = current_bytes.min(history_bytes);
-            let from_past = history_bytes - from_current;
-            let destination = present.data_ptr_mut::<u8>();
-            let prior = past.map(|view| view.data_ptr::<u8>());
-            let current = x.data_ptr::<u8>();
-            // State is the trailing raw samples of past_state concatenated with x.
-            // SAFETY: validated dense bindings cover each row, and the outputs
-            // are distinct from the read-only operands.
-            unsafe {
-                for row in 0..batch * channels {
-                    let dst = destination.add(row * history_bytes);
-                    if let Some(prior) = prior {
-                        std::ptr::copy(
-                            prior.add((row + 1) * history_bytes - from_past),
-                            dst,
-                            from_past,
-                        );
-                    } else {
-                        std::ptr::write_bytes(dst, 0, from_past);
-                    }
-                    std::ptr::copy(
-                        current.add((row + 1) * current_bytes - from_current),
-                        dst.add(from_past),
-                        from_current,
-                    );
-                }
-            }
+            copy_history(x, past, present, [batch, channels, length, history], false);
         }
         // SAFETY: y is writable for its validated byte size; the GPU call
         // completes before the aligned destination is released.
@@ -431,6 +402,58 @@ impl Kernel for CausalConv {
             with_word_output(y.data_ptr_mut::<u8>(), y_bytes, |destination| {
                 run(&[destination.cast()])
             })
+        }
+    }
+}
+
+pub(super) fn copy_history(
+    x: &TensorView,
+    past: Option<&TensorView>,
+    present: &mut TensorMut,
+    [batch, channels, length, history]: [usize; 4],
+    token_major: bool,
+) {
+    let dtype = x.dtype;
+    let element = if dtype == DataType::Float32 { 4 } else { 2 };
+    let history_bytes = history * element;
+    let current_bytes = length * element;
+    let from_current = current_bytes.min(history_bytes);
+    let from_past = history_bytes - from_current;
+    let destination = present.data_ptr_mut::<u8>();
+    let prior = past.map(|view| view.data_ptr::<u8>());
+    let current = x.data_ptr::<u8>();
+    // State is the trailing raw samples of past_state concatenated with x.
+    // SAFETY: validated dense bindings cover each row, and the outputs
+    // are distinct from the read-only operands.
+    unsafe {
+        for row in 0..batch * channels {
+            let dst = destination.add(row * history_bytes);
+            if let Some(prior) = prior {
+                std::ptr::copy(
+                    prior.add((row + 1) * history_bytes - from_past),
+                    dst,
+                    from_past,
+                );
+            } else {
+                std::ptr::write_bytes(dst, 0, from_past);
+            }
+            if token_major {
+                let start = length - from_current / element;
+                for time in start..length {
+                    let index = (row / channels * length + time) * channels + row % channels;
+                    std::ptr::copy(
+                        current.add(index * element),
+                        dst.add(from_past + (time - start) * element),
+                        element,
+                    );
+                }
+            } else {
+                std::ptr::copy(
+                    current.add((row + 1) * current_bytes - from_current),
+                    dst.add(from_past),
+                    from_current,
+                );
+            }
         }
     }
 }

@@ -731,7 +731,11 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         op: "LinearAttention".into(),
         detail,
     };
-    if !(2..=3).contains(&ctx.num_outputs()) || ctx.node.outputs[..2].iter().any(Option::is_none) {
+    let convolution = ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && ctx.node.attr("qkv_convolution").is_some();
+    if !(2..=if convolution { 4 } else { 3 }).contains(&ctx.num_outputs())
+        || ctx.node.outputs[..2].iter().any(Option::is_none)
+    {
         return Err(invalid(
             "output and present_state are required; only states is optional".into(),
         ));
@@ -751,7 +755,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         heads.state as i64,
         heads.output as i64,
     );
-    let shapes = [
+    let mut shapes = [
         rank_shape(ctx, 0, 3)?,
         rank_shape(ctx, 1, 3)?,
         rank_shape(ctx, 2, 3)?,
@@ -759,6 +763,46 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         rank_shape(ctx, 4, 3)?,
         rank_shape(ctx, 5, 3)?,
     ];
+    if ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && let Some(packed) = ctx.node.attr("convolution_qkv_widths")
+    {
+        let Some([q, k, v]) = packed.as_ints() else {
+            return Err(invalid("convolution QKV requires three widths".into()));
+        };
+        if [q, k, v].iter().any(|&&width| width <= 0) {
+            return Err(invalid("convolution QKV widths must be positive".into()));
+        }
+        let token_major = matches!(
+            ctx.node
+                .attr("qkv_convolution")
+                .and_then(Attribute::as_ints),
+            Some([_, _, _, 1])
+        );
+        let (channels, tokens) = if token_major { (2, 1) } else { (1, 2) };
+        if let Some(raw) = shapes[0].take() {
+            let source_width = q.checked_add(*k).and_then(|sum| sum.checked_add(*v));
+            if raw[channels]
+                .as_const()
+                .is_some_and(|width| Some(width) != source_width)
+            {
+                return Err(invalid(
+                    "convolution channels must equal the sum of QKV widths".into(),
+                ));
+            }
+            for (slot, width) in [q, k, v].into_iter().enumerate() {
+                shapes[slot] = Some(vec![
+                    raw[0].clone(),
+                    raw[tokens].clone(),
+                    DimExpr::constant(*width),
+                ]);
+            }
+        }
+    }
+    if convolution {
+        let history = rank_shape(ctx, 12, 3)?
+            .ok_or_else(|| invalid("fused convolution requires history shape".into()))?;
+        ctx.set_output(ctx.num_outputs() - 1, DataType::Float32, history);
+    }
     let dim = |i: usize, axis: usize| shapes[i].as_ref().map(|s| s[axis].clone());
     let merge = |name, dims: [Option<DimExpr>; 3]| {
         let mut selected: Option<DimExpr> = None;
@@ -861,7 +905,9 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     }
     if let Some(dtype) = ctx.input_dtype(if ctx.has_input(3) { 3 } else { 0 }) {
         ctx.set_output(1, dtype, vec![batch.clone(), c(hs), dk.clone(), dv.clone()]);
-        if ctx.node.outputs.get(2).is_some_and(Option::is_some) {
+        if (!convolution || ctx.num_outputs() == 4)
+            && ctx.node.outputs.get(2).is_some_and(Option::is_some)
+        {
             ctx.set_output(2, dtype, vec![batch, seq, c(hs), dk, dv]);
         }
     }
