@@ -1224,3 +1224,131 @@ mod tests {
         );
     }
 }
+
+/// Combine a closed stream mixing projection with its directly dependent
+/// projected attention while preserving the upstream injection projection.
+pub struct StreamAttentionFusion;
+
+impl OptimizationPass for StreamAttentionFusion {
+    fn name(&self) -> &str {
+        "StreamAttentionFusion"
+    }
+
+    fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
+        use crate::packed_matmul::ParallelPackedMatMulFusion;
+        use onnx_runtime_ir::packed_matmul::{ProjectionStage, parallel_metadata};
+
+        let streams = ParallelPackedMatMulFusion::selecting(|_| true).closed_replacements(graph)?;
+        let streams: std::collections::HashMap<_, _> = streams
+            .iter()
+            .filter_map(|stream| {
+                Some((
+                    stream.replacement.outputs.get(1).copied().flatten()?,
+                    stream,
+                ))
+            })
+            .collect();
+        let matcher = MatchSession::new(graph)?;
+        let mut selected = std::collections::HashSet::new();
+        let mut proposals = Vec::new();
+        for mut attention in LinearAttentionReadoutFusion.closed_replacements(graph)? {
+            let node = &mut attention.replacement;
+            let Some([depth, ..]) = node
+                .attr("attention_input_projections")
+                .and_then(Attribute::as_ints)
+            else {
+                continue;
+            };
+            let [Some(y), Some(state), Some(history)] = node.outputs.as_slice() else {
+                continue;
+            };
+            let Some(mixed) = node.inputs[0] else {
+                continue;
+            };
+            let Some(stream) = streams.get(&mixed) else {
+                continue;
+            };
+            let Ok(metadata) = parallel_metadata(&stream.replacement) else {
+                continue;
+            };
+            let ([(columns, DataType::Uint8)], Some(ProjectionStage::SliceSwish(stage))) =
+                (metadata.banks.as_slice(), metadata.stage)
+            else {
+                continue;
+            };
+            let [Some(source), Some(up), Some(down)] = stream.replacement.inputs.as_slice() else {
+                continue;
+            };
+            let [Some(projected), Some(_)] = stream.replacement.outputs.as_slice() else {
+                continue;
+            };
+            if stage.down_dtype != DataType::Uint8
+                || stage.mean_groups < 2
+                || stage.down_width / stage.mean_groups != *depth as usize
+                || ![0, 4, 5, 7]
+                    .into_iter()
+                    .all(|slot| node.inputs[slot] == Some(mixed))
+                || ![3, 8, 11, 12, 13, 14]
+                    .into_iter()
+                    .all(|slot| node.inputs[slot] != Some(mixed))
+            {
+                continue;
+            }
+            let mut region = attention.source_nodes;
+            region.extend(stream.source_nodes.iter().copied());
+            let visible = [*y, *state, *history, *projected];
+            if region.iter().any(|id| selected.contains(id))
+                || matcher.first_escaping_use(&region, &visible).is_some()
+            {
+                continue;
+            }
+            let Some(geometry) = [
+                metadata.depth,
+                *columns,
+                stage.start,
+                stage.width,
+                stage.down_width,
+                stage.mean_groups,
+            ]
+            .into_iter()
+            .map(|v| i64::try_from(v).ok())
+            .collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            for slot in [0, 4, 5, 7] {
+                node.inputs[slot] = Some(*source);
+            }
+            node.inputs.extend([Some(*up), Some(*down)]);
+            node.outputs.push(Some(*projected));
+            node.attributes
+                .insert("stream_mix_projection".into(), Attribute::Ints(geometry));
+            node.attributes
+                .insert("stream_mix_divisor".into(), Attribute::Float(stage.divisor));
+            selected.extend(region.iter().copied());
+            proposals.push(ClosedReplacement {
+                source_nodes: region,
+                replacement: node.clone(),
+            });
+        }
+        Ok(proposals)
+    }
+
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+        let proposals = self.closed_replacements(graph)?;
+        if !proposals.is_empty() {
+            let outputs = graph.outputs.iter().copied().collect();
+            graph.replace_node_groups(
+                proposals
+                    .into_iter()
+                    .map(|r| (r.source_nodes, r.replacement))
+                    .collect(),
+                &outputs,
+            );
+            graph
+                .opset_imports
+                .entry(RUNTIME_DOMAIN.into())
+                .or_insert(1);
+        }
+        Ok(())
+    }
+}

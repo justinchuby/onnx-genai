@@ -6,7 +6,7 @@ use onnx_runtime_ep_api::Result;
 
 use super::{
     GateInputs, InputProjections, Projection, QkvConvolution, Readout, SharedProjectionWeights,
-    error,
+    StreamProjection, error,
 };
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
@@ -22,6 +22,7 @@ pub(super) fn compile(
     qkv_convolution: Option<QkvConvolution>,
     input_projections: Option<InputProjections>,
     shared_weights: Option<SharedProjectionWeights>,
+    stream: Option<StreamProjection>,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -460,17 +461,28 @@ MAIN_FUNCTION($0) {{
     } else {
         None
     };
-    builder::fixed_shader_graph(
-        api,
-        &inputs,
-        &outputs,
-        [rows, slices, 1],
-        &source,
-        readout,
-        projection,
-        fanout,
-        prelude,
-    )
+    let emit = |stream: Option<builder::StreamPrelude<'_>>| {
+        builder::fixed_shader_graph(
+            api,
+            &inputs,
+            &outputs,
+            [rows, slices, 1],
+            &source,
+            readout,
+            projection,
+            fanout,
+            prelude,
+            stream,
+        )
+    };
+    if let Some(stream) = stream {
+        let offset = shared_weights
+            .ok_or_else(|| error("stream projection requires a shared weight bank"))?
+            .stream_offset;
+        stream.sources(tokens, offset, subgroup, |stream| emit(Some(stream)))
+    } else {
+        emit(None)
+    }
 }
 
 fn projection_view_shader(offset: usize) -> String {

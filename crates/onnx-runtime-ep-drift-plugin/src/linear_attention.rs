@@ -114,6 +114,7 @@ pub(super) struct Spec {
     convolution_qkv: Option<[usize; 3]>,
     qkv_convolution: Option<QkvConvolution>,
     input_projections: Option<InputProjections>,
+    stream: Option<StreamProjection>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,14 +206,158 @@ impl InputProjections {
 }
 
 #[derive(Clone, Copy)]
+struct StreamProjection {
+    up: Projection,
+    down: Projection,
+    start: usize,
+    groups: usize,
+    divisor: f32,
+}
+
+impl StreamProjection {
+    fn parse(node: &Node) -> Result<Option<Self>> {
+        use onnx_runtime_ir::Attribute;
+        let Some(geometry) = node.attr("stream_mix_projection") else {
+            return Ok(None);
+        };
+        let Some([depth, columns, start, middle, width, groups]) = geometry.as_ints() else {
+            return Err(error("stream mixing requires six projection extents"));
+        };
+        let up = Projection::parse(&Attribute::Ints(vec![*columns, *depth]))?;
+        let down = Projection::parse(&Attribute::Ints(vec![*width, *middle]))?;
+        let start =
+            usize::try_from(*start).map_err(|_| error("invalid stream projection slice"))?;
+        let groups = usize::try_from(*groups)
+            .ok()
+            .filter(|&n| n > 1 && down.columns.is_multiple_of(n))
+            .ok_or_else(|| error("invalid stream projection group count"))?;
+        let divisor = node
+            .attr("stream_mix_divisor")
+            .and_then(Attribute::as_float)
+            .filter(|x| x.is_finite() && *x != 0.0)
+            .ok_or_else(|| error("stream projection requires a nonzero finite divisor"))?;
+        if start
+            .checked_add(down.depth)
+            .is_none_or(|end| end > up.columns)
+            || down.columns != up.depth
+            || (up.bytes + down.bytes) > 32 * 1024 * 1024
+        {
+            return Err(error(
+                "stream projection banks exceed their source or staging extent",
+            ));
+        }
+        Ok(Some(Self {
+            up,
+            down,
+            start,
+            groups,
+            divisor,
+        }))
+    }
+
+    fn sources(
+        self,
+        rows: i32,
+        base: usize,
+        subgroup: bool,
+        consume: impl FnOnce(
+            crate::region::builder::StreamPrelude<'_>,
+        ) -> Result<std::ptr::NonNull<c_void>>,
+    ) -> Result<std::ptr::NonNull<c_void>> {
+        use crate::packed_matmul::parallel::{sigmoid_mean_shader, slice_swish_shader};
+        use crate::packed_matmul::{
+            BLOCKS_PER_PARTIAL, MAX_PARTIALS, projection_shader, q8_bank,
+            short_subgroup_projection, subgroup_projection_mean,
+        };
+        use crate::region::builder::{PackedProjectionStage, ProjectionOutputs, StreamPrelude};
+        use onnx_runtime_ir::packed_matmul::SliceSwish;
+
+        let project = |p: Projection, offset| q8_bank(p.block_bytes, p.row_bytes, offset, "column");
+        let partials = |blocks: usize| blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
+        let up_partials = partials(self.up.blocks);
+        let down_partials = partials(self.down.blocks);
+        let subgroup = subgroup && rows == 1;
+        let up_subgroup = subgroup && up_partials > 1;
+        let up_source = projection_shader(
+            self.up.columns,
+            self.up.blocks,
+            up_partials,
+            up_subgroup,
+            &project(self.up, base),
+        );
+        let dot = project(self.down, base + self.up.bytes);
+        let down_subgroup = subgroup && self.down.blocks >= 4;
+        let down_source = if down_subgroup && self.down.blocks <= 8 {
+            short_subgroup_projection(self.down.columns, self.down.blocks, &dot)
+        } else {
+            projection_shader(
+                self.down.columns,
+                self.down.blocks,
+                down_partials,
+                down_subgroup,
+                &dot,
+            )
+        };
+        let width = self.down.columns / self.groups;
+        let shape = [1, 1, rows, width as i32];
+        let tail;
+        let outputs = if down_subgroup && self.down.blocks <= 8 && self.groups <= 4 {
+            tail = subgroup_projection_mean(width, self.down.blocks, self.groups, &dot);
+            ProjectionOutputs::SeparateWithSubgroupTail {
+                shape,
+                shader: &tail,
+            }
+        } else {
+            tail = sigmoid_mean_shader(width, self.groups);
+            ProjectionOutputs::SeparateWithTail {
+                shape,
+                shader: &tail,
+            }
+        };
+        let gate = slice_swish_shader(&SliceSwish {
+            start: self.start,
+            width: self.down.depth,
+            divisor: self.divisor,
+            down_width: self.down.columns,
+            down_dtype: DataType::Uint8,
+            mean_groups: self.groups,
+        });
+        consume(StreamPrelude {
+            activation: [1, 1, rows, self.up.depth as i32],
+            projection: (if up_subgroup { 0 } else { up_partials as i32 }, &up_source),
+            stage: PackedProjectionStage {
+                bank_output: [1, 1, rows, self.up.columns as i32],
+                gate_output: [1, 1, rows, self.down.depth as i32],
+                down_output: [1, 1, rows, self.down.columns as i32],
+                gate_shader: &gate,
+                down: (
+                    if down_subgroup {
+                        0
+                    } else {
+                        down_partials as i32
+                    },
+                    &down_source,
+                ),
+                outputs,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 struct SharedProjectionWeights {
     rates_offset: usize,
     output_offset: usize,
     bytes: usize,
+    stream_offset: usize,
 }
 
 impl SharedProjectionWeights {
-    fn new(input: InputProjections, output: Projection) -> Option<Self> {
+    fn new(
+        input: InputProjections,
+        output: Projection,
+        stream: Option<StreamProjection>,
+    ) -> Option<Self> {
         let rates_offset = input.qkv.bytes;
         let rates_bytes = input
             .gate_columns
@@ -223,8 +368,16 @@ impl SharedProjectionWeights {
         if !rates_offset.is_multiple_of(16) || !output_offset.is_multiple_of(16) {
             return None;
         }
-        let bytes = output_offset.checked_add(output.bytes)?;
+        let stream_offset = output_offset.checked_add(output.bytes)?;
+        if stream.is_some_and(|stream| {
+            !stream_offset.is_multiple_of(16) || !stream.up.bytes.is_multiple_of(16)
+        }) {
+            return None;
+        }
+        let bytes = stream_offset
+            .checked_add(stream.map_or(0, |stream| stream.up.bytes + stream.down.bytes))?;
         (bytes <= i32::MAX as usize).then_some(Self {
+            stream_offset,
             rates_offset,
             output_offset,
             bytes,
@@ -297,7 +450,8 @@ impl Spec {
                 "input projections require token-major QKV convolution",
             ));
         }
-        let trajectory = output(2) && (qkv_convolution.is_none() || output(3));
+        let stream = StreamProjection::parse(node)?;
+        let trajectory = output(2) && (qkv_convolution.is_none() || output(3) && stream.is_none());
         let projected = node.attr("readout_projection").is_some();
         let decay_softplus = match node.attr("decay_softplus") {
             None => false,
@@ -319,7 +473,7 @@ impl Spec {
                 } else {
                     8 + usize::from(projected)
                 };
-                node.inputs.len() != arity
+                node.inputs.len() != arity + 2 * usize::from(stream.is_some())
                     || !slot(6)
                     || !slot(7)
                     || slot(8) != projected
@@ -347,6 +501,29 @@ impl Spec {
                 "bind query, key, and value, optional state/decay/beta, and valid output slots",
             ));
         }
+        if let Some(stream) = stream {
+            let (Some(input), Some(projection)) = (
+                input_projections,
+                node.attr("readout_projection")
+                    .map(Projection::parse)
+                    .transpose()?,
+            ) else {
+                return Err(error(
+                    "stream mixing requires projected attention and readout",
+                ));
+            };
+            if !fused
+                || !slot(15)
+                || !slot(16)
+                || !output(3)
+                || stream.down.columns / stream.groups != input.qkv.depth
+                || SharedProjectionWeights::new(input, projection, Some(stream)).is_none()
+            {
+                return Err(error(
+                    "stream projection does not fit the projected attention ports",
+                ));
+            }
+        }
         for name in node.attributes.keys() {
             match name.as_str() {
                 "q_num_heads" | "kv_num_heads" | "update_rule" | "scale" => {}
@@ -364,6 +541,8 @@ impl Spec {
                 | "convolution_qkv_widths"
                 | "qkv_convolution"
                 | "attention_input_projections"
+                | "stream_mix_projection"
+                | "stream_mix_divisor"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -496,6 +675,7 @@ impl Spec {
             input_l2: [query_l2?, key_l2?],
             convolution_qkv,
             input_projections,
+            stream,
             qkv_convolution,
             gates: GateInputs {
                 groups,
@@ -587,7 +767,8 @@ impl Spec {
         }
         if let Some(p) = self.input_projections {
             let dims = |slot| shapes.get(slot).map(|shape: &Shape| shape.as_slice());
-            if shapes[0][2].as_static() != Some(p.qkv.depth)
+            if shapes[0][2].as_static()
+                != Some(self.stream.map_or(p.qkv.depth, |stream| stream.up.depth))
                 || dtypes.get(13..15) != Some(&[DataType::Uint8, p.gate_dtype])
                 || !matches!(dims(13), Some([bytes]) if bytes.as_static() == Some(p.qkv.bytes))
                 || !matches!(dims(14), Some([n, k]) if n.as_static() == Some(p.gate_columns) && k.as_static() == Some(p.qkv.depth))
@@ -597,6 +778,17 @@ impl Spec {
                     "attention input projection weights or head count disagree with metadata",
                 ));
             }
+        }
+        if let Some(stream) = self.stream
+            && (dtypes.get(15..17) != Some(&[DataType::Uint8; 2])
+                || shapes.get(15).map(Vec::as_slice)
+                    != Some(&[onnx_runtime_ir::Dim::Static(stream.up.bytes)])
+                || shapes.get(16).map(Vec::as_slice)
+                    != Some(&[onnx_runtime_ir::Dim::Static(stream.down.bytes)]))
+        {
+            return Err(error(
+                "stream mixing requires two packed UINT8 weight banks",
+            ));
         }
         let mut ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
         if let Some(widths) = self.convolution_qkv
@@ -801,12 +993,19 @@ impl Spec {
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        let shared_weights = self.stream.and_then(|stream| {
+            self.input_projections
+                .zip(self.projection)
+                .and_then(|(input, output)| {
+                    SharedProjectionWeights::new(input, output, Some(stream))
+                })
+        });
         Box::new(LinearAttention {
             spec: self,
             backend,
             cache: Mutex::new(None),
             immutable_weights: false,
-            shared_weights: None,
+            shared_weights,
         })
     }
 }
@@ -847,6 +1046,10 @@ struct CompiledAttention {
 impl Kernel for LinearAttention {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_weights = constants.get(8) == Some(&true);
+        if self.spec.stream.is_some() {
+            self.immutable_weights &= constants.get(13..17) == Some(&[true; 4]);
+            return;
+        }
         self.shared_weights = if self.immutable_weights
             && constants.get(13..15) == Some(&[true, true])
             && self.backend.run_filled.is_some()
@@ -854,7 +1057,7 @@ impl Kernel for LinearAttention {
             self.spec
                 .input_projections
                 .zip(self.spec.projection)
-                .and_then(|(input, output)| SharedProjectionWeights::new(input, output))
+                .and_then(|(input, output)| SharedProjectionWeights::new(input, output, None))
         } else {
             None
         };
@@ -874,7 +1077,7 @@ impl Kernel for LinearAttention {
         let [q_shape, k_shape, v_shape] = if let Some(widths) = self.spec.convolution_qkv {
             unpacked_shapes = qkv_shapes(
                 &if self.spec.input_projections.is_some() {
-                    if !matches!(q.shape, [_, _, depth] if *depth == self.spec.input_projections.unwrap().qkv.depth)
+                    if !matches!(q.shape, [_, _, depth] if *depth == self.spec.stream.map_or(self.spec.input_projections.unwrap().qkv.depth, |stream| stream.up.depth))
                     {
                         return Err(error(
                             "input projection activation requires matching [B,T,K]",
@@ -1104,6 +1307,24 @@ impl Kernel for LinearAttention {
         {
             shared_bank_bytes.push(output);
         }
+        if let Some(stream) = self.spec.stream {
+            for (slot, expected) in [(15, stream.up.bytes), (16, stream.down.bytes)] {
+                let view = input(slot).ok_or_else(|| error("bind stream projection weights"))?;
+                if view.dtype != DataType::Uint8
+                    || view.shape != [expected]
+                    || !view.is_contiguous()
+                    || !view.device.is_host_accessible()
+                {
+                    return Err(error(
+                        "stream projection bank differs from packed weight metadata",
+                    ));
+                }
+                view.validate()?;
+                // SAFETY: the dense validated bank spans the complete packed input.
+                shared_bank_bytes
+                    .push(unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), expected) });
+            }
+        }
         let mut output_shape = geom.output;
         if let Some(projection) = self.spec.projection {
             output_shape[2] = projection.columns;
@@ -1149,6 +1370,17 @@ impl Kernel for LinearAttention {
                 );
             }
         }
+        if let Some(stream) = self.spec.stream {
+            let [batch, sequence, _] = geom.output;
+            let injection = state_outputs
+                .get(2)
+                .ok_or_else(|| error("bind stream injection output"))?;
+            validate_output(
+                injection,
+                DataType::Float32,
+                &[batch, sequence, stream.up.columns],
+            )?;
+        }
         let [batch, seq, hidden] = geom.output;
         if batch == 0 || hidden == 0 {
             return Ok(());
@@ -1192,6 +1424,7 @@ impl Kernel for LinearAttention {
                 self.spec.qkv_convolution,
                 self.spec.input_projections,
                 self.shared_weights,
+                self.spec.stream,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,
@@ -1229,7 +1462,8 @@ impl Kernel for LinearAttention {
                 .iter_mut()
                 .take(
                     1 + usize::from(self.spec.trajectory)
-                        + usize::from(self.spec.input_projections.is_some()),
+                        + usize::from(self.spec.input_projections.is_some())
+                        + usize::from(self.spec.stream.is_some()),
                 )
                 .filter(|s| !s.is_absent())
                 .map(|s| (s.data_ptr_mut::<u8>(), s.byte_size())),

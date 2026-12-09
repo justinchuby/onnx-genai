@@ -1430,6 +1430,11 @@ impl ExecutionProvider for DriftProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        if self.backend.name == "metal" {
+            passes.push(Box::new(
+                onnx_runtime_optimizer::linear_attention_readout::StreamAttentionFusion,
+            ));
+        }
         passes.push(Box::new(
             onnx_runtime_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
         ));

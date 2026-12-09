@@ -878,6 +878,12 @@ pub(crate) struct ShaderProjection<'a> {
     pub source: &'a str,
 }
 
+pub(crate) struct StreamPrelude<'a> {
+    pub activation: Shape,
+    pub projection: (i32, &'a str),
+    pub stage: PackedProjectionStage<'a>,
+}
+
 pub(crate) struct AttentionPrelude<'a> {
     pub shared_weights: Option<Shape>,
     pub qkv: ShaderProjection<'a>,
@@ -905,6 +911,7 @@ pub(crate) fn fixed_shader_graph(
     projection: Option<ShaderProjection<'_>>,
     fanout: Option<ShaderFanout<'_>>,
     prelude: Option<AttentionPrelude<'_>>,
+    stream: Option<StreamPrelude<'_>>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
@@ -915,9 +922,13 @@ pub(crate) fn fixed_shader_graph(
     let mut inputs = Vec::with_capacity(ports.len());
     let mut derived = None;
     let mut shared_weights = None;
+    let mut stream_injection = None;
     let projected = if let Some(prelude) = &prelude {
         // SAFETY: activation is an unbound FP32 runtime operand.
-        let activation = unsafe { builder.input(prelude.qkv.activation, None)? };
+        let shape = stream
+            .as_ref()
+            .map_or(prelude.qkv.activation, |stage| stage.activation);
+        let activation = unsafe { builder.input(shape, None)? };
         let (qkv_weights, gate_weights) = if let Some(shape) = prelude.shared_weights {
             let weights = builder.word_input(shape)?;
             shared_weights = Some(weights);
@@ -927,6 +938,29 @@ pub(crate) fn fixed_shader_graph(
                 builder.word_input(prelude.qkv.weights)?,
                 builder.word_input(prelude.rates.weights)?,
             )
+        };
+        let activation = if let Some(stream) = stream {
+            let emitted = append_packed_projection_chain(
+                &mut builder,
+                activation,
+                qkv_weights,
+                stream.projection,
+                stream.stage,
+            )?;
+            let [injection, mixed] = emitted.as_slice() else {
+                return Err(invalid(
+                    "stream projection must emit injection and mixed activation",
+                ));
+            };
+            if mixed.shape != prelude.qkv.activation {
+                return Err(invalid(
+                    "stream mixture shape differs from attention activation",
+                ));
+            }
+            stream_injection = Some(*injection);
+            *mixed
+        } else {
+            activation
         };
         let qkv = append_projection(
             &mut builder,
@@ -1074,6 +1108,9 @@ pub(crate) fn fixed_shader_graph(
     }
     if let Some((_, _, _, history)) = derived {
         results.push(history);
+    }
+    if let Some(injection) = stream_injection {
+        results.push(injection);
     }
     builder.finish(&results)
 }
