@@ -535,23 +535,35 @@ MAIN_FUNCTION($0) {{
 }
 
 fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
-    let delta = packed_shader::read_half("delta", 0);
+    let delta = packed_shader::widen_half(
+        "delta",
+        "(ucl::Reinterpret<int, uint>(head[word_offset]) >> shift) & 65535u",
+    );
     format!(
         r#"
     for (int block = first_block; block < last_block; block += step) {{
       int base = {bank} + {column} * {row_bytes} + block * {block_bytes};
+      // Every 34-byte Q8_0 block spans exactly three 16-byte vectors.
+      int vector = base / 16;
+      int word_offset = (base / 4) % 4;
+      uint shift = ucl::Convert<uint>(8 * (base % 4));
+      int4 head = args.weights.Read(0, 0, vector);
+      int4 body = args.weights.Read(0, 0, vector + 1);
+      int4 tail = args.weights.Read(0, 0, vector + 2);
       {delta}
       float dot = 0.0f;
       for (int word = 0; word < 8; ++word) {{
-        int byte = base + 2 + 4 * word;
-        int i = byte / 4;
-        uint digits = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, i / 4)[i % 4]);
-        // A Q8_0 block's scale is two bytes and its data is either word-aligned
-        // or starts at the upper halfword. Gather all four digits together.
-        if (byte % 4 != 0) {{
-          int next = i + 1;
-          uint upper = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, next / 4)[next % 4]);
-          digits = (digits >> 16u) | (upper << 16u);
+        int low_index = word_offset + word;
+        int high_index = low_index + 1;
+        int low_lane = low_index % 4;
+        int high_lane = high_index % 4;
+        int high_word = high_index < 4 ? head[high_lane] : (high_index < 8 ? body[high_lane] : tail[high_lane]);
+        uint high = ucl::Reinterpret<int, uint>(high_word);
+        uint digits = high;
+        if (shift == 0u) {{
+          int low_word = low_index < 4 ? head[low_lane] : (low_index < 8 ? body[low_lane] : tail[low_lane]);
+          uint low = ucl::Reinterpret<int, uint>(low_word);
+          digits = (low >> 16u) | (high << 16u);
         }}
         float4 x = args.x.Read(row, 0, block * 8 + word);
         float4 q;
