@@ -4,7 +4,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::{Readout, error};
+use super::{Projection, Readout, error};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
 pub(super) fn compile(
@@ -12,6 +12,7 @@ pub(super) fn compile(
     geometry: [i32; 15],
     scale: f32,
     readout: Option<Readout>,
+    projection: Option<Projection>,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -246,10 +247,44 @@ MAIN_FUNCTION($0) {{
             gate: outputs[0].shape,
             source,
         });
-    builder::fixed_shader_graph(api, &inputs, &outputs, [rows, slices, 1], &source, readout)
+    let subgroup = api.add_subgroup_shader.is_some();
+    let projection_source = projection.map(|p| {
+        crate::packed_matmul::shader(p.columns, p.blocks, p.block_bytes, p.row_bytes, 1, subgroup)
+    });
+    let projection = projection
+        .zip(projection_source.as_deref())
+        .map(|(p, source)| builder::ShaderProjection {
+            activation: [1, 1, tokens, p.depth as i32],
+            weights: [1, 1, 1, p.bytes.div_ceil(4) as i32],
+            output: [1, 1, tokens, p.columns as i32],
+            partials: i32::from(!subgroup),
+            source,
+        });
+    builder::fixed_shader_graph(
+        api,
+        &inputs,
+        &outputs,
+        [rows, slices, 1],
+        &source,
+        readout,
+        projection,
+    )
 }
 
-fn readout_shader(Readout { epsilon, sigmoid }: Readout) -> String {
+fn readout_shader(
+    Readout {
+        epsilon,
+        sigmoid,
+        head_group,
+    }: Readout,
+) -> String {
+    let output_head = if head_group == 1 {
+        "head".into()
+    } else {
+        format!(
+            "(head % {head_group}) * (args.output.Width() / {head_group}) + head / {head_group}"
+        )
+    };
     let apply = if sigmoid { "sigmoid" } else { "sigmoid * gate" };
     format!(
         r#"
@@ -277,7 +312,7 @@ MAIN_FUNCTION($0) {{
     if (!{sigmoid} && ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
     result[lane] = y[lane] * scale[lane] * activated;
   }}
-  args.output.Write(result, head, token, slice);
+  args.output.Write(result, {output_head}, token, slice);
 }}
 "#
     )

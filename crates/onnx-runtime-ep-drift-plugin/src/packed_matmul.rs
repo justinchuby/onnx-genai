@@ -166,12 +166,12 @@ struct CompiledTile {
     resident_weights: Option<usize>,
 }
 
-struct FillWeights<'a> {
-    banks: &'a [&'a [u8]],
-    resident: &'a mut Option<usize>,
+pub(super) struct FillWeights<'a> {
+    pub banks: &'a [&'a [u8]],
+    pub resident: &'a mut Option<usize>,
 }
 
-unsafe extern "C" fn fill_weights(
+pub(super) unsafe extern "C" fn fill_weights(
     context: *mut c_void,
     destination: *mut c_void,
     bytes: usize,
@@ -464,7 +464,7 @@ impl Kernel for PackedMatMul {
     }
 }
 
-fn shader(
+pub(super) fn shader(
     columns: usize,
     blocks: usize,
     block_bytes: usize,

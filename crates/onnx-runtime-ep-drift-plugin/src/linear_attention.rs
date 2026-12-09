@@ -33,6 +33,53 @@ fn is_readout(node: &Node, opset: u64) -> bool {
 struct Readout {
     epsilon: f32,
     sigmoid: bool,
+    head_group: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Projection {
+    columns: usize,
+    depth: usize,
+    blocks: usize,
+    block_bytes: usize,
+    row_bytes: usize,
+    bytes: usize,
+}
+
+impl Projection {
+    fn parse(attr: &onnx_runtime_ir::Attribute) -> Result<Self> {
+        let Some([columns, depth]) = attr.as_ints() else {
+            return Err(error("readout_projection requires [columns, depth]"));
+        };
+        let extent = |n| {
+            usize::try_from(n)
+                .ok()
+                .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        };
+        let (Some(columns), Some(depth)) = (extent(*columns), extent(*depth)) else {
+            return Err(error(
+                "readout projection dimensions must be positive INT32 extents",
+            ));
+        };
+        let (block_width, block_bytes) = onnx_runtime_ir::dequantize_packed::Format::Q8_0.block();
+        if !depth.is_multiple_of(block_width) {
+            return Err(error("readout Q8_0 projection depth must be block aligned"));
+        }
+        let blocks = depth / block_width;
+        let row_bytes = blocks * block_bytes;
+        let bytes = columns
+            .checked_mul(row_bytes)
+            .filter(|&n| n <= 32 * 1024 * 1024)
+            .ok_or_else(|| error("readout Q8_0 projection exceeds the packed matrix tile limit"))?;
+        Ok(Self {
+            columns,
+            depth,
+            blocks,
+            block_bytes,
+            row_bytes,
+            bytes,
+        })
+    }
 }
 
 fn error(detail: impl std::fmt::Display) -> EpError {
@@ -60,6 +107,7 @@ pub(super) struct Spec {
     trajectory: bool,
     window: usize,
     readout: Option<Readout>,
+    projection: Option<Projection>,
 }
 
 struct Geometry {
@@ -98,7 +146,10 @@ impl Spec {
         let trajectory = output(2);
         if !(fused || matches(node, opset))
             || if fused {
-                node.inputs.len() != 8 || !slot(6) || !slot(7)
+                node.inputs.len() != 8 + usize::from(node.attr("readout_projection").is_some())
+                    || !slot(6)
+                    || !slot(7)
+                    || (node.inputs.len() == 9 && !slot(8))
             } else {
                 node.inputs.len() > 6
             }
@@ -119,7 +170,9 @@ impl Spec {
             match name.as_str() {
                 "q_num_heads" | "kv_num_heads" | "update_rule" | "scale" => {}
                 "state_window" if !standard => {}
-                "readout_epsilon" | "readout_gate" if fused => {}
+                "readout_epsilon" | "readout_gate" | "readout_head_group"
+                | "readout_projection"
+                    if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
             }
@@ -163,6 +216,7 @@ impl Spec {
                 (value != 0.0).then_some(value)
             }
         };
+        let heads = Heads::from_node(node, standard.then_some(opset)).map_err(error)?;
         let readout = if fused {
             let epsilon = node
                 .attr("readout_epsilon")
@@ -174,13 +228,25 @@ impl Spec {
                 Some(1) => true,
                 _ => return Err(error("readout gate must select Swish or Sigmoid")),
             };
-            Some(Readout { epsilon, sigmoid })
+            let head_group = match node.attr("readout_head_group") {
+                None => 1,
+                Some(value) => value
+                    .as_int()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&n| n > 1 && heads.output.is_multiple_of(n as usize))
+                    .ok_or_else(|| error("readout head group must divide the output head count"))?,
+            };
+            Some(Readout {
+                epsilon,
+                sigmoid,
+                head_group,
+            })
         } else {
             None
         };
         Ok(Self {
             standard,
-            heads: Heads::from_node(node, standard.then_some(opset)).map_err(error)?,
+            heads,
             scale,
             decay: needs_decay,
             beta: needs_beta,
@@ -189,6 +255,10 @@ impl Spec {
             trajectory,
             window,
             readout,
+            projection: node
+                .attr("readout_projection")
+                .map(Projection::parse)
+                .transpose()?,
         })
     }
 
@@ -222,6 +292,14 @@ impl Spec {
         {
             return Err(error(
                 "readout requires FP32 attention, vector scale and rank-four gate",
+            ));
+        }
+        if let Some(projection) = self.projection
+            && (dtypes.get(8) != Some(&DataType::Uint8)
+                || !matches!(shapes.get(8).map(|s| s.as_slice()), Some([dim]) if dim.as_static() == Some(projection.bytes)))
+        {
+            return Err(error(
+                "readout projection needs a packed UINT8 weight vector",
             ));
         }
         let ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
@@ -406,6 +484,7 @@ impl Spec {
             spec: self,
             backend,
             cache: Mutex::new(None),
+            immutable_weights: false,
         })
     }
 }
@@ -413,10 +492,21 @@ impl Spec {
 struct LinearAttention {
     spec: Spec,
     backend: Arc<Backend>,
-    cache: Mutex<Option<([i32; 15], DeviceGraph)>>,
+    cache: Mutex<Option<CompiledAttention>>,
+    immutable_weights: bool,
+}
+
+struct CompiledAttention {
+    dimensions: [i32; 15],
+    graph: DeviceGraph,
+    resident_weights: Option<usize>,
 }
 
 impl Kernel for LinearAttention {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_weights = constants.get(8) == Some(&true);
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let [q, k, v, ..] = inputs else {
             return Err(error("bind query, key, and value"));
@@ -507,6 +597,28 @@ impl Kernel for LinearAttention {
                 unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
             sources.push(WordInput::new(bytes));
         }
+        let weights = if let Some(projection) = self.spec.projection {
+            let view = input(8).ok_or_else(|| error("bind readout projection weights"))?;
+            if geom.output[2] != projection.depth
+                || view.shape != [projection.bytes]
+                || view.dtype != DataType::Uint8
+                || !view.is_contiguous()
+                || !view.device.is_host_accessible()
+            {
+                return Err(error(
+                    "readout output width or packed UINT8 projection weights disagree with metadata",
+                ));
+            }
+            view.validate()?;
+            // SAFETY: the validated host view spans the complete packed bank.
+            Some(unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) })
+        } else {
+            None
+        };
+        let mut output_shape = geom.output;
+        if let Some(projection) = self.spec.projection {
+            output_shape[2] = projection.columns;
+        }
         let validate_output = |view: &TensorMut, dtype: DataType, shape: &[usize]| -> Result<()> {
             if view.dtype != dtype
                 || view.shape != shape
@@ -521,7 +633,7 @@ impl Kernel for LinearAttention {
             view.validate()?;
             Ok(())
         };
-        validate_output(y, geom.activation, &geom.output)?;
+        validate_output(y, geom.activation, &output_shape)?;
         if let Some(state) = state_outputs.first().filter(|s| !s.is_absent()) {
             validate_output(state, geom.state_type, &geom.state_shape())?;
         }
@@ -551,34 +663,41 @@ impl Kernel for LinearAttention {
             .lock()
             .map_err(|_| error("compiled graph lock is poisoned; recreate the session"))?;
         let mut failure = [0; 1024];
-        let graph = match compiled.as_ref() {
-            Some((key, graph)) if key == &geom.descriptor => graph,
-            _ => {
-                let scale = self
-                    .spec
-                    .scale
-                    .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
-                let handle = shader::compile(
-                    &self.backend.builder_api,
-                    geom.descriptor,
-                    scale,
-                    self.spec.readout,
-                )?;
-                &compiled
-                    .insert((
-                        geom.descriptor,
-                        DeviceGraph {
-                            handle,
-                            backend: Arc::clone(&self.backend),
-                        },
-                    ))
-                    .1
-            }
-        };
-        let source_ptrs = sources
+        if compiled
+            .as_ref()
+            .is_none_or(|entry| entry.dimensions != geom.descriptor)
+        {
+            let scale = self
+                .spec
+                .scale
+                .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
+            let handle = shader::compile(
+                &self.backend.builder_api,
+                geom.descriptor,
+                scale,
+                self.spec.readout,
+                self.spec.projection,
+            )?;
+            *compiled = Some(CompiledAttention {
+                dimensions: geom.descriptor,
+                graph: DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+                resident_weights: None,
+            });
+        }
+        let entry = compiled.as_mut().expect("attention graph was compiled");
+        let graph = &entry.graph;
+        let mut source_ptrs = sources
             .iter()
             .map(|src| src.as_ptr().cast())
             .collect::<Vec<_>>();
+        let weight_port = source_ptrs.len();
+        let mut staged_weights = None;
+        if weights.is_some() {
+            source_ptrs.push(std::ptr::null());
+        }
         let mut destinations = vec![(y.data_ptr_mut::<u8>(), y.byte_size())];
         destinations.extend(
             state_outputs
@@ -590,6 +709,38 @@ impl Kernel for LinearAttention {
             &destinations,
             &mut Vec::with_capacity(destinations.len()),
             &mut |target| {
+                if let Some(weights) = weights {
+                    if self.immutable_weights
+                        && let Some(run_filled) = self.backend.run_filled
+                    {
+                        let mut fill = super::packed_matmul::FillWeights {
+                            banks: std::slice::from_ref(&weights),
+                            resident: &mut entry.resident_weights,
+                        };
+                        // SAFETY: pointers and callback borrow the live bindings for the synchronous run.
+                        let status = unsafe {
+                            run_filled(
+                                graph.handle.as_ptr(),
+                                source_ptrs.as_ptr(),
+                                target.as_ptr(),
+                                weight_port,
+                                super::packed_matmul::fill_weights,
+                                (&mut fill as *mut super::packed_matmul::FillWeights<'_>).cast(),
+                                failure.as_mut_ptr(),
+                                failure.len(),
+                            )
+                        };
+                        match status {
+                            0 => return Ok(()),
+                            2 => {}
+                            _ => return Err(diagnostic("run projected LinearAttention", &failure)),
+                        }
+                    }
+                    source_ptrs[weight_port] = staged_weights
+                        .get_or_insert_with(|| WordInput::new(weights))
+                        .as_ptr()
+                        .cast();
+                }
                 // SAFETY: staged pointers cover the live ABI tensor ports and the call is synchronous.
                 let code = unsafe {
                     (self.backend.run)(

@@ -773,6 +773,14 @@ pub(crate) struct ShaderReadout<'a> {
     pub source: &'a str,
 }
 
+pub(crate) struct ShaderProjection<'a> {
+    pub activation: Shape,
+    pub weights: Shape,
+    pub output: Shape,
+    pub partials: i32,
+    pub source: &'a str,
+}
+
 pub(crate) fn fixed_shader_graph(
     api: &Api,
     ports: &[ShaderPort<'_>],
@@ -780,6 +788,7 @@ pub(crate) fn fixed_shader_graph(
     grid: [i32; 3],
     source: &str,
     readout: Option<ShaderReadout<'_>>,
+    projection: Option<ShaderProjection<'_>>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
@@ -817,6 +826,21 @@ pub(crate) fn fixed_shader_graph(
             [(c"readout", *result), (c"scale", scale), (c"gate", gate)],
             result.shape,
             readout.source,
+        )?;
+    }
+    if let Some(projection) = projection {
+        let output = results
+            .first_mut()
+            .ok_or_else(|| invalid("projection requires a primary output"))?;
+        let activation = builder.reshape(*output, projection.activation)?;
+        let weights = builder.word_input(projection.weights)?;
+        *output = append_projection(
+            &mut builder,
+            activation,
+            weights,
+            projection.output,
+            projection.partials,
+            projection.source,
         )?;
     }
     for (port, result) in outputs.iter().zip(&mut results) {
