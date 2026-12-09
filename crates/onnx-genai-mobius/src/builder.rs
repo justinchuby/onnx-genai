@@ -764,6 +764,10 @@ impl OpBuilder<'_> {
         )
     }
     pub fn cast(&mut self, x: &Value, dtype: DataType) -> Result<Value> {
+        if dtype == DataType::Float32 && self.type_info(x)?.is_some_and(|info| info.dtype == dtype)
+        {
+            return Ok(x.clone());
+        }
         self.op(
             Operator::onnx("Cast", self.builder.default_onnx_opset),
             &[x.into()],
@@ -784,6 +788,22 @@ mod tests {
             max_inline_bytes: 4096,
         })
     }
+    #[test]
+    fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
+        let mut graph = builder();
+        let x = graph.input("x", DataType::Float32, vec![3.into()])?;
+        let mut op = graph.ops();
+        assert_eq!(op.cast(&x, DataType::Float32)?, x);
+
+        let narrow = op.cast(&x, DataType::BFloat16)?;
+        let widened = op.cast(&narrow, DataType::Float32)?;
+        assert_ne!(widened, x);
+        assert_eq!(op.type_info(&narrow)?.unwrap().dtype, DataType::BFloat16);
+        assert_eq!(op.type_info(&widened)?.unwrap().dtype, DataType::Float32);
+        assert_eq!(graph.graph.num_nodes(), 2);
+        Ok(())
+    }
+
     struct Linear {
         weight: Parameter,
     }
