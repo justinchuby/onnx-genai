@@ -79,7 +79,19 @@ pub(super) fn compile(
     for (port, shader) in inputs.iter_mut().zip(&preprocess) {
         port.transform = shader.as_deref();
     }
-    let state = [1, window_rows, key_width, value_width];
+    // An aligned flat FP32 state uses the same byte order on the host and
+    // in a Drift buffer. Prefill retains the spatial layout.
+    let flat_state = sequence == 1 && window == 0 && state_format.is_none() && value_width % 4 == 0;
+    let state = if flat_state {
+        [
+            1,
+            1,
+            1,
+            product(product(window_rows, key_width)?, value_width)?,
+        ]
+    } else {
+        [1, window_rows, key_width, value_width]
+    };
     if past {
         inputs.push(port(c"past", state, state_format));
     }
@@ -153,7 +165,9 @@ MAIN_FUNCTION($0) {{
   for (int key_dim = 0; key_dim < key_width; ++key_dim) {
 "#,
     );
-    source.push_str(if past {
+    source.push_str(if past && flat_state {
+        "    state[key_dim] = args.past.Read(0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
+    } else if past {
         "    state[key_dim] = args.past.Read(key_dim, past_row_offset + row, slice);\n"
     } else {
         "    state[key_dim] = ucl::Init<float4>(0.0f);\n"
@@ -248,9 +262,11 @@ MAIN_FUNCTION($0) {{
         );
     }
     if write_each_step {
-        source.push_str(
-            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n",
-        );
+        source.push_str(if flat_state {
+            "      args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
+        } else {
+            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n"
+        });
     }
     source.push_str("    }\n");
     if query_group == 1 {
@@ -294,13 +310,18 @@ MAIN_FUNCTION($0) {{
     }
     source.push_str("  }\n");
     if present && window == 0 && !write_each_step {
-        source.push_str(
+        let write = if flat_state {
+            "args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);"
+        } else {
+            "args.present.Write(state[key_dim], key_dim, row, slice);"
+        };
+        source.push_str(&format!(
             r#"
-  for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-    args.present.Write(state[key_dim], key_dim, row, slice);
-  }
+  for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
+    {write}
+  }}
 "#,
-        );
+        ));
     }
     source.push_str("}\n");
     let readout_source = readout.map(readout_shader);
