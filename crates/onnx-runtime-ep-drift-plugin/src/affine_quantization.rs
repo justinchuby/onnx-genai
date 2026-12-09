@@ -443,7 +443,7 @@ impl DynamicQuantize {
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
         use super::region::builder::ReductionPrimitive as Reduce;
-        use mldrift_sys::v2 as ffi;
+        use mldrift_sys::v3 as ffi;
 
         let mut builder = Builder::new(&backend.builder_api)?;
         let input = builder.float_input(self.wire)?;

@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -482,7 +481,7 @@ fn bind_float(
     }
 }
 
-fn compile_conv(api: &Api, d: [i32; 12]) -> Result<NonNull<c_void>> {
+fn compile_conv(api: &Api, d: [i32; 12]) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         tokens,
         batch,
@@ -809,7 +808,11 @@ const CAPSULE_COPY: &str = r#"
 }
 "#;
 
-fn compile_delta(api: &Api, d: [i32; 12], scale: f32) -> Result<NonNull<c_void>> {
+fn compile_delta(
+    api: &Api,
+    d: [i32; 12],
+    scale: f32,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         tokens,
         batch,
@@ -876,11 +879,11 @@ fn compile_delta(api: &Api, d: [i32; 12], scale: f32) -> Result<NonNull<c_void>>
     };
 
     let descriptor =
-        |name: &'static std::ffi::CStr, bhwc| mldrift_sys::v2::NxrtDriftShaderOutputV1 {
+        |name: &'static std::ffi::CStr, bhwc| mldrift_sys::v3::NxrtDriftShaderOutputV1 {
             name: name.as_ptr(),
-            tensor: mldrift_sys::v2::NxrtDriftTensorDesc {
+            tensor: mldrift_sys::v3::NxrtDriftTensorDesc {
                 bhwc,
-                scalar: mldrift_sys::v2::NXRT_DRIFT_FFI_F32,
+                scalar: mldrift_sys::v3::NXRT_DRIFT_FFI_F32,
             },
         };
     let qk_shape = [1, tokens, query_heads, keys];

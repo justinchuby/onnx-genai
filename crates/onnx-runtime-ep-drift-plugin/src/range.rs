@@ -1,9 +1,6 @@
 //! Construction of a Range with a runtime scalar extent.
 
-use std::{
-    ffi::c_void,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -166,7 +163,10 @@ impl Kernel for RangeKernel {
     }
 }
 
-fn compile(api: &builder::Api, [count, mode]: Geometry) -> Result<std::ptr::NonNull<c_void>> {
+fn compile(
+    api: &builder::Api,
+    [count, mode]: Geometry,
+) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
     let params_shape = [1, 1, 1, 4];
     let shape = [1, 1, 1, count * mode.max(1)];
     if mode == 0 {

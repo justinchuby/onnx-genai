@@ -1,7 +1,6 @@
 //! Tensor-distribution samplers using Drift's indexed GPU random stream.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -355,8 +354,12 @@ fn compile(
     geometry: Geometry,
     multinomial: bool,
     result_words: i32,
-) -> Result<NonNull<c_void>> {
-    let Geometry { rows, classes, samples } = geometry;
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let Geometry {
+        rows,
+        classes,
+        samples,
+    } = geometry;
     let mut builder = Builder::new(api)?;
     let state = builder.word_input([1, 1, 1, 4])?;
     let data = if multinomial {
@@ -395,7 +398,12 @@ fn compile(
     let source = flat_program(
         grid,
         &[
-            READ_STATE, init, SAMPLE_LOOP, index, RANDOM_WORDS, transform,
+            READ_STATE,
+            init,
+            SAMPLE_LOOP,
+            index,
+            RANDOM_WORDS,
+            transform,
             "  }\n  args.output.Write(result, 0, 0, slice);\n}\n",
         ],
     )

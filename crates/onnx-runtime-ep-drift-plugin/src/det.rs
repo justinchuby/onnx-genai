@@ -1,7 +1,6 @@
 //! Batched FP16 and FP32 determinant with partial pivoting on the GPU.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -349,7 +348,7 @@ const FINISH_FLOAT: &str = r#"
 }
 "#;
 
-fn compile(api: &Api, key: PlanKey) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, key: PlanKey) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let PlanKey {
         batch,
         order,

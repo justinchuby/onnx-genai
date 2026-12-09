@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -546,7 +545,11 @@ pub(super) fn feature_input(
 }
 
 impl Operation {
-    fn compile(&self, api: &Api, geometry: [i32; 9]) -> Result<NonNull<c_void>> {
+    fn compile(
+        &self,
+        api: &Api,
+        geometry: [i32; 9],
+    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let [_, storage, rows, features, mode, low, high, count, _] = geometry;
         let mut builder = Builder::new(api)?;
         let matrix = [1, 1, rows, features];

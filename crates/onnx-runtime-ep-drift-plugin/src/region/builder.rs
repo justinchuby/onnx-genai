@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
 
-use mldrift_sys::v2 as ffi;
+use mldrift_sys::v3 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::super::lowering_binary::{ElementwiseOperation, Operation, expand_left};
@@ -47,7 +47,7 @@ impl Api {
         self.table().cast_words.is_some()
     }
 
-    fn table(&self) -> &ffi::NxrtDriftApiV2 {
+    fn table(&self) -> &ffi::NxrtDriftApiV3 {
         self.primitive.table()
     }
 }
@@ -55,7 +55,7 @@ impl Api {
 fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
     function.ok_or_else(|| {
         invalid(format!(
-            "backend omits {name}; rebuild the Drift v2 backend"
+            "backend omits {name}; rebuild the Drift v3 backend"
         ))
     })
 }
@@ -734,7 +734,7 @@ impl<'a> Builder<'a> {
         let ends: Shape = std::array::from_fn(|axis| {
             let step = slice.steps[axis];
             if step < 0 {
-                // The planner validates the last selected index. v2 expects
+                // The planner validates the last selected index. v3 expects
                 // the normalized exclusive end, including -1 at index zero.
                 slice.starts[axis] + step * (slice.output[axis] - 1) - 1
             } else {
@@ -814,7 +814,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(crate) fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
+    pub(crate) fn finish(self, outputs: &[Value]) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let describe = entry(self.api.table().value_desc, "value_desc")?;
         for (index, value) in outputs.iter().enumerate() {
             let mut descriptor = ffi::NxrtDriftTensorDesc {
@@ -840,8 +840,7 @@ impl<'a> Builder<'a> {
             // The compiled executable owns its backend and retains its device.
             unsafe { compile(self.handle.as_ptr(), ids.as_ptr(), ids.len(), out, error) }
         })?;
-        NonNull::new(graph.cast())
-            .ok_or_else(|| invalid("compile Rust region returned no executable"))
+        NonNull::new(graph).ok_or_else(|| invalid("compile Rust region returned no executable"))
     }
 }
 
@@ -892,7 +891,7 @@ pub(crate) fn broadcast(
     left: Shape,
     right: Shape,
     output: Shape,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let op = Operation::from_opcode(code).map_err(invalid)?;
     let mut builder = Builder::new(api)?;
     let left = builder.float_input(left)?;
@@ -901,7 +900,7 @@ pub(crate) fn broadcast(
     builder.finish(&[result])
 }
 
-pub(crate) fn copy_words(api: &Api, words: i32) -> Result<NonNull<c_void>> {
+pub(crate) fn copy_words(api: &Api, words: i32) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let source = builder.word_input([1, 1, 1, words])?;
     builder.finish(&[source])
@@ -912,7 +911,7 @@ pub(crate) fn word_shader<const N: usize>(
     inputs: [(&CStr, Shape); N],
     output: Shape,
     source: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     word_shader_grid(api, inputs, output, None, source)
 }
 
@@ -931,7 +930,7 @@ pub(crate) fn word_shader_grid<const N: usize>(
     output: Shape,
     grid: Option<[i32; 3]>,
     source: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let mut values = Vec::with_capacity(N);
     for (name, shape) in inputs {
@@ -944,7 +943,10 @@ pub(crate) fn word_shader_grid<const N: usize>(
     builder.finish(&[output])
 }
 
-pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void>> {
+pub(crate) fn matrix_product(
+    api: &Api,
+    dims: [i32; 5],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [batch, right_batch, rows, inner, columns] = dims;
     let mut builder = Builder::new(api)?;
     // SAFETY: these are runtime inputs without borrowed constant storage.
@@ -964,7 +966,7 @@ pub(crate) fn concat(
     inputs: &[Shape],
     output: Shape,
     axis: usize,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let inputs = inputs
         .iter()
@@ -988,7 +990,7 @@ pub(crate) fn layout(
     api: &Api,
     shape: Shape,
     primitive: LayoutPrimitive,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this declares an unbound FP32 runtime input port.
     let input = unsafe { builder.input(shape, None)? };
@@ -1008,7 +1010,11 @@ pub(crate) fn layout(
     builder.finish(&[result])
 }
 
-pub(crate) fn expand(api: &Api, input: Shape, output: Shape) -> Result<NonNull<c_void>> {
+pub(crate) fn expand(
+    api: &Api,
+    input: Shape,
+    output: Shape,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     if input
         .into_iter()
         .zip(output)
@@ -1027,7 +1033,7 @@ pub(crate) fn slice(
     starts: Shape,
     steps: Shape,
     output: Shape,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this declares an unbound FP32 runtime input port.
     let input = unsafe { builder.input(input, None)? };
@@ -1048,7 +1054,7 @@ pub(crate) fn transposed_rhs_decode(
     rhs_batch: i32,
     inner: i32,
     columns: i32,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: both inputs are runtime ports without borrowed constants.
     let (left, right) = unsafe {
@@ -1072,7 +1078,7 @@ pub(crate) fn transposed_half_matrix(
     weights: Shape,
     output: Shape,
     shader: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: the runtime inputs are descriptors without borrowed constants.
     let x = unsafe { builder.input(activation, None)? };
@@ -1093,7 +1099,7 @@ pub(crate) fn subgroup_matrix(
     weights: Shape,
     output: Shape,
     source: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: the activation is a runtime input and has no borrowed constant.
     let activation = unsafe { builder.input(activation, None)? };
@@ -1115,7 +1121,7 @@ pub(crate) fn packed_matrix(
     output: Shape,
     partials: i32,
     shader: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input without reading data.
     let activation = unsafe { builder.input(activation, None)? };
@@ -1221,7 +1227,7 @@ impl Builder<'_> {
         result: Value,
         count: i32,
         packed: Option<WordFormat>,
-    ) -> Result<NonNull<c_void>> {
+    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let result = if let Some(format) = packed {
             self.cast_float16_words(result, count, format, false)?
         } else {
@@ -1272,7 +1278,7 @@ pub(crate) fn flat_float_shader(
     count: i32,
     packed: Option<WordFormat>,
     shader: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let input = builder.flat_float_input(count, packed)?;
     let output = builder.named_shader([(c"src", input)], input.shape, shader)?;
@@ -1285,7 +1291,7 @@ pub(crate) fn pairwise_distance(
     right_rows: i32,
     features: i32,
     shader: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let left = builder.flat_float_input(left_rows * features, None)?;
     let right = builder.flat_float_input(right_rows * features, None)?;
@@ -1304,7 +1310,7 @@ pub(crate) fn log_prefix(
     packed: Option<WordFormat>,
     scan_shader: impl Fn(i32, bool) -> String,
     finish_shader: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let shape = [1, 1, 1, elements];
     let mut maximum = builder.flat_float_input(elements, packed)?;
@@ -1385,7 +1391,7 @@ pub(crate) fn fixed_shader_graph(
     fanout: Option<ShaderFanout<'_>>,
     prelude: Option<AttentionPrelude<'_>>,
     stream: Option<StreamPrelude<'_>>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
         elements(shape)
@@ -1594,7 +1600,7 @@ pub(crate) fn packed_projection_chain(
     weights: Shape,
     projection: (i32, &str),
     stage: PackedProjectionStage<'_>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: the activation is an unbound runtime input.
     let activation = unsafe { builder.input(activation, None)? };
@@ -1676,7 +1682,7 @@ pub(crate) fn packed_projection(
     (shader, reduce): (&str, Option<(i32, &str)>),
     down: Option<(Shape, &str)>,
     mixture: Option<Shape>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input and does not read any data.
     let activation = unsafe { builder.input(activation, None)? };
@@ -2061,7 +2067,7 @@ impl Commands {
         instructions: &[RegionNode],
         plan: &[ValuePlan],
         results: &[u32],
-    ) -> Result<NonNull<c_void>> {
+    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let mut builder = Builder::new(api)?;
         let mut values = Vec::with_capacity(plan.len());
         for (index, (input, &constant)) in inputs.iter().zip(constants).enumerate() {
@@ -2565,7 +2571,7 @@ MAIN_FUNCTION($0) {
 
     fn mock_api() -> Api {
         // SAFETY: the generated table contains only optional function pointers.
-        let mut table: ffi::NxrtDriftApiV2 = unsafe { std::mem::zeroed() };
+        let mut table: ffi::NxrtDriftApiV3 = unsafe { std::mem::zeroed() };
         table.open_device = Some(open_device);
         table.release_device = Some(release_device);
         table.create_builder = Some(create);

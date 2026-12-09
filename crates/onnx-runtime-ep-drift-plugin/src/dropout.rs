@@ -9,7 +9,11 @@ use onnx_runtime_ir::{DataType, Node, checked_numel, dropout::*, static_shape};
 
 use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
-fn compile(api: &builder::Api, words: i32, mask_elements: Option<i32>) -> Result<NonNull<c_void>> {
+fn compile(
+    api: &builder::Api,
+    words: i32,
+    mask_elements: Option<i32>,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let Some(elements) = mask_elements else {
         return builder::copy_words(api, words);
     };

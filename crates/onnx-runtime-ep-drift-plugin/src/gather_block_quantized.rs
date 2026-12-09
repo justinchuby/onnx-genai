@@ -1,7 +1,4 @@
-use std::{
-    ffi::c_void,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
@@ -327,7 +324,7 @@ impl GatherKernel {
         packed: Option<&[i32]>,
         scales: Option<&[f32]>,
         zeros: Option<&[i32]>,
-    ) -> Result<std::ptr::NonNull<c_void>> {
+    ) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
         let [
             rows,
             inner,

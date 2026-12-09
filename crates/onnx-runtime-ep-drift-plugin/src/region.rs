@@ -1283,7 +1283,7 @@ impl RegionProgram {
         backend: &Arc<Backend>,
         results: &[u32],
         action: &str,
-    ) -> Result<NonNull<c_void>> {
+    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let constants: Vec<_> = self
             .constants
             .iter()

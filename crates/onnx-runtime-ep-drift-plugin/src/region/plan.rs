@@ -1,6 +1,5 @@
 //! Verify and optimize the region program before sending it to the Drift builder.
 
-use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::{EpError, Result};
@@ -204,7 +203,7 @@ pub(super) unsafe fn compile(
     instructions: &[RegionNode],
     results: &[u32],
     action: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let constants: Vec<_> = constant_data
         .iter()
         .map(|ptr| NonNull::new(ptr.cast_mut()))

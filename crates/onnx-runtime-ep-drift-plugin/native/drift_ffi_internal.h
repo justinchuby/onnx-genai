@@ -18,6 +18,35 @@ ml_drift::TensorHandle AddFloatBufferConstant(ml_drift::GpuModelBuilder &builder
 
 namespace nxrt_drift_ffi {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NXRT_DRIFT_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define NXRT_DRIFT_INTERNAL
+#endif
+NXRT_DRIFT_INTERNAL int RunHost(NxrtDriftExecutable *graph,
+                                     const void *const *inputs,
+                                     void *const *outputs, char *error,
+                                     size_t error_size);
+NXRT_DRIFT_INTERNAL int RunHostMapped(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
+    const NxrtDriftInputMapping *mapping, char *error, size_t error_size);
+NXRT_DRIFT_INTERNAL int RunHostFilled(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
+    size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
+    size_t error_size);
+NXRT_DRIFT_INTERNAL NxrtDriftSharedTensor *
+AllocateSharedTensor(size_t bytes, void **data, char *error,
+                                  size_t error_size);
+NXRT_DRIFT_INTERNAL void
+ReleaseSharedTensor(NxrtDriftSharedTensor *tensor);
+NXRT_DRIFT_INTERNAL void
+SharedTensorTransfers(const NxrtDriftSharedTensor *tensor,
+                                   uint64_t *device_reads,
+                                   uint64_t *device_writes);
+NXRT_DRIFT_INTERNAL const char *BackendName(void);
+#undef NXRT_DRIFT_INTERNAL
+
+
 // The mutex serializes buffer transfers and execution on a device. Backend
 // contexts can have thread affinity. Only a backend advertising thread transfer
 // permits moving the device and its children under exclusive ownership.

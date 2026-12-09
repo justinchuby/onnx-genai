@@ -34,7 +34,7 @@ if [[ $(git -C "$drift_dir" rev-parse HEAD) != "$revision" ]]; then
 fi
 
 package_dir=$(mktemp -d "$drift_dir/nxrt_drift_backend.XXXXXX")
-backend_files=(BUILD backend_internal.h drift_backend.cc drift_backend.h
+backend_files=(BUILD backend_internal.h drift_backend.cc
              drift_ffi.cc drift_ffi_internal.h drift_ffi_builder.cc drift_ffi_resources.cc
              gl_backend.cc metal_backend.mm opencl_backend.cc webgpu_backend.cc)
 staged_library=

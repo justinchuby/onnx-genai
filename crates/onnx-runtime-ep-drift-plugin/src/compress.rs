@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -13,7 +12,7 @@ use super::{Backend, DeviceGraph, diagnostic, region::builder};
 pub(super) fn compile_indexed_copy(
     api: &builder::Api,
     [outer, rows, inner, selected]: [i32; 4],
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     const SOURCE: &str = r#"
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();

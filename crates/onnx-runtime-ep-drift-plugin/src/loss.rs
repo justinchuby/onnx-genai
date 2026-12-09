@@ -1,7 +1,6 @@
 //! GPU class gathering and reduction for ONNX classification losses.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -285,8 +284,8 @@ fn compile(
     [batch, classes, spatial]: [i32; 3],
     reduction: Reduction,
     flags: u32,
-) -> Result<NonNull<c_void>> {
-    use mldrift_sys::v2 as ffi;
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    use mldrift_sys::v3 as ffi;
 
     let weighted = flags & 1 != 0;
     let softmax = flags & 2 != 0;

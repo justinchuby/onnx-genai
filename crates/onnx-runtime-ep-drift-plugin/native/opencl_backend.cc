@@ -1,4 +1,4 @@
-#include "drift_backend.h"
+#include "drift_ffi_internal.h"
 
 #include "backend_internal.h"
 
@@ -64,4 +64,6 @@ std::unique_ptr<Backend> CreateBackend() {
 
 } // namespace nxrt_drift
 
-extern "C" const char *nxrt_drift_backend_name() { return "opencl"; }
+namespace nxrt_drift_ffi {
+const char *BackendName() { return "opencl"; }
+}

@@ -1,6 +1,6 @@
 //! Depthwise causal convolution over the validated flat host tensor ports.
 
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::Result;
 
@@ -16,7 +16,10 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<NonNull<c_void>> {
+pub(super) fn compile(
+    api: &Api,
+    descriptor: [i32; 10],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         batch,
         channels,

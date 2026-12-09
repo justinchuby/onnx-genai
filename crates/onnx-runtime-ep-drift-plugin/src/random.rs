@@ -1,7 +1,6 @@
 //! Node-local random streams shared with the native CPU and CUDA providers.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -238,9 +237,11 @@ fn compile(
     normal: bool,
     offset: f32,
     endpoint: f32,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     if !offset.is_finite() || !endpoint.is_finite() {
-        return Err(failure("distribution parameters must fit finite FP32 values"));
+        return Err(failure(
+            "distribution parameters must fit finite FP32 values",
+        ));
     }
     let mut builder = Builder::new(api)?;
     let state = builder.word_input([1, 1, 1, 4])?;
@@ -256,7 +257,11 @@ fn compile(
     source.push_str("  }\n  args.output.Write(result, 0, 0, slice);\n}\n");
     let bits = |value: f32| format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", value.to_bits());
     // Use bit-exact constants so signed zeros and FP32 extrema survive translation.
-    let highest = if offset < endpoint { endpoint.next_down() } else { offset };
+    let highest = if offset < endpoint {
+        endpoint.next_down()
+    } else {
+        offset
+    };
     let source = source
         .replace("args.words_per_sample", if normal { "2" } else { "1" })
         .replace("args.offset", &bits(offset))

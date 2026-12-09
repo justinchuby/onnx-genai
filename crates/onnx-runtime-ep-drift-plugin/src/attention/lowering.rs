@@ -1,6 +1,6 @@
 //! Shared attention scores, row softmax, value reduction and cache assembly.
 
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::{EpError, Result};
 
@@ -657,7 +657,7 @@ pub(crate) fn compile(
     api: &Api,
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         batch,
         qh,
@@ -800,7 +800,7 @@ pub(crate) fn compile_multi_head(
     api: &Api,
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     use crate::lowering_binary::ElementwiseOperation;
     let [
         batch,
@@ -957,7 +957,7 @@ pub(crate) fn compile_packed(
     ]: [i32; 9],
     segments: &[i32],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     use crate::lowering_binary::ElementwiseOperation;
     use crate::region::builder::WordFormat;
     let mut builder = Builder::new(api)?;
@@ -1101,7 +1101,6 @@ pub(crate) fn compile_packed(
         builder.finish(&[output])
     }
 }
-
 
 // Preserve IEEE addition when the GPU compiler treats arithmetic with a
 // statically known infinity as undefined under fast math.

@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -243,7 +242,11 @@ impl Kernel for Vectorizer {
     }
 }
 
-fn compile(api: &Api, geometry: &Geometry, widths: &Widths) -> Result<NonNull<c_void>> {
+fn compile(
+    api: &Api,
+    geometry: &Geometry,
+    widths: &Widths,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let mut parts = Vec::with_capacity(geometry.widths.len());
     let rows = geometry.rows;

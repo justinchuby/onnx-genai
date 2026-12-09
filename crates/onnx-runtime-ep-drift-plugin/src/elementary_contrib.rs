@@ -1,7 +1,6 @@
 //! GPU elementary com.microsoft operators with explicit reduced-precision rounding.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -443,7 +442,7 @@ fn stage(
     builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)
 }
 
-fn compile(api: &Api, geometry: &Geometry) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, geometry: &Geometry) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [op, storage, parameter, channels, scale_storage] = geometry.config;
     let mut builder = Builder::new(api)?;
     if op == 3 {
@@ -474,7 +473,12 @@ fn compile(api: &Api, geometry: &Geometry) -> Result<NonNull<c_void>> {
         let gate = stage(&mut builder, count, &[(c"x", z)], SIGMOID)?;
         let gate = round(&mut builder, gate, count, storage)?;
         let basis = if op == 0 { x } else { z };
-        stage(&mut builder, count, &[(c"x", basis), (c"y", gate)], MULTIPLY)?
+        stage(
+            &mut builder,
+            count,
+            &[(c"x", basis), (c"y", gate)],
+            MULTIPLY,
+        )?
     };
     builder.finish_flat_float(output, count, word_format(storage))
 }
@@ -511,7 +515,7 @@ fn compile_finite(
     counts: &[i32],
     storage: i32,
     flags: i32,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut scalars = Vec::with_capacity(counts.len());
     for &count in counts {
         let words = match storage {

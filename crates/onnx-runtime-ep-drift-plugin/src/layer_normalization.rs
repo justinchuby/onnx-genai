@@ -684,7 +684,7 @@ fn broadcast(builder: &mut Builder<'_>, op: Binary, left: Value, right: Value) -
     builder.elementwise(op, left, right, left.shape())
 }
 
-fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let group = matches!(kind, Kind::Group { .. });
     let instance = matches!(kind, Kind::Instance);

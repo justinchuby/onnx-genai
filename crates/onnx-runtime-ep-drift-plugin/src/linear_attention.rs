@@ -262,8 +262,8 @@ impl StreamProjection {
         subgroup: bool,
         consume: impl FnOnce(
             crate::region::builder::StreamPrelude<'_>,
-        ) -> Result<std::ptr::NonNull<c_void>>,
-    ) -> Result<std::ptr::NonNull<c_void>> {
+        ) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>>,
+    ) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
         use crate::packed_matmul::parallel::{sigmoid_mean_shader, slice_swish_shader};
         use crate::packed_matmul::{
             BLOCKS_PER_PARTIAL, MAX_PARTIALS, projection_shader, q8_bank,
@@ -1489,7 +1489,7 @@ impl Kernel for LinearAttention {
                                 source_ptrs.as_ptr(),
                                 target.as_ptr(),
                                 weight_port,
-                                super::packed_matmul::fill_weights,
+                                Some(super::packed_matmul::fill_weights),
                                 (&mut fill as *mut super::packed_matmul::FillWeights<'_>).cast(),
                                 failure.as_mut_ptr(),
                                 failure.len(),

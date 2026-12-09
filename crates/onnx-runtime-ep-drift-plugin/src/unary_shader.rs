@@ -1,6 +1,5 @@
 //! Portable FP32 unary shaders for operators with ONNX-specific numerical behavior.
 
-use std::ffi::c_void;
 use std::fmt::Write;
 use std::ptr::NonNull;
 
@@ -8,7 +7,11 @@ use onnx_runtime_ep_api::{EpError, Result};
 
 use super::region::builder::{Api, Builder, UnaryPrimitive, Value};
 
-pub(super) fn compile(api: &Api, channels: i32, opcode: u32) -> Result<NonNull<c_void>> {
+pub(super) fn compile(
+    api: &Api,
+    channels: i32,
+    opcode: u32,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input([1, 1, 1, channels])?;
     let output = emit(&mut builder, input, opcode)?;

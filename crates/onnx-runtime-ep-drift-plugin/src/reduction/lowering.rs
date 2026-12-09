@@ -1,4 +1,4 @@
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::Result;
 
@@ -11,7 +11,7 @@ pub(super) fn compile(
     input_shape: [i32; 4],
     axes_mask: u32,
     noop: bool,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input(input_shape)?;
     if noop {
@@ -153,7 +153,7 @@ pub(super) fn scan(
     axis: usize,
     scan: super::Scan,
     product: bool,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input(shape)?;
     let coordinates = ["b", "y", "x", "s"];
@@ -181,7 +181,11 @@ MAIN_FUNCTION($0) {{
             format!("  for ({index} = 0; {index} < {size}; ++{index}) {{\n")
         }
     };
-    let (identity, combine) = if product { ("1.0f", "*=") } else { ("0.0f", "+=") };
+    let (identity, combine) = if product {
+        ("1.0f", "*=")
+    } else {
+        ("0.0f", "+=")
+    };
     let outer = loop_header(coordinates[axis], &extents[axis].to_string());
     if axis == 3 {
         source.push_str(&format!("  float accum = {identity};\n{outer}"));
@@ -203,7 +207,9 @@ MAIN_FUNCTION($0) {{
         }
         source.push_str("    }\n    args.output.Write(result, x, y, s, b);\n");
     } else {
-        source.push_str(&format!("  float4 accum = ucl::Init<float4>({identity});\n{outer}"));
+        source.push_str(&format!(
+            "  float4 accum = ucl::Init<float4>({identity});\n{outer}"
+        ));
         if scan.exclusive {
             source.push_str("    args.output.Write(accum, x, y, s, b);\n");
         }

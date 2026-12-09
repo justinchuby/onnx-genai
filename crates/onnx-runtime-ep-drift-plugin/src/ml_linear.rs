@@ -483,7 +483,7 @@ const BINARY_FINISH: &str = r#"
 "#;
 
 impl LinearModel {
-    fn compile(&self, rows: i32, storage: i32) -> Result<NonNull<c_void>> {
+    fn compile(&self, rows: i32, storage: i32) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let mut builder = Builder::new(&self.backend.builder_api)?;
         let features = self.features as i32;
         let input = if features == 0 {

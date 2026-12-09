@@ -444,7 +444,7 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-fn compile(api: &Api, dims: [i32; 16]) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, dims: [i32; 16]) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         batch,
         sq,

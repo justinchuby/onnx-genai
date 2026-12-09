@@ -63,13 +63,17 @@ impl ArgReduction {
         let mut builder = region::builder::Builder::new(&backend.builder_api)?;
         let input = builder.float_input(self.input)?;
         let [axis, minimum, last, _] = self.parameters;
-        let indices = select_axis_index(&mut builder, input, self.input, axis as usize, minimum != 0, last != 0)?;
+        let indices = select_axis_index(
+            &mut builder,
+            input,
+            self.input,
+            axis as usize,
+            minimum != 0,
+            last != 0,
+        )?;
         let handle = builder.finish(&[indices])?;
         Ok(Box::new(ArgKernel {
-            graph: DeviceGraph {
-                handle,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
             input_shape,
             output_shape: self.output_shape,
         }))

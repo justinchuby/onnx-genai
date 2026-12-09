@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -913,7 +912,12 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-fn compile(api: &Api, d: [i32; 19], queries: &[i32], history: &[i32]) -> Result<NonNull<c_void>> {
+fn compile(
+    api: &Api,
+    d: [i32; 19],
+    queries: &[i32],
+    history: &[i32],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         tokens,
         sequences,

@@ -1,4 +1,3 @@
-#include "drift_backend.h"
 #include "drift_ffi_internal.h"
 
 #include <algorithm>
@@ -20,6 +19,59 @@
 
 #include "ml_drift/common/gpu_model_builder.h"
 #include "ml_drift/common/kernels/strided_slice.h"
+
+namespace {
+
+enum NxrtDriftOp {
+  NXRT_DRIFT_ADD = 0,
+  NXRT_DRIFT_MUL = 1,
+  NXRT_DRIFT_DIV = 2,
+  NXRT_DRIFT_POW = 3,
+  NXRT_DRIFT_COS = 4,
+  NXRT_DRIFT_SIN = 5,
+  NXRT_DRIFT_NEG = 6,
+  NXRT_DRIFT_SIGMOID = 7,
+  NXRT_DRIFT_SQRT = 8,
+  NXRT_DRIFT_ABS = 20,
+  NXRT_DRIFT_EXP = 21,
+  NXRT_DRIFT_LOG = 22,
+  NXRT_DRIFT_TANH = 23,
+  NXRT_DRIFT_CEIL = 24,
+  NXRT_DRIFT_FLOOR = 25,
+  NXRT_DRIFT_RELU = 26,
+  NXRT_DRIFT_HARD_SWISH = 27,
+  NXRT_DRIFT_SIGN = 28,
+  NXRT_DRIFT_SUB = 29,
+  NXRT_DRIFT_MISH = 30,
+  NXRT_DRIFT_RECIPROCAL = 31,
+  NXRT_DRIFT_SOFTSIGN = 32,
+  NXRT_DRIFT_TAN = 33,
+  NXRT_DRIFT_SINH = 34,
+  NXRT_DRIFT_COSH = 35,
+  NXRT_DRIFT_ATAN = 36,
+  NXRT_DRIFT_ASINH = 37,
+  NXRT_DRIFT_GELU = 38,
+  NXRT_DRIFT_GELU_TANH = 39,
+  NXRT_DRIFT_MAXIMUM = 40,
+  NXRT_DRIFT_MINIMUM = 41,
+  NXRT_DRIFT_ROUND_EVEN = 50,
+  NXRT_DRIFT_SOFTPLUS = 51,
+  NXRT_DRIFT_ASIN = 64,
+  NXRT_DRIFT_ACOS = 65,
+  NXRT_DRIFT_ACOSH = 66,
+  NXRT_DRIFT_ATANH = 67,
+  NXRT_DRIFT_ERF = 68,
+};
+
+// Parametric unary operations used by the primitive builder.
+enum {
+  NXRT_DRIFT_REGION_LEAKY_RELU = 46,
+  NXRT_DRIFT_REGION_ELU = 47,
+  NXRT_DRIFT_REGION_CELU = 48,
+  NXRT_DRIFT_REGION_THRESHOLD_RELU = 49,
+};
+
+}  // namespace
 
 namespace nxrt_drift {
 void Check(const char *action, const absl::Status &status) {
@@ -1217,14 +1269,20 @@ ml_drift::TensorHandle ConvertFloat16Words(ml_drift::GpuModelBuilder &builder,
 }
 }  // namespace nxrt_drift_ffi
 
-extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
+struct NxrtDriftSharedTensor {
+  std::shared_ptr<nxrt_drift::SharedTensor> tensor;
+};
+
+namespace nxrt_drift_ffi {
+
+int RunHost(NxrtDriftExecutable *graph, const void *const *inputs,
                               void *const *outputs, char *error,
                               size_t error_size) {
-  return nxrt_drift_run_mapped(graph, inputs, outputs, nullptr, error, error_size);
+  return RunHostMapped(graph, inputs, outputs, nullptr, error, error_size);
 }
 
 static int RunGraph(
-    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
     const NxrtDriftInputMapping *mapping, size_t fill_index,
     NxrtDriftFillInput fill, void *context, char *error, size_t error_size) {
   try {
@@ -1268,14 +1326,14 @@ static int RunGraph(
   }
 }
 
-extern "C" int nxrt_drift_run_mapped(
-    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+int RunHostMapped(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
     const NxrtDriftInputMapping *mapping, char *error, size_t error_size) {
   return RunGraph(graph, inputs, outputs, mapping, 0, nullptr, nullptr, error, error_size);
 }
 
-extern "C" int nxrt_drift_run_filled(
-    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+int RunHostFilled(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
     size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
     size_t error_size) {
   if (!fill) {
@@ -1285,12 +1343,8 @@ extern "C" int nxrt_drift_run_filled(
   return RunGraph(graph, inputs, outputs, nullptr, input_index, fill, context, error, error_size);
 }
 
-struct NxrtDriftSharedTensor {
-  std::shared_ptr<nxrt_drift::SharedTensor> tensor;
-};
-
-extern "C" NxrtDriftSharedTensor *
-nxrt_drift_allocate_shared_tensor(size_t bytes, void **data, char *error,
+NxrtDriftSharedTensor *
+AllocateSharedTensor(size_t bytes, void **data, char *error,
                                   size_t error_size) {
   if (data)
     *data = nullptr;
@@ -1309,13 +1363,13 @@ nxrt_drift_allocate_shared_tensor(size_t bytes, void **data, char *error,
   }
 }
 
-extern "C" void
-nxrt_drift_release_shared_tensor(NxrtDriftSharedTensor *tensor) {
+void
+ReleaseSharedTensor(NxrtDriftSharedTensor *tensor) {
   delete tensor;
 }
 
-extern "C" void
-nxrt_drift_shared_tensor_transfers(const NxrtDriftSharedTensor *tensor,
+void
+SharedTensorTransfers(const NxrtDriftSharedTensor *tensor,
                                    uint64_t *device_reads,
                                    uint64_t *device_writes) {
   if (device_reads)
@@ -1324,4 +1378,4 @@ nxrt_drift_shared_tensor_transfers(const NxrtDriftSharedTensor *tensor,
     *device_writes = tensor ? tensor->tensor->DeviceWrites() : 0;
 }
 
-extern "C" void nxrt_drift_release(NxrtDriftGraph *graph) { delete graph; }
+}  // namespace nxrt_drift_ffi

@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -297,7 +296,7 @@ impl Kernel for RecurrentKernel {
     }
 }
 
-fn compile(api: &Api, p: &Descriptor) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, p: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let (t, b, i, h, dirs) = (p.time, p.batch, p.input, p.hidden, p.directions);
     let gh = p.cell.gates() as i32 * h;
@@ -657,7 +656,7 @@ fn cell(
     peepholes: Option<Value>,
     stage: CellStage,
 ) -> Result<(Value, Option<Value>)> {
-    use mldrift_sys::v2 as ffi;
+    use mldrift_sys::v3 as ffi;
     use std::fmt::Write;
     let shape = prev.shape();
     let descriptor = |name: &'static std::ffi::CStr| ffi::NxrtDriftShaderOutputV1 {

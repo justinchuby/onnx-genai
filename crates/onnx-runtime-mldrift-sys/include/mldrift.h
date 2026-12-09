@@ -139,7 +139,36 @@ enum {
 typedef int32_t (*NxrtDriftFillWeightsV1)(void *context, float *ohwi,
                                           size_t elements);
 
-typedef struct NxrtDriftApiV2 {
+typedef struct NxrtDriftSharedTensor NxrtDriftSharedTensor;
+
+// One immutable input may borrow a live mapped extent for this synchronous run.
+// The port's input pointer and byte range must lie inside that extent.
+typedef struct NxrtDriftInputMapping {
+  size_t input_index;
+  const void *base;
+  size_t bytes;
+} NxrtDriftInputMapping;
+// Invoked once under the graph's run lock. Fill the complete input span and
+// return zero on success. The callback must not retain the span or reenter the graph.
+typedef int (*NxrtDriftFillInput)(void *context, void *data, size_t bytes);
+
+// Host runs are synchronous. Each pointer array must contain the compiled
+// number of ports, and each pointer must cover its full compiled port extent.
+// Filled runs return UNSUPPORTED without invoking the callback if the backend
+// cannot lend a writable input span.
+typedef int (*NxrtDriftRunHost)(NxrtDriftExecutable *graph,
+                                     const void *const *inputs,
+                                     void *const *outputs, char *error,
+                                     size_t error_size);
+typedef int (*NxrtDriftRunHostMapped)(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
+    const NxrtDriftInputMapping *mapping, char *error, size_t error_size);
+typedef int (*NxrtDriftRunHostFilled)(
+    NxrtDriftExecutable *graph, const void *const *inputs, void *const *outputs,
+    size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
+    size_t error_size);
+
+typedef struct NxrtDriftApiV3 {
   const char *(*backend_name)(void);
   NxrtDriftStatus (*open_device)(uint32_t ordinal, NxrtDriftDevice **out, NxrtDriftError);
   void (*release_device)(NxrtDriftDevice *);
@@ -222,7 +251,21 @@ typedef struct NxrtDriftApiV2 {
   // A failed batch may already have executed some commands.
   NxrtDriftStatus (*execute)(NxrtDriftDevice *, const NxrtDriftDispatch *, size_t count,
                              NxrtDriftError);
-} NxrtDriftApiV2;
+  NxrtDriftRunHost run_host;
+  NxrtDriftRunHostMapped run_host_mapped;
+  NxrtDriftRunHostFilled run_host_filled;
+  // The returned owner keeps the aligned host address live until release.
+  // Release only after all bindings and synchronous runs finish using it.
+  NxrtDriftSharedTensor *
+(*allocate_shared_tensor)(size_t bytes, void **data, char *error,
+                                  size_t error_size);
+  void
+(*release_shared_tensor)(NxrtDriftSharedTensor *tensor);
+  void
+(*shared_tensor_transfers)(const NxrtDriftSharedTensor *tensor,
+                                   uint64_t *device_reads,
+                                   uint64_t *device_writes);
+} NxrtDriftApiV3;
 
 #if defined(_WIN32)
 #if defined(NXRT_DRIFT_BUILD_BACKEND)
@@ -233,7 +276,7 @@ typedef struct NxrtDriftApiV2 {
 #else
 #define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
 #endif
-NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV2 *nxrt_drift_api_v2(void);
+NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV3 *nxrt_drift_api_v3(void);
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

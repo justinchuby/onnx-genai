@@ -33,13 +33,9 @@ import {readFileSync} from 'node:fs';
 
 const module = new WebAssembly.Module(readFileSync(process.argv[2]));
 const exports = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
-if (!exports.has('nxrt_drift_api_v2')) {
-  throw new Error('Drift Wasm backend is missing nxrt_drift_api_v2');
-}
-for (const symbol of ['nxrt_drift_api_v1', 'nxrt_drift_builder_api_v8',
-  'nxrt_drift_builder_subgroup_shader_v1', 'nxrt_drift_builder_multi_output_shader_v1',
-  'nxrt_drift_builder_cast_float16_words_v1']) {
-  if (exports.has(symbol)) throw new Error(`Drift Wasm backend exports retired ${symbol}`);
+const driftExports = [...exports].filter(symbol => symbol.startsWith('nxrt_drift_'));
+if (driftExports.length !== 1 || driftExports[0] !== 'nxrt_drift_api_v3') {
+  throw new Error(`Unexpected Drift Wasm backend exports: ${driftExports.join(', ')}`);
 }
 JS
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"

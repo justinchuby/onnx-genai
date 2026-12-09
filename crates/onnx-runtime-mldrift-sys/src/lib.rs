@@ -4,4 +4,4 @@
 #![allow(non_camel_case_types)]
 
 /// Primitive ABI for graph construction and device execution.
-pub mod v2;
+pub mod v3;

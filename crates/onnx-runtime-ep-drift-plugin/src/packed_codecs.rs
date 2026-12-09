@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -580,7 +579,10 @@ pub(super) fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
     code
 }
 
-fn compile_packing(backend: &Backend, geometry: PackingGeometry) -> Result<NonNull<c_void>> {
+fn compile_packing(
+    backend: &Backend,
+    geometry: PackingGeometry,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         outer,
         inner,

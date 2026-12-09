@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -463,7 +462,11 @@ const GATHER_STATUS: &str = r#"
 }
 "#;
 
-fn compile_inverse(api: &builder::Api, batch: i32, order: i32) -> Result<NonNull<c_void>> {
+fn compile_inverse(
+    api: &builder::Api,
+    batch: i32,
+    order: i32,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = builder::Builder::new(api)?;
     let elements = batch * order * order;
     let matrix = [1, 1, 1, elements];

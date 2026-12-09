@@ -2,7 +2,6 @@
 
 use std::{
     f64::consts::{PI, TAU},
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -347,7 +346,7 @@ fn compile(
     mode: DftMode,
     twiddles: &[[f32; 2]],
     tables: &BluesteinTables,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         outer,
         inner,

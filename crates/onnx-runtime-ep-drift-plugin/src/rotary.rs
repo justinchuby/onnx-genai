@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -661,7 +660,11 @@ const FINISH: &str = r#"
 }
 "#;
 
-fn compile_graph(api: &Api, geometry: [i32; 13], multimodal: bool) -> Result<NonNull<c_void>> {
+fn compile_graph(
+    api: &Api,
+    geometry: [i32; 13],
+    multimodal: bool,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         batch,
         sequence,

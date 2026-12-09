@@ -128,10 +128,10 @@ fn trilu_preserves_fixed_width_bits_and_runtime_diagonals() -> anyhow::Result<()
 }
 
 #[test]
-#[ignore = "requires a v2 Drift plugin and a native backend from before the v2 primitive table"]
+#[ignore = "requires a v3 Drift plugin and a native backend from before the v3 primitive table"]
 fn rejects_stale_primitive_backend() -> anyhow::Result<()> {
     let backend = PathBuf::from(std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").context(
-        "set NXRT_ML_DRIFT_BACKEND_LIBRARY to a native Drift backend without nxrt_drift_api_v2",
+        "set NXRT_ML_DRIFT_BACKEND_LIBRARY to a native Drift backend without nxrt_drift_api_v3",
     )?);
     let error = match InferenceSession::builder()
         .model_graph(
@@ -143,12 +143,12 @@ fn rejects_stale_primitive_backend() -> anyhow::Result<()> {
     {
         Err(error) => format!("{error:#}"),
         Ok(_) => anyhow::bail!(
-            "the plugin unexpectedly accepted a backend without the v2 primitive table"
+            "the plugin unexpectedly accepted a backend without the v3 primitive table"
         ),
     };
     anyhow::ensure!(
         error.contains(&backend.display().to_string())
-            && error.contains("nxrt_drift_api_v2")
+            && error.contains("nxrt_drift_api_v3")
             && error.contains("rebuild"),
         "stale backend error must name the library and explain how to rebuild it: {error}"
     );

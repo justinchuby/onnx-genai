@@ -1,7 +1,6 @@
 //! GPU deformable convolution over ONNX NCHW tensors.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -341,7 +340,7 @@ const ACCUMULATE: &str = r#"
     }
 "#;
 
-fn compile(api: &Api, g: &Descriptor) -> Result<NonNull<c_void>> {
+fn compile(api: &Api, g: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     for axis in 0..2 {
         let last_center = i64::from(g.output[axis] - 1) * i64::from(g.strides[axis])
             + i64::from(g.kernel[axis] - 1) * i64::from(g.dilations[axis])

@@ -115,55 +115,31 @@ struct DriftNode {
     right: u32,
 }
 
-type Run = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    *mut c_char,
-    usize,
-) -> i32;
-#[repr(C)]
-struct InputMapping {
-    input_index: usize,
-    base: *const c_void,
-    bytes: usize,
-}
-type RunMapped = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    *const InputMapping,
-    *mut c_char,
-    usize,
-) -> i32;
-type FillInput = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32;
-type RunFilled = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    usize,
-    FillInput,
-    *mut c_void,
-    *mut c_char,
-    usize,
-) -> i32;
-type Release = unsafe extern "C" fn(*mut c_void);
+use mldrift_sys::v3::{
+    NxrtDriftExecutable, NxrtDriftInputMapping as InputMapping, NxrtDriftRunHostFilled,
+    NxrtDriftRunHostMapped,
+};
 
 struct Backend {
     primitive_api: drift::Api,
     name: String,
     builder_api: region::builder::Api,
-    run: Run,
-    run_mapped: Option<RunMapped>,
-    run_filled: Option<RunFilled>,
-    release: Release,
-    _library: Arc<libloading::Library>,
+    run: unsafe extern "C" fn(
+        *mut NxrtDriftExecutable,
+        *const *const c_void,
+        *const *mut c_void,
+        *mut c_char,
+        usize,
+    ) -> i32,
+    run_mapped: NxrtDriftRunHostMapped,
+    run_filled: NxrtDriftRunHostFilled,
+    release: unsafe extern "C" fn(*mut NxrtDriftExecutable),
 }
 
 impl Backend {
     fn load(path: &Path) -> Result<Self> {
         // SAFETY: a plugin library explicitly supplied by the caller must honor
-        // the ABI in drift_backend.h. The owned library outlives every symbol.
+        // the ABI in mldrift.h. The owned library outlives every symbol.
         unsafe {
             let library =
                 libloading::Library::new(path).map_err(|error| EpError::EpLoadFailed {
@@ -172,50 +148,43 @@ impl Backend {
                         "select a built ML Drift backend using {BACKEND_PATH}: {error}"
                     ),
                 })?;
-            let symbol_error = |error| EpError::EpLoadFailed {
-                path: path.to_path_buf(),
-                reason: format!("rebuild the ML Drift backend with drift_backend.h: {error}"),
-            };
-            let query_name: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = library
-                .get(b"nxrt_drift_backend_name")
-                .map_err(symbol_error)?;
-            let name = query_name();
-            if name.is_null() {
-                return Err(EpError::EpLoadFailed {
-                    path: path.to_path_buf(),
-                    reason: "ML Drift backend did not report its identity; rebuild the library"
-                        .into(),
-                });
-            }
-            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
             let library = Arc::new(library);
             let primitive_api = drift::Api::query(Arc::clone(&library), path)?
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.to_path_buf(),
-                    reason: "backend does not export nxrt_drift_api_v2; rebuild the matching plugin and ML Drift backend".into(),
+                    reason: "backend does not export nxrt_drift_api_v3; rebuild the matching plugin and ML Drift backend".into(),
                 })?;
+            let missing = |entry| EpError::EpLoadFailed {
+                path: path.to_path_buf(),
+                reason: format!("ML Drift v3 omits {entry}; rebuild the matching backend"),
+            };
+            let table = primitive_api.table();
+            let name = table.backend_name.ok_or_else(|| missing("backend_name"))?();
+            if name.is_null() {
+                return Err(missing("a backend name"));
+            }
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            let run = table.run_host.ok_or_else(|| missing("run_host"))?;
+            let run_mapped = table.run_host_mapped;
+            let run_filled = table.run_host_filled;
+            let release = table
+                .release_executable
+                .ok_or_else(|| missing("release_executable"))?;
             let builder_api =
                 region::builder::Api::new(primitive_api.clone()).map_err(|error| {
                     EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: format!("query ML Drift v2 builder capabilities: {error}"),
+                        reason: format!("query ML Drift v3 builder capabilities: {error}"),
                     }
                 })?;
             Ok(Self {
                 primitive_api,
                 name,
                 builder_api,
-                run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
-                run_mapped: library
-                    .get::<RunMapped>(b"nxrt_drift_run_mapped")
-                    .ok()
-                    .map(|symbol| *symbol),
-                run_filled: library
-                    .get::<RunFilled>(b"nxrt_drift_run_filled")
-                    .ok()
-                    .map(|symbol| *symbol),
-                release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
-                _library: library,
+                run,
+                run_mapped,
+                run_filled,
+                release,
             })
         }
     }
@@ -4049,7 +4018,7 @@ impl WordLayout {
 }
 
 struct DeviceGraph {
-    handle: NonNull<c_void>,
+    handle: NonNull<NxrtDriftExecutable>,
     backend: Arc<Backend>,
 }
 
@@ -4204,7 +4173,7 @@ impl Kernel for WordLayoutKernel {
 }
 
 struct DriftKernel {
-    handle: NonNull<c_void>,
+    handle: NonNull<NxrtDriftExecutable>,
     output_shapes: Vec<Option<Vec<usize>>>,
     input_shapes: Vec<Vec<usize>>,
     backend: Arc<Backend>,

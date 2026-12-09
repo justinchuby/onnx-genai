@@ -1,7 +1,6 @@
 //! Axis reductions and scans with FP32 accumulation for packed floats.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -423,7 +422,7 @@ fn compile_normalization(
     api: &Api,
     geometry: &Geometry,
     operation: Operation,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let Geometry {
         elements,
         axis_length,

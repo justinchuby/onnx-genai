@@ -7,7 +7,7 @@
 #include <memory>
 
 extern "C" EMSCRIPTEN_KEEPALIVE int nxrt_browser_backend_smoke() {
-  const auto *api = nxrt_drift_api_v2();
+  const auto *api = nxrt_drift_api_v3();
   if (!api) {
     std::fputs("load Drift WebGPU v2: no primitive API table\n", stderr);
     return 1;
