@@ -158,6 +158,111 @@ fn projection_geometry(node: &Node) -> Option<([usize; 2], DataType)> {
         .then_some(([width, depth], DataType::Uint8))
 }
 
+fn sigmoid_product_mean(
+    graph: &Graph,
+    projected: ValueId,
+    activation: ValueId,
+    width: i64,
+) -> Option<([NodeId; 4], ValueId, i64)> {
+    let next = |value, name, since| {
+        let users = graph.consumers(value);
+        let [id] = users.as_slice() else { return None };
+        let node = graph.node(*id);
+        (node.is_default_domain()
+            && node.op_type == name
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && graph
+                .effective_opset(node)
+                .is_some_and(|opset| opset >= since))
+        .then_some(node)
+    };
+    let sigmoid = next(projected, "Sigmoid", 13)?;
+    let [Some(gates)] = sigmoid.outputs.as_slice() else {
+        return None;
+    };
+    if sigmoid.inputs.as_slice() != [Some(projected)] || !sigmoid.attributes.is_empty() {
+        return None;
+    }
+    let mul = next(*gates, "Mul", 13)?;
+    let [Some(product)] = mul.outputs.as_slice() else {
+        return None;
+    };
+    if !mul.attributes.is_empty()
+        || ![
+            [Some(*gates), Some(activation)],
+            [Some(activation), Some(*gates)],
+        ]
+        .iter()
+        .any(|inputs| mul.inputs.as_slice() == inputs)
+        || graph.value(projected).tensor_shape()? != graph.value(activation).tensor_shape()?
+    {
+        return None;
+    }
+    let reshape = next(*product, "Reshape", 14)?;
+    let [Some(input), Some(shape)] = reshape.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(grouped)] = reshape.outputs.as_slice() else {
+        return None;
+    };
+    if input != product
+        || !reshape
+            .attributes
+            .iter()
+            .all(|(name, attr)| name == "allowzero" && attr.as_int() == Some(0))
+    {
+        return None;
+    }
+    let literal = |value| {
+        if !graph.is_constant_initializer(value) {
+            return None;
+        }
+        let WeightRef::Inline(data) = graph.initializers.get(&value)? else {
+            return None;
+        };
+        if data.dtype != DataType::Int64 || data.dims.len() != 1 {
+            return None;
+        }
+        let values = onnx_runtime_ir::read_vec_le::<i64>(&data.data).ok()?;
+        (data.dims == [values.len()]).then_some(values)
+    };
+    let target = literal(*shape)?;
+    let [prefix @ .., groups, channels] = target.as_slice() else {
+        return None;
+    };
+    if *groups <= 1
+        || *channels <= 0
+        || groups.checked_mul(*channels)? != width
+        || prefix.len() + 1 != graph.value(activation).tensor_shape()?.len()
+        || prefix.iter().any(|&extent| extent != 0)
+    {
+        return None;
+    }
+    let mean = next(*grouped, "ReduceMean", 18)?;
+    let [Some(input), Some(axes)] = mean.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = mean.outputs.as_slice() else {
+        return None;
+    };
+    let axes = literal(*axes)?;
+    if input != grouped
+        || !(axes == [-2] || axes == [prefix.len() as i64])
+        || mean.attr("keepdims").and_then(Attribute::as_int) != Some(0)
+        || !mean.attributes.iter().all(|(name, attr)| {
+            name == "keepdims"
+                || name == "noop_with_empty_axes" && matches!(attr.as_int(), Some(0 | 1))
+        })
+        || [*gates, *product, *grouped, *output]
+            .iter()
+            .any(|&id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    Some(([sigmoid.id, mul.id, reshape.id, mean.id], *output, *groups))
+}
+
 fn slice_swish_chain(
     graph: &Graph,
     captured: &std::collections::HashSet<ValueId>,
@@ -646,9 +751,38 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
             if taken.contains(&node.id) {
                 continue;
             }
-            let Some(chain) = slice_swish_chain(graph, &captured, node) else {
+            let Some(mut chain) = slice_swish_chain(graph, &captured, node) else {
                 continue;
             };
+            let node = &chain.replacement;
+            if let (Some(projected), Some(activation), Some([_, _, width, _])) = (
+                node.outputs[1],
+                node.inputs[0],
+                node.attr("slice_swish").and_then(Attribute::as_ints),
+            ) && let Some((tail, output, groups)) =
+                sigmoid_product_mean(graph, projected, activation, *width)
+            {
+                let mut extended = ClosedReplacement {
+                    source_nodes: chain.source_nodes.clone(),
+                    replacement: node.clone(),
+                };
+                extended.source_nodes.extend(tail);
+                extended.replacement.id = tail[3];
+                extended.replacement.outputs[1] = Some(output);
+                extended
+                    .replacement
+                    .attributes
+                    .insert("sigmoid_mean_groups".into(), Attribute::Int(groups));
+                let visible: Vec<_> = extended.replacement.output_values().collect();
+                if extended.source_nodes.iter().all(|id| !taken.contains(id))
+                    && matcher
+                        .first_escaping_use(&extended.source_nodes, &visible)
+                        .is_none()
+                    && (self.accepts)(&extended.replacement)
+                {
+                    chain = extended;
+                }
+            }
             let visible: Vec<_> = chain.replacement.output_values().collect();
             if chain.source_nodes.iter().all(|id| !taken.contains(id))
                 && matcher
@@ -842,7 +976,7 @@ mod tests {
             vec![Some(divided)],
             vec![activated],
         ));
-        let second = add_projection(&mut graph, activated, 7, DataType::BFloat16);
+        let second = add_projection(&mut graph, activated, 32, DataType::BFloat16);
         graph.set_outputs(vec![first, second]);
         let pass = ParallelPackedMatMulFusion::selecting(|_| true);
         let proposals = pass.closed_replacements(&graph).unwrap();
@@ -850,9 +984,61 @@ mod tests {
         assert_eq!(proposals[0].source_nodes.len(), 9);
         let fused = &proposals[0].replacement;
         let metadata = packed_matmul::parallel_metadata(fused).unwrap();
-        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 7]);
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 32]);
         assert_eq!(metadata.stage.unwrap().down_dtype(), DataType::BFloat16);
         assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, second]);
+
+        let gate = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Sigmoid",
+            vec![Some(second)],
+            vec![gate],
+        ));
+        let product = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(gate), Some(input)],
+            vec![product],
+        ));
+        let shape = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.set_initializer(
+            shape,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![3],
+                [0i64, 2, 16]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect(),
+            ))),
+        );
+        let groups = graph.create_value(DataType::Float32, static_shape([1, 2, 16]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(product), Some(shape)],
+            vec![groups],
+        ));
+        let axis = axis(&mut graph, -2);
+        let output = graph.create_value(DataType::Float32, static_shape([1, 16]));
+        let mut mean = Node::new(
+            NodeId(0),
+            "ReduceMean",
+            vec![Some(groups), Some(axis)],
+            vec![output],
+        );
+        mean.attributes.insert("keepdims".into(), Attribute::Int(0));
+        graph.insert_node(mean);
+        graph.set_outputs(vec![first, output]);
+        let proposals = pass.closed_replacements(&graph).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].source_nodes.len(), 13);
+        let fused = &proposals[0].replacement;
+        let metadata = packed_matmul::parallel_metadata(fused).unwrap();
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 16]);
+        assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, output]);
 
         graph.add_output(activated);
         assert!(pass.closed_replacements(&graph).unwrap().is_empty());

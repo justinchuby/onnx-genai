@@ -20,24 +20,6 @@ fn layout(op: &OpBuilder<'_>, value: &Value, width: usize) -> Result<(DataType, 
     }
     Ok((info.dtype, info.rank()))
 }
-fn split_last(op: &mut OpBuilder<'_>, value: &Value, groups: usize, width: usize) -> Result<Value> {
-    let shape = op.shape(value)?;
-    let prefix = op.onnx(
-        "Slice",
-        &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[-1])],
-        &[],
-    )?;
-    let tail = [
-        i64::try_from(groups).map_err(|_| invalid("stream count exceeds int64"))?,
-        i64::try_from(width).map_err(|_| invalid("stream width exceeds int64"))?,
-    ];
-    let shape = op.onnx(
-        "Concat",
-        &[(&prefix).into(), Input::Ints(&tail)],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    op.reshape(value, &shape)
-}
 fn divide_count(
     op: &mut OpBuilder<'_>,
     value: &Value,
@@ -252,7 +234,7 @@ impl StreamMixer {
         self.up.dtype
     }
     fn mix(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<(Value, Value, Option<Value>)> {
-        let (dtype, _) = layout(op, &input, self.geometry.width)?;
+        let (dtype, rank) = layout(op, &input, self.geometry.width)?;
         if dtype != self.down.linear().dtype {
             return Err(invalid(
                 "stream input dtype must match its declared linear compute dtype",
@@ -283,7 +265,9 @@ impl StreamMixer {
         let up = self.up.forward(op, activated)?;
         let gates = op.unary("Sigmoid", &up)?;
         let product = op.mul(&gates, &normalized)?;
-        let product = split_last(op, &product, self.geometry.streams, self.geometry.hidden)?;
+        let mut grouped_shape = vec![0; rank - 1];
+        grouped_shape.extend([self.geometry.streams as i64, self.geometry.hidden as i64]);
+        let product = op.reshape_to(&product, &grouped_shape)?;
         // PyTorch half mean accumulates in FP32 and rounds once back to source dtype.
         let product = op.cast(&product, DataType::Float32)?;
         let mixed = mean(op, &product, -2, false)?;
@@ -443,8 +427,9 @@ impl ResidualContext {
             &[],
         )?;
         let injection = op.mul(&block, &gate)?;
-        let shape = op.shape(&self.original)?;
-        let injection = op.reshape(&injection, &shape)?;
+        let mut shape = vec![0; self.rank - 1];
+        shape.push(self.geometry.width as i64);
+        let injection = op.reshape_to(&injection, &shape)?;
         op.add(&self.original, &injection)
     }
 }
