@@ -39,6 +39,7 @@ fn provider() -> anyhow::Result<Arc<PluginExecutionProvider>> {
             "ml_drift",
             &device,
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     ))
