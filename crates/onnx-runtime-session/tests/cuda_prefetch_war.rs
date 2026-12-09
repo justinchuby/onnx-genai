@@ -96,7 +96,8 @@ fn drive_double_buffer_war_safe_across_waves() {
     runtime.synchronize().unwrap();
 
     // Per-wave device outputs the slow consumer writes into.
-    let results: Vec<DeviceBuffer> = (0..waves)
+    let rounds = 2;
+    let results: Vec<DeviceBuffer> = (0..rounds * waves)
         .map(|_| ep.allocate(bytes, 256).unwrap())
         .collect();
 
@@ -105,21 +106,25 @@ fn drive_double_buffer_war_safe_across_waves() {
     // under read) then copies it into the wave output. It does NOT synchronize,
     // so overlap is real and a missing driver WAR fence would let a reuse
     // prefetch clobber the buffer mid-spin.
-    drive_double_buffer(&ep, &mut buffers, &sources, &sizes, |w, weights| {
-        let in_p = cuptr(weights.as_ptr());
-        let out_p = cuptr(results[w].as_ptr());
-        let mut consume = runtime.stream().launch_builder(&slow_copy);
-        consume.arg(&in_p).arg(&out_p).arg(&n_u64).arg(&spin);
-        // SAFETY: `in_p`/`out_p` are live device allocations of `bytes` and the
-        // grid covers exactly `n` elements.
-        unsafe {
-            consume
-                .launch(LaunchConfig::for_num_elems(n as u32))
-                .unwrap()
-        };
-        Ok(())
-    })
-    .unwrap();
+    // No host synchronization between rounds: the prior invocation must close
+    // its own tail dependencies before the next invocation primes slot zero.
+    for round in 0..rounds {
+        drive_double_buffer(&ep, &mut buffers, &sources, &sizes, |w, weights| {
+            let in_p = cuptr(weights.as_ptr());
+            let out_p = cuptr(results[round * waves + w].as_ptr());
+            let mut consume = runtime.stream().launch_builder(&slow_copy);
+            consume.arg(&in_p).arg(&out_p).arg(&n_u64).arg(&spin);
+            // SAFETY: `in_p`/`out_p` are live device allocations of `bytes` and the
+            // grid covers exactly `n` elements.
+            unsafe {
+                consume
+                    .launch(LaunchConfig::for_num_elems(n as u32))
+                    .unwrap()
+            };
+            Ok(())
+        })
+        .unwrap();
+    }
 
     runtime.synchronize().unwrap();
 
@@ -130,7 +135,7 @@ fn drive_double_buffer_war_safe_across_waves() {
         unsafe { runtime.dtoh(host_bytes, cuptr(result.as_ptr())) }.unwrap();
         assert_eq!(
             host,
-            payload(w),
+            payload(w % waves),
             "wave {w} output corrupted — the driver WAR fence was violated: a reuse \
              prefetch clobbered a staging buffer while this wave's consumer was reading it"
         );
