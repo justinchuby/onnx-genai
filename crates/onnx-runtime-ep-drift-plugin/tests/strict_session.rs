@@ -262,28 +262,36 @@ fn packed_expert_projection() -> anyhow::Result<()> {
         .without_cpu_fallback(),
     );
     for format in [Format::Q2K, Format::Q4K] {
-        let (block, block_bytes) = format.block();
-        let scales = if format == Format::Q2K {
-            [80, 82]
-        } else {
-            [0, 2]
-        };
-        for (rows, route_dtype, columns) in [
-            (1, DataType::Int32, 5),
-            (3, DataType::Int64, 5),
+        let (block, _) = format.block();
+        for (rows, route_dtype, columns, swiglu) in [
+            (1, DataType::Int32, 5, false),
+            (3, DataType::Int64, 5, false),
             // The two distinct experts exceed the Metal direct-fill threshold.
-            (1, DataType::Int32, 257),
+            (1, DataType::Int32, 257, false),
+            (1, DataType::Int32, 257, true),
         ] {
             let (groups, selections, k) = (4, 3, 2 * block);
-            let mut packed = vec![0u8; groups * columns * k / block * block_bytes];
-            for (index, chunk) in packed.chunks_exact_mut(block_bytes).enumerate() {
-                for (i, byte) in chunk.iter_mut().enumerate() {
-                    *byte = (i * 73 + index * 17) as u8;
+            let make_bank = |codec: Format, salt| {
+                let (block, block_bytes) = codec.block();
+                let scales = if codec == Format::Q2K {
+                    [80, 82]
+                } else {
+                    [0, 2]
+                };
+                let mut bank = vec![0u8; groups * columns * k / block * block_bytes];
+                for (index, chunk) in bank.chunks_exact_mut(block_bytes).enumerate() {
+                    for (i, byte) in chunk.iter_mut().enumerate() {
+                        *byte = (i * 73 + index * 17 + salt) as u8;
+                    }
+                    for offset in scales {
+                        chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
+                    }
                 }
-                for offset in scales {
-                    chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
-                }
-            }
+                bank
+            };
+            let packed = make_bank(format, 0);
+            let up_format = Format::Q4K;
+            let packed_up = swiglu.then(|| make_bank(up_format, 37));
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 29);
             let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -326,7 +334,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 "shape".into(),
                 Attribute::Ints(vec![groups as i64, columns as i64, k as i64]),
             );
-            graph.insert_node(decode);
+            graph.insert_node(decode.clone());
             let mut projection = Node::new(
                 NodeId(0),
                 "GroupedMatMul",
@@ -336,7 +344,58 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             projection
                 .attributes
                 .insert("transB".into(), Attribute::Int(1));
-            graph.insert_node(projection);
+            if let Some(packed_up) = &packed_up {
+                use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+                use onnx_runtime_optimizer::quantized_grouped::{
+                    PackedGroupedSwiGluFusion, QuantizedGroupedFusion,
+                };
+                let weights_up = graph.create_named_value(
+                    "weights_up",
+                    DataType::Uint8,
+                    static_shape([packed_up.len()]),
+                );
+                graph.add_input(weights_up);
+                let decoded_up =
+                    graph.create_value(DataType::Float32, static_shape([groups, columns, k]));
+                let shape = graph.value(output).shape.clone();
+                let gate = graph.create_value(DataType::Float32, shape.clone());
+                let up = graph.create_value(DataType::Float32, shape.clone());
+                let activated = graph.create_value(DataType::Float32, shape);
+                projection.outputs = vec![Some(gate)];
+                graph.insert_node(projection.clone());
+                decode.inputs = vec![Some(weights_up)];
+                decode.outputs = vec![Some(decoded_up)];
+                decode
+                    .attributes
+                    .insert("format".into(), Attribute::String(up_format.name().into()));
+                graph.insert_node(decode);
+                projection.inputs[1] = Some(decoded_up);
+                projection.outputs = vec![Some(up)];
+                graph.insert_node(projection);
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Swish",
+                    vec![Some(gate)],
+                    vec![activated],
+                ));
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(activated), Some(up)],
+                    vec![output],
+                ));
+                let mut escaping = graph.clone();
+                escaping.add_output(gate);
+                QuantizedGroupedFusion::selecting(|_| true)
+                    .run(&mut escaping, &PassContext::new())?;
+                PackedGroupedSwiGluFusion::selecting(|_| true)
+                    .run(&mut escaping, &PassContext::new())?;
+                assert!(!escaping.nodes.values().any(|node| {
+                    node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+                }));
+            } else {
+                graph.insert_node(projection);
+            }
             if rows == 1 && columns == 5 {
                 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
                 use onnx_runtime_ir::quantized_grouped::recognize_packed;
@@ -387,7 +446,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             )
             .context("missing plugin source graph")?;
             anyhow::ensure!(
-                source.nodes.len() == 2
+                source.nodes.len() == if swiglu { 6 } else { 2 }
                     && source
                         .nodes
                         .values()
@@ -419,11 +478,16 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?,
                 Tensor::from_raw(route_dtype, vec![rows, selections], &route_bytes)?,
             ];
-            let bindings = [
+            let mut bindings = vec![
                 ("x", &inputs[0]),
                 ("weights", &inputs[1]),
                 ("indices", &inputs[2]),
             ];
+            let up;
+            if let Some(packed_up) = &packed_up {
+                up = Tensor::from_raw(DataType::Uint8, vec![packed_up.len()], packed_up)?;
+                bindings.push(("weights_up", &up));
+            }
             let expected = reference.run(&bindings)?[0].to_vec_f32();
             let before = unsafe { packed_runs() };
             let actual = session.run(&bindings)?[0].to_vec_f32();

@@ -1,4 +1,6 @@
 mod eligibility;
+mod swiglu;
+pub use swiglu::PackedGroupedSwiGluFusion;
 
 use std::{
     cmp::Reverse,

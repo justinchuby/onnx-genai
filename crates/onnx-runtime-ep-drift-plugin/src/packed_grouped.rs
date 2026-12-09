@@ -18,7 +18,7 @@ use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
     dequantize_packed::{Format, Metadata},
     packed_routed::Op,
-    quantized_grouped::PACKED_OP,
+    quantized_grouped::{PACKED_OP, PACKED_SWIGLU_OP},
 };
 
 use super::{
@@ -45,7 +45,9 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1)
+    node.domain == RUNTIME_DOMAIN
+        && matches!(node.op_type.as_str(), PACKED_OP | PACKED_SWIGLU_OP)
+        && node.version == Some(1)
 }
 
 fn metadata(node: &Node) -> Result<Metadata> {
@@ -74,42 +76,74 @@ fn metadata(node: &Node) -> Result<Metadata> {
     Ok(metadata)
 }
 
+fn expert_bytes(metadata: &Metadata) -> usize {
+    metadata.packed_bytes() / metadata.shape()[0]
+}
+
+fn projection_metadata(node: &Node) -> Result<(Metadata, Option<Metadata>)> {
+    let gate = metadata(node)?;
+    if node.op_type != PACKED_SWIGLU_OP {
+        return Ok((gate, None));
+    }
+    let format = node
+        .attr("up_format")
+        .ok_or_else(|| invalid("missing up weight format"))?;
+    let mut up_node = node.clone();
+    up_node.attributes.insert("format".into(), format.clone());
+    let up = metadata(&up_node)?;
+    if expert_bytes(&gate) + expert_bytes(&up) > MAX_BATCH_BYTES {
+        return Err(invalid(
+            "gate and up experts together exceed the 64 MiB staging limit",
+        ));
+    }
+    Ok((gate, Some(up)))
+}
+
 pub(super) fn accepts(node: &Node) -> bool {
-    matches(node) && metadata(node).is_ok()
+    matches(node) && projection_metadata(node).is_ok()
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    metadata(node)?;
-    if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
+    let (_, up) = projection_metadata(node)?;
+    let input_count = if up.is_some() { 4 } else { 3 };
+    if node.inputs.len() != input_count
+        || node.inputs.iter().any(Option::is_none)
         || !matches!(node.outputs.as_slice(), [Some(_)])
-        || !matches!(shapes, [x, weights, indices] if x.len() == 2 && weights.len() == 1 && indices.len() == 2)
-        || !matches!(
-            dtypes,
-            [
-                DataType::Float32,
-                DataType::Uint8,
-                DataType::Int32 | DataType::Int64
-            ]
-        )
+        || shapes.len() != input_count
+        || !matches!(shapes, [x, weights, indices, remaining @ ..]
+            if x.len() == 2 && weights.len() == 1 && indices.len() == 2
+            && remaining.iter().all(|shape| shape.len() == 1))
+        || dtypes.len() != input_count
+        || !matches!(dtypes, [DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..]
+            if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
     {
         return Err(invalid(
-            "bind FLOAT [M,K], packed UINT8 weights, INT32 or INT64 [M,S] routes and one FLOAT output",
+            "bind FLOAT [M,K], packed UINT8 gate weights, integer [M,S] routes and packed up weights when fused",
         ));
     }
     Ok(())
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    let metadata = metadata(node)?;
-    let (block, bytes) = metadata.format().block();
+    let (metadata, up) = projection_metadata(node)?;
     let &[_, n, k] = metadata.shape() else {
         unreachable!("metadata validates rank");
     };
-    let expert_bytes = n * (k / block) * bytes;
+    let gate_bytes = expert_bytes(&metadata);
+    let expert_bytes = gate_bytes + up.as_ref().map_or(0, expert_bytes);
     Ok(Box::new(PackedGrouped {
         backend,
-        shader: shader::projection(metadata.format(), n, k, expert_bytes),
+        shader: shader::projection(
+            metadata.format(),
+            up.as_ref().map(Metadata::format),
+            n,
+            k,
+            gate_bytes,
+            expert_bytes,
+        ),
         metadata,
+        up,
+        gate_bytes,
         expert_bytes,
         compiled: Mutex::new(None),
     }))
@@ -118,15 +152,19 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 struct PackedGrouped {
     backend: Arc<Backend>,
     metadata: Metadata,
+    up: Option<Metadata>,
+    gate_bytes: usize,
     expert_bytes: usize,
     shader: String,
     compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
 }
 
 struct SelectedExperts<'a> {
-    bank: &'a [u8],
+    gate: &'a [u8],
+    up: Option<&'a [u8]>,
     experts: &'a [i32],
     expert_bytes: usize,
+    gate_bytes: usize,
 }
 
 impl SelectedExperts<'_> {
@@ -138,21 +176,48 @@ impl SelectedExperts<'_> {
             .chunks_exact_mut(self.expert_bytes)
             .zip(self.experts)
         {
-            let start = expert as usize * self.expert_bytes;
-            let Some(source) = self.bank.get(start..start + self.expert_bytes) else {
+            let (gate, up) = chunk.split_at_mut(self.gate_bytes);
+            if !copy_expert(self.gate, expert as usize, gate)
+                || self
+                    .up
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, up))
+            {
                 return false;
-            };
-            // SAFETY: both slices cover one complete expert and are disjoint.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source.as_ptr(),
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len(),
-                )
-            };
+            }
         }
         true
     }
+}
+
+fn copy_expert(bank: &[u8], expert: usize, destination: &mut [MaybeUninit<u8>]) -> bool {
+    let start = expert * destination.len();
+    let Some(source) = bank.get(start..start + destination.len()) else {
+        return false;
+    };
+    // SAFETY: these disjoint slices cover one complete expert.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            source.as_ptr(),
+            destination.as_mut_ptr().cast(),
+            destination.len(),
+        )
+    };
+    true
+}
+
+fn borrow_bank<'a>(tensor: &TensorView<'a>) -> Result<&'a [u8]> {
+    if !tensor.is_contiguous() || !tensor.device.is_host_accessible() {
+        return Err(invalid("packed weights must be dense and Host-accessible"));
+    }
+    let bytes = tensor.byte_size();
+    if bytes > isize::MAX as usize {
+        return Err(invalid(
+            "packed weight source exceeds the maximum Host span",
+        ));
+    }
+    // SAFETY: packed_group_layout validates the dense input descriptor before
+    // this call. Only the selected experts enter the GPU's signed index space.
+    Ok(unsafe { std::slice::from_raw_parts(tensor.data_ptr::<u8>(), bytes) })
 }
 
 unsafe extern "C" fn fill_selected_experts(
@@ -174,24 +239,24 @@ unsafe extern "C" fn fill_selected_experts(
 
 impl Kernel for PackedGrouped {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let layout = packed_group_layout(&self.metadata, inputs, outputs)?;
-        let routes = grouped_matmul::routes(OP, &inputs[2], layout)?;
+        let [x, gate, indices, rest @ ..] = inputs else {
+            return Err(invalid("expected activation, gate weights and routing"));
+        };
+        let layout = packed_group_layout(&self.metadata, &[*x, *gate, *indices], outputs)?;
+        let up = match (&self.up, rest) {
+            (None, []) => None,
+            (Some(metadata), [up]) => {
+                packed_group_layout(metadata, &[*x, *up, *indices], outputs)?;
+                Some(borrow_bank(up)?)
+            }
+            _ => return Err(invalid("up weight input differs from compiled projection")),
+        };
+        let routes = grouped_matmul::routes(OP, indices, layout)?;
         if layout.lanes == 0 {
             return Ok(());
         }
-        let activation = grouped_matmul::input_bytes(OP, &inputs[0], "activation")?;
-        let weights = &inputs[1];
-        if !weights.is_contiguous() || !weights.device.is_host_accessible() {
-            return Err(invalid("packed weights must be dense and Host-accessible"));
-        }
-        if weights.byte_size() > isize::MAX as usize {
-            return Err(invalid(
-                "packed weight source exceeds the maximum Host span",
-            ));
-        }
-        // SAFETY: packed_group_layout validated the dense, addressable Host span.
-        let weights =
-            unsafe { std::slice::from_raw_parts(weights.data_ptr::<u8>(), weights.byte_size()) };
+        let activation = grouped_matmul::input_bytes(OP, x, "activation")?;
+        let weights = borrow_bank(gate)?;
         let output = &mut outputs[0];
         if !output.is_contiguous() || !output.device.is_host_accessible() {
             return Err(invalid("output must be dense and Host-accessible"));
@@ -251,7 +316,9 @@ impl Kernel for PackedGrouped {
             };
             let activation_words = WordInput::new(activation_rows);
             let mut experts = SelectedExperts {
-                bank: weights,
+                gate: weights,
+                up,
+                gate_bytes: self.gate_bytes,
                 experts: &selected,
                 expert_bytes: self.expert_bytes,
             };

@@ -1,10 +1,66 @@
 use crate::packed_shader::{read_byte, read_half};
 use onnx_runtime_ir::dequantize_packed::Format;
 
-// GGML stores sub-block affine parameters separately from the interleaved codes.
-// Layout reference: llama.cpp ggml-metal/kernels/dequantize.h, Q2_K and Q4_K.
+pub(super) fn projection(
+    format: Format,
+    up: Option<Format>,
+    n: usize,
+    k: usize,
+    gate_bytes: usize,
+    expert_bytes: usize,
+) -> String {
+    let projections = match up {
+        Some(up) if format == up => dot(format, k, expert_bytes, 0, gate_bytes, &["gate", "up"]),
+        Some(up) => {
+            let gate = dot(format, k, expert_bytes, 0, 0, &["gate"]);
+            let up = dot(up, k, expert_bytes, gate_bytes, 0, &["up"]);
+            format!("{gate}\n{up}")
+        }
+        None => dot(format, k, expert_bytes, 0, 0, &["gate"]),
+    };
+    let combine = if up.is_some() {
+        r#"
+    float e = exp(-abs(gate));
+    float activated = gate >= 0.0f ? gate / (1.0f + e) : (gate * e) / (1.0f + e);
+    if (ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
+    result[lane] = activated * up;
+"#
+    } else {
+        "result[lane] = gate;"
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 route = args.routes.Read(0, 0, row / 2);
+  int slot = 2 * (row % 2);
+  int expert = route[slot];
+  int token = route[slot + 1];
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {n}) continue;
+    {projections}
+    {combine}
+  }}
+  args.output.Write(result, row, 0, slice);
+}}
+"#
+    )
+}
+
+// GGML stores sub-block affine parameters separately from interleaved codes.
 // Compute scale * dot(x,q) - minimum * sum(x) within each sub-block.
-pub(super) fn projection(format: Format, n: usize, k: usize, expert_bytes: usize) -> String {
+fn dot(
+    format: Format,
+    k: usize,
+    expert_bytes: usize,
+    bank_offset: usize,
+    bank_stride: usize,
+    results: &[&str],
+) -> String {
     let (_, block_bytes) = format.block();
     let (subgroup, header, scales, codes) = match format {
         Format::Q2K => (
@@ -44,55 +100,74 @@ pub(super) fn projection(format: Format, n: usize, k: usize, expert_bytes: usize
         _ => unreachable!("packed grouped admission validates the codec"),
     };
     let (code_offset, code_shift, code_mask) = codes;
+    let bank_count = results.len();
+    let declarations = results
+        .iter()
+        .map(|name| format!("float {name};"))
+        .collect::<Vec<_>>()
+        .join("\n    ");
+    let stores = results
+        .iter()
+        .enumerate()
+        .map(|(bank, name)| format!("{name} = totals[{bank}];"))
+        .collect::<Vec<_>>()
+        .join("\n      ");
     format!(
         r#"
-MAIN_FUNCTION($0) {{
-  int row = ucl::GetGlobalId<0>();
-  int slice = ucl::GetGlobalId<2>();
-  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int4 route = args.routes.Read(0, 0, row / 2);
-  int slot = 2 * (row % 2);
-  int expert = route[slot];
-  int token = route[slot + 1];
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {{
-    int column = slice * 4 + lane;
-    if (column >= {n}) continue;
-    float total = 0.0f;
-    for (int block = 0; block < {k} / 256; ++block) {{
-      int base = expert * {expert_bytes} + (column * ({k} / 256) + block) * {block_bytes};
-      {header}
-      for (int sub = 0; sub < 256 / {subgroup}; ++sub) {{
-        {scales}
-        float4 dot_lanes = ucl::Init<float4>(0.0f);
-        float4 sum_lanes = ucl::Init<float4>(0.0f);
-        uint shift = ucl::Convert<uint>({code_shift});
-        // Codes for four consecutive values share a word. Every block and
-        // sub-block starts on a word boundary in both supported formats.
-        for (int j = 0; j < {subgroup}; j += 4) {{
-          int word = ({code_offset}) / 4;
-          uint codes = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
-          codes = codes >> shift;
-          float4 q;
-          q.x = ucl::Convert<float>(codes & {code_mask}u);
-          q.y = ucl::Convert<float>((codes >> 8u) & {code_mask}u);
-          q.z = ucl::Convert<float>((codes >> 16u) & {code_mask}u);
-          q.w = ucl::Convert<float>((codes >> 24u) & {code_mask}u);
-          int p = block * 256 + sub * {subgroup} + j;
-          float4 x = args.x.Read(token, 0, p / 4);
-          dot_lanes += x * q;
-          sum_lanes += x;
+    {declarations}
+    {{
+      float totals[{bank_count}];
+      for (int bank = 0; bank < {bank_count}; ++bank) totals[bank] = 0.0f;
+      for (int block = 0; block < {k} / 256; ++block) {{
+        int block_base = expert * {expert_bytes} + {bank_offset} + (column * ({k} / 256) + block) * {block_bytes};
+        float deltas[{bank_count}];
+        float minima[{bank_count}];
+        for (int bank = 0; bank < {bank_count}; ++bank) {{
+          int base = block_base + bank * {bank_stride};
+          {header}
+          deltas[bank] = delta;
+          minima[bank] = minimum;
         }}
-        float dot = dot_lanes.x + dot_lanes.y + dot_lanes.z + dot_lanes.w;
-        float sum = sum_lanes.x + sum_lanes.y + sum_lanes.z + sum_lanes.w;
-        total += (delta * ucl::Convert<float>(scale)) * dot
-              - (minimum * ucl::Convert<float>(offset)) * sum;
+        for (int sub = 0; sub < 256 / {subgroup}; ++sub) {{
+          float scales_delta[{bank_count}];
+          float offsets_minimum[{bank_count}];
+          float4 dots[{bank_count}];
+          for (int bank = 0; bank < {bank_count}; ++bank) {{
+            int base = block_base + bank * {bank_stride};
+            {scales}
+            scales_delta[bank] = deltas[bank] * ucl::Convert<float>(scale);
+            offsets_minimum[bank] = minima[bank] * ucl::Convert<float>(offset);
+            dots[bank] = ucl::Init<float4>(0.0f);
+          }}
+          float4 sum_lanes = ucl::Init<float4>(0.0f);
+          uint shift = ucl::Convert<uint>({code_shift});
+          for (int j = 0; j < {subgroup}; j += 4) {{
+            int p = block * 256 + sub * {subgroup} + j;
+            float4 x = args.x.Read(token, 0, p / 4);
+            sum_lanes += x;
+            for (int bank = 0; bank < {bank_count}; ++bank) {{
+              int base = block_base + bank * {bank_stride};
+              int word = ({code_offset}) / 4;
+              uint codes = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
+              codes = codes >> shift;
+              float4 q;
+              q.x = ucl::Convert<float>(codes & {code_mask}u);
+              q.y = ucl::Convert<float>((codes >> 8u) & {code_mask}u);
+              q.z = ucl::Convert<float>((codes >> 16u) & {code_mask}u);
+              q.w = ucl::Convert<float>((codes >> 24u) & {code_mask}u);
+              dots[bank] += x * q;
+            }}
+          }}
+          float sum = sum_lanes.x + sum_lanes.y + sum_lanes.z + sum_lanes.w;
+          for (int bank = 0; bank < {bank_count}; ++bank) {{
+            float4 lanes = dots[bank];
+            float dot = lanes.x + lanes.y + lanes.z + lanes.w;
+            totals[bank] += scales_delta[bank] * dot - offsets_minimum[bank] * sum;
+          }}
+        }}
       }}
+      {stores}
     }}
-    result[lane] = total;
-  }}
-  args.output.Write(result, row, 0, slice);
-}}
 "#
     )
 }

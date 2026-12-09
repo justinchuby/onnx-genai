@@ -87,12 +87,11 @@ pub(crate) fn rewritten_whole_graph_claim(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Option<onnx_runtime_ep_api::SubgraphClaim>, String> {
-    if original.nodes.values().any(|node| {
-        ep::excludes_schema_revision(exclusions, node)
-            || ep::exceeded_ort_schema_max(node, original.effective_opset(node).unwrap_or(0))
-                .is_some()
-            || !ep::plugin_bitshift_is_admissible(node, original, entries)
-    }) {
+    if original
+        .nodes
+        .values()
+        .any(|node| excludes_source(node, original, entries, exclusions))
+    {
         return Ok(None);
     }
     let mut source = original.clone();
@@ -143,6 +142,133 @@ pub(crate) fn rewritten_whole_graph_claim(
             .collect(),
         meta_def: None,
     }))
+}
+
+/// Admit explicitly closed, single-output replacements before ordinary
+/// partitioning. Unsupported source operators then stay inside their proved
+/// replacement instead of splitting the region at a capability boundary.
+pub(crate) fn rewritten_region_claims(
+    original: &Graph,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Vec<onnx_runtime_ep_api::SubgraphClaim>, String> {
+    let mut proposals = Vec::new();
+    for pass in provider.custom_passes() {
+        proposals.extend(
+            pass.closed_replacements(original)
+                .map_err(|error| format!("claim rewrite '{}': {error}", pass.name()))?,
+        );
+    }
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let order = original.topological_order().map_err(|e| e.to_string())?;
+    let matcher =
+        onnx_runtime_ir::pattern::MatchSession::new(original).map_err(|e| e.to_string())?;
+    let mut claimed = HashSet::new();
+    let mut claims = Vec::new();
+    for proposal in proposals {
+        let node = proposal.replacement;
+        let region: HashSet<_> = proposal.source_nodes.iter().copied().collect();
+        let [Some(output)] = node.outputs.as_slice() else {
+            continue;
+        };
+        let Some(version) = node.version.and_then(|raw| u64::try_from(raw).ok()) else {
+            continue;
+        };
+        if region.len() < 2 || !region.contains(&node.id) || !claimed.is_disjoint(&region) {
+            continue;
+        }
+        let members: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|id| region.contains(id))
+            .collect();
+        if members.len() != region.len()
+            || matcher.first_escaping_use(&members, &[*output]).is_some()
+            || members.iter().any(|&id| {
+                let source = original.node(id);
+                excludes_source(source, original, entries, exclusions)
+            })
+        {
+            continue;
+        }
+        let mut inputs = Vec::new();
+        for id in &members {
+            for input in original.node(*id).input_values() {
+                if original
+                    .value(input)
+                    .producer
+                    .is_none_or(|id| !region.contains(&id))
+                    && !inputs.contains(&input)
+                {
+                    inputs.push(input);
+                }
+            }
+        }
+        let outputs = vec![*output];
+        if node.input_values().collect::<HashSet<_>>() != inputs.iter().copied().collect()
+            || original
+                .nodes_between(&inputs, &outputs)
+                .into_iter()
+                .collect::<HashSet<_>>()
+                != region
+            || original
+                .nodes_between(&original.inputs, &inputs)
+                .iter()
+                .any(|id| region.contains(id))
+        {
+            continue;
+        }
+        let mut source = original.clone();
+        source.set_inputs(inputs.clone());
+        source.set_outputs(outputs.clone());
+        let outside: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|id| !region.contains(id))
+            .collect();
+        source.remove_nodes(&outside);
+        let source = seed_metadata(&source, metadata);
+        let mut rewritten = source.as_ref().clone();
+        rewritten.replace_node(node.id, node.clone());
+        let dead: Vec<_> = members
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| *id != node.id)
+            .collect();
+        rewritten.remove_nodes(&dead);
+        rewritten
+            .opset_imports
+            .entry(node.domain.clone())
+            .or_insert(version);
+        if admit(source.as_ref(), &rewritten, provider, entries, exclusions).is_err() {
+            continue;
+        }
+        claimed.extend(region);
+        claims.push(onnx_runtime_ep_api::SubgraphClaim {
+            ep_id: onnx_runtime_ep_api::EpId(0),
+            node_ids: members,
+            input_values: inputs,
+            output_values: outputs,
+            meta_def: None,
+        });
+    }
+    Ok(claims)
+}
+
+fn excludes_source(
+    node: &onnx_runtime_ir::Node,
+    graph: &Graph,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> bool {
+    ep::excludes_schema_revision(exclusions, node)
+        || ep::exceeded_ort_schema_max(node, graph.effective_opset(node).unwrap_or(0)).is_some()
+        || !ep::plugin_bitshift_is_admissible(node, graph, entries)
 }
 
 pub(super) fn admit(

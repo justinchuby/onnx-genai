@@ -868,11 +868,34 @@ fn sum_to_shape_preserves_symbolic_targets_and_rejects_invalid_broadcasts() {
 }
 
 #[test]
+fn packed_grouped_swiglu_preserves_token_and_route_axes() {
+    let mut op = with_domain(node("PackedGroupedSwiGLU", 4, 1), "pkg.nxrt._private");
+    op.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q2_k".to_vec()));
+    op.attributes
+        .insert("up_format".into(), Attribute::String(b"gguf:q4_k".to_vec()));
+    op.attributes
+        .insert("shape".into(), Attribute::Ints(vec![4, 7, 256]));
+    let output = run(
+        &op,
+        vec![
+            tin(DataType::Float32, vec![sym(3), c(256)]),
+            tin(DataType::Uint8, vec![c(4 * 7 * 84)]),
+            tin(DataType::Int64, vec![sym(3), sym(11)]),
+            tin(DataType::Uint8, vec![c(4 * 7 * 144)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&output), vec![sym(3), sym(11), c(7)]);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        274,
+        277,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -881,7 +904,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        339,
+        342,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8761,9 +8784,12 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "IndexShare", 1),
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
+    ("pkg.nxrt._private", "PackedGroupedSwiGLU", 1),
+    ("pkg.nxrt._private", "PackedMatMul", 1),
     ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
     ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
+    ("pkg.nxrt._private", "TransposedHalfMatMul", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
     ("pkg.onnax", "SumToShape", 1),
 ];

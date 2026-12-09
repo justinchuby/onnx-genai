@@ -126,11 +126,11 @@ pub fn register(reg: &mut InferenceRegistry) {
             Ok(())
         },
     );
-    reg.register(
-        onnx_runtime_ir::RUNTIME_DOMAIN,
+    for op in [
         onnx_runtime_ir::quantized_grouped::PACKED_OP,
-        1,
-        |ctx| {
+        onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP,
+    ] {
+        reg.register(onnx_runtime_ir::RUNTIME_DOMAIN, op, 1, |ctx| {
             let metadata = onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node)
                 .map_err(|detail| ShapeInferError::Invalid {
                     op: ctx.node.op_type.clone(),
@@ -146,6 +146,6 @@ pub fn register(reg: &mut InferenceRegistry) {
                 );
             }
             Ok(())
-        },
-    );
+        });
+    }
 }
