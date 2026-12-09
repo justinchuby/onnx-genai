@@ -1913,10 +1913,11 @@ ml_drift::TensorHandle LowerBinaryThroughRust(
 }  // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v5(
+nxrt_drift_compile_typed_region_v6(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
-    size_t node_count, const uint32_t *outputs, size_t output_count,
+    size_t node_count, const uint8_t *value_plan, const uint32_t *outputs,
+    size_t output_count,
     NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
@@ -1926,6 +1927,10 @@ nxrt_drift_compile_typed_region_v5(
         input_count > std::numeric_limits<uint32_t>::max() - node_count) {
       throw std::invalid_argument(
           "ML Drift region requires inputs and operations");
+    }
+    if (!value_plan) {
+      throw std::invalid_argument(
+          "ML Drift region requires a Rust value plan; load a matching plugin and backend");
     }
     if (!lower_binary) {
       throw std::invalid_argument(
@@ -1952,215 +1957,14 @@ nxrt_drift_compile_typed_region_v5(
       Channels(dims, 4);
       return BHWC(dims[0], dims[1], dims[2], dims[3]);
     };
-    // The program's value numbers are inputs followed by one result per
-    // instruction. Recognize the last-axis RMS calculation in that SSA form,
-    // then retain any original intermediates still exposed or used elsewhere.
-    std::vector<NxrtDriftRegionNode> program(nodes, nodes + node_count);
-    const auto has_right = [](uint32_t op) {
-      return IsBinary(op) || op == NXRT_DRIFT_REGION_MATMUL ||
-             op == NXRT_DRIFT_REGION_CONCAT || op == NXRT_DRIFT_REGION_CONV2D ||
-             op == NXRT_DRIFT_REGION_PAD_CONSTANT ||
-             op == NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D ||
-             op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
-             op == NXRT_DRIFT_REGION_COMPARE_SELECT;
-    };
-    for (size_t i = 0; i < node_count; ++i) {
-      const auto &node = program[i].node;
-      const size_t earlier = input_count + i;
-      if (node.left >= earlier ||
-          (has_right(node.op) && node.right >= earlier)) {
-        throw std::invalid_argument(
-            "ML Drift region input must name an earlier value");
-      }
-      // RMS is emitted only after verifying the source expression below.
-      if (node.op == NXRT_DRIFT_REGION_COMPARE_SELECT &&
-          (static_cast<size_t>(program[i].geometry[0]) >= earlier ||
-           static_cast<size_t>(program[i].geometry[1]) >= earlier)) {
-        throw std::invalid_argument(
-            "ML Drift region CompareSelect values must name earlier operands");
-      }
-      if (node.op >= NXRT_DRIFT_REGION_RMS &&
-          node.op != NXRT_DRIFT_REGION_COMPARE_SELECT && !IsUnary(node.op) &&
-          !IsBinary(node.op) && node.op != NXRT_DRIFT_REGION_CONV2D &&
-          (node.op < NXRT_DRIFT_REGION_MAX_POOL ||
-           node.op > NXRT_DRIFT_REGION_AVG_POOL_INCLUDE_PAD) &&
-          (node.op < NXRT_DRIFT_REGION_PAD_CONSTANT ||
-           node.op > NXRT_DRIFT_REGION_PAD_WRAP) &&
-          node.op != NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D &&
-          node.op != NXRT_DRIFT_REGION_LOG_SOFTMAX &&
-          node.op != NXRT_DRIFT_REGION_HARDMAX &&
-          node.op != NXRT_DRIFT_REGION_LP_NORMALIZATION &&
-          node.op != NXRT_DRIFT_REGION_MEAN_VARIANCE_NORMALIZATION &&
-          node.op != NXRT_DRIFT_REGION_SHRINK &&
-          node.op != NXRT_DRIFT_REGION_LP_POOL &&
-          (node.op < NXRT_DRIFT_REGION_LRN_HEIGHT ||
-           node.op > NXRT_DRIFT_REGION_LRN_CHANNELS)) {
-        throw std::invalid_argument(
-            "ML Drift region instruction is unsupported");
-      }
-      shape_of(program[i].output);
-    }
-    const auto producer =
-        [&](uint32_t id, uint32_t operation) -> const NxrtDriftRegionNode * {
-      if (id < input_count)
-        return nullptr;
-      const auto &instruction = program[id - input_count];
-      return instruction.node.op == operation ? &instruction : nullptr;
-    };
-    const auto dims_of = [&](uint32_t id) {
-      return id < input_count ? inputs[id].shape
-                              : program[id - input_count].output;
-    };
     const auto scalar = [&](uint32_t id, float *value) {
       if (id >= input_count || !constant_data[id] ||
-          shape_of(dims_of(id)).DimensionsProduct() != 1)
+          shape_of(inputs[id].shape).DimensionsProduct() != 1)
         return false;
       *value = constant_data[id][0];
       return true;
     };
-    // An exposed reciprocal must come from the same arithmetic as Y.
-    std::vector<size_t> uses(input_count + node_count, 0);
-    for (const auto &instruction : program) {
-      if (instruction.node.left < uses.size()) ++uses[instruction.node.left];
-      if (instruction.node.right < uses.size()) ++uses[instruction.node.right];
-    }
-    for (size_t i = 0; i < output_count; ++i) {
-      if (outputs[i] < uses.size()) ++uses[outputs[i]];
-    }
-    for (auto &instruction : program) {
-      auto &node = instruction.node;
-      if (node.op != NXRT_DRIFT_MUL)
-        continue;
-      uint32_t source = node.left;
-      uint32_t reciprocal = node.right;
-      const auto *divide = producer(reciprocal, NXRT_DRIFT_DIV);
-      if (!divide) {
-        source = node.right;
-        reciprocal = node.left;
-        divide = producer(reciprocal, NXRT_DRIFT_DIV);
-      }
-      if (!divide || uses[reciprocal] != 1)
-        continue;
-      float numerator;
-      if (!scalar(divide->node.left, &numerator) || numerator != 1.0f)
-        continue;
-      const auto *sqrt = producer(divide->node.right, NXRT_DRIFT_SQRT);
-      const auto *add =
-          sqrt ? producer(sqrt->node.left, NXRT_DRIFT_ADD) : nullptr;
-      if (!add)
-        continue;
-      const auto *mean = producer(add->node.left, NXRT_DRIFT_REGION_MEAN);
-      uint32_t epsilon_id = add->node.right;
-      if (!mean) {
-        mean = producer(add->node.right, NXRT_DRIFT_REGION_MEAN);
-        epsilon_id = add->node.left;
-      }
-      if (!mean)
-        continue;
-      float epsilon, exponent;
-      if (!scalar(epsilon_id, &epsilon) || !(epsilon > 0.0f) ||
-          !std::isfinite(epsilon))
-        continue;
-      const auto *square = producer(mean->node.left, NXRT_DRIFT_MUL);
-      if (square) {
-        if (square->node.left != source || square->node.right != source)
-          continue;
-      } else {
-        square = producer(mean->node.left, NXRT_DRIFT_POW);
-        if (!square || square->node.left != source ||
-            !scalar(square->node.right, &exponent) || exponent != 2.0f)
-          continue;
-      }
-      const auto source_shape = shape_of(dims_of(source));
-      const BHWC reduced(source_shape.b, source_shape.h, source_shape.w, 1);
-      if (shape_of(square->output) != source_shape ||
-          shape_of(mean->output) != reduced ||
-          shape_of(add->output) != reduced ||
-          shape_of(sqrt->output) != reduced ||
-          shape_of(divide->output) != reduced ||
-          shape_of(instruction.output) != source_shape)
-        continue;
-      node = {NXRT_DRIFT_REGION_RMS, source, 0};
-      static_assert(sizeof(epsilon) == sizeof(instruction.geometry[0]));
-      std::memcpy(&instruction.geometry[0], &epsilon, sizeof(epsilon));
-    }
 
-    for (auto &instruction : program) {
-      auto &node = instruction.node;
-      if (node.op != NXRT_DRIFT_REGION_MATMUL)
-        continue;
-      const auto *softmax = producer(node.left, NXRT_DRIFT_REGION_SOFTMAX);
-      const auto *add =
-          softmax ? producer(softmax->node.left, NXRT_DRIFT_ADD) : nullptr;
-      if (!add)
-        continue;
-      const auto *scores = producer(add->node.left, NXRT_DRIFT_REGION_MATMUL);
-      uint32_t mask_id = add->node.right;
-      if (!scores) {
-        scores = producer(add->node.right, NXRT_DRIFT_REGION_MATMUL);
-        mask_id = add->node.left;
-      }
-      if (!scores || scores->node.right > INT32_MAX || mask_id > INT32_MAX)
-        continue;
-      const auto *geometry = scores->geometry;
-      const int batch = geometry[0], rows = geometry[2], width = geometry[3],
-                keys = geometry[4];
-      if (keys <= 0 || keys > 16 || rows <= 0 || rows > 4 || width <= 0 ||
-          width > 128 || instruction.geometry[4] > 128)
-        continue;
-      const auto q = shape_of(dims_of(scores->node.left));
-      const auto k = shape_of(dims_of(scores->node.right));
-      const auto v = shape_of(dims_of(node.right));
-      const auto mask = shape_of(dims_of(mask_id));
-      const BHWC attention(1, batch, rows, keys);
-      if (shape_of(scores->output) != attention ||
-          shape_of(add->output) != attention ||
-          shape_of(softmax->output) != attention ||
-          q != BHWC(1, batch, rows, width) ||
-          k != BHWC(1, geometry[1], width, keys) ||
-          v !=
-              BHWC(1, instruction.geometry[1], keys, instruction.geometry[4]) ||
-          shape_of(instruction.output) != BHWC(1, batch, rows, v.c) ||
-          (k.h != 1 && k.h != batch) || (v.h != 1 && v.h != batch) ||
-          mask.b != 1 || (mask.h != 1 && mask.h != batch) ||
-          (mask.w != 1 && mask.w != rows) || (mask.c != 1 && mask.c != keys) ||
-          instruction.geometry[0] != batch || instruction.geometry[2] != rows ||
-          instruction.geometry[3] != keys)
-        continue;
-      instruction.geometry[0] = static_cast<int32_t>(scores->node.right);
-      instruction.geometry[1] = static_cast<int32_t>(mask_id);
-      node = {NXRT_DRIFT_REGION_SMALL_ATTENTION, scores->node.left, node.right};
-    }
-
-    // A shared immutable projection is packed by FullyConnected itself.
-    const auto projection_weight = [&](const NxrtDriftRegionNode &instruction) {
-      const auto &node = instruction.node;
-      return node.op == NXRT_DRIFT_REGION_MATMUL && instruction.geometry[1] == 1 &&
-                     node.right < input_count
-                 ? constant_data[node.right]
-                 : nullptr;
-    };
-    std::vector<bool> live(input_count + node_count);
-    for (size_t i = 0; i < output_count; ++i) {
-      if (outputs[i] < input_count || outputs[i] >= live.size()) {
-        throw std::invalid_argument(
-            "ML Drift region output must name a computed value");
-      }
-      live[outputs[i]] = true;
-    }
-    for (size_t i = node_count; i-- > 0;) {
-      if (!live[input_count + i])
-        continue;
-      const auto &node = program[i].node;
-      live[node.left] = true;
-      if (has_right(node.op) && !projection_weight(program[i]))
-        live[node.right] = true;
-      if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION ||
-          node.op == NXRT_DRIFT_REGION_COMPARE_SELECT) {
-        live[program[i].geometry[0]] = true;
-        live[program[i].geometry[1]] = true;
-      }
-    }
     std::vector<TensorHandle> values;
     values.reserve(input_count + node_count);
     for (size_t i = 0; i < input_count; ++i) {
@@ -2180,7 +1984,7 @@ nxrt_drift_compile_typed_region_v5(
         continue;
       }
       if (constant_data[i]) {
-        if (!live[i]) {
+        if (value_plan[i] == NXRT_DRIFT_VALUE_UNUSED) {
           values.emplace_back();
           continue;
         }
@@ -2200,23 +2004,23 @@ nxrt_drift_compile_typed_region_v5(
       }
       return previous == shape ? value : builder.Reshape(value, shape);
     };
+    const auto read_value = [&](size_t index) -> const TensorHandle & {
+      if (index >= values.size() || value_plan[index] == NXRT_DRIFT_VALUE_UNUSED) {
+        throw std::invalid_argument(
+            "ML Drift region value " + std::to_string(index) +
+            " must name an available, live value from the Rust plan");
+      }
+      return values[index];
+    };
     for (size_t i = 0; i < node_count; ++i) {
-      if (!live[input_count + i]) {
+      if (value_plan[input_count + i] == NXRT_DRIFT_VALUE_UNUSED) {
         values.emplace_back();
         continue;
       }
-      const auto &instruction = program[i];
+      const auto &instruction = nodes[i];
       const auto &node = instruction.node;
       const auto output_shape = shape_of(instruction.output);
-      const bool binary = IsBinary(node.op) ||
-                          node.op == NXRT_DRIFT_REGION_MATMUL ||
-                          node.op == NXRT_DRIFT_REGION_CONCAT;
-      if (node.left >= values.size() ||
-          (binary && node.right >= values.size())) {
-        throw std::invalid_argument(
-            "ML Drift region input must name an earlier value");
-      }
-      const auto left = values[node.left];
+      const auto left = read_value(node.left);
       const auto broadcasts = [&](const TensorHandle &value) {
         const auto shape = value.tensor_desc.GetBHWCShape();
         return (shape.b == 1 || shape.b == output_shape.b) &&
@@ -2225,9 +2029,9 @@ nxrt_drift_compile_typed_region_v5(
                (shape.c == 1 || shape.c == output_shape.c);
       };
       if (node.op == NXRT_DRIFT_REGION_COMPARE_SELECT) {
-        std::array<TensorHandle, 4> operands{left, values[node.right],
-                                             values[instruction.geometry[0]],
-                                             values[instruction.geometry[1]]};
+        std::array<TensorHandle, 4> operands{left, read_value(node.right),
+                                             read_value(instruction.geometry[0]),
+                                             read_value(instruction.geometry[1])};
         for (auto &operand : operands) {
           if (!broadcasts(operand)) {
             throw std::invalid_argument("ML Drift CompareSelect operand does "
@@ -2309,7 +2113,7 @@ nxrt_drift_compile_typed_region_v5(
         values.push_back(builder.Transpose(builder.Pooling(sample, attr),
                                            BHWC(0, 3, 1, 2)));
       } else if (node.op == NXRT_DRIFT_REGION_CONV_TRANSPOSE_2D) {
-        const auto &right = values[node.right];
+        const auto &right = read_value(node.right);
         const auto source = left.tensor_desc.GetBHWCShape();
         const auto weight = right.tensor_desc.GetBHWCShape();
         const auto *params = instruction.geometry;
@@ -2352,7 +2156,7 @@ nxrt_drift_compile_typed_region_v5(
             : builder.Concat(outputs, Axis::kChannels);
         values.push_back(builder.Transpose(convolution, BHWC(0, 3, 1, 2)));
       } else if (node.op == NXRT_DRIFT_REGION_CONV2D) {
-        const auto &right = values[node.right];
+        const auto &right = read_value(node.right);
         const auto input = left.tensor_desc.GetBHWCShape();
         const auto weight = right.tensor_desc.GetBHWCShape();
         const auto *params = instruction.geometry;
@@ -2402,8 +2206,8 @@ nxrt_drift_compile_typed_region_v5(
         values.push_back(builder.Transpose(convolution, BHWC(0, 3, 1, 2)));
       } else if (node.op == NXRT_DRIFT_REGION_SMALL_ATTENTION) {
         values.push_back(DirectSmallAttention(
-            builder, left, values[instruction.geometry[0]], values[node.right],
-            values[instruction.geometry[1]], output_shape));
+            builder, left, read_value(instruction.geometry[0]), read_value(node.right),
+            read_value(instruction.geometry[1]), output_shape));
       } else if (node.op == NXRT_DRIFT_REGION_RMS) {
         float epsilon;
         std::memcpy(&epsilon, &instruction.geometry[0], sizeof(epsilon));
@@ -2426,7 +2230,7 @@ nxrt_drift_compile_typed_region_v5(
           throw std::invalid_argument(
               "ML Drift region Concat axis must be in [0, 4)");
         }
-        const auto right = values[node.right];
+        const auto right = read_value(node.right);
         const auto l = left.tensor_desc.GetBHWCShape();
         const auto r = right.tensor_desc.GetBHWCShape();
         const int32_t left_dims[] = {l.b, l.h, l.w, l.c};
@@ -2506,10 +2310,17 @@ nxrt_drift_compile_typed_region_v5(
         }
         const auto expected_left = shape_of(left_dims);
         const auto expected_right = shape_of(right_dims);
-        const auto *weights = projection_weight(instruction);
-        const auto &right = values[node.right];
-        const auto right_shape = weights ? shape_of(dims_of(node.right))
-                                         : right.tensor_desc.GetBHWCShape();
+        const float *weights = nullptr;
+        if (value_plan[input_count + i] == NXRT_DRIFT_VALUE_PACKED_PROJECTION) {
+          if (right_batch != 1 || node.right >= input_count || !constant_data[node.right]) {
+            throw std::invalid_argument(
+                "ML Drift packed projection requires shared immutable input weights; rebuild the Rust region plan");
+          }
+          weights = constant_data[node.right];
+        }
+        const auto *right = weights ? nullptr : &read_value(node.right);
+        const auto right_shape = weights ? shape_of(inputs[node.right].shape)
+                                         : right->tensor_desc.GetBHWCShape();
         if (right_shape.DimensionsProduct() != expected_right.DimensionsProduct()) {
           throw std::invalid_argument("ML Drift region MatMul weight geometry "
                                       "disagrees with the input");
@@ -2548,17 +2359,17 @@ nxrt_drift_compile_typed_region_v5(
           if (rows <= 4 && inner <= 128 && columns <= 128) {
             const auto result = DirectSmallMatMul(
                 builder, reshape(left, expected_left),
-                reshape(right, expected_right), shape_of(matmul_output_dims));
+                reshape(*right, expected_right), shape_of(matmul_output_dims));
             values.push_back(reshape(result, output_shape));
           } else {
             const auto result = builder.BatchedMatMul(
-                reshape(left, expected_left), reshape(right, expected_right));
+                reshape(left, expected_left), reshape(*right, expected_right));
             nxrt_drift::Check("Lower ML Drift region MatMul", result.status());
             values.push_back(reshape(*result, output_shape));
           }
         }
-      } else if (binary) {
-        const auto right = values[node.right];
+      } else if (IsBinary(node.op)) {
+        const auto right = read_value(node.right);
         try {
           values.push_back(LowerBinaryThroughRust(
               builder, node.op, left, right, instruction.output, lower_binary));
@@ -2585,7 +2396,7 @@ nxrt_drift_compile_typed_region_v5(
         throw std::invalid_argument(
             "ML Drift region output must name a computed value");
       }
-      auto output = values[outputs[i]];
+      auto output = read_value(outputs[i]);
       const auto shape = output.tensor_desc.GetBHWCShape();
       const bool aliases_input = std::any_of(
           values.begin(), values.begin() + input_count,
@@ -2612,7 +2423,7 @@ nxrt_drift_compile_typed_region_v5(
       device_reads.insert(operation.inputs.begin(), operation.inputs.end());
     }
     for (size_t i = 0; i < input_count; ++i) {
-      if (constant_data[i] && live[i] && !device_reads.count(values[i].id))
+      if (constant_data[i] && value_plan[i] != NXRT_DRIFT_VALUE_UNUSED && !device_reads.count(values[i].id))
         model.const_tensors.erase(values[i].id);
     }
     CreateGpuModelInfo options{};

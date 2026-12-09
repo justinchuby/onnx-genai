@@ -94,6 +94,7 @@ pub mod shared_tensor;
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct DriftNode {
     op: u32,
@@ -150,6 +151,7 @@ type CompileRegion = unsafe extern "C" fn(
     *const *const f32,
     *const region::RegionNode,
     usize,
+    *const u8,
     *const u32,
     usize,
     lowering_binary::LowerRegionBinary,
@@ -282,7 +284,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region_v5")
+                    .get(b"nxrt_drift_compile_typed_region_v6")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
@@ -2828,7 +2830,7 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             let mut error = [0; 1024];
-            // SAFETY: the v5 backend borrows the three shapes and calls the
+            // SAFETY: the v6 backend borrows the three shapes and calls the
             // Rust lowering synchronously during compilation.
             let handle = unsafe {
                 (self.backend.compile_broadcast)(
