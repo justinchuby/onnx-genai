@@ -1,0 +1,245 @@
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::{DataType, Node};
+
+use super::{
+    Backend, DeviceGraph, bhwc, diagnostic, normalize_indices, region::builder, words_per_element,
+};
+
+pub(super) struct GatherElements {
+    data: [i32; 4],
+    indices: [i32; 4],
+    axis: usize,
+}
+
+impl GatherElements {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "GatherElements"
+            || !node.is_default_domain()
+            || opset < 11
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || node.outputs.len() != 1
+            || node.attributes.keys().any(|key| key != "axis")
+        {
+            return None;
+        }
+        let [data, indices] = shapes else { return None };
+        if data.len() != indices.len() {
+            return None;
+        }
+        let raw_axis = match node.attr("axis") {
+            Some(axis) => axis.as_int()?,
+            None => 0,
+        };
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], data.len()).ok()?[0];
+        if data
+            .iter()
+            .zip(indices)
+            .enumerate()
+            .any(|(dim, (source, index))| dim != axis && index > source)
+        {
+            return None;
+        }
+        Some(Self {
+            data: bhwc(data)?,
+            indices: bhwc(indices)?,
+            axis: axis + 4 - data.len(),
+        })
+    }
+
+    fn words(&self, dtype: DataType) -> Option<i32> {
+        let words = words_per_element(dtype)?;
+        [self.data, self.indices]
+            .iter()
+            .all(|shape| {
+                shape.iter().map(|&d| i64::from(d)).product::<i64>() * i64::from(words)
+                    <= i64::from(i32::MAX - 3)
+            })
+            .then_some(words)
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        matches!(dtypes, [data, DataType::Int32 | DataType::Int64] if self.words(*data).is_some())
+    }
+
+    fn compile_graph(&self, api: &builder::Api, words: i32) -> Result<NonNull<c_void>> {
+        let input_words = self.data.iter().product::<i32>() * words;
+        let output_elements = self.indices.iter().product::<i32>();
+        let output_words = output_elements * words;
+        let [_, input_h, input_w, input_c] = self.data;
+        let [_, index_h, index_w, index_c] = self.indices;
+        let grid = builder::word_grid(output_words as usize);
+        let [gx, gy, _] = grid;
+        let shader = SHADER
+            .replace("GRID_X", &gx.to_string())
+            .replace("GRID_Y", &gy.to_string())
+            .replace("GATHER_AXIS", &self.axis.to_string())
+            .replace("ELEMENT_WORDS", &words.to_string())
+            .replace("INDEX_HEIGHT", &index_h.to_string())
+            .replace("INDEX_WIDTH", &index_w.to_string())
+            .replace("INDEX_CHANNELS", &index_c.to_string())
+            .replace(
+                "INPUT_BATCH_STRIDE",
+                &(input_h * input_w * input_c).to_string(),
+            )
+            .replace("INPUT_HEIGHT_STRIDE", &(input_w * input_c).to_string())
+            .replace("INPUT_WIDTH_STRIDE", &input_c.to_string());
+        // The caller supplies dense ONNX order. Flat ports preserve that order
+        // independently of how Drift packs the batch and channel dimensions.
+        builder::word_shader_grid(
+            api,
+            [
+                (c"data", [1, 1, 1, input_words]),
+                (c"indices", [1, 1, 1, output_elements]),
+            ],
+            [1, 1, 1, output_words],
+            Some(grid),
+            &shader,
+        )
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(GatherElementsKernel {
+            backend: Arc::clone(backend),
+            compiled: Mutex::new(None),
+            spec: self,
+            shapes: shapes.to_vec(),
+        }))
+    }
+}
+
+struct GatherElementsKernel {
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<(i32, DeviceGraph)>>,
+    spec: GatherElements,
+    shapes: Vec<Vec<usize>>,
+}
+
+impl Kernel for GatherElementsKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([data, indices], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift GatherElements requires data, indices and one output".into(),
+            ));
+        };
+        let valid = |input: &TensorView| {
+            input.device.device_type.is_host_accessible()
+                && input.is_contiguous()
+                && !input.is_absent()
+        };
+        if !valid(data)
+            || !valid(indices)
+            || data.shape != self.shapes[0]
+            || indices.shape != self.shapes[1]
+            || !matches!(indices.dtype, DataType::Int32 | DataType::Int64)
+            || !self.spec.supports(&[data.dtype, indices.dtype])
+            || output.shape != self.shapes[1]
+            || output.dtype != data.dtype
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed("ML Drift GatherElements requires the compiled host buffer shapes and matching whole-word data and output types".into()));
+        }
+        let word_width = self.spec.words(data.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift GatherElements exceeds backend word capacity".into())
+        })?;
+        data.validate()?;
+        indices.validate()?;
+        output.validate()?;
+        let data = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if data.is_null()
+            || !data.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift GatherElements data or output is null or unaligned".into(),
+            ));
+        }
+        let indices =
+            normalize_indices(indices, self.spec.data[self.spec.axis]).map_err(|error| {
+                EpError::KernelFailed(format!("ML Drift GatherElements indices: {error}"))
+            })?;
+        let sources = [data.cast(), indices.as_ptr().cast()];
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift GatherElements graph cache lock is poisoned".into())
+        })?;
+        let mut error = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some((cached, graph)) if *cached == word_width => graph,
+            _ => {
+                let handle = self
+                    .spec
+                    .compile_graph(&self.backend.builder_api, word_width)?;
+                &compiled
+                    .insert((
+                        word_width,
+                        DeviceGraph {
+                            handle,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: validated dense tensors and the normalized indices remain live through the call.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                sources.as_ptr(),
+                [destination.cast()].as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute GatherElements", &error));
+        }
+        Ok(())
+    }
+}
+
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; lane += ELEMENT_WORDS) {
+    int element = (slice * 4 + lane) / ELEMENT_WORDS;
+    if (element >= args.indices.Channels()) break;
+    int remaining = element;
+    int c = remaining % INDEX_CHANNELS;
+    remaining /= INDEX_CHANNELS;
+    int x = remaining % INDEX_WIDTH;
+    remaining /= INDEX_WIDTH;
+    int y = remaining % INDEX_HEIGHT;
+    int b = remaining / INDEX_HEIGHT;
+    int selected = args.indices.Read(0, 0, element / 4)[element % 4];
+    int source = (GATHER_AXIS == 0 ? selected : b) * INPUT_BATCH_STRIDE
+               + (GATHER_AXIS == 1 ? selected : y) * INPUT_HEIGHT_STRIDE
+               + (GATHER_AXIS == 2 ? selected : x) * INPUT_WIDTH_STRIDE
+               + (GATHER_AXIS == 3 ? selected : c);
+    int word = source * ELEMENT_WORDS;
+    int4 packed = args.data.Read(0, 0, word / 4);
+    for (int part = 0; part < ELEMENT_WORDS; ++part) {
+      result[lane + part] = packed[word % 4 + part];
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

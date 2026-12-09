@@ -456,19 +456,7 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
-                             const ml_drift::TensorHandle &source) {
-  ml_drift::ElementwiseDescriptor descriptor;
-  for (char lane : {'x', 'y', 'z', 'w'}) {
-    const std::string component(1, lane);
-    descriptor.code += "out_value." + component +
-        " = (ucl::Reinterpret<float, uint>(in_value." + component +
-        ") & 0x7fffffffu) > 0x7f800000u ? 1.0f : 0.0f;\n";
-  }
-  return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
-}
-
-enum class FloatBinaryAction { kApplyMask, kShiftedExp, kNormalizeUnlessZero,
+enum class FloatBinaryAction { kApplyMask, kNormalizeUnlessZero,
   kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
   kNormalize, kPow
 };
@@ -581,11 +569,6 @@ MAIN_FUNCTION($0) {
     }
 )";
       op->code_ += "    " + result_lane + " = value;\n  }\n";
-    } else if (action == FloatBinaryAction::kShiftedExp) {
-      // If the maximum is infinite, avoid subtracting infinities.
-      op->code_ += "  if (" + magnitude(b) + " == 0x7f800000u) {\n    " +
-                   result_lane + " = " + a + " == " + b + " ? 1.0f : 0.0f;\n";
-      op->code_ += "  } else {\n    " + result_lane + " = exp(" + a + " - " + b + ");\n  }\n";
     } else if (action == FloatBinaryAction::kNormalize) {
       const std::string denominator = std::string("denom_") + lane;
       op->code_ += "  float " + denominator + " = " + b + ";\n"
@@ -2268,11 +2251,30 @@ uint32_t DriftBuilderSoftmax(void *opaque, uint32_t value, char *error,
   });
 }
 
-uint32_t DriftBuilderReduceMean(void *opaque, uint32_t value, uint32_t axis,
-                                char *error, size_t error_size) {
+uint32_t DriftBuilderReduce(void *opaque, uint32_t value, uint32_t primitive,
+                            uint32_t axes_mask, char *error, size_t error_size) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
-    return context.builder->Reduce(
-        context.value(value), ml_drift::Reduce::Type::kMean, {BuilderAxis(axis)});
+    using namespace ml_drift;
+    constexpr Reduce::Type operations[] = {
+        Reduce::Type::kSum, Reduce::Type::kProduct, Reduce::Type::kMaximum,
+        Reduce::Type::kMinimum, Reduce::Type::kMean};
+    static_assert(std::size(operations) == NXRT_DRIFT_REDUCTION_MEAN + 1);
+    if (primitive >= std::size(operations)) {
+      throw std::invalid_argument(
+          "Unknown ML Drift reduction primitive " + std::to_string(primitive) +
+          "; load a matching plugin and backend");
+    }
+    if (axes_mask == 0 || axes_mask > 0xf) {
+      throw std::invalid_argument(
+          "ML Drift builder reduction requires a nonempty four-bit BHWC axes mask");
+    }
+    std::set<Axis> axes;
+    for (uint32_t axis = 0; axis < 4; ++axis) {
+      if (axes_mask & (1u << axis)) {
+        axes.insert(BuilderAxis(axis));
+      }
+    }
+    return context.builder->Reduce(context.value(value), operations[primitive], axes);
   });
 }
 
@@ -2493,8 +2495,8 @@ ml_drift::OperationType DriftUnaryPrimitive(uint32_t primitive) {
       OperationType::kExp, OperationType::kLog, OperationType::kTanh,
       OperationType::kCeil, OperationType::kFloor, OperationType::kHardSwish,
       OperationType::kSign, OperationType::kMish, OperationType::kGelu,
-      OperationType::kGeluTanhApprox};
-  static_assert(std::size(operations) == NXRT_DRIFT_UNARY_GELU_TANH + 1);
+      OperationType::kGeluTanhApprox, OperationType::kSquare};
+  static_assert(std::size(operations) == NXRT_DRIFT_UNARY_SQUARE + 1);
   if (primitive >= std::size(operations)) {
     throw std::invalid_argument(
         "Unknown ML Drift unary primitive " + std::to_string(primitive) +
@@ -2506,8 +2508,13 @@ ml_drift::OperationType DriftUnaryPrimitive(uint32_t primitive) {
 uint32_t DriftBuilderUnary(void *opaque, uint32_t primitive, uint32_t value,
                             char *error, size_t error_size) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
-    return context.builder->Elementwise(context.value(value),
-                                         DriftUnaryPrimitive(primitive));
+    const auto &input = context.value(value);
+    const auto operation = DriftUnaryPrimitive(primitive);
+    if (operation == ml_drift::OperationType::kLog) {
+      return LowerUnary(*context.builder, input, NXRT_DRIFT_LOG,
+                        context.graph->backend->Info());
+    }
+    return context.builder->Elementwise(input, operation);
   });
 }
 
@@ -2603,13 +2610,13 @@ extern "C" NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1() {
   return nullptr;
 }
 
-extern "C" const NxrtDriftBuilderApiV7 *nxrt_drift_builder_api_v7() {
-  static constexpr NxrtDriftBuilderApiV7 api{
+extern "C" const NxrtDriftBuilderApiV8 *nxrt_drift_builder_api_v8() {
+  static constexpr NxrtDriftBuilderApiV8 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,
       FinalizeDriftBuilder, DriftBuilderConcat, DriftBuilderSoftmax,
-      DriftBuilderReduceMean, DriftBuilderRmsNormalization, DriftBuilderInputI32,
+      DriftBuilderReduce, DriftBuilderRmsNormalization, DriftBuilderInputI32,
       DriftBuilderCastI64WordsToF32, DriftBuilderBatchedMatMul,
       DriftBuilderFullyConnected, DriftBuilderAddShapedGpuOperation,
       DriftBuilderAddShader, DriftBuilderUnary, DriftBuilderStridedSlice,
@@ -3438,73 +3445,12 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
       case NXRT_DRIFT_MEAN_VARIANCE_NORMALIZATION:
         result = MeanVarianceNormalization(builder, value, permutation);
         break;
-      case NXRT_DRIFT_SHRINK:
-        result = Shrink(builder, value, permutation);
-        break;
       case NXRT_DRIFT_HARDMAX:
         result = Hardmax(builder, value, permutation);
         break;
       case NXRT_DRIFT_LOG_SOFTMAX:
         result = LogSoftmax(builder, value, permutation);
         break;
-      case NXRT_DRIFT_REDUCE_SUM:
-      case NXRT_DRIFT_REDUCE_PRODUCT:
-      case NXRT_DRIFT_REDUCE_MAX:
-      case NXRT_DRIFT_REDUCE_MIN:
-      case NXRT_DRIFT_REDUCE_MEAN:
-      case NXRT_DRIFT_REDUCE_L1:
-      case NXRT_DRIFT_REDUCE_L2:
-      case NXRT_DRIFT_REDUCE_SUM_SQUARE:
-      case NXRT_DRIFT_REDUCE_LOG_SUM:
-      case NXRT_DRIFT_REDUCE_LOG_SUM_EXP: {
-        if (!permutation || permutation[0] < 0 || permutation[0] > 15 ||
-            (permutation[1] != 0 && permutation[1] != 1) ||
-            (permutation[1] && permutation[0])) {
-          throw std::invalid_argument("ML Drift reduction axes descriptor is invalid");
-        }
-        const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth,
-                             Axis::kChannels};
-        std::set<Axis> reduced;
-        for (int i = 0; i < 4; ++i) {
-          if (permutation[0] & (1 << i))
-            reduced.insert(axes[i]);
-        }
-        if (!permutation[1]) {
-          if (op == NXRT_DRIFT_REDUCE_L1)
-            result = builder.Elementwise(result, OperationType::kAbs);
-          if (op == NXRT_DRIFT_REDUCE_L2 || op == NXRT_DRIFT_REDUCE_SUM_SQUARE)
-            result = builder.Elementwise(result, OperationType::kSquare);
-          if (!reduced.empty() && op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP) {
-            auto maximum = builder.Reduce(value, Reduce::Type::kMaximum, reduced);
-            auto shifted = FloatBinary(builder, value, maximum, FloatBinaryAction::kShiftedExp);
-            auto sum = builder.Reduce(shifted, Reduce::Type::kSum, reduced);
-            auto log_sum = LowerUnary(builder, sum, NXRT_DRIFT_LOG, graph->backend->Info());
-            result = builder.Elementwise(log_sum, maximum, OperationType::kAdd);
-          } else if (!reduced.empty()) {
-            const Reduce::Type operations[] = {
-                Reduce::Type::kSum, Reduce::Type::kProduct,
-                Reduce::Type::kMaximum, Reduce::Type::kMinimum,
-                Reduce::Type::kMean, Reduce::Type::kSum,
-                Reduce::Type::kSum, Reduce::Type::kSum, Reduce::Type::kSum};
-            result = builder.Reduce(result, operations[op - NXRT_DRIFT_REDUCE_SUM], reduced);
-          }
-          if (!reduced.empty() &&
-              (op == NXRT_DRIFT_REDUCE_MAX || op == NXRT_DRIFT_REDUCE_MIN ||
-               op == NXRT_DRIFT_REDUCE_LOG_SUM_EXP)) {
-            auto mask = builder.Reduce(NanMask(builder, value), Reduce::Type::kMaximum, reduced);
-            result = FloatBinary(builder, result, mask, FloatBinaryAction::kApplyMask);
-          }
-          if (op == NXRT_DRIFT_REDUCE_LOG_SUM)
-            result = LowerUnary(builder, result, NXRT_DRIFT_LOG, graph->backend->Info());
-          if (op == NXRT_DRIFT_REDUCE_L2)
-            result = builder.Elementwise(result, OperationType::kSqrt);
-        }
-        if (result.id == value.id) {
-          result = builder.AddTensor(shape, DataType::kFloat32);
-          builder.Copy(value, result);
-        }
-        break;
-      }
       case NXRT_DRIFT_CUMPROD:
       case NXRT_DRIFT_CUMSUM: {
         if (!permutation || permutation[0] < 0 || permutation[0] >= 4 ||
@@ -3617,85 +3563,6 @@ nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
     graph->output_ports = {{BHWC(1, 1, count, columns)}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Gather",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *data,
-                                  const int32_t *indices, char *error,
-                                  size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!data || !indices || axis < 0 || axis >= 4 || (words != 1 && words != 2 && words != 4)) {
-      throw std::invalid_argument("ML Drift GatherElements requires two BHWC shapes and a valid axis");
-    }
-    if (int64_t(Channels(data, 4)) * words > INT32_MAX - 3 ||
-        int64_t(Channels(indices, 4)) * words > INT32_MAX - 3) {
-      throw std::invalid_argument("ML Drift GatherElements exceeds backend word capacity");
-    }
-    for (int dimension = 0; dimension < 4; ++dimension) {
-      if (dimension != axis && indices[dimension] > data[dimension])
-        throw std::invalid_argument("ML Drift GatherElements indices exceed an unselected input dimension");
-    }
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const BHWC data_shape(data[0], data[1], data[2], data[3] * words);
-    const BHWC index_shape(indices[0], indices[1], indices[2], indices[3]);
-    const BHWC output_shape(indices[0], indices[1], indices[2], indices[3] * words);
-    const auto source = builder.AddTensor(data_shape, DataType::kInt32);
-    const auto index = builder.AddTensor(index_shape, DataType::kInt32);
-    const auto result = builder.AddTensor(output_shape, DataType::kInt32);
-    auto operation = std::make_unique<GPUOperation>();
-    operation->AddSrcTensor("data", source.tensor_desc);
-    operation->AddSrcTensor("indices", index.tensor_desc);
-    operation->AddDstTensor("output", result.tensor_desc);
-    operation->args_.AddInt("axis", axis);
-    operation->args_.AddInt("words", words);
-    operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    operation->code_ = R"(
-MAIN_FUNCTION($0) {
-  int linear = ucl::GetGlobalId<0>();
-  int batch = linear % args.output.Batch();
-  int x = linear / args.output.Batch();
-  int y = ucl::GetGlobalId<1>();
-  int slice = ucl::GetGlobalId<2>();
-  if (x >= args.output.Width() || y >= args.output.Height() ||
-      slice >= args.output.Slices()) return;
-  int4 selected = args.indices.Read(x, y, slice / args.words, batch);
-  int4 result_values = ucl::Init<int4>(0);
-  for (int lane = 0; lane < 4; ++lane) {
-    int channel = slice * 4 + lane;
-    if (channel < args.output.Channels()) {
-      int selected_index = selected[(channel / args.words) % 4];
-      int source_batch = args.axis == 0 ? selected_index : batch;
-      int source_y = args.axis == 1 ? selected_index : y;
-      int source_x = args.axis == 2 ? selected_index : x;
-      int source_channel = args.axis == 3 ? selected_index * args.words + channel % args.words : channel;
-      int4 packed_lanes = args.data.Read(source_x, source_y, source_channel / 4, source_batch);
-      result_values[lane] = packed_lanes[source_channel % 4];
-    }
-  }
-  args.output.Write(result_values, x, y, slice, batch);
-}
-)";
-    builder.AddGpuOperation({source, index}, result, std::move(operation),
-                            "onnx_gather_elements");
-    graph->inputs = {source.id, index.id};
-    graph->outputs = {result.id};
-    graph->input_ports = {{data_shape, DataType::kInt32}, {index_shape, DataType::kInt32}};
-    graph->output_ports = {{output_shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift GatherElements",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

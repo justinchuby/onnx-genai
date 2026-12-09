@@ -6,11 +6,12 @@ use std::ptr::NonNull;
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::super::diagnostic;
-use super::super::lowering_binary::{Operation, expand_left};
+use super::super::lowering_binary::{ElementwiseOperation, Operation, expand_left};
+use super::super::shrink::Threshold;
 use super::plan::{ValuePlan, elements};
 use super::{
     COMPARE_SELECT_CODE, CONCAT, EXPAND, I64_CAST_REGION_INPUT, MATMUL, MEAN, RESHAPE, RMS,
-    RegionInput, RegionNode, SLICE, SMALL_ATTENTION, SOFTMAX, TRANSPOSE,
+    RegionInput, RegionNode, SHRINK, SLICE, SMALL_ATTENTION, SOFTMAX, TRANSPOSE,
 };
 use super::{layout, layout_shader, matmul_shader, projection};
 
@@ -59,7 +60,7 @@ builder_functions! {
     finalize: unsafe extern "C" fn(Handle, *const Value, usize, *mut c_char, usize) -> Handle,
     concat: unsafe extern "C" fn(Handle, *const u32, usize, u32, *mut c_char, usize) -> u32,
     softmax: Unary,
-    reduce_mean: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
+    reduce: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
     rms_normalization: unsafe extern "C" fn(Handle, u32, f32, *mut c_char, usize) -> u32,
     input_i32: unsafe extern "C" fn(Handle, *const i32, *mut c_char, usize) -> u32,
     cast_i64_words_to_f32: Unary,
@@ -122,6 +123,21 @@ pub(crate) struct Value {
     shape: Shape,
 }
 
+impl Value {
+    pub(crate) fn shape(self) -> Shape {
+        self.shape
+    }
+}
+
+#[repr(u32)]
+pub(crate) enum ReductionPrimitive {
+    Sum = 0,
+    Product = 1,
+    Maximum = 2,
+    Minimum = 3,
+    Mean = 4,
+}
+
 pub(crate) struct Builder<'a> {
     api: &'a Api,
     handle: NonNull<c_void>,
@@ -175,6 +191,11 @@ impl<'a> Builder<'a> {
         })
     }
 
+    pub(crate) fn float_input(&mut self, shape: Shape) -> Result<Value> {
+        // SAFETY: no constant storage is bound for a runtime FP32 input.
+        unsafe { self.input(shape, None) }
+    }
+
     fn concat(&mut self, inputs: &[Value], output: Shape, axis: usize) -> Result<Value> {
         let ids: Vec<u32> = inputs.iter().map(|value| value.id).collect();
         let api = self.api;
@@ -202,16 +223,71 @@ impl<'a> Builder<'a> {
     }
 
     fn channel_mean(&mut self, input: Value) -> Result<Value> {
+        self.reduce(input, ReductionPrimitive::Mean, 1 << 3)
+    }
+
+    pub(crate) fn reduce(
+        &mut self,
+        input: Value,
+        operation: ReductionPrimitive,
+        axes_mask: u32,
+    ) -> Result<Value> {
+        if !(1..=0b1111).contains(&axes_mask) {
+            return Err(invalid(format!(
+                "reduction mask {axes_mask:#x} must select at least one of the four BHWC axes"
+            )));
+        }
+        let mut shape = input.shape;
+        for (axis, extent) in shape.iter_mut().enumerate() {
+            if axes_mask & (1 << axis) != 0 {
+                *extent = 1;
+            }
+        }
         let api = self.api;
-        let [b, h, w, _] = input.shape;
-        self.value(
-            "reduce channel mean",
-            [b, h, w, 1],
-            |handle, error, capacity| {
-                // SAFETY: the operand belongs to this builder and channels are axis 3.
-                unsafe { (api.reduce_mean)(handle, input.id, 3, error, capacity) }
-            },
-        )
+        self.value("reduce", shape, |handle, error, capacity| {
+            // SAFETY: the input belongs to this builder and the mask selects valid BHWC axes.
+            unsafe {
+                (api.reduce)(
+                    handle,
+                    input.id,
+                    operation as u32,
+                    axes_mask,
+                    error,
+                    capacity,
+                )
+            }
+        })
+    }
+
+    pub(crate) fn unary(&mut self, input: Value, operation: UnaryPrimitive) -> Result<Value> {
+        let api = self.api;
+        self.value("unary", input.shape, |handle, error, capacity| {
+            // SAFETY: the operand belongs to this builder and the operation is ABI-typed.
+            unsafe { (api.unary)(handle, operation as u32, input.id, error, capacity) }
+        })
+    }
+
+    pub(crate) fn add(&mut self, left: Value, right: Value) -> Result<Value> {
+        if left.shape != right.shape {
+            return Err(invalid(format!(
+                "cannot add {:?} and {:?}; reshape both operands to the same BHWC shape",
+                left.shape, right.shape
+            )));
+        }
+        let api = self.api;
+        self.value("add", left.shape, |handle, error, capacity| {
+            // SAFETY: both operands belong to this builder and have matching BHWC shapes.
+            unsafe {
+                (api.elementwise)(
+                    handle,
+                    ElementwiseOperation::Add as u32,
+                    left.id,
+                    right.id,
+                    error,
+                    capacity,
+                )
+            }
+        })
     }
 
     fn geometry(
@@ -704,6 +780,7 @@ pub(crate) enum LayoutPrimitive {
     Transpose(Shape),
     Softmax,
     ChannelMean,
+    Shrink(Threshold),
     Tile(Shape),
 }
 
@@ -722,6 +799,7 @@ pub(crate) fn layout(
         }
         LayoutPrimitive::Softmax => builder.softmax(input)?,
         LayoutPrimitive::ChannelMean => builder.channel_mean(input)?,
+        LayoutPrimitive::Shrink(threshold) => threshold.emit(&mut builder, input, shape)?,
         LayoutPrimitive::Tile(output) => builder.tile(input, output)?,
     };
     builder.finish(&[result])
@@ -1474,12 +1552,13 @@ enum MatrixRight<'a> {
 }
 
 #[repr(u32)]
-enum UnaryPrimitive {
+pub(crate) enum UnaryPrimitive {
     Neg = 2,
     Sigmoid = 3,
     Sqrt = 4,
     Abs = 5,
     Exp = 6,
+    Log = 7,
     Tanh = 8,
     Ceil = 9,
     Floor = 10,
@@ -1488,11 +1567,13 @@ enum UnaryPrimitive {
     Mish = 13,
     Gelu = 14,
     GeluTanh = 15,
+    Square = 16,
 }
 
 enum Command {
     Binary(Operation),
     Unary(UnaryPrimitive),
+    Shrink,
     SmallAttention,
     CompareSelect,
     Slice,
@@ -1537,6 +1618,7 @@ impl Command {
             TRANSPOSE => Self::Transpose,
             CONCAT => Self::Concat,
             SOFTMAX => Self::Softmax,
+            SHRINK => Self::Shrink,
             MEAN => Self::Mean,
             RMS => Self::Rms,
             op => Self::Binary(Operation::from_opcode(op).ok()?),
@@ -1607,10 +1689,17 @@ impl Command {
                         left.shape
                     )));
                 }
-                builder.value("emit unary", output, |handle, error, capacity| {
-                    // SAFETY: the operation is a validated primitive and the operand belongs to this builder.
-                    unsafe { (api.unary)(handle, op as u32, left.id, error, capacity) }
-                })
+                builder.unary(left, op)
+            }
+            Self::Shrink => {
+                if left.shape != output {
+                    return Err(invalid(format!(
+                        "Shrink input {:?} and output {output:?} must match",
+                        left.shape
+                    )));
+                }
+                let [bias, lambd, ..] = instruction.geometry;
+                Threshold::from_geometry([bias, lambd, 0, 0]).emit(builder, left, output)
             }
             Self::Binary(op) => {
                 let right = get(instruction.node.right)?;
@@ -2055,7 +2144,14 @@ MAIN_FUNCTION($0) {
     unsafe extern "C" fn unary(_: Handle, _: u32, _: *mut c_char, _: usize) -> u32 {
         u32::MAX
     }
-    unsafe extern "C" fn reduce(_: Handle, _: u32, _: u32, _: *mut c_char, _: usize) -> u32 {
+    unsafe extern "C" fn reduce(
+        _: Handle,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
         u32::MAX
     }
     unsafe extern "C" fn rms(_: Handle, _: u32, _: f32, _: *mut c_char, _: usize) -> u32 {
@@ -2214,7 +2310,7 @@ MAIN_FUNCTION($0) {
             finalize,
             concat: concat_mock,
             softmax: unary,
-            reduce_mean: reduce,
+            reduce,
             rms_normalization: rms,
             input_i32,
             cast_i64_words_to_f32: cast_words,

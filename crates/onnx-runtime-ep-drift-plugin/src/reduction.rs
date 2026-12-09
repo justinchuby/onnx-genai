@@ -5,21 +5,22 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::{Backend, DeviceGraph, bhwc, diagnostic};
 
+mod lowering;
+
 #[derive(Clone, Copy)]
-#[repr(u32)]
 enum Operation {
-    Sum = 3,
-    Product = 4,
-    Max = 5,
-    Min = 6,
-    Mean = 7,
-    L1 = 8,
-    L2 = 9,
-    SumSquare = 10,
-    LogSum = 11,
-    LogSumExp = 12,
-    CumSum = 13,
-    CumProd = 19,
+    Sum,
+    Product,
+    Max,
+    Min,
+    Mean,
+    L1,
+    L2,
+    SumSquare,
+    LogSum,
+    LogSumExp,
+    CumSum,
+    CumProd,
 }
 
 #[derive(Clone, Copy)]
@@ -404,21 +405,36 @@ impl Kernel for ReductionKernel {
             .is_some_and(|(cached, _)| *cached == geometry)
         {
             let input = bhwc(&self.input_shape).ok_or_else(invalid)?;
-            // SAFETY: both arrays contain the four validated native descriptor words.
-            let handle = unsafe {
-                (self.backend.compile_layout)(
-                    self.spec.operation as u32,
-                    input.as_ptr(),
-                    geometry.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            let scan_opcode = match self.spec.operation {
+                Operation::CumSum => Some(13),
+                Operation::CumProd => Some(19),
+                _ => None,
+            };
+            let handle = if let Some(opcode) = scan_opcode {
+                // SAFETY: both arrays contain the four validated native descriptor words.
+                let handle = unsafe {
+                    (self.backend.compile_layout)(
+                        opcode,
+                        input.as_ptr(),
+                        geometry.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                std::ptr::NonNull::new(handle).ok_or_else(|| diagnostic("compile scan", &error))?
+            } else {
+                lowering::compile(
+                    &self.backend.builder_api,
+                    self.spec.operation,
+                    input,
+                    geometry[0] as u32,
+                    geometry[1] != 0,
+                )?
             };
             *cache = Some((
                 geometry,
                 DeviceGraph {
-                    handle: std::ptr::NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile reduction", &error))?,
+                    handle,
                     backend: Arc::clone(&self.backend),
                 },
             ));
