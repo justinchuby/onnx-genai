@@ -622,10 +622,15 @@ pub(crate) struct PackedProjectionStage<'a> {
     pub bank_output: Shape,
     pub gate_output: Shape,
     pub down_output: Shape,
-    pub joined_output: Shape,
     pub gate_shader: &'a str,
     pub down: (i32, &'a str),
-    pub join_shader: &'a str,
+    pub outputs: ProjectionOutputs<'a>,
+}
+
+pub(crate) enum ProjectionOutputs<'a> {
+    Separate,
+    DownOnly,
+    Joined { shape: Shape, shader: &'a str },
 }
 
 pub(crate) fn packed_projection_chain(
@@ -660,16 +665,18 @@ pub(crate) fn packed_projection_chain(
         stage.down.0,
         stage.down.1,
     )?;
-    let joined = if stage.join_shader.is_empty() {
-        down
-    } else {
-        builder.named_shader(
-            [(c"projected", projected), (c"down", down)],
-            stage.joined_output,
-            stage.join_shader,
-        )?
-    };
-    builder.finish(&[joined])
+    match stage.outputs {
+        ProjectionOutputs::Separate => builder.finish(&[projected, down]),
+        ProjectionOutputs::DownOnly => builder.finish(&[down]),
+        ProjectionOutputs::Joined { shape, shader } => {
+            let joined = builder.named_shader(
+                [(c"projected", projected), (c"down", down)],
+                shape,
+                shader,
+            )?;
+            builder.finish(&[joined])
+        }
+    }
 }
 
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.

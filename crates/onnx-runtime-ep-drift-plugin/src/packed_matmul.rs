@@ -845,7 +845,20 @@ pub(super) mod parallel {
                     }
                     ProjectionStage::SliceSwish(stage) => slice_swish_shader(stage),
                 };
-                let join = join_projection_outputs(banks, &offsets, stage);
+                let join;
+                let outputs = match stage {
+                    ProjectionStage::SliceSwish(_) => builder::ProjectionOutputs::Separate,
+                    ProjectionStage::SwiGlu(_) if banks.len() == 2 => {
+                        builder::ProjectionOutputs::DownOnly
+                    }
+                    ProjectionStage::SwiGlu(_) => {
+                        join = join_projection_outputs(banks, &offsets, stage);
+                        builder::ProjectionOutputs::Joined {
+                            shape: output,
+                            shader: &join,
+                        }
+                    }
+                };
                 builder::packed_projection_chain(
                     api,
                     activation,
@@ -855,7 +868,6 @@ pub(super) mod parallel {
                         bank_output: [1, 1, rows as i32, parallel_columns as i32],
                         gate_output: [1, 1, rows as i32, middle as i32],
                         down_output: [1, 1, rows as i32, down.n as i32],
-                        joined_output: output,
                         gate_shader: &gate_shader,
                         down: (
                             if down_subgroup {
@@ -865,7 +877,7 @@ pub(super) mod parallel {
                             },
                             &down_shader,
                         ),
-                        join_shader: &join,
+                        outputs,
                     },
                 )?
             } else if subgroup {
@@ -943,9 +955,6 @@ MAIN_FUNCTION($0) {{
         offsets: &[usize],
         stage: &ProjectionStage,
     ) -> String {
-        if !(0..banks.len()).any(|index| stage.retains_bank(index)) {
-            return String::new();
-        }
         let mut start = 0;
         let mut select = String::new();
         for (index, (bank, offset)) in banks.iter().zip(offsets).enumerate() {
@@ -1090,7 +1099,12 @@ MAIN_FUNCTION($0) {{
                 })
                 .collect();
             let columns: usize = geometry.output_widths.iter().sum();
-            let mut joined_output = vec![0.0f32; rows.min(ROW_TILE) * columns];
+            let separate = matches!(geometry.stage, Some(ProjectionStage::SliceSwish(_)));
+            let mut joined_output = if separate {
+                Vec::new()
+            } else {
+                vec![0.0f32; rows.min(ROW_TILE) * columns]
+            };
             let mut staged_bank = None;
             let mut compiled = self
                 .compiled
@@ -1110,8 +1124,7 @@ MAIN_FUNCTION($0) {{
                     *slot = Some(geometry.compile(&self.backend, count, columns)?);
                 }
                 let tile = slot.as_mut().expect("tile was compiled");
-                let mut run = || -> Result<()> {
-                    let destinations = [joined_output.as_mut_ptr().cast()];
+                let mut run = |destinations: &[*mut c_void]| -> Result<()> {
                     let graph = &tile.graph;
                     let mut error = [0; 1024];
                     let mut sources = [activation.as_ptr().cast(), std::ptr::null()];
@@ -1176,7 +1189,31 @@ MAIN_FUNCTION($0) {{
                         Err(diagnostic("execute parallel projection", &error))
                     }
                 };
-                run()?;
+                if separate {
+                    let [first, down] = outputs else {
+                        return Err(invalid("separate projection requires two output buffers"));
+                    };
+                    let first_width = geometry.output_widths[0];
+                    let down_width = geometry.output_widths[1];
+                    // SAFETY: validation proved the contiguous, disjoint output
+                    // views include these complete row spans. The synchronous
+                    // backend does not retain either pointer.
+                    unsafe {
+                        with_word_output(
+                            first.data_ptr_mut::<u8>().add(row * first_width * 4),
+                            count * first_width * 4,
+                            |first| {
+                                with_word_output(
+                                    down.data_ptr_mut::<u8>().add(row * down_width * 4),
+                                    count * down_width * 4,
+                                    |down| run(&[first.cast(), down.cast()]),
+                                )
+                            },
+                        )?;
+                    }
+                    continue;
+                }
+                run(&[joined_output.as_mut_ptr().cast()])?;
                 for (local_row, joined) in joined_output[..count * columns]
                     .chunks_exact(columns)
                     .enumerate()
