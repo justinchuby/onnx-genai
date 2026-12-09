@@ -180,7 +180,6 @@ struct Backend {
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
-    compile_packing: packed_codecs::CompilePacking,
     compile_grouped_matmul: grouped_matmul::Compile,
     compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
@@ -303,9 +302,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_grouped_matmul: *library
                     .get(b"nxrt_drift_compile_grouped_matmul")
-                    .map_err(symbol_error)?,
-                compile_packing: *library
-                    .get(b"nxrt_drift_compile_packing")
                     .map_err(symbol_error)?,
                 compile_qmoe: *library
                     .get(b"nxrt_drift_compile_qmoe")
