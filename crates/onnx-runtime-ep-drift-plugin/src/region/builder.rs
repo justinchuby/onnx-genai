@@ -767,12 +767,19 @@ impl Builder<'_> {
     }
 }
 
+pub(crate) struct ShaderReadout<'a> {
+    pub scale: Shape,
+    pub gate: Shape,
+    pub source: &'a str,
+}
+
 pub(crate) fn fixed_shader_graph(
     api: &Api,
     ports: &[ShaderPort<'_>],
     outputs: &[ShaderPort<'_>],
     grid: [i32; 3],
     source: &str,
+    readout: Option<ShaderReadout<'_>>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
@@ -795,6 +802,23 @@ pub(crate) fn fixed_shader_graph(
     }
     let descriptors: Vec<_> = outputs.iter().map(|port| (port.name, port.shape)).collect();
     let mut results = builder.multi_output_shader(&inputs, &descriptors, grid, source)?;
+    if let Some(readout) = readout {
+        let result = results
+            .first_mut()
+            .ok_or_else(|| invalid("shader readout requires a primary output"))?;
+        // SAFETY: both additional FP32 operands are unbound runtime inputs.
+        let (scale, gate) = unsafe {
+            (
+                builder.input(readout.scale, None)?,
+                builder.input(readout.gate, None)?,
+            )
+        };
+        *result = builder.named_shader(
+            [(c"readout", *result), (c"scale", scale), (c"gate", gate)],
+            result.shape,
+            readout.source,
+        )?;
+    }
     for (port, result) in outputs.iter().zip(&mut results) {
         if let Some(format) = port.packed {
             let count = count(port.shape)?;

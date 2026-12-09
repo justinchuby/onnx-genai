@@ -1473,6 +1473,9 @@ impl ExecutionProvider for DriftProvider {
                 onnx_runtime_optimizer::transpose_matmul::TransposeMatMulFusion,
             ));
         }
+        passes.push(Box::new(
+            onnx_runtime_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
+        ));
         passes.push(Box::new(region::FuseRegions));
         passes
     }
