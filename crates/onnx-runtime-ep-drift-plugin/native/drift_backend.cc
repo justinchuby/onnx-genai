@@ -2115,9 +2115,13 @@ uint32_t DriftBuilderTile(void *opaque, uint32_t value, const int32_t shape[4],
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
     const auto &input = context.value(value);
     const auto target = BuilderShape(shape);
-    if (!BuilderBroadcasts(input.tensor_desc.GetBHWCShape(), target)) {
-      throw std::invalid_argument(
-          "ML Drift builder tile requires a target that preserves every nonsingleton input dimension");
+    const auto source_dims = BuilderDims(input.tensor_desc.GetBHWCShape());
+    const auto target_dims = BuilderDims(target);
+    for (size_t axis = 0; axis < source_dims.size(); ++axis) {
+      if (target_dims[axis] % source_dims[axis] != 0) {
+        throw std::invalid_argument(
+            "ML Drift builder tile requires each target extent to be a multiple of the input extent");
+      }
     }
     return context.builder->Tile(input, target);
   });
@@ -3349,11 +3353,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     using namespace ml_drift;
     if (!input) throw std::invalid_argument("ML Drift layout input shape is required");
     const int elements = Channels(input, 4);
-    if (op == NXRT_DRIFT_TRANSPOSE &&
-        (!permutation || !std::is_permutation(permutation, permutation + 4,
-                                               std::array<int32_t, 4>{0, 1, 2, 3}.begin()))) {
-      throw std::invalid_argument("ML Drift Transpose requires a four-axis permutation");
-    }
     auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
     GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
@@ -3387,13 +3386,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     auto result = value;
     std::vector<TensorHandle> extra_outputs;
     switch (op) {
-      case NXRT_DRIFT_TRANSPOSE:
-        result = builder.Transpose(value, BHWC(permutation[0], permutation[1],
-                                               permutation[2], permutation[3]));
-        break;
-      case NXRT_DRIFT_SOFTMAX_LAST:
-        result = builder.Softmax(value);
-        break;
       case NXRT_DRIFT_DYNAMIC_QUANTIZE: {
         const auto quantized = DynamicQuantize(builder, value);
         result = quantized[0];
@@ -3454,9 +3446,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         break;
       case NXRT_DRIFT_LOG_SOFTMAX:
         result = LogSoftmax(builder, value, permutation);
-        break;
-      case NXRT_DRIFT_MEAN_LAST:
-        result = builder.Reduce(value, Reduce::Type::kMean, {Axis::kChannels});
         break;
       case NXRT_DRIFT_REDUCE_SUM:
       case NXRT_DRIFT_REDUCE_PRODUCT:
@@ -3566,25 +3555,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
         if (result.id == value.id) {
           result = builder.AddTensor(shape, DataType::kFloat32);
           builder.Copy(value, result);
-        }
-        break;
-      }
-      case NXRT_DRIFT_TILE: {
-        if (!permutation) {
-          throw std::invalid_argument("ML Drift Tile requires an output shape");
-        }
-        Channels(permutation, 4);
-        for (int axis = 0; axis < 4; ++axis) {
-          if (permutation[axis] % input[axis] != 0) {
-            throw std::invalid_argument("ML Drift Tile output dimensions must be integer multiples of the input");
-          }
-        }
-        const BHWC tiled(permutation[0], permutation[1], permutation[2], permutation[3]);
-        if (tiled == shape) {
-          result = builder.AddTensor(shape, DataType::kFloat32);
-          builder.Copy(value, result);
-        } else {
-          result = builder.Tile(value, tiled);
         }
         break;
       }

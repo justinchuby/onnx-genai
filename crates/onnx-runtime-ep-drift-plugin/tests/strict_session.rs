@@ -19263,7 +19263,7 @@ fn strict_session() -> anyhow::Result<()> {
     tile.opset_imports.insert(String::new(), 18);
     let source = tile.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     let repeat = tile.create_named_value("repeat", DataType::Int64, static_shape([2]));
-    let output = tile.create_named_value("y", DataType::Float32, static_shape([4, 6]));
+    let output = tile.create_named_value("y", DataType::Float32, static_shape([64, 192]));
     tile.add_input(source);
     tile.add_input(repeat);
     tile.add_output(output);
@@ -19274,9 +19274,12 @@ fn strict_session() -> anyhow::Result<()> {
         vec![output],
     ));
     let data = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
-    let repeats = Tensor::from_i64(&[2], &[2, 3])?;
+    let repeats = Tensor::from_i64(&[2], &[32, 96])?;
     let actual = build(tile)?.run(&[("x", &data), ("repeat", &repeats)])?;
-    let expected = [1., 2., 1., 2., 1., 2., 3., 4., 3., 4., 3., 4.].repeat(2);
+    // Exceed the small-output host layout limit to exercise Metal Tile.
+    let mut expected = [1., 2.].repeat(96);
+    expected.extend([3., 4.].repeat(96));
+    let expected = expected.repeat(32);
     anyhow::ensure!(
         actual[0].to_vec_f32() == expected,
         "strict Tile did not repeat both dimensions"

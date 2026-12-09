@@ -340,9 +340,6 @@ NXRT_DRIFT_EXPORT uint32_t nxrt_drift_builder_cast_float16_words_v1(
     uint32_t unpack, char *error, size_t error_size);
 
 enum NxrtDriftLayoutOp {
-  NXRT_DRIFT_TRANSPOSE = 0,
-  NXRT_DRIFT_SOFTMAX_LAST = 1,
-  NXRT_DRIFT_MEAN_LAST = 2,
   NXRT_DRIFT_REDUCE_SUM = 3,
   NXRT_DRIFT_REDUCE_PRODUCT = 4,
   NXRT_DRIFT_REDUCE_MAX = 5,
@@ -354,7 +351,6 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_REDUCE_LOG_SUM = 11,
   NXRT_DRIFT_REDUCE_LOG_SUM_EXP = 12,
   NXRT_DRIFT_CUMSUM = 13,
-  NXRT_DRIFT_TILE = 14,
   NXRT_DRIFT_LOG_SOFTMAX = 16,
   NXRT_DRIFT_HARDMAX = 17,
   NXRT_DRIFT_ARG_REDUCTION = 18,
