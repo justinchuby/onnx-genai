@@ -1,5 +1,5 @@
 //! Dependency-light graph rewrite contracts; execution lives in the optimizer.
-use crate::{Graph, GraphError, IrError, TensorBytes, WeightRef};
+use crate::{Graph, GraphError, IrError, Node, NodeId, TensorBytes, WeightRef};
 use std::sync::Arc;
 
 /// A convenience `Result` alias for optimizer operations.
@@ -114,17 +114,26 @@ impl PassContext {
     }
 }
 
-/// A single graph→graph rewrite (see `docs/architecture/ORT2.md` §18.1).
-///
-/// Passes mutate the [`Graph`] in place and must preserve its structural
-/// invariants; [`postconditions`](OptimizationPass::postconditions) is checked
-/// after each pass in debug builds by the optimizer pipeline.
+/// A structurally closed region with a single replacement rooted at an
+/// existing node. A plugin must still prove it can execute the replacement
+/// with the source graph's exact partition boundary before claiming it.
+pub struct ClosedReplacement {
+    pub source_nodes: Vec<NodeId>,
+    pub replacement: Node,
+}
+
+/// A graph rewrite that preserves the structural invariants of the IR.
 pub trait OptimizationPass: Send + Sync {
     /// A short, stable name for logging and error messages.
     fn name(&self) -> &str;
 
     /// Apply the rewrite in place.
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()>;
+
+    /// Regions this pass can recognize before capability partitioning.
+    fn closed_replacements(&self, _: &Graph) -> Result<Vec<ClosedReplacement>> {
+        Ok(Vec::new())
+    }
 
     /// Invariants that must hold after this pass. The default requires the
     /// graph to pass full structural validation (`Graph::validate`).

@@ -1440,6 +1440,11 @@ impl ExecutionProvider for DriftProvider {
                     packed_grouped::accepts,
                 ),
             ));
+            passes.push(Box::new(
+                onnx_runtime_optimizer::quantized_grouped::PackedGroupedSwiGluFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
         }
         passes.push(Box::new(region::FuseRegions));
         passes
@@ -1793,7 +1798,7 @@ impl ExecutionProvider for DriftProvider {
                 Ok(()) => KernelMatch::Supported {
                     workspace_planning: WorkspacePlanning::Metadata,
                     cost: onnx_runtime_ep_api::Cost::ZERO,
-                    required_input_layouts: Some(vec![TensorLayout::contiguous(); 3]),
+                    required_input_layouts: Some(vec![TensorLayout::contiguous(); shapes.len()]),
                     output_layouts: vec![TensorLayout::contiguous()],
                 },
                 Err(error) => KernelMatch::unsupported(error.to_string()),

@@ -600,7 +600,7 @@ fn ep_get_capability_inner(
     } else {
         None
     };
-    let rewritten_nodes: std::collections::HashSet<_> = rewritten
+    let mut rewritten_nodes: std::collections::HashSet<_> = rewritten
         .as_ref()
         .into_iter()
         .flat_map(|claim| claim.node_ids.iter().copied())
@@ -608,7 +608,32 @@ fn ep_get_capability_inner(
     let claims = if let Some(claim) = rewritten {
         Ok(vec![claim])
     } else {
-        exported.ep.with(|ep| {
+        let rewritten_regions = if exported.host_accessible {
+            match exported.ep.with(|ep| {
+                crate::compile_optimizer::rewritten_region_claims(
+                    ir_graph,
+                    reader.initializer_metadata(),
+                    ep,
+                    &exported.registry_entries,
+                    exclusions,
+                )
+            }) {
+                Ok(claims) => claims,
+                Err(reason) => {
+                    return fail_status(&format!(
+                        "GetCapability: closed-region rewrite planning failed: {reason}"
+                    ));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        rewritten_nodes.extend(
+            rewritten_regions
+                .iter()
+                .flat_map(|claim| claim.node_ids.iter().copied()),
+        );
+        let ordinary_claims = exported.ep.with(|ep| {
             query_plugin_capabilities(
                 &view,
                 ep,
@@ -616,6 +641,9 @@ fn ep_get_capability_inner(
                 exclusions,
                 |node, graph_kernel| {
                     let ir_node = view.node(node);
+                    if rewritten_nodes.contains(&ir_node.id) {
+                        return false;
+                    }
                     if exceeded_ort_schema_max(
                         ir_node,
                         ir_graph.effective_opset(ir_node).unwrap_or(0),
@@ -666,6 +694,10 @@ fn ep_get_capability_inner(
                     true
                 },
             )
+        });
+        ordinary_claims.map(|mut claims| {
+            claims.extend(rewritten_regions);
+            claims
         })
     };
 

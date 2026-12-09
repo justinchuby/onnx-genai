@@ -6,6 +6,7 @@ use crate::{
 
 pub const OP: &str = "AffineQuantizedGroupedMatMul";
 pub const PACKED_OP: &str = "PackedGroupedMatMul";
+pub const PACKED_SWIGLU_OP: &str = "PackedGroupedSwiGLU";
 
 /// Activation, byte-encoded bank, integer routes, affine scales and optional
 /// byte-encoded zero points. GGUF banks retain only the first three operands.
