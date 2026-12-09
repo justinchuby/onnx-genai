@@ -919,67 +919,6 @@ MAIN_FUNCTION($0) {
 
 } // namespace
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
-                   const NxrtDriftNode *nodes, size_t node_count,
-                   const uint32_t *outputs, size_t output_count, char *error,
-                   size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if ((!shape && rank) || !input_count || !nodes || !node_count || !outputs ||
-        !output_count ||
-        node_count > std::numeric_limits<uint32_t>::max() - input_count) {
-      throw std::invalid_argument("Invalid ML Drift graph arguments");
-    }
-    const BHWC geometry(1, 1, 1, Channels(shape, rank));
-    auto graph =
-        std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32,
-                            TensorStorageType::kBuffer);
-    std::vector<TensorHandle> values;
-    values.reserve(input_count + node_count);
-    for (uint32_t i = 0; i < input_count; ++i) {
-      values.push_back(builder.AddTensor(geometry, DataType::kFloat32));
-      graph->inputs.push_back(values.back().id);
-    }
-    for (size_t i = 0; i < node_count; ++i) {
-      const auto &node = nodes[i];
-      const bool unary = IsUnary(node.op);
-      if (node.left >= values.size() || (!unary && node.right >= values.size())) {
-        throw std::invalid_argument(
-            "ML Drift node input must refer to an earlier value");
-      }
-      values.push_back(unary
-          ? LowerUnary(builder, values[node.left], node.op,
-                       graph->backend->Info())
-          : LowerBinary(builder, values[node.left], values[node.right], node.op));
-    }
-    for (size_t i = 0; i < output_count; ++i) {
-      if (outputs[i] < input_count || outputs[i] >= values.size()) {
-        throw std::invalid_argument(
-            "ML Drift graph output must refer to a computed value");
-      }
-      graph->outputs.push_back(values[outputs[i]].id);
-    }
-
-    graph->input_ports.assign(input_count, {geometry});
-    graph->output_ports.assign(output_count, {geometry});
-    GpuModel model;
-    nxrt_drift::Check(
-        "Lower ML Drift graph",
-        builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
 class FixedGridOperation final : public ml_drift::GPUOperation {
  public:
   explicit FixedGridOperation(ml_drift::int3 grid,

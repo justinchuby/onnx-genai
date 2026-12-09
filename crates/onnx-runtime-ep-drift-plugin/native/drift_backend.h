@@ -81,15 +81,6 @@ typedef struct NxrtDriftNode {
   uint32_t right;
 } NxrtDriftNode;
 
-// Values 0 through input_count - 1 are inputs, followed by the output of each
-// node. Every value has the same dense FP32 shape, represented as a flat
-// vector. Returns null on failure and writes a diagnostic if error is non-null.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile(const int32_t *shape, size_t rank, uint32_t input_count,
-                   const NxrtDriftNode *nodes, size_t node_count,
-                   const uint32_t *outputs, size_t output_count, char *error,
-                   size_t error_size);
-
 // Region shapes use BHWC. Nonnull constant inputs are copied during compile
 // and omitted from the run argument array.
 enum {
