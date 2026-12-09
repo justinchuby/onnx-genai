@@ -172,7 +172,8 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     // Split long reductions into groups of roughly two quantization blocks.
     // Short dots stay in one dispatch, and the cap bounds the partial tensor.
     let blocks = k / gate.format().block().0;
-    let segments = if up.is_some() && blocks >= 8 {
+    let subgroup = backend.builder_api.add_subgroup_shader.is_some();
+    let segments = if !subgroup && up.is_some() && blocks >= 8 {
         blocks.div_ceil(2).min(16)
     } else {
         1
@@ -185,6 +186,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         gate_bytes,
         expert_bytes,
         None,
+        subgroup,
     );
     let down_shader = down.as_ref().map(|down| {
         shader::projection(
@@ -195,10 +197,12 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             0,
             expert_bytes,
             Some(gate_bytes + up_bytes),
+            subgroup,
         )
     });
     Ok(Box::new(PackedGrouped {
         backend,
+        subgroup,
         shader,
         reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
         down_shader,
@@ -214,6 +218,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 
 struct PackedGrouped {
     backend: Arc<Backend>,
+    subgroup: bool,
     metadata: Metadata,
     up: Option<Metadata>,
     down: Option<Metadata>,
@@ -416,6 +421,7 @@ impl Kernel for PackedGrouped {
                     let rows = chunk.len() as i32;
                     let handle = builder::packed_projection(
                         &self.backend.builder_api,
+                        self.subgroup,
                         [1, 1, token_count as i32, layout.k as i32],
                         [1, 1, 1, 2 * rows],
                         [1, 1, 1, (selected_bytes / 4) as i32],
