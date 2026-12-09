@@ -2176,6 +2176,8 @@ fn check_high_rank_transpose(
     ] {
         for (input_shape, output_shape, permutation) in [
             (vec![2, 3], vec![3, 2], vec![1, 0]),
+            (vec![2, 2048], vec![2048, 2], vec![1, 0]),
+            (vec![2, 2049], vec![2049, 2], vec![1, 0]),
             (
                 vec![2, 1, 1, 1, 3],
                 vec![3, 1, 1, 1, 2],
@@ -2183,9 +2185,12 @@ fn check_high_rank_transpose(
             ),
         ] {
             let width = dtype.byte_size();
-            let payload: Vec<u8> = (0..6 * width).map(|i| (i * 137 + 125) as u8).collect();
-            let expected: Vec<u8> = [0, 3, 1, 4, 2, 5]
-                .into_iter()
+            let columns = *input_shape.last().unwrap();
+            let payload: Vec<u8> = (0..2 * columns * width)
+                .map(|i| (i * 137 + 125) as u8)
+                .collect();
+            let expected: Vec<u8> = (0..2 * columns)
+                .map(|i| i % 2 * columns + i / 2)
                 .flat_map(|i| payload[i * width..(i + 1) * width].iter().copied())
                 .collect();
             let mut graph = Graph::new();

@@ -157,10 +157,15 @@ impl FlatTranspose {
         self.storage_bytes(*dtype).is_some()
     }
 
-    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    pub(super) fn prepare(
+        self,
+        backend: Arc<Backend>,
+        host: Option<Box<dyn Kernel>>,
+    ) -> Box<dyn Kernel> {
         Box::new(WordPermutation {
             spec: self,
             backend,
+            host,
             graph: Mutex::new(None),
         })
     }
@@ -186,6 +191,7 @@ impl FlatTranspose {
 struct WordPermutation {
     spec: FlatTranspose,
     backend: Arc<Backend>,
+    host: Option<Box<dyn Kernel>>,
     graph: Mutex<Option<(i32, DeviceGraph)>>,
 }
 
@@ -221,6 +227,11 @@ impl Kernel for WordPermutation {
         output.validate()?;
         if bytes == 0 {
             return Ok(());
+        }
+        if bytes <= super::MAX_HOST_LAYOUT_BYTES
+            && let Some(host) = &self.host
+        {
+            return host.execute(inputs, std::slice::from_mut(output));
         }
         let width = input.dtype.byte_size() as i32;
         let mut cache = self.graph.lock().map_err(|_| {

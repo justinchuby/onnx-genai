@@ -2774,6 +2774,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(RepeatKernel {
                 tile: is_tile(node, opset),
                 backend: Arc::clone(&self.backend),
+                host: self.host.get_kernel(node, shapes, opset)?,
                 input_shape: shapes[0].clone(),
                 input_dims,
                 rank: shapes[1][0],
@@ -2922,7 +2923,7 @@ impl ExecutionProvider for DriftProvider {
             return convolution.compile(&self.backend, shapes);
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
-            return Ok(permutation.prepare(Arc::clone(&self.backend)));
+            return Ok(permutation.prepare(Arc::clone(&self.backend), None));
         }
         if let Some(elements) = GatherElements::new(node, opset, shapes) {
             return elements.compile(&self.backend, shapes);
@@ -2996,7 +2997,10 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(transpose) = transpose::FlatTranspose::parse(node, opset, shapes) {
-            return Ok(transpose.prepare(Arc::clone(&self.backend)));
+            return Ok(transpose.prepare(
+                Arc::clone(&self.backend),
+                Some(self.host.get_kernel(node, shapes, opset)?),
+            ));
         }
         if let Lowering::Layout(op) = lowering {
             let shape = layout_shape(op, node, opset, shapes).ok_or_else(|| {
@@ -3169,6 +3173,10 @@ struct FillKernel {
     compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
 }
 
+// These bounded tensor movements already read and write host-accessible
+// buffers. Synchronously staging them on Metal costs more than a host pass.
+const MAX_HOST_LAYOUT_BYTES: usize = 32 * 1024;
+
 impl Kernel for FillKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([shape], [output]) = (inputs, outputs) else {
@@ -3219,6 +3227,12 @@ impl Kernel for FillKernel {
             return Err(EpError::KernelFailed(
                 "ML Drift ConstantOfShape output is null or unaligned".into(),
             ));
+        }
+        let count = output.validate()?;
+        if count <= MAX_HOST_LAYOUT_BYTES / size_of::<f32>() {
+            // SAFETY: the validated dense FP32 output is exclusively borrowed.
+            unsafe { std::slice::from_raw_parts_mut(destination, count) }.fill(self.value);
+            return Ok(());
         }
         let mut cache = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift ConstantOfShape graph lock was poisoned".into())
@@ -3517,6 +3531,7 @@ fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
 struct RepeatKernel {
     tile: bool,
     backend: Arc<Backend>,
+    host: Box<dyn Kernel>,
     input_shape: Vec<usize>,
     input_dims: [i32; 4],
     rank: usize,
@@ -3526,7 +3541,7 @@ struct RepeatKernel {
 impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let operator = if self.tile { "Tile" } else { "Expand" };
-        let [_, target] = inputs else {
+        let [input, target] = inputs else {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift {operator} requires data and an INT64 shape parameter"
             )));
@@ -3579,6 +3594,23 @@ impl Kernel for RepeatKernel {
                 "ML Drift {operator} needs positive dimensions and a leading singleton for rank five: {output_shape:?}"
             ))
         })?;
+        if let [output] = &*outputs
+            && input.shape == self.input_shape
+            && input.dtype == DataType::Float32
+            && output.dtype == input.dtype
+            && output.shape == output_shape
+            && input.device.is_host_accessible()
+            && output.device.is_host_accessible()
+            && input.is_contiguous()
+            && output.is_contiguous()
+            && !input.is_absent()
+            && !output.is_absent()
+            && output
+                .checked_byte_size()
+                .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
+        {
+            return self.host.execute(inputs, outputs);
+        }
         let mut cache = self
             .compiled
             .lock()
@@ -4548,7 +4580,6 @@ impl Kernel for WordLayoutKernel {
         })?;
         // Both ends of a layout-only copy are host-accessible. For a short
         // span, copying the preserved words avoids a synchronous GPU round trip.
-        const MAX_HOST_LAYOUT_BYTES: usize = 32 * 1024;
         if words as usize <= MAX_HOST_LAYOUT_BYTES / size_of::<u32>() {
             data.validate()?;
             output.validate()?;
