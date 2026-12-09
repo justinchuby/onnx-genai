@@ -135,6 +135,175 @@ fn single_row_weight_view(
     Some((view.id, *vector))
 }
 
+fn is_unit_swish(graph: &Graph, node: &Node) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Swish"
+        && graph.effective_opset(node).is_some_and(|opset| opset >= 24)
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && node.attributes.iter().all(|(name, attr)| {
+            name == "alpha" && matches!(attr, Attribute::Float(value) if *value == 1.0)
+        })
+}
+
+fn slice_swish_chain(
+    graph: &Graph,
+    captured: &std::collections::HashSet<ValueId>,
+    second: &Node,
+) -> Option<ClosedReplacement> {
+    let producer = |value| graph.value(value).producer.map(|id| graph.node(id));
+    let standard = |node: &Node, op| {
+        node.is_default_domain()
+            && node.op_type == op
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && node.attributes.is_empty()
+    };
+    let (second_nodes, second_packed) = projection(graph, second, captured)?;
+    let ([Some(activated), Some(second_bank)], [Some(output)]) = (
+        second_packed.inputs.as_slice(),
+        second_packed.outputs.as_slice(),
+    ) else {
+        return None;
+    };
+    let swish = producer(*activated)?;
+    let [Some(divided)] = swish.inputs.as_slice() else {
+        return None;
+    };
+    if !is_unit_swish(graph, swish) || swish.outputs.as_slice() != [Some(*activated)] {
+        return None;
+    }
+    let divide = producer(*divided)?;
+    let [Some(sliced), Some(divisor)] = divide.inputs.as_slice() else {
+        return None;
+    };
+    if !standard(divide, "Div")
+        || divide.outputs.as_slice() != [Some(*divided)]
+        || !graph.is_constant_initializer(*divisor)
+    {
+        return None;
+    }
+    let WeightRef::Inline(divisor) = graph.initializers.get(divisor)? else {
+        return None;
+    };
+    let [divisor_value]: [f32; 1] = onnx_runtime_ir::read_vec_le::<f32>(&divisor.data)
+        .ok()?
+        .try_into()
+        .ok()?;
+    if divisor.dtype != DataType::Float32
+        || !matches!(divisor.dims.as_slice(), [] | [1])
+        || !divisor_value.is_finite()
+        || divisor_value <= 0.0
+    {
+        return None;
+    }
+    let slice = producer(*sliced)?;
+    let [
+        Some(projected),
+        Some(start),
+        Some(end),
+        Some(axis),
+        steps @ ..,
+    ] = slice.inputs.as_slice()
+    else {
+        return None;
+    };
+    if !standard(slice, "Slice")
+        || slice.outputs.as_slice() != [Some(*sliced)]
+        || graph.effective_opset(slice).is_none_or(|opset| opset < 10)
+    {
+        return None;
+    }
+    let literal = |value| {
+        let info = graph.value(value);
+        if !matches!(info.dtype, DataType::Int64 | DataType::Int32)
+            || info.tensor_shape()?.as_slice() != [Dim::Static(1)]
+        {
+            return None;
+        }
+        crate::quantized_grouped::literal(graph, &PassContext::new(), value)
+    };
+    let [start]: [i64; 1] = literal(*start)?.try_into().ok()?;
+    let [end]: [i64; 1] = literal(*end)?.try_into().ok()?;
+    let [axis]: [i64; 1] = literal(*axis)?.try_into().ok()?;
+    let rank = i64::try_from(graph.value(*projected).tensor_shape()?.len()).ok()?;
+    if !matches!(steps, [] | [None] | [Some(_)])
+        || matches!(steps, [Some(step)] if literal(*step).as_deref() != Some(&[1]))
+        || (axis != -1 && axis != rank - 1)
+        || start < 0
+        || end <= start
+    {
+        return None;
+    }
+    let first = producer(*projected)?;
+    let (first_nodes, first_packed) = projection(graph, first, captured)?;
+    let [Some(activation), Some(first_bank)] = first_packed.inputs.as_slice() else {
+        return None;
+    };
+    let first_meta = Metadata::from_node(&first_packed).ok()?;
+    let second_meta = Metadata::from_node(&second_packed).ok()?;
+    let &[first_width, depth] = first_meta.shape() else {
+        return None;
+    };
+    let &[down_width, middle] = second_meta.shape() else {
+        return None;
+    };
+    let (first_width, depth, middle, down_width) = (
+        i64::try_from(first_width).ok()?,
+        i64::try_from(depth).ok()?,
+        i64::try_from(middle).ok()?,
+        i64::try_from(down_width).ok()?,
+    );
+    if end > first_width
+        || end - start != middle
+        || [first_meta, second_meta]
+            .iter()
+            .any(|meta| meta.format() != Format::Q8_0 || meta.dtype() != DataType::Float32)
+        || [*first_bank, *second_bank]
+            .iter()
+            .any(|&id| graph.value(id).producer.is_some())
+        || [*projected, *sliced, *divided, *activated]
+            .iter()
+            .any(|&id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    let mut fused = Node::new(
+        second.id,
+        packed_matmul::PARALLEL_OP,
+        vec![Some(*activation), Some(*first_bank), Some(*second_bank)],
+        vec![*projected, *output],
+    );
+    fused.domain = RUNTIME_DOMAIN.into();
+    fused.version = Some(1);
+    fused
+        .attributes
+        .insert("depth".into(), Attribute::Int(depth));
+    fused
+        .attributes
+        .insert("widths".into(), Attribute::Ints(vec![first_width]));
+    fused.attributes.insert(
+        "weight_dtypes".into(),
+        Attribute::Ints(vec![DataType::Uint8 as i64]),
+    );
+    fused.attributes.insert(
+        "slice_swish".into(),
+        Attribute::Ints(vec![start, middle, down_width]),
+    );
+    fused
+        .attributes
+        .insert("divisor".into(), Attribute::Float(divisor_value));
+    let mut source_nodes = first_nodes;
+    source_nodes.extend(second_nodes);
+    source_nodes.extend([first.id, slice.id, divide.id, swish.id, second.id]);
+    source_nodes.sort_unstable();
+    source_nodes.dedup();
+    Some(ClosedReplacement {
+        source_nodes,
+        replacement: fused,
+    })
+}
+
 type Sibling = (Vec<NodeId>, ValueId, ValueId, usize, DataType);
 
 fn extend_swiglu(
@@ -462,6 +631,32 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                 }
             }
         }
+        let mut taken: std::collections::HashSet<_> = proposals
+            .iter()
+            .flat_map(|proposal| proposal.source_nodes.iter().copied())
+            .collect();
+        for node in graph
+            .nodes
+            .values()
+            .filter(|node| node.is_default_domain() && node.op_type == "MatMul")
+        {
+            if taken.contains(&node.id) {
+                continue;
+            }
+            let Some(chain) = slice_swish_chain(graph, &captured, node) else {
+                continue;
+            };
+            let visible: Vec<_> = chain.replacement.output_values().collect();
+            if chain.source_nodes.iter().all(|id| !taken.contains(id))
+                && matcher
+                    .first_escaping_use(&chain.source_nodes, &visible)
+                    .is_none()
+                && (self.accepts)(&chain.replacement)
+            {
+                taken.extend(chain.source_nodes.iter().copied());
+                proposals.push(chain);
+            }
+        }
         Ok(proposals)
     }
 
@@ -547,6 +742,108 @@ mod tests {
             vec![output],
         ));
         graph
+    }
+
+    #[test]
+    fn slice_swish_chain_preserves_the_first_projection_output() {
+        use onnx_runtime_ir::{TensorData, static_shape};
+        use std::sync::Arc;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let input = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.add_input(input);
+        let add_projection = |graph: &mut Graph, input, width: usize| {
+            let weight = graph.create_value(DataType::Uint8, static_shape([width * 34]));
+            graph.add_input(weight);
+            let decoded = graph.create_value(DataType::Float32, static_shape([width, 32]));
+            let rhs = graph.create_value(DataType::Float32, static_shape([32, width]));
+            let output = graph.create_value(DataType::Float32, static_shape([1, width]));
+            let mut decode = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(weight)],
+                vec![decoded],
+            );
+            decode
+                .attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            decode
+                .attributes
+                .insert("shape".into(), Attribute::Ints(vec![width as i64, 32]));
+            graph.insert_node(decode);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Transpose",
+                vec![Some(decoded)],
+                vec![rhs],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(input), Some(rhs)],
+                vec![output],
+            ));
+            output
+        };
+        let first = add_projection(&mut graph, input, 64);
+        let axis = |graph: &mut Graph, value: i64| {
+            let id = graph.create_value(DataType::Int64, static_shape([1]));
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    value.to_le_bytes().to_vec(),
+                ))),
+            );
+            id
+        };
+        let start = axis(&mut graph, 16);
+        let end = axis(&mut graph, 48);
+        let last = axis(&mut graph, -1);
+        let slice = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(first), Some(start), Some(end), Some(last)],
+            vec![slice],
+        ));
+        let divisor = graph.create_value(DataType::Float32, static_shape([]));
+        graph.set_initializer(
+            divisor,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![],
+                3.0f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        let divided = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        let activated = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Div",
+            vec![Some(slice), Some(divisor)],
+            vec![divided],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(divided)],
+            vec![activated],
+        ));
+        let second = add_projection(&mut graph, activated, 7);
+        graph.set_outputs(vec![first, second]);
+        let pass = ParallelPackedMatMulFusion::selecting(|_| true);
+        let proposals = pass.closed_replacements(&graph).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].source_nodes.len(), 9);
+        let fused = &proposals[0].replacement;
+        let metadata = packed_matmul::parallel_metadata(fused).unwrap();
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 7]);
+        assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, second]);
+
+        graph.add_output(activated);
+        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
     }
 
     #[test]

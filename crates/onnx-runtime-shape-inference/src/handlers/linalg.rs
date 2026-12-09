@@ -140,7 +140,7 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         return Err(invalid("activation must be FP32 with the declared depth"));
     }
     let axis = shape.len() - 1;
-    let down_dtype = geometry.swiglu.iter().map(|_| DataType::Uint8);
+    let down_dtype = geometry.stage.iter().map(|_| DataType::Uint8);
     let bank_dtypes = geometry
         .banks
         .iter()
