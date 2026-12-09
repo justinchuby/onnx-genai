@@ -1023,9 +1023,9 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
 }
 
 #[test]
-fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
+fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
     let source = tempfile::tempdir().unwrap();
-    let path = source.path().join("scoped-plugin.gguf");
+    let path = source.path().join("plugin.gguf");
     std::fs::write(
         &path,
         oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
@@ -1096,7 +1096,7 @@ fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
         unreachable!()
     };
     *host_arenas = None;
-    let error = PreparedModel::resolve(
+    let prepared_unscoped = PreparedModel::resolve(
         &path,
         &unscoped,
         &options,
@@ -1104,12 +1104,18 @@ fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
         None,
         ModelLoadControl::uncancelled(),
     )
-    .err()
-    .expect("unscoped plugin must not bypass original Host admission");
-    assert!(
-        format!("{error:#}").contains("explicit host_arenas"),
-        "{error:#}"
+    .unwrap();
+    assert_eq!(
+        Some(prepared_unscoped.import().unwrap().device.clone()),
+        unscoped.native_device,
     );
+    assert!(
+        prepared_unscoped.import().unwrap().sources[0]
+            .mapping()
+            .admission()
+            .is_some()
+    );
+    prepared_unscoped.validate_authority(&unscoped, None).unwrap();
 }
 
 #[test]

@@ -106,9 +106,25 @@ fn main() -> anyhow::Result<()> {
                     "--plugin cannot be combined with --hybrid-experts or --hybrid-graph; select one explicit placement"
                 );
                 ensure!(
-                    args.len() >= 6,
-                    "--plugin requires LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
+                    args.len() >= 4,
+                    "--plugin requires LIBRARY PROVIDER followed by 'none' or three Host arena capacities"
                 );
+                let (host_arenas, consumed) = if args[3] == "none" {
+                    (None, 4)
+                } else {
+                    ensure!(args.len() >= 6, "--plugin requires three Host arena capacities");
+                    (
+                        Some(NativePluginHostArenaCapacities {
+                            weights: parse_arena_capacity(&args[3])
+                                .context("parse plugin Host weights arena capacity")?,
+                            session_workspace: parse_arena_capacity(&args[4])
+                                .context("parse plugin Host session arena capacity")?,
+                            step_workspace: parse_arena_capacity(&args[5])
+                                .context("parse plugin Host step arena capacity")?,
+                        }),
+                        6,
+                    )
+                };
                 device = NativeDecodeDevice::Plugin {
                     library: args[1].clone().into(),
                     registration_name: None,
@@ -116,16 +132,9 @@ fn main() -> anyhow::Result<()> {
                     provider_name: args[2].clone(),
                     require_full_graph: false,
                     dimension_overrides: vec![],
-                    host_arenas: Some(NativePluginHostArenaCapacities {
-                        weights: parse_arena_capacity(&args[3])
-                            .context("parse plugin Host weights arena capacity")?,
-                        session_workspace: parse_arena_capacity(&args[4])
-                            .context("parse plugin Host session arena capacity")?,
-                        step_workspace: parse_arena_capacity(&args[5])
-                            .context("parse plugin Host step arena capacity")?,
-                    }),
+                    host_arenas,
                 };
-                args.drain(..6);
+                args.drain(..consumed);
             }
             Some("--hybrid-experts") => {
                 ensure!(
@@ -184,7 +193,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),

@@ -1042,7 +1042,13 @@ impl Engine {
             {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
-                let domain = native_device_domain(&native_device);
+                // An imported GGUF retains original keyed mappings under its
+                // admitted Host authority, including with unscoped plugins.
+                let domain = if prepared.is_imported() {
+                    DeviceCompatibilityDomain::Host
+                } else {
+                    native_device_domain(&native_device)
+                };
                 validate_shared_authority_limit(
                     authority_provider.as_ref(),
                     &domain,
