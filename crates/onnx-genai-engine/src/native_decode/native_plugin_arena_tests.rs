@@ -27,7 +27,7 @@ fn plugin(host_arenas: Option<NativePluginHostArenaCapacities>) -> NativeDecodeD
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
-        host_arenas,
+        plugin_host_resources: host_arenas.map(crate::NativePluginHostResources::Arenas),
     }
 }
 

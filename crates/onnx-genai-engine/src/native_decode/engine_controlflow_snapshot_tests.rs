@@ -243,11 +243,13 @@ fn mlx_engine_controlflow_kv_snapshot_matches_history_dependent_oracle() -> anyh
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
-        host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-        }),
+        plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
+            crate::NativePluginHostArenaCapacities {
+                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            },
+        )),
     })?;
     let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(trace_path)?)?;
     let events = trace

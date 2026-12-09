@@ -302,10 +302,18 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
     // verbatim prefix). Compare file identity using the same canonical form,
     // rather than weakening the typed admission or exact-byte assertions.
     let canonical_weights_path = std::fs::canonicalize(&weights_path)?;
-    for (scoped, host_bytes, expect_source_refusal) in [
-        (true, 8 << 20, true),
-        (true, 96 << 20, false),
-        (false, 8 << 20, false),
+    use crate::NativePluginHostResources::{Arenas, MappedWeights};
+    let arenas = Arenas(NativePluginHostArenaCapacities {
+        weights: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+    });
+    for (resources, host_bytes, expect_source_refusal) in [
+        (Some(arenas), 8 << 20, true),
+        (Some(arenas), 96 << 20, false),
+        (Some(MappedWeights), 8 << 20, true),
+        (Some(MappedWeights), 96 << 20, false),
+        (None, 8 << 20, false),
     ] {
         let result = Engine::from_dir(
             root.path(),
@@ -318,11 +326,7 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
                     provider_name: "cold-source-admission-test".into(),
                     require_full_graph: false,
                     dimension_overrides: Vec::new(),
-                    host_arenas: scoped.then_some(NativePluginHostArenaCapacities {
-                        weights: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
-                        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
-                        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
-                    }),
+                    plugin_host_resources: resources,
                 }),
                 limits: ResourceLimits {
                     host_ram_limit: ResourceLimit::Bytes(host_bytes),
@@ -351,7 +355,7 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
                 "sufficient scoped headroom or unscoped loading must pass source admission: {error:#}"
             );
             let message = format!("{error:#}");
-            let library_boundary = if scoped {
+            let library_boundary = if matches!(resources, Some(Arenas(_))) {
                 "load native arena factory from plugin"
             } else {
                 "failed to open plugin dynamic library"

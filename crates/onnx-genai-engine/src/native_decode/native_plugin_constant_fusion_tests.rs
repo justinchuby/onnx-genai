@@ -100,14 +100,16 @@ fn native_session(
             governor.cpu_memory_resources(Default::default()),
         )?,
     );
-    let resources = crate::native_decode_device::prepare_plugin_host_arenas(
+    let resources = crate::native_decode_device::prepare_plugin_host_resources(
         cpu.as_ref(),
         &library,
-        Some(crate::NativePluginHostArenaCapacities {
-            weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-        }),
+        Some(crate::NativePluginHostResources::Arenas(
+            crate::NativePluginHostArenaCapacities {
+                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            },
+        )),
     )?
     .context("explicit MLX arenas must publish a resource envelope")?;
     let plugin = Arc::new(PluginExecutionProvider::new(

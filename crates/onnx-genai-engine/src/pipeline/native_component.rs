@@ -1257,13 +1257,13 @@ fn load_native_component(
             session_options,
             provider_name,
             require_full_graph,
-            host_arenas,
+            plugin_host_resources,
             ..
         } => {
-            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_resources(
                 cpu.as_ref(),
                 library,
-                *host_arenas,
+                *plugin_host_resources,
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }

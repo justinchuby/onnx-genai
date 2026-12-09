@@ -4,6 +4,7 @@
 use anyhow::{Context, ensure};
 use onnx_genai_engine::{
     Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostArenaCapacities,
+    NativePluginHostResources,
 };
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
@@ -25,7 +26,7 @@ fn parse_arena_capacity(value: &str) -> anyhow::Result<onnx_runtime_ep_api::Capa
     };
     ensure!(
         capacity.minimum() > 0,
-        "arena capacity {value:?} requires a positive minimum; omit host_arenas to request unscoped execution"
+        "arena capacity {value:?} requires a positive minimum; use 'none' for unscoped plugin execution"
     );
     Ok(capacity)
 }
@@ -107,21 +108,28 @@ fn main() -> anyhow::Result<()> {
                 );
                 ensure!(
                     args.len() >= 4,
-                    "--plugin requires LIBRARY PROVIDER followed by 'none' or three Host arena capacities"
+                    "--plugin requires LIBRARY PROVIDER followed by 'none', 'mapped', or three Host arena capacities"
                 );
-                let (host_arenas, consumed) = if args[3] == "none" {
+                let (plugin_host_resources, consumed) = if args[3] == "none" {
                     (None, 4)
+                } else if args[3] == "mapped" {
+                    (Some(NativePluginHostResources::MappedWeights), 4)
                 } else {
-                    ensure!(args.len() >= 6, "--plugin requires three Host arena capacities");
+                    ensure!(
+                        args.len() >= 6,
+                        "--plugin requires three Host arena capacities"
+                    );
                     (
-                        Some(NativePluginHostArenaCapacities {
-                            weights: parse_arena_capacity(&args[3])
-                                .context("parse plugin Host weights arena capacity")?,
-                            session_workspace: parse_arena_capacity(&args[4])
-                                .context("parse plugin Host session arena capacity")?,
-                            step_workspace: parse_arena_capacity(&args[5])
-                                .context("parse plugin Host step arena capacity")?,
-                        }),
+                        Some(NativePluginHostResources::Arenas(
+                            NativePluginHostArenaCapacities {
+                                weights: parse_arena_capacity(&args[3])
+                                    .context("parse plugin Host weights arena capacity")?,
+                                session_workspace: parse_arena_capacity(&args[4])
+                                    .context("parse plugin Host session arena capacity")?,
+                                step_workspace: parse_arena_capacity(&args[5])
+                                    .context("parse plugin Host step arena capacity")?,
+                            },
+                        )),
                         6,
                     )
                 };
@@ -132,7 +140,7 @@ fn main() -> anyhow::Result<()> {
                     provider_name: args[2].clone(),
                     require_full_graph: false,
                     dimension_overrides: vec![],
-                    host_arenas,
+                    plugin_host_resources,
                 };
                 args.drain(..consumed);
             }

@@ -70,7 +70,7 @@ pub(crate) fn resolve_native_decode_device(
                     },
                 ),
                 dimension_overrides: Vec::new(),
-                host_arenas: None,
+                plugin_host_resources: None,
             })?;
             log_resolved_native_decode_device(
                 &device,

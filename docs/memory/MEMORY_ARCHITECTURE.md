@@ -7668,7 +7668,7 @@ owners. This adds no per-token admission or domain checks. Unknown custom
 mapping receipts remain eligible only for the copying path.
 
 Rust `EngineConfig.native_device` can explicitly supply
-`NativeDecodeDevice::Plugin { host_arenas: Some(NativePluginHostArenaCapacities { .. }), .. }`
+`NativeDecodeDevice::Plugin { plugin_host_resources: Some(NativePluginHostResources::Arenas(capacities)), .. }`
 for Weights, SessionWorkspace and StepWorkspace. Each actual decoder/component
 session prepares all three scopes once, before model compilation, using the CPU
 provider's same model domain and original Host funding. The plugin reports its
@@ -7682,8 +7682,10 @@ incomplete preferred group and retry all minima once, only after typed capacity
 admission refusal; this prevents an earlier preference from permanently crowding
 out a later minimum. It never retries native creation or ownership errors.
 Cloning the configuration creates independent arenas for each new session.
-`host_arenas: None` preserves unscoped plugin execution and never passes an empty
-plugin resource envelope. Resource preparation adds no warm-run quota calls.
+`Some(NativePluginHostResources::MappedWeights)` admits original file mappings
+through the same Host domain and exposes them to the plugin without allocating
+native arenas. `plugin_host_resources: None` preserves unscoped execution.
+Resource preparation adds no warm-run quota calls.
 CUDA resource setup is unchanged. Composite workflow planning with its separate
 fixed-reservation profile is not yet a certified Engine source path; explicit
 plugin arenas alone do not certify an otherwise unadmitted mapping receipt.

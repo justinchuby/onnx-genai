@@ -1558,7 +1558,7 @@ impl Engine {
             crate::native_decode::NativeDecodeDevice::Cpu
                 | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
                 | crate::native_decode::NativeDecodeDevice::Plugin {
-                    host_arenas: Some(_),
+                    plugin_host_resources: Some(_),
                     ..
                 }
         ) {
@@ -2968,7 +2968,7 @@ fn native_device_domain(
         crate::native_decode::NativeDecodeDevice::Cpu
         | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
         | crate::native_decode::NativeDecodeDevice::Plugin {
-            host_arenas: Some(_),
+            plugin_host_resources: Some(_),
             ..
         } => {
             // Scoped plugin inputs and fallback tensors retain original Host
@@ -5500,20 +5500,26 @@ fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
         provider_name: "SelectedPlugin".into(),
         require_full_graph: false,
         dimension_overrides: vec![],
-        host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: onnx_runtime_ep_api::CapacityRange::exact(1024),
-            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
-            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
-        }),
+        plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
+            crate::NativePluginHostArenaCapacities {
+                weights: onnx_runtime_ep_api::CapacityRange::exact(1024),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
+            },
+        )),
     };
     assert_eq!(
         native_device_domain(&device),
         DeviceCompatibilityDomain::Host
     );
-    let crate::NativeDecodeDevice::Plugin { host_arenas, .. } = &mut device else {
+    let crate::NativeDecodeDevice::Plugin {
+        plugin_host_resources,
+        ..
+    } = &mut device
+    else {
         unreachable!()
     };
-    *host_arenas = None;
+    *plugin_host_resources = None;
     assert_eq!(
         native_device_domain(&device),
         DeviceCompatibilityDomain::Accelerator {

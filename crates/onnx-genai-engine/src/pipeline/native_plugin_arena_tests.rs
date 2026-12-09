@@ -47,11 +47,13 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
-        host_arenas: Some(NativePluginHostArenaCapacities {
-            weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-        }),
+        plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
+            NativePluginHostArenaCapacities {
+                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            },
+        )),
     };
     let mut components = NativeComponentSet::load(
         crate::pipeline::native_component::NativeComponentSources::Files {
