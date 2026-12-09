@@ -1,0 +1,237 @@
+//! Rust lowering for the recurrent linear-attention shader.
+
+use std::{ffi::c_void, ptr::NonNull};
+
+use onnx_runtime_ep_api::Result;
+
+use super::error;
+use crate::region::builder::{self, Api, ShaderPort, WordFormat};
+
+pub(super) fn compile(api: &Api, geometry: [i32; 15], scale: f32) -> Result<NonNull<c_void>> {
+    let [
+        batch_count,
+        sequence,
+        query_heads,
+        key_heads,
+        state_heads,
+        key_width,
+        value_width,
+        decay,
+        beta,
+        past,
+        present,
+        trajectory,
+        window,
+        activation_storage,
+        state_storage,
+    ] = geometry;
+    let format = |storage| match storage {
+        0 => Ok(None),
+        1 => Ok(Some(WordFormat::Float16)),
+        2 => Ok(Some(WordFormat::BFloat16)),
+        _ => Err(error("unsupported FP32, FP16 or BF16 shader port storage")),
+    };
+    let activation = format(activation_storage)?;
+    let state_format = format(state_storage)?;
+    let past = past != 0;
+    let present = present != 0;
+    let trajectory = trajectory != 0;
+    let product = |a: i32, b: i32| {
+        a.checked_mul(b)
+            .ok_or_else(|| error("shader grid exceeds INT32 geometry"))
+    };
+    let rows = product(batch_count, state_heads)?;
+    let tokens = product(batch_count, sequence)?;
+    let window_rows = product(rows, window.max(1))?;
+    let past_row_offset = if window > 0 { window_rows - rows } else { 0 };
+    let slices = 1 + (value_width - 1) / 4;
+    let k_repeat = state_heads / key_heads;
+    let query_group = (query_heads / state_heads).max(1);
+    let query_repeat = (state_heads / query_heads).max(1);
+
+    let port = |name, shape, packed| ShaderPort {
+        name,
+        shape,
+        packed,
+    };
+    let mut inputs = vec![
+        port(c"q", [1, tokens, query_heads, key_width], activation),
+        port(c"k", [1, tokens, key_heads, key_width], activation),
+        port(c"v", [1, tokens, state_heads, value_width], activation),
+    ];
+    let state = [1, window_rows, key_width, value_width];
+    if past {
+        inputs.push(port(c"past", state, state_format));
+    }
+    if decay != 0 {
+        inputs.push(port(
+            c"decay",
+            [
+                1,
+                tokens,
+                state_heads,
+                if decay == 2 { key_width } else { 1 },
+            ],
+            activation,
+        ));
+    }
+    if beta != 0 {
+        inputs.push(port(
+            c"beta",
+            [1, tokens, if beta == 2 { state_heads } else { 1 }, 1],
+            activation,
+        ));
+    }
+    let mut outputs = vec![port(
+        c"dst",
+        [1, tokens, query_heads.max(state_heads), value_width],
+        activation,
+    )];
+    if present {
+        outputs.push(port(c"present", state, state_format));
+    }
+    if trajectory {
+        outputs.push(port(
+            c"history",
+            [1, product(tokens, state_heads)?, key_width, value_width],
+            state_format,
+        ));
+    }
+
+    let mut source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  const int batch_count = {batch_count};
+  const int sequence = {sequence};
+  const int state_heads = {state_heads};
+  const int key_width = {key_width};
+  const int query_group = {query_group};
+  const int query_repeat = {query_repeat};
+  const int k_repeat = {k_repeat};
+  const int window = {window};
+  const int past_row_offset = {past_row_offset};
+  const float scale = {scale:e}f;
+"#
+    );
+    source.push_str(
+        r#"
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<1>();
+  if (row >= batch_count * state_heads || slice >= args.dst.Slices()) return;
+  int batch_index = row / state_heads;
+  int head = row % state_heads;
+  int key_head = head / k_repeat;
+"#,
+    );
+    source.push_str(&format!("  float4 state[{key_width}];"));
+    source.push_str(
+        r#"
+  for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+"#,
+    );
+    source.push_str(if past {
+        "    state[key_dim] = args.past.Read(key_dim, past_row_offset + row, slice);\n"
+    } else {
+        "    state[key_dim] = ucl::Init<float4>(0.0f);\n"
+    });
+    source.push_str("  }\n");
+    if window > 0 && present {
+        source.push_str(r#"
+  for (int slot = 0; slot < window - sequence; ++slot) {
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      args.present.Write(ucl::Init<float4>(0.0f), key_dim, slot * batch_count * state_heads + row, slice);
+    }
+  }
+"#);
+    }
+    source.push_str("  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
+    if decay == 1 {
+        source.push_str(
+            r#"
+    float factor = exp(args.decay.Read(head, token_row, 0).x);
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      state[key_dim] = state[key_dim] * factor;
+    }
+"#,
+        );
+    }
+    if decay == 2 {
+        source.push_str(
+            r#"
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      float g = args.decay.Read(head, token_row, key_dim / 4)[key_dim % 4];
+      state[key_dim] = state[key_dim] * exp(g);
+    }
+"#,
+        );
+    }
+    source.push_str("    float4 delta = args.v.Read(head, token_row, slice);\n");
+    if beta != 0 {
+        source.push_str(
+            r#"
+    float4 retrieved = ucl::Init<float4>(0.0f);
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      retrieved += state[key_dim] * key;
+    }
+"#,
+        );
+        source.push_str(if beta == 2 {
+            "    float rate = args.beta.Read(head, token_row, 0).x;\n"
+        } else {
+            "    float rate = args.beta.Read(0, token_row, 0).x;\n"
+        });
+        source.push_str("    delta = (delta - retrieved) * rate;\n");
+    }
+    source.push_str(
+        r#"
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      state[key_dim] += delta * key;
+    }
+    for (int group = 0; group < query_group; ++group) {
+      int output_head = head * query_group + group;
+      int query_head = output_head / query_repeat;
+      float4 readout = ucl::Init<float4>(0.0f);
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+        float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+        readout += state[key_dim] * query;
+      }
+      args.dst.Write(readout * scale, output_head, token_row, slice);
+    }
+"#,
+    );
+    if trajectory {
+        source.push_str(
+            r#"
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      args.history.Write(state[key_dim], key_dim, token_row * state_heads + head, slice);
+    }
+"#,
+        );
+    }
+    if window > 0 && present {
+        source.push_str(
+            r#"
+    int slot = time + window - sequence;
+    if (slot >= 0) {
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+        args.present.Write(state[key_dim], key_dim, slot * batch_count * state_heads + row, slice);
+      }
+    }
+"#,
+        );
+    }
+    source.push_str("  }\n");
+    if present && window == 0 {
+        source.push_str(
+            r#"
+  for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+    args.present.Write(state[key_dim], key_dim, row, slice);
+  }
+"#,
+        );
+    }
+    source.push_str("}\n");
+    builder::fixed_shader_graph(api, &inputs, &outputs, [rows, slices, 1], &source)
+}

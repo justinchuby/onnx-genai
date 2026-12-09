@@ -29,6 +29,8 @@ macro_rules! builder_functions {
         pub(crate) struct Api {
             $($name: $ty,)+
             pub(crate) add_subgroup_shader: Option<AddSubgroupShader>,
+            pub(crate) add_multi_output_shader: Option<AddMultiOutputShader>,
+            pub(crate) cast_float16_words: Option<CastFloat16Words>,
         }
 
         impl Api {
@@ -36,6 +38,8 @@ macro_rules! builder_functions {
                 Ok(Self {
                     $($name: raw.$name.ok_or(stringify!($name))?,)+
                     add_subgroup_shader: None,
+                    add_multi_output_shader: None,
+                    cast_float16_words: None,
                 })
             }
         }
@@ -80,6 +84,28 @@ type AddSubgroupShader = unsafe extern "C" fn(
     usize,
 ) -> u32;
 pub(crate) type GetSubgroupShader = unsafe extern "C" fn() -> Option<AddSubgroupShader>;
+
+type AddMultiOutputShader = unsafe extern "C" fn(
+    Handle,
+    *const ShaderInput,
+    usize,
+    *const ShaderOutput,
+    usize,
+    *const i32,
+    *const c_char,
+    usize,
+    *mut c_char,
+    usize,
+) -> u32;
+pub(crate) type CastFloat16Words =
+    unsafe extern "C" fn(Handle, u32, i32, u32, u32, *mut c_char, usize) -> u32;
+pub(crate) type GetMultiOutputShader = unsafe extern "C" fn() -> Option<AddMultiOutputShader>;
+
+#[repr(C)]
+pub(crate) struct ShaderOutput {
+    name: *const c_char,
+    shape: Shape,
+}
 
 pub(crate) type GetApi = unsafe extern "C" fn() -> *const RawApi;
 
@@ -336,6 +362,67 @@ impl<'a> Builder<'a> {
                 )
             }
         })
+    }
+
+    fn multi_output_shader(
+        &mut self,
+        inputs: &[(&CStr, Value)],
+        outputs: &[(&CStr, Shape)],
+        grid: [i32; 3],
+        source: &str,
+    ) -> Result<Vec<Value>> {
+        let call = self
+            .api
+            .add_multi_output_shader
+            .ok_or_else(|| invalid("multi-output shader builder is unavailable"))?;
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| ShaderInput {
+                id: value.id,
+                name: name.as_ptr(),
+            })
+            .collect();
+        let descriptors: Vec<_> = outputs
+            .iter()
+            .map(|(name, shape)| ShaderOutput {
+                name: name.as_ptr(),
+                shape: *shape,
+            })
+            .collect();
+        let mut error = [0; 1024];
+        // SAFETY: the live builder owns the source tensors, and the descriptors
+        // and shader bytes remain valid for the synchronous primitive call.
+        let first = unsafe {
+            call(
+                self.handle.as_ptr(),
+                inputs.as_ptr(),
+                inputs.len(),
+                descriptors.as_ptr(),
+                descriptors.len(),
+                grid.as_ptr(),
+                source.as_ptr().cast(),
+                source.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if first == u32::MAX {
+            return Err(diagnostic("add multi-output shader", &error));
+        }
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, shape))| {
+                let id = first
+                    .checked_add(
+                        u32::try_from(i)
+                            .map_err(|_| invalid("shader output index exceeds ABI capacity"))?,
+                    )
+                    .filter(|id| *id != u32::MAX)
+                    .ok_or_else(|| invalid("shader output identity exceeds ABI capacity"))?;
+                Ok(Value { id, shape: *shape })
+            })
+            .collect()
     }
 
     fn named_shader<const N: usize>(
@@ -631,6 +718,91 @@ pub(crate) enum ProjectionOutputs<'a> {
     Separate,
     DownOnly,
     Joined { shape: Shape, shader: &'a str },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WordFormat {
+    Float16 = 1,
+    BFloat16 = 2,
+}
+
+pub(crate) struct ShaderPort<'a> {
+    pub name: &'a CStr,
+    pub shape: Shape,
+    pub packed: Option<WordFormat>,
+}
+
+impl Builder<'_> {
+    fn cast_float16_words(
+        &mut self,
+        input: Value,
+        elements: i32,
+        format: WordFormat,
+        unpack: bool,
+    ) -> Result<Value> {
+        let call = self
+            .api
+            .cast_float16_words
+            .ok_or_else(|| invalid("packed float16 word cast is unavailable"))?;
+        let width = if unpack { elements } else { (elements + 1) / 2 };
+        self.value(
+            "cast packed float16 words",
+            [1, 1, 1, width],
+            |handle, error, capacity| {
+                // SAFETY: the source is a live value owned by the builder; the
+                // primitive validates its dtype and extent before conversion.
+                unsafe {
+                    call(
+                        handle,
+                        input.id,
+                        elements,
+                        format as u32,
+                        u32::from(unpack),
+                        error,
+                        capacity,
+                    )
+                }
+            },
+        )
+    }
+}
+
+pub(crate) fn fixed_shader_graph(
+    api: &Api,
+    ports: &[ShaderPort<'_>],
+    outputs: &[ShaderPort<'_>],
+    grid: [i32; 3],
+    source: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let count = |shape| {
+        elements(shape)
+            .filter(|&count| count < i32::MAX)
+            .ok_or_else(|| invalid("packed shader tensor exceeds the word cast extent"))
+    };
+    let mut inputs = Vec::with_capacity(ports.len());
+    for port in ports {
+        let input = if let Some(format) = port.packed {
+            let count = count(port.shape)?;
+            let words = builder.word_input([1, 1, 1, (count + 1) / 2])?;
+            let floats = builder.cast_float16_words(words, count, format, true)?;
+            builder.reshape(floats, port.shape)?
+        } else {
+            // SAFETY: external FP32 ports have no borrowed constant backing.
+            unsafe { builder.input(port.shape, None)? }
+        };
+        inputs.push((port.name, input));
+    }
+    let descriptors: Vec<_> = outputs.iter().map(|port| (port.name, port.shape)).collect();
+    let mut results = builder.multi_output_shader(&inputs, &descriptors, grid, source)?;
+    for (port, result) in outputs.iter().zip(&mut results) {
+        if let Some(format) = port.packed {
+            let count = count(port.shape)?;
+            let flat = builder.reshape(*result, [1, 1, 1, count])?;
+            *result = builder.cast_float16_words(flat, count, format, false)?;
+        }
+    }
+    builder.finish(&results)
 }
 
 pub(crate) fn packed_projection_chain(
@@ -1379,6 +1551,8 @@ mod tests {
     fn mock_api() -> Api {
         Api {
             add_subgroup_shader: None,
+            add_multi_output_shader: None,
+            cast_float16_words: None,
             create,
             release,
             input,

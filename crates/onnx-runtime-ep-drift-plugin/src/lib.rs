@@ -251,7 +251,6 @@ struct Backend {
     compile_cdist: matrix_ops::Compile,
     compile_inverse: matrix_ops::Compile,
     compile_causal_conv: causal_conv::Compile,
-    compile_linear_attention: linear_attention::Compile,
     compile_elementary_contrib: elementary_contrib::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
@@ -335,6 +334,20 @@ impl Backend {
                         )
                         .ok()
                         .and_then(|get| get());
+                    let multi_output = library
+                        .get::<region::builder::GetMultiOutputShader>(
+                            b"nxrt_drift_builder_multi_output_shader_v1",
+                        )
+                        .map_err(symbol_error)?;
+                    api.add_multi_output_shader = Some(multi_output().ok_or_else(|| EpError::EpLoadFailed {
+                        path: path.to_path_buf(),
+                        reason: "Drift backend returned no multi-output shader primitive; rebuild the matching backend".into(),
+                    })?);
+                    api.cast_float16_words = Some(
+                        *library
+                            .get(b"nxrt_drift_builder_cast_float16_words_v1")
+                            .map_err(symbol_error)?,
+                    );
                     api
                 },
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
@@ -475,9 +488,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_inverse: *library
                     .get(b"nxrt_drift_compile_inverse")
-                    .map_err(symbol_error)?,
-                compile_linear_attention: *library
-                    .get(b"nxrt_drift_compile_linear_attention")
                     .map_err(symbol_error)?,
                 compile_varlen_conv: *library
                     .get(b"nxrt_drift_compile_varlen_conv")

@@ -1,6 +1,7 @@
+mod shader;
+
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -16,8 +17,6 @@ use super::{
 };
 
 const OP: &str = "LinearAttention";
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, f32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.op_type == OP
@@ -487,21 +486,12 @@ impl Kernel for LinearAttention {
                     .spec
                     .scale
                     .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
-                // SAFETY: geometry and diagnostic buffer match the native ABI.
-                let handle = unsafe {
-                    (self.backend.compile_linear_attention)(
-                        geom.descriptor.as_ptr(),
-                        scale,
-                        failure.as_mut_ptr(),
-                        failure.len(),
-                    )
-                };
+                let handle = shader::compile(&self.backend.builder_api, geom.descriptor, scale)?;
                 &compiled
                     .insert((
                         geom.descriptor,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile LinearAttention", &failure))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
