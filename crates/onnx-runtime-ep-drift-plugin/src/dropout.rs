@@ -22,7 +22,10 @@ fn compile(api: &builder::Api, words: i32, mask_elements: Option<i32>) -> Result
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int s = ucl::GetGlobalId<0>() + {x} * (ucl::GetGlobalId<1>() + {y} * ucl::GetGlobalId<2>());
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= {x} || gy >= {y}) return;
+  int s = gx + {x} * (gy + {y} * ucl::GetGlobalId<2>());
   if (s >= args.output.Slices() || args.src.Channels() <= 0) return;
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {{
