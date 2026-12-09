@@ -781,9 +781,10 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         let (channels, tokens) = if token_major { (2, 1) } else { (1, 2) };
         if let Some(raw) = shapes[0].take() {
             let source_width = q.checked_add(*k).and_then(|sum| sum.checked_add(*v));
-            if raw[channels]
-                .as_const()
-                .is_some_and(|width| Some(width) != source_width)
+            if ctx.node.attr("attention_input_projections").is_none()
+                && raw[channels]
+                    .as_const()
+                    .is_some_and(|width| Some(width) != source_width)
             {
                 return Err(invalid(
                     "convolution channels must equal the sum of QKV widths".into(),
@@ -796,6 +797,23 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
                     DimExpr::constant(*width),
                 ]);
             }
+        }
+    }
+    if convolution && let Some(projected) = ctx.node.attr("attention_input_projections") {
+        let Some([_, _, gate_columns, _]) = projected.as_ints() else {
+            return Err(invalid(
+                "attention input projections require four metadata extents".into(),
+            ));
+        };
+        if *gate_columns <= 0 || gate_columns % 2 != 0 {
+            return Err(invalid(
+                "beta and decay projections must have matching positive widths".into(),
+            ));
+        }
+        if let Some(query) = shapes[0].as_ref() {
+            let gate = vec![query[0].clone(), query[1].clone(), c(gate_columns / 2)];
+            shapes[4] = Some(gate.clone());
+            shapes[5] = Some(gate);
         }
     }
     if convolution {

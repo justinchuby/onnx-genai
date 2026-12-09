@@ -679,6 +679,127 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     Some(())
 }
 
+fn projection_pair(
+    graph: &Graph,
+    first: ValueId,
+    second: ValueId,
+    captured: &std::collections::HashSet<ValueId>,
+) -> Option<(Vec<onnx_runtime_ir::NodeId>, Node, [usize; 2])> {
+    let slice = |value| {
+        let node = graph.node(graph.value(value).producer?);
+        let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs.as_slice()
+        else {
+            return None;
+        };
+        let literal = |id| {
+            let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+                return None;
+            };
+            if !graph.is_constant_initializer(id)
+                || data.dtype != DataType::Int64
+                || data.dims != [1]
+            {
+                return None;
+            }
+            Some(i64::from_le_bytes(data.data.as_slice().try_into().ok()?))
+        };
+        if !standard(graph, node, "Slice", 10)
+            || !node.attributes.is_empty()
+            || !matches!(literal(*axis)?, -1 | 2)
+            || !matches!(steps, [] | [None] | [Some(_)])
+            || matches!(steps, [Some(step)] if literal(*step) != Some(1))
+            || graph.value(value).dtype != DataType::Float32
+            || graph.value(value).tensor_shape()?.len() != 3
+        {
+            return None;
+        }
+        Some((
+            node.id,
+            *x,
+            usize::try_from(literal(*start)?).ok()?,
+            usize::try_from(literal(*end)?).ok()?,
+        ))
+    };
+    let (left, producer, start, mid) = slice(first)?;
+    let (right, same, split, end) = slice(second)?;
+    if producer != same
+        || start != 0
+        || split != mid
+        || !(0 < mid && mid < end)
+        || graph.value(producer).tensor_shape()?.last()?.as_static() != Some(end)
+    {
+        return None;
+    }
+    let matmul = graph.node(graph.value(producer).producer?);
+    let (mut nodes, packed) = crate::packed_matmul::projection(graph, matmul, captured)?;
+    nodes.extend([matmul.id, left, right]);
+    Some((nodes, packed, [mid, end - mid]))
+}
+
+fn extend_input_projections(
+    graph: &Graph,
+    captured: &std::collections::HashSet<ValueId>,
+    proposal: &mut ClosedReplacement,
+) -> Option<()> {
+    use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
+    let op = &proposal.replacement;
+    if !matches!(op.attr("qkv_convolution")?.as_ints(), Some([_, _, _, 1]))
+        || op.attr("readout_gate_input_group").is_none()
+        || op.inputs.len() != 13
+    {
+        return None;
+    }
+    let (mut nodes, qkv, widths) = projection_pair(graph, op.inputs[0]?, op.inputs[7]?, captured)?;
+    let (gates, beta, gate_widths) =
+        projection_pair(graph, op.inputs[5]?, op.inputs[4]?, captured)?;
+    let [Some(source), Some(qkv_weight)] = qkv.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(same), Some(gate_weight)] = beta.inputs.as_slice() else {
+        return None;
+    };
+    if source != same || gate_widths[0] != gate_widths[1] {
+        return None;
+    }
+    let metadata = Metadata::from_node(&qkv).ok()?;
+    let &[columns, depth] = metadata.shape() else {
+        return None;
+    };
+    let ([gate_columns, gate_depth], dtype) =
+        onnx_runtime_ir::packed_matmul::half_metadata(&beta).ok()?;
+    if metadata.format() != Format::Q8_0
+        || metadata.dtype() != DataType::Float32
+        || columns != widths[0].checked_add(widths[1])?
+        || gate_columns != gate_widths[0].checked_mul(2)?
+        || depth != gate_depth
+        || !depth.is_multiple_of(32)
+        || metadata.packed_bytes() > 32 * 1024 * 1024
+        || !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+    {
+        return None;
+    }
+    nodes.extend(gates);
+    proposal.source_nodes.extend(nodes);
+    for slot in [0, 4, 5, 7] {
+        proposal.replacement.inputs[slot] = Some(*source);
+    }
+    proposal
+        .replacement
+        .inputs
+        .extend([Some(*qkv_weight), Some(*gate_weight)]);
+    proposal.replacement.attributes.insert(
+        "attention_input_projections".into(),
+        Attribute::Ints(
+            [depth, columns, gate_columns, dtype as usize]
+                .into_iter()
+                .map(i64::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?,
+        ),
+    );
+    Some(())
+}
+
 impl OptimizationPass for LinearAttentionReadoutFusion {
     fn name(&self) -> &str {
         "LinearAttentionReadoutFusion"
@@ -873,6 +994,15 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                     packed = convolved;
                 }
                 proposal = packed;
+            }
+            let mut extended = ClosedReplacement {
+                source_nodes: proposal.source_nodes.clone(),
+                replacement: proposal.replacement.clone(),
+            };
+            if extend_input_projections(graph, &captured, &mut extended).is_some()
+                && closed(&extended)
+            {
+                proposal = extended;
             }
             if closed(&proposal) {
                 taken.extend(proposal.source_nodes.iter().copied());

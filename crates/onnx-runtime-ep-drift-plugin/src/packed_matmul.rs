@@ -476,7 +476,7 @@ pub(super) fn shader(
     projection_shader(columns, blocks, partials, subgroup, &dot)
 }
 
-fn projection_shader(
+pub(super) fn projection_shader(
     columns: usize,
     blocks: usize,
     partials: usize,
@@ -613,7 +613,7 @@ fn float_bank(depth: usize, bank: usize, column: &str) -> String {
     )
 }
 
-fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str) -> String {
+pub(super) fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str) -> String {
     let vectors = depth / 4;
     let words = bank / 4;
     let decode = [

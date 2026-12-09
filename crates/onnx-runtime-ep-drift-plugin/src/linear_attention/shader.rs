@@ -4,7 +4,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::{GateInputs, Projection, QkvConvolution, Readout, error};
+use super::{GateInputs, InputProjections, Projection, QkvConvolution, Readout, error};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
 pub(super) fn compile(
@@ -17,6 +17,7 @@ pub(super) fn compile(
     gates: GateInputs,
     convolution_qkv: Option<[usize; 3]>,
     qkv_convolution: Option<QkvConvolution>,
+    input_projections: Option<InputProjections>,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -319,8 +320,14 @@ MAIN_FUNCTION($0) {{
             partials: i32::from(!subgroup),
             source,
         });
-    let fanout_source =
-        convolution_qkv.map(|widths| convolution_fanout(widths, sequence, qkv_convolution));
+    let fanout_source = convolution_qkv.map(|widths| {
+        convolution_fanout(
+            widths,
+            sequence,
+            qkv_convolution,
+            input_projections.is_some(),
+        )
+    });
     let mut fanout_inputs = Vec::new();
     let fanout = if let Some(widths) = convolution_qkv {
         let channels = widths.into_iter().sum::<usize>();
@@ -356,6 +363,73 @@ MAIN_FUNCTION($0) {{
     } else {
         None
     };
+    let prelude_shaders;
+    let prelude = if let Some(p) = input_projections {
+        let conv =
+            qkv_convolution.ok_or_else(|| error("input projections require QKV convolution"))?;
+        let widths =
+            convolution_qkv.ok_or_else(|| error("input projections require QKV widths"))?;
+        let channels: usize = widths.into_iter().sum();
+        let gate_width = usize::try_from(product(query_heads.max(state_heads), value_width)?)
+            .map_err(|_| error("readout gate width exceeds GPU geometry"))?;
+        if channels.checked_add(gate_width) != Some(p.qkv.columns) {
+            return Err(error(
+                "input QKV projection width must include the readout gate",
+            ));
+        }
+        let dot = crate::packed_matmul::half_bank(p.gate_dtype, p.qkv.depth, 0, "column");
+        prelude_shaders = [
+            crate::packed_matmul::shader(
+                p.qkv.columns,
+                p.qkv.blocks,
+                p.qkv.block_bytes,
+                p.qkv.row_bytes,
+                1,
+                subgroup,
+            ),
+            crate::packed_matmul::projection_shader(
+                p.gate_columns,
+                p.qkv.blocks,
+                1,
+                subgroup,
+                &dot,
+            ),
+            projection_view_shader(channels),
+            projection_view_shader(p.gate_columns / 2),
+            projection_view_shader(0),
+            projected_history_shader(sequence, channels, conv.history),
+        ];
+        let activation = [1, 1, tokens, p.qkv.depth as i32];
+        let stage = |columns: usize, bytes: usize, source| builder::ShaderProjection {
+            activation,
+            weights: [1, 1, 1, bytes.div_ceil(4) as i32],
+            output: [1, 1, tokens, columns as i32],
+            partials: i32::from(!subgroup),
+            source,
+        };
+        Some(builder::AttentionPrelude {
+            qkv: stage(p.qkv.columns, p.qkv.bytes, &prelude_shaders[0]),
+            rates: stage(
+                p.gate_columns,
+                p.gate_columns * p.qkv.depth * 2,
+                &prelude_shaders[1],
+            ),
+            gate: (outputs[0].shape, &prelude_shaders[2]),
+            decay: ([1, tokens, state_heads, 1], &prelude_shaders[3]),
+            beta: ([1, tokens, state_heads, 1], &prelude_shaders[4]),
+            history: (
+                [
+                    1,
+                    1,
+                    1,
+                    product(product(batch_count, channels as i32)?, conv.history)?,
+                ],
+                &prelude_shaders[5],
+            ),
+        })
+    } else {
+        None
+    };
     builder::fixed_shader_graph(
         api,
         &inputs,
@@ -365,6 +439,58 @@ MAIN_FUNCTION($0) {{
         readout,
         projection,
         fanout,
+        prelude,
+    )
+}
+
+fn projection_view_shader(offset: usize) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int head = ucl::GetGlobalId<0>();
+  int token = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (head >= args.output.Width() || token >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  float4 values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int channel = slice * 4 + lane;
+    if (channel < args.output.Channels()) {{
+      int index = {offset} + head * args.output.Channels() + channel;
+      values[lane] = args.projected.Read(token, 0, index / 4)[index % 4];
+    }}
+  }}
+  args.output.Write(values, head, token, slice);
+}}
+"#
+    )
+}
+
+fn projected_history_shader(sequence: i32, channels: usize, history: i32) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float4 values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int row = index / {history};
+    int position = {sequence} + index % {history};
+    if (position >= {history}) {{
+      int batch = row / {channels};
+      int feature = row % {channels};
+      int token = batch * {sequence} + (position - {history});
+      values[lane] = args.projected.Read(token, 0, feature / 4)[feature % 4];
+    }} else {{
+      int past_index = row * {history} + position;
+      values[lane] = args.past.Read(0, 0, past_index / 4)[past_index % 4];
+    }}
+  }}
+  args.output.Write(values, 0, 0, slice);
+}}
+"#
     )
 }
 
@@ -372,6 +498,7 @@ fn convolution_fanout(
     widths: [usize; 3],
     sequence: i32,
     convolution: Option<QkvConvolution>,
+    projected: bool,
 ) -> String {
     let total: usize = widths.iter().sum();
     let mut source = format!(
@@ -397,10 +524,19 @@ MAIN_FUNCTION($0) {{
         } else {
             "sum"
         };
-        let input_index = if token_major {
-            format!("(row * {sequence} + (position - {history})) * {total} + feature")
+        let read_current = if projected {
+            format!(
+                "int time = row * {sequence} + (position - {history}); value = args.convolution.Read(time, 0, feature / 4)[feature % 4];"
+            )
         } else {
-            format!("(row * {total} + feature) * {sequence} + (position - {history})")
+            let input_index = if token_major {
+                format!("(row * {sequence} + (position - {history})) * {total} + feature")
+            } else {
+                format!("(row * {total} + feature) * {sequence} + (position - {history})")
+            };
+            format!(
+                "int x_index = {input_index}; value = args.convolution.Read(0, 0, x_index / 4)[x_index % 4];"
+            )
         };
         format!(
             r#"
@@ -409,8 +545,7 @@ MAIN_FUNCTION($0) {{
           int position = time + tap * {dilation};
           float value;
           if (position >= {history}) {{
-            int x_index = {input_index};
-            value = args.convolution.Read(0, 0, x_index / 4)[x_index % 4];
+            {read_current}
           }} else {{
             int h_index = (row * {total} + feature) * {history} + position;
             value = args.history.Read(0, 0, h_index / 4)[h_index % 4];

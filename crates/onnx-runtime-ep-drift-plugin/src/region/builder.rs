@@ -783,6 +783,15 @@ pub(crate) struct ShaderProjection<'a> {
     pub source: &'a str,
 }
 
+pub(crate) struct AttentionPrelude<'a> {
+    pub qkv: ShaderProjection<'a>,
+    pub rates: ShaderProjection<'a>,
+    pub gate: (Shape, &'a str),
+    pub decay: (Shape, &'a str),
+    pub beta: (Shape, &'a str),
+    pub history: (Shape, &'a str),
+}
+
 pub(crate) struct ShaderFanout<'a> {
     pub inputs: &'a [(&'a CStr, Shape)],
     pub outputs: usize,
@@ -799,6 +808,7 @@ pub(crate) fn fixed_shader_graph(
     readout: Option<ShaderReadout<'_>>,
     projection: Option<ShaderProjection<'_>>,
     fanout: Option<ShaderFanout<'_>>,
+    prelude: Option<AttentionPrelude<'_>>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
@@ -807,15 +817,65 @@ pub(crate) fn fixed_shader_graph(
             .ok_or_else(|| invalid("packed shader tensor exceeds the word cast extent"))
     };
     let mut inputs = Vec::with_capacity(ports.len());
+    let mut derived = None;
+    let projected = if let Some(prelude) = &prelude {
+        // SAFETY: activation is an unbound FP32 runtime operand.
+        let activation = unsafe { builder.input(prelude.qkv.activation, None)? };
+        let qkv_weights = builder.word_input(prelude.qkv.weights)?;
+        let gate_weights = builder.word_input(prelude.rates.weights)?;
+        let qkv = append_projection(
+            &mut builder,
+            activation,
+            qkv_weights,
+            prelude.qkv.output,
+            prelude.qkv.partials,
+            prelude.qkv.source,
+        )?;
+        let rates = append_projection(
+            &mut builder,
+            activation,
+            gate_weights,
+            prelude.rates.output,
+            prelude.rates.partials,
+            prelude.rates.source,
+        )?;
+        Some((qkv, rates))
+    } else {
+        None
+    };
     let fanout_values = if let Some(fanout) = fanout {
         let inputs = fanout
             .inputs
             .iter()
-            .map(|&(name, shape)| {
+            .enumerate()
+            .map(|(index, &(name, shape))| {
+                if index == 0
+                    && let Some((qkv, _)) = projected
+                {
+                    return Ok((name, qkv));
+                }
                 // SAFETY: these are external FP32 operands with no attached constants.
                 unsafe { builder.input(shape, None) }.map(|value| (name, value))
             })
             .collect::<Result<Vec<_>>>()?;
+        if let (Some(prelude), Some((qkv, rates))) = (&prelude, projected) {
+            let past = inputs
+                .get(2)
+                .ok_or_else(|| invalid("projected convolution requires input history"))?
+                .1;
+            let gate =
+                builder.named_shader([(c"projected", qkv)], prelude.gate.0, prelude.gate.1)?;
+            let decay =
+                builder.named_shader([(c"projected", rates)], prelude.decay.0, prelude.decay.1)?;
+            let beta =
+                builder.named_shader([(c"projected", rates)], prelude.beta.0, prelude.beta.1)?;
+            let history = builder.named_shader(
+                [(c"projected", qkv), (c"past", past)],
+                prelude.history.0,
+                prelude.history.1,
+            )?;
+            derived = Some((gate, decay, beta, history));
+        }
         let outputs: Vec<_> = ports[..fanout.outputs]
             .iter()
             .map(|p| (p.name, p.shape))
@@ -825,7 +885,14 @@ pub(crate) fn fixed_shader_graph(
         Vec::new()
     };
     for (index, port) in ports.iter().enumerate() {
-        let input = if let Some(value) = fanout_values.get(index) {
+        let derived_rate = derived.and_then(|(_, decay, beta, _)| match port.name.to_bytes() {
+            b"decay" => Some(decay),
+            b"beta" => Some(beta),
+            _ => None,
+        });
+        let input = if let Some(value) = derived_rate {
+            value
+        } else if let Some(value) = fanout_values.get(index) {
             *value
         } else if let Some(format) = port.packed {
             let count = count(port.shape)?;
@@ -849,12 +916,12 @@ pub(crate) fn fixed_shader_graph(
         let result = results
             .first_mut()
             .ok_or_else(|| invalid("shader readout requires a primary output"))?;
-        // SAFETY: both additional FP32 operands are unbound runtime inputs.
-        let (scale, gate) = unsafe {
-            (
-                builder.input(readout.scale, None)?,
-                builder.input(readout.gate, None)?,
-            )
+        // SAFETY: additional FP32 operands have no attached constants.
+        let scale = unsafe { builder.input(readout.scale, None)? };
+        let gate = if let Some((gate, _, _, _)) = derived {
+            gate
+        } else {
+            unsafe { builder.input(readout.gate, None)? }
         };
         *result = builder.named_shader(
             [(c"readout", *result), (c"scale", scale), (c"gate", gate)],
@@ -895,6 +962,9 @@ pub(crate) fn fixed_shader_graph(
         if let Some(format) = port.packed {
             *result = pack(&mut builder, *result, format)?;
         }
+    }
+    if let Some((_, _, _, history)) = derived {
+        results.push(history);
     }
     builder.finish(&results)
 }

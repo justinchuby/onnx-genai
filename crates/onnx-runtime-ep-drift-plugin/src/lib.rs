@@ -1442,6 +1442,9 @@ impl ExecutionProvider for DriftProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        passes.push(Box::new(
+            onnx_runtime_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
+        ));
         if self.backend.name == "metal" {
             passes.push(Box::new(
                 onnx_runtime_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
@@ -1469,9 +1472,6 @@ impl ExecutionProvider for DriftProvider {
                 onnx_runtime_optimizer::transpose_matmul::TransposeMatMulFusion,
             ));
         }
-        passes.push(Box::new(
-            onnx_runtime_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
-        ));
         passes.push(Box::new(region::FuseRegions));
         passes
     }
