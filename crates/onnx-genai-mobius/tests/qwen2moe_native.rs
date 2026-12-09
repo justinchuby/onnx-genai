@@ -380,6 +380,146 @@ fn qwen2moe_original_fused_qkv_and_expert_banks_are_activation_views() {
 fn qwen2moe_original_bias_free_fused_projection_executes() {
     check(true, false, false, false);
 }
+
+#[test]
+fn legacy_public_sequential_constructors_and_exhaustive_matches_remain_valid() {
+    use onnx_genai_mobius::{
+        builder::Limits,
+        component::{LinearWeights, TensorBinding},
+        models::{
+            decoder::TaskOptions,
+            dense::{QkvWeights, RotaryLayout},
+            sequential_hybrid::{
+                AttentionDefinition, AttentionProjection, Definition, ExpertProjection,
+                FfnDefinition, HeadNormalization, LayerDefinition, MixerDefinition,
+                RoutedDefinition, SequentialHybrid,
+            },
+        },
+        nn::{Activation, Routing, SelectedNormalization},
+    };
+    let shapes: &[(&str, &[usize])] = &[
+        ("tokens", &[3, 2]),
+        ("norm", &[2]),
+        ("q", &[2, 2]),
+        ("k", &[2, 2]),
+        ("v", &[2, 2]),
+        ("out", &[2, 2]),
+        ("route", &[2, 2]),
+        ("gate_bank", &[2, 3, 2]),
+        ("up_bank", &[2, 3, 2]),
+        ("down_bank", &[2, 2, 3]),
+        ("shared_gate", &[4, 2]),
+        ("shared_up", &[4, 2]),
+        ("shared_down", &[2, 4]),
+        ("shared_selector", &[2]),
+    ];
+    let tensors = shapes
+        .iter()
+        .map(|&(name, shape)| {
+            (
+                name.to_owned(),
+                TensorBinding {
+                    name: name.into(),
+                    storage_dtype: DataType::Float32,
+                    storage_shape: shape.into(),
+                    logical_shape: shape.into(),
+                    packed_format: None,
+                },
+            )
+        })
+        .collect();
+    let affine = |name: &str| LinearWeights {
+        weight: name.into(),
+        bias: None,
+    };
+    let definition = Definition {
+        hidden: 2,
+        context: 8,
+        input_vocab: Some(3),
+        epsilon: 1e-5,
+        activation: Activation::Silu,
+        embedding: "tokens".into(),
+        output_norm: "norm".into(),
+        output: affine("tokens"),
+        layers: vec![LayerDefinition {
+            mixer_norm: "norm".into(),
+            ffn_norm: "norm".into(),
+            mixer: MixerDefinition::Attention(AttentionDefinition {
+                projection: AttentionProjection::Qkv(QkvWeights::Separate {
+                    query: affine("q"),
+                    key: affine("k"),
+                    value: affine("v"),
+                }),
+                head_norm: HeadNormalization::None,
+                output: affine("out"),
+                query_heads: 1,
+                kv_heads: 1,
+                head_width: 2,
+                rotary_width: 2,
+                rotary_base: 10000.,
+                rotary_scale: 1.,
+                rotary_layout: RotaryLayout::SplitHalves,
+            }),
+            ffn: FfnDefinition::RoutedShared {
+                routed: RoutedDefinition {
+                    router: affine("route"),
+                    gate_up: ExpertProjection::Separate {
+                        gate: "gate_bank".into(),
+                        up: "up_bank".into(),
+                    },
+                    down: "down_bank".into(),
+                    experts: 2,
+                    routing: Routing {
+                        selected: 1,
+                        normalization: SelectedNormalization::None,
+                        output_scale: 1.,
+                    },
+                },
+                shared_gate: affine("shared_gate"),
+                shared_up: affine("shared_up"),
+                shared_down: affine("shared_down"),
+                gate: "shared_selector".into(),
+            },
+            declared_ffn: Some(3),
+        }],
+        tensors,
+    };
+    let layer = &definition.layers[0];
+    let projection_kind = match &layer.mixer {
+        MixerDefinition::Attention(attention) => match &attention.projection {
+            AttentionProjection::Qkv(_) => "qkv",
+            AttentionProjection::HeadwiseGate { .. } => "headwise gate",
+        },
+        MixerDefinition::GatedDelta { .. } => "delta",
+    };
+    let ffn_kind = match &layer.ffn {
+        FfnDefinition::Dense(_) => "dense",
+        FfnDefinition::RoutedShared { .. } => "routed shared",
+    };
+    assert_eq!((projection_kind, ffn_kind), ("qkv", "routed shared"));
+    let model = SequentialHybrid::resolve(definition, 1, shapes.len(), 4096).unwrap();
+    let built = model
+        .build(
+            TaskOptions {
+                sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+                context_limit: None,
+            },
+            Limits {
+                max_nodes: 512,
+                max_inline_bytes: 4096,
+            },
+        )
+        .unwrap();
+    assert_eq!(built.source_bindings.len(), shapes.len());
+    assert!(
+        built
+            .graph
+            .initializers
+            .keys()
+            .any(|&id| { built.graph.value(id).name.as_deref() == Some("shared_selector") }),
+        "the legacy learned vector gate remains a graph input weight"
+    );
+}
 #[test]
 fn qwen2moe_zero_original_shared_vector_gate_is_half_not_undefined() {
     check(false, true, true, true);
