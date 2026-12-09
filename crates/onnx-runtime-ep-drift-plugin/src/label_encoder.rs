@@ -220,13 +220,9 @@ impl Kernel for LabelEncoder {
         }
         // SAFETY: the validated contiguous bindings span exactly the compiled port sizes.
         let code = unsafe {
-            (self.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[source.cast()], &[destination.cast()], &mut error)
         };
         if code != 0 {
             return Err(diagnostic("execute LabelEncoder", &error));

@@ -380,13 +380,9 @@ impl Kernel for LinearModel {
         let mut run = |destinations: &[*mut c_void]| -> Result<()> {
             // SAFETY: all validated, contiguous buffers cover their compiled ports.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [source.as_ptr().cast()].as_ptr(),
-                    destinations.as_ptr(),
-                    error_buffer.as_mut_ptr(),
-                    error_buffer.len(),
-                )
+                graph
+                    .handle
+                    .run(&[source.as_ptr().cast()], &destinations, &mut error_buffer)
             };
             if status == 0 {
                 Ok(())

@@ -123,13 +123,10 @@ impl Kernel for StableUnary {
         // SAFETY: output is validated and exclusively borrowed until synchronous completion.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), bytes.len(), |destination| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [source.as_ptr().cast()].as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status =
+                    graph
+                        .handle
+                        .run(&[source.as_ptr().cast()], &[destination.cast()], &mut error);
                 if status != 0 {
                     return Err(diagnostic("execute Expm1/Log1p", &error));
                 }

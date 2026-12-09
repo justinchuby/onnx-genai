@@ -208,7 +208,7 @@ impl Kernel for PackedMatMul {
     }
 
     fn mapped_input_slots(&self) -> &[usize] {
-        if self.backend.run_mapped.is_some() {
+        if self.backend.supports_mapped_run() {
             &[1]
         } else {
             &[]
@@ -269,7 +269,8 @@ impl Kernel for PackedMatMul {
             .lock()
             .map_err(|_| invalid("shader cache poisoned; recreate the session"))?;
         let mapping = packed.mapped_source();
-        let fill = self.immutable_weights && mapping.is_none() && self.backend.run_filled.is_some();
+        let fill =
+            self.immutable_weights && mapping.is_none() && self.backend.supports_filled_run();
         let standard_tile = WEIGHT_TILE_BYTES / row_bytes;
         let resident_decode = fill
             && rows == 1
@@ -368,7 +369,7 @@ impl Kernel for PackedMatMul {
                     // Each resident tile owns its graph and stable weight port.
                     if fill
                         && (columns == n || keep_decode_tiles)
-                        && let Some(run_filled) = graph.backend.run_filled
+                        && graph.backend.supports_filled_run()
                     {
                         let mut fill = FillWeights {
                             banks: std::slice::from_ref(&weights),
@@ -378,15 +379,13 @@ impl Kernel for PackedMatMul {
                         // through the synchronous run and the port is never rebound
                         // by another launch while holding this cache lock.
                         let status = unsafe {
-                            run_filled(
-                                graph.handle.as_ptr(),
-                                [activation.as_ptr().cast(), std::ptr::null()].as_ptr(),
-                                outputs.as_ptr(),
+                            graph.handle.run_filled(
+                                &[activation.as_ptr().cast(), std::ptr::null()],
+                                &outputs,
                                 1,
                                 Some(fill_weights),
                                 (&mut fill as *mut FillWeights<'_>).cast(),
-                                error.as_mut_ptr(),
-                                error.len(),
+                                &mut error,
                             )
                         };
                         match status {
@@ -400,30 +399,23 @@ impl Kernel for PackedMatMul {
                     // SAFETY: the two source tiles and destination have compiled extents.
                     // The optional immutable mapping lives through synchronous Run.
                     let status = unsafe {
-                        match (graph.backend.run_mapped, mapping) {
-                            (Some(run_mapped), Some(backing))
-                                if weights.as_ptr().cast() == pointers[1] =>
+                        match mapping {
+                            Some(backing)
+                                if graph.backend.supports_mapped_run()
+                                    && weights.as_ptr().cast() == pointers[1] =>
                             {
-                                run_mapped(
-                                    graph.handle.as_ptr(),
-                                    pointers.as_ptr(),
-                                    outputs.as_ptr(),
+                                graph.handle.run_mapped(
+                                    &pointers,
+                                    &outputs,
                                     &super::InputMapping {
                                         input_index: 1,
                                         base: backing.as_ptr().cast(),
                                         bytes: backing.len(),
                                     },
-                                    error.as_mut_ptr(),
-                                    error.len(),
+                                    &mut error,
                                 )
                             }
-                            _ => (graph.backend.run)(
-                                graph.handle.as_ptr(),
-                                pointers.as_ptr(),
-                                outputs.as_ptr(),
-                                error.as_mut_ptr(),
-                                error.len(),
-                            ),
+                            _ => graph.handle.run(&pointers, &outputs, &mut error),
                         }
                     };
                     if status == 0 {
@@ -1275,7 +1267,7 @@ MAIN_FUNCTION($0) {{
                     let graph = &tile.graph;
                     let mut error = [0; 1024];
                     let mut sources = [activation.as_ptr().cast(), std::ptr::null()];
-                    if let Some(run_filled) = graph.backend.run_filled {
+                    if graph.backend.supports_filled_run() {
                         let mut transient = None;
                         let mut fill = FillWeights {
                             banks: &weights,
@@ -1287,15 +1279,13 @@ MAIN_FUNCTION($0) {{
                         };
                         // SAFETY: buffers and the callback context remain valid through the synchronous run.
                         let status = unsafe {
-                            run_filled(
-                                graph.handle.as_ptr(),
-                                sources.as_ptr(),
-                                destinations.as_ptr(),
+                            graph.handle.run_filled(
+                                &sources,
+                                destinations,
                                 1,
                                 Some(fill_weights),
                                 (&mut fill as *mut FillWeights<'_>).cast(),
-                                error.as_mut_ptr(),
-                                error.len(),
+                                &mut error,
                             )
                         };
                         match status {
@@ -1321,15 +1311,7 @@ MAIN_FUNCTION($0) {{
                     });
                     sources[1] = bank.as_ptr().cast();
                     // SAFETY: input and output pointers match the compiled ports and remain live.
-                    let status = unsafe {
-                        (graph.backend.run)(
-                            graph.handle.as_ptr(),
-                            sources.as_ptr(),
-                            destinations.as_ptr(),
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
-                    };
+                    let status = unsafe { graph.handle.run(&sources, destinations, &mut error) };
                     if status == 0 {
                         Ok(())
                     } else {

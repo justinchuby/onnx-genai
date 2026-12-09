@@ -200,12 +200,10 @@ impl Kernel for CompressKernel {
         };
         // SAFETY: the live, dense buffers match their compiled word counts.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), selected.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                message.as_mut_ptr(),
-                message.len(),
+            graph.handle.run(
+                &[source.cast(), selected.as_ptr().cast()],
+                &[destination.cast()],
+                &mut message,
             )
         };
         if status != 0 {

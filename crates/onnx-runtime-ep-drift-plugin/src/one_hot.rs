@@ -199,12 +199,10 @@ impl Kernel for OneHotKernel {
         };
         // SAFETY: selection, raw values, and the output match the compiled dense ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [selection.as_ptr().cast(), raw_values.as_ptr().cast()].as_ptr(),
-                [pointer].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[selection.as_ptr().cast(), raw_values.as_ptr().cast()],
+                &[pointer],
+                &mut error,
             )
         };
         if status != 0 {

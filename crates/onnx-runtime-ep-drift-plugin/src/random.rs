@@ -122,13 +122,9 @@ impl Kernel for RandomKernel {
         // SAFETY: the state is exactly four INT32 words, and the output has
         // the validated element count for the compiled graph.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [state.as_ptr().cast()].as_ptr(),
-                [pointer.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[state.as_ptr().cast()], &[pointer.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute random generator", &error));

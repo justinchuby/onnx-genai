@@ -169,13 +169,9 @@ impl Kernel for OneHotEncoder {
             .ok_or_else(|| failure("compiled GPU graph is missing"))?;
         // SAFETY: validated dense host bindings span exactly the compiled port sizes.
         let code = unsafe {
-            (self.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[source.cast()], &[destination.cast()], &mut error)
         };
         if code != 0 {
             return Err(diagnostic("execute OneHotEncoder", &error));

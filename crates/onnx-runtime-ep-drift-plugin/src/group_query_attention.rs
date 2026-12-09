@@ -319,15 +319,7 @@ impl Kernel for GroupQueryKernel {
         }
         let (_, graph) = compiled.as_ref().ok_or_else(invalid)?;
         // SAFETY: all dense buffers match the validated compiled ports for this capacity.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                destinations.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&sources, &destinations, &mut error) };
         if status != 0 {
             return Err(diagnostic("execute GroupQueryAttention", &error));
         }

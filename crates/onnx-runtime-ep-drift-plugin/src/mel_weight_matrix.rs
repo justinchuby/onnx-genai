@@ -199,13 +199,9 @@ MAIN_FUNCTION($0) {
         };
         // SAFETY: the edge table and output cover the two compiled ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [edges.as_ptr().cast()].as_ptr(),
-                [pointer.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[edges.as_ptr().cast()], &[pointer.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute MelWeightMatrix", &error));

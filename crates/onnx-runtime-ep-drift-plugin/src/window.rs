@@ -151,12 +151,10 @@ impl Kernel for WindowKernel {
         };
         // SAFETY: the scalar parameter and output cover the compiled ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [std::ptr::from_ref(&parameter).cast()].as_ptr(),
-                [pointer.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[std::ptr::from_ref(&parameter).cast()],
+                &[pointer.cast()],
+                &mut error,
             )
         };
         if status != 0 {

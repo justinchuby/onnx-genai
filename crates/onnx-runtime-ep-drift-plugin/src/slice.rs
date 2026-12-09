@@ -172,7 +172,6 @@ impl Kernel for SliceKernel {
                 handle,
                 output_shapes: vec![Some(output_shape)],
                 input_shapes: vec![self.input_shape.clone()],
-                backend: Arc::clone(&self.backend),
             },
         ));
         kernel.execute(&inputs[..1], outputs)

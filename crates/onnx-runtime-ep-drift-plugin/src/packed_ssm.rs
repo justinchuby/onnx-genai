@@ -432,15 +432,7 @@ impl Kernel for PackedSsm {
             &mut Vec::with_capacity(destinations.len()),
             &mut |targets| {
                 // SAFETY: the ABI bindings are exact and live until the synchronous call completes.
-                let status = unsafe {
-                    (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        source_ptrs.as_ptr(),
-                        targets.as_ptr(),
-                        diagnostics.as_mut_ptr(),
-                        diagnostics.len(),
-                    )
-                };
+                let status = unsafe { graph.handle.run(&source_ptrs, &targets, &mut diagnostics) };
                 if status == 0 {
                     Ok(())
                 } else {

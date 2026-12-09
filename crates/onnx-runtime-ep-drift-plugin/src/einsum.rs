@@ -471,13 +471,9 @@ impl Kernel for EinsumKernel {
         };
         // SAFETY: the live contiguous views and optional fill word match the synchronous graph ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&sources, &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Einsum", &error));

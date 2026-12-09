@@ -636,13 +636,7 @@ impl Kernel for Normalization {
                         .chain(stats)
                         .chain(packed_stat.map(|pointer| pointer.cast()))
                         .collect();
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        source.as_ptr(),
-                        outputs.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    );
+                    let status = graph.handle.run(&source, &outputs, &mut error);
                     if status != 0 {
                         return Err(diagnostic(self.spec.op(), &error));
                     }

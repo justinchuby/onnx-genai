@@ -1,7 +1,4 @@
-use std::{
-    ptr,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
@@ -391,13 +388,9 @@ impl Kernel for QuantizedConvKernel {
         let (_, graph) = graph.as_ref().ok_or_else(invalid)?;
         // SAFETY: all validated host buffers match the open graph's input and output ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                ptr::from_ref(&destination),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&sources, std::slice::from_ref(&destination), &mut error)
         };
         if status != 0 {
             return Err(diagnostic(name, &error));

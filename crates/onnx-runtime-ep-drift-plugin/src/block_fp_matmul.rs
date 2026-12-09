@@ -183,13 +183,7 @@ impl Kernel for BlockFp8MatMul {
         // uses the exact rounded word extents and completes synchronously.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), bytes, |destination| {
-                let code = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    inputs.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let code = graph.handle.run(&inputs, &[destination.cast()], &mut error);
                 if code != 0 {
                     return Err(diagnostic("execute MatMulBlockQuantizedFp8Weight", &error));
                 }

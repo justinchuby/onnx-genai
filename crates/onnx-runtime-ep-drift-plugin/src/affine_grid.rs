@@ -187,13 +187,9 @@ impl Kernel for GridKernel {
         };
         // SAFETY: both pointers span the compiled float ports for the synchronous call.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [theta_ptr.cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[theta_ptr.cast()], &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute AffineGrid", &error));

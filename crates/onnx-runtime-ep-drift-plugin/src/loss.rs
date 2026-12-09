@@ -214,14 +214,19 @@ impl Kernel for LossKernel {
                     .1
             }
         };
+        let input_count = if has_scores {
+            2 + usize::from(weight.is_some())
+        } else {
+            1
+        };
+        let destinations = [loss_ptr.cast(), log_prob_ptr.cast()];
+        let output_count = 1 + usize::from(log_prob);
         // SAFETY: each live source and destination has a checked extent for its compiled port.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [loss_ptr.cast(), log_prob_ptr.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &sources[..input_count],
+                &destinations[..output_count],
+                &mut error,
             )
         };
         if status != 0 {

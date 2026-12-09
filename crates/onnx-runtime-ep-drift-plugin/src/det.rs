@@ -131,13 +131,9 @@ impl Kernel for DetKernel {
         let run = |source: *const u32, destination: *mut u32| {
             // SAFETY: the packed buffers match the compiled ports for the synchronous call.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [source.cast()].as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run(&[source.cast()], &[destination.cast()], &mut error)
             };
             if status != 0 {
                 return Err(diagnostic("execute Det", &error));

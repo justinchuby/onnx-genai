@@ -114,27 +114,23 @@ struct DriftNode {
     right: u32,
 }
 
-use mldrift_sys::v4::{
-    NxrtDriftExecutable, NxrtDriftInputMapping as InputMapping, NxrtDriftRunHostFilled,
-    NxrtDriftRunHostMapped,
-};
+use mldrift_sys::v4::NxrtDriftInputMapping as InputMapping;
 
 struct Backend {
     primitive_api: drift::Api,
     name: String,
     builder_api: region::builder::Api,
-    run: unsafe extern "C" fn(
-        *mut NxrtDriftExecutable,
-        *const *const c_void,
-        *const *mut c_void,
-        *mut c_char,
-        usize,
-    ) -> i32,
-    run_mapped: NxrtDriftRunHostMapped,
-    run_filled: NxrtDriftRunHostFilled,
 }
 
 impl Backend {
+    fn supports_mapped_run(&self) -> bool {
+        self.primitive_api.table().run_host_mapped.is_some()
+    }
+
+    fn supports_filled_run(&self) -> bool {
+        self.primitive_api.table().run_host_filled.is_some()
+    }
+
     fn load(path: &Path) -> Result<Self> {
         // SAFETY: a plugin library explicitly supplied by the caller must honor
         // the ABI in mldrift.h. The owned library outlives every symbol.
@@ -162,9 +158,7 @@ impl Backend {
                 return Err(missing("a backend name"));
             }
             let name = CStr::from_ptr(name).to_string_lossy().into_owned();
-            let run = table.run_host.ok_or_else(|| missing("run_host"))?;
-            let run_mapped = table.run_host_mapped;
-            let run_filled = table.run_host_filled;
+            table.run_host.ok_or_else(|| missing("run_host"))?;
             let builder_api =
                 region::builder::Api::new(primitive_api.clone(), &name).map_err(|error| {
                     EpError::EpLoadFailed {
@@ -176,9 +170,6 @@ impl Backend {
                 primitive_api,
                 name,
                 builder_api,
-                run,
-                run_mapped,
-                run_filled,
             })
         }
     }
@@ -860,7 +851,6 @@ fn compile_matmul(backend: &Arc<Backend>, shapes: &[Vec<usize>]) -> Result<Drift
         handle,
         output_shapes: vec![Some(shape.output)],
         input_shapes: shapes.to_vec(),
-        backend: Arc::clone(backend),
     })
 }
 
@@ -2580,7 +2570,6 @@ impl ExecutionProvider for DriftProvider {
                 handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
-                backend: Arc::clone(&self.backend),
             }));
         }
         if let Some(transpose) = transpose::FlatTranspose::parse(node, opset, shapes) {
@@ -2612,7 +2601,6 @@ impl ExecutionProvider for DriftProvider {
                 handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
-                backend: Arc::clone(&self.backend),
             }));
         }
         let Lowering::Elementwise { code, inputs } = lowering else {
@@ -2646,7 +2634,6 @@ impl ExecutionProvider for DriftProvider {
                 handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
-                backend: Arc::clone(&self.backend),
             }));
         }
         let shape = drift_shape(shapes).ok_or_else(|| {
@@ -2661,7 +2648,6 @@ impl ExecutionProvider for DriftProvider {
             handle,
             output_shapes: vec![Some(shapes[0].clone())],
             input_shapes: shapes.to_vec(),
-            backend: Arc::clone(&self.backend),
         }))
     }
 
@@ -2815,12 +2801,10 @@ impl Kernel for FillKernel {
         };
         // SAFETY: the fill scalar and the validated output view remain live throughout the call.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [std::ptr::from_ref(&self.value).cast::<c_void>()].as_ptr(),
-                [destination.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[std::ptr::from_ref(&self.value).cast::<c_void>()],
+                &[destination.cast::<c_void>()],
+                &mut error,
             )
         };
         if status != 0 {
@@ -3014,15 +2998,7 @@ impl Kernel for SelectKernel {
         };
         let mut error = [0; 1024];
         // SAFETY: all storage covers the compiled shapes and remains alive for this call.
-        let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                source.as_ptr(),
-                [destination].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { self.graph.handle.run(&source, &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic("execute comparison or selection", &error));
         }
@@ -3184,7 +3160,6 @@ impl Kernel for RepeatKernel {
             handle,
             output_shapes: vec![Some(output_shape)],
             input_shapes: vec![self.input_shape.clone()],
-            backend: Arc::clone(&self.backend),
         });
         kernel.execute(&inputs[..1], outputs)
     }
@@ -3326,16 +3301,13 @@ impl TriluKernel {
         let mut error = [0; 1024];
         // SAFETY: the caller supplies live word-aligned buffers covering the graph's ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [
+            graph.handle.run(
+                &[
                     source.cast::<c_void>(),
                     (&raw const diagonal).cast::<c_void>(),
-                ]
-                .as_ptr(),
-                [destination.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+                ],
+                &[destination.cast::<c_void>()],
+                &mut error,
             )
         };
         if status != 0 {
@@ -3737,12 +3709,10 @@ impl Kernel for NumericCastKernel {
         // SAFETY: the output is writable, disjoint and lives through the synchronous run.
         unsafe {
             word_buffer::with_word_buffers(source, output_ptr, output_bytes, |src, dst| {
-                let status = (self.graph.backend.run)(
-                    self.graph.handle.as_ptr(),
-                    [src.cast::<c_void>()].as_ptr(),
-                    [dst.cast::<c_void>()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
+                let status = self.graph.handle.run(
+                    &[src.cast::<c_void>()],
+                    &[dst.cast::<c_void>()],
+                    &mut error,
                 );
                 if status != 0 {
                     return Err(diagnostic("execute Cast", &error));
@@ -3836,13 +3806,9 @@ impl Kernel for CastF32Kernel {
         // SAFETY: each little-endian INT64 provides two 32-bit words in the input.
         // Both views span all compiled elements and outlive the synchronous call.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                [source].as_ptr(),
-                [destination.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            self.graph
+                .handle
+                .run(&[source], &[destination.cast::<c_void>()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Cast", &error));
@@ -4145,12 +4111,10 @@ impl Kernel for WordLayoutKernel {
         // SAFETY: these layouts preserve the number and physical order of all
         // words. The backend copies exactly the compiled number of words.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast::<c_void>()].as_ptr(),
-                [destination.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[source.cast::<c_void>()],
+                &[destination.cast::<c_void>()],
+                &mut error,
             )
         };
         if status != 0 {
@@ -4164,11 +4128,10 @@ struct DriftKernel {
     handle: drift::HostExecutable,
     output_shapes: Vec<Option<Vec<usize>>>,
     input_shapes: Vec<Vec<usize>>,
-    backend: Arc<Backend>,
 }
 
 // SAFETY: the backend contract serializes concurrent runs on the handle and
-// all calls complete before returning. The owned backend outlives the handle.
+// all calls complete before returning. The executable retains its backend library.
 unsafe impl Send for DriftKernel {}
 // SAFETY: identical to Send, with no Rust mutable state behind shared references.
 unsafe impl Sync for DriftKernel {}
@@ -4360,12 +4323,10 @@ impl Kernel for GatherNdKernel {
         };
         // SAFETY: source, resolved row indices and output span the compiled dense matrices.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), rows.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[source.cast(), rows.as_ptr().cast()],
+                &[destination.cast()],
+                &mut error,
             )
         };
         if status != 0 {
@@ -4528,13 +4489,9 @@ impl Kernel for GatherKernel {
         };
         // SAFETY: the live inputs and output match the graph's compiled signature.
         let status = unsafe {
-            (self.backend.run)(
-                graph.handle.as_ptr(),
-                inputs.as_ptr(),
-                [output.cast::<c_void>()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&inputs, &[output.cast::<c_void>()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Gather", &error));
@@ -4607,15 +4564,7 @@ impl Kernel for DriftKernel {
         let mut error = [0; 1024];
         // SAFETY: the checked live contiguous views cover the compiled shape;
         // the backend neither retains these pointers nor writes to the inputs.
-        let status = unsafe {
-            (self.backend.run)(
-                self.handle.as_ptr(),
-                source.as_ptr(),
-                destination.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { self.handle.run(&source, &destination, &mut error) };
         if status != 0 {
             return Err(diagnostic("execute", &error));
         }
@@ -4753,7 +4702,7 @@ mod tests {
 
         let path = PathBuf::from(std::env::var_os(BACKEND_PATH).expect("select the Metal backend"));
         let backend = Arc::new(Backend::load(&path).unwrap());
-        let mapped = backend.run_mapped.expect("backend supports mapped inputs");
+        assert!(backend.supports_mapped_run());
         let words = 16_384;
         let bytes = words * size_of::<u32>();
         let mut error = [0; 1024];
@@ -4786,14 +4735,9 @@ mod tests {
             let destination = [output.as_mut_ptr().cast()];
             // SAFETY: the live file map and output cover the complete compiled port.
             let status = unsafe {
-                mapped(
-                    graph.handle.as_ptr(),
-                    input.as_ptr(),
-                    destination.as_ptr(),
-                    &mapping,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run_mapped(&input, &destination, &mapping, &mut error)
             };
             assert_eq!(status, 0, "{}", diagnostic("bind mapped input", &error));
             assert!(
@@ -4806,13 +4750,9 @@ mod tests {
             // SAFETY: these ordinary buffers cover the compiled ports. The
             // previously borrowed file range has already been unmapped.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [ordinary.as_ptr().cast()].as_ptr(),
-                    destination.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run(&[ordinary.as_ptr().cast()], &destination, &mut error)
             };
             assert_eq!(status, 0, "{}", diagnostic("rebind ordinary input", &error));
             assert_eq!(output, ordinary);

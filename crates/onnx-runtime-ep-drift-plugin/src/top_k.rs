@@ -232,12 +232,10 @@ impl Kernel for TopKKernel {
                 values.data_ptr_mut::<u8>(),
                 values.byte_size(),
                 |src, dst| {
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        [src.cast()].as_ptr(),
-                        [dst.cast(), wire_indices.as_mut_ptr().cast()].as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
+                    let status = graph.handle.run(
+                        &[src.cast()],
+                        &[dst.cast(), wire_indices.as_mut_ptr().cast()],
+                        &mut error,
                     );
                     if status == 0 {
                         Ok(())

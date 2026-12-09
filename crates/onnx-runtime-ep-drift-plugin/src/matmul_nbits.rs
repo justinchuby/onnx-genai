@@ -292,13 +292,9 @@ impl Kernel for NBitsKernel {
         let mut error = [0; 1024];
         // SAFETY: the input pointers and the unique output cover all compiled port shapes.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                source.as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            self.graph
+                .handle
+                .run(&source, &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute MatMulNBits", &error));

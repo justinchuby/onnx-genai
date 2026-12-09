@@ -420,15 +420,7 @@ impl Kernel for MultiHeadAttentionKernel {
         }
         let mut error = [0; 1024];
         // SAFETY: the validated dense buffers match the compiled graph ports and stay live.
-        let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                sources.as_ptr(),
-                destinations.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { self.graph.handle.run(&sources, &destinations, &mut error) };
         if status != 0 {
             return Err(diagnostic("run MultiHeadAttention", &error));
         }

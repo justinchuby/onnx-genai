@@ -188,12 +188,10 @@ impl Kernel for ReverseKernel {
         };
         // SAFETY: each pointer covers its compiled tensor and the bindings live through the synchronous call.
         let status = unsafe {
-            (device.backend.run)(
-                device.handle.as_ptr(),
-                [input_ptr, lengths.as_ptr().cast()].as_ptr(),
-                [output_ptr].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            device.handle.run(
+                &[input_ptr, lengths.as_ptr().cast()],
+                &[output_ptr],
+                &mut error,
             )
         };
         if status != 0 {

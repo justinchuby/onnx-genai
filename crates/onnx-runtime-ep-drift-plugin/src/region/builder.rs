@@ -106,6 +106,7 @@ pub(crate) struct Builder<'a> {
     handle: NonNull<ffi::NxrtDriftBuilder>,
     release: unsafe extern "C" fn(Handle),
     _device: drift::Device,
+    input_count: usize,
 }
 
 impl Drop for Builder<'_> {
@@ -132,6 +133,7 @@ impl<'a> Builder<'a> {
             handle,
             release,
             _device: device,
+            input_count: 0,
         })
     }
 
@@ -225,7 +227,7 @@ impl<'a> Builder<'a> {
 
     fn runtime_input(&mut self, descriptor: ffi::NxrtDriftTensorDesc) -> Result<Value> {
         let input = entry(self.api.table().input, "input")?;
-        self.typed_value(
+        let value = self.typed_value(
             "bind region input",
             descriptor.bhwc,
             descriptor.scalar,
@@ -233,7 +235,9 @@ impl<'a> Builder<'a> {
                 // SAFETY: the descriptor and result remain live through the call.
                 unsafe { input(builder, &descriptor, out, error) }
             },
-        )
+        )?;
+        self.input_count += 1;
+        Ok(value)
     }
 
     pub(crate) fn float_input(&mut self, shape: Shape) -> Result<Value> {
@@ -836,7 +840,9 @@ impl<'a> Builder<'a> {
         let ids: Vec<_> = outputs.iter().map(|value| value.id).collect();
         // SAFETY: the API created this live builder and all IDs above were
         // checked against its descriptors.
-        unsafe { drift::HostExecutable::compile(&self.api.primitive, self.handle, &ids) }
+        unsafe {
+            drift::HostExecutable::compile(&self.api.primitive, self.handle, self.input_count, &ids)
+        }
     }
 }
 
@@ -2228,15 +2234,7 @@ MAIN_FUNCTION($0) {
         let mut error = [0; 1024];
         // SAFETY: both input and output arrays match the graph's flat ports
         // and remain live until the synchronous run returns.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                inputs.as_ptr(),
-                outputs.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&inputs, &outputs, &mut error) };
         assert_eq!(
             status,
             0,
@@ -2564,6 +2562,17 @@ MAIN_FUNCTION($0) {
         RELEASED_EXECUTABLES.with(|count| assert_eq!(count.get(), 0));
         drop(graph);
         RELEASED_EXECUTABLES.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    #[test]
+    fn host_dispatch_rejects_missing_ports_before_calling_native() {
+        let api = mock_api();
+        let graph = copy_words(&api, 4).unwrap();
+        let mut detail = [0; 128];
+        // SAFETY: there are no buffers and mismatched counts prevent dispatch.
+        let status = unsafe { graph.run(&[], &[], &mut detail) };
+        assert_eq!(status, ffi::NXRT_DRIFT_FFI_INVALID_ARGUMENT as i32);
+        assert!(crate::native_detail(&detail).contains("expects 1 inputs and 1 outputs"));
     }
 
     fn mock_api() -> Api {

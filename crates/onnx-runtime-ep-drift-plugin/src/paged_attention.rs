@@ -805,15 +805,7 @@ impl Kernel for PagedAttention {
             sources.push(schedule.positions.as_ptr().cast());
         }
         // SAFETY: every source and private destination spans its compiled port.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                native_outputs.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&sources, &native_outputs, &mut error) };
         if status != 0 {
             return Err(diagnostic("execute PagedAttention cache stage", &error));
         }

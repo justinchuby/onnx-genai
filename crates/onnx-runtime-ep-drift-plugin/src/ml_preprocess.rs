@@ -426,13 +426,9 @@ impl Kernel for PreprocessKernel {
         let run = |source: *const u32, destination: *mut u32| {
             // SAFETY: buffers match the compiled ports and remain live through synchronous dispatch.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [source.cast()].as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run(&[source.cast()], &[destination.cast()], &mut error)
             };
             if status != 0 {
                 Err(diagnostic(&format!("execute {}", self.op), &error))

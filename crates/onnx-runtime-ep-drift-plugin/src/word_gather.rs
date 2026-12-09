@@ -107,12 +107,10 @@ impl WordGather {
         let run = |source: *const u32, destination: *mut u32| {
             // SAFETY: buffers span the compiled ports and stay live through synchronous completion.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [source.cast(), lookup.as_ptr().cast()].as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
+                graph.handle.run(
+                    &[source.cast(), lookup.as_ptr().cast()],
+                    &[destination.cast()],
+                    &mut error,
                 )
             };
             if status != 0 {

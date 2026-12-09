@@ -270,12 +270,10 @@ impl Kernel for SamplingKernel {
         let state = state_words(key, start);
         // SAFETY: the runtime word block and dense tensor buffers match the graph ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [state.as_ptr().cast(), source.cast()].as_ptr(),
-                [target.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[state.as_ptr().cast(), source.cast()],
+                &[target.cast()],
+                &mut error,
             )
         };
         if status != 0 {

@@ -300,13 +300,9 @@ impl Kernel for Elementary {
         // SAFETY: each buffer covers the corresponding port, and execution completes synchronously.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), output_bytes, |destination| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    pointers.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status = graph
+                    .handle
+                    .run(&pointers, &[destination.cast()], &mut error);
                 if status != 0 {
                     return Err(diagnostic(self.spec.name, &error));
                 }

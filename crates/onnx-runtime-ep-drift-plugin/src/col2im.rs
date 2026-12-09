@@ -274,12 +274,10 @@ impl Kernel for Col2ImKernel {
         };
         // SAFETY: all pointers span the compiled ports for the synchronous call.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), metadata.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[source.cast(), metadata.as_ptr().cast()],
+                &[destination.cast()],
+                &mut error,
             )
         };
         if status != 0 {

@@ -386,16 +386,14 @@ impl Kernel for FusedMatMul {
             WordInput::new(bytes)
         });
         let sources = words.each_ref().map(|input| input.as_ptr().cast());
+        // An empty contraction compiles a single dummy input for its fill shader.
+        let input_count = if a.byte_size() == 0 { 1 } else { 2 };
         // SAFETY: the dense output is exclusively borrowed for the synchronous backend call.
         unsafe {
             with_word_output(y.data_ptr_mut::<u8>(), y.byte_size(), |destination| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    sources.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status = graph
+                    .handle
+                    .run(&sources[..input_count], &[destination.cast()], &mut error);
                 if status != 0 {
                     return Err(diagnostic("execute FusedMatMul", &error));
                 }

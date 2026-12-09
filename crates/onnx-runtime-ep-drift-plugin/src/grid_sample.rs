@@ -6,7 +6,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
 use super::{
-    Backend, DriftKernel, diagnostic,
+    Backend, DriftKernel,
     region::builder::{Builder, word_grid},
 };
 
@@ -199,7 +199,6 @@ impl Kernel for GridSampleKernel {
                     handle,
                     input_shapes: vec![input.shape.to_vec(), grid.shape.to_vec()],
                     output_shapes: vec![Some(expected)],
-                    backend: Arc::clone(&self.backend),
                 })
             }
         };

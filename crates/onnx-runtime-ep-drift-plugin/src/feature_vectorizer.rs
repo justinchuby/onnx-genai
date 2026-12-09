@@ -222,13 +222,7 @@ impl Kernel for Vectorizer {
         // SAFETY: validated output storage remains live and disjoint through synchronous dispatch.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), output.byte_size(), |dst| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    pointers.as_ptr(),
-                    [dst.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status = graph.handle.run(&pointers, &[dst.cast()], &mut error);
                 if status != 0 {
                     Err(diagnostic("execute FeatureVectorizer", &error))
                 } else {
