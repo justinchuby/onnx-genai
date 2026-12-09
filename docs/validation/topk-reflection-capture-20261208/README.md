@@ -89,7 +89,9 @@ its regression changes; no public executable certificate attribute is added.
 Extract into a fresh directory outside the nxrt workspace. Supply the resource
 SDK in `nxrt-sdk.tar.gz`, matching patched MLX/MLX-C prefixes and ORT headers
 whose fingerprints are recorded in `manifest.json`. Set `MLX_PREFIX`,
-`MLXC_PREFIX`, `ORT_INCLUDE_DIR` and `NXRT_RESOURCE_INCLUDE_DIR`, and build with:
+`MLXC_PREFIX`, `ORT_INCLUDE_DIR` and `NXRT_RESOURCE_INCLUDE_DIR`.
+The last variable is consumed by the external MLX plugin's build script; this
+nxrt workspace does not consume it. Build that external plugin with:
 
 ```sh
 cargo +1.100.1 build --release --offline --manifest-path /path/to/source/rust/Cargo.toml \

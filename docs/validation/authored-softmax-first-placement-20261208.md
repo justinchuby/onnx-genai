@@ -48,7 +48,7 @@ Hardware: Apple M1 Max, 32 GiB, macOS 27.0.1. Explicit MLX plugin:
 `/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib`.
 SHA256: `db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a`.
 Real plugin cases select provider/device `mlx` through
-`NXRT_HYBRID_MOE_TEST_*`. No CUDA hardware was tested.
+`NXRT_HYBRID_MOE_TEST_PLUGIN`, `NXRT_HYBRID_MOE_TEST_PROVIDER` and `NXRT_HYBRID_MOE_TEST_DEVICE`. No CUDA hardware was tested.
 
 These tests establish correctness, preparation and actual target execution.
 Expansion changes ordinary intermediate liveness and the timing of errors

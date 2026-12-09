@@ -463,6 +463,10 @@ mod factory_release_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "requires the OS dynamic loader; native unit tests cover release ordering"
+    )]
     fn failed_ep_creation_releases_factory_and_live_ep_precedes_factory_release() {
         for live_ep in [false, true] {
             // SAFETY: all vtable pointer fields are Option function pointers;

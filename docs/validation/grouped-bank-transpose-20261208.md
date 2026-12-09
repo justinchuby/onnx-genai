@@ -34,7 +34,7 @@ Hardware: Apple M1 Max, 32 GiB, macOS 27.0.1. MLX plugin:
 `/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib`,
 SHA256 `db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a`.
 Cache hardware runs select provider/device `mlx` through the explicit
-`NXRT_HYBRID_MOE_TEST_*` configuration. No CUDA device was tested.
+`NXRT_HYBRID_MOE_TEST_PLUGIN`, `NXRT_HYBRID_MOE_TEST_PROVIDER` and `NXRT_HYBRID_MOE_TEST_DEVICE` configuration. No CUDA device was tested.
 
 These are correctness, automatic preparation, ownership and actual target-call
 checks. No latency, GPU RSS, persistent payload residency, selective paging or
