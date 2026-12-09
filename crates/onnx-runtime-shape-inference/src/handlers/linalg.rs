@@ -125,7 +125,7 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         op: ctx.node.op_type.clone(),
         detail: detail.into(),
     };
-    let (depth, widths) =
+    let (depth, banks) =
         onnx_runtime_ir::packed_matmul::parallel_metadata(ctx.node).map_err(invalid)?;
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
@@ -141,12 +141,14 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         return Err(invalid("activation must be FP32 with the declared depth"));
     }
     let axis = shape.len() - 1;
-    for (index, width) in widths.into_iter().enumerate() {
+    for (index, (width, dtype)) in banks.into_iter().enumerate() {
         if ctx
             .input_dtype(index + 1)
-            .is_some_and(|dtype| dtype != DataType::Uint8)
+            .is_some_and(|actual| actual != dtype)
         {
-            return Err(invalid("packed weight banks must be UINT8"));
+            return Err(invalid(
+                "packed weight dtype differs from the declared bank",
+            ));
         }
         shape[axis] = DimExpr::constant(width as i64);
         ctx.set_output(index, DataType::Float32, shape.clone());

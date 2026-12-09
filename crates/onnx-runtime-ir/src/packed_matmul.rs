@@ -9,7 +9,7 @@ pub const HALF_OP: &str = "TransposedHalfMatMul";
 pub const PARALLEL_OP: &str = "ParallelPackedMatMul";
 
 /// Depth and output widths for projections sharing one activation.
-pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<usize>), &'static str> {
+pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<(usize, DataType)>), &'static str> {
     let positive = |value: i64| usize::try_from(value).ok().filter(|&value| value != 0);
     let depth = node
         .attr("depth")
@@ -36,7 +36,27 @@ pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<usize>), &'static st
             "parallel projection requires one activation, a bank per output, and at least two outputs",
         );
     }
-    Ok((depth, widths))
+    let dtypes = node
+        .attr("weight_dtypes")
+        .and_then(Attribute::as_ints)
+        .ok_or("parallel projection requires one weight dtype per bank")?;
+    if dtypes.len() != widths.len() {
+        return Err("parallel projection weight dtype count differs from its bank count");
+    }
+    let banks = widths
+        .into_iter()
+        .zip(dtypes)
+        .map(|(width, &dtype)| {
+            let dtype = match dtype {
+                value if value == DataType::Uint8 as i64 => DataType::Uint8,
+                value if value == DataType::Float16 as i64 => DataType::Float16,
+                value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
+                _ => return Err("parallel projection weight must be UINT8, FLOAT16 or BFLOAT16"),
+            };
+            Ok((width, dtype))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((depth, banks))
 }
 
 pub struct PackedMatMul {

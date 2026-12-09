@@ -659,6 +659,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         // Cover the large, densely packed Metal input upload path.
         (DataType::Float16, 512, 64, Source::Runtime),
         (DataType::Float16, 512, 64, Source::Mapped),
+        (DataType::Uint8, 512, 133, Source::Runtime),
         (DataType::Uint8, 512, 133, Source::Inline),
     ] {
         let mut graph = Graph::new();
@@ -766,16 +767,38 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         ));
         let second = if dtype == DataType::Uint8 {
             let width = n - 2;
-            let length = width * k / 32 * 34;
-            let bank = &bytes[bytes.len() - length..];
-            let weight = graph.create_named_value("second", dtype, static_shape([length]));
+            let dtype = if n != 133 {
+                DataType::Uint8
+            } else if source == Source::Inline {
+                DataType::BFloat16
+            } else {
+                DataType::Float16
+            };
+            let (shape, bank) = if dtype == DataType::Uint8 {
+                let length = width * k / 32 * 34;
+                (vec![length], bytes[bytes.len() - length..].to_vec())
+            } else {
+                let bank = (0..width * k)
+                    .flat_map(|index| {
+                        let value = (index % 13) as f32 / 16.0 - 0.5;
+                        let bits = if dtype == DataType::BFloat16 {
+                            half::bf16::from_f32(value).to_bits()
+                        } else {
+                            half::f16::from_f32(value).to_bits()
+                        };
+                        bits.to_le_bytes()
+                    })
+                    .collect();
+                (vec![width, k], bank)
+            };
+            let weight = graph.create_named_value("second", dtype, static_shape(shape.clone()));
             if source == Source::Inline {
                 graph.initializers.insert(
                     weight,
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         dtype,
-                        vec![length],
-                        bank.to_vec(),
+                        shape.clone(),
+                        bank.clone(),
                     ))),
                 );
             } else {
@@ -786,19 +809,25 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             let result =
                 graph.create_named_value("z", DataType::Float32, vec![rows, Dim::Static(width)]);
             graph.add_output(result);
-            let mut decode = Node::new(
-                NodeId(0),
-                "DequantizePacked",
-                vec![Some(weight)],
-                vec![decoded],
-            );
-            decode
-                .attributes
-                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-            decode.attributes.insert(
-                "shape".into(),
-                Attribute::Ints(vec![width as i64, k as i64]),
-            );
+            let op = if dtype == DataType::Uint8 {
+                "DequantizePacked"
+            } else {
+                "Cast"
+            };
+            let mut decode = Node::new(NodeId(0), op, vec![Some(weight)], vec![decoded]);
+            if dtype == DataType::Uint8 {
+                decode
+                    .attributes
+                    .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![width as i64, k as i64]),
+                );
+            } else {
+                decode
+                    .attributes
+                    .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+            }
             graph.insert_node(decode);
             graph.insert_node(Node::new(
                 NodeId(0),
@@ -812,7 +841,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 vec![Some(input), Some(rhs)],
                 vec![result],
             ));
-            Some(Tensor::from_raw(dtype, vec![length], bank)?)
+            Some(Tensor::from_raw(dtype, shape, &bank)?)
         } else {
             None
         };
