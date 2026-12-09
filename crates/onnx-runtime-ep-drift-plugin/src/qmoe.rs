@@ -350,13 +350,7 @@ impl Kernel for QMoe {
         // SAFETY: the validated bindings and port buffers stay live until synchronous completion.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), output.byte_size(), |dst| {
-                let code = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    ports.as_ptr(),
-                    [dst.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let code = graph.handle.run(&ports, &[dst.cast()], &mut error);
                 if code == 0 {
                     Ok(())
                 } else {

@@ -197,15 +197,12 @@ impl Fourier {
         if window.is_some_and(|w| !w.data_ptr::<f32>().is_aligned()) {
             return Err(failure("FP32 window must be naturally aligned"));
         }
+        let input_count = 1 + usize::from(window.is_some());
         // SAFETY: the present source buffers and output span the compiled ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&sources[..input_count], &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Fourier transform", &error));

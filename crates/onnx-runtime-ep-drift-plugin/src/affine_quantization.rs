@@ -372,15 +372,7 @@ impl Kernel for AffineKernel {
         let graph = compiled.as_ref().ok_or_else(invalid)?;
         let mut error = [0; 1024];
         // SAFETY: pointers refer to validated live buffers matching the compiled wire ports.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                source.as_ptr(),
-                [destination].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&source, &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic(self.spec.name(), &error));
         }
@@ -557,17 +549,14 @@ impl Kernel for DynamicQuantizeKernel {
         let mut error = [0; 1024];
         // SAFETY: the live buffers match the compiled input and three output ports.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [
+            self.graph.handle.run(
+                &[source.cast()],
+                &[
                     wire_codes.as_mut_ptr().cast(),
                     scale_ptr.cast(),
                     (&raw mut wire_zero).cast(),
-                ]
-                .as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+                ],
+                &mut error,
             )
         };
         if status != 0 {

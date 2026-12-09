@@ -304,12 +304,10 @@ impl Kernel for AxisMath {
                 output.data_ptr_mut::<u8>(),
                 output.byte_size(),
                 |destination| {
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        [source.as_ptr().cast()].as_ptr(),
-                        [destination.cast()].as_ptr(),
-                        diagnostics.as_mut_ptr(),
-                        diagnostics.len(),
+                    let status = graph.handle.run(
+                        &[source.as_ptr().cast()],
+                        &[destination.cast()],
+                        &mut diagnostics,
                     );
                     if status != 0 {
                         return Err(diagnostic(

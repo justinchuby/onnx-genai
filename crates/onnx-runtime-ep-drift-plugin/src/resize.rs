@@ -368,12 +368,10 @@ impl Kernel for DriftResize {
                 output.data_ptr_mut::<u8>(),
                 output.byte_size(),
                 |src, dst| {
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        [src.cast(), words.as_ptr().cast()].as_ptr(),
-                        [dst.cast()].as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
+                    let status = graph.handle.run(
+                        &[src.cast(), words.as_ptr().cast()],
+                        &[dst.cast()],
+                        &mut error,
                     );
                     if status != 0 {
                         return Err(diagnostic("execute Resize", &error));

@@ -447,13 +447,9 @@ impl Kernel for RotaryKernel {
         let run = |destination: *mut u32| {
             // SAFETY: the buffers match the native ports and stay live through dispatch.
             let status = unsafe {
-                (self.graph.backend.run)(
-                    self.graph.handle.as_ptr(),
-                    sources.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                self.graph
+                    .handle
+                    .run(&sources, &[destination.cast()], &mut error)
             };
             if status == 0 {
                 Ok(())

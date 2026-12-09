@@ -105,15 +105,7 @@ impl Kernel for BitCastKernel {
         };
         let mut error = [0; 1024];
         // SAFETY: both buffers cover exactly the compiled word count and outlive the call.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source].as_ptr(),
-                [destination].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&[source], &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic("execute BitCast", &error));
         }

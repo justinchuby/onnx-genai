@@ -297,15 +297,7 @@ impl Kernel for Pullback {
             return Err(failure("GPU port storage must have word alignment"));
         }
         // SAFETY: buffers match the native graph's declared ports and outlive its synchronous execution.
-        let status = unsafe {
-            (handle.backend.run)(
-                handle.handle.as_ptr(),
-                sources.as_ptr(),
-                targets.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { handle.handle.run(&sources, &targets, &mut error) };
         if status == 0 {
             Ok(())
         } else {

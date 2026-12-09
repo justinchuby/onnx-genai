@@ -299,13 +299,7 @@ impl Kernel for WordPermutation {
         unsafe {
             let source = std::slice::from_raw_parts(input.data_ptr::<u8>(), bytes);
             with_word_buffers(source, output.data_ptr_mut::<u8>(), bytes, |src, dst| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [src.cast()].as_ptr(),
-                    [dst.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status = graph.handle.run(&[src.cast()], &[dst.cast()], &mut error);
                 if status == 0 {
                     Ok(())
                 } else {

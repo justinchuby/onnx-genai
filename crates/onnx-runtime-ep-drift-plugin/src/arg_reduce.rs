@@ -121,13 +121,9 @@ impl Kernel for ArgKernel {
         // SAFETY: the buffers match the compiled FP32 and INT32 wire shapes,
         // and the backend does not retain either pointer.
         let status = unsafe {
-            (self.graph.backend.run)(
-                self.graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [indices.as_mut_ptr().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            self.graph
+                .handle
+                .run(&[source.cast()], &[indices.as_mut_ptr().cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute ArgMax or ArgMin", &error));

@@ -224,12 +224,10 @@ impl Kernel for NonZero {
         };
         // SAFETY: dense positions, axis metadata and output span the compiled ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [positions.as_ptr().cast(), metadata.as_ptr().cast()].as_ptr(),
-                [output.as_mut_ptr().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[positions.as_ptr().cast(), metadata.as_ptr().cast()],
+                &[output.as_mut_ptr().cast()],
+                &mut error,
             )
         };
         if status != 0 {

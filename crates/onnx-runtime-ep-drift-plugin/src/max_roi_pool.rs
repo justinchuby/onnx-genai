@@ -180,12 +180,10 @@ impl Kernel for MaxRoiPool {
         }
         // SAFETY: all buffers span the compiled ports and stay live through synchronous completion.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast(), metadata.as_ptr().cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[source.cast(), metadata.as_ptr().cast()],
+                &[destination.cast()],
+                &mut error,
             )
         };
         if status != 0 {

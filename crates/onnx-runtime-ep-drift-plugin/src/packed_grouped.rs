@@ -600,6 +600,7 @@ impl Kernel for PackedGrouped {
                     .as_ref()
                     .map_or(std::ptr::null(), |input| input.as_ptr().cast()),
             ];
+            let input_count = 3 + usize::from(coefficient_words.is_some());
             let mut error = [0; 1024];
             // SAFETY: the buffers match the compiled tensors and the output subspan
             // covers exactly this batch's rows. The graph run completes synchronously.
@@ -612,20 +613,18 @@ impl Kernel for PackedGrouped {
                 let destination = output.data_ptr_mut::<u8>().add(start * output_width * 4);
                 with_word_output(destination, count * output_width * 4, |destination| {
                     let outputs = [destination.cast()];
-                    if let Some(run_filled) = graph.backend.run_filled {
+                    if graph.backend.supports_filled_run() {
                         let mut fill = FillExperts {
                             selected: &experts,
                             resident: self.immutable_weights.then_some(&mut tile.resident),
                         };
-                        let status = run_filled(
-                            graph.handle.as_ptr(),
-                            pointers.as_ptr(),
-                            outputs.as_ptr(),
+                        let status = graph.handle.run_filled(
+                            &pointers[..input_count],
+                            &outputs,
                             2,
                             Some(fill_selected_experts),
                             std::ptr::from_mut(&mut fill).cast(),
-                            error.as_mut_ptr(),
-                            error.len(),
+                            &mut error,
                         );
                         if status != 0 {
                             tile.resident.slots.clear();
@@ -657,13 +656,9 @@ impl Kernel for PackedGrouped {
                         ));
                     }
                     pointers[2] = staging.as_ptr().cast();
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        pointers.as_ptr(),
-                        outputs.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    );
+                    let status = graph
+                        .handle
+                        .run(&pointers[..input_count], &outputs, &mut error);
                     if status == 0 {
                         Ok(())
                     } else {

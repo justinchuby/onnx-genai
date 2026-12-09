@@ -250,13 +250,7 @@ impl Kernel for SumToShape {
         // and the zero placeholder for an empty gradient.
         unsafe {
             with_word_buffers(source, destination, out_bytes, |src, dst| {
-                let result = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [src.cast()].as_ptr(),
-                    [dst.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let result = graph.handle.run(&[src.cast()], &[dst.cast()], &mut error);
                 if result != 0 {
                     Err(diagnostic("execute SumToShape", &error))
                 } else {

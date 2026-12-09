@@ -164,12 +164,10 @@ impl NonMaxSuppression {
             let config = [start as i32, threshold.to_bits() as i32];
             // SAFETY: buffers are sized for the compiled positions, controls, and overlap tile.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    [ordered.as_ptr().cast(), config.as_ptr().cast()].as_ptr(),
-                    [masks.as_mut_ptr().cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
+                graph.handle.run(
+                    &[ordered.as_ptr().cast(), config.as_ptr().cast()],
+                    &[masks.as_mut_ptr().cast()],
+                    &mut error,
                 )
             };
             if status != 0 {

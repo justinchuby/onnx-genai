@@ -250,13 +250,9 @@ impl Kernel for Fp4MatMul {
         let run = |destination: *mut u32| {
             // SAFETY: input and output buffers cover their compiled GPU ports.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    sources.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run(&sources, &[destination.cast()], &mut error)
             };
             if status == 0 {
                 Ok(())

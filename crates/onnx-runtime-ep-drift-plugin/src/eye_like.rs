@@ -157,13 +157,9 @@ impl Kernel for EyeKernel {
         let zero = 0i32;
         // SAFETY: the one scalar input and output words cover the compiled ports.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [std::ptr::from_ref(&zero).cast()].as_ptr(),
-                [pointer].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[std::ptr::from_ref(&zero).cast()], &[pointer], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute EyeLike", &error));

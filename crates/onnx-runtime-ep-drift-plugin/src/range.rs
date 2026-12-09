@@ -148,12 +148,10 @@ impl Kernel for RangeKernel {
         };
         // SAFETY: parameters and output match the compiled word layout.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [parameters.as_ptr().cast()].as_ptr(),
-                [output.data_ptr_mut::<u8>().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+            graph.handle.run(
+                &[parameters.as_ptr().cast()],
+                &[output.data_ptr_mut::<u8>().cast()],
+                &mut error,
             )
         };
         if status != 0 {

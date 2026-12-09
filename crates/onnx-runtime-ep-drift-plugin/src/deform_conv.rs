@@ -225,13 +225,9 @@ impl Kernel for DeformConv {
         // output view gives this synchronous call separate writable storage.
         unsafe {
             with_word_output(output.data_ptr_mut::<u8>(), output_bytes, |destination| {
-                let status = (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    pointers.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                );
+                let status = graph
+                    .handle
+                    .run(&pointers, &[destination.cast()], &mut error);
                 if status != 0 {
                     return Err(diagnostic("execute DeformConv", &error));
                 }

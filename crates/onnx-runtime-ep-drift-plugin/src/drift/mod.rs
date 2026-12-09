@@ -1,6 +1,7 @@
 //! Safe ownership and graph assembly for the primitive Drift ABI.
 
 use std::{
+    ffi::{c_char, c_void},
     ops::Range,
     path::Path,
     ptr::{self, NonNull},
@@ -130,6 +131,11 @@ impl Api {
 #[derive(Debug)]
 pub(crate) struct HostExecutable {
     handle: Owned<ffi::NxrtDriftExecutable>,
+    input_count: usize,
+    output_count: usize,
+    run_host: ffi::NxrtDriftRunHost,
+    run_host_mapped: ffi::NxrtDriftRunHostMapped,
+    run_host_filled: ffi::NxrtDriftRunHostFilled,
     _library: Option<Arc<libloading::Library>>,
 }
 
@@ -140,6 +146,7 @@ impl HostExecutable {
     pub(crate) unsafe fn compile(
         api: &Api,
         builder: NonNull<ffi::NxrtDriftBuilder>,
+        input_count: usize,
         outputs: &[ffi::NxrtDriftValue],
     ) -> Result<Self> {
         let compile = entry(api.table().compile, "compile")?;
@@ -158,12 +165,129 @@ impl HostExecutable {
         })?;
         Ok(Self {
             handle,
+            input_count,
+            output_count: outputs.len(),
+            run_host: api.table.run_host,
+            run_host_mapped: api.table.run_host_mapped,
+            run_host_filled: api.table.run_host_filled,
             _library: api._library.clone(),
         })
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut ffi::NxrtDriftExecutable {
-        self.handle.ptr()
+    fn validate_ports(
+        &self,
+        inputs: &[*const c_void],
+        outputs: &[*mut c_void],
+        error: &mut [c_char],
+    ) -> bool {
+        if inputs.len() == self.input_count && outputs.len() == self.output_count {
+            return true;
+        }
+        let message = format!(
+            "Drift host graph expects {} inputs and {} outputs, got {} inputs and {} outputs; bind one buffer per compiled port",
+            self.input_count,
+            self.output_count,
+            inputs.len(),
+            outputs.len()
+        );
+        if let Some(last) = error.len().checked_sub(1) {
+            let length = message.len().min(last);
+            for (dst, src) in error[..length].iter_mut().zip(message.bytes()) {
+                *dst = src as c_char;
+            }
+            error[length] = 0;
+        }
+        false
+    }
+
+    /// # Safety
+    /// Each input and output pointer must cover its compiled port and stay
+    /// live for this synchronous call. Writable ranges must be exclusive.
+    pub(crate) unsafe fn run(
+        &self,
+        inputs: &[*const c_void],
+        outputs: &[*mut c_void],
+        error: &mut [c_char],
+    ) -> i32 {
+        if !self.validate_ports(inputs, outputs, error) {
+            return ffi::NXRT_DRIFT_FFI_INVALID_ARGUMENT as i32;
+        }
+        let Some(run) = self.run_host else {
+            return ffi::NXRT_DRIFT_FFI_UNSUPPORTED as i32;
+        };
+        // SAFETY: the checked slices contain exactly the compiled ports.
+        unsafe {
+            run(
+                self.handle.ptr(),
+                inputs.as_ptr(),
+                outputs.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        }
+    }
+
+    /// # Safety
+    /// Bind complete ports as in `run`. Keep the immutable mapping and its
+    /// underlying storage valid through the call.
+    pub(crate) unsafe fn run_mapped(
+        &self,
+        inputs: &[*const c_void],
+        outputs: &[*mut c_void],
+        mapping: &ffi::NxrtDriftInputMapping,
+        error: &mut [c_char],
+    ) -> i32 {
+        if !self.validate_ports(inputs, outputs, error) {
+            return ffi::NXRT_DRIFT_FFI_INVALID_ARGUMENT as i32;
+        }
+        let Some(run) = self.run_host_mapped else {
+            return ffi::NXRT_DRIFT_FFI_UNSUPPORTED as i32;
+        };
+        // SAFETY: port counts were checked and the caller keeps all storage live.
+        unsafe {
+            run(
+                self.handle.ptr(),
+                inputs.as_ptr(),
+                outputs.as_ptr(),
+                mapping,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        }
+    }
+
+    /// # Safety
+    /// Bind complete ports as in `run`, except for the input supplied by
+    /// `fill`. The callback may use `context` only during this synchronous
+    /// call and must honor the native input-fill contract.
+    pub(crate) unsafe fn run_filled(
+        &self,
+        inputs: &[*const c_void],
+        outputs: &[*mut c_void],
+        input_index: usize,
+        fill: ffi::NxrtDriftFillInput,
+        context: *mut c_void,
+        error: &mut [c_char],
+    ) -> i32 {
+        if !self.validate_ports(inputs, outputs, error) {
+            return ffi::NXRT_DRIFT_FFI_INVALID_ARGUMENT as i32;
+        }
+        let Some(run) = self.run_host_filled else {
+            return ffi::NXRT_DRIFT_FFI_UNSUPPORTED as i32;
+        };
+        // SAFETY: port counts were checked and all storage and context remain live.
+        unsafe {
+            run(
+                self.handle.ptr(),
+                inputs.as_ptr(),
+                outputs.as_ptr(),
+                input_index,
+                fill,
+                context,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        }
     }
 }
 

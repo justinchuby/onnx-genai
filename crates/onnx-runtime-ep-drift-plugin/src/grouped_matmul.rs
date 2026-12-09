@@ -227,13 +227,9 @@ impl Kernel for GroupedMatMul {
                 output.data_ptr_mut::<u8>(),
                 output.byte_size(),
                 |destination| {
-                    let status = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        pointers.as_ptr(),
-                        [destination.cast()].as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    );
+                    let status = graph
+                        .handle
+                        .run(&pointers, &[destination.cast()], &mut error);
                     if status != 0 {
                         return Err(diagnostic("execute GroupedMatMul", &error));
                     }

@@ -1052,7 +1052,7 @@ impl Kernel for LinearAttention {
         }
         self.shared_weights = if self.immutable_weights
             && constants.get(13..15) == Some(&[true, true])
-            && self.backend.run_filled.is_some()
+            && self.backend.supports_filled_run()
         {
             self.spec
                 .input_projections
@@ -1475,24 +1475,20 @@ impl Kernel for LinearAttention {
                 let one_bank;
                 let combined;
                 if !banks.is_empty() {
-                    if self.immutable_weights
-                        && let Some(run_filled) = self.backend.run_filled
-                    {
+                    if self.immutable_weights && self.backend.supports_filled_run() {
                         let mut fill = super::packed_matmul::FillWeights {
                             banks,
                             resident: &mut entry.resident_weights,
                         };
                         // SAFETY: pointers and callback borrow the live bindings for the synchronous run.
                         let status = unsafe {
-                            run_filled(
-                                graph.handle.as_ptr(),
-                                source_ptrs.as_ptr(),
-                                target.as_ptr(),
+                            graph.handle.run_filled(
+                                &source_ptrs,
+                                target,
                                 weight_port,
                                 Some(super::packed_matmul::fill_weights),
                                 (&mut fill as *mut super::packed_matmul::FillWeights<'_>).cast(),
-                                failure.as_mut_ptr(),
-                                failure.len(),
+                                &mut failure,
                             )
                         };
                         match status {
@@ -1522,15 +1518,7 @@ impl Kernel for LinearAttention {
                     }
                 }
                 // SAFETY: staged pointers cover the live ABI tensor ports and the call is synchronous.
-                let code = unsafe {
-                    (self.backend.run)(
-                        graph.handle.as_ptr(),
-                        source_ptrs.as_ptr(),
-                        target.as_ptr(),
-                        failure.as_mut_ptr(),
-                        failure.len(),
-                    )
-                };
+                let code = unsafe { graph.handle.run(&source_ptrs, target, &mut failure) };
                 if code == 0 {
                     Ok(())
                 } else {

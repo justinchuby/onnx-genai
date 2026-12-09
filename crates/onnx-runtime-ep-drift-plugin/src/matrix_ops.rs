@@ -221,16 +221,13 @@ impl Kernel for MatrixKernel {
         if !destination.is_aligned() {
             return Err(fail("FP32 output storage is not aligned"));
         }
-        // SAFETY: all pointers span the corresponding ports and the device call is synchronous.
-        let result = unsafe {
-            (self.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [destination.cast(), batch_status.as_mut_ptr().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let destinations = [destination.cast(), batch_status.as_mut_ptr().cast()];
+        let (sources, destinations) = match self.kind {
+            Kind::CDist => (&sources[..], &destinations[..1]),
+            Kind::Inverse => (&sources[..1], &destinations[..]),
         };
+        // SAFETY: all pointers span the corresponding ports and the device call is synchronous.
+        let result = unsafe { graph.handle.run(sources, destinations, &mut error) };
         if result != 0 {
             return Err(diagnostic(self.kind.name(), &error));
         }

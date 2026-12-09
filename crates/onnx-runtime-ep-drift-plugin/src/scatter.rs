@@ -454,18 +454,15 @@ impl Kernel for ScatterKernel {
         };
         // SAFETY: all source arrays and the output match the graph's validated shape.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [
+            graph.handle.run(
+                &[
                     data.data_ptr::<u32>().cast(),
                     update.cast(),
                     heads.as_ptr().cast(),
                     next.as_ptr().cast(),
-                ]
-                .as_ptr(),
-                [output.data_ptr_mut::<u32>().cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
+                ],
+                &[output.data_ptr_mut::<u32>().cast()],
+                &mut error,
             )
         };
         if status != 0 {

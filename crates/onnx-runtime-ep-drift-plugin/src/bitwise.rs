@@ -262,15 +262,7 @@ impl Kernel for BitwiseKernel {
         };
         let mut error = [0; 1024];
         // SAFETY: input and output storage matches the compiled word shapes.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                source.as_ptr(),
-                [destination].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&source, &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic("execute bitwise operation", &error));
         }

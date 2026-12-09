@@ -146,12 +146,10 @@ impl Kernel for Dequantize {
                 output.data_ptr_mut::<u8>(),
                 output.byte_size(),
                 |destination| {
-                    let code = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        [source.as_ptr().cast()].as_ptr(),
-                        [destination.cast()].as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
+                    let code = graph.handle.run(
+                        &[source.as_ptr().cast()],
+                        &[destination.cast()],
+                        &mut error,
                     );
                     if code == 0 {
                         Ok(())
@@ -343,12 +341,10 @@ impl Kernel for PackingKernel {
                 output.data_ptr_mut::<u8>(),
                 output.byte_size(),
                 |destination| {
-                    let code = (graph.backend.run)(
-                        graph.handle.as_ptr(),
-                        [source.as_ptr().cast()].as_ptr(),
-                        [destination.cast(), (&mut invalid_code as *mut f32).cast()].as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
+                    let code = graph.handle.run(
+                        &[source.as_ptr().cast()],
+                        &[destination.cast(), (&mut invalid_code as *mut f32).cast()],
+                        &mut error,
                     );
                     if code != 0 {
                         return Err(diagnostic(self.op.name(), &error));

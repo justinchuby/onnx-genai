@@ -408,15 +408,7 @@ impl Kernel for IntegerKernel {
         let graph = compiled.as_ref().ok_or_else(invalid)?;
         let mut error = [0; 1024];
         // SAFETY: all source and destination buffers are live and match the compiled wire ports.
-        let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                [destination].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&sources, &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic(name, &error));
         }

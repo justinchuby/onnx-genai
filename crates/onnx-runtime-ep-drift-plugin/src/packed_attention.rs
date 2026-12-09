@@ -430,13 +430,9 @@ impl Kernel for PackedAttention {
         let run = |destination: *mut u32| {
             // SAFETY: all buffers match the native ports and remain live for synchronous dispatch.
             let status = unsafe {
-                (graph.backend.run)(
-                    graph.handle.as_ptr(),
-                    sources.as_ptr(),
-                    [destination.cast()].as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+                graph
+                    .handle
+                    .run(&sources, &[destination.cast()], &mut error)
             };
             if status == 0 {
                 Ok(())

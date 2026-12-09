@@ -277,15 +277,7 @@ impl Kernel for RecurrentKernel {
             }
         };
         // SAFETY: validated dense I/O stays live and matches the compiled ports.
-        let result = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                destinations.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let result = unsafe { graph.handle.run(&sources, &destinations, &mut error) };
         if result != 0 {
             return Err(diagnostic("execute recurrent graph", &error));
         }

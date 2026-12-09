@@ -261,14 +261,11 @@ impl Kernel for DropoutKernel {
         }
         let pointers = destinations.each_mut().map(OutputWords::pointer);
         // SAFETY: the input and each bound output span their compiled word counts.
+        let output_count = 1 + usize::from(self.spec.mask);
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source].as_ptr(),
-                pointers.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[source], &pointers[..output_count], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Dropout", &error));

@@ -972,15 +972,7 @@ impl Kernel for RegionKernel {
         };
         let mut error = [0; 1024];
         // SAFETY: all live pointers span the validated shapes and the call is synchronous.
-        let status = unsafe {
-            (self.backend.run)(
-                graph.handle.as_ptr(),
-                sources.as_ptr(),
-                destinations.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let status = unsafe { graph.handle.run(&sources, &destinations, &mut error) };
         if status != 0 {
             return Err(diagnostic("execute region", &error));
         }
@@ -1172,7 +1164,6 @@ impl LinearAttentionGate {
                 handle,
                 output_shapes,
                 input_shapes: shapes[..if self.with_beta { 4 } else { 3 }].to_vec(),
-                backend: Arc::clone(backend),
             },
         }))
     }
@@ -1274,7 +1265,6 @@ impl RegionProgram {
             handle,
             output_shapes: vec![Some(output)],
             input_shapes: shapes.to_vec(),
-            backend: Arc::clone(backend),
         }))
     }
 
@@ -1728,7 +1718,6 @@ impl Normalization {
             handle,
             output_shapes: vec![Some(self.output), self.stats_shape],
             input_shapes: shapes.to_vec(),
-            backend: Arc::clone(backend),
         }))
     }
 }
@@ -1902,7 +1891,6 @@ impl SkipNormalization {
                 handle,
                 output_shapes: self.output_shapes,
                 input_shapes: self.shapes,
-                backend: Arc::clone(backend),
             },
         }))
     }
@@ -2586,13 +2574,9 @@ impl Kernel for SplitKernel {
         let mut error = [0; 1024];
         // SAFETY: validated input and disjoint outputs are borrowed only for the synchronous call.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                destinations.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[source.cast()], &destinations, &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Split", &error));
@@ -2875,13 +2859,9 @@ impl PadKernel {
         let mut error = [0; 1024];
         // SAFETY: buffers span the checked graph geometry through the synchronous run.
         let status = unsafe {
-            (graph.backend.run)(
-                graph.handle.as_ptr(),
-                [source.cast()].as_ptr(),
-                [destination.cast()].as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+            graph
+                .handle
+                .run(&[source.cast()], &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute Pad", &error));
