@@ -20,7 +20,7 @@ use super::{
 };
 
 const WEIGHT_TILE_BYTES: usize = 32 << 20;
-const RESIDENT_Q8_TILE_BYTES: usize = 128 << 20;
+const RESIDENT_Q8_TILE_BYTES: usize = 512 << 20;
 // Bound retained copies for one tiled projection, including the final tile.
 const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
