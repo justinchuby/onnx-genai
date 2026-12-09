@@ -1485,9 +1485,17 @@ impl Variadic {
             )
         })?;
         let mut result = 0;
-        // Materialize the declared broadcast shape even for the first pair.
+        // Each instruction describes the intermediate pair's broadcast, which
+        // may be smaller than the final variadic result.
+        let mut partial = program.inputs[0];
         for input in 1..shapes.len() {
-            result = program.pointwise(self.operation, result, input as u32, output);
+            partial = super::lowering_binary::broadcast_output(partial, program.inputs[input])
+                .map_err(|axis| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift variadic input {input} cannot broadcast at BHWC axis {axis}; use compatible dimensions"
+                    ))
+                })?;
+            result = program.pointwise(self.operation, result, input as u32, partial);
         }
         if let Some(denominator) = denominator {
             result = program.pointwise(2, result, denominator, output);

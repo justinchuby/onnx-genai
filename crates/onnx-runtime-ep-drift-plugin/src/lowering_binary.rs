@@ -52,15 +52,28 @@ pub(super) type LowerRegionBinary = unsafe extern "C" fn(
 
 type Shape = [i32; 4];
 
-fn expand_left(left: Shape, right: Shape, output: Shape) -> Result<bool, String> {
-    for axis in 0..4 {
-        let (a, b, result) = (left[axis], right[axis], output[axis]);
-        if a <= 0 || b <= 0 || result != a.max(b) || (a != b && a != 1 && b != 1) {
-            return Err(format!(
-                "operands {left:?} and {right:?} cannot broadcast to {output:?} at axis \
-                 {axis}; use positive, compatible dimensions and their exact broadcast shape"
-            ));
+pub(super) fn broadcast_output(left: Shape, right: Shape) -> Result<Shape, usize> {
+    let mut output = [1; 4];
+    for (axis, result) in output.iter_mut().enumerate() {
+        let (a, b) = (left[axis], right[axis]);
+        if a <= 0 || b <= 0 || (a != b && a != 1 && b != 1) {
+            return Err(axis);
         }
+        *result = a.max(b);
+    }
+    Ok(output)
+}
+
+fn expand_left(left: Shape, right: Shape, output: Shape) -> Result<bool, String> {
+    let actual = broadcast_output(left, right).map_err(|axis| {
+        format!(
+            "operands {left:?} and {right:?} cannot broadcast to {output:?} at axis {axis}; use positive, compatible dimensions"
+        )
+    })?;
+    if actual != output {
+        return Err(format!(
+            "operands {left:?} and {right:?} cannot broadcast to {output:?}; use their exact broadcast shape {actual:?}"
+        ));
     }
     Ok(left != output)
 }

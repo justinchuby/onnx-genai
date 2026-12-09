@@ -1119,12 +1119,12 @@ fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
     }
     let left = bhwc(lhs)?;
     let right = bhwc(rhs)?;
-    let output = left
+    let output = lowering_binary::broadcast_output(left, right)
+        .ok()?
         .into_iter()
-        .zip(right)
         .skip(4 - rank)
-        .map(|(a, b)| (a == b || a == 1 || b == 1).then_some(a.max(b) as usize))
-        .collect::<Option<Vec<_>>>()?;
+        .map(|dim| dim as usize)
+        .collect::<Vec<_>>();
     checked_dims(&output)?;
     Some(BroadcastShape {
         left,
