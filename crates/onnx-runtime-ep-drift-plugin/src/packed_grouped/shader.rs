@@ -33,20 +33,22 @@ pub(super) fn projection(
     gate_bytes: usize,
     expert_bytes: usize,
     down_offset: Option<usize>,
+    subgroup: bool,
 ) -> String {
     let segments = up.map_or(1, |(_, segments)| segments);
     let up = up.map(|(format, _)| format);
+    let dot = |format, offset, stride, results: &[&str]| {
+        dot(format, k, expert_bytes, offset, stride, results, subgroup)
+    };
     let projections = match (up, down_offset) {
-        (_, Some(offset)) => dot(format, k, expert_bytes, offset, 0, &["gate"]),
-        (Some(up), None) if format == up => {
-            dot(format, k, expert_bytes, 0, gate_bytes, &["gate", "up"])
-        }
+        (_, Some(offset)) => dot(format, offset, 0, &["gate"]),
+        (Some(up), None) if format == up => dot(format, 0, gate_bytes, &["gate", "up"]),
         (Some(up), None) => {
-            let gate = dot(format, k, expert_bytes, 0, 0, &["gate"]);
-            let up = dot(up, k, expert_bytes, gate_bytes, 0, &["up"]);
+            let gate = dot(format, 0, 0, &["gate"]);
+            let up = dot(up, gate_bytes, 0, &["up"]);
             format!("{gate}\n{up}")
         }
-        (None, None) => dot(format, k, expert_bytes, 0, 0, &["gate"]),
+        (None, None) => dot(format, 0, 0, &["gate"]),
     };
     let combine = if segments > 1 {
         "result[lane] = gate; up_result[lane] = up;"
@@ -73,10 +75,46 @@ pub(super) fn projection(
             "args.output.Write(result, row, 0, slice);",
         )
     };
+    let (row_axis, columns) = if subgroup {
+        (
+            1,
+            format!(
+                r#"
+  int thread_lane = ucl::GetGlobalId<0>();
+  int lane = thread_lane / 8;
+  int column = slice * 4 + lane;
+  if (column >= {n}) end_block = first_block;
+  {projections}
+  {combine}
+  float value = result[lane];
+  result.x = ucl::SubGroupBroadcast(value, 0u);
+  result.y = ucl::SubGroupBroadcast(value, 8u);
+  result.z = ucl::SubGroupBroadcast(value, 16u);
+  result.w = ucl::SubGroupBroadcast(value, 24u);
+  if (thread_lane == 0) args.output.Write(result, row, 0, slice);
+"#
+            ),
+        )
+    } else {
+        (
+            0,
+            format!(
+                r#"
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {n}) continue;
+    {projections}
+    {combine}
+  }}
+  {write}
+"#
+            ),
+        )
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int row = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<{row_axis}>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
   {segment}
@@ -88,13 +126,7 @@ MAIN_FUNCTION($0) {{
   int token = {token};
   float4 result = ucl::Init<float4>(0.0f);
   {second}
-  for (int lane = 0; lane < 4; ++lane) {{
-    int column = slice * 4 + lane;
-    if (column >= {n}) continue;
-    {projections}
-    {combine}
-  }}
-  {write}
+  {columns}
 }}
 "#
     )
@@ -109,9 +141,10 @@ fn dot(
     bank_offset: usize,
     bank_stride: usize,
     results: &[&str],
+    subgroup: bool,
 ) -> String {
     let (_, block_bytes) = format.block();
-    let (subgroup, header, scales, codes) = match format {
+    let (sub_width, header, scales, codes) = match format {
         Format::Q2K => (
             16,
             read_half("delta", 80) + &read_half("minimum", 82),
@@ -155,10 +188,25 @@ fn dot(
         .map(|name| format!("float {name};"))
         .collect::<Vec<_>>()
         .join("\n    ");
+    let (first_sub, step) = if subgroup {
+        ("thread_lane % 8", 8)
+    } else {
+        ("0", 1)
+    };
     let stores = results
         .iter()
         .enumerate()
-        .map(|(bank, name)| format!("{name} = totals[{bank}];"))
+        .map(|(bank, name)| {
+            let mut store = format!("{name} = totals[{bank}];");
+            if subgroup {
+                for distance in [4, 2, 1] {
+                    store.push_str(&format!(
+                        "\n      {name} += ucl::SubGroupShuffleDown({name}, {distance}u);"
+                    ));
+                }
+            }
+            store
+        })
         .collect::<Vec<_>>()
         .join("\n      ");
     format!(
@@ -177,7 +225,7 @@ fn dot(
           deltas[bank] = delta;
           minima[bank] = minimum;
         }}
-        for (int sub = 0; sub < 256 / {subgroup}; ++sub) {{
+        for (int sub = {first_sub}; sub < 256 / {sub_width}; sub += {step}) {{
           float scales_delta[{bank_count}];
           float offsets_minimum[{bank_count}];
           float4 dots[{bank_count}];
@@ -190,8 +238,8 @@ fn dot(
           }}
           float4 sum_lanes = ucl::Init<float4>(0.0f);
           uint shift = ucl::Convert<uint>({code_shift});
-          for (int j = 0; j < {subgroup}; j += 4) {{
-            int p = block * 256 + sub * {subgroup} + j;
+          for (int j = 0; j < {sub_width}; j += 4) {{
+            int p = block * 256 + sub * {sub_width} + j;
             float4 x = args.x.Read(token, 0, p / 4);
             sum_lanes += x;
             for (int bank = 0; bank < {bank_count}; ++bank) {{

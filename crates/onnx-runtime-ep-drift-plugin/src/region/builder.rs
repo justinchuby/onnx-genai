@@ -1037,6 +1037,7 @@ pub(crate) fn packed_projection_chain(
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.
 pub(crate) fn packed_projection(
     api: &Api,
+    subgroup: bool,
     activation: Shape,
     indices: Shape,
     weights: Shape,
@@ -1053,26 +1054,31 @@ pub(crate) fn packed_projection(
     if let Some((height, _)) = reduce {
         projection_shape[1] = height;
     }
-    let result = builder.named_shader(
-        [
+    let emit = |builder: &mut Builder<'_>, activation, shape: Shape, source| {
+        let inputs = [
             (c"x", activation),
             (c"routes", indices),
             (c"weights", weights),
-        ],
-        projection_shape,
-        shader,
-    )?;
+        ];
+        if subgroup {
+            builder.subgroup_shader(
+                inputs,
+                shape,
+                [32, shape[2], (shape[3] - 1) / 4 + 1],
+                source,
+            )
+        } else {
+            builder.named_shader(inputs, shape, source)
+        }
+    };
+    let result = emit(&mut builder, activation, projection_shape, shader)?;
     let result = if let Some((_, source)) = reduce {
         builder.named_shader([(c"partial", result)], output, source)?
     } else {
         result
     };
     let output = if let Some((shape, source)) = down {
-        builder.named_shader(
-            [(c"x", result), (c"routes", indices), (c"weights", weights)],
-            shape,
-            source,
-        )?
+        emit(&mut builder, result, shape, source)?
     } else {
         result
     };
