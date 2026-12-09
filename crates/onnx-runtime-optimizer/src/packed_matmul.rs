@@ -89,7 +89,7 @@ pub(crate) fn projection(
     Some((removed, replacement))
 }
 
-/// Collect independent Q8_0 projections with a common activation.
+/// Collect independent packed and half-weight projections with a common activation.
 pub struct ParallelPackedMatMulFusion {
     accepts: fn(&Node) -> bool,
 }
@@ -114,8 +114,11 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
             .collect();
         let mut by_activation = BTreeMap::<_, Vec<_>>::new();
         for source in graph.nodes.values() {
-            let lowered = if source.domain == RUNTIME_DOMAIN && source.op_type == packed_matmul::OP
-            {
+            let lowered = if source.domain == RUNTIME_DOMAIN
+                && matches!(
+                    source.op_type.as_str(),
+                    packed_matmul::OP | packed_matmul::HALF_OP
+                ) {
                 (Vec::new(), source.clone())
             } else if source.is_default_domain() && source.op_type == "MatMul" {
                 let Some(lowered) = projection(graph, source, &captured) else {
@@ -132,25 +135,34 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
             let [Some(output)] = packed.outputs.as_slice() else {
                 continue;
             };
-            let Ok(metadata) = Metadata::from_node(&packed) else {
-                continue;
+            let ([width, depth], dtype) = if packed.op_type == packed_matmul::HALF_OP {
+                let Ok(metadata) = packed_matmul::half_metadata(&packed) else {
+                    continue;
+                };
+                metadata
+            } else {
+                let Ok(metadata) = Metadata::from_node(&packed) else {
+                    continue;
+                };
+                let &[width, depth] = metadata.shape() else {
+                    continue;
+                };
+                if packed.op_type != packed_matmul::OP
+                    || metadata.format() != Format::Q8_0
+                    || metadata.dtype() != DataType::Float32
+                {
+                    continue;
+                }
+                ([width, depth], DataType::Uint8)
             };
-            let &[width, depth] = metadata.shape() else {
-                continue;
-            };
-            if packed.op_type != packed_matmul::OP
-                || metadata.format() != Format::Q8_0
-                || metadata.dtype() != DataType::Float32
-                || graph.value(*weight).producer.is_some()
-                || source.has_runtime_artifact()
-            {
+            if graph.value(*weight).producer.is_some() || source.has_runtime_artifact() {
                 continue;
             }
             members.push(source.id);
             by_activation
                 .entry((*activation, depth))
                 .or_default()
-                .push((members, *weight, *output, width));
+                .push((members, *weight, *output, width, dtype));
         }
         let mut proposals = Vec::new();
         for ((activation, depth), siblings) in by_activation {
@@ -164,14 +176,14 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                 };
                 let Some(widths) = siblings
                     .iter()
-                    .map(|(_, _, _, width)| i64::try_from(*width).ok())
+                    .map(|(_, _, _, width, _)| i64::try_from(*width).ok())
                     .collect::<Option<Vec<_>>>()
                 else {
                     continue;
                 };
                 let mut members: Vec<_> = siblings
                     .iter()
-                    .flat_map(|(members, _, _, _)| members.iter().copied())
+                    .flat_map(|(members, _, _, _, _)| members.iter().copied())
                     .collect();
                 let root = *siblings[0]
                     .0
@@ -179,9 +191,12 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                     .expect("the projection includes its anchor");
                 members.sort_unstable();
                 members.dedup();
-                let outputs: Vec<_> = siblings.iter().map(|(_, _, output, _)| *output).collect();
+                let outputs: Vec<_> = siblings
+                    .iter()
+                    .map(|(_, _, output, _, _)| *output)
+                    .collect();
                 let inputs = std::iter::once(Some(activation))
-                    .chain(siblings.iter().map(|(_, weight, _, _)| Some(*weight)))
+                    .chain(siblings.iter().map(|(_, weight, _, _, _)| Some(*weight)))
                     .collect();
                 let mut fused =
                     Node::new(root, packed_matmul::PARALLEL_OP, inputs, outputs.clone());
@@ -193,6 +208,15 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                 fused
                     .attributes
                     .insert("widths".into(), Attribute::Ints(widths));
+                fused.attributes.insert(
+                    "weight_dtypes".into(),
+                    Attribute::Ints(
+                        siblings
+                            .iter()
+                            .map(|(_, _, _, _, dtype)| *dtype as i64)
+                            .collect(),
+                    ),
+                );
                 if matcher.first_escaping_use(&members, &outputs).is_none()
                     && (self.accepts)(&fused)
                 {

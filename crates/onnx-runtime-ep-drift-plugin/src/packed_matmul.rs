@@ -54,15 +54,15 @@ struct Matrix {
 
 impl Matrix {
     fn from_node(node: &Node) -> Result<Self> {
-        let (n, k, row_bytes, weights) = if node.op_type == HALF_OP {
+        let (n, k, weights) = if node.op_type == HALF_OP {
             let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
-            (n, k, k.checked_mul(2), dtype)
+            (n, k, dtype)
         } else {
             let metadata = Metadata::from_node(node).map_err(invalid)?;
             let [n, k] = *metadata.shape() else {
                 return Err(invalid("packed weights require shape [N,K]"));
             };
-            let (block, bytes) = Format::Q8_0.block();
+            let (block, _) = Format::Q8_0.block();
             if metadata.format() != Format::Q8_0
                 || metadata.dtype() != DataType::Float32
                 || !k.is_multiple_of(block)
@@ -71,7 +71,20 @@ impl Matrix {
                     "expected FP32 Q8_0 projection with block-aligned weights",
                 ));
             }
-            (n, k, (k / block).checked_mul(bytes), DataType::Uint8)
+            (n, k, DataType::Uint8)
+        };
+        Self::new(n, k, weights)
+    }
+
+    fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
+        let row_bytes = if weights == DataType::Uint8 {
+            let (block, bytes) = Format::Q8_0.block();
+            if !k.is_multiple_of(block) {
+                return Err(invalid("Q8_0 weights require a block-aligned K"));
+            }
+            (k / block).checked_mul(bytes)
+        } else {
+            k.checked_mul(2)
         };
         let row_bytes = row_bytes
             .filter(|&bytes| bytes != 0 && bytes <= WEIGHT_TILE_BYTES)
@@ -448,7 +461,17 @@ fn shader(
     partials: usize,
     subgroup: bool,
 ) -> String {
-    let delta = packed_shader::read_half("delta", 0);
+    let dot = q8_bank(block_bytes, row_bytes, 0, "column");
+    projection_shader(columns, blocks, partials, subgroup, &dot)
+}
+
+fn projection_shader(
+    columns: usize,
+    blocks: usize,
+    partials: usize,
+    subgroup: bool,
+    dot: &str,
+) -> String {
     let blocks_per_partial = blocks.div_ceil(partials);
     let (row, part, range, step, reduce, write) = if subgroup {
         (
@@ -485,13 +508,27 @@ MAIN_FUNCTION($0) {{
   if (row >= args.output.Width() || {check}
       slice >= args.output.Slices()) return;
   {range}
+  const int step = {step};
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
     if (column >= {columns}) continue;
     float total = 0.0f;
-    for (int block = first_block; block < last_block; block += {step}) {{
-      int base = column * {row_bytes} + block * {block_bytes};
+    {dot}
+    result[lane] = {reduce};
+  }}
+  {write}
+}}
+"#
+    )
+}
+
+fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
+    let delta = packed_shader::read_half("delta", 0);
+    format!(
+        r#"
+    for (int block = first_block; block < last_block; block += step) {{
+      int base = {bank} + {column} * {row_bytes} + block * {block_bytes};
       {delta}
       float dot = 0.0f;
       for (int word = 0; word < 8; ++word) {{
@@ -516,10 +553,41 @@ MAIN_FUNCTION($0) {{
       }}
       total += delta * dot;
     }}
-    result[lane] = {reduce};
-  }}
-  {write}
-}}
+"#
+    )
+}
+
+fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str) -> String {
+    let vectors = depth / 4;
+    let words = bank / 4;
+    let decode = [
+        ("w0", "lo & 65535u"),
+        ("w1", "lo >> 16u"),
+        ("w2", "hi & 65535u"),
+        ("w3", "hi >> 16u"),
+    ]
+    .map(|(name, bits)| widen_weight(dtype, name, bits))
+    .join("\n");
+    format!(
+        r#"
+    float4 accum = ucl::Init<float4>(0.0f);
+    for (int block = first_block; block < last_block; block += step) {{
+      for (int i = 0; i < 8; ++i) {{
+        int index = block * 8 + i;
+        int word = {words} + 2 * ({column} * {vectors} + index);
+        int4 packed = args.weights.Read(0, 0, word / 4);
+        uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
+        uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+        {decode}
+        float4 weight;
+        weight.x = w0;
+        weight.y = w1;
+        weight.z = w2;
+        weight.w = w3;
+        accum += args.x.Read(row, 0, index) * weight;
+      }}
+    }}
+    total = accum.x + accum.y + accum.z + accum.w;
 "#
     )
 }
@@ -614,35 +682,40 @@ pub(super) mod parallel {
 
     struct Geometry {
         depth: usize,
-        widths: Vec<usize>,
-        row_bytes: usize,
+        banks: Vec<Matrix>,
+        bytes: usize,
     }
 
     impl Geometry {
         fn parse(node: &Node) -> Result<Self> {
-            let (depth, widths) = parallel_metadata(node).map_err(invalid)?;
-            let (block, bytes) = Format::Q8_0.block();
-            let row_bytes = (depth / block)
-                .checked_mul(bytes)
-                .ok_or_else(|| invalid("packed row size overflows"))?;
-            let columns = widths
+            let (depth, banks) = parallel_metadata(node).map_err(invalid)?;
+            let banks = banks
+                .into_iter()
+                .map(|(width, dtype)| Matrix::new(width, depth, dtype))
+                .collect::<Result<Vec<_>>>()?;
+            let combined = banks
                 .iter()
-                .try_fold(0usize, |sum, &width| sum.checked_add(width));
-            if !cfg!(target_endian = "little")
-                || !depth.is_multiple_of(block)
-                || checked_dims(&[depth, ROW_TILE]).is_none()
-                || columns
-                    .and_then(|n| n.checked_mul(row_bytes))
-                    .is_none_or(|size| size > WEIGHT_TILE_BYTES)
+                .try_fold(0usize, |bytes, bank| {
+                    bytes.checked_add(bank.n * bank.row_bytes)
+                })
+                .filter(|&bytes| bytes <= WEIGHT_TILE_BYTES)
+                .ok_or_else(|| invalid("parallel banks must fit the shared 32 MiB tile"))?;
+            let (block, _) = Format::Q8_0.block();
+            let has_half = banks.iter().any(|bank| bank.weights != DataType::Uint8);
+            if !depth.is_multiple_of(block)
+                || has_half
+                    && banks
+                        .iter()
+                        .any(|bank| !(bank.row_bytes * bank.n).is_multiple_of(8))
             {
                 return Err(invalid(
-                    "parallel Q8_0 banks must fit the shared 32 MiB tile",
+                    "parallel banks need complete blocks and word-aligned half-vector inputs",
                 ));
             }
             Ok(Self {
                 depth,
-                widths,
-                row_bytes,
+                banks,
+                bytes: combined,
             })
         }
 
@@ -657,9 +730,40 @@ pub(super) mod parallel {
             let partials = blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
             let api = &backend.builder_api;
             let subgroup = rows == 1 && partials > 1 && api.add_subgroup_shader.is_some();
-            let source = shader(columns, blocks, bytes, self.row_bytes, partials, subgroup);
+            let source = if self
+                .banks
+                .iter()
+                .all(|bank| bank.weights == DataType::Uint8)
+            {
+                shader(
+                    columns,
+                    blocks,
+                    bytes,
+                    self.banks[0].row_bytes,
+                    partials,
+                    subgroup,
+                )
+            } else {
+                let mut offset = 0;
+                let mut start = 0;
+                let mut source = String::new();
+                for bank in &self.banks {
+                    let end = start + bank.n;
+                    let column = format!("(column - {start})");
+                    let dot = if bank.weights == DataType::Uint8 {
+                        q8_bank(bytes, bank.row_bytes, offset, &column)
+                    } else {
+                        half_bank(bank.weights, self.depth, offset, &column)
+                    };
+                    source.push_str(&format!("if (column < {end}) {{ {dot} }} else "));
+                    start = end;
+                    offset += bank.n * bank.row_bytes;
+                }
+                source.push_str("{}");
+                projection_shader(columns, blocks, partials, subgroup, &source)
+            };
             let activation = [1, 1, rows as i32, self.depth as i32];
-            let weights = [1, 1, 1, (columns * self.row_bytes).div_ceil(4) as i32];
+            let weights = [1, 1, 1, self.bytes.div_ceil(4) as i32];
             let output = [1, 1, rows as i32, columns as i32];
             let handle = if subgroup {
                 builder::subgroup_matrix(api, activation, weights, output, &source)?
@@ -683,17 +787,22 @@ pub(super) mod parallel {
 
     pub(crate) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
         let geometry = Geometry::parse(node)?;
-        if shapes.len() != geometry.widths.len() + 1
+        if shapes.len() != geometry.banks.len() + 1
             || dtypes.len() != shapes.len()
             || dtypes[0] != DataType::Float32
             || shapes[0].last().and_then(|dim| dim.as_static()) != Some(geometry.depth)
-            || geometry.widths.iter().zip(shapes[1..].iter().zip(&dtypes[1..]))
-                .any(|(&width, (shape, &dtype))| {
-                    dtype != DataType::Uint8
-                        || !matches!(shape.as_slice(), [bytes] if bytes.as_static() == Some(width * geometry.row_bytes))
+            || geometry
+                .banks
+                .iter()
+                .zip(shapes[1..].iter().zip(&dtypes[1..]))
+                .any(|(bank, (shape, &dtype))| {
+                    dtype != bank.weights
+                        || !bank.weight_shape_matches(shape, |dim| dim.as_static())
                 })
         {
-            return Err(invalid("parallel Q8_0 projections require FP32 [...,K] and one packed bank per output"));
+            return Err(invalid(
+                "parallel projections require FP32 [...,K] and one weight bank per output",
+            ));
         }
         Ok(())
     }
@@ -716,7 +825,7 @@ pub(super) mod parallel {
 
     impl Kernel for ParallelPackedMatMul {
         fn set_constant_inputs(&mut self, constants: &[bool]) {
-            self.immutable_weights = constants.len() == self.geometry.widths.len() + 1
+            self.immutable_weights = constants.len() == self.geometry.banks.len() + 1
                 && constants[1..].iter().all(|&immutable| immutable);
         }
 
@@ -731,7 +840,7 @@ pub(super) mod parallel {
                 ));
             };
             if depth != geometry.depth
-                || banks.len() != geometry.widths.len()
+                || banks.len() != geometry.banks.len()
                 || outputs.len() != banks.len()
                 || activation.dtype != DataType::Float32
                 || inputs.iter().any(|input| {
@@ -739,19 +848,17 @@ pub(super) mod parallel {
                         || !input.is_contiguous()
                         || !input.device.is_host_accessible()
                 })
-                || banks.iter().zip(&geometry.widths).any(|(bank, &width)| {
-                    bank.dtype != DataType::Uint8 || bank.shape != [width * geometry.row_bytes]
+                || banks.iter().zip(&geometry.banks).any(|(input, bank)| {
+                    input.dtype != bank.weights
+                        || !bank.weight_shape_matches(input.shape, |&dim| Some(dim))
                 })
-                || outputs
-                    .iter()
-                    .zip(&geometry.widths)
-                    .any(|(output, &width)| {
-                        output.dtype != DataType::Float32
-                            || output.is_absent()
-                            || !output.is_contiguous()
-                            || !output.device.is_host_accessible()
-                            || output.shape.split_last() != Some((&width, leading))
-                    })
+                || outputs.iter().zip(&geometry.banks).any(|(output, bank)| {
+                    output.dtype != DataType::Float32
+                        || output.is_absent()
+                        || !output.is_contiguous()
+                        || !output.device.is_host_accessible()
+                        || output.shape.split_last() != Some((&bank.n, leading))
+                })
             {
                 return Err(invalid(
                     "parallel projection tensors do not match the compiled dense host geometry",
@@ -784,7 +891,7 @@ pub(super) mod parallel {
                     std::slice::from_raw_parts(bank.data_ptr::<u8>(), bank.byte_size())
                 })
                 .collect();
-            let columns: usize = geometry.widths.iter().sum();
+            let columns: usize = geometry.banks.iter().map(|bank| bank.n).sum();
             let mut joined_output = vec![0.0f32; rows.min(ROW_TILE) * columns];
             let mut staged_bank = None;
             let mut compiled = self
@@ -837,7 +944,7 @@ pub(super) mod parallel {
                             0 => return Ok(()),
                             2 => {}
                             _ => {
-                                return Err(diagnostic("execute parallel Q8_0 projection", &error));
+                                return Err(diagnostic("execute parallel projection", &error));
                             }
                         }
                     }
@@ -868,7 +975,7 @@ pub(super) mod parallel {
                     if status == 0 {
                         Ok(())
                     } else {
-                        Err(diagnostic("execute parallel Q8_0 projection", &error))
+                        Err(diagnostic("execute parallel projection", &error))
                     }
                 };
                 run()?;
@@ -877,7 +984,8 @@ pub(super) mod parallel {
                     .enumerate()
                 {
                     let mut offset = 0;
-                    for (output, &width) in outputs.iter_mut().zip(&geometry.widths) {
+                    for (output, bank) in outputs.iter_mut().zip(&geometry.banks) {
+                        let width = bank.n;
                         let source = &joined[offset..offset + width];
                         let start = (row + local_row) * width * 4;
                         // SAFETY: the staging row is disjoint from every validated dense output.
