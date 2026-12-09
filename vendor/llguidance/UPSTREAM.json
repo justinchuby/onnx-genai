@@ -11,6 +11,7 @@
     "src/factory.rs",
     "src/grammar_builder.rs",
     "src/json/compiler.rs",
+    "src/json/shared_context.rs",
     "src/lib.rs",
     "src/tokenparser.rs"
   ],
@@ -95,6 +96,7 @@
     "src/factory.rs": "03d03f324c6fa0a0eb32cf2d6f80fccebd019f471793ee54210531d34c6fbb2d",
     "src/grammar_builder.rs": "f65bb07cf49ad8463d9d4b6ff98b5a6b16dd3f5aec7423c0003c5fdf530e6847",
     "src/json/compiler.rs": "47e38472292a6da2e2c26053a5f8dfb3b3c06b8acbc5c000da0bdae808262f4a",
+    "src/json/shared_context.rs": "eeb516d239fac0e3ed0912b5b43d1d427f0e0c8c447dcb7dff5a21dc4c3a602e",
     "src/lib.rs": "6f8e8f8fbcd1104bb047fd878fc88877ba3df58dca2e5b0a960c08f69696c662",
     "src/tokenparser.rs": "0c2bc551fdca0e32e395f0e4cd626025cb951203504a65ee98f24eaf86119b94"
   },

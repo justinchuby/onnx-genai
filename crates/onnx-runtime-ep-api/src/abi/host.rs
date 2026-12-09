@@ -417,7 +417,7 @@ impl HostFixedInput {
             return Err(EpError::KernelFailed("fixed plugin initializer mapping hint must cover the complete retained byte array with an addressable offset/length; preserve the real mapped source extent".into()));
         }
 
-        let dtype = DataType::from_onnx(owner.tensor.dtype as i32).ok_or_else(|| EpError::KernelFailed("fixed plugin initializer has unsupported tensor dtype; preserve its Compile-only input".into()))?;
+        let dtype = DataType::from_onnx(owner.tensor.dtype as _).ok_or_else(|| EpError::KernelFailed("fixed plugin initializer has unsupported tensor dtype; preserve its Compile-only input".into()))?;
         let shape = owner
             .tensor
             .dims
