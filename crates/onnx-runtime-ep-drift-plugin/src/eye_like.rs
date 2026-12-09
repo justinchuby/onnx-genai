@@ -1,16 +1,12 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, eye_like::Attributes};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, u32, u32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
 pub(super) struct EyeLike {
     shape: [usize; 2],
@@ -124,7 +120,6 @@ impl Kernel for EyeKernel {
                     .attributes
                     .k
                     .clamp(-i64::from(rows), i64::from(cols)) as i32;
-                let geometry = [rows, cols, diagonal, width as i32];
                 let one = match dtype {
                     DataType::Float16 => 0x3c00,
                     DataType::BFloat16 => 0x3f80,
@@ -132,22 +127,19 @@ impl Kernel for EyeKernel {
                     DataType::Float64 => 1.0f64.to_bits(),
                     _ => 1,
                 };
-                // SAFETY: geometry is a validated four-integer descriptor.
-                let handle = unsafe {
-                    (self.backend.compile_eye_like)(
-                        geometry.as_ptr(),
-                        one as u32,
-                        (one >> 32) as u32,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let source = eye_shader(rows * cols, cols, diagonal, width, one);
+                // Retain a bound scalar source for GLES generated tensors.
+                let handle = builder::word_shader(
+                    &self.backend.builder_api,
+                    [(c"zero", [1; 4])],
+                    [1, 1, 1, words as i32],
+                    &source,
+                )?;
                 &cache
                     .insert((
                         dtype,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile EyeLike", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -184,4 +176,54 @@ impl Kernel for EyeKernel {
         }
         Ok(())
     }
+}
+
+fn eye_shader(elements: i32, columns: i32, diagonal: i32, width: usize, one: u64) -> String {
+    let low = one as u32;
+    let high = (one >> 32) as u32;
+    let element = if width == 8 {
+        format!(
+            r#"
+      int index = word_index / 2;
+      if (index % {columns} - index / {columns} == ({diagonal})) {{
+        if (word_index % 2 == 0) {{
+          word = {low}u;
+        }} else {{
+          word = {high}u;
+        }}
+      }}
+"#
+        )
+    } else {
+        let per_word = 4 / width;
+        let bits = 8 * width;
+        format!(
+            r#"
+      for (int i = 0; i < {per_word}; ++i) {{
+        int index = word_index * {per_word} + i;
+        if (index < {elements} && index % {columns} - index / {columns} == ({diagonal})) {{
+          word |= {low}u << (ucl::Convert<uint>(i) * {bits}u);
+        }}
+      }}
+"#
+        )
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices()) return;
+  int4 packed_lanes = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int word_index = s * 4 + lane;
+    if (word_index < args.output.Channels()) {{
+      uint word = ucl::Reinterpret<int, uint>(args.zero.Read(0, 0, 0).x);
+      {element}
+      packed_lanes[lane] = ucl::Reinterpret<uint, int>(word);
+    }}
+  }}
+  args.output.Write(packed_lanes, 0, 0, s);
+}}
+"#
+    )
 }

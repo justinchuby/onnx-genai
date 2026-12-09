@@ -1,21 +1,10 @@
 //! Runtime Slice bounds specialize a cached ML Drift graph.
 
-use super::{Backend, DriftKernel, bhwc, diagnostic};
+use super::{Backend, DriftKernel, bhwc, region::builder};
 use onnx_runtime_ep_api::slice::{SliceAxisPlan, slice_axes_steps, slice_plan};
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
-use std::ffi::{c_char, c_void};
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
-
-pub(super) type CompileSlice = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    *const i32,
-    *const i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 pub(super) fn is_slice(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
@@ -170,23 +159,17 @@ impl Kernel for SliceKernel {
                 facts.step as i32
             };
         }
-        let mut error = [0; 1024];
-        // SAFETY: arrays describe four BHWC dimensions and contain in-range
-        // first indices and distances from the shared ONNX geometry plan.
-        let handle = unsafe {
-            (self.backend.compile_slice)(
-                self.input_dims.as_ptr(),
-                starts.as_ptr(),
-                steps.as_ptr(),
-                counts.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let handle = builder::slice(
+            &self.backend.builder_api,
+            self.input_dims,
+            starts,
+            steps,
+            counts,
+        )?;
         let (_, kernel) = cache.insert((
             plan,
             DriftKernel {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Slice", &error))?,
+                handle,
                 output_shapes: vec![Some(output_shape)],
                 input_shapes: vec![self.input_shape.clone()],
                 backend: Arc::clone(&self.backend),

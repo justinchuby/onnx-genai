@@ -88,6 +88,7 @@ mod sum_to_shape;
 mod tfidf;
 mod top_k;
 mod transpose;
+mod trilu_shader;
 mod unique;
 mod window;
 mod word_buffer;
@@ -116,8 +117,6 @@ type Compile = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_void;
-type CompileTrilu =
-    unsafe extern "C" fn(i32, i32, i32, u32, u32, *mut c_char, usize) -> *mut c_void;
 
 type CompileBroadcast = unsafe extern "C" fn(
     u32,
@@ -208,13 +207,10 @@ struct Backend {
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
-    compile_trilu: CompileTrilu,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
     compile_concat: CompileConcat,
     compile_select: CompileSelect,
-    compile_eye_like: eye_like::Compile,
-    compile_one_hot: one_hot::Compile,
     compile_one_hot_encoder: one_hot_encoder::Compile,
     compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
@@ -256,17 +252,12 @@ struct Backend {
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
-    compile_range: range::Compile,
     compile_dropout: dropout::Compile,
-    compile_indexed_copy: compress::Compile,
     compile_scatter_elements: scatter::Compile,
-    compile_reverse_sequence: reverse_sequence::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
-    compile_slice: slice::CompileSlice,
     compile_word_permutation: transpose::Compile,
-    compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
@@ -312,7 +303,7 @@ impl Backend {
                     .map_err(symbol_error)?,
                 builder_api: {
                     let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v4")
+                        .get(b"nxrt_drift_builder_api_v5")
                         .map_err(symbol_error)?;
                     let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
@@ -401,20 +392,11 @@ impl Backend {
                 compile_affine_quantization: *library
                     .get(b"nxrt_drift_compile_affine_quantization")
                     .map_err(symbol_error)?,
-                compile_reverse_sequence: *library
-                    .get(b"nxrt_drift_compile_reverse_sequence")
-                    .map_err(symbol_error)?,
                 compile_scatter_elements: *library
                     .get(b"nxrt_drift_compile_scatter_elements")
                     .map_err(symbol_error)?,
-                compile_indexed_copy: *library
-                    .get(b"nxrt_drift_compile_indexed_copy")
-                    .map_err(symbol_error)?,
                 compile_dropout: *library
                     .get(b"nxrt_drift_compile_dropout")
-                    .map_err(symbol_error)?,
-                compile_range: *library
-                    .get(b"nxrt_drift_compile_range")
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
@@ -539,20 +521,11 @@ impl Backend {
                 compile_one_hot_encoder: *library
                     .get(b"nxrt_drift_compile_one_hot_encoder")
                     .map_err(symbol_error)?,
-                compile_one_hot: *library
-                    .get(b"nxrt_drift_compile_one_hot")
-                    .map_err(symbol_error)?,
-                compile_eye_like: *library
-                    .get(b"nxrt_drift_compile_eye_like")
-                    .map_err(symbol_error)?,
                 compile_select: *library
                     .get(b"nxrt_drift_compile_select")
                     .map_err(symbol_error)?,
                 compile_concat: *library
                     .get(b"nxrt_drift_compile_concat")
-                    .map_err(symbol_error)?,
-                compile_trilu: *library
-                    .get(b"nxrt_drift_compile_trilu_v2")
                     .map_err(symbol_error)?,
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather_rows")
@@ -565,12 +538,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_word_permutation: *library
                     .get(b"nxrt_drift_compile_word_permutation")
-                    .map_err(symbol_error)?,
-                compile_slice: *library
-                    .get(b"nxrt_drift_compile_slice")
-                    .map_err(symbol_error)?,
-                compile_expand: *library
-                    .get(b"nxrt_drift_compile_expand")
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
@@ -2753,22 +2720,13 @@ impl ExecutionProvider for DriftProvider {
             let graph = if matrices == 0 {
                 None
             } else {
-                let mut error = [0; 1024];
-                // SAFETY: dimensions are positive and within the backend's index range.
-                let handle = unsafe {
-                    (self.backend.compile_trilu)(
-                        matrices,
-                        rows,
-                        columns,
-                        4,
-                        u32::from(trilu.upper),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
                 Some(DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile Trilu", &error))?,
+                    handle: trilu_shader::compile(
+                        &self.backend.builder_api,
+                        [matrices, rows, columns],
+                        4,
+                        trilu.upper,
+                    )?,
                     backend: Arc::clone(&self.backend),
                 })
             };
@@ -3263,21 +3221,12 @@ impl Kernel for FillKernel {
         let graph = match cache.as_ref() {
             Some((shape, graph)) if *shape == dims => graph,
             _ => {
-                // SAFETY: the scalar and output descriptors each contain four positive extents.
-                let handle = unsafe {
-                    (self.backend.compile_expand)(
-                        [1; 4].as_ptr(),
-                        dims.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = region::builder::expand(&self.backend.builder_api, [1; 4], dims)?;
                 &cache
                     .insert((
                         dims,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile ConstantOfShape", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -3643,9 +3592,9 @@ impl Kernel for RepeatKernel {
             return kernel.execute(&inputs[..1], outputs);
         }
         let mut error = [0; 1024];
-        // SAFETY: both descriptors hold four positive BHWC dimensions.
-        let handle = unsafe {
-            if self.tile {
+        let handle = if self.tile {
+            // SAFETY: both descriptors hold four positive BHWC dimensions.
+            let handle = unsafe {
                 (self.backend.compile_layout)(
                     14,
                     self.input_dims.as_ptr(),
@@ -3653,26 +3602,13 @@ impl Kernel for RepeatKernel {
                     error.as_mut_ptr(),
                     error.len(),
                 )
-            } else {
-                (self.backend.compile_expand)(
-                    self.input_dims.as_ptr(),
-                    output_dims.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            }
+            };
+            NonNull::new(handle).ok_or_else(|| diagnostic("compile Tile", &error))?
+        } else {
+            region::builder::expand(&self.backend.builder_api, self.input_dims, output_dims)?
         };
         let kernel = cache.insert(DriftKernel {
-            handle: NonNull::new(handle).ok_or_else(|| {
-                diagnostic(
-                    if self.tile {
-                        "compile Tile"
-                    } else {
-                        "compile Expand"
-                    },
-                    &error,
-                )
-            })?,
+            handle,
             output_shapes: vec![Some(output_shape)],
             input_shapes: vec![self.input_shape.clone()],
             backend: Arc::clone(&self.backend),
@@ -3901,25 +3837,17 @@ impl Kernel for TriluKernel {
             match packed.as_ref() {
                 Some((cached_width, graph)) if *cached_width == width => graph,
                 _ => {
-                    let mut error = [0; 1024];
-                    // SAFETY: geometry, width and the error buffer were validated.
-                    let handle = unsafe {
-                        (base_graph.backend.compile_trilu)(
-                            self.matrices,
-                            self.rows,
-                            self.columns,
-                            width as u32,
-                            u32::from(self.spec.upper),
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
-                    };
+                    let handle = trilu_shader::compile(
+                        &base_graph.backend.builder_api,
+                        [self.matrices, self.rows, self.columns],
+                        width,
+                        self.spec.upper,
+                    )?;
                     &packed
                         .insert((
                             width,
                             DeviceGraph {
-                                handle: NonNull::new(handle)
-                                    .ok_or_else(|| diagnostic("compile packed Trilu", &error))?,
+                                handle,
                                 backend: Arc::clone(&base_graph.backend),
                             },
                         ))
@@ -5012,20 +4940,12 @@ impl Kernel for GatherNdKernel {
             Some((cached, graph)) if *cached == columns => graph,
             _ => {
                 let geometry = [1, self.spec.rows, columns, self.spec.tuples as i32];
-                // SAFETY: geometry is a validated descriptor for one outer slice.
-                let handle = unsafe {
-                    (self.backend.compile_indexed_copy)(
-                        geometry.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compress::compile_indexed_copy(&self.backend.builder_api, geometry)?;
                 &cache
                     .insert((
                         columns,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile GatherND", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -5165,10 +5085,10 @@ impl Kernel for GatherKernel {
         let graph = match compiled.as_ref() {
             Some((cached_key, graph)) if *cached_key == key => graph,
             _ => {
-                // SAFETY: both descriptors are validated. The embedding compiler
-                // copies an immutable table before returning.
-                let handle = unsafe {
-                    if embedding {
+                let handle = if embedding {
+                    // SAFETY: the validated embedding descriptor matches the runtime table.
+                    // The compiler copies an immutable table before returning.
+                    let handle = unsafe {
                         (self.backend.compile_gather)(
                             self.shape.rows,
                             self.shape.columns,
@@ -5177,20 +5097,16 @@ impl Kernel for GatherKernel {
                             error.as_mut_ptr(),
                             error.len(),
                         )
-                    } else {
-                        (self.backend.compile_indexed_copy)(
-                            geometry.as_ptr(),
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
-                    }
+                    };
+                    NonNull::new(handle).ok_or_else(|| diagnostic("compile Gather", &error))?
+                } else {
+                    compress::compile_indexed_copy(&self.backend.builder_api, geometry)?
                 };
                 &compiled
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Gather", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))

@@ -5,8 +5,13 @@ ML Drift runs ONNX operators through the nxrt Session plugin bridge. Set
 [`drift_backend.h`](native/drift_backend.h). Drift compiles claimed nodes into
 GPU graphs and manages device allocations, dispatch, and completion. Sessions
 can use ordinary host bindings or Metal shared bindings for supported dense
-FP32 tensors. See [platform evidence](native/README.md#platform-evidence) for
-validated backend and device combinations.
+FP32 tensors.
+
+Rust owns ONNX validation, shape decisions, graph rewrites, and shader
+generation. The C ABI exposes opaque graph and builder handles, typed
+tensor and shader primitives, and backend execution. Existing per-operator
+exports are transitional. Build the Rust plugin and native backend together
+when the builder ABI changes.
 
 The deployable Session plugin is built from [`src/lib.rs`](src/lib.rs) and
 loads the GPU backend built from [`native/`](native/). The nxrt
@@ -93,8 +98,6 @@ plugin-provided allocations implement the nxrt EP API
 input memory immutably and output memory exclusively. The caller still
 verifies device affinity and synchronous completion. Use persistent Session
 bindings for capture and asynchronous use.
-The [decoder validation](native/decoder-validation.md) measures this path
-with real ONNX prefill and decode.
 
 The integration test uses `PluginExecutionProvider::without_cpu_fallback()`.
 It checks that each Add → Mul graph is covered by one nxrt plugin partition,
@@ -553,8 +556,7 @@ The current plugin ABI exposes host-accessible buffers at region and
 Session boundaries. On Metal, callers can allocate a GPU-visible shared
 tensor and lend the same allocation to successive Session runs using
 external memory bindings. Drift packs and unpacks its native layout on
-the GPU. The [decoder validation](native/decoder-validation.md) demonstrates
-this handoff from prefill through two decode steps.
+the GPU.
 
 The plugin builds as a separate library, so building nxrt's default Session
 does not require Bazel, a GPU SDK, or an ML Drift checkout.
