@@ -1,15 +1,48 @@
 use crate::packed_shader::{read_byte, read_half};
 use onnx_runtime_ir::dequantize_packed::Format;
 
+const SWIGLU_LANE: &str = r#"
+    float e = exp(-abs(gate));
+    float activated = gate >= 0.0f ? gate / (1.0f + e) : (gate * e) / (1.0f + e);
+    if (ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
+    result[lane] = activated * up;
+"#;
+
+pub(super) fn reduce_swiglu() -> String {
+    r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 gates = ucl::Init<float4>(0.0f);
+  float4 ups = ucl::Init<float4>(0.0f);
+  for (int segment = 0; segment < args.partial.Height() / 2; ++segment) {
+    gates += args.partial.Read(row, 2 * segment, slice);
+    ups += args.partial.Read(row, 2 * segment + 1, slice);
+  }
+  float4 result;
+  for (int lane = 0; lane < 4; ++lane) {
+    float gate = gates[lane];
+    float up = ups[lane];
+    ${lane}
+  }
+  args.output.Write(result, row, 0, slice);
+}
+"#
+    .replace("${lane}", SWIGLU_LANE)
+}
+
 pub(super) fn projection(
     format: Format,
-    up: Option<Format>,
+    up: Option<(Format, usize)>,
     n: usize,
     k: usize,
     gate_bytes: usize,
     expert_bytes: usize,
     down_offset: Option<usize>,
 ) -> String {
+    let segments = up.map_or(1, |(_, segments)| segments);
+    let up = up.map(|(format, _)| format);
     let projections = match (up, down_offset) {
         (_, Some(offset)) => dot(format, k, expert_bytes, offset, 0, &["gate"]),
         (Some(up), None) if format == up => {
@@ -22,13 +55,10 @@ pub(super) fn projection(
         }
         (None, None) => dot(format, k, expert_bytes, 0, 0, &["gate"]),
     };
-    let combine = if up.is_some() {
-        r#"
-    float e = exp(-abs(gate));
-    float activated = gate >= 0.0f ? gate / (1.0f + e) : (gate * e) / (1.0f + e);
-    if (ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
-    result[lane] = activated * up;
-"#
+    let combine = if segments > 1 {
+        "result[lane] = gate; up_result[lane] = up;"
+    } else if up.is_some() {
+        SWIGLU_LANE
     } else {
         "result[lane] = gate;"
     };
@@ -37,24 +67,41 @@ pub(super) fn projection(
     } else {
         "route[slot + 1]"
     };
+    let (segment, second, write) = if segments > 1 {
+        (
+            format!("int part = ucl::GetGlobalId<1>(); if (part >= {segments}) return;"),
+            "float4 up_result = ucl::Init<float4>(0.0f);",
+            "args.output.Write(result, row, 2 * part, slice); args.output.Write(up_result, row, 2 * part + 1, slice);",
+        )
+    } else {
+        (
+            "int part = 0;".to_owned(),
+            "",
+            "args.output.Write(result, row, 0, slice);",
+        )
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  {segment}
+  int first_block = part * ({k} / 256) / {segments};
+  int end_block = (part + 1) * ({k} / 256) / {segments};
   int4 route = args.routes.Read(0, 0, row / 2);
   int slot = 2 * (row % 2);
   int expert = route[slot];
   int token = {token};
   float4 result = ucl::Init<float4>(0.0f);
+  {second}
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
     if (column >= {n}) continue;
     {projections}
     {combine}
   }}
-  args.output.Write(result, row, 0, slice);
+  {write}
 }}
 "#
     )
@@ -127,7 +174,7 @@ fn dot(
     {{
       float totals[{bank_count}];
       for (int bank = 0; bank < {bank_count}; ++bank) totals[bank] = 0.0f;
-      for (int block = 0; block < {k} / 256; ++block) {{
+      for (int block = first_block; block < end_block; ++block) {{
         int block_base = expert * {expert_bytes} + {bank_offset} + (column * ({k} / 256) + block) * {block_bytes};
         float deltas[{bank_count}];
         float minima[{bank_count}];

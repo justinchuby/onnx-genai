@@ -503,7 +503,7 @@ pub(crate) fn packed_projection(
     indices: Shape,
     weights: Shape,
     output: Shape,
-    shader: &str,
+    (shader, reduce): (&str, Option<(i32, &str)>),
     down: Option<(Shape, &str)>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
@@ -511,15 +511,24 @@ pub(crate) fn packed_projection(
     let activation = unsafe { builder.input(activation, None)? };
     let indices = builder.word_input(indices)?;
     let weights = builder.word_input(weights)?;
+    let mut projection_shape = output;
+    if let Some((height, _)) = reduce {
+        projection_shape[1] = height;
+    }
     let result = builder.named_shader(
         [
             (c"x", activation),
             (c"routes", indices),
             (c"weights", weights),
         ],
-        output,
+        projection_shape,
         shader,
     )?;
+    let result = if let Some((_, source)) = reduce {
+        builder.named_shader([(c"partial", result)], output, source)?
+    } else {
+        result
+    };
     let output = if let Some((shape, source)) = down {
         builder.named_shader(
             [(c"x", result), (c"routes", indices), (c"weights", weights)],
