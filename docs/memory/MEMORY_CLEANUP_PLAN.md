@@ -4494,13 +4494,15 @@ in different group order, cancellation-sensitive original-slot reduction, opaque
 weight bits, invalid geometry/IDs, empty routes and dirty scratch reuse. These
 are contract tests, not CPU/GPU overlap evidence. Existing CPU routing reference,
 QMoE cache/prefetch/governed ownership and BlockQuantizedMoE tests remain in place.
-The standard-graph QuantizedRoutedMoE/SoftmaxFirstRoutedMoE implementations still
-have their own route storage and arithmetic; they have not yet migrated here.
-Neither the shared snapshot nor its two test consumers implement production
-heterogeneous expert placement, GPU expert execution or load/compute overlap.
-The next boundary is an actual first/activation/down expert body that consumes
-these tasks without rerouting, with operation-wide resources and provider-owned
-completion, before wiring both providers into the session driver.
+The standard-graph routed implementations now consume operation-local route
+snapshots. SoftmaxFirst exposes a native CPU `RoutedProgram` over that same
+snapshot: expert partitions preserve one complete activation Exp phase and the
+original slot-ordered weighted reduction. SelectedLogits already supports placed
+complete expert bodies; this does not establish SoftmaxFirst body placement.
+Its remaining boundary is staged first gate/up and down projection placement
+around the existing complete activation barrier, without rerouting or changing
+its numerical semantics. Neither consumed snapshots nor synchronous placed
+bodies establish selective paging or asynchronous load/compute overlap.
 
 ### Identity-bound CPU expert body and unweighted output
 
@@ -4809,3 +4811,161 @@ cannot be constructed as a finalized lazy bank. CUDA finalization consumes this
 same group decision. Resident groups retain executor-owned dormant kernel
 producers but acquire no armed bitmap, residency reservation or end-of-Run
 telemetry requirement; complete lazy groups retain the strict existing checks.
+
+
+### Softmax-first standard graph expert placement
+
+Cached expert placement now preserves fully matched standard softmax-first
+regions when both original grouped projections export complete tensor programs.
+This reuses independent affine/packed projection caches and strict full-body
+claims. One original TopK supplies both projection IDs and the final probability
+weights; the full occurrence-shaped Exp and original weighted ReduceSum remain
+in the standard graph. Ordinary CPU/CUDA fusion, closure/admission checks and
+whole native fusion for non-exportable source geometry remain in place.
+
+This keeps existing node-level workspace and intermediate lifetimes rather
+than adding a staged execution API or per-expert grants. The two projections
+have distinct grouping snapshots/caches, not a shared layer-wide loan. Authored
+private SoftmaxFirstRoutedMoE nodes still use their native CPU capability;
+standard source preservation does not implement a complete private expert-body
+exporter, selective paging, persistent device residency or asynchronous overlap.
+
+
+### Dense standard grouped expert placement
+
+Standard FLOAT GroupedMatMul-29 now exports original physical expert slices as
+complete MatMul programs, with explicit Transpose when needed and a separate
+post-MatMul bias Add. The same cache, route snapshot, bounded projection loan
+and strict target compiler handle dense, affine and packed projections. The IR
+uses one [M,K]/[M,S]/[M,S,N] boundary check across all three exporters; packed
+sources now also refuse invalid route/output ranks and conflicting known static
+extents. Independent dynamic symbols remain legal, with actual dimensions
+validated by the original source protocol before any body executes.
+Live exported banks are checked for exact shape/dtype and contiguity before any
+body call, avoiding implicit full-bank materialization. CPU misses share the
+existing Native scalar contraction order. Other native floating types and empty
+bank axes retain their original behavior without casting or compatibility APIs.
+
+This is additional source-pattern coverage, not a whole-model GPU residency
+budget, persistent device-payload guarantee, selective paging or async overlap.
+Capacity still counts original operands per compiled exporting specialization.
+
+
+### Fold grouped bank matrix transposes
+
+Shared optimizer preparation now binds the original bank for proved last-two-axis
+transpose chains and derives GroupedMatMul orientation from chain parity before
+quantized/Softmax-first fusion. It preserves positional, output and lexical uses
+of the source transpose. This avoids requiring compaction merely to export a
+matrix-transposed dense bank and restores affine/packed/mixed fusion coverage.
+Exact geometry guards and non-foldable strided-bank rejection remain; no
+per-expert accounting or compatibility API was added. CPU/oracle and real MLX
+coverage is recorded in `docs/validation/grouped-bank-transpose-20261208.md`.
+Whole-model residency, selective paging and async overlap remain separate work.
+
+
+### Authored Softmax-first uses existing projection placement
+
+Cached expert preparation now expands a proved private SoftmaxFirstRoutedMoE
+into occurrence-preserving standard arithmetic around the two original encoded
+projections. One TopK consumes the existing probability tensor. The complete
+[T,k,I] Exp and slot-ordered weighted reduction remain outside expert bodies;
+zero/NaN weights remain tasks. Both projection exporters must prove geometry
+before any source mutation, and unsupported source metadata retains Native.
+The original output/root identity and lexical uses survive. No new resource
+currency or per-expert admission API is introduced. Standard intermediate
+lifetimes and independent projection caches still apply; this is not a
+whole-layer loan, device residency, selective paging or overlap implementation.
+Validation: `docs/validation/authored-softmax-first-placement-20261208.md`.
+
+
+### Constant-time expert program hits
+
+Replace repeated compiled-program queue scans and middle removal with dense
+expert-ID lookup and fixed recency links. Preserve snapshot pinning, fractional
+CPU miss sharing, source invalidation and eviction-before-compile failure
+behavior. Only cold victim search scans retained entries. The index is cold
+O(E) metadata (absent at capacity zero), not a new resource account or a hard
+process/device memory ceiling. Ordinary source ownership validation is unchanged.
+Validation: `docs/validation/expert-cache-index-20261208.md`.
+
+
+### Preserve original mapped owners through fixed plugin initializers
+
+Expert slice storage now retains exact mapped provenance alongside the original
+SourceLease. The complete-body bridge keeps mapped immutable initializers in
+internal Compile/Compute slots while the public tensor-body input boundary stays
+runtime-only. Existing resource source lookup certifies their real pointer/range,
+same-domain admission and retained owner; provenance metadata itself grants
+nothing. Ordinary inline literals and strings keep Compile-only sharing, and
+mutable/runtime-rebound banks retain original input behavior. No new ticket,
+resource context or plugin C ABI is added. MLX source tracing validates import
+and lifetime separately from mere compiled-program retention. Global device
+residency, selective paging and async overlap remain open work.
+Validation: `docs/validation/fixed-initializer-source-20261208.md`.
+
+
+### Retain one expert cache across token and selection shapes
+
+Session can now move a proved shape-rebindable expert dispatcher to a new full
+shape key in the same node/context. This preserves original source owners and
+resident target programs across prefill/decode row changes instead of retaining
+several independent caches solely for T. Cold context/type/constant proofs must
+match; owned captures reset before old workspace subscriptions are revoked.
+Workspace is recalculated from actual metadata and the original source validators
+remain active. Ordinary kernels keep exact-shape specialization. No shared mutable
+pool, hot mutex, per-expert credit or wildcard shape key is introduced. Separate
+bank/context specializations and separate operations remain independently cached;
+the backend's actual arena continues to guard physical allocations.
+Validation: `docs/validation/expert-row-rebinding-20261208.md`.
+
+
+### Do not retain failed first-use expert programs
+
+Cold compilation now owns the target program locally through actual preparation
+and execution. The resident cache is published only after that call succeeds;
+error and unwind drop the uncommitted wrapper, with original backend lifetime
+and quarantine obligations preserved. Existing hits, pinning, miss-share logic
+and eviction-before-compile remain. No per-expert reservation or new cache state
+is introduced. Capacity fallback still requires a reliable backend error class
+and settled execution proof; opaque plugin errors continue to propagate.
+Validation: `docs/validation/cold-expert-publication-20261208.md`.
+
+
+### Preserve plugin Compute status as structured evidence
+
+`EpError::PluginExecutionFailed` retains the plugin path, fused-subgraph index,
+raw ORT status code and owned backend message at the host Compute boundary.
+Consumers no longer need to parse the displayed error to inspect that status.
+Unknown numeric codes remain intact; even messages saying “out of memory” do not
+become `OutOfMemory` or authorize replay. The current ORT error vocabulary does
+not itself identify a settled capacity refusal. Native scratch cleanup still
+runs before returning; combined execution/cleanup failures retain the existing
+terminal diagnostic behavior. No new success-path accounting is introduced.
+
+Validation: EP API library 238 passed, 3 environment-dependent tests ignored;
+the new callback test covers success, argument error, engine error and unknown
+code with identical capacity-like text. It checks exact owned fields and an
+actionable displayed error. This is error evidence preservation, not automatic
+fallback, selective paging, completion proof or a performance result.
+
+
+### Borrow unchanged expert-cache source owners
+
+Cache preparation now gathers borrowed inline/source views, validates every
+current operand and compares the same complete identity/offset/extent keys.
+Only a changed complete source set retains new owners. Warm requests preserve
+the existing source leases rather than cloning and dropping every owner.
+Up to eight operand views fit in the existing SmallVec dependency's inline
+storage; larger source programs remain supported through its ordinary spill.
+No per-expert grants, new pool or cached validation exemption is added. Invalid
+or unproven mutable sources still invalidate retained programs; source lookup
+still checks actual backing, bounds, original admission and model ownership.
+
+The full cache-selection suite passed: 46 tests, including 8 real MLX cases on
+M1 Max with the plugin and absent ORT setup recorded in
+[cold expert validation](../validation/cold-expert-publication-20261208.md).
+Coverage includes mutable inputs, empty/large batches, mapped original banks,
+row rebinds, warm hits, eviction and preparation/execution/unwind recovery.
+This removes source-owner churn by construction; it makes no latency, physical
+residency, selective-paging or asynchronous-overlap claim.

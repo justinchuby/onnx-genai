@@ -62,6 +62,7 @@ pub(crate) fn resolve_native_decode_device(
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
+                session_options: Default::default(),
                 provider_name: bridge.provider_name,
                 require_full_graph: session_options.session_config_entries.iter().any(
                     |(key, value)| {

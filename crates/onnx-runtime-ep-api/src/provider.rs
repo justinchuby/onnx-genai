@@ -369,7 +369,7 @@ impl DeviceGraphOwner {
     pub fn new() -> Self {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .unwrap_or_else(|_| {
@@ -406,7 +406,7 @@ impl DeviceValidationOwner {
     pub fn new() -> Self {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .unwrap_or_else(|_| {
@@ -1242,7 +1242,7 @@ impl GraphKernelClaims {
 
 /// Artifact authority available to a graph compiler. Foreign ORT callbacks
 /// are unscoped; native execution supplies its existing private namespace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphKernelScope {
     Unscoped,
     Executor {

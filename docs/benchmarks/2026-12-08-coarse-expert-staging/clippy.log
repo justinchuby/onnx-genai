@@ -1,0 +1,11 @@
+shared_darwin_lock_inode=366497966
+    Checking onnx-runtime-ep-api v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-api)
+    Checking onnx-runtime-optimizer v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-optimizer)
+    Checking onnx-runtime-loader v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-loader)
+    Checking onnx-runtime-quantization v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-quantization)
+    Checking onnx-runtime-ep-plugin v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-plugin)
+    Checking onnx-runtime-ep-cpu v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-cpu)
+    Checking onnx-runtime-operator-selection v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-operator-selection)
+    Checking onnx-runtime-session v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session)
+    Checking onnx-runtime-ep-drift-plugin v0.1.0-dev.6 (/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-drift-plugin)
+    Finished `dev` profile [unoptimized] target(s) in 22.02s

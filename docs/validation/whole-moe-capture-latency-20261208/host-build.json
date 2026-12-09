@@ -1,0 +1,35 @@
+{
+  "reason": "compiler-artifact",
+  "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session#0.1.0-dev.6",
+  "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/Cargo.toml",
+  "target": {
+    "kind": [
+      "lib"
+    ],
+    "crate_types": [
+      "lib"
+    ],
+    "name": "onnx_runtime_session",
+    "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/src/lib.rs",
+    "edition": "2024",
+    "doc": true,
+    "doctest": true,
+    "test": true
+  },
+  "profile": {
+    "opt_level": "3",
+    "debuginfo": 0,
+    "debug_assertions": false,
+    "overflow_checks": false,
+    "test": true
+  },
+  "features": [
+    "cuda-13000",
+    "default"
+  ],
+  "filenames": [
+    "/tmp/nxrt-architecture-followup-target/release/build/onnx-runtime-session/3daa361c8b24f9ca/out/onnx_runtime_session-3daa361c8b24f9ca"
+  ],
+  "executable": "/tmp/nxrt-architecture-followup-target/release/build/onnx-runtime-session/3daa361c8b24f9ca/out/onnx_runtime_session-3daa361c8b24f9ca",
+  "fresh": false
+}

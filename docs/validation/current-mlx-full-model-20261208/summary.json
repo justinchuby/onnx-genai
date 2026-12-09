@@ -1,0 +1,173 @@
+{
+  "scope": "current upstream MLX short teacher-forced full-model correctness and structural capture, not throughput or bounded residency",
+  "comparisons": [
+    {
+      "run": 0,
+      "step": 0,
+      "past": 3,
+      "width": 248320,
+      "greedy": 74,
+      "max_abs_error": 3.337860107421875e-05,
+      "outside_tolerance": 0,
+      "cpu_sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa",
+      "plugin_sha256": "f172170d6797e4ba7f7a372c12a2b77adaff0bf02875315449b7397d2fdfc914"
+    },
+    {
+      "run": 0,
+      "step": 1,
+      "past": 4,
+      "width": 248320,
+      "greedy": 220,
+      "max_abs_error": 4.374980926513672e-05,
+      "outside_tolerance": 0,
+      "cpu_sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae",
+      "plugin_sha256": "4f6d7b7d18f6b10e98572c18bfabaf8dc43c1c12e66072041175af25377c3e98"
+    },
+    {
+      "run": 1,
+      "step": 0,
+      "past": 3,
+      "width": 248320,
+      "greedy": 74,
+      "max_abs_error": 3.337860107421875e-05,
+      "outside_tolerance": 0,
+      "cpu_sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa",
+      "plugin_sha256": "f172170d6797e4ba7f7a372c12a2b77adaff0bf02875315449b7397d2fdfc914"
+    },
+    {
+      "run": 1,
+      "step": 1,
+      "past": 4,
+      "width": 248320,
+      "greedy": 220,
+      "max_abs_error": 4.374980926513672e-05,
+      "outside_tolerance": 0,
+      "cpu_sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae",
+      "plugin_sha256": "4f6d7b7d18f6b10e98572c18bfabaf8dc43c1c12e66072041175af25377c3e98"
+    }
+  ],
+  "operators_outside_plugin": {
+    "::Mod": 2,
+    "pkg.nxrt._private::DequantizePackedGather": 2
+  },
+  "claimed_source_ops": {
+    "::Concat": 418,
+    "::Shape": 632,
+    "::Slice": 918,
+    "::Reshape": 1451,
+    "::Equal": 12,
+    "::Not": 2,
+    "::Where": 82,
+    "::And": 31,
+    "::Mul": 1100,
+    "::BitwiseXor": 2,
+    "::Unsqueeze": 395,
+    "::Add": 510,
+    "::Cast": 1436,
+    "::Cos": 1,
+    "::Sin": 1,
+    "::Gather": 232,
+    "::Range": 21,
+    "::Tile": 1,
+    "::ReduceMean": 245,
+    "::Sqrt": 215,
+    "::Reciprocal": 124,
+    "::DequantizePacked": 423,
+    "::Transpose": 737,
+    "::MatMul": 525,
+    "::Div": 362,
+    "::Swish": 161,
+    "::Sigmoid": 272,
+    "::CausalConvWithState": 31,
+    "::Softplus": 30,
+    "::ReduceSum": 151,
+    "::LinearAttention": 30,
+    "::Flatten": 40,
+    "::Softmax": 40,
+    "::TopK": 50,
+    "::Clip": 40,
+    "::GroupedMatMul": 120,
+    "::Sign": 1,
+    "::Abs": 1,
+    "::Max": 81,
+    "::Neg": 40,
+    "::Identity": 40,
+    "::Expand": 50,
+    "::Sub": 170,
+    "::ConstantOfShape": 60,
+    "::Greater": 40,
+    "::ScatterElements": 50,
+    "::GatherElements": 50,
+    "::Squeeze": 30,
+    "::Pad": 20,
+    "::GreaterOrEqual": 30,
+    "::Less": 50,
+    "::Min": 30,
+    "::Relu": 10,
+    "::ReduceMax": 20,
+    "::CumSum": 20,
+    "::ReduceMin": 10,
+    "::GatherND": 10,
+    "::Attention": 10
+  },
+  "partitions": [
+    22,
+    3,
+    11639
+  ],
+  "region_cache_events": {
+    "MISS": 762,
+    "RETRACE": 702,
+    "HIT": 1584
+  },
+  "packed_region_events": 892,
+  "packed_region_hit_events": 446,
+  "packed_member_occurrences": 1692,
+  "successful_import_events": 878,
+  "exact_unique_import_views": 878,
+  "reported_import_view_bytes": 20671042048,
+  "session_summary": {
+    "claimed_nodes": 11664,
+    "total_nodes": 11668,
+    "claim_pct": "100.0",
+    "fused_subgraphs": 3,
+    "path_decode": 0,
+    "path_prefill": 0,
+    "path_general": 8,
+    "path_eager": 4,
+    "cache_hit": 4,
+    "cache_miss": 2,
+    "cache_retrace": 2,
+    "managed_wrap_bytes": 265012352,
+    "managed_wrap_aligned": 253,
+    "delta_copyout_bytes": 0,
+    "full_copyout_bytes": 273405120
+  },
+  "memory_observations": {
+    "plan": {
+      "minimum_free_percent": 86,
+      "pressure_level_samples": {
+        "1": 79
+      },
+      "maximum_observed_phys_footprint_bytes": 457498576,
+      "maximum_observed_rss_bytes": 18123948032
+    },
+    "cpu": {
+      "minimum_free_percent": 84,
+      "pressure_level_samples": {
+        "1": 87
+      },
+      "maximum_observed_phys_footprint_bytes": 2043619080,
+      "maximum_observed_rss_bytes": 19395559424
+    },
+    "plugin": {
+      "minimum_free_percent": 13,
+      "pressure_level_samples": {
+        "1": 107,
+        "2": 1
+      },
+      "maximum_observed_phys_footprint_bytes": 3492325104,
+      "maximum_observed_rss_bytes": 19378749440
+    }
+  }
+}

@@ -10,7 +10,7 @@
 pub const MAX_GRAPH_NESTING: usize = 128;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
 use std::sync::{
@@ -34,11 +34,12 @@ mod output_allocation;
 pub mod resources;
 mod runtime;
 mod semantic_state;
+mod session_options;
+pub use session_options::PluginSessionOptions;
 pub mod shared_tensor;
 mod weights;
 
-use ffi_helpers::{MAX_PLUGIN_EP_DEVICES, ep_device_hardware, ep_device_metadata};
-use host::{HostGraph, HostNode, HostSupportInfo, check_status, ort_api_base, release_status};
+use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
 
@@ -133,6 +134,7 @@ pub struct PluginExecutionPlan {
 pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
+    session_options: PluginSessionOptions,
 }
 
 impl PluginLibrary {
@@ -154,7 +156,15 @@ impl PluginLibrary {
         Ok(Self {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::new(library),
+            session_options: PluginSessionOptions::default(),
         })
+    }
+
+    /// Supply validated immutable options for every EP created from this image.
+    /// Options are read during CreateEp only; inference dispatch does not inspect them.
+    pub fn with_session_config(mut self, options: PluginSessionOptions) -> Self {
+        self.session_options = options;
+        self
     }
 
     /// Read the optional function-candidacy callback from the pinned image.
@@ -197,8 +207,8 @@ impl LegacyOrtEp {
     ///
     /// `legacy.registration_name`, when present in `config`, is passed to the
     /// plugin's `CreateEpFactories` entry point. This is the only loader option
-    /// interpreted by the ABI bridge; all provider-specific options remain the
-    /// plugin's responsibility when it compiles a graph.
+    /// interpreted by the loader. Other entries are copied to session options
+    /// for the plugin to interpret during CreateEp.
     pub fn load(path: impl AsRef<Path>, config: &EpConfig) -> Result<Self> {
         let path = path.as_ref();
         let registration_name = config
@@ -211,11 +221,24 @@ impl LegacyOrtEp {
                 })
             })
             .transpose()?;
-        Self::load_with_registration_name(path, registration_name.as_deref())
+        let options = PluginSessionOptions::new(
+            config
+                .options
+                .iter()
+                .filter(|(key, _)| key.as_str() != "legacy.registration_name")
+                .map(|(key, value)| (key.clone(), value.clone())),
+        )?;
+        Self::load_with_registration_name(path, registration_name.as_deref(), options)
     }
 
-    fn load_with_registration_name(path: &Path, registration_name: Option<&CStr>) -> Result<Self> {
-        let inner = PluginRuntime::load(path, registration_name)?;
+    fn load_with_registration_name(
+        path: &Path,
+        registration_name: Option<&CStr>,
+        options: PluginSessionOptions,
+    ) -> Result<Self> {
+        // SAFETY: the caller explicitly selected this native plugin.
+        let library = unsafe { PluginLibrary::open(path) }?.with_session_config(options);
+        let inner = PluginRuntime::load_from_library(&library, registration_name)?;
         let name = unsafe {
             (*inner.factory).GetName.and_then(|get_name| {
                 let name = get_name(inner.factory);
@@ -485,17 +508,6 @@ impl PluginExecutionPlan {
             }
         }
 
-        if requirement == PluginClaimRequirement::CompleteTensorBody {
-            // Fixed initializers are exposed by the claim graph at Compile,
-            // rather than occupying caller-supplied Compute input slots.
-            // Runtime-rebound expert banks were stripped by request isolation.
-            for claim in &mut claims {
-                claim
-                    .input_values
-                    .retain(|value| !graph.is_constant_initializer(*value));
-            }
-        }
-
         // Decide allocation from the actual boundary before Compile creates
         // native compute infos. The ordinary ORT GetOutput callback already
         // supports concrete dimensions supplied by Compute.
@@ -513,25 +525,37 @@ impl PluginExecutionPlan {
 
         let mut subgraphs = Vec::with_capacity(claims.len());
         let mut fused_nodes = Vec::with_capacity(claims.len());
-        for (index, claim) in claims.iter().enumerate() {
-            subgraphs.push(
-                HostGraph::new_for_claim(
-                    graph,
-                    claim,
-                    host.resource_domain.clone(),
-                    initializer_resolver,
-                )
-                .map_err(|reason| EpError::EpLoadFailed {
-                    path: library_path.to_path_buf(),
-                    reason,
+        let mut input_bindings = Vec::with_capacity(claims.len());
+        for (index, claim) in claims.iter_mut().enumerate() {
+            let mut compile_claim = claim.clone();
+            let mut subgraph = HostGraph::new_for_claim(
+                graph,
+                claim,
+                host.resource_domain.clone(),
+                initializer_resolver,
+            )
+            .map_err(|reason| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason,
+            })?;
+            let bindings = if requirement == PluginClaimRequirement::CompleteTensorBody {
+                let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
+                compile_claim = compiled;
+                bindings
+            } else {
+                Vec::new()
+            };
+            input_bindings.push(bindings);
+            subgraphs.push(subgraph);
+
+            fused_nodes.push(
+                HostNode::fused(graph, &compile_claim, index).map_err(|reason| {
+                    EpError::EpLoadFailed {
+                        path: library_path.to_path_buf(),
+                        reason,
+                    }
                 })?,
             );
-            fused_nodes.push(HostNode::fused(graph, claim, index).map_err(|reason| {
-                EpError::EpLoadFailed {
-                    path: library_path.to_path_buf(),
-                    reason,
-                }
-            })?);
         }
         // Install before Compile, including its failure/partial-info cleanup.
         // No source owner holds a Runtime/Plan back-reference.
@@ -594,6 +618,7 @@ impl PluginExecutionPlan {
                 host_provider: host_provider.clone(),
                 resource_domain: host.resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                input_bindings: std::mem::take(&mut input_bindings[index]),
                 info,
                 // SAFETY: info is this pinned image's live, non-null Compile result.
                 semantic_state: unsafe { semantic_state::query(&semantic_api, info) },
@@ -854,199 +879,33 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     /// the groups; it is the Stage-1 capability discovery boundary.
     pub fn query_plugin_capabilities(
         &self,
-        library_path: impl AsRef<Path>,
+        library: &PluginLibrary,
         registration_name: Option<&CStr>,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     ) -> Result<Vec<SubgraphClaim>> {
-        let library_path = library_path.as_ref();
         let graph = self.view.graph();
         let host = HostGraph::new(graph, None, initializer_resolver).map_err(|reason| {
             EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
+                path: library.path.clone(),
                 reason,
             }
         })?;
+        // Capability-only and compiled paths use the same configured factory,
+        // Host-device arrays and RAII teardown, including callback failures.
+        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
         let mut support = HostSupportInfo::default();
-
-        // SAFETY: Loading a user-selected plugin library is the required ORT
-        // plugin mechanism. We keep the Library alive until factory/EP release
-        // completes, and resolve only the documented C ABI symbols.
-        let lib = unsafe { libloading::Library::new(library_path) }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "failed to open plugin dynamic library ({err}); fix by building the plugin dylib and passing the correct absolute path"
-                ),
-            }
-        })?;
-
-        type CreateEpFactories = unsafe extern "C" fn(
-            *const c_char,
-            *const ort::OrtApiBase,
-            *const ort::OrtLogger,
-            *mut *mut ort::OrtEpFactory,
-            usize,
-            *mut usize,
-        ) -> *mut ort::OrtStatus;
-        type ReleaseEpFactory = unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus;
-
-        // SAFETY: Symbol types match ONNX Runtime's plugin EP C ABI. The symbol
-        // is called before `lib` is dropped, so the function pointer remains valid.
-        let create = unsafe { lib.get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
-                ),
-            }
-        })?;
-        // SAFETY: Optional release symbol from the same plugin ABI. Absence is
-        // tolerated because some hosts keep factories alive for process lifetime.
-        let release_factory = unsafe { lib.get::<ReleaseEpFactory>(b"ReleaseEpFactory") }.ok();
-
-        let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
-        let mut num_factories = 0usize;
-        let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
-        // SAFETY: All out-pointers reference live stack storage, and the API base
-        // points at process-lifetime vtables built below.
         let status = unsafe {
-            create(
-                name_ptr,
-                ort_api_base(),
-                ptr::null(),
-                factories.as_mut_ptr(),
-                factories.len(),
-                &mut num_factories,
-            )
-        };
-        check_status(library_path, "CreateEpFactories", status)?;
-        if num_factories == 0 || factories[0].is_null() {
-            return Err(EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "CreateEpFactories returned no factories; fix by checking that the plugin supports this platform and ORT API version".into(),
-            });
-        }
-
-        let factory = factories[0];
-
-        // Ask the factory which devices it supports, and hand exactly those
-        // back when creating the provider.
-        //
-        // An earlier version passed `num_devices = 1` with both arrays null,
-        // which happened to work because the one plugin tested does not
-        // dereference them. The contract says these are the devices the
-        // provider "was selected to use", so any plugin is entitled to read
-        // them, and a count that describes no array is a crash waiting for a
-        // different plugin.
-        let mut ep_devices: [*mut ort::OrtEpDevice; MAX_PLUGIN_EP_DEVICES] =
-            [ptr::null_mut(); MAX_PLUGIN_EP_DEVICES];
-        let mut num_ep_devices = 0usize;
-        // SAFETY: the factory came from the plugin; the out-array and count
-        // reference live stack storage sized by `max_ep_devices`. The input
-        // device list is empty, which the API permits: a plugin that owns its
-        // own hardware (rather than describing one ORT enumerated) creates its
-        // devices here.
-        let status = unsafe {
-            let get_devices =
-                (*factory)
-                    .GetSupportedDevices
-                    .ok_or_else(|| EpError::EpLoadFailed {
-                        path: library_path.to_path_buf(),
-                        reason: "OrtEpFactory.GetSupportedDevices is null; fix by using a \
-                                 complete plugin EP factory"
-                            .into(),
-                    })?;
-            get_devices(
-                factory,
-                ptr::null(),
-                0,
-                ep_devices.as_mut_ptr(),
-                ep_devices.len(),
-                &mut num_ep_devices,
-            )
-        };
-        check_status(library_path, "OrtEpFactory.GetSupportedDevices", status)?;
-        if num_ep_devices == 0 {
-            return Err(EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "the plugin reported no supported devices; fix by checking that its \
-                         hardware is present and its driver is installed"
-                    .into(),
-            });
-        }
-        let num_ep_devices = num_ep_devices.min(ep_devices.len());
-
-        // Unpack each OrtEpDevice into the hardware device and metadata that
-        // CreateEp wants, keeping the two arrays index-aligned.
-        let mut hardware: Vec<*const ort::OrtHardwareDevice> = Vec::with_capacity(num_ep_devices);
-        let mut metadata: Vec<*const ort::OrtKeyValuePairs> = Vec::with_capacity(num_ep_devices);
-        for device in ep_devices.iter().take(num_ep_devices) {
-            // SAFETY: each entry was written by the factory above and is
-            // non-null for indices below `num_ep_devices`. The accessors are
-            // pure reads on the plugin-owned device.
-            unsafe {
-                hardware.push(ep_device_hardware(*device));
-                metadata.push(ep_device_metadata(*device));
-            }
-        }
-
-        let mut ep: *mut ort::OrtEp = ptr::null_mut();
-        // SAFETY: the factory came from the plugin, and the two arrays are
-        // index-aligned and exactly `num_ep_devices` long, matching the count.
-        let status = unsafe {
-            let create_ep = (*factory).CreateEp.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEpFactory.CreateEp is null; fix by using a complete plugin EP factory"
-                    .into(),
-            })?;
-            create_ep(
-                factory,
-                hardware.as_ptr(),
-                metadata.as_ptr(),
-                num_ep_devices,
-                ptr::null(),
-                ptr::null(),
-                &mut ep,
-            )
-        };
-        check_status(library_path, "OrtEpFactory.CreateEp", status)?;
-        if ep.is_null() {
-            return Err(EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEpFactory.CreateEp returned a null EP; fix by checking plugin device requirements and options".into(),
-            });
-        }
-
-        // SAFETY: The EP pointer is valid until released by the factory. The graph
-        // and support objects outlive the call and are never mutated concurrently.
-        let status = unsafe {
-            let get_capability = (*ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEp.GetCapability is null; fix by using a plugin EP that implements capability discovery".into(),
+            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
+                path: library.path.clone(),
+                reason: "OrtEp.GetCapability is null; use a plugin that implements graph capability discovery".into(),
             })?;
             get_capability(
-                ep,
+                runtime.ep,
                 host.as_ort_graph(),
                 &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
             )
         };
-        let result = check_status(library_path, "OrtEp.GetCapability", status)
-            .map(|()| support.into_claims(graph, EpId(0)));
-
-        // SAFETY: Release callbacks belong to the factory/EP returned above and
-        // are invoked before the dynamic library is unloaded.
-        unsafe {
-            if let Some(release_ep) = (*factory).ReleaseEp {
-                release_ep(factory, ep);
-            }
-            if let Some(release_factory) = release_factory {
-                let st = release_factory(factory);
-                if !st.is_null() {
-                    release_status(st);
-                }
-            }
-        }
-
-        result
+        check_status(&library.path, "OrtEp.GetCapability", status)?;
+        Ok(support.into_claims(graph, EpId(0)))
     }
 }

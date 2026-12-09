@@ -10,7 +10,7 @@ use onnx_runtime_ir::{DataType, packed_routed::Op};
 
 pub(super) struct Native(pub(super) Op);
 
-trait Accumulator:
+pub(super) trait Accumulator:
     dtype::NumericElem + Default + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self>
 {
     fn can_borrow_dtype(dtype: DataType) -> bool {
@@ -148,6 +148,17 @@ fn source<'a, F: Accumulator>(
     }
 }
 
+/// Shared scalar contraction order for Native grouped execution and dense
+/// CPU misses in independently placed projections. Bias remains a later phase.
+#[inline]
+pub(super) fn ordered_dot<F: Accumulator>(input: &[F], mut weight: impl FnMut(usize) -> F) -> F {
+    let mut sum = F::default();
+    for (k, &value) in input.iter().enumerate() {
+        sum = sum + value * weight(k);
+    }
+    sum
+}
+
 // Arithmetic order is the original Native grouped implementation, writing into
 // admitted output instead of returning a payload Vec.
 fn grouped<F: Accumulator>(
@@ -163,15 +174,14 @@ fn grouped<F: Accumulator>(
         let g = groups[route];
         let token = route / l.selections;
         for (n, out) in row.iter_mut().enumerate() {
-            let mut sum = F::default();
-            for k in 0..l.k {
+            let sum = ordered_dot(&x[token * l.k..(token + 1) * l.k], |k| {
                 let i = if l.transposed {
                     n * l.k + k
                 } else {
                     k * l.n + n
                 };
-                sum = sum + x[token * l.k + k] * weights[g * l.k * l.n + i];
-            }
+                weights[g * l.k * l.n + i]
+            });
             // ONNX stores MatMul before Add; half/bf16 must round here.
             *out = if let Some(b) = b {
                 F::round(sum, dtype) + b[g * l.n + n]

@@ -243,7 +243,7 @@ const VALIDATION_MAX_GENERATION: u64 = u64::MAX >> VALIDATION_PHASE_BITS;
 fn next_validation_runtime_id() -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     NEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
         })
         .unwrap_or_else(|_| {
@@ -283,7 +283,7 @@ fn validation_generation(word: u64) -> u64 {
 }
 
 fn take_validation_generation(next: &AtomicU64) -> Result<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
         (generation < VALIDATION_MAX_GENERATION).then_some(generation + 1)
     })
     .map_err(|_| {
@@ -3305,7 +3305,7 @@ impl CudaRuntime {
         // of the budget.
         if self
             .raw_pool_retained
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 (held + class_bytes <= limit).then_some(held + class_bytes)
             })
             .is_err()

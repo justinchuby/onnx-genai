@@ -491,7 +491,7 @@ impl LeaseLedger {
     }
 
     fn release_mapped_allowance(&self, tier: Tier, bytes: u64) {
-        let _ = self.mapped_allowance_reserved[tier.index()].fetch_update(
+        let _ = self.mapped_allowance_reserved[tier.index()].try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |reserved| Some(reserved.saturating_sub(bytes)),
@@ -530,7 +530,7 @@ impl LeaseLedger {
 
     fn release_mapped_growth(&self, tier: Tier, bytes: u64) {
         let _gate = self.claim_gate(tier);
-        let _ = self.mapped_growth_reserved[tier.index()].fetch_update(
+        let _ = self.mapped_growth_reserved[tier.index()].try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |reserved| Some(reserved.saturating_sub(bytes)),

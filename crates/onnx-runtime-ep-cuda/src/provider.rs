@@ -321,7 +321,7 @@ static NEXT_ARTIFACT_PROVIDER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn issue_artifact_provider_id() -> Result<ExecutorArtifactProviderId> {
     NEXT_ARTIFACT_PROVIDER_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
         })
         .map(ExecutorArtifactProviderId::from_raw)
@@ -3048,7 +3048,7 @@ impl CudaExecutionProvider {
 
     fn next_route_finalization_admission(&self) -> Result<u64> {
         self.next_route_finalization_admission
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| {

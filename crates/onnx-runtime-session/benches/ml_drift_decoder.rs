@@ -186,6 +186,7 @@ fn run_stage(
             device_label,
             device_label,
             host,
+            Default::default(),
         )?;
         if require_full_ep {
             builder

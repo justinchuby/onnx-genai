@@ -10,6 +10,7 @@ use crate::{OptimizationPass, PassContext, Result, quantized_grouped::literal};
 use onnx_runtime_ir::routed_moe::{BankEncoding, OP, THRESHOLD};
 
 pub mod softmax_first;
+pub mod softmax_first_expand;
 
 pub struct RoutedMoeFusion;
 

@@ -1,0 +1,23 @@
+{
+  "scope": "GPU numerical and structural qualification; no performance claim",
+  "base_commit": "47cdd5950ffb926846d095502b65491ae4146aa0",
+  "mlx_pull_request": "https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/189",
+  "mlx_merge_commit": "d9f87534b1469b86e4ee122eaafeb929cda95c50",
+  "plugin_sha256": "b247a621aab7b78a6d07920a57016bed604f1402c45d1f1c3f0ac1531102406a",
+  "host_test_executable_sha256": "4152ec96096c60386c88a83d14b880b763eacf83f57a0108d951e5906afce22b",
+  "host": "Apple M1 Max; macOS 27.0.1",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "lock_inode": 366497966,
+  "source_sha256": {
+    "crates/onnx-runtime-session/src/executor/native_graph_tests.rs": "8ef664e9e8cc41ad8d9b715f91bdb4cbd22e49c5ddc5a0fb81762988cdfa5b90"
+  },
+  "sha256": {
+    "clippy.log.gz": "c85886c53145c95dc0a2288b56ae770b0c21307a76d2e21e83c260bb9cefddef",
+    "fixed.log.gz": "5332c9cbcd8095bf54b219d011e5cc76773ab0766a6c0424ebdf003bf6f375c2",
+    "fixed.trace.json.gz": "16e534354727d6d9f4770ad6f1b5d92995b47eab523c0e318990cb873a4750c2",
+    "mutable.log.gz": "023fe4e25ab07a69267f17d6e9d893a3f942947501cafd2765aef942289d67fe",
+    "mutable.trace.json.gz": "1b38966ddac77cb1c19a0777757a0a9c0e3d50b76ecdff38380bdf2fe25ab538",
+    "dynamic.log.gz": "da18be378f3d1f525994e1d19e8325216af34952b784b60265f9d2ffefbe4a34",
+    "dynamic.trace.json.gz": "044980000ea81ba58abd2456c34d296ca186647005ba50ff53afc8f1ddc2bbb0"
+  }
+}

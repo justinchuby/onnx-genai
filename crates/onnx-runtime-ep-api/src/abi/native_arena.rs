@@ -55,6 +55,19 @@ struct Factory {
     >,
 }
 type GetFactory = unsafe extern "C" fn(u32, *mut *const Factory, *mut c_char, usize) -> i32;
+
+/// Context must retain the typed admission cause. A failed reservation is not
+/// evidence that the plugin image could not be loaded, nor permission to replay.
+#[derive(Debug, thiserror::Error)]
+#[error("prepare {class:?} native arena from {path} ({capacity:?} requested bytes): {source}")]
+struct PreparationError {
+    path: std::path::PathBuf,
+    class: ResourceClass,
+    capacity: crate::CapacityRange,
+    #[source]
+    source: EpError,
+}
+
 fn failure(operation: &str, status: i32, message: &[c_char]) -> EpError {
     let bytes: Vec<u8> = message
         .iter()
@@ -132,16 +145,82 @@ impl NativeArenaFactory {
         &self,
         funding: &ResourceFunding,
         class: ResourceClass,
-        requested_bytes: u64,
+        capacity: crate::CapacityRange,
     ) -> Result<ResourceScope> {
-        prepare(&self.image, funding, class, requested_bytes).map_err(|source| {
-            EpError::EpLoadFailed {
-                path: self.path.clone(),
-                reason: format!(
-                    "prepare {class:?} native arena ({requested_bytes} requested bytes): {source}"
-                ),
-            }
+        prepare(&self.image, funding, class, capacity)
+            .map_err(|source| preparation_error(&self.path, class, capacity, source))
+    }
+    /// Prepare one cold group. If preferences consume a later arena's required
+    /// capacity, release the incomplete group and retry all minima once. Only a
+    /// typed pre-backing admission refusal permits this retry.
+    pub fn prepare_scopes(
+        &self,
+        funding: &ResourceFunding,
+        requests: &[(ResourceClass, crate::CapacityRange)],
+    ) -> Result<Vec<ResourceScope>> {
+        prepare_group(requests, |class, capacity| {
+            self.prepare_scope(funding, class, capacity)
         })
+    }
+}
+
+fn prepare_group<T>(
+    requests: &[(ResourceClass, crate::CapacityRange)],
+    mut prepare: impl FnMut(ResourceClass, crate::CapacityRange) -> Result<T>,
+) -> Result<Vec<T>> {
+    let attempt: Result<Vec<T>> = requests
+        .iter()
+        .map(|&(class, capacity)| prepare(class, capacity))
+        .collect();
+    match attempt {
+        Ok(scopes) => Ok(scopes),
+        Err(error)
+            if requests
+                .iter()
+                .any(|(_, range)| range.minimum() != range.preferred())
+                && admission_refusal(&error) =>
+        {
+            // collect already dropped the partial group before reaching here.
+            requests
+                .iter()
+                .map(|&(class, range)| prepare(class, crate::CapacityRange::exact(range.minimum())))
+                .collect()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn admission_refusal(error: &EpError) -> bool {
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(onnx_runtime_memory_governor::AllocationTransactionError::Memory(
+            onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
+            | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+        )) = cause.downcast_ref()
+        {
+            return true;
+        }
+        let Some(source) = cause.source() else {
+            return false;
+        };
+        cause = source;
+    }
+}
+
+fn preparation_error(
+    path: &std::path::Path,
+    class: ResourceClass,
+    capacity: crate::CapacityRange,
+    source: EpError,
+) -> EpError {
+    EpError::Backend {
+        operation: "prepare native resource arena",
+        source: Box::new(PreparationError {
+            path: path.to_path_buf(),
+            class,
+            capacity,
+            source,
+        }),
     }
 }
 
@@ -149,7 +228,7 @@ fn prepare(
     image: &std::sync::Arc<super::code::NativeCodeImage>,
     funding: &ResourceFunding,
     class: ResourceClass,
-    requested_bytes: u64,
+    capacity_range: crate::CapacityRange,
 ) -> Result<ResourceScope> {
     // SAFETY: this is the backend-selected native arena C ABI entry point.
     let get = unsafe { image.library().get::<GetFactory>(b"nxrt_get_native_arena_factory\0") }
@@ -223,29 +302,52 @@ fn prepare(
     }
     .resolve()
     .map_err(EpError::KernelFailed)?;
-    let mut capacity = 0;
-    message.fill(0);
-    // SAFETY: callbacks were validated and the code/context are still pinned.
-    let status = unsafe {
-        table.capacity.unwrap()(
-            table.context,
-            requested_bytes,
-            &mut capacity,
-            message.as_mut_ptr(),
-            message.len(),
-        )
+    let rounded = |requested| -> Result<u64> {
+        let mut capacity = 0;
+        let mut message = [0; 1024];
+        // SAFETY: callbacks were validated and code/context remain pinned.
+        let status = unsafe {
+            table.capacity.unwrap()(
+                table.context,
+                requested,
+                &mut capacity,
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        };
+        if status != 0 {
+            return Err(failure("capacity query", status, &message));
+        }
+        if capacity < requested || capacity == 0 {
+            return Err(failure(
+                "capacity query returned zero or less than requested",
+                2,
+                &message,
+            ));
+        }
+        Ok(capacity)
     };
-    if status != 0 {
-        return Err(failure("capacity query", status, &message));
+    // Validate both sizes before admitting anything. An optional malformed
+    // request is an error, not a reason to silently choose another size.
+    let minimum = rounded(capacity_range.minimum())?;
+    let preferred = if capacity_range.minimum() == capacity_range.preferred() {
+        minimum
+    } else {
+        rounded(capacity_range.preferred())?
+    };
+    if preferred < minimum {
+        return Err(EpError::KernelFailed("native arena capacity rounding is not monotonic; fix the backend capacity query before admitting backing".into()));
     }
-    if capacity < requested_bytes || capacity == 0 {
-        return Err(failure(
-            "capacity query returned zero or less than requested",
-            2,
-            &message,
-        ));
-    }
-    let grant = NonNull::from(Box::leak(Box::new(funding.reserve(class, capacity)?)));
+    let grant = if preferred == minimum {
+        funding.reserve(class, minimum)?
+    } else {
+        match funding.try_reserve(class, preferred)? {
+            Some(grant) => grant,
+            None => funding.reserve(class, minimum)?,
+        }
+    };
+    let capacity = grant.bytes();
+    let grant = NonNull::from(Box::leak(Box::new(grant)));
     let mut handle = ptr::null_mut();
     message.fill(0);
     // SAFETY: ownership of the unique grant transfers on entry, even on error.
@@ -370,7 +472,7 @@ mod tests {
             .expect("set NXRT_MLX_PLUGIN_PATH to the resource-enabled MLX plugin dylib");
         // SAFETY: this explicit test selects a plugin implementing the native factory ABI.
         let image = super::super::code::NativeCodeImage::new(
-            unsafe { libloading::Library::new(path) }.unwrap(),
+            unsafe { libloading::Library::new(&path) }.unwrap(),
         );
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
             host_bytes: 2 << 20,
@@ -395,20 +497,68 @@ mod tests {
         let funding = domain
             .register_funding(authority.clone(), "MLX native factory test")
             .unwrap();
-        let scope = prepare(&image, &funding, ResourceClass::StepWorkspace, 1 << 20).unwrap();
+        let factory = NativeArenaFactory {
+            image: image.clone(),
+            path: path.into(),
+        };
+        let group = factory
+            .prepare_scopes(
+                &funding,
+                &[
+                    (
+                        ResourceClass::Weights,
+                        crate::CapacityRange::new(512 << 10, 2 << 20).unwrap(),
+                    ),
+                    (
+                        ResourceClass::SessionWorkspace,
+                        crate::CapacityRange::exact(512 << 10),
+                    ),
+                    (
+                        ResourceClass::StepWorkspace,
+                        crate::CapacityRange::exact(512 << 10),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(group.len(), 3);
+        assert!(group.iter().all(|scope| scope.capacity() == 512 << 10));
+        drop(group);
+        let scope = factory
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                crate::CapacityRange::new(1 << 20, 4 << 20).unwrap(),
+            )
+            .unwrap();
         let charged = scope.capacity();
-        assert!(charged >= 1 << 20);
+        assert!((1 << 20..4 << 20).contains(&charged));
         assert_eq!(books.used(Tier::Host), charged);
         assert_eq!(manager.process_used(Tier::Host), charged);
         assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
-        let error = prepare(&image, &funding, ResourceClass::Weights, 4 << 20)
+        let preferred_scope = factory
+            .prepare_scope(
+                &funding,
+                ResourceClass::Weights,
+                crate::CapacityRange::new(512 << 10, 1 << 20).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(preferred_scope.capacity(), 1 << 20);
+        drop(preferred_scope);
+        let error = factory
+            .prepare_scope(
+                &funding,
+                ResourceClass::Weights,
+                crate::CapacityRange::exact(4 << 20),
+            )
             .err()
             .expect("physical cap must reject before native creation");
         assert!(
             error.to_string().contains("admit native resource capacity"),
             "{error}"
         );
+        assert!(admission_refusal(&error), "{error}");
         assert_eq!(manager.process_used(Tier::Host), charged);
+        drop(factory);
         let (array, free_array) = escaped_array(&image, &scope);
         drop(scope);
         drop(image);
@@ -435,6 +585,120 @@ mod tests {
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
         manager.remove_authority(&authority).unwrap();
     }
+    #[test]
+    fn arena_context_preserves_actual_admission_error_and_healthy_retry() {
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 1024,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let authority = manager
+            .register_authority(DeviceKey::HOST, "arena admission test", Arc::new(()), books)
+            .unwrap();
+        let domain = ResourceDomain::new(&manager);
+        let funding = domain.register_funding(authority, "arena test").unwrap();
+        let rejected = funding
+            .reserve(ResourceClass::Weights, 2048)
+            .err()
+            .expect("oversized native backing must be rejected");
+        let error = preparation_error(
+            std::path::Path::new("selected-native-plugin.dylib"),
+            ResourceClass::Weights,
+            crate::CapacityRange::exact(2048),
+            rejected,
+        );
+        assert!(admission_refusal(&error));
+        let text = error.to_string();
+        for expected in [
+            "selected-native-plugin.dylib",
+            "Weights",
+            "2048",
+            "admit native resource capacity",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        let healthy = funding.reserve(ResourceClass::Weights, 512).unwrap();
+        assert_eq!(healthy.bytes(), 512);
+    }
+
+    #[test]
+    fn cold_group_releases_preferences_before_retrying_minima_and_never_replays_native_errors() {
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 1024,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let authority = manager
+            .register_authority(DeviceKey::HOST, "group test", Arc::new(()), books)
+            .unwrap();
+        let domain = ResourceDomain::new(&manager);
+        let funding = domain.register_funding(authority, "group").unwrap();
+        let requests = [
+            (
+                ResourceClass::Weights,
+                crate::CapacityRange::new(256, 1024).unwrap(),
+            ),
+            (
+                ResourceClass::StepWorkspace,
+                crate::CapacityRange::exact(256),
+            ),
+        ];
+        let mut attempts = Vec::new();
+        let group = prepare_group(&requests, |class, range| {
+            attempts.push(range);
+            funding.reserve(class, range.preferred())
+        })
+        .unwrap();
+        assert_eq!(
+            attempts.iter().map(|r| r.preferred()).collect::<Vec<_>>(),
+            [1024, 256, 256, 256]
+        );
+        assert_eq!(group.iter().map(ResourceGrant::bytes).sum::<u64>(), 512);
+        drop(group);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        let mut calls = 0;
+        let failed: Result<Vec<ResourceGrant>> = prepare_group(&requests, |_, _| {
+            calls += 1;
+            Err(EpError::KernelFailed(
+                "capacity exhausted in native create".into(),
+            ))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn arena_context_does_not_turn_backend_diagnostics_into_capacity_refusal() {
+        let error = preparation_error(
+            std::path::Path::new("selected-native-plugin.dylib"),
+            ResourceClass::Weights,
+            crate::CapacityRange::exact(2048),
+            EpError::KernelFailed("capacity exhausted: native context unavailable".into()),
+        );
+        assert!(!admission_refusal(&error));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<EpError>()
+            .unwrap();
+        assert!(
+            matches!(source, EpError::KernelFailed(message) if message.contains("context unavailable"))
+        );
+    }
+
     #[test]
     fn native_error_preserves_utf8_and_stops_at_nul_on_signed_or_unsigned_c_char() {
         let bytes = b"caf\xc3\xa9\0ignored";

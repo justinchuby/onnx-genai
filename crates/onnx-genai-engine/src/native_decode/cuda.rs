@@ -5879,7 +5879,7 @@ impl DecodeCudaState {
             );
         }
         let state_instance = CUDA_STATE_INSTANCE_IDS
-            .fetch_update(
+            .try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| current.checked_add(1),

@@ -1,0 +1,4 @@
+{
+  "returncode": 1,
+  "stderr": "Error: Custom { kind: InvalidInput, error: \"--cache-mib must be positive; omit it for the estimated-cost path\" }\n"
+}

@@ -1,0 +1,114 @@
+{
+  "source_revision": "b3067b184010ec2ecef461f75bf0833d005dc130",
+  "source_tree": "e8775400b1144fdd6c6aeea5952f5df83339332a",
+  "source_sha256": {
+    "crates/onnx-genai-engine/examples/native_checkpoint_probe.rs": "c3f087a45a626e43064d62352f0ff24d35e9e1b83b03e3a965a57de14876f41c",
+    "crates/onnx-genai-engine/src/engine/decode_backend.rs": "379fef2272e7194e38fc136c410f8bb4330f457965aa75a27430740328584eff",
+    "crates/onnx-genai-engine/src/engine/load.rs": "385942b2fdcaf18eee804505a49bc6e1e2677dd421e02eeee732ca44d0dcd73a",
+    "crates/onnx-genai-engine/src/engine/native_host_source_tests.rs": "8b0432bb4104d58da65f8b446942741d2f730a150853ab26aa988583659d079c",
+    "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs": "04768926aa746f90186191ba692503b1fecf579b9489bb131fa4deeef7486e22",
+    "crates/onnx-genai-engine/src/native_decode/engine_controlflow_snapshot_tests.rs": "44586b19fd73f2d94c51fdb7d4871abe8ec2df6eb98a6d9740209436aba39713",
+    "crates/onnx-genai-engine/src/native_decode/external_kv.rs": "0271ea6c29be8c8b1abeacd7ddba58ad8880482c56cdd2f8f55a92b992bd3438",
+    "crates/onnx-genai-engine/src/native_decode/native_plugin_arena_tests.rs": "d922be766669eb2dc93100356148885ae54cec4f92fd235bfea21305f09b92e2",
+    "crates/onnx-genai-engine/src/native_decode/native_plugin_constant_fusion_tests.rs": "18913d3174e2476341e5d4332be2ea2353ab26164797f38f41b73a49e0c25e9b",
+    "crates/onnx-genai-engine/src/native_decode_device.rs": "88a29c9c2c23e935b644c082ac5887991ed013dc9d35fd172fe28b3db472e705",
+    "crates/onnx-genai-engine/src/pipeline/native_plugin_arena_tests.rs": "f7df0f5fa4966d491c69111099f16f4c8b9bd3ec037ce780b9d0f32b8f4f7494",
+    "crates/onnx-runtime-ep-api/src/abi/native_arena.rs": "7661ceeac3e0c8eae62813695989e5a48d0a0b024ea36c20efa1a70cc29e89d8",
+    "crates/onnx-runtime-ep-api/src/resources.rs": "454d3347395904948d5c1c0b5744d2a0872d478ac787ee4edba99cc8bf4d3d79",
+    "crates/onnx-runtime-memory-governor/src/manager.rs": "25d88b962de3872fa75056e74947646b310f82ba338882e490797e6f31d6444b",
+    "crates/onnx-runtime-session/benches/expert_cost_calibration.rs": "0d2029da115a7bb878a7c075cf1d15d57da10cb220c947d37d591ee766e5a26d",
+    "crates/onnx-runtime-session/src/executor/expert_dispatch_tests.rs": "40caaf3955c6057308ce862d524f202018d8e6ce9587e847177614b4742e1239",
+    "crates/onnx-runtime-session/src/executor/expert_dispatch_tests/cache_selection.rs": "c73a2ccbea810d014ef265ee68e3766bd897315db2447f8f0085df65ab2e328e",
+    "crates/onnx-runtime-session/src/executor/expert_dispatch_tests/dynamic_selection.rs": "dac9d94973a6cc28f06ea0d0544979f52213644278c5c21d707e9d30b19a225e",
+    "crates/onnx-runtime-session/src/executor/expert_source_import_tests.rs": "b31975ea21ec6770aa688b1651380054c48424015eb31a7b15513401e7b9cc73",
+    "crates/onnx-runtime-session/src/executor/loaded_expert_source_tests.rs": "28b32b03d669f732f069af63d9b4c0172408b33f8e402b81e9b5519efa6f2e0a",
+    "crates/onnx-runtime-session/src/executor/native_graph_tests.rs": "6c2852d46810f3731161251418a0e82fb1e7f25928aff1031c971304074dd5cf",
+    "crates/onnx-runtime-session/src/executor/resources_tests.rs": "53d4a03818a0ceb794e970cfbf0e06d2aacd26cfa68bfe20d436207148818139",
+    "crates/onnx-runtime-session/src/tensor/mlx_input_backing_tests.rs": "a6deb30b940ea792fa3fb64e4929fcb9e9d0f6dfc5397365cd48bc84797870de"
+  },
+  "checks": {
+    "governor": {
+      "sha256": "eecfabcd06ebdbe6c0611772838e75b893147218417a55a01bac5a3931fed669",
+      "uncompressed_bytes": 11593
+    },
+    "api": {
+      "sha256": "ad838af5dcf6586e45d58f7eaccce7e285a3dc67045187a3ede26512f690d7a2",
+      "uncompressed_bytes": 26100
+    },
+    "callers": {
+      "sha256": "256ebf3ba038fdfe647485a4c9a2f692fd386aeafa4695de1c86e4edef830c50",
+      "uncompressed_bytes": 3808
+    },
+    "session": {
+      "sha256": "2634fecdb0c5439aff26be96cb25d99b81ef7d73831cc902eb6b6120708c8d90",
+      "uncompressed_bytes": 82462
+    },
+    "engine": {
+      "sha256": "c46787f9c165409b108daa02aa06011bd4704a0740de7a7219f5d0155db3e5ce",
+      "uncompressed_bytes": 4462
+    },
+    "parser": {
+      "sha256": "aea07556c32072f1c20359a341a876f9746decdec4b991925efbc2a2441e1dfa",
+      "uncompressed_bytes": 3928
+    },
+    "clippy": {
+      "sha256": "53c6f8aa97ab0232fda3371a38a10dbf9766bb65ac9c34ea43c9c8e41bdac74d",
+      "uncompressed_bytes": 4227
+    },
+    "gpu-api": {
+      "sha256": "86396000fb63a30105189e5b9ef09691f7750dca124b7e5c76174709c3e57e43",
+      "uncompressed_bytes": 213
+    },
+    "gpu-warm": {
+      "sha256": "2b1e2ccceacdf9da241d56d9a057ce949ed628322b707ca1a4acd94c5866609a",
+      "uncompressed_bytes": 226
+    },
+    "gpu-recovery": {
+      "sha256": "7ba59e978c74af5b613a32b93f8622ce1979fe071faeae7f11cd0405718d91b2",
+      "uncompressed_bytes": 247
+    }
+  },
+  "hardware": "Apple M1 Max, 32 GiB unified memory; macOS 27.0.1",
+  "rust": "1.100.1 (20ddd0171 2026-11-25)",
+  "gpu_receipt": {
+    "plugin_sha256": "cff161515f78b66dd3a1873315de6a9bec3cf0ac0537f7ab0238ec4e5c873bb4",
+    "api_binary_sha256": "131ce8c1687cc2486e217e5ccfc7f8916fb8998c87aa2835fbbfacb2669fcc19",
+    "engine_binary_sha256": "95a64779e145e5a238fa0851d9caaa85a2909df8d283c907e9fdacca67f878c9",
+    "tests": [
+      {
+        "name": "abi::native_arena::tests::mlx_factory_holds_real_physical_grant_until_final_scope_drop",
+        "returncode": 0,
+        "command": [
+          "/tmp/nxrt-arena-range-frozen-api-tests",
+          "--exact",
+          "abi::native_arena::tests::mlx_factory_holds_real_physical_grant_until_final_scope_drop",
+          "--ignored",
+          "--nocapture"
+        ]
+      },
+      {
+        "name": "native_decode::tests::native_plugin_arena_tests::engine_plugin_arenas_execute_real_warm_generation",
+        "returncode": 0,
+        "command": [
+          "/tmp/nxrt-arena-range-frozen-engine-tests",
+          "--exact",
+          "native_decode::tests::native_plugin_arena_tests::engine_plugin_arenas_execute_real_warm_generation",
+          "--ignored",
+          "--nocapture"
+        ]
+      },
+      {
+        "name": "native_decode::tests::native_plugin_arena_tests::plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas",
+        "returncode": 0,
+        "command": [
+          "/tmp/nxrt-arena-range-frozen-engine-tests",
+          "--exact",
+          "native_decode::tests::native_plugin_arena_tests::plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas",
+          "--ignored",
+          "--nocapture"
+        ]
+      }
+    ]
+  },
+  "limits": "Cold native arena admission only. No throughput, total-device residency, paging, async overlap or hard RSS qualification."
+}

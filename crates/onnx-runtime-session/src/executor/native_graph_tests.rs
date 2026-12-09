@@ -1143,9 +1143,15 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
     let host = provider(Arc::new(WeightStore::new()));
-    let ep =
-        crate::PluginExecutionProvider::new(path.into(), None, "mlx_test", "mlx", host.clone())
-            .unwrap();
+    let ep = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx_test",
+        "mlx",
+        host.clone(),
+        Default::default(),
+    )
+    .unwrap();
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 29);
     let rows = graph.intern_symbol("expert_rows");
@@ -1310,4 +1316,446 @@ mod expert_dispatch_fixture;
 #[ignore = "requires resource-enabled NXRT_MLX_PLUGIN_PATH and actual Metal device"]
 fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
     expert_dispatch_fixture::check_affine_expert_source(true, true);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_matches_unfused_reference() {
+    check_whole_packed_moe(false, false, None, Default::default());
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_reuses_fixed_encoded_banks() {
+    check_whole_packed_moe(true, false, None, Default::default());
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
+fn mlx_whole_packed_moe_recovers_capture_after_prefill() {
+    check_whole_packed_moe(false, true, None, Default::default());
+}
+
+#[test]
+#[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
+fn mlx_whole_packed_moe_fixed_bank_latency_sample() {
+    check_whole_packed_moe(true, false, Some(64), Default::default());
+}
+
+#[test]
+#[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
+fn mlx_whole_packed_moe_mutable_bank_latency_sample() {
+    check_whole_packed_moe(false, false, Some(64), Default::default());
+}
+
+fn plugin_config_test_graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 21);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    graph
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and actual Apple GPU"]
+fn mlx_plugin_receives_cold_session_options() {
+    let options = onnx_runtime_ep_api::abi::PluginSessionOptions::new([
+        ("ep.mlx.enable_compile".into(), "0".into()),
+        ("ep.mlx.cache_limit_bytes".into(), "0".into()),
+    ])
+    .unwrap();
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the actual MLX library");
+    // SAFETY: the test explicitly selects the production plugin image.
+    let library =
+        unsafe { onnx_runtime_ep_api::abi::PluginLibrary::open(std::path::Path::new(&path)) }
+            .unwrap()
+            .with_session_config(options.clone());
+    let frozen = onnx_runtime_ir::FrozenGraph::build(plugin_config_test_graph()).unwrap();
+    let view = frozen.view();
+    let claims = onnx_runtime_ep_api::abi::OrtGraphView::new(&view)
+        .query_plugin_capabilities(&library, None, None)
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].node_ids, [NodeId(0)]);
+    check_whole_packed_moe(false, false, None, options);
+}
+
+#[test]
+#[ignore = "requires the production MLX plugin library"]
+fn mlx_plugin_rejects_invalid_cold_configuration() {
+    use onnx_runtime_ep_api::abi::{OrtGraphView, PluginLibrary, PluginSessionOptions};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the actual MLX library");
+    let options =
+        PluginSessionOptions::new([("ep.mlx.cache_limit_bytes".into(), "invalid".into())]).unwrap();
+    let graph = plugin_config_test_graph();
+    // SAFETY: the test explicitly selects the production native plugin.
+    let library = unsafe { PluginLibrary::open(std::path::Path::new(&path)) }
+        .unwrap()
+        .with_session_config(options.clone());
+    let frozen = onnx_runtime_ir::FrozenGraph::build(graph.clone()).unwrap();
+    let view = frozen.view();
+    let error = OrtGraphView::new(&view)
+        .query_plugin_capabilities(&library, None, None)
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("ep.mlx.cache_limit_bytes")
+            && message.contains("nonnegative decimal byte count"),
+        "{message}"
+    );
+    let cpu =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    for strict in [false, true] {
+        let ep = crate::PluginExecutionProvider::new(
+            path.clone().into(),
+            None,
+            "mlx",
+            "mlx",
+            cpu.clone(),
+            options.clone(),
+        )
+        .unwrap();
+        let ep = if strict {
+            ep.without_cpu_fallback()
+        } else {
+            ep
+        };
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(ep))
+            .build()
+            .err()
+            .expect("invalid EP configuration must fail even when CPU op fallback is allowed");
+        let message = error.to_string();
+        assert!(
+            message.contains("ep.mlx.cache_limit_bytes")
+                && message.contains("nonnegative decimal byte count"),
+            "{message}"
+        );
+    }
+    let ep = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx",
+        "mlx",
+        cpu,
+        Default::default(),
+    )
+    .unwrap()
+    .without_cpu_fallback();
+    let mut healthy = crate::InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .execution_provider(Arc::new(ep))
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let output = healthy.run(&[("x", &input)]).unwrap();
+    assert_eq!(
+        output[0].to_vec_f32(),
+        [4.],
+        "rejected configuration must not poison a new session"
+    );
+}
+
+fn check_whole_packed_moe(
+    fixed_banks: bool,
+    dynamic_tokens: bool,
+    measured_samples: Option<usize>,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+) {
+    use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
+    let fixture = fixture_banks(
+        3,
+        64,
+        64,
+        [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+    );
+    let original = fixture.graph;
+    let mut graph = original.clone();
+    if dynamic_tokens {
+        // Compare two otherwise identical fixtures to identify token-dependent
+        // dimensions without accidentally making the three-expert bank dynamic.
+        // Token and flattened token*top-k dimensions have distinct symbols.
+        let other = fixture_banks(
+            5,
+            64,
+            64,
+            [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+        );
+        let tokens = graph.intern_symbol("tokens");
+        let pairs = graph.intern_symbol("token_expert_pairs");
+        let values: Vec<_> = graph.values.iter().map(|(id, _)| id).collect();
+        for id in values {
+            let value = graph.value_mut(id);
+            let counterpart = other.graph.value(id);
+            assert_eq!(value.shape.len(), counterpart.shape.len());
+            for (dim, other_dim) in value.shape.iter_mut().zip(&counterpart.shape) {
+                if dim != other_dim {
+                    let symbol = match (dim.as_static(), other_dim.as_static()) {
+                        (Some(3), Some(5)) => tokens,
+                        (Some(6), Some(10)) => pairs,
+                        unexpected => {
+                            panic!("unexpected token-dependent fixture dimension {unexpected:?}")
+                        }
+                    };
+                    *dim = Dim::Symbolic(symbol);
+                }
+            }
+        }
+    }
+    let reference_graph = graph.clone();
+    if fixed_banks {
+        let initial = whole_packed_moe_inputs(&original, 0, 0);
+        let bank_ids: Vec<_> = graph
+            .inputs
+            .iter()
+            .copied()
+            .filter(|&id| {
+                graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with('w'))
+            })
+            .collect();
+        assert_eq!(bank_ids.len(), 2);
+        for id in &bank_ids {
+            let value = graph.value(*id);
+            let tensor = &initial
+                .iter()
+                .find(|(name, _)| Some(name) == value.name.as_ref())
+                .unwrap()
+                .1;
+            graph.set_initializer(
+                *id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    value.dtype,
+                    onnx_runtime_ir::as_static_shape(&value.shape).unwrap(),
+                    tensor.as_bytes().to_vec(),
+                ))),
+            );
+        }
+        graph.set_inputs(
+            graph
+                .inputs
+                .iter()
+                .copied()
+                .filter(|id| !bank_ids.contains(id))
+                .collect(),
+        );
+    }
+    use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        256 << 20,
+        0,
+    )));
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(
+                    onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply the production MLX library");
+    let resources = {
+        let factory =
+            onnx_runtime_ep_api::abi::native_arena::NativeArenaFactory::load(&path).unwrap();
+        let domain = host.resource_domain().unwrap().clone();
+        let funding = domain.funding(DeviceKey::HOST).unwrap();
+        let scopes = [
+            ResourceClass::Weights,
+            ResourceClass::SessionWorkspace,
+            ResourceClass::StepWorkspace,
+        ]
+        .into_iter()
+        .map(|class| {
+            factory
+                .prepare_scope(
+                    &funding,
+                    class,
+                    onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+                )
+                .unwrap()
+        })
+        .collect();
+        Arc::new(ExecutionResources::new(domain, scopes).unwrap())
+    };
+    let ep = Arc::new(
+        crate::PluginExecutionProvider::new(
+            path.into(),
+            None,
+            "mlx_whole_moe",
+            "mlx",
+            host,
+            session_options,
+        )
+        .unwrap()
+        .without_cpu_fallback(),
+    );
+    let mut reference =
+        crate::InferenceSession::from_graph(unfused_reference(&reference_graph, fixture.banks))
+            .unwrap();
+    let mut builder = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+        .execution_provider(ep)
+        .option("optimization", "basic");
+    builder = builder.execution_resources(resources);
+    let mut target = builder.build().unwrap();
+    assert_eq!(
+        target.graph().nodes.len(),
+        1,
+        "one whole-layer device region is required"
+    );
+    assert!(
+        target
+            .graph()
+            .nodes
+            .values()
+            .all(crate::plugin_provider::is_plugin_fused_node)
+    );
+    let fused = target.graph().nodes.values().next().unwrap();
+    let source = crate::plugin_provider::plugin_shape_graph(fused)
+        .expect("inspect the actual compiled partition's retained source");
+    for (op, count) in [
+        ("TopK", 1),
+        ("GroupedMatMul", 2),
+        ("DequantizePacked", 2),
+        ("ReduceSum", 1),
+    ] {
+        assert_eq!(
+            source
+                .nodes
+                .values()
+                .filter(|node| node.op_type == op)
+                .count(),
+            count,
+            "the device partition must retain the complete {op} source contract"
+        );
+    }
+    let rows: &[usize] = if dynamic_tokens {
+        &[3, 3, 5, 3, 5, 3]
+    } else {
+        &[3, 3, 3]
+    };
+    const WARMUPS: usize = 16;
+    let steps = measured_samples.map_or(rows.len(), |samples| WARMUPS + samples);
+    let mut latencies_ns = Vec::new();
+    for step in 0..steps {
+        let rows = rows[step % rows.len()];
+        let generation = step % 3;
+        let concrete = fixture_banks(
+            rows,
+            64,
+            64,
+            [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
+        );
+        let inputs = whole_packed_moe_inputs(
+            &concrete.graph,
+            generation,
+            if fixed_banks { 0 } else { generation },
+        );
+        let borrowed: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
+        let expected = reference.run(&borrowed).unwrap();
+        let runtime: Vec<_> = borrowed
+            .iter()
+            .copied()
+            .filter(|(name, _)| !fixed_banks || *name == "x" || *name == "router")
+            .collect();
+        let expected_values = expected[0].to_vec_f32();
+        // Include Session::run and the complete CPU-readable output copy. The
+        // plugin's host boundary evaluates Metal work before exposing these
+        // bytes; this is completed-call latency, not asynchronous enqueue time.
+        // Fixture/input construction, CPU oracle and assertions stay outside.
+        let started = measured_samples.map(|_| std::time::Instant::now());
+        let actual = target.run(&runtime).unwrap();
+        let actual_values = actual[0].to_vec_f32();
+        if let Some(started) = started {
+            latencies_ns.push(started.elapsed().as_nanos() as u64);
+        }
+        assert_eq!(actual[0].shape, expected[0].shape);
+        let expected = expected_values;
+        let actual = actual_values;
+        assert_eq!(actual.len(), expected.len());
+        assert!(expected.iter().any(|v| v.abs() > 1e-3));
+        for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                a.is_finite() && (a - e).abs() <= 2e-5 * e.abs().max(1.),
+                "generation={generation} output[{i}] actual={a} expected={e}"
+            );
+        }
+    }
+    if let Some(samples) = measured_samples {
+        assert_eq!(latencies_ns.len(), WARMUPS + samples);
+        println!(
+            "NXRT_WHOLE_MOE_LATENCY {}",
+            serde_json::json!({
+                "fixed_banks": fixed_banks,
+                "token_rows": 3,
+                "hidden": 64,
+                "intermediate": 64,
+                "warmups_ns": &latencies_ns[..WARMUPS],
+                "samples_ns": &latencies_ns[WARMUPS..],
+            })
+        );
+    }
+}
+
+fn whole_packed_moe_inputs(
+    graph: &Graph,
+    generation: usize,
+    bank_generation: usize,
+) -> Vec<(String, Tensor)> {
+    graph
+        .inputs
+        .iter()
+        .map(|&id| {
+            let value = graph.value(id);
+            let name = value.name.clone().unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let count = shape.iter().product::<usize>();
+            let tensor = if value.dtype == DataType::Float32 {
+                let values: Vec<_> = (0..count)
+                    .map(|i| {
+                        if name == "router" {
+                            [
+                                [4., 3., -2., 4., -2., 3., -2., 4., 3.],
+                                [-2., 4., 3., 4., 3., -2., 4., -2., 3.],
+                                [4., -2., 3., -2., 4., 3., 4., 3., -2.],
+                            ][generation][i % 9]
+                        } else if name.starts_with('s') {
+                            0.01 * (1 + (i + generation) % 5) as f32
+                        } else {
+                            0.25 + (i % 7) as f32 * 0.03125 + generation as f32 * 0.015625
+                        }
+                    })
+                    .collect();
+                Tensor::from_f32(&shape, &values).unwrap()
+            } else {
+                // Valid GGUF Q4_0 blocks: f16 scale followed by packed nibbles.
+                let mut bytes = Vec::with_capacity(count);
+                for block in 0..count / 18 {
+                    bytes.extend_from_slice(&0x1800u16.to_le_bytes());
+                    for k in 0..16 {
+                        let low = 9 + (block + k + bank_generation) % 3;
+                        let high = 9 + (block + k + bank_generation + 1) % 3;
+                        bytes.push(((high << 4) | low) as u8);
+                    }
+                }
+                assert_eq!(bytes.len(), count);
+                Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+            };
+            (name, tensor)
+        })
+        .collect()
 }

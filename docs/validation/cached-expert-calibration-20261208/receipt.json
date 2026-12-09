@@ -1,0 +1,230 @@
+{
+  "compiler_artifact": {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/Cargo.toml",
+    "target": {
+      "kind": [
+        "bench"
+      ],
+      "crate_types": [
+        "bin"
+      ],
+      "name": "expert_cost_calibration",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/benches/expert_cost_calibration.rs",
+      "edition": "2024",
+      "required-features": [
+        "expert-cost-calibration"
+      ],
+      "doc": false,
+      "doctest": false,
+      "test": false
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "features": [
+      "cuda-13000",
+      "default",
+      "expert-cost-calibration"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962"
+    ],
+    "executable": "/tmp/nxrt-architecture-followup-target/release/deps/expert_cost_calibration-2eb08ee326dc9962",
+    "fresh": false
+  },
+  "binary_sha256": "525c775fc895d44212c528de41d207bc88bcee5500017f2d33d30cde0b5f312d",
+  "plugin_sha256": "db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a",
+  "lock_inode": 366497966,
+  "runs": [
+    {
+      "label": "standard-cost-cpu",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "cpu",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "standard",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cost-cpu.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cost-cpu.json"
+      ],
+      "returncode": 0
+    },
+    {
+      "label": "standard-cost-mlx",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "mlx",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "standard",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cost-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cost-mlx.json"
+      ],
+      "returncode": 0
+    },
+    {
+      "label": "standard-cached-cpu",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "cpu",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "standard",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cached-cpu.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cached-cpu.json",
+        "--cache-mib",
+        "1"
+      ],
+      "returncode": 0
+    },
+    {
+      "label": "standard-cached-mlx",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "mlx",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "standard",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cached-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/standard-cached-mlx.json",
+        "--cache-mib",
+        "1"
+      ],
+      "returncode": 0
+    },
+    {
+      "label": "funded-window-cached-cpu",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "cpu",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "funded-window",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/funded-window-cached-cpu.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/funded-window-cached-cpu.json",
+        "--cache-mib",
+        "1",
+        "--prime-rows",
+        "16"
+      ],
+      "returncode": 0
+    },
+    {
+      "label": "funded-window-cached-mlx",
+      "command": [
+        "/tmp/nxrt-cached-calibration-20261208-v3/expert_cost_calibration",
+        "--arm",
+        "mlx",
+        "--rows",
+        "8",
+        "--hidden",
+        "48",
+        "--intermediate",
+        "48",
+        "--iterations",
+        "2",
+        "--warmup",
+        "3",
+        "--scenario",
+        "funded-window",
+        "--plugin",
+        "/private/tmp/nxrt-qwen4-regional-mlx-target/release/libonnxruntime_mlx_ep.dylib",
+        "--qualification-only",
+        "--trace",
+        "/tmp/nxrt-cached-calibration-20261208-v3/funded-window-cached-mlx.trace.json",
+        "--output",
+        "/tmp/nxrt-cached-calibration-20261208-v3/funded-window-cached-mlx.json",
+        "--cache-mib",
+        "1",
+        "--prime-rows",
+        "16"
+      ],
+      "returncode": 0
+    }
+  ],
+  "source_base_commit": "41877da7079b868ce93a302ce608a7a7812c33e2",
+  "benchmark_source_sha256": "340cf2d28e05b021f01d88a20f1cad4b9a83118431c2638f780ffbeb0f3435bc",
+  "scope": "qualification only; no latency samples or performance inference",
+  "hardware": "Apple M1 Max, 32 GiB, macOS 27.0.1"
+}

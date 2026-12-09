@@ -92,6 +92,20 @@ pub fn read_vec_le<T: FromLeBytes>(bytes: &[u8]) -> Result<Vec<T>, RawBytesError
         .collect())
 }
 
+/// Read-only provenance metadata for an exact byte range in an external mmap.
+/// This descriptor does not retain a mapping, certify a receipt or funding,
+/// authorize access, or prove a pointer/domain match. Consumers must validate
+/// it against the actual live source catalog and retained backing owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalMmapRegion {
+    /// Identity of the original live mapping.
+    pub mapping_id: usize,
+    /// Absolute byte offset within that mapping.
+    pub offset: usize,
+    /// Exact length of this complete immutable byte array, not owner capacity.
+    pub len: usize,
+}
+
 /// Immutable physical bytes of a numeric/packed constant. Implementations must
 /// expose the same bytes for their entire lifetime and retain all backing and
 /// allocation admission owners until drop. The IR imposes no allocator policy.
@@ -99,6 +113,12 @@ pub fn read_vec_le<T: FromLeBytes>(bytes: &[u8]) -> Result<Vec<T>, RawBytesError
 /// interface, so consumers must use byte decoding rather than typed casts.
 pub trait TensorByteStorage: std::fmt::Debug + Send + Sync + 'static {
     fn as_bytes(&self) -> &[u8];
+    /// Optional provenance of the entire `as_bytes()` array. Implementations
+    /// retain their real backing owner; this metadata alone grants no access.
+    /// A subview must report its exact offset/length, not its owner's full span.
+    fn external_mmap_region(&self) -> Option<ExternalMmapRegion> {
+        None
+    }
 }
 impl TensorByteStorage for Vec<u8> {
     fn as_bytes(&self) -> &[u8] {
@@ -118,6 +138,11 @@ impl TensorBytes {
     }
     pub fn as_slice(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+    /// Borrow the storage's optional exact-array provenance metadata. Live
+    /// source-catalog validation remains mandatory before treating it as mapped.
+    pub fn external_mmap_region(&self) -> Option<ExternalMmapRegion> {
+        self.0.external_mmap_region()
     }
     /// Whether both complete immutable byte arrays share the very same
     /// TensorByteStorage Arc owner. This is not content equality, an overlap
@@ -362,6 +387,60 @@ mod tests {
     }
 
     #[test]
+    fn tensor_byte_provenance_is_optional_and_retains_the_actual_storage_owner() {
+        let plain = TensorBytes::from(vec![1, 2, 3]);
+        assert_eq!(plain.external_mmap_region(), None);
+        #[derive(Debug)]
+        struct Storage {
+            bytes: Vec<u8>,
+            owner: Arc<()>,
+            region: ExternalMmapRegion,
+        }
+        impl TensorByteStorage for Storage {
+            fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+            fn external_mmap_region(&self) -> Option<ExternalMmapRegion> {
+                Some(self.region)
+            }
+        }
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        let region = ExternalMmapRegion {
+            mapping_id: 7,
+            offset: 19,
+            len: 4,
+        };
+        // Synthetic metadata exercises transport/lifetime only. It does not
+        // claim this Vec is an admitted mmap or may pass a live source catalog.
+        let storage = Storage {
+            bytes: vec![4, 3, 2, 1],
+            owner,
+            region,
+        };
+        assert_eq!(Arc::strong_count(&storage.owner), 1);
+        let tensor = TensorData {
+            name: None,
+            dtype: DataType::Uint8,
+            dims: vec![2, 2],
+            data: TensorBytes::from_storage(storage),
+            strings: vec![].into(),
+        };
+        let mut clone = tensor.clone();
+        clone.dims = vec![4];
+        assert_eq!(clone.data.external_mmap_region(), Some(region));
+        drop(tensor);
+        assert!(weak.upgrade().is_some());
+        let bytes = clone.data.clone();
+        drop(clone);
+        assert_eq!(bytes.as_slice(), &[4, 3, 2, 1]);
+        assert_eq!(bytes.external_mmap_region(), Some(region));
+        assert!(weak.upgrade().is_some());
+        drop(bytes);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn physical_tensor_bytes_keep_storage_owner_through_descriptor_clones() {
         #[derive(Debug)]
         struct Storage {
@@ -389,6 +468,7 @@ mod tests {
             }),
             strings: vec![].into(),
         };
+        assert_eq!(original.data.external_mmap_region(), None);
         let pointer = original.data.as_ptr();
         let mut reshaped = original.clone();
         reshaped.dims = vec![4];
