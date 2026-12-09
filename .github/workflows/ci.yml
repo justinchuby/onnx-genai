@@ -635,6 +635,8 @@ jobs:
         run: python -m unittest discover -s .github/scripts -p test_maintained_lint.py
       - name: Test same-scope CPU plugin artifact selection
         run: python -m unittest discover -s .github/scripts -p test_test_with_cpu_plugin_artifact.py
+      - name: Drift Cargo artifact helper tests
+        run: python -m unittest discover -s .github/scripts -p test_drift_cargo_artifacts.py
       - name: Test offline tokenizer fixture setup controls
         run: python -m unittest discover -s .github/scripts -p test_prepare_tokenizer_test_fixtures.py
       - name: Check maintained template source and distribution policies

@@ -45,41 +45,17 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-drift-session.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cargo build --locked --release --target "$target" --message-format=json-render-diagnostics \
   -p onnx-runtime-session -p onnx-runtime-ep-drift-plugin --lib > "$scratch/artifacts.jsonl"
-python3 - "$scratch/artifacts.jsonl" "$build" > "$scratch/externs" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-target = Path(sys.argv[2]).resolve()
-names = {
-    "onnx_runtime_ep_cpu",
-    "onnx_runtime_ir",
-    "onnx_runtime_loader",
-    "onnx_runtime_session",
-    "prost",
-}
-with open(sys.argv[1], encoding="utf-8") as artifacts:
-    for line in artifacts:
-        event = json.loads(line)
-        if event["reason"] != "compiler-artifact":
-            continue
-        name = event["target"]["name"]
-        if name in names:
-            for path in event["filenames"]:
-                if path.endswith(".rlib") and Path(path).resolve().is_relative_to(target):
-                    print(f"{name}={path}")
-                    names.remove(name)
-if names:
-    raise SystemExit("missing Cargo artifacts: " + ", ".join(sorted(names)))
-PY
-rust_externs=()
-while IFS= read -r crate; do
-  rust_externs+=(--extern "$crate")
-done < "$scratch/externs"
+python3 "$repo/.github/scripts/drift_cargo_artifacts.py" rustc-args \
+  "$scratch/artifacts.jsonl" "$build" \
+  onnx_runtime_ep_cpu onnx_runtime_ir onnx_runtime_loader onnx_runtime_session prost \
+  > "$scratch/rustc-args"
+rust_args=()
+while IFS= read -r -d '' argument; do
+  rust_args+=("$argument")
+done < "$scratch/rustc-args"
 
 "${RUSTC:-rustc}" --edition=2024 --target "$target" --crate-type staticlib -C opt-level=s \
-  -L "dependency=$build/deps" -L "dependency=$CARGO_TARGET_DIR/release/deps" \
-  "${rust_externs[@]}" "$session_source" -o "$scratch/session.a"
+  "${rust_args[@]}" "$session_source" -o "$scratch/session.a"
 cp "$build/onnx_runtime_ep_drift_plugin.wasm" "$output/"
 emcc -fPIC -O2 -c "$test_dir/../../native/emscripten/preload.c" -o "$scratch/preload.o"
 em++ --no-entry -fwasm-exceptions --use-port=emdawnwebgpu -O2 \
