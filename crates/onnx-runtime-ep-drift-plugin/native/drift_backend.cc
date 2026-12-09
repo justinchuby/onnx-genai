@@ -2477,8 +2477,8 @@ uint32_t DriftBuilderPadding(void *opaque, uint32_t input,
 }
 }  // namespace
 
-extern "C" const NxrtDriftBuilderApiV3 *nxrt_drift_builder_api_v3() {
-  static constexpr NxrtDriftBuilderApiV3 api{
+extern "C" const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4() {
+  static constexpr NxrtDriftBuilderApiV4 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,

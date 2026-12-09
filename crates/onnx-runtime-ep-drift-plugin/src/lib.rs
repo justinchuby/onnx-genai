@@ -290,7 +290,7 @@ impl Backend {
                     .map_err(symbol_error)?,
                 builder_api: {
                     let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v3")
+                        .get(b"nxrt_drift_builder_api_v4")
                         .map_err(symbol_error)?;
                     let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
