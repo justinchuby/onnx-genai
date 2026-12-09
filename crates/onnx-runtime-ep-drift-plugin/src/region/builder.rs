@@ -1,6 +1,6 @@
 //! Synchronous Drift builder primitives and their Rust-owned graph assembly.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::{EpError, Result};
@@ -9,10 +9,10 @@ use super::super::diagnostic;
 use super::super::lowering_binary::{Operation, expand_left};
 use super::plan::{ValuePlan, elements};
 use super::{
-    CONCAT, EXPAND, I64_CAST_REGION_INPUT, MATMUL, MEAN, RESHAPE, RMS, RegionInput, RegionNode,
-    SOFTMAX, TRANSPOSE,
+    COMPARE_SELECT_CODE, CONCAT, EXPAND, I64_CAST_REGION_INPUT, MATMUL, MEAN, RESHAPE, RMS,
+    RegionInput, RegionNode, SLICE, SMALL_ATTENTION, SOFTMAX, TRANSPOSE,
 };
-use super::{matmul_shader, projection};
+use super::{layout, layout_shader, matmul_shader, projection};
 
 type Shape = [i32; 4];
 type Handle = *mut c_void;
@@ -58,9 +58,19 @@ builder_functions! {
     batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, projection::FillWeights, *mut c_char, usize) -> u32,
     add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
+    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
+    unary: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
+    strided_slice: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, *const i32, *const i32, *mut c_char, usize) -> u32,
+    padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
 }
 
 pub(crate) type GetApi = unsafe extern "C" fn() -> *const RawApi;
+
+#[repr(C)]
+struct ShaderInput {
+    id: u32,
+    name: *const c_char,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -265,6 +275,118 @@ impl<'a> Builder<'a> {
         self.reshape(result, output)
     }
 
+    fn named_shader<const N: usize>(
+        &mut self,
+        inputs: [(&CStr, Value); N],
+        output: Shape,
+        source: &str,
+    ) -> Result<Value> {
+        let inputs = inputs.map(|(name, value)| ShaderInput {
+            id: value.id,
+            name: name.as_ptr(),
+        });
+        let call = self.api.add_shader;
+        self.value("add named shader", output, |handle, error, capacity| {
+            // SAFETY: all tensors belong to this builder. The descriptors,
+            // names, shape, and source are borrowed for this synchronous call.
+            unsafe {
+                call(
+                    handle,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    output.as_ptr(),
+                    source.as_ptr().cast(),
+                    source.len(),
+                    error,
+                    capacity,
+                )
+            }
+        })
+    }
+
+    fn slice(&mut self, input: Value, instruction: &RegionNode) -> Result<Value> {
+        let slice = layout::Slice::new(input.shape, instruction.output, instruction.geometry)?;
+        let swap = |builder: &mut Self, value: Value| {
+            let permutation = layout::SWAP_WIDTH_CHANNELS;
+            builder.geometry(
+                "transpose width and channels for slice",
+                value,
+                permutation,
+                permutation.map(|axis| value.shape[axis as usize]),
+                builder.api.transpose,
+            )
+        };
+        let input = if slice.swap {
+            swap(self, input)?
+        } else {
+            input
+        };
+        let call = self.api.strided_slice;
+        let output = self.value("slice", slice.output, |handle, error, capacity| {
+            // SAFETY: the input belongs to this builder and the layout planner
+            // supplied validated, borrowed four-axis descriptors.
+            unsafe {
+                call(
+                    handle,
+                    input.id,
+                    slice.starts.as_ptr(),
+                    slice.ends.as_ptr(),
+                    slice.steps.as_ptr(),
+                    slice.output.as_ptr(),
+                    error,
+                    capacity,
+                )
+            }
+        })?;
+        if slice.swap {
+            swap(self, output)
+        } else {
+            Ok(output)
+        }
+    }
+
+    fn pad(
+        &mut self,
+        input: Value,
+        mode: layout::PadMode,
+        instruction: &RegionNode,
+        scalar: Option<f32>,
+    ) -> Result<Value> {
+        use layout::PadMode::{Constant, Edge, Reflect, Wrap};
+        let output = instruction.output;
+        let pad = layout::Pad::new(mode, input.shape, output, instruction.geometry)?;
+        match mode {
+            Edge | Wrap => self.named_shader(
+                [(c"src", input)],
+                output,
+                &layout_shader::indexed_pad(pad.before, matches!(mode, Wrap)),
+            ),
+            Constant | Reflect => {
+                let value = if matches!(mode, Constant) {
+                    scalar.ok_or_else(|| invalid("constant Pad needs an immutable FP32 scalar"))?
+                } else {
+                    0.0
+                };
+                let call = self.api.padding;
+                self.value("pad", output, |handle, error, capacity| {
+                    // SAFETY: input, descriptors and error buffer remain live during the call.
+                    unsafe {
+                        call(
+                            handle,
+                            input.id,
+                            pad.before.as_ptr(),
+                            pad.after.as_ptr(),
+                            u32::from(matches!(mode, Reflect)),
+                            value,
+                            error,
+                            capacity,
+                        )
+                    }
+                })
+            }
+        }
+    }
+
     fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
         let mut error = [0; 1024];
         // SAFETY: output IDs, expected shapes and the diagnostic buffer remain live through
@@ -292,8 +414,30 @@ enum MatrixRight<'a> {
     Packed { shape: Shape, data: &'a [f32] },
 }
 
+#[repr(u32)]
+enum UnaryPrimitive {
+    Neg = 2,
+    Sigmoid = 3,
+    Sqrt = 4,
+    Abs = 5,
+    Exp = 6,
+    Tanh = 8,
+    Ceil = 9,
+    Floor = 10,
+    HardSwish = 11,
+    Sign = 12,
+    Mish = 13,
+    Gelu = 14,
+    GeluTanh = 15,
+}
+
 enum Command {
     Binary(Operation),
+    Unary(UnaryPrimitive),
+    SmallAttention,
+    CompareSelect,
+    Slice,
+    Pad(layout::PadMode),
     MatMul,
     PackedProjection,
     Reshape,
@@ -308,6 +452,26 @@ enum Command {
 impl Command {
     fn from_opcode(opcode: u32) -> Option<Self> {
         Some(match opcode {
+            SMALL_ATTENTION => Self::SmallAttention,
+            COMPARE_SELECT_CODE => Self::CompareSelect,
+            SLICE => Self::Slice,
+            52 => Self::Pad(layout::PadMode::Constant),
+            53 => Self::Pad(layout::PadMode::Reflect),
+            54 => Self::Pad(layout::PadMode::Edge),
+            55 => Self::Pad(layout::PadMode::Wrap),
+            6 => Self::Unary(UnaryPrimitive::Neg),
+            7 => Self::Unary(UnaryPrimitive::Sigmoid),
+            8 => Self::Unary(UnaryPrimitive::Sqrt),
+            20 => Self::Unary(UnaryPrimitive::Abs),
+            21 => Self::Unary(UnaryPrimitive::Exp),
+            23 => Self::Unary(UnaryPrimitive::Tanh),
+            24 => Self::Unary(UnaryPrimitive::Ceil),
+            25 => Self::Unary(UnaryPrimitive::Floor),
+            27 => Self::Unary(UnaryPrimitive::HardSwish),
+            28 => Self::Unary(UnaryPrimitive::Sign),
+            30 => Self::Unary(UnaryPrimitive::Mish),
+            38 => Self::Unary(UnaryPrimitive::Gelu),
+            39 => Self::Unary(UnaryPrimitive::GeluTanh),
             MATMUL => Self::MatMul,
             RESHAPE => Self::Reshape,
             EXPAND => Self::Expand,
@@ -326,6 +490,7 @@ impl Command {
         instruction: &RegionNode,
         values: &[Option<Value>],
         packed: Option<MatrixRight<'_>>,
+        scalar: Option<f32>,
     ) -> Result<Value> {
         let get = |id: u32| {
             values.get(id as usize).copied().flatten().ok_or_else(|| {
@@ -338,6 +503,56 @@ impl Command {
         let output = instruction.output;
         let api = builder.api;
         match self {
+            Self::SmallAttention => {
+                // The Rust rewrite already admitted geometry and key capacity.
+                builder.named_shader(
+                    [
+                        (c"query", left),
+                        (c"key", get(instruction.geometry[0] as u32)?),
+                        (c"value", get(instruction.node.right)?),
+                        (c"mask", get(instruction.geometry[1] as u32)?),
+                    ],
+                    output,
+                    layout_shader::small_attention(),
+                )
+            }
+            Self::CompareSelect => {
+                let mut operands = [
+                    (c"a", left),
+                    (c"b", get(instruction.node.right)?),
+                    (c"yes", get(instruction.geometry[0] as u32)?),
+                    (c"no", get(instruction.geometry[1] as u32)?),
+                ];
+                for (name, value) in &mut operands {
+                    if value
+                        .shape
+                        .into_iter()
+                        .zip(output)
+                        .any(|(a, b)| a != 1 && a != b)
+                    {
+                        return Err(invalid(format!(
+                            "CompareSelect operand {name:?} with shape {:?} cannot broadcast to {output:?}",
+                            value.shape
+                        )));
+                    }
+                    *value = builder.tile(*value, output)?;
+                }
+                builder.named_shader(operands, output, layout_shader::compare_select())
+            }
+            Self::Slice => builder.slice(left, instruction),
+            Self::Pad(mode) => builder.pad(left, mode, instruction, scalar),
+            Self::Unary(op) => {
+                if left.shape != output {
+                    return Err(invalid(format!(
+                        "unary input {:?} and output {output:?} must match",
+                        left.shape
+                    )));
+                }
+                builder.value("emit unary", output, |handle, error, capacity| {
+                    // SAFETY: the operation is a validated primitive and the operand belongs to this builder.
+                    unsafe { (api.unary)(handle, op as u32, left.id, error, capacity) }
+                })
+            }
             Self::Binary(op) => {
                 let right = get(instruction.node.right)?;
                 let needs_tile = expand_left(left.shape, right.shape, output).map_err(invalid)?;
@@ -545,7 +760,17 @@ impl Commands {
                     } else {
                         None
                     };
-                    command.emit(&mut builder, instruction, &values, packed)
+                    let scalar = if matches!(command, Command::Pad(layout::PadMode::Constant)) {
+                        let id = instruction.node.right as usize;
+                        let slot = inputs.get(id).zip(constants.get(id).copied().flatten());
+                        slot.filter(|(input, _)| input.shape == [1; 4]).map(|(_, ptr)| {
+                            // SAFETY: compilation lends the validated FP32 scalar extent.
+                            unsafe { ptr.as_ptr().read() }
+                        })
+                    } else {
+                        None
+                    };
+                    command.emit(&mut builder, instruction, &values, packed, scalar)
                 })
                 .transpose()
                 .map_err(|error| {
@@ -587,6 +812,10 @@ mod tests {
         FullyConnected(u32, u32, Vec<f32>),
         BatchedMatMul(u32, u32),
         ShapedShader(u32, u32, Shape),
+        NamedShader(Vec<(u32, Vec<u8>)>, Shape),
+        Unary(u32, u32),
+        Slice(u32, Shape, Shape, Shape, Shape),
+        Padding(u32, Shape, Shape, u32, f32),
         Outputs(Vec<Value>),
     }
 
@@ -748,6 +977,85 @@ mod tests {
         unsafe { record(h, Event::ShapedShader(left, right, *output.cast::<Shape>())) }
     }
 
+    unsafe extern "C" fn named_shader(
+        h: Handle,
+        inputs: *const ShaderInput,
+        count: usize,
+        output: *const i32,
+        _: *const c_char,
+        _: usize,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: the mock receives the caller's live descriptor array and C strings.
+        let named = unsafe { std::slice::from_raw_parts(inputs, count) }
+            .iter()
+            .map(|input| {
+                (
+                    input.id,
+                    unsafe { CStr::from_ptr(input.name) }.to_bytes().to_vec(),
+                )
+            })
+            .collect();
+        // SAFETY: output points to four initialized dimensions.
+        unsafe { record(h, Event::NamedShader(named, *output.cast::<Shape>())) }
+    }
+
+    unsafe extern "C" fn unary_primitive(
+        h: Handle,
+        op: u32,
+        input: u32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: the mock builder handle is still live.
+        unsafe { record(h, Event::Unary(op, input)) }
+    }
+
+    unsafe extern "C" fn strided_slice(
+        h: Handle,
+        input: u32,
+        starts: *const i32,
+        ends: *const i32,
+        steps: *const i32,
+        output: *const i32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: each live descriptor covers four initialized dimensions.
+        unsafe {
+            record(
+                h,
+                Event::Slice(
+                    input,
+                    *starts.cast(),
+                    *ends.cast(),
+                    *steps.cast(),
+                    *output.cast(),
+                ),
+            )
+        }
+    }
+
+    unsafe extern "C" fn padding(
+        h: Handle,
+        input: u32,
+        before: *const i32,
+        after: *const i32,
+        reflect: u32,
+        value: f32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: each live descriptor covers four initialized dimensions.
+        unsafe {
+            record(
+                h,
+                Event::Padding(input, *before.cast(), *after.cast(), reflect, value),
+            )
+        }
+    }
+
     fn mock_api() -> Api {
         Api {
             create,
@@ -769,6 +1077,10 @@ mod tests {
             batched_matmul,
             fully_connected,
             add_shaped_gpu_operation: shaped_shader,
+            add_shader: named_shader,
+            unary: unary_primitive,
+            strided_slice,
+            padding,
         }
     }
 
@@ -933,6 +1245,84 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[test]
+    fn emits_small_attention_with_named_inputs_in_shader_order() {
+        let shapes = [[1, 2, 3, 4], [1, 1, 4, 5], [1, 2, 5, 6], [1, 1, 3, 5]];
+        let inputs = shapes.map(RegionInput::float);
+        let output = [1, 2, 3, 6];
+        let program = [instruction(
+            SMALL_ATTENTION,
+            0,
+            2,
+            output,
+            [1, 3, 0, 0, 0, 0, 0, 0],
+        )];
+        let plan = [ValuePlan::Live; 5];
+        let api = mock_api();
+        let commands = Commands::resolve(&inputs, &program, &plan).unwrap();
+        // SAFETY: no constant pointers are supplied.
+        unsafe { commands.compile(&api, &inputs, &[None; 4], &program, &plan, &[4]) }.unwrap();
+        let mut expected = shapes.into_iter().map(Event::Input).collect::<Vec<_>>();
+        expected.push(Event::NamedShader(
+            [b"query".as_slice(), b"key", b"value", b"mask"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, name)| (id as u32, name.to_vec()))
+                .collect(),
+            output,
+        ));
+        expected.push(Event::Outputs(vec![Value {
+            id: 4,
+            shape: output,
+        }]));
+        EVENTS.with(|events| assert_eq!(*events.borrow(), expected));
+    }
+
+    #[test]
+    fn rust_composes_constant_pad_reverse_slice_and_unary() {
+        let inputs = [RegionInput::float([1, 1, 2, 3]), RegionInput::float([1; 4])];
+        let constant = 3.25;
+        let output = [1, 1, 2, 3];
+        let program = [
+            instruction(52, 0, 1, [1, 1, 2, 5], [0, 0, 0, 1, 0, 0, 0, 1]),
+            instruction(SLICE, 2, 0, output, [0, 0, 0, 4, 1, 1, 1, -2]),
+            instruction(6, 3, 0, output, [0; 8]),
+        ];
+        let plan = [ValuePlan::Live; 5];
+        let api = mock_api();
+        let commands = Commands::resolve(&inputs, &program, &plan).unwrap();
+        // SAFETY: the second input is a live FP32 scalar for the entire call.
+        unsafe {
+            commands.compile(
+                &api,
+                &inputs,
+                &[None, Some(NonNull::from(&constant))],
+                &program,
+                &plan,
+                &[4],
+            )
+        }
+        .unwrap();
+        EVENTS.with(|events| {
+            assert_eq!(
+                *events.borrow(),
+                [
+                    Event::Input([1, 1, 2, 3]),
+                    Event::Constant([1; 4]),
+                    Event::Padding(0, [0, 0, 0, 1], [0, 0, 0, 1], 0, constant),
+                    Event::Transpose(2, [0, 1, 3, 2]),
+                    Event::Slice(3, [0, 0, 4, 0], [1, 1, 4, 2], [1, 1, -2, 1], [1, 1, 3, 2]),
+                    Event::Transpose(4, [0, 1, 3, 2]),
+                    Event::Unary(2, 5),
+                    Event::Outputs(vec![Value {
+                        id: 6,
+                        shape: output
+                    }]),
+                ]
+            )
+        });
     }
 
     #[test]

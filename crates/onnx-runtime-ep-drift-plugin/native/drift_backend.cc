@@ -11,7 +11,9 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -1852,10 +1854,15 @@ const NxrtDriftLoweringValue *LoweringElementwise(
   return nullptr;
 }
 
-ml_drift::TensorHandle AddShapedBinaryShader(
-    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &left,
-    const ml_drift::TensorHandle &right, const ml_drift::BHWC &shape,
-    const char *code, size_t code_len) {
+struct NamedShaderOperand {
+  std::string_view name;
+  const ml_drift::TensorHandle *value;
+};
+
+ml_drift::TensorHandle AddNamedShader(
+    ml_drift::GpuModelBuilder &builder, std::span<const NamedShaderOperand> operands,
+    const ml_drift::BHWC &shape, const char *code, size_t code_len,
+    const char *label) {
   using namespace ml_drift;
   if (!code || code_len == 0) {
     throw std::invalid_argument(
@@ -1863,14 +1870,26 @@ ml_drift::TensorHandle AddShapedBinaryShader(
   }
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
   auto operation = std::make_unique<GPUOperation>();
-  operation->AddSrcTensor("left", left.tensor_desc);
-  operation->AddSrcTensor("right", right.tensor_desc);
+  std::vector<TensorHandle> sources;
+  sources.reserve(operands.size());
+  for (const auto &operand : operands) {
+    operation->AddSrcTensor(std::string(operand.name), operand.value->tensor_desc);
+    sources.push_back(*operand.value);
+  }
   operation->AddDstTensor("output", output.tensor_desc);
   operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
   operation->code_.assign(code, code_len);
-  builder.AddGpuOperation({left, right}, output, std::move(operation),
-                          "onnx_float_binary");
+  builder.AddGpuOperation(sources, output, std::move(operation), label);
   return output;
+}
+
+ml_drift::TensorHandle AddShapedBinaryShader(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &left,
+    const ml_drift::TensorHandle &right, const ml_drift::BHWC &shape,
+    const char *code, size_t code_len) {
+  const NamedShaderOperand operands[] = {{"left", &left}, {"right", &right}};
+  return AddNamedShader(builder, operands, shape, code, code_len,
+                         "onnx_float_binary");
 }
 
 ml_drift::TensorHandle AddBinaryShader(
@@ -2317,17 +2336,154 @@ uint32_t DriftBuilderAddShapedGpuOperation(void *opaque, uint32_t left,
                                  code, code_len);
   });
 }
+
+bool ValidShaderInputName(std::string_view name) {
+  const auto initial = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+  };
+  return !name.empty() && name != "output" && initial(name.front()) &&
+         std::all_of(name.begin() + 1, name.end(),
+                     [&](char c) { return initial(c) || (c >= '0' && c <= '9'); });
+}
+
+uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
+                               size_t input_count, const int32_t output[4],
+                               const char *code, size_t code_len, char *error,
+                               size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    if (input_count && !inputs) {
+      throw std::invalid_argument("ML Drift named shader requires its input array");
+    }
+    const auto shape = BuilderShape(output);
+    std::vector<NamedShaderOperand> operands;
+    operands.reserve(input_count);
+    std::unordered_set<std::string_view> names;
+    for (size_t i = 0; i < input_count; ++i) {
+      const auto &input = inputs[i];
+      const std::string_view name = input.name ? input.name : "";
+      if (!ValidShaderInputName(name) || !names.insert(name).second) {
+        throw std::invalid_argument(
+            "ML Drift shader input " + std::to_string(i) +
+            " requires a unique identifier distinct from output");
+      }
+      operands.push_back({name, &context.value(input.id)});
+    }
+    return AddNamedShader(*context.builder, operands, shape, code, code_len,
+                           "rust_drift_shader");
+  });
+}
+
+ml_drift::OperationType DriftUnaryPrimitive(uint32_t primitive) {
+  using ml_drift::OperationType;
+  constexpr OperationType operations[] = {
+      OperationType::kCos, OperationType::kSin, OperationType::kNeg,
+      OperationType::kSigmoid, OperationType::kSqrt, OperationType::kAbs,
+      OperationType::kExp, OperationType::kLog, OperationType::kTanh,
+      OperationType::kCeil, OperationType::kFloor, OperationType::kHardSwish,
+      OperationType::kSign, OperationType::kMish, OperationType::kGelu,
+      OperationType::kGeluTanhApprox};
+  static_assert(std::size(operations) == NXRT_DRIFT_UNARY_GELU_TANH + 1);
+  if (primitive >= std::size(operations)) {
+    throw std::invalid_argument(
+        "Unknown ML Drift unary primitive " + std::to_string(primitive) +
+        "; load a matching plugin and backend");
+  }
+  return operations[primitive];
+}
+
+uint32_t DriftBuilderUnary(void *opaque, uint32_t primitive, uint32_t value,
+                            char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    return context.builder->Elementwise(context.value(value),
+                                         DriftUnaryPrimitive(primitive));
+  });
+}
+
+uint32_t DriftBuilderStridedSlice(void *opaque, uint32_t input,
+                                   const int32_t starts[4], const int32_t ends[4],
+                                   const int32_t steps[4], const int32_t output[4],
+                                   char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    using namespace ml_drift;
+    if (!starts || !ends || !steps ||
+        std::any_of(steps, steps + 4, [](int32_t step) { return step == 0; })) {
+      throw std::invalid_argument(
+          "ML Drift builder slice requires starts, ends, and nonzero steps in BHWC order");
+    }
+    const auto &source = context.value(input);
+    const auto shape = BuilderShape(output);
+    SliceAttributes attr;
+    attr.starts = BHWC(starts[0], starts[1], starts[2], starts[3]);
+    attr.ends = BHWC(ends[0], ends[1], ends[2], ends[3]);
+    attr.strides = BHWC(steps[0], steps[1], steps[2], steps[3]);
+    auto &builder = *context.builder;
+    if (std::any_of(steps, steps + 4, [](int32_t step) { return step < 0; })) {
+      const auto result = builder.AddTensor(shape, DataType::kFloat32);
+      OperationDef definition;
+      definition.src_tensors = {source.tensor_desc};
+      definition.dst_tensors = {result.tensor_desc};
+      auto operation =
+          std::make_unique<StridedSlice>(CreateStridedSlice(definition, attr));
+      builder.AddGpuOperation({source}, result, std::move(operation),
+                              "strided_slice");
+      return result;
+    }
+    auto result = builder.StridedSlice(source, attr);
+    if (result.tensor_desc.GetBHWCShape() != shape) {
+      throw std::invalid_argument(
+          "ML Drift builder slice produced geometry " +
+          ToString(result.tensor_desc.GetBHWCShape()) + " instead of " +
+          ToString(shape) + "; check the supplied Drift coordinates");
+    }
+    return result;
+  });
+}
+
+uint32_t DriftBuilderPadding(void *opaque, uint32_t input,
+                              const int32_t before[4], const int32_t after[4],
+                              uint32_t reflect, float constant, char *error,
+                              size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    using namespace ml_drift;
+    if (!before || !after || reflect > 1) {
+      throw std::invalid_argument(
+          "ML Drift builder padding requires BHWC extents and mode 0 (constant) or 1 (reflect)");
+    }
+    const auto &source = context.value(input);
+    auto dims = BuilderDims(source.tensor_desc.GetBHWCShape());
+    for (size_t axis = 0; axis < dims.size(); ++axis) {
+      const auto extent = int64_t(dims[axis]) + before[axis] + after[axis];
+      if (before[axis] < 0 || after[axis] < 0 || extent > INT32_MAX ||
+          (reflect && (before[axis] >= dims[axis] || after[axis] >= dims[axis]))) {
+        throw std::invalid_argument(
+            "ML Drift builder padding axis " + std::to_string(axis) +
+            " has unsupported extents; provide in-range, nonnegative padding");
+      }
+      dims[axis] = static_cast<int32_t>(extent);
+    }
+    Channels(dims.data(), dims.size());
+    PadAttributes attr;
+    attr.prepended = BHWC(before[0], before[1], before[2], before[3]);
+    attr.appended = BHWC(after[0], after[1], after[2], after[3]);
+    attr.constant_values = constant;
+    if (reflect)
+      attr.type = PaddingContentType::kReflect;
+    return context.builder->Padding(source, attr);
+  });
+}
 }  // namespace
 
-extern "C" const NxrtDriftBuilderApiV2 *nxrt_drift_builder_api_v2() {
-  static constexpr NxrtDriftBuilderApiV2 api{
+extern "C" const NxrtDriftBuilderApiV3 *nxrt_drift_builder_api_v3() {
+  static constexpr NxrtDriftBuilderApiV3 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,
       FinalizeDriftBuilder, DriftBuilderConcat, DriftBuilderSoftmax,
       DriftBuilderReduceMean, DriftBuilderRmsNormalization, DriftBuilderInputI32,
       DriftBuilderCastI64WordsToF32, DriftBuilderBatchedMatMul,
-      DriftBuilderFullyConnected, DriftBuilderAddShapedGpuOperation};
+      DriftBuilderFullyConnected, DriftBuilderAddShapedGpuOperation,
+      DriftBuilderAddShader, DriftBuilderUnary, DriftBuilderStridedSlice,
+      DriftBuilderPadding};
   return &api;
 }
 

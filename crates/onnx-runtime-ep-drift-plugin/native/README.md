@@ -27,7 +27,8 @@ operations or custom shader source through borrowed Drift builder handles. The p
 validates region SSA, recognizes RMS and small attention patterns, and marks
 values and immutable projections needed by the native builder. Rust assembles
 regions made from supported pointwise, layout, normalization, and MatMul
-primitives through an owned builder. It imports INT64 inputs as INT32 words
+primitives through an owned builder. Rust also assembles short-window attention,
+fused CompareSelect and indexed padding with named shader inputs. It imports INT64 inputs as INT32 words
 and fills the native FullyConnected weight storage in OHWI order without an
 extra transpose buffer. Other regions use the transitional typed-region
 compiler.

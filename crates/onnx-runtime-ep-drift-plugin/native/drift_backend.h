@@ -214,6 +214,33 @@ typedef struct NxrtDriftBuilderOutput {
   int32_t shape[4];
 } NxrtDriftBuilderOutput;
 
+typedef struct NxrtDriftShaderInput {
+  uint32_t id;
+  // A NUL-terminated shader identifier borrowed during the call.
+  const char *name;
+} NxrtDriftShaderInput;
+
+// Direct Drift unary primitives. Callers choose portable shaders separately
+// when an operator needs stronger numeric semantics than the built-in primitive.
+enum NxrtDriftUnaryPrimitive {
+  NXRT_DRIFT_UNARY_COS = 0,
+  NXRT_DRIFT_UNARY_SIN = 1,
+  NXRT_DRIFT_UNARY_NEG = 2,
+  NXRT_DRIFT_UNARY_SIGMOID = 3,
+  NXRT_DRIFT_UNARY_SQRT = 4,
+  NXRT_DRIFT_UNARY_ABS = 5,
+  NXRT_DRIFT_UNARY_EXP = 6,
+  NXRT_DRIFT_UNARY_LOG = 7,
+  NXRT_DRIFT_UNARY_TANH = 8,
+  NXRT_DRIFT_UNARY_CEIL = 9,
+  NXRT_DRIFT_UNARY_FLOOR = 10,
+  NXRT_DRIFT_UNARY_HARD_SWISH = 11,
+  NXRT_DRIFT_UNARY_SIGN = 12,
+  NXRT_DRIFT_UNARY_MISH = 13,
+  NXRT_DRIFT_UNARY_GELU = 14,
+  NXRT_DRIFT_UNARY_GELU_TANH = 15,
+};
+
 // Fill the temporary dense FP32 OHWI weight storage synchronously. Return zero
 // on success. The callback must not retain the storage or unwind.
 typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
@@ -223,7 +250,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV2 {
+typedef struct NxrtDriftBuilderApiV3 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -268,10 +295,24 @@ typedef struct NxrtDriftBuilderApiV2 {
                                        uint32_t right, const int32_t output[4],
                                        const char *code, size_t code_len,
                                        char *, size_t);
-} NxrtDriftBuilderApiV2;
+  // Copies the shader and source names. The destination is named output.
+  uint32_t (*add_shader)(void *builder, const NxrtDriftShaderInput *inputs,
+                         size_t input_count, const int32_t output[4],
+                         const char *code, size_t code_len, char *, size_t);
+  uint32_t (*unary)(void *builder, uint32_t primitive, uint32_t value,
+                     char *, size_t);
+  // Starts, ends and steps use Drift's native slice coordinates.
+  uint32_t (*strided_slice)(void *builder, uint32_t input,
+                             const int32_t starts[4], const int32_t ends[4],
+                             const int32_t steps[4], const int32_t output[4],
+                             char *, size_t);
+  uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
+                        const int32_t after[4], uint32_t reflect, float constant,
+                        char *, size_t);
+} NxrtDriftBuilderApiV3;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV2 *nxrt_drift_builder_api_v2(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV3 *nxrt_drift_builder_api_v3(void);
 
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
