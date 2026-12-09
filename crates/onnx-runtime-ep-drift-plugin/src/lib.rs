@@ -5286,6 +5286,86 @@ mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a built Drift Metal backend and a Metal device"]
+    fn mapped_input_rebinds_after_its_file_owner_drops() {
+        use onnx_runtime_ir::WeightRef;
+        use onnx_runtime_loader::WeightStore;
+
+        let path = PathBuf::from(std::env::var_os(BACKEND_PATH).expect("select the Metal backend"));
+        let backend = Arc::new(Backend::load(&path).unwrap());
+        let mapped = backend.run_mapped.expect("backend supports mapped inputs");
+        let words = 16_384;
+        let bytes = words * size_of::<u32>();
+        let mut error = [0; 1024];
+        // SAFETY: the compiled graph copies exactly this positive word count.
+        let handle = unsafe { (backend.copy_words)(words as i32, error.as_mut_ptr(), error.len()) };
+        let graph = DeviceGraph {
+            backend,
+            handle: NonNull::new(handle)
+                .unwrap_or_else(|| panic!("{}", diagnostic("compile word copy", &error))),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut output = vec![0_u32; words];
+        let ordinary = vec![0x1234_abcd_u32; words];
+        for fill in [7_u8, 129] {
+            let file = directory.path().join(format!("weights-{fill}.bin"));
+            let offset = 32;
+            std::fs::write(&file, vec![fill; 2 * bytes]).unwrap();
+            let mut store = WeightStore::new();
+            store.map_external(&file).unwrap();
+            let weight = WeightRef::External {
+                path: file,
+                offset,
+                length: bytes,
+                dtype: DataType::Uint8,
+                dims: vec![bytes],
+            };
+            let (id, _, _) = store.external_mmap_provenance(&weight).unwrap();
+            let backing = store.mmap_full_bytes(id).unwrap();
+            let mapping = InputMapping {
+                input_index: 0,
+                base: backing.as_ptr().cast(),
+                bytes: backing.len(),
+            };
+            let input = [backing[offset..offset + bytes].as_ptr().cast()];
+            let destination = [output.as_mut_ptr().cast()];
+            // SAFETY: the live file map and output cover the complete compiled port.
+            let status = unsafe {
+                mapped(
+                    graph.handle.as_ptr(),
+                    input.as_ptr(),
+                    destination.as_ptr(),
+                    &mapping,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            assert_eq!(status, 0, "{}", diagnostic("bind mapped input", &error));
+            assert!(
+                output
+                    .iter()
+                    .all(|&word| word == u32::from_ne_bytes([fill; 4]))
+            );
+            drop(store);
+
+            // SAFETY: these ordinary buffers cover the compiled ports. The
+            // previously borrowed file range has already been unmapped.
+            let status = unsafe {
+                (graph.backend.run)(
+                    graph.handle.as_ptr(),
+                    [ordinary.as_ptr().cast()].as_ptr(),
+                    destination.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            assert_eq!(status, 0, "{}", diagnostic("rebind ordinary input", &error));
+            assert_eq!(output, ordinary);
+        }
+    }
+
     #[test]
     fn trilu_admission_checks_dtypes_and_word_capacity() {
         let trilu = Trilu {

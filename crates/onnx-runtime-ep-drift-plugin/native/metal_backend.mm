@@ -426,21 +426,24 @@ size_t EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
 struct MetalUpload {
   id<MTLBuffer> source;
   id<MTLBuffer> destination;
-  size_t source_offset;
   size_t offset;
   size_t bytes;
 };
 
+struct ImportedInput {
+  id<MTLBuffer> buffer;
+  size_t offset;
+};
+
 // Metal only accepts complete pages. Import a window wholly inside the
 // loader-certified extent and retain the buffer until command completion.
-std::optional<MetalUpload> ImportFlatInput(
+std::optional<ImportedInput> ImportFlatInput(
     id<MTLDevice> device, const NxrtDriftInputMapping &mapping, const void *input,
-    const ml_drift::metal::GPUResourcesWithValue::BufferParameter &destination,
     size_t bytes) {
   const size_t page = getpagesize();
   const uintptr_t base = reinterpret_cast<uintptr_t>(mapping.base);
   const uintptr_t data = reinterpret_cast<uintptr_t>(input);
-  if (base % page != 0 || data < base || data % sizeof(uint32_t) != 0)
+  if (base % page != 0 || data < base || data % 16 != 0)
     return std::nullopt;
   const size_t offset = data - base;
   const size_t complete_bytes = mapping.bytes / page * page;
@@ -456,9 +459,33 @@ std::optional<MetalUpload> ImportFlatInput(
                               options:MTLResourceStorageModeShared
                           deallocator:nil];
   if (!borrowed) return std::nullopt;
-  return MetalUpload{borrowed, destination.handle, offset - page_start,
-                     static_cast<size_t>(destination.offset), bytes};
+  return ImportedInput{borrowed, offset - page_start};
 }
+
+// Restore the graph's own descriptor before the borrowed mapping expires.
+// A failed rebind leaves the graph unusable instead of reusing stale arguments.
+struct ScopedInputBinding {
+  ml_drift::metal::InferenceContext &inference;
+  bool &valid;
+  ml_drift::ValueId id{};
+  ml_drift::metal::MetalSpatialTensor *idle = nullptr;
+  ml_drift::metal::MetalSpatialTensor borrowed;
+
+  absl::Status Restore() {
+    if (!idle) return absl::OkStatus();
+    auto *previous = idle;
+    idle = nullptr;
+    auto status = inference.SetTensor(id, previous);
+    if (!status.ok()) valid = false;
+    return status;
+  }
+
+  ~ScopedInputBinding() {
+    (void)Restore();
+  }
+};
+
+constexpr size_t kMinStagedBytes = 64 * 1024;
 
 class MetalBackend final : public Backend {
 public:
@@ -502,8 +529,42 @@ public:
           timing_last_op_ = last.op_name.empty() ? last.name : last.op_name;
         }
       }
+      auto compile_options = options;
+      if (device_->device.hasUnifiedMemory && model.subgraphs.empty()) {
+        for (const auto &[id, ref] : model.input_ids_and_refs) {
+          const auto found = model.tensors.find(id);
+          if (found == model.tensors.end()) continue;
+          const auto &descriptor = found->second;
+          const auto shape = descriptor.GetBHWDCShape();
+          if (descriptor.GetDataType() != ml_drift::DataType::kInt32 ||
+              descriptor.GetStorageType() != ml_drift::TensorStorageType::kBuffer ||
+              shape.b != 1 || shape.h != 1 || shape.w != 1 || shape.d != 1 ||
+              shape.c <= 0 || shape.c % 4 != 0 ||
+              size_t(shape.c) * sizeof(uint32_t) < kMinStagedBytes)
+            continue;
+          const auto writes_input = [id](const auto &node) {
+            return std::find(node.outputs.begin(), node.outputs.end(), id) !=
+                   node.outputs.end();
+          };
+          const auto exposes_input = [id, ref](const auto &output) {
+            return output.first == id || output.second == ref;
+          };
+          if (std::any_of(model.nodes.begin(), model.nodes.end(), writes_input) ||
+              std::any_of(model.output_ids_and_refs.begin(),
+                          model.output_ids_and_refs.end(), exposes_input))
+            continue;
+          compile_options.external_mutable_tensors.emplace(id, descriptor);
+        }
+      }
       Check("Compile ML Drift Metal graph",
-            inference_.InitFromGpuModel(options, &model, &environment_));
+            inference_.InitFromGpuModel(compile_options, &model, &environment_));
+      for (const auto &[id, descriptor] : compile_options.external_mutable_tensors) {
+        auto idle = std::make_unique<ml_drift::metal::MetalSpatialTensor>();
+        Check("Create idle ML Drift Metal input",
+              ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, idle.get()));
+        Check("Install idle ML Drift Metal input", inference_.SetTensor(id, idle.get()));
+        external_inputs_.emplace(id, std::move(idle));
+      }
     }
   }
 
@@ -523,6 +584,8 @@ public:
                  const void *const *inputs, void *const *outputs,
                  const NxrtDriftInputMapping *mapping) override {
     @autoreleasepool {
+      if (!bindings_valid_)
+        throw std::runtime_error("ML Drift Metal input binding is invalid; recreate the graph");
       const bool trace = MetalTimingEnabled();
       using Clock = std::chrono::steady_clock;
       const auto begin = trace ? Clock::now() : Clock::time_point{};
@@ -531,7 +594,7 @@ public:
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
-      constexpr size_t min_staged_bytes = 64 * 1024;
+      ScopedInputBinding binding{inference_, bindings_valid_};
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
@@ -547,7 +610,7 @@ public:
         const size_t bytes =
             size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
         auto *tensor = inference_.GetTensor(output_ids[i]);
-        if (bytes >= min_staged_bytes && tensor &&
+        if (bytes >= kMinStagedBytes && tensor &&
             tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer) {
           auto &staging = output_staging_[i];
           EnsureStaging(bytes, staging);
@@ -560,6 +623,37 @@ public:
       }
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
+        const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
+        if (auto external = external_inputs_.find(input_ids[i]);
+            external != external_inputs_.end()) {
+          auto &idle = *external->second;
+          auto descriptor = idle.GetDescriptor();
+          if (mapping && mapping->input_index == i) {
+            if (auto imported = ImportFlatInput(device_->device, *mapping, inputs[i], bytes)) {
+              Check("Create borrowed ML Drift Metal input",
+                    ml_drift::metal::CreateTensorSharedBuffer(
+                        imported->buffer, descriptor, &binding.borrowed, imported->offset));
+              binding.id = input_ids[i];
+              binding.idle = &idle;
+              Check("Bind borrowed ML Drift Metal input",
+                    inference_.SetTensor(binding.id, &binding.borrowed));
+              ++mapped_inputs;
+              continue;
+            }
+          }
+          if (!FlatSharedInput(idle, port, bytes)) {
+            id<MTLBuffer> buffer = [device_->device newBufferWithLength:bytes
+                                                        options:MTLResourceStorageModeShared];
+            if (!buffer || !buffer.contents)
+              throw std::runtime_error("Metal could not allocate a flat ML Drift input buffer");
+            Check("Create owned ML Drift Metal input",
+                  ml_drift::metal::CreateTensorSharedBuffer(buffer, descriptor, &idle));
+            bindings_valid_ = false;
+            Check("Bind owned ML Drift Metal input",
+                  inference_.SetTensor(input_ids[i], &idle));
+            bindings_valid_ = true;
+          }
+        }
         auto *tensor = inference_.GetTensor(input_ids[i]);
         if (!tensor) {
           throw std::runtime_error(
@@ -573,22 +667,13 @@ public:
         // Copy a large host input once into reusable shared storage. The
         // same GPU pack operation used for shared Session inputs converts
         // the logical layout into the allocated inference tensor.
-        const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
-        if (bytes >= min_staged_bytes &&
+        if (bytes >= kMinStagedBytes &&
             tensor->GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
             tensor->GetDataType() == port.dtype &&
             tensor->GetDescriptor().GetBHWCShape() == port.shape &&
             (port.dtype == ml_drift::DataType::kFloat32 ||
              port.dtype == ml_drift::DataType::kInt32)) {
           if (auto target = FlatSharedInput(*tensor, port, bytes)) {
-            if (mapping && mapping->input_index == i) {
-              if (auto imported = ImportFlatInput(device_->device, *mapping,
-                                                  inputs[i], *target, bytes)) {
-                uploads.push_back(*imported);
-                ++mapped_inputs;
-                continue;
-              }
-            }
             std::memcpy(static_cast<uint8_t *>(target->handle.contents) +
                             target->offset,
                         inputs[i], bytes);
@@ -645,7 +730,7 @@ public:
             throw std::runtime_error("Metal could not allocate staging storage "
                                      "for an ML Drift input");
           }
-          uploads.push_back({staging, target.handle, 0,
+          uploads.push_back({staging, target.handle,
                              static_cast<size_t>(target.offset),
                              packed.size()});
         }
@@ -661,7 +746,7 @@ public:
         }
         for (const auto &upload : uploads) {
           [encoder copyFromBuffer:upload.source
-                     sourceOffset:upload.source_offset
+                     sourceOffset:0
                          toBuffer:upload.destination
                 destinationOffset:upload.offset
                              size:upload.bytes];
@@ -692,6 +777,7 @@ public:
             std::string("Execute ML Drift Metal graph: ") +
             (detail ? detail : "command did not complete"));
       }
+      Check("Restore ML Drift Metal input after borrowed run", binding.Restore());
       for (const auto &copy : shared_inputs)
         copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
       for (const auto &copy : shared_outputs)
@@ -743,7 +829,10 @@ private:
 
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
+  std::unordered_map<ml_drift::ValueId,
+                     std::unique_ptr<ml_drift::metal::MetalSpatialTensor>> external_inputs_;
   ml_drift::metal::InferenceContext inference_;
+  bool bindings_valid_ = true;
   size_t timing_graph_nodes_ = 0;
   std::string timing_first_op_, timing_last_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
