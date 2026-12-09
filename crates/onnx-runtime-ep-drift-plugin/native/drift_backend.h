@@ -248,7 +248,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV6 {
+typedef struct NxrtDriftBuilderApiV7 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -273,7 +273,7 @@ typedef struct NxrtDriftBuilderApiV6 {
   // Output order and duplicate bindings are preserved.
   NxrtDriftGraph *(*finalize)(void *builder, const NxrtDriftBuilderOutput *outputs,
                               size_t output_count, char *, size_t);
-  uint32_t (*concat)(void *builder, uint32_t left, uint32_t right,
+  uint32_t (*concat)(void *builder, const uint32_t *values, size_t count,
                       uint32_t axis, char *, size_t);
   uint32_t (*softmax)(void *builder, uint32_t value, char *, size_t);
   uint32_t (*reduce_mean)(void *builder, uint32_t value, uint32_t axis,
@@ -309,10 +309,10 @@ typedef struct NxrtDriftBuilderApiV6 {
   uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
                         const int32_t after[4], uint32_t reflect, float constant,
                         char *, size_t);
-} NxrtDriftBuilderApiV6;
+} NxrtDriftBuilderApiV7;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV6 *nxrt_drift_builder_api_v6(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV7 *nxrt_drift_builder_api_v7(void);
 
 // Optional 32-wide subgroup shader primitive with an explicit global grid.
 typedef uint32_t (*NxrtDriftAddSubgroupShader)(
@@ -509,7 +509,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
                                 char *error, size_t error_size);
 
-// Compile concatenation of positive-size FP32 BHWC inputs.
 // Shape-preserving preprocessing over a flattened feature matrix. Storage is
 // FP32, INT32, or little-endian INT64; only Binarizer preserves integer output.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -562,10 +561,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32_t *widths,
                                      const int32_t *capacities, size_t count,
                                      char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
-                          int32_t axis, char *error, size_t error_size);
 
 // Trilu preserves fixed-width element bits. The second input is an INT32
 // scalar diagonal normalized to [-rows, columns] before submission.

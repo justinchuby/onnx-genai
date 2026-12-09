@@ -2218,28 +2218,42 @@ NxrtDriftGraph *FinalizeDriftBuilder(void *opaque,
       });
 }
 
-uint32_t DriftBuilderConcat(void *opaque, uint32_t left, uint32_t right,
+uint32_t DriftBuilderConcat(void *opaque, const uint32_t *values, size_t count,
                             uint32_t axis, char *error, size_t error_size) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
     const auto selected = BuilderAxis(axis);
-    const auto &a = context.value(left);
-    const auto &b = context.value(right);
-    auto dimensions = BuilderDims(a.tensor_desc.GetBHWCShape());
-    const auto other = BuilderDims(b.tensor_desc.GetBHWCShape());
-    for (size_t dim = 0; dim < dimensions.size(); ++dim) {
-      if (dim != axis && dimensions[dim] != other[dim]) {
-        throw std::invalid_argument(
-            "ML Drift builder concat requires equal dimensions outside the selected axis");
+    if (!values || count == 0 || count > INT32_MAX) {
+      throw std::invalid_argument("ML Drift builder concat requires 1 to INT32_MAX input handles");
+    }
+    auto dimensions = BuilderDims(context.value(values[0]).tensor_desc.GetBHWCShape());
+    dimensions[axis] = 0;
+    const auto dtype = context.value(values[0]).tensor_desc.GetDataType();
+    std::vector<ml_drift::TensorHandle> inputs;
+    inputs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto &input = context.value(values[i]);
+      const auto other = BuilderDims(input.tensor_desc.GetBHWCShape());
+      for (size_t dim = 0; dim < dimensions.size(); ++dim) {
+        if (dim != axis && dimensions[dim] != other[dim]) {
+          throw std::invalid_argument(
+              "ML Drift builder concat requires equal dimensions outside the selected axis");
+        }
       }
+      if (input.tensor_desc.GetDataType() != dtype) {
+        throw std::invalid_argument("ML Drift builder concat requires matching input data types");
+      }
+      if (other[axis] > INT32_MAX - dimensions[axis]) {
+        throw std::invalid_argument(
+            "ML Drift builder concat output exceeds the axis capacity; reduce the input sizes");
+      }
+      dimensions[axis] += other[axis];
+      inputs.push_back(input);
     }
-    const auto joined = int64_t(dimensions[axis]) + other[axis];
-    if (joined > INT32_MAX) {
-      throw std::invalid_argument(
-          "ML Drift builder concat output exceeds the axis capacity; reduce the input sizes");
-    }
-    dimensions[axis] = static_cast<int32_t>(joined);
     Channels(dimensions.data(), dimensions.size());
-    return context.builder->Concat(a, b, selected);
+    if (inputs.size() == 2) {
+      return context.builder->Concat(inputs[0], inputs[1], selected);
+    }
+    return context.builder->Concat(inputs, selected);
   });
 }
 
@@ -2585,8 +2599,8 @@ extern "C" NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1() {
   return nullptr;
 }
 
-extern "C" const NxrtDriftBuilderApiV6 *nxrt_drift_builder_api_v6() {
-  static constexpr NxrtDriftBuilderApiV6 api{
+extern "C" const NxrtDriftBuilderApiV7 *nxrt_drift_builder_api_v7() {
+  static constexpr NxrtDriftBuilderApiV7 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,
@@ -7629,56 +7643,6 @@ nxrt_drift_compile_feature_vectorizer(int32_t rows, int32_t storage, const int32
     graph->output_ports = {{output.tensor_desc.GetBHWCShape()}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift FeatureVectorizer",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
-                          int32_t axis, char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!shapes || input_count == 0 || input_count > UINT32_MAX / 4 ||
-        axis < 0 || axis >= 4) {
-      throw std::invalid_argument("ML Drift Concat requires BHWC shapes and an axis in [0, 4)");
-    }
-    const Axis axes[] = {Axis::kBatch, Axis::kHeight, Axis::kWidth, Axis::kChannels};
-    std::array<int32_t, 4> output_shape;
-    std::copy_n(shapes, 4, output_shape.begin());
-    output_shape[axis] = 0;
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    std::vector<TensorHandle> values;
-    for (size_t i = 0; i < input_count; ++i) {
-      const int32_t *dims = shapes + i * 4;
-      Channels(dims, 4);
-      for (int j = 0; j < 4; ++j) {
-        if (j != axis && dims[j] != output_shape[j])
-          throw std::invalid_argument("ML Drift Concat non-axis dimensions must match");
-      }
-      if (dims[axis] > std::numeric_limits<int32_t>::max() - output_shape[axis])
-        throw std::invalid_argument("ML Drift Concat output dimension overflows");
-      output_shape[axis] += dims[axis];
-      const BHWC shape(dims[0], dims[1], dims[2], dims[3]);
-      values.push_back(builder.AddTensor(shape, DataType::kFloat32));
-      graph->inputs.push_back(values.back().id);
-      graph->input_ports.push_back({shape});
-    }
-    Channels(output_shape.data(), 4);
-    const auto output = builder.Concat(values, axes[axis]);
-    graph->outputs = {output.id};
-    graph->output_ports = {{output.tensor_desc.GetBHWCShape()}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Concat",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

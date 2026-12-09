@@ -131,8 +131,6 @@ type CompileLayout =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileSelect =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
-type CompileConcat =
-    unsafe extern "C" fn(*const i32, usize, i32, *mut c_char, usize) -> *mut c_void;
 type CompileGather =
     unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
 type CompileGatherElements =
@@ -209,7 +207,6 @@ struct Backend {
     compile_paged_attention: paged_attention::Compile,
     compile_gather: CompileGather,
     compile_gather_elements: CompileGatherElements,
-    compile_concat: CompileConcat,
     compile_select: CompileSelect,
     compile_one_hot_encoder: one_hot_encoder::Compile,
     compile_window: window::Compile,
@@ -301,16 +298,16 @@ impl Backend {
                     .map_err(symbol_error)?,
                 builder_api: {
                     let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v6")
+                        .get(b"nxrt_drift_builder_api_v7")
                         .map_err(symbol_error)?;
                     let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: "Drift backend returned no v3 builder table; rebuild the matching plugin and backend".into(),
+                        reason: "Drift backend returned no v7 builder table; rebuild the matching plugin and backend".into(),
                     })?;
                     let mut api = region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
                         reason: format!(
-                            "Drift v3 builder omits {name}; rebuild the matching plugin and backend"
+                            "Drift v7 builder omits {name}; rebuild the matching plugin and backend"
                         ),
                     })?;
                     api.add_subgroup_shader = library
@@ -518,9 +515,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_select: *library
                     .get(b"nxrt_drift_compile_select")
-                    .map_err(symbol_error)?,
-                compile_concat: *library
-                    .get(b"nxrt_drift_compile_concat")
                     .map_err(symbol_error)?,
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather_rows")
@@ -938,6 +932,7 @@ fn bhwc(shape: &[usize]) -> Option<[i32; 4]> {
 struct ConcatShape {
     inputs: Vec<[i32; 4]>,
     output: Vec<usize>,
+    native_output: [i32; 4],
     axis: i32,
 }
 
@@ -967,10 +962,11 @@ fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
             output[axis] = output[axis].checked_add(shape[axis])?;
         }
     }
-    bhwc(&output)?;
+    let native_output = bhwc(&output)?;
     Some(ConcatShape {
         inputs,
         output,
+        native_output,
         axis: (4 - rank + axis) as i32,
     })
 }
@@ -2950,19 +2946,14 @@ impl ExecutionProvider for DriftProvider {
             let shape = concat_shape(node, shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!("ML Drift cannot concatenate inputs {shapes:?}"))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: the shape array has one positive BHWC descriptor per native input.
-            let handle = unsafe {
-                (self.backend.compile_concat)(
-                    shape.inputs.as_ptr().cast(),
-                    shape.inputs.len(),
-                    shape.axis,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
+            let handle = region::builder::concat(
+                &self.backend.builder_api,
+                &shape.inputs,
+                shape.native_output,
+                shape.axis as usize,
+            )?;
             return Ok(Box::new(DriftKernel {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Concat", &error))?,
+                handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
