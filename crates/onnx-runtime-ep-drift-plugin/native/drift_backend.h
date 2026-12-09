@@ -355,12 +355,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
-// Dense FP32 matrices use row-major [batch, rows, columns] storage.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
-                         int32_t inner, int32_t columns, char *error,
-                         size_t error_size);
-
 // Gather from a row-major FP32 matrix along the row axis. Indices use
 // contiguous int32 storage and must already be normalized into [0, rows).
 // When immutable_data is supplied, the compiled graph owns the table and

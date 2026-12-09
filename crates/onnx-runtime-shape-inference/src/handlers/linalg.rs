@@ -120,6 +120,51 @@ fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
     quantized_matmul(ctx)
 }
 
+fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let metadata =
+        onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node).map_err(|detail| {
+            ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail,
+            }
+        })?;
+    let [n, k] = *metadata.shape() else {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: "packed weight must have shape [N,K]".into(),
+        });
+    };
+    let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
+        return Ok(());
+    };
+    let Some(last) = shape.last_mut() else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: 0,
+            detail: "activation input must have a final K dimension".into(),
+        });
+    };
+    if last.as_const().is_some_and(|depth| depth != k as i64) {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K must equal packed weight K ({k})"),
+        });
+    }
+    if ctx
+        .input_dtype(0)
+        .is_some_and(|dtype| dtype != metadata.dtype())
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: "activation dtype must match the decoded weight dtype".into(),
+        });
+    }
+    *last = DimExpr::constant(n as i64);
+    ctx.set_output(0, metadata.dtype(), shape);
+    Ok(())
+}
+
 /// `com.microsoft.FusedMatMul`: MatMul with optional pre-transposition of the
 /// last two dims (`transA`/`transB`) and batch-axis relocation
 /// (`transBatchA`/`transBatchB`), plus a shape-neutral `alpha` scale.
@@ -868,6 +913,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMatMul",
         1,
         packed_quantized_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        onnx_runtime_ir::packed_matmul::OP,
+        1,
+        packed_matmul,
     );
     reg.register(
         "com.microsoft",

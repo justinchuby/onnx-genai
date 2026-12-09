@@ -3494,49 +3494,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_matmul(int32_t batch, int32_t right_batch, int32_t rows,
-                         int32_t inner, int32_t columns, char *error,
-                         size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (right_batch != 1 && right_batch != batch) {
-      throw std::invalid_argument("ML Drift MatMul requires equal batches or a shared right matrix");
-    }
-    const int32_t left_dims[] = {batch, rows, inner};
-    const int32_t right_dims[] = {right_batch, inner, columns};
-    const int32_t output_dims[] = {batch, rows, columns};
-    Channels(left_dims, 3);
-    Channels(right_dims, 3);
-    Channels(output_dims, 3);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const BHWC left_shape(1, batch, rows, inner);
-    const BHWC right_shape(1, right_batch, inner, columns);
-    const BHWC output_shape(1, batch, rows, columns);
-    const auto left = builder.AddTensor(left_shape, DataType::kFloat32);
-    const auto right = builder.AddTensor(right_shape, DataType::kFloat32);
-    const auto output = builder.BatchedMatMul(left, right);
-    nxrt_drift::Check("Lower ML Drift MatMul", output.status());
-    graph->inputs = {left.id, right.id};
-    graph->outputs = {output->id};
-    graph->input_ports = {{left_shape}, {right_shape}};
-    graph->output_ports = {{output_shape}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift MatMul",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
 nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size) {
