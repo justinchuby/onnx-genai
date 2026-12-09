@@ -4,7 +4,10 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::{GateInputs, InputProjections, Projection, QkvConvolution, Readout, error};
+use super::{
+    GateInputs, InputProjections, Projection, QkvConvolution, Readout, SharedProjectionWeights,
+    error,
+};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
 pub(super) fn compile(
@@ -18,6 +21,7 @@ pub(super) fn compile(
     convolution_qkv: Option<[usize; 3]>,
     qkv_convolution: Option<QkvConvolution>,
     input_projections: Option<InputProjections>,
+    shared_weights: Option<SharedProjectionWeights>,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -309,7 +313,9 @@ MAIN_FUNCTION($0) {{
         });
     let subgroup = api.add_subgroup_shader.is_some();
     let projection_source = projection.map(|p| {
-        crate::packed_matmul::shader(p.columns, p.blocks, p.block_bytes, p.row_bytes, 1, subgroup)
+        let offset = shared_weights.map_or(0, |weights| weights.output_offset);
+        let dot = crate::packed_matmul::q8_bank(p.block_bytes, p.row_bytes, offset, "column");
+        crate::packed_matmul::projection_shader(p.columns, p.blocks, 1, subgroup, &dot)
     });
     let projection = projection
         .zip(projection_source.as_deref())
@@ -377,7 +383,8 @@ MAIN_FUNCTION($0) {{
                 "input QKV projection width must include the readout gate",
             ));
         }
-        let dot = crate::packed_matmul::half_bank(p.gate_dtype, p.qkv.depth, 0, "column");
+        let offset = shared_weights.map_or(0, |weights| weights.rates_offset);
+        let dot = crate::packed_matmul::half_bank(p.gate_dtype, p.qkv.depth, offset, "column");
         prelude_shaders = [
             crate::packed_matmul::shader(
                 p.qkv.columns,
@@ -408,6 +415,8 @@ MAIN_FUNCTION($0) {{
             source,
         };
         Some(builder::AttentionPrelude {
+            shared_weights: shared_weights
+                .map(|weights| [1, 1, 1, weights.bytes.div_ceil(4) as i32]),
             qkv: stage(p.qkv.columns, p.qkv.bytes, &prelude_shaders[0]),
             rates: stage(
                 p.gate_columns,

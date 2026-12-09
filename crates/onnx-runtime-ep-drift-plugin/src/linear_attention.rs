@@ -204,6 +204,34 @@ impl InputProjections {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SharedProjectionWeights {
+    rates_offset: usize,
+    output_offset: usize,
+    bytes: usize,
+}
+
+impl SharedProjectionWeights {
+    fn new(input: InputProjections, output: Projection) -> Option<Self> {
+        let rates_offset = input.qkv.bytes;
+        let rates_bytes = input
+            .gate_columns
+            .checked_mul(input.qkv.depth)?
+            .checked_mul(2)?;
+        let output_offset = rates_offset.checked_add(rates_bytes)?;
+        // The half and Q8 shaders load complete vectors at each bank boundary.
+        if !rates_offset.is_multiple_of(16) || !output_offset.is_multiple_of(16) {
+            return None;
+        }
+        let bytes = output_offset.checked_add(output.bytes)?;
+        (bytes <= i32::MAX as usize).then_some(Self {
+            rates_offset,
+            output_offset,
+            bytes,
+        })
+    }
+}
+
 struct Geometry {
     output: [usize; 3],
     state: [usize; 4],
@@ -778,6 +806,7 @@ impl Spec {
             backend,
             cache: Mutex::new(None),
             immutable_weights: false,
+            shared_weights: None,
         })
     }
 }
@@ -806,6 +835,7 @@ struct LinearAttention {
     backend: Arc<Backend>,
     cache: Mutex<Option<CompiledAttention>>,
     immutable_weights: bool,
+    shared_weights: Option<SharedProjectionWeights>,
 }
 
 struct CompiledAttention {
@@ -817,6 +847,17 @@ struct CompiledAttention {
 impl Kernel for LinearAttention {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_weights = constants.get(8) == Some(&true);
+        self.shared_weights = if self.immutable_weights
+            && constants.get(13..15) == Some(&[true, true])
+            && self.backend.run_filled.is_some()
+        {
+            self.spec
+                .input_projections
+                .zip(self.spec.projection)
+                .and_then(|(input, output)| SharedProjectionWeights::new(input, output))
+        } else {
+            None
+        };
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -984,6 +1025,7 @@ impl Kernel for LinearAttention {
         };
         let external_gates = self.spec.input_projections.is_none();
         let mut sources = Vec::with_capacity(10);
+        let mut shared_bank_bytes = Vec::with_capacity(3);
         for view in [
             Some(q),
             input_banks[0],
@@ -1028,7 +1070,16 @@ impl Kernel for LinearAttention {
             // SAFETY: validated input spans the entire dense host byte range.
             let bytes =
                 unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
-            sources.push(WordInput::new(bytes));
+            if self.shared_weights.is_some()
+                && input_banks
+                    .iter()
+                    .flatten()
+                    .any(|bank| std::ptr::eq(*bank, view))
+            {
+                shared_bank_bytes.push(bytes);
+            } else {
+                sources.push(WordInput::new(bytes));
+            }
         }
         let weights = if let Some(projection) = self.spec.projection {
             let view = input(8).ok_or_else(|| error("bind readout projection weights"))?;
@@ -1048,6 +1099,11 @@ impl Kernel for LinearAttention {
         } else {
             None
         };
+        if self.shared_weights.is_some()
+            && let Some(output) = weights
+        {
+            shared_bank_bytes.push(output);
+        }
         let mut output_shape = geom.output;
         if let Some(projection) = self.spec.projection {
             output_shape[2] = projection.columns;
@@ -1135,6 +1191,7 @@ impl Kernel for LinearAttention {
                 self.spec.convolution_qkv,
                 self.spec.qkv_convolution,
                 self.spec.input_projections,
+                self.shared_weights,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,
@@ -1151,11 +1208,21 @@ impl Kernel for LinearAttention {
             .iter()
             .map(|src| src.as_ptr().cast())
             .collect::<Vec<_>>();
-        let weight_port = source_ptrs.len();
-        let mut staged_weights = None;
-        if weights.is_some() {
-            source_ptrs.push(std::ptr::null());
-        }
+        let weight_port = if self.shared_weights.is_some() {
+            source_ptrs.insert(1, std::ptr::null());
+            1
+        } else {
+            let index = source_ptrs.len();
+            if weights.is_some() {
+                source_ptrs.push(std::ptr::null());
+            }
+            index
+        };
+        let banks = if self.shared_weights.is_some() {
+            shared_bank_bytes.as_slice()
+        } else {
+            weights.as_ref().map_or(&[][..], std::slice::from_ref)
+        };
         let mut destinations = vec![(y.data_ptr_mut::<u8>(), y.byte_size())];
         destinations.extend(
             state_outputs
@@ -1171,12 +1238,14 @@ impl Kernel for LinearAttention {
             &destinations,
             &mut Vec::with_capacity(destinations.len()),
             &mut |target| {
-                if let Some(weights) = weights {
+                let one_bank;
+                let combined;
+                if !banks.is_empty() {
                     if self.immutable_weights
                         && let Some(run_filled) = self.backend.run_filled
                     {
                         let mut fill = super::packed_matmul::FillWeights {
-                            banks: std::slice::from_ref(&weights),
+                            banks,
                             resident: &mut entry.resident_weights,
                         };
                         // SAFETY: pointers and callback borrow the live bindings for the synchronous run.
@@ -1198,10 +1267,25 @@ impl Kernel for LinearAttention {
                             _ => return Err(diagnostic("run projected LinearAttention", &failure)),
                         }
                     }
-                    source_ptrs[weight_port] = staged_weights
-                        .get_or_insert_with(|| WordInput::new(weights))
-                        .as_ptr()
-                        .cast();
+                    if let [bank] = banks {
+                        one_bank = WordInput::new(bank);
+                        source_ptrs[weight_port] = one_bank.as_ptr().cast();
+                    } else {
+                        let bytes: usize = banks.iter().map(|bank| bank.len()).sum();
+                        combined = {
+                            let mut words = vec![0u32; bytes.div_ceil(4)];
+                            // SAFETY: initialized words span the concatenation and any padding.
+                            let target = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    words.as_mut_ptr().cast::<u8>(),
+                                    words.len() * 4,
+                                )
+                            };
+                            super::packed_matmul::copy_banks(banks, target);
+                            words
+                        };
+                        source_ptrs[weight_port] = combined.as_ptr().cast();
+                    }
                 }
                 // SAFETY: staged pointers cover the live ABI tensor ports and the call is synchronous.
                 let code = unsafe {
