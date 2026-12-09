@@ -168,7 +168,7 @@ typedef int (*NxrtDriftRunHostFilled)(
     size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
     size_t error_size);
 
-typedef struct NxrtDriftApiV4 {
+typedef struct NxrtDriftApiV5 {
   const char *(*backend_name)(void);
   NxrtDriftStatus (*open_device)(uint32_t ordinal, NxrtDriftDevice **out, NxrtDriftError);
   void (*release_device)(NxrtDriftDevice *);
@@ -202,12 +202,13 @@ typedef struct NxrtDriftApiV4 {
   NxrtDriftStatus (*concat)(NxrtDriftBuilder *, const NxrtDriftValue *, size_t count,
                             uint32_t axis, NxrtDriftValue *out, NxrtDriftError);
   // Normalized, nonempty half-open ranges. Reverse ranges may end at -1.
+  // For a reversed partial channel vector, transpose channels to a spatial axis.
   NxrtDriftStatus (*slice)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t starts[4],
                            const int32_t ends[4], const int32_t steps[4],
                            NxrtDriftValue *out, NxrtDriftError);
-  // Nonnegative extents. The low scalar-width bits specify the fill value.
+  // Nonnegative extents. Mode 0 is zero padding and mode 1 is reflection.
   NxrtDriftStatus (*pad)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t before[4],
-                          const int32_t after[4], uint32_t reflect, uint32_t fill_bits,
+                          const int32_t after[4], uint32_t reflect,
                           NxrtDriftValue *out, NxrtDriftError);
   NxrtDriftStatus (*unary)(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
                            NxrtDriftValue *out, NxrtDriftError);
@@ -261,7 +262,7 @@ typedef struct NxrtDriftApiV4 {
 (*shared_tensor_transfers)(const NxrtDriftSharedTensor *tensor,
                                    uint64_t *device_reads,
                                    uint64_t *device_writes);
-} NxrtDriftApiV4;
+} NxrtDriftApiV5;
 
 #if defined(_WIN32)
 #if defined(NXRT_DRIFT_BUILD_BACKEND)
@@ -272,7 +273,7 @@ typedef struct NxrtDriftApiV4 {
 #else
 #define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
 #endif
-NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV4 *nxrt_drift_api_v4(void);
+NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV5 *nxrt_drift_api_v5(void);
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

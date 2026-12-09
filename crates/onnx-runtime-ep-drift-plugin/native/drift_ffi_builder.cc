@@ -3,9 +3,7 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -335,8 +333,8 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *builder, NxrtDriftValue input,
   return Emit(builder, out, error, [&](auto &context, auto &graph) {
     Require(starts && ends && steps,
             "Drift slice requires BHWC start, end, and step arrays");
-    auto source = Value(context, input);
-    auto from = Dimensions(source.tensor_desc.GetBHWCShape());
+    const auto &source = Value(context, input);
+    const auto from = Dimensions(source.tensor_desc.GetBHWCShape());
     std::array<int32_t, 4> bases, limits, strides, sizes;
     for (size_t axis = 0; axis < kAxes.size(); ++axis) {
       const int64_t start = starts[axis], end = ends[axis], step = steps[axis];
@@ -356,18 +354,8 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *builder, NxrtDriftValue input,
                      : static_cast<int32_t>(end);
     }
     Shape(sizes.data());
-    // Drift reads every lane in the last packed channel vector. Use the
-    // spatial axis for reversed channels if any padding lanes would be read.
-    const bool swap = strides[3] < 0 && sizes[3] % 4 != 0;
-    const BHWC permutation(0, 1, 3, 2);
-    if (swap) {
-      constexpr size_t width = 2, channels = 3;
-      std::swap(from[width], from[channels]);
-      Shape(from.data());
-      source = graph.Transpose(source, permutation);
-      for (auto *dims : {&bases, &limits, &strides, &sizes})
-        std::swap((*dims)[width], (*dims)[channels]);
-    }
+    Require(strides[3] >= 0 || sizes[3] % 4 == 0,
+            "Drift reverse channel slice needs a full channel vector; transpose the channel axis first");
     const int64_t padded_channel = (int64_t(sizes[3]) + 3) / 4 * 4 - 1;
     Require(strides[3] <= 0 ||
                 padded_channel * strides[3] + bases[3] <=
@@ -388,13 +376,13 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *builder, NxrtDriftValue input,
         std::make_unique<ml_drift::StridedSlice>(
             ml_drift::CreateStridedSlice(definition, attr)),
         "strided_slice");
-    return swap ? graph.Transpose(output, permutation) : output;
+    return output;
   });
 }
 
 NxrtDriftStatus Pad(NxrtDriftBuilder *builder, NxrtDriftValue input,
                     const int32_t before[4], const int32_t after[4],
-                    uint32_t reflect, uint32_t fill_bits, NxrtDriftValue *out,
+                    uint32_t reflect, NxrtDriftValue *out,
                     NxrtDriftError error) {
   return Emit(builder, out, error, [&](auto &context, auto &graph) {
     Require(before && after && reflect <= 1,
@@ -413,21 +401,13 @@ NxrtDriftStatus Pad(NxrtDriftBuilder *builder, NxrtDriftValue input,
     const auto output = Shape(shape.data());
     if (output == value.tensor_desc.GetBHWCShape()) return value;
     RequireFloat(value, "Native Drift padding currently requires FP32 storage");
-    const float fill = std::bit_cast<float>(fill_bits);
-    // Drift's native pad serializes the fill through std::to_string. Fall
-    // back to a caller shader if that decimal spelling would change its bits.
-    if (!reflect &&
-        (!std::isfinite(fill) ||
-         std::bit_cast<uint32_t>(std::strtof(std::to_string(fill).c_str(), nullptr)) !=
-             fill_bits))
-      Unsupported("Native Drift padding cannot encode this fill exactly; add a typed shader");
     ml_drift::PadAttributes attr;
     attr.prepended = BHWC(before[0], before[1], before[2], before[3]);
     attr.appended = BHWC(after[0], after[1], after[2], after[3]);
     if (reflect)
       attr.type = ml_drift::PaddingContentType::kReflect;
     else
-      attr.constant_values = fill;
+      attr.constant_values = 0.0f;
     return graph.Padding(value, attr);
   });
 }

@@ -2,8 +2,8 @@
 
 pub(super) mod axis_layout;
 pub(super) mod builder;
-mod layout;
-mod layout_shader;
+pub(crate) mod layout;
+pub(crate) mod layout_shader;
 mod matmul_shader;
 mod plan;
 mod projection;

@@ -28,7 +28,7 @@ set_target_properties(nxrt_drift_browser_backend PROPERTIES SUFFIX ".wasm")
 # Emscripten SIDE_MODULE=2 retains the versioned query and its reachable table.
 target_link_options(nxrt_drift_browser_backend PRIVATE
   --no-entry -sSIDE_MODULE=2
-  "-sEXPORTED_FUNCTIONS=['_nxrt_drift_api_v4']"
+  "-sEXPORTED_FUNCTIONS=['_nxrt_drift_api_v5']"
 )
 
 if(NXRT_DRIFT_BROWSER_JSPI)

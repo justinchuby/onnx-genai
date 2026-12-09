@@ -394,9 +394,23 @@ impl Builder {
                 as i32
                 + 1;
         }
+        let mut ranges = [start, end, step, shape];
+        let swap = crate::region::layout::needs_spatial_slice(step[3], shape[3]);
+        let permutation = crate::region::layout::SWAP_WIDTH_CHANNELS;
+        let spatial_input;
+        let input = if swap {
+            spatial_input = self.transpose(input, permutation)?;
+            for range in &mut ranges {
+                range.swap(2, 3);
+            }
+            &spatial_input
+        } else {
+            input
+        };
+        let [start, end, step, shape] = ranges;
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
         let native = entry(self.device.table().slice, "slice")?;
-        self.emit("slice graph value", tensor, |builder, id, error| {
+        let sliced = self.emit("slice graph value", tensor, |builder, id, error| {
             // SAFETY: all ranges are normalized and the descriptor arrays remain live.
             unsafe {
                 native(
@@ -409,7 +423,12 @@ impl Builder {
                     error,
                 )
             }
-        })
+        })?;
+        if swap {
+            self.transpose(&sliced, permutation)
+        } else {
+            Ok(sliced)
+        }
     }
 
     pub(crate) fn pad(
@@ -433,6 +452,27 @@ impl Builder {
                 .ok_or_else(|| invalid(format!("padded extent on axis {axis} exceeds i32")))?;
         }
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
+        if fill_bits != 0 && shape != input.tensor.raw.bhwc {
+            if !matches!(input.tensor.scalar, Scalar::F32) {
+                return Err(invalid("constant pad shader requires FP32 storage"));
+            }
+            let source = crate::region::layout_shader::constant_pad(before, fill_bits);
+            // SAFETY: the shader bounds-checks the derived source coordinates
+            // and writes only the declared output extent.
+            let values = unsafe {
+                self.shader(
+                    &source,
+                    &[(c"src", input)],
+                    &[(c"output", tensor)],
+                    None,
+                    None,
+                )?
+            };
+            return values
+                .into_iter()
+                .next()
+                .ok_or_else(|| invalid("pad shader returned no output"));
+        }
         let native = entry(self.device.table().pad, "pad")?;
         self.emit("pad graph value", tensor, |builder, id, error| {
             // SAFETY: padding and resulting extents are checked; arrays remain live.
@@ -443,7 +483,6 @@ impl Builder {
                     before.as_ptr(),
                     after.as_ptr(),
                     0,
-                    fill_bits,
                     id,
                     error,
                 )

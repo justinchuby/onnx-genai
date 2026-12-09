@@ -864,11 +864,11 @@ fn compile_delta(api: &Api, d: [i32; 12], scale: f32) -> Result<crate::drift::Ho
     };
 
     let descriptor =
-        |name: &'static std::ffi::CStr, bhwc| mldrift_sys::v4::NxrtDriftShaderOutputV1 {
+        |name: &'static std::ffi::CStr, bhwc| mldrift_sys::v5::NxrtDriftShaderOutputV1 {
             name: name.as_ptr(),
-            tensor: mldrift_sys::v4::NxrtDriftTensorDesc {
+            tensor: mldrift_sys::v5::NxrtDriftTensorDesc {
                 bhwc,
-                scalar: mldrift_sys::v4::NXRT_DRIFT_FFI_F32,
+                scalar: mldrift_sys::v5::NXRT_DRIFT_FFI_F32,
             },
         };
     let qk_shape = [1, tokens, query_heads, keys];

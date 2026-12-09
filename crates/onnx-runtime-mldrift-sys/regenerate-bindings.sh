@@ -12,5 +12,5 @@ fi
 "$bindgen_bin" "$crate_dir/include/mldrift.h" \
     --allowlist-type 'NxrtDrift.*' \
     --allowlist-var 'NXRT_DRIFT_FFI_.*' \
-    --allowlist-function 'nxrt_drift_api_v4' \
-    --no-layout-tests --output "$crate_dir/src/v4.rs"
+    --allowlist-function 'nxrt_drift_api_v5' \
+    --no-layout-tests --output "$crate_dir/src/v5.rs"

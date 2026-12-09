@@ -114,7 +114,7 @@ struct DriftNode {
     right: u32,
 }
 
-use mldrift_sys::v4::NxrtDriftInputMapping as InputMapping;
+use mldrift_sys::v5::NxrtDriftInputMapping as InputMapping;
 
 struct Backend {
     primitive_api: drift::Api,
@@ -146,11 +146,11 @@ impl Backend {
             let primitive_api = drift::Api::query(Arc::clone(&library), path)?
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.to_path_buf(),
-                    reason: "backend does not export nxrt_drift_api_v4; rebuild the matching plugin and ML Drift backend".into(),
+                    reason: "backend does not export nxrt_drift_api_v5; rebuild the matching plugin and ML Drift backend".into(),
                 })?;
             let missing = |entry| EpError::EpLoadFailed {
                 path: path.to_path_buf(),
-                reason: format!("ML Drift v4 omits {entry}; rebuild the matching backend"),
+                reason: format!("ML Drift v5 omits {entry}; rebuild the matching backend"),
             };
             let table = primitive_api.table();
             let name = table.backend_name.ok_or_else(|| missing("backend_name"))?();
@@ -163,7 +163,7 @@ impl Backend {
                 region::builder::Api::new(primitive_api.clone(), &name).map_err(|error| {
                     EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: format!("query ML Drift v4 builder capabilities: {error}"),
+                        reason: format!("query ML Drift v5 builder capabilities: {error}"),
                     }
                 })?;
             Ok(Self {

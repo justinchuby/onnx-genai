@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
 
-use mldrift_sys::v4 as ffi;
+use mldrift_sys::v5 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::super::lowering_binary::{ElementwiseOperation, Operation, expand_left};
@@ -45,7 +45,7 @@ impl Api {
         self.table().shader.is_some()
     }
 
-    fn table(&self) -> &ffi::NxrtDriftApiV4 {
+    fn table(&self) -> &ffi::NxrtDriftApiV5 {
         self.primitive.table()
     }
 }
@@ -53,7 +53,7 @@ impl Api {
 fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
     function.ok_or_else(|| {
         invalid(format!(
-            "backend omits {name}; rebuild the Drift v4 backend"
+            "backend omits {name}; rebuild the Drift v5 backend"
         ))
     })
 }
@@ -724,7 +724,7 @@ impl<'a> Builder<'a> {
     ) -> Result<Value> {
         let slice = layout::Slice::new(input.shape, output, geometry)?;
         let swap = |builder: &mut Self, value: Value| {
-            let permutation = layout::SWAP_WIDTH_CHANNELS;
+            let permutation = layout::SWAP_WIDTH_CHANNELS.map(|axis| axis as i32);
             builder.transpose(
                 value,
                 permutation,
@@ -739,7 +739,7 @@ impl<'a> Builder<'a> {
         let ends: Shape = std::array::from_fn(|axis| {
             let step = slice.steps[axis];
             if step < 0 {
-                // The planner validates the last selected index. v4 expects
+                // The planner validates the last selected index. v5 expects
                 // the normalized exclusive end, including -1 at index zero.
                 slice.starts[axis] + step * (slice.output[axis] - 1) - 1
             } else {
@@ -796,7 +796,7 @@ impl<'a> Builder<'a> {
                     return self.named_shader(
                         [(c"src", input)],
                         output,
-                        &constant_pad_shader(pad.before, value.to_bits()),
+                        &layout_shader::constant_pad(pad.before, value.to_bits()),
                     );
                 }
                 let call = entry(self.api.table().pad, "pad")?;
@@ -809,7 +809,6 @@ impl<'a> Builder<'a> {
                             pad.before.as_ptr(),
                             pad.after.as_ptr(),
                             u32::from(matches!(mode, Reflect)),
-                            value.to_bits(),
                             out,
                             error,
                         )
@@ -844,41 +843,6 @@ impl<'a> Builder<'a> {
             drift::HostExecutable::compile(&self.api.primitive, self.handle, self.input_count, &ids)
         }
     }
-}
-
-/// Keep nonzero constant fills bit-exact across backends that format Pad scalars.
-fn constant_pad_shader(before: Shape, bits: u32) -> String {
-    let [pad_b, pad_h, pad_w, pad_c] = before;
-    format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int linear = ucl::GetGlobalId<0>();
-  int b = linear % args.output.Batch();
-  int x = linear / args.output.Batch();
-  int y = ucl::GetGlobalId<1>();
-  int s = ucl::GetGlobalId<2>();
-  if (x >= args.output.Width() || y >= args.output.Height() ||
-      s >= args.output.Slices()) return;
-  int src_b = b - {pad_b};
-  int src_y = y - {pad_h};
-  int src_x = x - {pad_w};
-  float4 result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{bits:08x}u));
-  if (src_b >= 0 && src_b < args.src.Batch() &&
-      src_y >= 0 && src_y < args.src.Height() &&
-      src_x >= 0 && src_x < args.src.Width()) {{
-    for (int lane = 0; lane < 4; ++lane) {{
-      int channel = s * 4 + lane;
-      int src_c = channel - {pad_c};
-      if (channel < args.output.Channels() && src_c >= 0 && src_c < args.src.Channels()) {{
-        float4 source = args.src.Read(src_x, src_y, src_c / 4, src_b);
-        result[lane] = source[src_c % 4];
-      }}
-    }}
-  }}
-  args.output.Write(result, x, y, s, b);
-}}
-"#
-    )
 }
 
 #[repr(u32)]
@@ -2524,7 +2488,6 @@ MAIN_FUNCTION($0) {
         before: *const i32,
         after: *const i32,
         reflect: u32,
-        value: u32,
         out: *mut u32,
         _: ffi::NxrtDriftError,
     ) -> ffi::NxrtDriftStatus {
@@ -2539,7 +2502,7 @@ MAIN_FUNCTION($0) {
                 h,
                 out,
                 tensor,
-                Event::Padding(input, before, after, reflect, f32::from_bits(value)),
+                Event::Padding(input, before, after, reflect, 0.0),
             )
         }
     }
@@ -2577,7 +2540,7 @@ MAIN_FUNCTION($0) {
 
     fn mock_api() -> Api {
         // SAFETY: the generated table contains only optional function pointers.
-        let mut table: ffi::NxrtDriftApiV4 = unsafe { std::mem::zeroed() };
+        let mut table: ffi::NxrtDriftApiV5 = unsafe { std::mem::zeroed() };
         table.open_device = Some(open_device);
         table.release_device = Some(release_device);
         table.create_builder = Some(create);
