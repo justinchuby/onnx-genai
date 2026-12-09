@@ -182,6 +182,7 @@ pub struct TensorView<'a> {
     pub device: DeviceId,
     pub backing: TensorBacking,
     retained_backing: Option<&'a dyn RetainedInputBacking>,
+    mapped_source: Option<&'a [u8]>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -203,8 +204,29 @@ impl<'a> TensorView<'a> {
             device,
             backing: TensorBacking::Opaque,
             retained_backing: None,
+            mapped_source: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Attach a live, certified immutable mapping covering this dense view.
+    pub(crate) fn with_mapped_source(mut self, backing: &'a [u8], offset: usize) -> Self {
+        if self.device.is_host_accessible()
+            && self.is_contiguous()
+            && !self.is_absent()
+            && self.validate().is_ok()
+            && backing.get(offset..).is_some_and(|tail| {
+                tail.as_ptr() == self.data_ptr::<u8>() && self.byte_size() <= tail.len()
+            })
+        {
+            self.mapped_source = Some(backing);
+        }
+        self
+    }
+
+    /// Full immutable mapping proven by the host for this Compute input.
+    pub fn mapped_source(&self) -> Option<&'a [u8]> {
+        self.mapped_source
     }
 
     /// Construct an **absent** view: the positional placeholder an executor
@@ -224,6 +246,7 @@ impl<'a> TensorView<'a> {
             device: DeviceId::cpu(),
             backing: TensorBacking::Opaque,
             retained_backing: None,
+            mapped_source: None,
             _marker: PhantomData,
         }
     }

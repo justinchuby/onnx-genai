@@ -139,6 +139,14 @@ struct CompiledTile {
 }
 
 impl Kernel for PackedMatMul {
+    fn mapped_input_slots(&self) -> &[usize] {
+        if self.backend.run_mapped.is_some() {
+            &[1]
+        } else {
+            &[]
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([x, packed], [y]) = (inputs, outputs) else {
             return Err(invalid("expected two inputs and one output"));
@@ -250,15 +258,35 @@ impl Kernel for PackedMatMul {
                 let pointers = [activation.as_ptr().cast(), weight_words.as_ptr().cast()];
                 let run = |destination: *mut u32| {
                     let mut error = [0; 1024];
+                    let outputs = [destination.cast()];
                     // SAFETY: the two source tiles and destination have compiled extents.
+                    // The optional immutable mapping lives through synchronous Run.
                     let status = unsafe {
-                        (graph.backend.run)(
-                            graph.handle.as_ptr(),
-                            pointers.as_ptr(),
-                            [destination.cast()].as_ptr(),
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
+                        match (graph.backend.run_mapped, packed.mapped_source()) {
+                            (Some(run_mapped), Some(backing))
+                                if weights.as_ptr().cast() == pointers[1] =>
+                            {
+                                run_mapped(
+                                    graph.handle.as_ptr(),
+                                    pointers.as_ptr(),
+                                    outputs.as_ptr(),
+                                    &super::InputMapping {
+                                        input_index: 1,
+                                        base: backing.as_ptr().cast(),
+                                        bytes: backing.len(),
+                                    },
+                                    error.as_mut_ptr(),
+                                    error.len(),
+                                )
+                            }
+                            _ => (graph.backend.run)(
+                                graph.handle.as_ptr(),
+                                pointers.as_ptr(),
+                                outputs.as_ptr(),
+                                error.as_mut_ptr(),
+                                error.len(),
+                            ),
+                        }
                     };
                     if status == 0 {
                         Ok(())

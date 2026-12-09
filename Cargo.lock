@@ -3276,10 +3276,13 @@ dependencies = [
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
  "onnx-runtime-optimizer",
  "onnx-runtime-session",
  "prost",
  "rustfft",
+ "tempfile",
 ]
 
 [[package]]

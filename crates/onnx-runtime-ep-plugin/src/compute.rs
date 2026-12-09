@@ -4547,6 +4547,24 @@ unsafe extern "C" fn compute_execute(
                     Err(e) => return fail_status(&e),
                 };
                 lookup2_probe.end();
+                let mapped_slots = entry.kernel.mapped_input_slots();
+                if !mapped_slots.is_empty()
+                    && let Some(sources) = unsafe {
+                        onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
+                            api_ref,
+                            kernel_context,
+                        )
+                    }
+                {
+                    for &position in mapped_slots {
+                        if let Some(Some(slot)) = entry.input_slots.get(position) {
+                            match sources.attach(*slot, kernel_inputs[position]) {
+                                Ok(input) => kernel_inputs[position] = input,
+                                Err(error) => return fail_status(&format!("Compute: {error}")),
+                            }
+                        }
+                    }
+                }
                 let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
                 if let Err(e) = entry.kernel.execute_in_context(
                     kernel_inputs,

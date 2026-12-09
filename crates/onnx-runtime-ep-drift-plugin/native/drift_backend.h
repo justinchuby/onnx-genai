@@ -858,6 +858,16 @@ NXRT_DRIFT_EXPORT int nxrt_drift_run(NxrtDriftGraph *graph,
                                      const void *const *inputs,
                                      void *const *outputs, char *error,
                                      size_t error_size);
+// One immutable input may borrow a live mapped extent for this synchronous run.
+// The port's input pointer and byte range must lie inside that extent.
+typedef struct NxrtDriftInputMapping {
+  size_t input_index;
+  const void *base;
+  size_t bytes;
+} NxrtDriftInputMapping;
+NXRT_DRIFT_EXPORT int nxrt_drift_run_mapped(
+    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    const NxrtDriftInputMapping *mapping, char *error, size_t error_size);
 NXRT_DRIFT_EXPORT void nxrt_drift_release(NxrtDriftGraph *graph);
 
 #ifdef __cplusplus

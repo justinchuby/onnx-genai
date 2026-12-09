@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unistd.h>
 
 #include "ml_drift/metal/environment.h"
 #include "ml_drift/metal/gpu_object.h"
@@ -264,30 +266,28 @@ SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
 // For flat, four-channel-aligned buffers the logical and Metal layouts
 // coincide. The previous Run has completed, so CPU writes to the graph's
 // shared input buffer are visible at the next submission.
-bool UploadFlatSharedInput(ml_drift::metal::MetalSpatialTensor &tensor,
-                           const TensorPort &port, const void *input,
-                           size_t bytes) {
+auto FlatSharedInput(ml_drift::metal::MetalSpatialTensor &tensor,
+                     const TensorPort &port, size_t bytes)
+    -> std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter> {
   const auto descriptor = tensor.GetDescriptor();
   const auto shape = descriptor.GetBHWDCShape();
   if (shape.b != 1 || shape.h != 1 || shape.w != 1 || shape.d != 1 ||
       shape.c <= 0 || shape.c % 4 != 0 ||
       descriptor.GetBHWCShape() != port.shape ||
       tensor.GetMemorySizeInBytes() != bytes) {
-    return false;
+    return std::nullopt;
   }
   ml_drift::metal::GPUResourcesWithValue resources;
   Check("Resolve ML Drift flat input buffer",
         tensor.GetGPUResources(&descriptor, &resources));
-  if (resources.buffers.size() != 1) return false;
+  if (resources.buffers.size() != 1) return std::nullopt;
   const auto &target = resources.buffers.front().second;
   if (!target.handle || target.handle.storageMode != MTLStorageModeShared ||
       !target.handle.contents || target.offset > target.handle.length ||
       bytes > target.handle.length - target.offset) {
-    return false;
+    return std::nullopt;
   }
-  std::memcpy(static_cast<uint8_t *>(target.handle.contents) + target.offset,
-              input, bytes);
-  return true;
+  return target;
 }
 
 // The Metal 3 argument buffer layout is the natural C layout of two GPU
@@ -426,9 +426,39 @@ size_t EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
 struct MetalUpload {
   id<MTLBuffer> source;
   id<MTLBuffer> destination;
+  size_t source_offset;
   size_t offset;
   size_t bytes;
 };
+
+// Metal only accepts complete pages. Import a window wholly inside the
+// loader-certified extent and retain the buffer until command completion.
+std::optional<MetalUpload> ImportFlatInput(
+    id<MTLDevice> device, const NxrtDriftInputMapping &mapping, const void *input,
+    const ml_drift::metal::GPUResourcesWithValue::BufferParameter &destination,
+    size_t bytes) {
+  const size_t page = getpagesize();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(mapping.base);
+  const uintptr_t data = reinterpret_cast<uintptr_t>(input);
+  if (base % page != 0 || data < base || data % sizeof(uint32_t) != 0)
+    return std::nullopt;
+  const size_t offset = data - base;
+  const size_t complete_bytes = mapping.bytes / page * page;
+  if (offset > complete_bytes || bytes > complete_bytes - offset)
+    return std::nullopt;
+  const size_t page_start = offset / page * page;
+  const size_t end = offset + bytes;
+  const size_t page_end = end + (page - end % page) % page;
+  const auto *start = static_cast<const uint8_t *>(mapping.base) + page_start;
+  id<MTLBuffer> borrowed =
+      [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
+                               length:page_end - page_start
+                              options:MTLResourceStorageModeShared
+                          deallocator:nil];
+  if (!borrowed) return std::nullopt;
+  return MetalUpload{borrowed, destination.handle, offset - page_start,
+                     static_cast<size_t>(destination.offset), bytes};
+}
 
 class MetalBackend final : public Backend {
 public:
@@ -482,11 +512,22 @@ public:
            const std::vector<ml_drift::ValueId> &input_ids,
            const std::vector<ml_drift::ValueId> &output_ids,
            const void *const *inputs, void *const *outputs) override {
+    RunMapped(input_ports, output_ports, input_ids, output_ids, inputs, outputs,
+              nullptr);
+  }
+
+  void RunMapped(const std::vector<TensorPort> &input_ports,
+                 const std::vector<TensorPort> &output_ports,
+                 const std::vector<ml_drift::ValueId> &input_ids,
+                 const std::vector<ml_drift::ValueId> &output_ids,
+                 const void *const *inputs, void *const *outputs,
+                 const NxrtDriftInputMapping *mapping) override {
     @autoreleasepool {
       const bool trace = MetalTimingEnabled();
       using Clock = std::chrono::steady_clock;
       const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
+      size_t mapped_inputs = 0;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
       std::vector<bool> has_shared_output(output_ids.size(), false);
       std::vector<bool> has_staged_output(output_ids.size(), false);
@@ -539,7 +580,18 @@ public:
             tensor->GetDescriptor().GetBHWCShape() == port.shape &&
             (port.dtype == ml_drift::DataType::kFloat32 ||
              port.dtype == ml_drift::DataType::kInt32)) {
-          if (UploadFlatSharedInput(*tensor, port, inputs[i], bytes)) {
+          if (auto target = FlatSharedInput(*tensor, port, bytes)) {
+            if (mapping && mapping->input_index == i) {
+              if (auto imported = ImportFlatInput(device_->device, *mapping,
+                                                  inputs[i], *target, bytes)) {
+                uploads.push_back(*imported);
+                ++mapped_inputs;
+                continue;
+              }
+            }
+            std::memcpy(static_cast<uint8_t *>(target->handle.contents) +
+                            target->offset,
+                        inputs[i], bytes);
             continue;
           }
           auto &staging = input_staging_[i];
@@ -593,7 +645,7 @@ public:
             throw std::runtime_error("Metal could not allocate staging storage "
                                      "for an ML Drift input");
           }
-          uploads.push_back({staging, target.handle,
+          uploads.push_back({staging, target.handle, 0,
                              static_cast<size_t>(target.offset),
                              packed.size()});
         }
@@ -609,7 +661,7 @@ public:
         }
         for (const auto &upload : uploads) {
           [encoder copyFromBuffer:upload.source
-                     sourceOffset:0
+                     sourceOffset:upload.source_offset
                          toBuffer:upload.destination
                 destinationOffset:upload.offset
                              size:upload.bytes];
@@ -663,7 +715,8 @@ public:
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
                      "wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
-                     "in_copies=%zu/%zu out_copies=%zu/%zu graph_nodes=%zu first_op=%s last_op=%s\n",
+                     "in_copies=%zu/%zu out_copies=%zu/%zu mapped_inputs=%zu "
+                     "graph_nodes=%zu first_op=%s last_op=%s\n",
                      input_ids.size(), output_ids.size(),
                      milliseconds(encoded - begin),
                      milliseconds(complete - encoded),
@@ -671,6 +724,7 @@ public:
                      milliseconds(Clock::now() - complete),
                      input_copy_dispatches, shared_inputs.size(),
                      output_copy_dispatches, shared_outputs.size(),
+                     mapped_inputs,
                      timing_graph_nodes_, timing_first_op_.c_str(), timing_last_op_.c_str());
       }
     }

@@ -145,6 +145,20 @@ type Run = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+#[repr(C)]
+struct InputMapping {
+    input_index: usize,
+    base: *const c_void,
+    bytes: usize,
+}
+type RunMapped = unsafe extern "C" fn(
+    *mut c_void,
+    *const *const c_void,
+    *const *mut c_void,
+    *const InputMapping,
+    *mut c_char,
+    usize,
+) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
 type CompileRegion = unsafe extern "C" fn(
@@ -251,6 +265,7 @@ struct Backend {
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
+    run_mapped: Option<RunMapped>,
     release: Release,
     _library: libloading::Library,
 }
@@ -557,6 +572,10 @@ impl Backend {
                     .get(b"nxrt_drift_compile_copy_words")
                     .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
+                run_mapped: library
+                    .get::<RunMapped>(b"nxrt_drift_run_mapped")
+                    .ok()
+                    .map(|symbol| *symbol),
                 release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
                 _library: library,
             })

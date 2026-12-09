@@ -441,6 +441,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift Metal plugin and backend"]
 fn packed_matrix_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{
+        ExecutionProvider as _, resources::ExecutionResources, sources::ResourceMappingAdmission,
+    };
+    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
@@ -449,7 +456,21 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     let runs = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_matmul_runs")?
     };
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory)?,
+    )?);
+    let domain = cpu.resource_domain().context("governed Host domain")?;
+    let mapping = Arc::new(ResourceMappingAdmission::new(
+        domain.funding(DeviceKey::HOST)?,
+    )?);
     let provider = Arc::new(
         PluginExecutionProvider::new(
             path,
@@ -461,12 +482,13 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
-    for (dtype, k, n) in [
-        (DataType::Uint8, 352, 5),
-        (DataType::Float16, 9, 5),
-        (DataType::BFloat16, 9, 5),
+    for (dtype, k, n, external) in [
+        (DataType::Uint8, 352, 5, false),
+        (DataType::Float16, 9, 5, false),
+        (DataType::BFloat16, 9, 5, false),
         // Cover the large, densely packed Metal input upload path.
-        (DataType::Float16, 512, 64),
+        (DataType::Float16, 512, 64, false),
+        (DataType::Float16, 512, 64, true),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 29);
@@ -508,7 +530,28 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
         let output = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(n)]);
         graph.add_input(input);
-        graph.add_input(weights);
+        let mut store = onnx_runtime_loader::WeightStore::with_mapping_admission(mapping.clone());
+        let directory = tempfile::tempdir()?;
+        if external {
+            let path = directory.path().join("weights.bin");
+            let offset = 32;
+            let mut backing = vec![0; bytes.len() + (64 << 10)];
+            backing[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            std::fs::write(&path, backing)?;
+            store.map_external(&path)?;
+            graph.initializers.insert(
+                weights,
+                WeightRef::External {
+                    path,
+                    offset,
+                    length: bytes.len(),
+                    dtype,
+                    dims: weight_shape.clone(),
+                },
+            );
+        } else {
+            graph.add_input(weights);
+        }
         graph.add_output(output);
         let op = if dtype == DataType::Uint8 {
             "DequantizePacked"
@@ -562,13 +605,15 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .is_err()
             );
         }
+        let store = Arc::new(store);
         let mut reference = InferenceSession::builder()
-            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .model_graph(graph.clone(), store.clone())
             .execution_provider(cpu.clone())
             .build()?;
         let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
+            .model_graph(graph, store)
             .execution_provider(provider.clone())
+            .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
             .build()?;
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
         for rows in [1, 19, 2] {
@@ -576,10 +621,11 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .map(|index| (index % 23) as f32 / 16.0 - 0.5)
                 .collect::<Vec<_>>();
             let x = Tensor::from_f32(&[rows, k], &values)?;
-            let bindings = [("x", &x), ("weights", &weights)];
-            let expected = reference.run(&bindings)?[0].to_vec_f32();
+            let inputs = [("x", &x), ("weights", &weights)];
+            let bindings = &inputs[..if external { 1 } else { 2 }];
+            let expected = reference.run(bindings)?[0].to_vec_f32();
             let before = unsafe { runs() };
-            let actual = session.run(&bindings)?[0].to_vec_f32();
+            let actual = session.run(bindings)?[0].to_vec_f32();
             anyhow::ensure!(
                 unsafe { runs() } == before + 1,
                 "packed rewrite did not execute"

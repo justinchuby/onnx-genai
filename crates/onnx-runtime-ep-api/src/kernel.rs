@@ -1423,6 +1423,12 @@ pub trait NodeRunState: Any + Send + Sync {
 
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
+    /// Positional inputs for which a plugin kernel can consume certified
+    /// immutable host mapping bounds during synchronous execution.
+    fn mapped_input_slots(&self) -> &[usize] {
+        &[]
+    }
+
     /// Check whether this same compiled kernel can serve the next input shapes.
     ///
     /// Callers may query this only for the same node, input dtypes, constant

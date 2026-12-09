@@ -15714,6 +15714,12 @@ MAIN_FUNCTION($0) {
 extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
                               void *const *outputs, char *error,
                               size_t error_size) {
+  return nxrt_drift_run_mapped(graph, inputs, outputs, nullptr, error, error_size);
+}
+
+extern "C" int nxrt_drift_run_mapped(
+    NxrtDriftGraph *graph, const void *const *inputs, void *const *outputs,
+    const NxrtDriftInputMapping *mapping, char *error, size_t error_size) {
   try {
     if (!graph || !inputs || !outputs) {
       throw std::invalid_argument("Invalid ML Drift run arguments");
@@ -15727,8 +15733,13 @@ extern "C" int nxrt_drift_run(NxrtDriftGraph *graph, const void *const *inputs,
         throw std::invalid_argument("Null ML Drift output");
     }
     std::lock_guard<std::mutex> guard(graph->run_lock);
-    graph->backend->Run(graph->input_ports, graph->output_ports,
-                        graph->inputs, graph->outputs, inputs, outputs);
+    if (mapping && (mapping->input_index >= graph->inputs.size() ||
+                    !mapping->base || !mapping->bytes)) {
+      throw std::invalid_argument("Invalid immutable ML Drift input mapping");
+    }
+    graph->backend->RunMapped(graph->input_ports, graph->output_ports,
+                              graph->inputs, graph->outputs, inputs, outputs,
+                              mapping);
     return 0;
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
