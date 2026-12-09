@@ -88,9 +88,11 @@ quantization, nearest-even integer codes, FP16 scales and scaled integer
 dot products over the original weight bytes. If a finite activation block
 would overflow its FP16 scale, the automatic mode uses a streamed F32
 projection for that call. Explicit quantized modes still reject overflow.
-This does not change regular
-ONNX `DequantizePacked`/`MatMul` semantics, expert-bank arithmetic, other
-devices, or the existing F32 base contract for imported parameter overlays.
+The GGUF importer sets `pkg.nxrt.model_source=gguf` on the graph; the Native
+CPU optimizer still requires the packed MatMul pattern. Untagged ONNX graphs,
+expert-bank arithmetic, other devices, and imported parameter-overlay bases
+keep their existing behavior. A GGUF tag never overrides the overlay F32
+base contract.
 The block reduction order can differ from llama.cpp's ISA-specific kernels;
 this mode does not promise bitwise equality.
 

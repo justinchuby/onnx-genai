@@ -244,8 +244,8 @@ impl CpuExecutionProvider {
         }
     }
 
-    /// Select GGML projection arithmetic for a graph built from an admitted
-    /// GGUF checkpoint. Do not use for ONNX graphs with standard MatMul semantics.
+    /// Allow GGML projection arithmetic for graphs tagged as GGUF sources.
+    /// Leave disabled when an adapter requires a Float32 base projection.
     pub fn with_gguf_activation_arithmetic(mut self) -> Self {
         self.gguf_activation_arithmetic = true;
         self

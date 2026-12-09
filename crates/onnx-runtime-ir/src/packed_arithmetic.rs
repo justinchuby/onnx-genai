@@ -3,6 +3,9 @@ use crate::Node;
 
 pub const ATTRIBUTE: &str = "activation_arithmetic";
 
+/// Model-level provenance used by Native projection policy; not a kernel ABI attribute.
+pub const MODEL_SOURCE_METADATA_KEY: &str = "pkg.nxrt.model_source";
+
 /// Arithmetic requested by a native packed projection, not a provider hint.
 /// A provider must decline a mode it cannot implement instead of ignoring it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -125,7 +125,7 @@ pub(crate) fn cpu_compute_optimization_passes(
     };
     if gguf_activation_arithmetic {
         use onnx_runtime_ir::{dequantize_packed::Format, packed_arithmetic::ActivationArithmetic};
-        passes.push(Box::new(affine.with_packed_activation(
+        passes.push(Box::new(affine.with_gguf_packed_activation(
             |format| match Format::parse(format) {
                 Some(Format::Q8_0) => ActivationArithmetic::AutoGgmlQ8_0,
                 _ => ActivationArithmetic::Float32,

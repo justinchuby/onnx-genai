@@ -8,7 +8,6 @@ use std::path::PathBuf;
 pub(crate) enum NativeModelSource {
     File(PathBuf),
     KeyedGraph(Box<onnx_runtime_ir::Graph>),
-    GgufGraph(Box<onnx_runtime_ir::Graph>),
     /// An already loaded graph with its original immutable initializer owner.
     BoundGraph {
         graph: Box<onnx_runtime_ir::Graph>,
@@ -21,7 +20,7 @@ impl NativeModelSource {
     pub(crate) fn optimization_for(&self, requested: &'static str) -> &'static str {
         match self {
             Self::BoundGraph { .. } => "none",
-            Self::File(_) | Self::KeyedGraph(_) | Self::GgufGraph(_) => requested,
+            Self::File(_) | Self::KeyedGraph(_) => requested,
         }
     }
     pub(crate) fn configure(
@@ -49,7 +48,7 @@ impl NativeModelSource {
                 }
                 builder
             }
-            Self::KeyedGraph(graph) | Self::GgufGraph(graph) => {
+            Self::KeyedGraph(graph) => {
                 builder.model_graph_with_keyed_weights(*graph, weights.to_vec())
             }
         }

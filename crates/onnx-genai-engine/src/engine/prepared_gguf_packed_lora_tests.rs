@@ -220,6 +220,9 @@ fn packed_base_gate(q4: bool) {
     let mut engine = Engine::from_dir(&base, gguf_lora_config(&adapter, true)).unwrap();
     let graph = engine.native_decode_session_mut().unwrap().compiled_graph();
     let compiled_identity = std::ptr::from_ref(graph);
+    assert!(graph.model_metadata_props.iter().any(|entry| {
+        entry.key == "pkg.nxrt.model_source" && entry.value == "gguf"
+    }));
     let format = if q4 {
         b"gguf:q4_k".as_slice()
     } else {
@@ -318,6 +321,9 @@ fn bare_q8_0_gguf_defaults_to_ggml_arithmetic_on_native_cpu() {
 
     let mut engine = Engine::from_dir(&base, config()).unwrap();
     let graph = engine.native_decode_session_mut().unwrap().compiled_graph();
+    assert!(graph.model_metadata_props.iter().any(|entry| {
+        entry.key == "pkg.nxrt.model_source" && entry.value == "gguf"
+    }));
     let packed = graph
         .nodes
         .iter()

@@ -42,14 +42,20 @@ impl OptimizationPass for AffineMatMulWithPackedActivation {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
-        self.fusion
-            .run_with_policy(graph, ctx, self.packed_activation)
+        let policy: PackedActivation = if graph.model_metadata_props.iter().any(|entry| {
+            entry.key == packed_arithmetic::MODEL_SOURCE_METADATA_KEY && entry.value == "gguf"
+        }) {
+            self.packed_activation
+        } else {
+            |_| ActivationArithmetic::Float32
+        };
+        self.fusion.run_with_policy(graph, ctx, policy)
     }
 }
 
 impl AffineMatMulFusion {
-    /// Select arithmetic for lowered packed weights without changing ordinary affine MatMul.
-    pub fn with_packed_activation(
+    /// Select packed projection arithmetic for GGUF-tagged graphs only.
+    pub fn with_gguf_packed_activation(
         self,
         packed_activation: fn(&str) -> ActivationArithmetic,
     ) -> impl OptimizationPass {
@@ -437,15 +443,26 @@ mod ownership_tests {
             Arc::ptr_eq(source, before),
             "graph clone must share the actual immutable source"
         );
-        AffineMatMulFusion {
+        let pass = AffineMatMulFusion {
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: |name| {
                 onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
             },
         }
-        .run(&mut graph, &PassContext::new())
-        .unwrap();
+        .with_gguf_packed_activation(|_| ActivationArithmetic::AutoGgmlQ8_0);
+        let mut tagged = graph.clone();
+        tagged.model_metadata_props = vec![onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: packed_arithmetic::MODEL_SOURCE_METADATA_KEY.into(),
+            value: "gguf".into(),
+        }]
+        .into();
+        pass.run(&mut tagged, &PassContext::new()).unwrap();
+        assert_eq!(
+            ActivationArithmetic::from_node(tagged.node(node)).unwrap(),
+            ActivationArithmetic::AutoGgmlQ8_0,
+        );
+        pass.run(&mut graph, &PassContext::new()).unwrap();
         assert_eq!(
             graph.node(node).op_type,
             "BlockQuantizedMatMul",

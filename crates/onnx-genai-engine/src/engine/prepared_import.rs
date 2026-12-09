@@ -95,7 +95,7 @@ impl PreparedModel {
     #[cfg(feature = "native-backend")]
     pub(super) fn native_source(&self) -> crate::native_model_source::NativeModelSource {
         match &self.imported {
-            Some(imported) => crate::native_model_source::NativeModelSource::GgufGraph(Box::new(
+            Some(imported) => crate::native_model_source::NativeModelSource::KeyedGraph(Box::new(
                 imported.graph.clone(),
             )),
             None => crate::native_model_source::NativeModelSource::File(
@@ -702,6 +702,12 @@ impl PreparedImport {
                 },
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
+        let mut properties = product.graph.model_metadata_props.to_vec();
+        properties.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: onnx_runtime_ir::packed_arithmetic::MODEL_SOURCE_METADATA_KEY.into(),
+            value: "gguf".into(),
+        });
+        product.graph.model_metadata_props = properties.into();
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;

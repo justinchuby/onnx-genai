@@ -262,9 +262,8 @@ impl NativeDecodeSession {
         let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
         // Adapter base proofs currently require the unfused graph's F32
         // activation arithmetic. Preserve that contract for adapted sessions.
-        let gguf_activation_arithmetic = cpu_owner_isolation
-            && matches!(&source, NativeModelSource::GgufGraph(_))
-            && options.parameter_overlay_sources.is_empty();
+        let gguf_activation_arithmetic =
+            cpu_owner_isolation && options.parameter_overlay_sources.is_empty();
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
