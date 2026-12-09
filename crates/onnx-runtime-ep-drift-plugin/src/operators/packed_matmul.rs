@@ -20,7 +20,7 @@ use super::{
 };
 
 const WEIGHT_TILE_BYTES: usize = 32 << 20;
-const RESIDENT_Q8_TILE_BYTES: usize = 512 << 20;
+const Q8_DECODE_TILE_BYTES: usize = 512 << 20;
 // Bound retained copies for one tiled projection, including the final tile.
 const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
@@ -275,10 +275,17 @@ impl Kernel for PackedMatMul {
         let resident_decode = fill
             && rows == 1
             && (2..=MAX_RESIDENT_DECODE_TILES).contains(&n.div_ceil(standard_tile));
-        // Larger tiles change submission granularity without increasing the
-        // maximum resident weight footprint of a projection.
-        let column_tile = if resident_decode && weights == DataType::Uint8 {
-            RESIDENT_Q8_TILE_BYTES / row_bytes
+        // Use wider mapped tiles only for one-dispatch decode. Keep each
+        // tile aligned to the Metal input vector so it can borrow the mapping.
+        let mapped_decode = self.immutable_weights
+            && mapping.is_some()
+            && rows == 1
+            && partials > 1
+            && self.backend.builder_api.supports_subgroup()
+            && row_bytes.is_multiple_of(16)
+            && packed.data_ptr::<u8>().addr().is_multiple_of(16);
+        let column_tile = if (resident_decode || mapped_decode) && weights == DataType::Uint8 {
+            Q8_DECODE_TILE_BYTES / row_bytes
         } else {
             standard_tile
         };
