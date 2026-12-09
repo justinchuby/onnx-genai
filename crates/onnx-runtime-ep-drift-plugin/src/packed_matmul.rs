@@ -22,6 +22,7 @@ const WEIGHT_TILE_BYTES: usize = 32 << 20;
 const ROW_TILE: usize = 16;
 const BLOCKS_PER_PARTIAL: usize = 8;
 const MAX_PARTIALS: usize = 32;
+const HALF_VALUES_PER_PARTIAL: usize = 128;
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -235,6 +236,20 @@ impl Kernel for PackedMatMul {
                                 partials as i32,
                                 &shader(columns, k / block, bytes, row_bytes, partials),
                             )?
+                        } else if row_count == 1
+                            && k >= HALF_VALUES_PER_PARTIAL
+                            && k.is_multiple_of(4)
+                        {
+                            let half_partials =
+                                k.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
+                            builder::packed_matrix(
+                                &self.backend.builder_api,
+                                activation,
+                                words,
+                                output,
+                                half_partials as i32,
+                                &half_dot(self.matrix.weights, columns, k, half_partials),
+                            )?
                         } else {
                             builder::transposed_half_matrix(
                                 &self.backend.builder_api,
@@ -384,11 +399,7 @@ MAIN_FUNCTION($0) {{
 }
 
 fn half_transpose(dtype: DataType, k: usize) -> String {
-    let decode = if dtype == DataType::BFloat16 {
-        "float value = ucl::Reinterpret<uint, float>(((word >> shift) & 65535u) << 16u);".to_owned()
-    } else {
-        packed_shader::widen_half("value", "(word >> shift) & 65535u")
-    };
+    let decode = widen_weight(dtype, "value", "(word >> shift) & 65535u");
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -407,6 +418,62 @@ MAIN_FUNCTION($0) {{
     result[lane] = value;
   }}
   args.output.Write(result, depth, 0, slice);
+}}
+"#
+    )
+}
+
+fn widen_weight(dtype: DataType, name: &str, bits: &str) -> String {
+    if dtype == DataType::BFloat16 {
+        format!("float {name} = ucl::Reinterpret<uint, float>(({bits}) << 16u);")
+    } else {
+        packed_shader::widen_half(name, bits)
+    }
+}
+
+// Decode reuses each packed weight once. Read four consecutive FP16/BF16
+// values together and accumulate directly, avoiding a widened RHS tensor.
+fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize) -> String {
+    let vectors = k / 4;
+    let vectors_per_partial = vectors.div_ceil(partials);
+    let decode = [
+        ("w0", "lo & 65535u"),
+        ("w1", "lo >> 16u"),
+        ("w2", "hi & 65535u"),
+        ("w3", "hi >> 16u"),
+    ]
+    .map(|(name, bits)| widen_weight(dtype, name, bits))
+    .join("\n");
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int part = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<0>() >= args.output.Width() ||
+      part >= args.output.Height() || slice >= args.output.Slices()) return;
+  int first = part * {vectors_per_partial};
+  int last = min(first + {vectors_per_partial}, {vectors});
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {columns}) continue;
+    float4 accum = ucl::Init<float4>(0.0f);
+    for (int index = first; index < last; ++index) {{
+      int word = 2 * (column * {vectors} + index);
+      int4 packed = args.weights.Read(0, 0, word / 4);
+      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
+      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+      {decode}
+      float4 weight;
+      weight.x = w0;
+      weight.y = w1;
+      weight.z = w2;
+      weight.w = w3;
+      accum += args.x.Read(0, 0, index) * weight;
+    }}
+    result[lane] = accum.x + accum.y + accum.z + accum.w;
+  }}
+  args.output.Write(result, 0, part, slice);
 }}
 "#
     )
