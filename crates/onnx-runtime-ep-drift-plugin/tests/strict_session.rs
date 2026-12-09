@@ -486,6 +486,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         (DataType::Uint8, 352, 5, false),
         (DataType::Float16, 9, 5, false),
         (DataType::BFloat16, 9, 5, false),
+        // Exercise a partial final K segment and a tail output slice.
+        (DataType::BFloat16, 132, 5, false),
         // Cover the large, densely packed Metal input upload path.
         (DataType::Float16, 512, 64, false),
         (DataType::Float16, 512, 64, true),
