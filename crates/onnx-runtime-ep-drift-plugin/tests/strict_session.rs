@@ -1060,7 +1060,7 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
     let blocks = depth / 32;
     let row_bytes = blocks * 34;
     // Cross both prefill and resident decode boundaries with a nonempty tail.
-    let width = (128 << 20) / row_bytes + 128;
+    let width = (512 << 20) / row_bytes + 128;
     let mut bytes = Vec::with_capacity(width * row_bytes);
     let code = |column| (column % 17) as i8 - 8;
     for column in 0..width {
