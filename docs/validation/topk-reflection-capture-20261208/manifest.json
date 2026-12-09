@@ -1,0 +1,45 @@
+{
+  "scope": "structural capture and numerical correctness, not performance",
+  "base_commit": "6fce8074ead2383e0a8d3b374cc283103f836d15",
+  "mlx_snapshot_base": "268df04cb09084aa458b0a8bb177e9485302f458",
+  "mlx_snapshot_state": "dirty retained snapshot, preserved in full source archive; not asserted to reproduce the previous published plugin",
+  "mlx_upstream_status": "repository unresolved via authenticated GitHub API; consumer not merged upstream",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "host": "Apple M1 Max; macOS 27.0.1 (26A434)",
+  "lock_inode": 366497966,
+  "ir_source_sha256": "cb6e6c96db95639c7515f1df1a3c3ece1290451b89ce3aee32d0bae953741125",
+  "host_test_source_sha256": "6b7a96d22b8947856bf718a703b0fa65b8fb4b53b57b5b60471532aac805a15a",
+  "mlx_candidate_source_sha256": "134303c0a6033516a77c0777293f0cf3b64e665bf30cb09665475c4edf6333f6",
+  "dependencies_sha256": {
+    "libmlx.dylib": "8fc72c11fe0df77bbaf47dd42f1f40482ede7bf99780917eb4245e0cb8f9b2ec",
+    "libmlxc.dylib": "672d1f8f6e1217f652c789381df093445d4dace8fad8763b2487a3a57f04d46f",
+    "mlx.metallib": "c5834d516f78a9b858e1642fdabbd31dc30432a0ed8dc40d947f4981d0813481"
+  },
+  "sha256": {
+    "baseline-fixed.log.gz": "cdf6be07c6340a3f8159531e81140656f7bb20229d775f838c3d14c887d65904",
+    "baseline-fixed.trace.json.gz": "5f7faaee6cf1d9a6d0a4d93b9d0256e1d4666e99e4402cbe69231bbc6e754823",
+    "baseline-mutable.log.gz": "1345f8a8bd061db8c1b04308f8e13f35a0c3d8d86bcbe8543d9ab10ed2d9cc7c",
+    "baseline-mutable.trace.json.gz": "73c895367e4e57536863faa3d47c11d5db37975584878208270a529a49dfc920",
+    "baseline.build.jsonl.gz": "0619b87bcbc140f73c813c91d8e545e2aa655bbb62db00731ecee4ac693f9ba4",
+    "baseline.build.log.gz": "bf60909f51684778e9515b24bb8de42d59e1c3cbdc41a8dd59839bead0599966",
+    "candidate-fixed.log.gz": "98e57930240f802d9b9aeb6f2d7b7840fb2bc106164b27c614da7f0858f28792",
+    "candidate-fixed.trace.json.gz": "71a17f5b8c8becae269d0fdda2072644789180b13a83421d083b2fe128f9e69a",
+    "candidate-mutable.log.gz": "39db90326c6c984e7f94f50a8b21b63f443fd460feba6e92080c24cad5a27390",
+    "candidate-mutable.trace.json.gz": "33cb56d2e5cd912faa46286cd8314c2605d7b469443e2082f3e41163eb219e61",
+    "candidate.build.jsonl.gz": "8629575e98ae6a5b810904ee236289fa3a88eadace44ea95a42ab043d5bb805b",
+    "candidate.build.log.gz": "7fd22ee5823d25a08f6267a2dfc03c5fd3c208a2ea04b705c8e854e27c4feab9",
+    "core-clippy.log.gz": "45bdb5cf62262074549fb23ddb74438247ec61afe225fa523667ca8a535cc8b0",
+    "core-tests.log.gz": "ecced423485481044dd79a56041885c4cf5ea5f3330faa3d581860c848b04654",
+    "mlx-api-port.patch.gz": "65fc356118707dad975e6405c85e84b973be9f886e6dffde104af0d442afbf56",
+    "mlx-consumer.patch.gz": "6a4e78d9e410b51c003a51790cc05c06a531efd52e9c7d1dbc6842d2b1db945c",
+    "mlx-route-tests.log.gz": "8d138045f85c65b58d429b6ebbcb5d636e745e1074918059f502fb9687e943bb",
+    "mlx-source-snapshot.tar.gz": "a47a788387b816250a42021f45691d805c790304e9407c4ed1802fc1145f4f43",
+    "nxrt-sdk.tar.gz": "024a6c6ac7af82c5ebe1fea9727075cea9b4d82d47f959e821ad247285d06788",
+    "receipt.json.gz": "c1666b9818abff790bb840ddc7852cde6960809912e2e40795b1cba538bb81a3"
+  },
+  "ort_header_sha256": {
+    "onnxruntime_c_api.h": "43d584f596ef66820421317df32a79a95fc1d39ee46cb3971a870c08d8ba4baa",
+    "onnxruntime_ep_c_api.h": "b64036772115dbc6f06a900487ce22d34e862100db03e2ad62210758e27a19b2",
+    "onnxruntime_error_code.h": "5ce3b054e798eced8d14f5b86e98692fd33470463f96194ce0700a2d53dd8721"
+  }
+}
