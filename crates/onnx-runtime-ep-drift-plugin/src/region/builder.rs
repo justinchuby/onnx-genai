@@ -618,7 +618,7 @@ MAIN_FUNCTION($0) {
     Ok(result)
 }
 
-pub(crate) struct SwiGluStage<'a> {
+pub(crate) struct PackedProjectionStage<'a> {
     pub bank_output: Shape,
     pub gate_output: Shape,
     pub down_output: Shape,
@@ -628,12 +628,12 @@ pub(crate) struct SwiGluStage<'a> {
     pub join_shader: &'a str,
 }
 
-pub(crate) fn packed_swiglu(
+pub(crate) fn packed_projection_chain(
     api: &Api,
     activation: Shape,
     weights: Shape,
     projection: (i32, &str),
-    stage: SwiGluStage<'_>,
+    stage: PackedProjectionStage<'_>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: the activation is an unbound runtime input.

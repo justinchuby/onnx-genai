@@ -8,11 +8,11 @@ pub const OP: &str = "PackedMatMul";
 pub const HALF_OP: &str = "TransposedHalfMatMul";
 pub const PARALLEL_OP: &str = "ParallelPackedMatMul";
 
-/// Parallel projection bank layout and an optional dependent SwiGLU down projection.
+/// Parallel projection bank layout and an optional dependent projection.
 pub struct ParallelMetadata {
     pub depth: usize,
     pub banks: Vec<(usize, DataType)>,
-    pub swiglu: Option<SwiGlu>,
+    pub stage: Option<ProjectionStage>,
 }
 
 pub struct SwiGlu {
@@ -21,18 +21,43 @@ pub struct SwiGlu {
     pub down_width: usize,
 }
 
+pub enum ProjectionStage {
+    SwiGlu(SwiGlu),
+    SliceSwish(SliceSwish),
+}
+
+pub struct SliceSwish {
+    pub start: usize,
+    pub width: usize,
+    pub divisor: f32,
+    pub down_width: usize,
+}
+
+impl ProjectionStage {
+    pub fn down_width(&self) -> usize {
+        match self {
+            Self::SwiGlu(stage) => stage.down_width,
+            Self::SliceSwish(stage) => stage.down_width,
+        }
+    }
+
+    pub fn retains_bank(&self, index: usize) -> bool {
+        !matches!(self, Self::SwiGlu(stage) if index == stage.gate || index == stage.up)
+    }
+}
+
 impl ParallelMetadata {
     pub fn output_widths(&self) -> impl Iterator<Item = usize> + '_ {
         self.banks
             .iter()
             .enumerate()
             .filter(|(index, _)| {
-                self.swiglu
+                self.stage
                     .as_ref()
-                    .is_none_or(|stage| *index != stage.gate && *index != stage.up)
+                    .is_none_or(|stage| stage.retains_bank(*index))
             })
             .map(|(_, (width, _))| *width)
-            .chain(self.swiglu.iter().map(|stage| stage.down_width))
+            .chain(self.stage.iter().map(ProjectionStage::down_width))
     }
 }
 
@@ -55,9 +80,9 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or("parallel projection requires positive output widths")?;
-    let swiglu = match node.attr("swiglu") {
-        None => None,
-        Some(Attribute::Ints(values)) => {
+    let stage = match (node.attr("swiglu"), node.attr("slice_swish")) {
+        (None, None) => None,
+        (Some(Attribute::Ints(values)), None) => {
             let [gate, up, down_width] = values.as_slice() else {
                 return Err("expected SwiGLU gate index, up index and down width");
             };
@@ -67,21 +92,58 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
             if gate == up || gate >= widths.len() || widths.get(gate) != widths.get(up) {
                 return Err("SwiGLU requires distinct input banks with matching widths");
             }
-            Some(SwiGlu {
+            Some(ProjectionStage::SwiGlu(SwiGlu {
                 gate,
                 up,
                 down_width,
-            })
+            }))
         }
-        Some(_) => return Err("expected integer SwiGLU projection metadata"),
+        (None, Some(Attribute::Ints(values))) => {
+            let [start, width, down_width] = values.as_slice() else {
+                return Err("expected Slice-Swish start, width and second projection width");
+            };
+            let start = usize::try_from(*start).map_err(|_| "invalid Slice-Swish start")?;
+            let width = positive(*width).ok_or("invalid Slice-Swish width")?;
+            let down_width = positive(*down_width).ok_or("invalid Slice-Swish down width")?;
+            let Some(Attribute::Float(divisor)) = node.attr("divisor") else {
+                return Err("Slice-Swish requires a floating-point divisor");
+            };
+            if !matches!(widths.as_slice(), [first] if start.checked_add(width).is_some_and(|end| end <= *first))
+                || !divisor.is_finite()
+                || *divisor <= 0.0
+            {
+                return Err(
+                    "Slice-Swish requires a slice within one projection and a positive finite divisor",
+                );
+            }
+            Some(ProjectionStage::SliceSwish(SliceSwish {
+                start,
+                width,
+                divisor: *divisor,
+                down_width,
+            }))
+        }
+        _ => return Err("expected one supported projection stage and integer geometry"),
     };
-    let chained = usize::from(swiglu.is_some());
-    if widths.len() < 2
-        || widths.len() - chained != node.outputs.len()
+    let minimum_banks = if matches!(stage, Some(ProjectionStage::SliceSwish(_))) {
+        1
+    } else {
+        2
+    };
+    let chained = usize::from(stage.is_some());
+    let consumed = if matches!(stage, Some(ProjectionStage::SwiGlu(_))) {
+        2
+    } else {
+        0
+    };
+    if widths.len() < minimum_banks
+        || widths.len() + chained - consumed != node.outputs.len()
         || node.inputs.len() != widths.len() + 1 + chained
         || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
     {
-        return Err("parallel projection ports do not match its banks and optional SwiGLU stage");
+        return Err(
+            "parallel projection ports do not match its banks and optional dependent stage",
+        );
     }
     let dtypes = node
         .attr("weight_dtypes")
@@ -111,7 +173,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
     Ok(ParallelMetadata {
         depth,
         banks,
-        swiglu,
+        stage,
     })
 }
 
