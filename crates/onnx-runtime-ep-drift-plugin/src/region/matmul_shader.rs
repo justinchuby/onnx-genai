@@ -30,3 +30,25 @@ MAIN_FUNCTION($0) {
   args.output.Write(sum, row, batch, slice);
 }
 "#;
+
+/// Each 32-wide subgroup reduces four output columns directly from the
+/// logical FP32 RHS. The grid's Y dimension is the logical matrix batch.
+pub(super) const DECODE: &str = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int batch = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (batch >= args.output.Height() || slice >= args.output.Slices()) return;
+  int right_batch = args.right.Height() == 1 ? 0 : batch;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int k = lane; k < args.left.Channels(); k += 32) {
+    float4 a = args.left.Read(0, batch, k / 4);
+    sum += a[k % 4] * args.right.Read(k, right_batch, slice);
+  }
+  sum.x = ucl::SubGroupReduceAdd(sum.x);
+  sum.y = ucl::SubGroupReduceAdd(sum.y);
+  sum.z = ucl::SubGroupReduceAdd(sum.z);
+  sum.w = ucl::SubGroupReduceAdd(sum.w);
+  if (lane == 0) args.output.Write(sum, 0, batch, slice);
+}
+"#;

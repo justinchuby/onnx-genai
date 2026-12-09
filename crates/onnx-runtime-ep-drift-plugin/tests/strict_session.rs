@@ -17880,6 +17880,60 @@ fn strict_session() -> anyhow::Result<()> {
         "incorrect ML Drift batched MatMul output: {:?}",
         actual[0].to_vec_f32()
     );
+    let (batch, depth, width) = (3, 131, 5);
+    for right_batch in [1, batch] {
+        let mut matmul = Graph::new();
+        matmul.opset_imports.insert(String::new(), 18);
+        let left_shape = [batch, 1, depth];
+        let right_shape = [right_batch, width, depth];
+        let y_shape = [batch, 1, width];
+        let left = matmul.create_named_value("left", DataType::Float32, static_shape(left_shape));
+        let bank = matmul.create_named_value("right", DataType::Float32, static_shape(right_shape));
+        let right =
+            matmul.create_value(DataType::Float32, static_shape([right_batch, depth, width]));
+        let result = matmul.create_named_value("result", DataType::Float32, static_shape(y_shape));
+        matmul.add_input(left);
+        matmul.add_input(bank);
+        matmul.add_output(result);
+        let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(bank)], vec![right]);
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+        matmul.insert_node(transpose);
+        matmul.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(left), Some(right)],
+            vec![result],
+        ));
+        let left_values: Vec<_> = (0..batch * depth).map(|i| (i % 11) as f32 - 5.0).collect();
+        let right_values: Vec<_> = (0..right_batch * width * depth)
+            .map(|i| (i % 19) as f32 - 9.0)
+            .collect();
+        let mut reference = Vec::new();
+        for b in 0..batch {
+            for column in 0..width {
+                let start = (b % right_batch * width + column) * depth;
+                reference.push(
+                    left_values[b * depth..(b + 1) * depth]
+                        .iter()
+                        .zip(&right_values[start..start + depth])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>(),
+                );
+            }
+        }
+        let actual = build(matmul)?.run(&[
+            ("left", &Tensor::from_f32(&left_shape, &left_values)?),
+            ("right", &Tensor::from_f32(&right_shape, &right_values)?),
+        ])?;
+        assert_eq!(actual[0].shape, y_shape);
+        assert_eq!(
+            actual[0].to_vec_f32(),
+            reference,
+            "right batches={right_batch}"
+        );
+    }
     let mut multiple = graph(4, "Mul");
     let intermediate = multiple.node(NodeId(0)).outputs[0].unwrap();
     multiple.add_output(intermediate);
