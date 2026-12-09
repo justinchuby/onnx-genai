@@ -552,14 +552,6 @@ nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,
                                      char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
-                       size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_nonzero(int32_t rank, int32_t count, char *error,
-                           size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,
                              int32_t output_width, int32_t pool_kind,
                              int32_t output_elements, char *error, size_t error_size);

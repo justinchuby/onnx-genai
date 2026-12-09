@@ -201,8 +201,6 @@ struct Backend {
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
     compile_roi_pool: roi_align::Compile,
-    compile_nonzero: nonzero::Compile,
-    compile_nms: non_max_suppression::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
     compile_linear_regressor: ml_linear::Compile,
@@ -435,12 +433,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
-                    .map_err(symbol_error)?,
-                compile_nms: *library
-                    .get(b"nxrt_drift_compile_nms")
-                    .map_err(symbol_error)?,
-                compile_nonzero: *library
-                    .get(b"nxrt_drift_compile_nonzero")
                     .map_err(symbol_error)?,
                 compile_roi_pool: *library
                     .get(b"nxrt_drift_compile_roi_pool")
