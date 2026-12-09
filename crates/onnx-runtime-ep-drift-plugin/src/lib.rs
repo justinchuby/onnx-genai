@@ -196,9 +196,6 @@ struct Backend {
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
-    compile_grid_sample: grid_sample::Compile,
-    compile_resize: resize::Compile,
-    compile_roi_pool: roi_align::Compile,
     compile_fourier: fourier::Compile,
     compile_tfidf: tfidf::Compile,
     compile_linear_regressor: ml_linear::Compile,
@@ -423,15 +420,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_fourier: *library
                     .get(b"nxrt_drift_compile_fourier")
-                    .map_err(symbol_error)?,
-                compile_roi_pool: *library
-                    .get(b"nxrt_drift_compile_roi_pool")
-                    .map_err(symbol_error)?,
-                compile_resize: *library
-                    .get(b"nxrt_drift_compile_resize")
-                    .map_err(symbol_error)?,
-                compile_grid_sample: *library
-                    .get(b"nxrt_drift_compile_grid_sample")
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")

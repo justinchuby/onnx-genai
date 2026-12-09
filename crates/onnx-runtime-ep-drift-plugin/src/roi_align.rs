@@ -1,10 +1,6 @@
 //! FP32 RoiAlign with GPU interpolation and reduction.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -12,12 +8,12 @@ use onnx_runtime_ir::{
     roi_align::{Pool, RoiAlign},
 };
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Api, Builder, word_grid},
+};
+use std::{ffi::c_void, ptr::NonNull};
 
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
-
-#[repr(i32)]
 pub(super) enum RoiPoolKind {
     AlignAverage,
     AlignMax,
@@ -190,27 +186,25 @@ impl Kernel for RoiAlignKernel {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: the input/output extents and metadata were checked against the ABI.
-                let handle = unsafe {
-                    (self.backend.compile_roi_pool)(
-                        geometry.as_ptr(),
+                let kind = match self.spec.pool {
+                    Pool::Average => RoiPoolKind::AlignAverage,
+                    Pool::Max => RoiPoolKind::AlignMax,
+                };
+                let handle = compile(
+                    &self.backend.builder_api,
+                    geometry,
+                    [
                         self.spec.output_height as i32,
                         self.spec.output_width as i32,
-                        match self.spec.pool {
-                            Pool::Average => RoiPoolKind::AlignAverage,
-                            Pool::Max => RoiPoolKind::AlignMax,
-                        } as i32,
-                        output_count,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                    ],
+                    kind,
+                    output_count,
+                )?;
                 &compiled
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile RoiAlign", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -246,3 +240,167 @@ impl Kernel for RoiAlignKernel {
         Ok(())
     }
 }
+
+pub(super) fn compile(
+    api: &Api,
+    [batch, channels, height, width, rois]: [i32; 5],
+    [out_h, out_w]: [i32; 2],
+    kind: RoiPoolKind,
+    output: i32,
+) -> Result<NonNull<c_void>> {
+    let count = |extents: &[i32]| {
+        extents
+            .iter()
+            .try_fold(1i32, |count, &extent| count.checked_mul(extent))
+            .filter(|&count| (1..=i32::MAX - 3).contains(&count))
+            .ok_or_else(|| failure("ROI graph exceeds the GPU index range"))
+    };
+    let inputs = if height == 0 || width == 0 {
+        1
+    } else {
+        count(&[batch, channels, height, width])?
+    };
+    let integer_bins = matches!(kind, RoiPoolKind::MaxRoiPool);
+    let bins = if integer_bins {
+        out_h
+            .checked_add(out_w)
+            .ok_or_else(|| failure("too many bins per ROI"))?
+    } else {
+        2
+    };
+    let metadata = count(&[rois, bins, 4])?;
+    let grid = word_grid(output as usize);
+    let pooling = if integer_bins { MAX_POOL } else { ALIGN };
+    let source = [START, pooling, END].concat();
+    let source = [
+        ("args.channels", channels),
+        ("args.height", height),
+        ("args.width", width),
+        ("args.out_h", out_h),
+        ("args.out_w", out_w),
+        (
+            "args.max_pool",
+            i32::from(matches!(kind, RoiPoolKind::AlignMax)),
+        ),
+        ("args.grid_x", grid[0]),
+        ("args.grid_y", grid[1]),
+    ]
+    .into_iter()
+    .fold(source, |text, (token, value)| {
+        text.replace(token, &value.to_string())
+    });
+    let mut builder = Builder::new(api)?;
+    let data = builder.float_input([1, 1, 1, inputs])?;
+    let boxes = builder.word_input([1, 1, 1, metadata])?;
+    let output = builder.named_shader_grid(
+        [(c"data", data), (c"boxes", boxes)],
+        [1, 1, 1, output],
+        Some(grid),
+        &source,
+    )?;
+    builder.finish(&[output])
+}
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= args.grid_x || gy >= args.grid_y) return;
+  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
+  if (slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels() || args.height == 0 || args.width == 0) continue;
+    int px = index % args.out_w;
+    index /= args.out_w;
+    int py = index % args.out_h;
+    index /= args.out_h;
+    int channel = index % args.channels;
+    int roi = index / args.channels;
+"#;
+
+const MAX_POOL: &str = r#"
+    int bin_base = roi * (args.out_h + args.out_w);
+    int4 rows = args.boxes.Read(0, 0, bin_base + py);
+    int4 cols = args.boxes.Read(0, 0, bin_base + args.out_h + px);
+    if (rows.x >= rows.y || cols.x >= cols.y) continue;
+    int base = ((rows.z * args.channels + channel) * args.height) * args.width;
+    float best = ucl::Reinterpret<int, float>(rows.w);
+    for (int iy = rows.x; iy < rows.y; ++iy) {
+      for (int ix = cols.x; ix < cols.y; ++ix) {
+        int offset = base + iy * args.width + ix;
+        float value = args.data.Read(0, 0, offset / 4)[offset % 4];
+        if (value > best) best = value;
+      }
+    }
+    result[lane] = best;
+"#;
+
+const ALIGN: &str = r#"
+    int4 bounds = args.boxes.Read(0, 0, 2 * roi);
+    int4 sampling = args.boxes.Read(0, 0, 2 * roi + 1);
+    int nx = sampling.y;
+    int ny = sampling.z;
+    if (nx == 0 || ny == 0) continue;
+    float bin_x = ucl::Reinterpret<int, float>(bounds.z);
+    float bin_y = ucl::Reinterpret<int, float>(bounds.w);
+    float origin_x = ucl::Reinterpret<int, float>(bounds.x) + ucl::Convert<float>(px) * bin_x;
+    float origin_y = ucl::Reinterpret<int, float>(bounds.y) + ucl::Convert<float>(py) * bin_y;
+    int base = ((sampling.x * args.channels + channel) * args.height) * args.width;
+    float sum = 0.0f;
+    for (int iy = 0; iy < ny; ++iy) {
+      float sy = origin_y + ((ucl::Convert<float>(iy) + 0.5f) / ucl::Convert<float>(ny)) * bin_y;
+      for (int ix = 0; ix < nx; ++ix) {
+        float sx = origin_x + ((ucl::Convert<float>(ix) + 0.5f) / ucl::Convert<float>(nx)) * bin_x;
+        float sampled_value = 0.0f;
+        if (sy >= -1.0f && sy <= ucl::Convert<float>(args.height) &&
+            sx >= -1.0f && sx <= ucl::Convert<float>(args.width)) {
+          float y = clamp(sy, 0.0f, ucl::Convert<float>(args.height - 1));
+          float x = clamp(sx, 0.0f, ucl::Convert<float>(args.width - 1));
+          int yl = args.height - 1;
+          int xl = args.width - 1;
+          if (y < 2147483648.0f) yl = min(yl, ucl::Convert<int>(y));
+          if (x < 2147483648.0f) xl = min(xl, ucl::Convert<int>(x));
+          int yh = min(yl + 1, args.height - 1);
+          int xh = min(xl + 1, args.width - 1);
+          float ly = y - ucl::Convert<float>(yl);
+          float lx = x - ucl::Convert<float>(xl);
+          float hy = 1.0f - ly;
+          float hx = 1.0f - lx;
+          int a = base + yl * args.width + xl;
+          int b = base + yl * args.width + xh;
+          int c = base + yh * args.width + xl;
+          int d = base + yh * args.width + xh;
+          float va = hy * hx * args.data.Read(0, 0, a / 4)[a % 4];
+          float vb = hy * lx * args.data.Read(0, 0, b / 4)[b % 4];
+          float vc = ly * hx * args.data.Read(0, 0, c / 4)[c % 4];
+          float vd = ly * lx * args.data.Read(0, 0, d / 4)[d % 4];
+          sampled_value = va + vb + vc + vd;
+          if (args.max_pool != 0) {
+            sampled_value = va;
+            if (vb > sampled_value) sampled_value = vb;
+            if (vc > sampled_value) sampled_value = vc;
+            if (vd > sampled_value) sampled_value = vd;
+          }
+        } else {
+          sampled_value = 0.0f * args.data.Read(0, 0, base / 4)[base % 4];
+        }
+        if (args.max_pool == 0) {
+          sum += sampled_value;
+        } else if ((iy == 0 && ix == 0) || sampled_value > sum) {
+          sum = sampled_value;
+        }
+      }
+    }
+    if (args.max_pool == 0) {
+      sum /= ucl::Convert<float>(nx) * ucl::Convert<float>(ny);
+    }
+    result[lane] = sum;
+"#;
+
+const END: &str = r#"
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
