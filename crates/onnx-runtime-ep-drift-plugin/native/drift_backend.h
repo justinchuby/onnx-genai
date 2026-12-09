@@ -223,19 +223,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
-// MatMulInteger takes widened INT32 codes and zero points and emits INT32 accumulators.
-// The batch map pairs left and right batch indices for each output batch.
-// Nonzero output bounds select QLinearMatMul with three scales and an output zero point.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
-                                 const int32_t *batch_map, int32_t lower, int32_t upper,
-                                 char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_quantized_conv(const int32_t dimensions[9], const int32_t *axes,
-                                 size_t bias, int32_t lower, int32_t upper,
-                                 char *error, size_t error_size);
-
 // Geometry is table rows, subrows per index, index count, logical width,
 // scale groups, block size, bit width, words per row, and optional zero words.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *

@@ -172,14 +172,21 @@ impl AffineQuantization {
         if self.zero {
             chunks.push(ZERO_POINT);
         }
-        chunks.push(if self.quantize { QUANTIZE } else { DEQUANTIZE });
+        let quantize;
+        if self.quantize {
+            quantize = requantize_source(bounds, "result[lane]");
+            chunks.extend([
+                "    float quotient = codes[lane] / scales[sc % 4];\n",
+                &quantize,
+            ]);
+        } else {
+            chunks.push(DEQUANTIZE);
+        }
         chunks.push(END);
         let source = chunks
             .concat()
             .replace("args.axis", &self.axis.to_string())
-            .replace("args.block", &self.block.to_string())
-            .replace("LOWER_BOUND", &format!("({})", bounds.0))
-            .replace("UPPER_BOUND", &format!("({})", bounds.1));
+            .replace("args.block", &self.block.to_string());
         let result = if self.quantize {
             builder.named_word_shader(&inputs, input, None, &source)?
         } else {
@@ -572,8 +579,9 @@ const ZERO_POINT: &str = r#"
     offset = zero[sc % 4];
 "#;
 
-const QUANTIZE: &str = r#"
-    float quotient = codes[lane] / scales[sc % 4];
+// Round ties to even after clamping the quotient to the representable output range.
+pub(super) fn requantize_source((lower, upper): (i32, i32), result: &str) -> String {
+    r#"
     uint magnitude = ucl::Reinterpret<float, uint>(quotient) & 0x7fffffffu;
     if (magnitude > 0x7f800000u) { quotient = 0.0f; }
     float bounded = clamp(quotient, ucl::Convert<float>(LOWER_BOUND - offset),
@@ -582,8 +590,12 @@ const QUANTIZE: &str = r#"
     float fraction = bounded - integral;
     bool odd = (ucl::Convert<int>(integral) & 1) != 0;
     if (fraction > 0.5f || (fraction == 0.5f && odd)) { integral += 1.0f; }
-    result[lane] = ucl::Convert<int>(integral) + offset;
-"#;
+    OUTPUT_LANE = ucl::Convert<int>(integral) + offset;
+"#
+    .replace("LOWER_BOUND", &format!("({lower})"))
+    .replace("UPPER_BOUND", &format!("({upper})"))
+    .replace("OUTPUT_LANE", result)
+}
 
 const DEQUANTIZE: &str = r#"
     result[lane] = ucl::Convert<float>(codes[lane] - offset) * scales[sc % 4];
