@@ -115,7 +115,7 @@ struct PackedGrouped {
     metadata: Metadata,
     expert_bytes: usize,
     shader: String,
-    compiled: Mutex<Option<([usize; 2], DeviceGraph)>>,
+    compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
 }
 
 impl Kernel for PackedGrouped {
@@ -151,11 +151,13 @@ impl Kernel for PackedGrouped {
         for (batch, chunk) in routes.chunks(batch_routes).enumerate() {
             let first = batch * batch_routes;
             let mut selected = Vec::with_capacity(chunk.len());
-            let mut route_slots = Vec::with_capacity(chunk.len());
-            let mut activation_rows = Vec::new();
-            activation_rows
-                .try_reserve_exact(chunk.len() * layout.k * 4)
-                .map_err(|error| invalid(format_args!("allocate activation staging: {error}")))?;
+            // Each route supplies a staged expert slot and a row in the
+            // borrowed activation window. Multiple routes can share either.
+            let mut route_slots = Vec::with_capacity(2 * chunk.len());
+            let first_token = first / layout.selections;
+            let end_token = (first + chunk.len() - 1) / layout.selections + 1;
+            let row_bytes = layout.k * 4;
+            let activation_rows = &activation[first_token * row_bytes..end_token * row_bytes];
             for (offset, &expert) in chunk.iter().enumerate() {
                 let slot = selected
                     .iter()
@@ -164,10 +166,8 @@ impl Kernel for PackedGrouped {
                         selected.push(expert);
                         selected.len() - 1
                     });
-                route_slots.push(slot as i32);
                 let token = (first + offset) / layout.selections;
-                let byte = token * layout.k * 4;
-                activation_rows.extend_from_slice(&activation[byte..byte + layout.k * 4]);
+                route_slots.extend([slot as i32, (token - first_token) as i32]);
             }
             let mut selected_bytes = Vec::new();
             selected_bytes
@@ -180,15 +180,16 @@ impl Kernel for PackedGrouped {
                 selected_bytes.extend_from_slice(&weights[byte..byte + self.expert_bytes]);
             }
 
-            let key = [chunk.len(), selected_bytes.len()];
+            let token_count = end_token - first_token;
+            let key = [chunk.len(), selected_bytes.len(), token_count];
             let graph = match compiled.as_ref() {
                 Some((cached, graph)) if *cached == key => graph,
                 _ => {
                     let rows = chunk.len() as i32;
                     let handle = builder::packed_projection(
                         &self.backend.builder_api,
-                        [1, 1, rows, layout.k as i32],
-                        [1, 1, 1, rows],
+                        [1, 1, token_count as i32, layout.k as i32],
+                        [1, 1, 1, 2 * rows],
                         [1, 1, 1, (selected_bytes.len() / 4) as i32],
                         [1, 1, rows, layout.n as i32],
                         &self.shader,
@@ -204,7 +205,7 @@ impl Kernel for PackedGrouped {
                         .1
                 }
             };
-            let activation_words = WordInput::new(&activation_rows);
+            let activation_words = WordInput::new(activation_rows);
             let weight_words = WordInput::new(&selected_bytes);
             let pointers = [
                 activation_words.as_ptr().cast(),

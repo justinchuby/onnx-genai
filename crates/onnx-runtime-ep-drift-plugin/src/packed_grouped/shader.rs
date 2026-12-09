@@ -18,12 +18,10 @@ pub(super) fn projection(format: Format, n: usize, k: usize, expert_bytes: usize
 "#,
                 read_byte("base + sub")
             ),
-            format!(
-                r#"
-          uint codes = {};
-          uint q = (codes >> ucl::Convert<uint>(2 * ((sub / 2) % 4))) & 3u;
-"#,
-                read_byte("base + 16 + (sub / 8) * 32 + (sub % 2) * 16 + j")
+            (
+                "base + 16 + (sub / 8) * 32 + (sub % 2) * 16 + j",
+                "2 * ((sub / 2) % 4)",
+                3,
             ),
         ),
         Format::Q4K => (
@@ -41,23 +39,21 @@ pub(super) fn projection(format: Format, n: usize, k: usize, expert_bytes: usize
                 read_byte("base + 8 + sub % 4"),
                 read_byte("base + 12 + sub % 4"),
             ),
-            format!(
-                r#"
-          uint codes = {};
-          uint q = (codes >> ucl::Convert<uint>(4 * (sub % 2))) & 15u;
-"#,
-                read_byte("base + 16 + (sub / 2) * 32 + j")
-            ),
+            ("base + 16 + (sub / 2) * 32 + j", "4 * (sub % 2)", 15),
         ),
         _ => unreachable!("packed grouped admission validates the codec"),
     };
+    let (code_offset, code_shift, code_mask) = codes;
     format!(
         r#"
 MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int expert = args.routes.Read(0, 0, row / 4)[row % 4];
+  int4 route = args.routes.Read(0, 0, row / 2);
+  int slot = 2 * (row % 2);
+  int expert = route[slot];
+  int token = route[slot + 1];
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
@@ -68,15 +64,27 @@ MAIN_FUNCTION($0) {{
       {header}
       for (int sub = 0; sub < 256 / {subgroup}; ++sub) {{
         {scales}
-        float dot = 0.0f;
-        float sum = 0.0f;
-        for (int j = 0; j < {subgroup}; ++j) {{
-          {codes}
+        float4 dot_lanes = ucl::Init<float4>(0.0f);
+        float4 sum_lanes = ucl::Init<float4>(0.0f);
+        uint shift = ucl::Convert<uint>({code_shift});
+        // Codes for four consecutive values share a word. Every block and
+        // sub-block starts on a word boundary in both supported formats.
+        for (int j = 0; j < {subgroup}; j += 4) {{
+          int word = ({code_offset}) / 4;
+          uint codes = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
+          codes = codes >> shift;
+          float4 q;
+          q.x = ucl::Convert<float>(codes & {code_mask}u);
+          q.y = ucl::Convert<float>((codes >> 8u) & {code_mask}u);
+          q.z = ucl::Convert<float>((codes >> 16u) & {code_mask}u);
+          q.w = ucl::Convert<float>((codes >> 24u) & {code_mask}u);
           int p = block * 256 + sub * {subgroup} + j;
-          float x = args.x.Read(row, 0, p / 4)[p % 4];
-          dot += x * ucl::Convert<float>(q);
-          sum += x;
+          float4 x = args.x.Read(token, 0, p / 4);
+          dot_lanes += x * q;
+          sum_lanes += x;
         }}
+        float dot = dot_lanes.x + dot_lanes.y + dot_lanes.z + dot_lanes.w;
+        float sum = sum_lanes.x + sum_lanes.y + sum_lanes.z + sum_lanes.w;
         total += (delta * ucl::Convert<float>(scale)) * dot
               - (minimum * ucl::Convert<float>(offset)) * sum;
       }}
