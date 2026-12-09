@@ -566,6 +566,44 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+fn subgroup_projection_mean(columns: usize, blocks: usize, groups: usize, dot: &str) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int part = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int group = part / 8;
+  int first_block = part % 8;
+  const int last_block = {blocks};
+  const int step = 8;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int index = slice * 4 + lane;
+    if (index >= {columns}) continue;
+    int column = group * {columns} + index;
+    float total = 0.0f;
+    if (group < {groups}) {{
+      {dot}
+    }}
+    total += ucl::SubGroupShuffleDown(total, 4u);
+    total += ucl::SubGroupShuffleDown(total, 2u);
+    total += ucl::SubGroupShuffleDown(total, 1u);
+    float weighted = 0.0f;
+    if (first_block == 0 && group < {groups}) {{
+      float e = exp(-abs(total));
+      float gate = total >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+      weighted = gate * args.residual.Read(row, 0, column / 4)[column % 4];
+    }}
+    result[lane] = ucl::SubGroupReduceAdd(weighted) / {groups}.0f;
+  }}
+  if (part == 0) args.output.Write(result, row, 0, slice);
+}}
+"#
+    )
+}
+
 pub(super) fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
     let delta = packed_shader::widen_half(
         "delta",
@@ -904,6 +942,19 @@ pub(super) mod parallel {
                 };
                 let join;
                 let outputs = match stage {
+                    ProjectionStage::SliceSwish(stage)
+                        if (2..=4).contains(&stage.mean_groups)
+                            && down_subgroup
+                            && down_blocks <= 8 =>
+                    {
+                        let width = stage.down_width / stage.mean_groups;
+                        join =
+                            subgroup_projection_mean(width, down_blocks, stage.mean_groups, &dot);
+                        builder::ProjectionOutputs::SeparateWithSubgroupTail {
+                            shape: [1, 1, rows as i32, width as i32],
+                            shader: &join,
+                        }
+                    }
                     ProjectionStage::SliceSwish(stage) if stage.mean_groups > 1 => {
                         let width = stage.down_width / stage.mean_groups;
                         join = sigmoid_mean_shader(width, stage.mean_groups);
