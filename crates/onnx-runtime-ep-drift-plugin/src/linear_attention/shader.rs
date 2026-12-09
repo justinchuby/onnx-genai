@@ -13,6 +13,7 @@ pub(super) fn compile(
     scale: f32,
     readout: Option<Readout>,
     projection: Option<Projection>,
+    input_l2: [Option<f32>; 2],
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -59,12 +60,17 @@ pub(super) fn compile(
         name,
         shape,
         packed,
+        preprocess: None,
     };
     let mut inputs = vec![
         port(c"q", [1, tokens, query_heads, key_width], activation),
         port(c"k", [1, tokens, key_heads, key_width], activation),
         port(c"v", [1, tokens, state_heads, value_width], activation),
     ];
+    let preprocess = input_l2.map(|epsilon| epsilon.map(l2_shader));
+    for (port, shader) in inputs.iter_mut().zip(&preprocess) {
+        port.preprocess = shader.as_deref();
+    }
     let state = [1, window_rows, key_width, value_width];
     if past {
         inputs.push(port(c"past", state, state_format));
@@ -268,6 +274,29 @@ MAIN_FUNCTION($0) {{
         &source,
         readout,
         projection,
+    )
+}
+
+fn l2_shader(epsilon: f32) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int head = ucl::GetGlobalId<0>();
+  int token = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (head >= args.output.Width() || token >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  float sum = 0.0f;
+  for (int packed = 0; packed < args.output.Slices(); ++packed) {{
+    float4 x = args.input.Read(head, token, packed);
+    for (int lane = 0; lane < 4; ++lane) {{
+      if (packed * 4 + lane < args.output.Channels()) sum += x[lane] * x[lane];
+    }}
+  }}
+  float norm = sqrt(sum + {epsilon:e}f);
+  args.output.Write(args.input.Read(head, token, slice) / norm, head, token, slice);
+}}
+"#
     )
 }
 

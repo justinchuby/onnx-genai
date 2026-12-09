@@ -731,6 +731,7 @@ pub(crate) struct ShaderPort<'a> {
     pub name: &'a CStr,
     pub shape: Shape,
     pub packed: Option<WordFormat>,
+    pub preprocess: Option<&'a str>,
 }
 
 impl Builder<'_> {
@@ -807,6 +808,11 @@ pub(crate) fn fixed_shader_graph(
         } else {
             // SAFETY: external FP32 ports have no borrowed constant backing.
             unsafe { builder.input(port.shape, None)? }
+        };
+        let input = if let Some(source) = port.preprocess {
+            builder.named_shader([(c"input", input)], port.shape, source)?
+        } else {
+            input
         };
         inputs.push((port.name, input));
     }

@@ -108,6 +108,7 @@ pub(super) struct Spec {
     window: usize,
     readout: Option<Readout>,
     projection: Option<Projection>,
+    input_l2: [Option<f32>; 2],
 }
 
 struct Geometry {
@@ -171,7 +172,7 @@ impl Spec {
                 "q_num_heads" | "kv_num_heads" | "update_rule" | "scale" => {}
                 "state_window" if !standard => {}
                 "readout_epsilon" | "readout_gate" | "readout_head_group"
-                | "readout_projection"
+                | "readout_projection" | "query_l2_epsilon" | "key_l2_epsilon"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -244,6 +245,17 @@ impl Spec {
         } else {
             None
         };
+        let input_l2 = ["query_l2_epsilon", "key_l2_epsilon"].map(|name| {
+            node.attr(name)
+                .map(|value| {
+                    value
+                        .as_float()
+                        .filter(|epsilon| epsilon.is_finite() && *epsilon > 0.0)
+                        .ok_or_else(|| error(format_args!("{name} must be finite and positive")))
+                })
+                .transpose()
+        });
+        let [query_l2, key_l2] = input_l2;
         Ok(Self {
             standard,
             heads,
@@ -255,6 +267,7 @@ impl Spec {
             trajectory,
             window,
             readout,
+            input_l2: [query_l2?, key_l2?],
             projection: node
                 .attr("readout_projection")
                 .map(Projection::parse)
@@ -677,6 +690,7 @@ impl Kernel for LinearAttention {
                 scale,
                 self.spec.readout,
                 self.spec.projection,
+                self.spec.input_l2,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,

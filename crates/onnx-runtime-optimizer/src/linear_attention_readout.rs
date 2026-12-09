@@ -267,6 +267,100 @@ fn extend_projection(
     Some(())
 }
 
+// Match X / sqrt(sum(X², axis=-1, keepdims=1) + epsilon) on individual heads.
+fn head_l2(
+    graph: &Graph,
+    output: ValueId,
+    expected_heads: usize,
+) -> Option<([onnx_runtime_ir::NodeId; 7], ValueId, f32)> {
+    let producer = |value| graph.value(value).producer.map(|id| graph.node(id));
+    let pure = |value, op, since| {
+        let node = producer(value)?;
+        (standard(graph, node, op, since)
+            && node.outputs.as_slice() == [Some(value)]
+            && node.attributes.is_empty()
+            && graph.value(value).dtype == DataType::Float32)
+            .then_some(node)
+    };
+    let flatten = producer(output)?;
+    let (normalized, flat) = reshape(graph, flatten)?;
+    let divide = pure(normalized, "Div", 13)?;
+    let [Some(grouped), Some(norm)] = divide.inputs.as_slice() else {
+        return None;
+    };
+    let split = producer(*grouped)?;
+    let (input, shape) = reshape(graph, split)?;
+    let [0, 0, heads, width] = shape.as_slice() else {
+        return None;
+    };
+    if usize::try_from(*heads).ok()? != expected_heads
+        || *width <= 0
+        || flat != [0, 0, heads.checked_mul(*width)?]
+        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).tensor_shape()? != graph.value(output).tensor_shape()?
+    {
+        return None;
+    }
+    let sqrt = pure(*norm, "Sqrt", 13)?;
+    let [Some(shifted)] = sqrt.inputs.as_slice() else {
+        return None;
+    };
+    let add = pure(*shifted, "Add", 13)?;
+    let [Some(sum), Some(epsilon)] = add.inputs.as_slice() else {
+        return None;
+    };
+    let inline = |value| {
+        if !graph.is_constant_initializer(value) {
+            return None;
+        }
+        let WeightRef::Inline(data) = graph.initializers.get(&value)? else {
+            return None;
+        };
+        Some(data.as_ref())
+    };
+    let epsilon = inline(*epsilon)?;
+    if epsilon.dtype != DataType::Float32 || !matches!(epsilon.dims.as_slice(), [] | [1]) {
+        return None;
+    }
+    let epsilon = f32::from_le_bytes(epsilon.data.as_ref().try_into().ok()?);
+    if !epsilon.is_finite() || epsilon <= 0.0 {
+        return None;
+    }
+    let sum = producer(*sum)?;
+    let [Some(squared), Some(axes)] = sum.inputs.as_slice() else {
+        return None;
+    };
+    if !standard(graph, sum, "ReduceSum", 13)
+        || sum
+            .attr("keepdims")
+            .is_some_and(|attr| attr.as_int() != Some(1))
+        || !sum.attributes.keys().all(|key| key == "keepdims")
+    {
+        return None;
+    }
+    let axes = inline(*axes)?;
+    if axes.dtype != DataType::Int64
+        || axes.dims != [1]
+        || !matches!(
+            i64::from_le_bytes(axes.data.as_ref().try_into().ok()?),
+            -1 | 3
+        )
+    {
+        return None;
+    }
+    let square = pure(*squared, "Mul", 13)?;
+    if square.inputs.as_slice() != [Some(*grouped), Some(*grouped)] {
+        return None;
+    }
+    Some((
+        [
+            split.id, square.id, sum.id, add.id, sqrt.id, divide.id, flatten.id,
+        ],
+        input,
+        epsilon,
+    ))
+}
+
 impl OptimizationPass for LinearAttentionReadoutFusion {
     fn name(&self) -> &str {
         "LinearAttentionReadoutFusion"
@@ -334,6 +428,35 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             } else {
                 proposal
             };
+            let mut proposal = proposal;
+            if let Ok(heads) =
+                onnx_runtime_ir::linear_attention::Heads::from_node(&proposal.replacement, Some(29))
+            {
+                for (slot, count, attr) in [
+                    (0, heads.query, "query_l2_epsilon"),
+                    (1, heads.key, "key_l2_epsilon"),
+                ] {
+                    let Some(output) = proposal.replacement.inputs[slot] else {
+                        continue;
+                    };
+                    let Some((nodes, activation, epsilon)) = head_l2(graph, output, count) else {
+                        continue;
+                    };
+                    let mut normalized = ClosedReplacement {
+                        source_nodes: proposal.source_nodes.clone(),
+                        replacement: proposal.replacement.clone(),
+                    };
+                    normalized.source_nodes.extend(nodes);
+                    normalized.replacement.inputs[slot] = Some(activation);
+                    normalized
+                        .replacement
+                        .attributes
+                        .insert(attr.into(), Attribute::Float(epsilon));
+                    if closed(&normalized) {
+                        proposal = normalized;
+                    }
+                }
+            }
             if closed(&proposal) {
                 taken.extend(proposal.source_nodes.iter().copied());
                 proposals.push(proposal);
