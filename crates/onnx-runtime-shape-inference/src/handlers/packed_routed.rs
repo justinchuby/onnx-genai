@@ -164,6 +164,10 @@ pub fn register(reg: &mut InferenceRegistry) {
                 });
             };
             if let Some([m, selections]) = ctx.input_shape(2) {
+                if ctx.node.attr("mixture_selections").is_some() {
+                    ctx.set_output(0, DataType::Float32, vec![m.clone(), DimExpr::constant(*n)]);
+                    return Ok(());
+                }
                 ctx.set_output(
                     0,
                     DataType::Float32,

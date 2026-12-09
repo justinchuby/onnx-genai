@@ -88,11 +88,14 @@ struct ProjectionMetadata {
     gate: Metadata,
     up: Option<Metadata>,
     down: Option<Metadata>,
+    mixture: Option<usize>,
 }
 
 impl ProjectionMetadata {
     fn input_count(&self) -> usize {
-        3 + usize::from(self.up.is_some()) + usize::from(self.down.is_some())
+        3 + usize::from(self.up.is_some())
+            + usize::from(self.down.is_some())
+            + usize::from(self.mixture.is_some())
     }
 }
 
@@ -125,16 +128,37 @@ fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
             "down expert count and input width must match gate/output geometry",
         ));
     }
-    if expert_bytes(&gate)
+    let weight_bytes = expert_bytes(&gate)
         + up.as_ref().map_or(0, expert_bytes)
-        + down.as_ref().map_or(0, expert_bytes)
-        > MAX_BATCH_BYTES
-    {
+        + down.as_ref().map_or(0, expert_bytes);
+    if weight_bytes > MAX_BATCH_BYTES {
         return Err(invalid(
             "combined expert weights exceed the 64 MiB staging limit",
         ));
     }
-    Ok(ProjectionMetadata { gate, up, down })
+    let mixture = node
+        .attr("mixture_selections")
+        .map(|attribute| {
+            attribute
+                .as_int()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|&count| {
+                    down.is_some()
+                        && count > 0
+                        && count <= MAX_BATCH_ROUTES
+                        && count <= MAX_BATCH_BYTES / weight_bytes.max(gate.shape()[2] * 4)
+                })
+                .ok_or_else(|| {
+                    invalid("expert mixture selections must fit one GPU batch per token")
+                })
+        })
+        .transpose()?;
+    Ok(ProjectionMetadata {
+        gate,
+        up,
+        down,
+        mixture,
+    })
 }
 
 pub(super) fn accepts(node: &Node) -> bool {
@@ -142,16 +166,18 @@ pub(super) fn accepts(node: &Node) -> bool {
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    let input_count = projection_metadata(node)?.input_count();
+    let metadata = projection_metadata(node)?;
+    let input_count = metadata.input_count();
+    let bank_count = input_count - usize::from(metadata.mixture.is_some());
     if node.inputs.len() != input_count
         || node.inputs.iter().any(Option::is_none)
         || !matches!(node.outputs.as_slice(), [Some(_)])
         || shapes.len() != input_count
-        || !matches!(shapes, [x, weights, indices, remaining @ ..]
+        || !matches!(shapes.get(..bank_count), Some([x, weights, indices, remaining @ ..])
             if x.len() == 2 && weights.len() == 1 && indices.len() == 2
             && remaining.iter().all(|shape| shape.len() == 1))
         || dtypes.len() != input_count
-        || !matches!(dtypes, [DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..]
+        || !matches!(dtypes.get(..bank_count), Some([DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..])
             if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
     {
         return Err(invalid(
@@ -162,7 +188,12 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    let ProjectionMetadata { gate, up, down } = projection_metadata(node)?;
+    let ProjectionMetadata {
+        gate,
+        up,
+        down,
+        mixture,
+    } = projection_metadata(node)?;
     let &[_, n, k] = gate.shape() else {
         unreachable!("metadata validates rank");
     };
@@ -208,6 +239,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
         down_shader,
         metadata: gate,
+        mixture,
         up,
         down,
         gate_bytes,
@@ -221,6 +253,7 @@ struct PackedGrouped {
     backend: Arc<Backend>,
     subgroup: bool,
     immutable_weights: bool,
+    mixture: Option<usize>,
     metadata: Metadata,
     up: Option<Metadata>,
     down: Option<Metadata>,
@@ -402,6 +435,29 @@ impl Kernel for PackedGrouped {
             &[facts(x), facts(gate), facts(indices)],
             std::slice::from_ref(&projection_output),
         )?;
+        let (mix, rest) = if let Some(selections) = self.mixture {
+            let (weights, rest) = rest
+                .split_last()
+                .ok_or_else(|| invalid("missing expert mixture coefficients"))?;
+            if weights.dtype != DataType::Float32
+                || weights.shape != indices.shape
+                || layout.selections != selections
+            {
+                return Err(invalid(
+                    "expected FLOAT expert mixture coefficients with the routing shape",
+                ));
+            }
+            (
+                Some(grouped_matmul::input_bytes(
+                    OP,
+                    weights,
+                    "mixture coefficients",
+                )?),
+                rest,
+            )
+        } else {
+            (None, rest)
+        };
         let (up, down) = match (&self.up, &self.down, rest) {
             (None, None, []) => (None, None),
             (Some(metadata), down, [up, remaining @ ..]) => {
@@ -416,10 +472,16 @@ impl Kernel for PackedGrouped {
                         metadata
                             .validate_input(bank.dtype, bank.shape)
                             .map_err(invalid)?;
-                        if output.dtype != DataType::Float32
-                            || output.shape != [layout.routes, 1, metadata.shape()[1]]
-                        {
-                            return Err(invalid("down output must be FLOAT [routes,1,width]"));
+                        let width = metadata.shape()[1];
+                        let shape_matches = if self.mixture.is_some() {
+                            output.shape == [indices.shape[0], width]
+                        } else {
+                            output.shape == [layout.routes, 1, width]
+                        };
+                        if output.dtype != DataType::Float32 || !shape_matches {
+                            return Err(invalid(
+                                "invalid FLOAT output shape for packed expert down projection",
+                            ));
                         }
                         Some(borrow_bank(bank)?)
                     }
@@ -450,6 +512,11 @@ impl Kernel for PackedGrouped {
         }
         let staging_per_route = self.expert_bytes.max(layout.k * 4);
         let batch_routes = (MAX_BATCH_BYTES / staging_per_route).min(MAX_BATCH_ROUTES);
+        // The mixture shader consumes all selections for each output row.
+        // Admission guarantees that at least one complete token fits.
+        let batch_routes = self
+            .mixture
+            .map_or(batch_routes, |count| batch_routes / count * count);
         let mut compiled = self
             .compiled
             .lock()
@@ -496,6 +563,8 @@ impl Kernel for PackedGrouped {
                     self.down_shader
                         .as_deref()
                         .map(|source| ([1, 1, rows, output_width as i32], source)),
+                    self.mixture
+                        .map(|count| [1, 1, token_count as i32, count as i32]),
                 )?;
                 *compiled = Some(ExpertGraph {
                     key,
@@ -521,17 +590,27 @@ impl Kernel for PackedGrouped {
                 experts: &selected,
                 expert_bytes: self.expert_bytes,
             };
+            let coefficient_words =
+                mix.map(|values| WordInput::new(&values[4 * first..4 * (first + chunk.len())]));
             let mut pointers = [
                 activation_words.as_ptr().cast(),
                 route_slots.as_ptr().cast(),
                 std::ptr::null(),
+                coefficient_words
+                    .as_ref()
+                    .map_or(std::ptr::null(), |input| input.as_ptr().cast()),
             ];
             let mut error = [0; 1024];
             // SAFETY: the buffers match the compiled tensors and the output subspan
             // covers exactly this batch's rows. The graph run completes synchronously.
             unsafe {
-                let destination = output.data_ptr_mut::<u8>().add(first * output_width * 4);
-                with_word_output(destination, chunk.len() * output_width * 4, |destination| {
+                let (start, count) = if self.mixture.is_some() {
+                    (first_token, token_count)
+                } else {
+                    (first, chunk.len())
+                };
+                let destination = output.data_ptr_mut::<u8>().add(start * output_width * 4);
+                with_word_output(destination, count * output_width * 4, |destination| {
                     let outputs = [destination.cast()];
                     if let Some(run_filled) = graph.backend.run_filled {
                         let mut fill = FillExperts {

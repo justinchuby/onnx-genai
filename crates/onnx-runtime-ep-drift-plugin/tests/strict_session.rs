@@ -263,14 +263,15 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     );
     for format in [Format::Q2K, Format::Q4K] {
         let (block, _) = format.block();
-        for (rows, route_dtype, columns, blocks, swiglu, mlp) in [
-            (1, DataType::Int32, 5, 2, false, false),
-            (3, DataType::Int64, 5, 2, false, false),
+        for (rows, route_dtype, columns, blocks, swiglu, mlp, mixture) in [
+            (1, DataType::Int32, 5, 2, false, false, false),
+            (3, DataType::Int64, 5, 2, false, false, false),
             // The two distinct experts exceed the Metal direct-fill threshold.
-            (1, DataType::Int32, 257, 2, false, false),
-            (1, DataType::Int32, 257, 2, true, false),
-            (1, DataType::Int32, 257, 9, true, false),
-            (3, DataType::Int64, 256, 8, true, true),
+            (1, DataType::Int32, 257, 2, false, false, false),
+            (1, DataType::Int32, 257, 2, true, false, false),
+            (1, DataType::Int32, 257, 9, true, false, false),
+            (3, DataType::Int64, 256, 8, true, true, false),
+            (3, DataType::Int64, 256, 8, true, true, true),
         ] {
             let (groups, selections, k) = (4, 3, blocks * block);
             let make_bank = |codec: Format, columns, k, salt| {
@@ -466,6 +467,78 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 down.attributes.insert("transB".into(), Attribute::Int(1));
                 graph.insert_node(down);
                 graph.set_outputs(vec![result]);
+                if mixture {
+                    let coefficients = graph.create_named_value(
+                        "coefficients",
+                        DataType::Float32,
+                        vec![route_rows, Dim::Static(selections)],
+                    );
+                    graph.add_input(coefficients);
+                    let mut constant = |values: &[i64]| {
+                        let id = graph.create_value(DataType::Int64, static_shape([values.len()]));
+                        let bytes = values
+                            .iter()
+                            .flat_map(|value| value.to_le_bytes())
+                            .collect();
+                        graph.set_initializer(
+                            id,
+                            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                                DataType::Int64,
+                                vec![values.len()],
+                                bytes,
+                            ))),
+                        );
+                        id
+                    };
+                    let down_shape = constant(&[-1, selections as i64, down_width as i64]);
+                    let coefficient_shape = constant(&[-1, selections as i64, 1]);
+                    let axes = constant(&[1]);
+                    let expert_shape =
+                        vec![route_rows, Dim::Static(selections), Dim::Static(down_width)];
+                    let experts = graph.create_value(DataType::Float32, expert_shape.clone());
+                    let gates = graph.create_value(
+                        DataType::Float32,
+                        vec![route_rows, Dim::Static(selections), Dim::Static(1)],
+                    );
+                    let product = graph.create_value(DataType::Float32, expert_shape);
+                    let mixed = graph.create_named_value(
+                        "mixture",
+                        DataType::Float32,
+                        vec![route_rows, Dim::Static(down_width)],
+                    );
+                    for (op, inputs, output) in [
+                        ("Reshape", vec![Some(result), Some(down_shape)], experts),
+                        (
+                            "Reshape",
+                            vec![Some(coefficients), Some(coefficient_shape)],
+                            gates,
+                        ),
+                        ("Mul", vec![Some(experts), Some(gates)], product),
+                    ] {
+                        graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+                    }
+                    let mut reduce = Node::new(
+                        NodeId(0),
+                        "ReduceSum",
+                        vec![Some(product), Some(axes)],
+                        vec![mixed],
+                    );
+                    reduce
+                        .attributes
+                        .insert("keepdims".into(), Attribute::Int(0));
+                    graph.insert_node(reduce);
+                    graph.set_outputs(vec![mixed]);
+                    use onnx_runtime_ir::graph_rewrite::OptimizationPass;
+                    use onnx_runtime_optimizer::quantized_grouped::PackedGroupedSwiGluFusion;
+                    let rewrites = PackedGroupedSwiGluFusion::selecting(|_| true)
+                        .closed_replacements(&graph)?;
+                    assert!(
+                        rewrites.iter().any(|rewrite| rewrite
+                            .replacement
+                            .attr("mixture_selections")
+                            .is_some())
+                    );
+                }
             }
             if rows == 1 && columns == 5 {
                 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
@@ -518,7 +591,9 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             .context("missing plugin source graph")?;
             anyhow::ensure!(
                 source.nodes.len()
-                    == if mlp {
+                    == if mixture {
+                        14
+                    } else if mlp {
                         10
                     } else if swiglu {
                         6
@@ -571,6 +646,14 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 down = Tensor::from_raw(DataType::Uint8, vec![packed_down.len()], packed_down)?;
                 bindings.push(("weights_down", &down));
             }
+            let coefficients;
+            if mixture {
+                let values: Vec<_> = (0..rows * selections)
+                    .map(|i| (i as f32 + 1.) / 16.)
+                    .collect();
+                coefficients = Tensor::from_f32(&[rows, selections], &values)?;
+                bindings.push(("coefficients", &coefficients));
+            }
             let expected = reference.run(&bindings)?[0].to_vec_f32();
             let before = unsafe { packed_runs() };
             let actual = session.run(&bindings)?[0].to_vec_f32();
@@ -579,7 +662,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 "{format:?}: source rewrite did not execute the packed kernel"
             );
             anyhow::ensure!(
-                actual.len() == rows * selections * if mlp { down_width } else { columns }
+                actual.len()
+                    == rows
+                        * if mixture {
+                            down_width
+                        } else {
+                            selections * if mlp { down_width } else { columns }
+                        }
             );
             for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
                 anyhow::ensure!(

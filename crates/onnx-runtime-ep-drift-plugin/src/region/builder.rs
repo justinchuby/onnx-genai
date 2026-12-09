@@ -1044,12 +1044,17 @@ pub(crate) fn packed_projection(
     output: Shape,
     (shader, reduce): (&str, Option<(i32, &str)>),
     down: Option<(Shape, &str)>,
+    mixture: Option<Shape>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input and does not read any data.
     let activation = unsafe { builder.input(activation, None)? };
     let indices = builder.word_input(indices)?;
     let weights = builder.word_input(weights)?;
+    // SAFETY: mixture coefficients are an unbound runtime input.
+    let coefficients = mixture
+        .map(|shape| unsafe { builder.input(shape, None) })
+        .transpose()?;
     let mut projection_shape = output;
     if let Some((height, _)) = reduce {
         projection_shape[1] = height;
@@ -1081,6 +1086,29 @@ pub(crate) fn packed_projection(
         emit(&mut builder, result, shape, source)?
     } else {
         result
+    };
+    let output = if let Some(coefficients) = coefficients {
+        let shape = [1, 1, coefficients.shape[2], output.shape[3]];
+        builder.named_shader(
+            [(c"experts", output), (c"coefficients", coefficients)],
+            shape,
+            r#"
+MAIN_FUNCTION($0) {
+  int token = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (token >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  int count = args.coefficients.Channels();
+  for (int selection = 0; selection < count; ++selection) {
+    float coefficient = args.coefficients.Read(token, 0, selection / 4)[selection % 4];
+    result += args.experts.Read(token * count + selection, 0, slice) * coefficient;
+  }
+  args.output.Write(result, token, 0, slice);
+}
+"#,
+        )?
+    } else {
+        output
     };
     builder.finish(&[output])
 }

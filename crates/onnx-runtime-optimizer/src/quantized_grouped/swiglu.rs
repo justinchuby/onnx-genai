@@ -5,7 +5,7 @@ use onnx_runtime_ir::pattern::MatchSession;
 use onnx_runtime_ir::quantized_grouped::{
     PACKED_EXPERT_MLP_OP, PACKED_OP, PACKED_SWIGLU_OP, recognize_packed,
 };
-use onnx_runtime_ir::{Attribute, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId};
+use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId};
 
 use crate::{OptimizationPass, PassContext, Result};
 
@@ -175,6 +175,76 @@ fn expert_mlp(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
     })
 }
 
+fn standard<'a>(graph: &'a Graph, value: ValueId, op: &str) -> Option<&'a Node> {
+    let node = producer(graph, value)?;
+    (node.is_default_domain() && node.op_type == op && node.overload.is_empty()).then_some(node)
+}
+
+fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
+    let reduce = standard(graph, output, "ReduceSum")?;
+    let [Some(product), Some(axes)] = reduce.inputs.as_slice() else {
+        return None;
+    };
+    if reduce.attributes.len() != 1
+        || reduce.attr("keepdims").and_then(Attribute::as_int) != Some(0)
+        || super::literal(graph, &PassContext::new(), *axes)?.as_slice() != [1]
+    {
+        return None;
+    }
+    let mul = standard(graph, *product, "Mul")?;
+    let [Some(a), Some(b)] = mul.inputs.as_slice() else {
+        return None;
+    };
+    if !mul.attributes.is_empty() {
+        return None;
+    }
+    let match_inputs = |projected, mixture| {
+        let reshape = standard(graph, projected, "Reshape")?;
+        let [Some(down), Some(shape)] = reshape.inputs.as_slice() else {
+            return None;
+        };
+        let [minus_one, selections, width] = super::literal(graph, &PassContext::new(), *shape)?
+            .try_into()
+            .ok()?;
+        if minus_one != -1 || selections < 1 || width < 1 || !reshape.attributes.is_empty() {
+            return None;
+        }
+        let weights = standard(graph, mixture, "Reshape")?;
+        let [Some(coefficients), Some(shape)] = weights.inputs.as_slice() else {
+            return None;
+        };
+        if !weights.attributes.is_empty()
+            || super::literal(graph, &PassContext::new(), *shape)?.as_slice() != [-1, selections, 1]
+        {
+            return None;
+        }
+        let mut mlp = expert_mlp(graph, *down)?;
+        let [_, output_width, _] = mlp.replacement.attr("down_shape")?.as_ints()? else {
+            return None;
+        };
+        let routes = mlp.replacement.inputs[2]?;
+        let route_info = graph.value(routes);
+        let coefficient_info = graph.value(*coefficients);
+        if *output_width != width
+            || coefficient_info.dtype != DataType::Float32
+            || coefficient_info.shape != route_info.shape
+            || !matches!(route_info.shape.as_slice(), [_, Dim::Static(count)] if *count == selections as usize)
+        {
+            return None;
+        }
+        mlp.source_nodes
+            .extend([reduce.id, mul.id, reshape.id, weights.id]);
+        mlp.replacement.id = reduce.id;
+        mlp.replacement.outputs = vec![Some(output)];
+        mlp.replacement.inputs.push(Some(*coefficients));
+        mlp.replacement
+            .attributes
+            .insert("mixture_selections".into(), Attribute::Int(selections));
+        Some(mlp)
+    };
+    match_inputs(*a, *b).or_else(|| match_inputs(*b, *a))
+}
+
 impl OptimizationPass for PackedGroupedSwiGluFusion {
     fn name(&self) -> &str {
         "PackedGroupedSwiGluFusion"
@@ -185,7 +255,8 @@ impl OptimizationPass for PackedGroupedSwiGluFusion {
         let mut taken = std::collections::HashSet::new();
         let mut proposals = Vec::new();
         for recognize in [
-            expert_mlp as fn(&Graph, ValueId) -> Option<ClosedReplacement>,
+            expert_mixture as fn(&Graph, ValueId) -> Option<ClosedReplacement>,
+            expert_mlp,
             |graph, output| gate_up(graph, producer(graph, output)?),
         ] {
             for root in graph.nodes.values() {
