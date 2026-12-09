@@ -84,6 +84,7 @@ mod roi_align;
 mod rotary;
 mod sampler;
 mod scatter;
+mod select_shader;
 mod semantic_state;
 mod slice;
 mod stable_unary;
@@ -122,8 +123,6 @@ type CompileBroadcast = unsafe extern "C" fn(
     usize,
 ) -> *mut c_void;
 type CompileLayout =
-    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
-type CompileSelect =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileGather =
     unsafe extern "C" fn(i32, i32, i32, *const f32, *mut c_char, usize) -> *mut c_void;
@@ -198,7 +197,6 @@ struct Backend {
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
     compile_gather: CompileGather,
-    compile_select: CompileSelect,
     compile_one_hot_encoder: one_hot_encoder::Compile,
     compile_window: window::Compile,
     compile_affine_grid: affine_grid::Compile,
@@ -471,9 +469,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_one_hot_encoder: *library
                     .get(b"nxrt_drift_compile_one_hot_encoder")
-                    .map_err(symbol_error)?,
-                compile_select: *library
-                    .get(b"nxrt_drift_compile_select")
                     .map_err(symbol_error)?,
                 compile_gather: *library
                     .get(b"nxrt_drift_compile_gather_rows")
@@ -2626,21 +2621,14 @@ impl ExecutionProvider for DriftProvider {
                 select_shape(shapes).ok_or_else(|| {
                     EpError::KernelFailed(format!("ML Drift cannot broadcast {shapes:?}"))
                 })?;
-            let mut error = [0; 1024];
-            // SAFETY: the shape arrays contain the validated BHWC descriptors.
-            let handle = unsafe {
-                (self.backend.compile_select)(
-                    select as u32,
-                    input_dims.as_ptr().cast(),
-                    output_dims.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
             return Ok(Box::new(SelectKernel {
                 graph: DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile comparison or selection", &error))?,
+                    handle: select_shader::compile(
+                        &self.backend.builder_api,
+                        select_shader::Operation::Predicate(select),
+                        &input_dims,
+                        output_dims,
+                    )?,
                     backend: Arc::clone(&self.backend),
                 },
                 select,
