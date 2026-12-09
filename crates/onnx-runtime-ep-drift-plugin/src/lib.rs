@@ -2915,12 +2915,21 @@ impl ExecutionProvider for DriftProvider {
             return transposed.compile(&self.backend, shapes);
         }
         if let Some(shape) = GatherShape::parse(node, opset, shapes) {
+            // A small integer vector (such as Shape output) already lives in
+            // host memory. Copying at most 64 words there avoids a synchronous
+            // device round trip for a metadata-sized operation.
+            let host_lookup = if matches!(shapes[0].as_slice(), [0..=64]) && shape.indices <= 64 {
+                Some(self.host.get_kernel(node, shapes, opset)?)
+            } else {
+                None
+            };
             return Ok(Box::new(GatherKernel {
                 backend: Arc::clone(&self.backend),
                 compiled: Mutex::new(None),
                 shape,
                 input_shapes: shapes.to_vec(),
                 immutable_table: false,
+                host_lookup,
             }));
         }
         let lowering = opcode(node, opset).ok_or_else(|| {
@@ -4988,6 +4997,7 @@ struct GatherKernel {
     shape: GatherShape,
     input_shapes: Vec<Vec<usize>>,
     immutable_table: bool,
+    host_lookup: Option<Box<dyn Kernel>>,
 }
 
 impl Kernel for GatherKernel {
@@ -5022,6 +5032,11 @@ impl Kernel for GatherKernel {
         table.validate()?;
         indices.validate()?;
         output.validate()?;
+        if let Some(lookup) = &self.host_lookup
+            && matches!(table.dtype, DataType::Int32 | DataType::Int64)
+        {
+            return lookup.execute(inputs, std::slice::from_mut(output));
+        }
         let normalized = if self.shape.indices == 0 {
             Vec::new()
         } else {

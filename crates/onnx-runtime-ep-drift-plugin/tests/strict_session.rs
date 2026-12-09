@@ -16781,6 +16781,39 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
 }
 
 fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let mut metadata = Graph::new();
+    metadata.opset_imports.insert(String::new(), 13);
+    let shape = metadata.create_named_value("shape", DataType::Int64, static_shape([3]));
+    let axes = metadata.create_named_value("axes", DataType::Int32, static_shape([2]));
+    let extents = metadata.create_named_value("extents", DataType::Int64, static_shape([2]));
+    metadata.add_input(shape);
+    metadata.add_input(axes);
+    metadata.add_output(extents);
+    metadata.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(shape), Some(axes)],
+        vec![extents],
+    ));
+    let mut session = build(metadata)?;
+    let shape = Tensor::from_i64(&[3], &[i64::MAX, 7, i64::MIN])?;
+    let indices = |indices: [i32; 2]| {
+        let bytes: Vec<_> = indices.into_iter().flat_map(i32::to_le_bytes).collect();
+        Tensor::from_raw(DataType::Int32, vec![2], &bytes)
+    };
+    let axes = indices([-1, 0])?;
+    let result = session.run(&[("shape", &shape), ("axes", &axes)])?;
+    let expected = Tensor::from_i64(&[2], &[i64::MIN, i64::MAX])?;
+    anyhow::ensure!(
+        result[0].as_bytes() == expected.as_bytes(),
+        "strict metadata Gather changed the signed indices or INT64 payload"
+    );
+    let axes = indices([0, 3])?;
+    let error = session
+        .run(&[("shape", &shape), ("axes", &axes)])
+        .unwrap_err();
+    anyhow::ensure!(error.to_string().contains("out of range"), "{error}");
+
     let values = [
         i64::MIN,
         9_007_199_254_740_993,
