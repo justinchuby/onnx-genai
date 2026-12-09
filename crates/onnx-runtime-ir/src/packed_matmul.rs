@@ -32,6 +32,7 @@ pub struct SliceSwish {
     pub divisor: f32,
     pub down_width: usize,
     pub down_dtype: DataType,
+    pub mean_groups: usize,
 }
 
 impl ProjectionStage {
@@ -39,6 +40,13 @@ impl ProjectionStage {
         match self {
             Self::SwiGlu(stage) => stage.down_width,
             Self::SliceSwish(stage) => stage.down_width,
+        }
+    }
+
+    fn output_width(&self) -> usize {
+        match self {
+            Self::SwiGlu(stage) => stage.down_width,
+            Self::SliceSwish(stage) => stage.down_width / stage.mean_groups,
         }
     }
 
@@ -65,7 +73,7 @@ impl ParallelMetadata {
                     .is_none_or(|stage| stage.retains_bank(*index))
             })
             .map(|(_, (width, _))| *width)
-            .chain(self.stage.iter().map(ProjectionStage::down_width))
+            .chain(self.stage.iter().map(ProjectionStage::output_width))
     }
 }
 
@@ -132,12 +140,19 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                     "Slice-Swish requires a slice within one projection and a positive finite divisor",
                 );
             }
+            let mean_groups = match node.attr("sigmoid_mean_groups") {
+                None => 1,
+                Some(attr) => attr.as_int().and_then(positive)
+                    .filter(|&n| n > 1 && down_width == depth && depth.is_multiple_of(n))
+                    .ok_or("sigmoid product mean must divide the shared activation and projection width")?,
+            };
             Some(ProjectionStage::SliceSwish(SliceSwish {
                 start,
                 width,
                 divisor: *divisor,
                 down_width,
                 down_dtype,
+                mean_groups,
             }))
         }
         _ => return Err("expected one supported projection stage and integer geometry"),

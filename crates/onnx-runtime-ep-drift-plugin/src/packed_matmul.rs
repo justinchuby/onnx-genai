@@ -857,6 +857,14 @@ pub(super) mod parallel {
                 };
                 let join;
                 let outputs = match stage {
+                    ProjectionStage::SliceSwish(stage) if stage.mean_groups > 1 => {
+                        let width = stage.down_width / stage.mean_groups;
+                        join = sigmoid_mean_shader(width, stage.mean_groups);
+                        builder::ProjectionOutputs::SeparateWithTail {
+                            shape: [1, 1, rows as i32, width as i32],
+                            shader: &join,
+                        }
+                    }
                     ProjectionStage::SliceSwish(_) => builder::ProjectionOutputs::Separate,
                     ProjectionStage::SwiGlu(_) if banks.len() == 2 => {
                         builder::ProjectionOutputs::DownOnly
@@ -953,6 +961,34 @@ MAIN_FUNCTION($0) {{
     float activated = value >= 0.0f ? value / (1.0f + e) : (value * e) / (1.0f + e);
     if (ucl::Reinterpret<float, uint>(value) == 0xff800000u) activated = 0.0f;
     result[lane] = activated;
+  }}
+  args.output.Write(result, row, 0, slice);
+}}
+"#
+        )
+    }
+
+    fn sigmoid_mean_shader(width: usize, groups: usize) -> String {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {width}) continue;
+    float sum = 0.0f;
+    for (int group = 0; group < {groups}; ++group) {{
+      int index = group * {width} + column;
+      float value = args.down.Read(row, 0, index / 4)[index % 4];
+      float e = exp(-abs(value));
+      float gate = value >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+      float x = args.x.Read(row, 0, index / 4)[index % 4];
+      sum += gate * x;
+    }}
+    result[lane] = sum / {groups}.0f;
   }}
   args.output.Write(result, row, 0, slice);
 }}

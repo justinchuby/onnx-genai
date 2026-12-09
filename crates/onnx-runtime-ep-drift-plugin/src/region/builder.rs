@@ -716,6 +716,7 @@ pub(crate) struct PackedProjectionStage<'a> {
 
 pub(crate) enum ProjectionOutputs<'a> {
     Separate,
+    SeparateWithTail { shape: Shape, shader: &'a str },
     DownOnly,
     Joined { shape: Shape, shader: &'a str },
 }
@@ -887,6 +888,11 @@ pub(crate) fn packed_projection_chain(
     )?;
     match stage.outputs {
         ProjectionOutputs::Separate => builder.finish(&[projected, down]),
+        ProjectionOutputs::SeparateWithTail { shape, shader } => {
+            let result =
+                builder.named_shader([(c"down", down), (c"x", activation)], shape, shader)?;
+            builder.finish(&[projected, result])
+        }
         ProjectionOutputs::DownOnly => builder.finish(&[down]),
         ProjectionOutputs::Joined { shape, shader } => {
             let joined = builder.named_shader(
