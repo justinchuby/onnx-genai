@@ -661,6 +661,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         (DataType::Float16, 512, 64, Source::Mapped),
         (DataType::Uint8, 512, 133, Source::Runtime),
         (DataType::Uint8, 512, 133, Source::Inline),
+        // The FP32 bank starts eight bytes into a sixteen-byte vector.
+        (DataType::Uint8, 384, 133, Source::Inline),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 29);
@@ -766,9 +768,11 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             vec![output],
         ));
         let second = if dtype == DataType::Uint8 {
-            let width = n - 2;
+            let width = if k == 384 { 1 } else { n - 2 };
             let dtype = if n != 133 {
                 DataType::Uint8
+            } else if k == 384 {
+                DataType::Float32
             } else if source == Source::Inline {
                 DataType::BFloat16
             } else {
@@ -777,6 +781,11 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             let (shape, bank) = if dtype == DataType::Uint8 {
                 let length = width * k / 32 * 34;
                 (vec![length], bytes[bytes.len() - length..].to_vec())
+            } else if dtype == DataType::Float32 {
+                let bank = (0..width * k)
+                    .flat_map(|index| (((index % 13) as f32 / 16.0) - 0.5).to_le_bytes())
+                    .collect();
+                (vec![k], bank)
             } else {
                 let bank = (0..width * k)
                     .flat_map(|index| {
@@ -828,11 +837,36 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                     .attributes
                     .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
             }
-            graph.insert_node(decode);
+            let transposed = if dtype == DataType::Float32 {
+                let target = graph.create_value(DataType::Int64, static_shape([2]));
+                let shape_data = [1_i64, k as i64]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect();
+                graph.initializers.insert(
+                    target,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int64,
+                        vec![2],
+                        shape_data,
+                    ))),
+                );
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Reshape",
+                    vec![Some(weight), Some(target)],
+                    vec![decoded],
+                ));
+                decoded
+            } else {
+                graph.insert_node(decode);
+                decoded
+            };
+
             graph.insert_node(Node::new(
                 NodeId(0),
                 "Transpose",
-                vec![Some(decoded)],
+                vec![Some(transposed)],
                 vec![rhs],
             ));
             graph.insert_node(Node::new(
