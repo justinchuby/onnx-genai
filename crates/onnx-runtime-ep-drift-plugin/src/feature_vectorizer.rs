@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
@@ -246,7 +243,7 @@ fn compile(
     api: &Api,
     geometry: &Geometry,
     widths: &Widths,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let mut parts = Vec::with_capacity(geometry.widths.len());
     let rows = geometry.rows;

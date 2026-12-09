@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -917,7 +916,7 @@ fn compile(
     d: [i32; 19],
     queries: &[i32],
     history: &[i32],
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let [
         tokens,
         sequences,

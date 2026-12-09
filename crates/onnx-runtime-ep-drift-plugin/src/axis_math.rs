@@ -1,9 +1,6 @@
 //! Axis reductions and scans with FP32 accumulation for packed floats.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Graph, Node, checked_numel, standard_math::Math};
@@ -422,7 +419,7 @@ fn compile_normalization(
     api: &Api,
     geometry: &Geometry,
     operation: Operation,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let Geometry {
         elements,
         axis_length,

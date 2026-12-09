@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -163,7 +160,7 @@ impl FlatTranspose {
         &self,
         backend: &Backend,
         width: i32,
-    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    ) -> Result<crate::drift::HostExecutable> {
         use std::fmt::Write;
 
         let invalid =

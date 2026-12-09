@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
@@ -545,11 +542,7 @@ pub(super) fn feature_input(
 }
 
 impl Operation {
-    fn compile(
-        &self,
-        api: &Api,
-        geometry: [i32; 9],
-    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    fn compile(&self, api: &Api, geometry: [i32; 9]) -> Result<crate::drift::HostExecutable> {
         let [_, storage, rows, features, mode, low, high, count, _] = geometry;
         let mut builder = Builder::new(api)?;
         let matrix = [1, 1, rows, features];

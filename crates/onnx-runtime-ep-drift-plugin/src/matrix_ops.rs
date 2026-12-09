@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
@@ -466,7 +463,7 @@ fn compile_inverse(
     api: &builder::Api,
     batch: i32,
     order: i32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = builder::Builder::new(api)?;
     let elements = batch * order * order;
     let matrix = [1, 1, 1, elements];

@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashSet,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -456,11 +455,7 @@ const MATCH_GRAMS: &str = r#"
 "#;
 
 impl Vocabulary {
-    fn compile(
-        &self,
-        api: &Api,
-        geometry: [i32; 5],
-    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    fn compile(&self, api: &Api, geometry: [i32; 5]) -> Result<crate::drift::HostExecutable> {
         let [batch, row_size, width, words, stride] = geometry;
         let output = batch * width;
         let active = row_size != 0 && !self.grams.is_empty();

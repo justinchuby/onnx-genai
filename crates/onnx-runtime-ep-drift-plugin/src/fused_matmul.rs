@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -235,7 +232,7 @@ impl Plan {
         }
     }
 
-    fn compile(&self, api: &Api) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    fn compile(&self, api: &Api) -> Result<crate::drift::HostExecutable> {
         let mut builder = Builder::new(api)?;
         let format = match self.storage {
             1 => Some(WordFormat::Float16),

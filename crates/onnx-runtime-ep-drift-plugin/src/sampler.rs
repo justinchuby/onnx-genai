@@ -1,9 +1,6 @@
 //! Tensor-distribution samplers using Drift's indexed GPU random stream.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView, random::CounterStream};
 use onnx_runtime_ir::{Attribute, DataType, Node};
@@ -354,7 +351,7 @@ fn compile(
     geometry: Geometry,
     multinomial: bool,
     result_words: i32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let Geometry {
         rows,
         classes,

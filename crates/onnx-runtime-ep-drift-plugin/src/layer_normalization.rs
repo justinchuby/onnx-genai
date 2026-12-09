@@ -2,7 +2,6 @@
 
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -684,7 +683,7 @@ fn broadcast(builder: &mut Builder<'_>, op: Binary, left: Value, right: Value) -
     builder.elementwise(op, left, right, left.shape())
 }
 
-fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let group = matches!(kind, Kind::Group { .. });
     let instance = matches!(kind, Kind::Instance);

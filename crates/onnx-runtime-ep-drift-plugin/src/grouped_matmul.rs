@@ -1,9 +1,6 @@
 //! Routed GPU projections over the original group weight bank.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, Result, TensorMut, TensorView,
@@ -259,7 +256,7 @@ fn compile(
         bias,
         storage,
     ]: [i32; 8],
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let count = |dims: &[i32]| {
         dims.iter()
             .try_fold(1i32, |n, &d| n.checked_mul(d))

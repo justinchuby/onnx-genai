@@ -324,7 +324,7 @@ impl GatherKernel {
         packed: Option<&[i32]>,
         scales: Option<&[f32]>,
         zeros: Option<&[i32]>,
-    ) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
+    ) -> Result<crate::drift::HostExecutable> {
         let [
             rows,
             inner,

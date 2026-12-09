@@ -1,5 +1,3 @@
-use std::ptr::NonNull;
-
 use onnx_runtime_ep_api::Result;
 
 use super::Operation;
@@ -11,7 +9,7 @@ pub(super) fn compile(
     input_shape: [i32; 4],
     axes_mask: u32,
     noop: bool,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input(input_shape)?;
     if noop {
@@ -153,7 +151,7 @@ pub(super) fn scan(
     axis: usize,
     scan: super::Scan,
     product: bool,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let input = builder.float_input(shape)?;
     let coordinates = ["b", "y", "x", "s"];

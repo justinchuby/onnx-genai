@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, checked_numel};
@@ -12,7 +9,7 @@ use super::{Backend, DeviceGraph, diagnostic, region::builder};
 pub(super) fn compile_indexed_copy(
     api: &builder::Api,
     [outer, rows, inner, selected]: [i32; 4],
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     const SOURCE: &str = r#"
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
