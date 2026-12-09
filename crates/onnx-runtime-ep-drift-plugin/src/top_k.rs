@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
@@ -397,7 +394,7 @@ fn compile(
     k: i32,
     largest: bool,
     dtype: DataType,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let width = dtype.byte_size();
     let elements = shape.iter().product::<i32>();

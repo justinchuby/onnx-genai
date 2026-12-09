@@ -1,9 +1,6 @@
 //! GPU class gathering and reduction for ONNX classification losses.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, Result, TensorMut, TensorView,
@@ -284,7 +281,7 @@ fn compile(
     [batch, classes, spatial]: [i32; 3],
     reduction: Reduction,
     flags: u32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     use mldrift_sys::v4 as ffi;
 
     let weighted = flags & 1 != 0;

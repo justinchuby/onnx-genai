@@ -1,9 +1,6 @@
 //! Node-local random streams shared with the native CPU and CUDA providers.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, Result, TensorMut, TensorView,
@@ -237,7 +234,7 @@ fn compile(
     normal: bool,
     offset: f32,
     endpoint: f32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     if !offset.is_finite() || !endpoint.is_finite() {
         return Err(failure(
             "distribution parameters must fit finite FP32 values",

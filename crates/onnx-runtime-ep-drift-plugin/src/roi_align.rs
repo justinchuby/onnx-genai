@@ -12,7 +12,6 @@ use super::{
     Backend, DeviceGraph, diagnostic,
     region::builder::{Api, Builder, word_grid},
 };
-use std::ptr::NonNull;
 
 pub(super) enum RoiPoolKind {
     AlignAverage,
@@ -247,7 +246,7 @@ pub(super) fn compile(
     [out_h, out_w]: [i32; 2],
     kind: RoiPoolKind,
     output: i32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let count = |extents: &[i32]| {
         extents
             .iter()

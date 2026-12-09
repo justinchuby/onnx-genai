@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -481,7 +478,7 @@ fn bind_float(
     }
 }
 
-fn compile_conv(api: &Api, d: [i32; 12]) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile_conv(api: &Api, d: [i32; 12]) -> Result<crate::drift::HostExecutable> {
     let [
         tokens,
         batch,
@@ -808,11 +805,7 @@ const CAPSULE_COPY: &str = r#"
 }
 "#;
 
-fn compile_delta(
-    api: &Api,
-    d: [i32; 12],
-    scale: f32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile_delta(api: &Api, d: [i32; 12], scale: f32) -> Result<crate::drift::HostExecutable> {
     let [
         tokens,
         batch,

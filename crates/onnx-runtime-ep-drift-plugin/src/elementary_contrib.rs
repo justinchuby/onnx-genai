@@ -1,9 +1,6 @@
 //! GPU elementary com.microsoft operators with explicit reduced-precision rounding.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node};
@@ -442,7 +439,7 @@ fn stage(
     builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)
 }
 
-fn compile(api: &Api, geometry: &Geometry) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutable> {
     let [op, storage, parameter, channels, scale_storage] = geometry.config;
     let mut builder = Builder::new(api)?;
     if op == 3 {
@@ -515,7 +512,7 @@ fn compile_finite(
     counts: &[i32],
     storage: i32,
     flags: i32,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let mut scalars = Vec::with_capacity(counts.len());
     for &count in counts {
         let words = match storage {

@@ -163,10 +163,7 @@ impl Kernel for RangeKernel {
     }
 }
 
-fn compile(
-    api: &builder::Api,
-    [count, mode]: Geometry,
-) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &builder::Api, [count, mode]: Geometry) -> Result<crate::drift::HostExecutable> {
     let params_shape = [1, 1, 1, 4];
     let shape = [1, 1, 1, count * mode.max(1)];
     if mode == 0 {

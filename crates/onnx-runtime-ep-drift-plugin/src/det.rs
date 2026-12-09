@@ -1,9 +1,6 @@
 //! Batched FP16 and FP32 determinant with partial pivoting on the GPU.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView, det};
 use onnx_runtime_ir::DataType;
@@ -348,7 +345,7 @@ const FINISH_FLOAT: &str = r#"
 }
 "#;
 
-fn compile(api: &Api, key: PlanKey) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, key: PlanKey) -> Result<crate::drift::HostExecutable> {
     let PlanKey {
         batch,
         order,

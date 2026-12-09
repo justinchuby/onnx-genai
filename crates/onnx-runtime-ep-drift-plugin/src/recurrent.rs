@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, Result, TensorMut, TensorView,
@@ -296,7 +293,7 @@ impl Kernel for RecurrentKernel {
     }
 }
 
-fn compile(api: &Api, p: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, p: &Descriptor) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let (t, b, i, h, dirs) = (p.time, p.batch, p.input, p.hidden, p.directions);
     let gh = p.cell.gates() as i32 * h;

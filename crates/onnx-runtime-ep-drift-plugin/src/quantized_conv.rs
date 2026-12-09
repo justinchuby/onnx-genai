@@ -415,7 +415,7 @@ fn compile_graph(
     geometry: &Geometry,
     bias: bool,
     bounds: (i32, i32),
-) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     use std::fmt::Write;
     let [
         x_rows,

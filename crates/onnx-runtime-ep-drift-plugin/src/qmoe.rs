@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -578,7 +577,7 @@ fn compile(
     ]: [i32; 13],
     [alpha, beta, limit]: [f32; 3],
     [w1, s1, w2, s2]: [Option<&[u32]>; 4],
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let format = match storage {
         1 => Some(WordFormat::Float16),
         2 => Some(WordFormat::BFloat16),

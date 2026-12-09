@@ -13,7 +13,6 @@ mod word_cast_shader;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1284,7 +1283,7 @@ impl RegionProgram {
         backend: &Arc<Backend>,
         results: &[u32],
         action: &str,
-    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    ) -> Result<crate::drift::HostExecutable> {
         let constants: Vec<_> = self
             .constants
             .iter()

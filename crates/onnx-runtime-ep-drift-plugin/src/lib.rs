@@ -2,7 +2,6 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
@@ -133,7 +132,6 @@ struct Backend {
     ) -> i32,
     run_mapped: NxrtDriftRunHostMapped,
     run_filled: NxrtDriftRunHostFilled,
-    release: unsafe extern "C" fn(*mut NxrtDriftExecutable),
 }
 
 impl Backend {
@@ -167,9 +165,6 @@ impl Backend {
             let run = table.run_host.ok_or_else(|| missing("run_host"))?;
             let run_mapped = table.run_host_mapped;
             let run_filled = table.run_host_filled;
-            let release = table
-                .release_executable
-                .ok_or_else(|| missing("release_executable"))?;
             let builder_api =
                 region::builder::Api::new(primitive_api.clone(), &name).map_err(|error| {
                     EpError::EpLoadFailed {
@@ -184,7 +179,6 @@ impl Backend {
                 run,
                 run_mapped,
                 run_filled,
-                release,
             })
         }
     }
@@ -4019,7 +4013,7 @@ impl WordLayout {
 }
 
 struct DeviceGraph {
-    handle: NonNull<NxrtDriftExecutable>,
+    handle: drift::HostExecutable,
     backend: Arc<Backend>,
 }
 
@@ -4027,13 +4021,6 @@ struct DeviceGraph {
 unsafe impl Send for DeviceGraph {}
 // SAFETY: shared references access the graph only through that serialized API.
 unsafe impl Sync for DeviceGraph {}
-
-impl Drop for DeviceGraph {
-    fn drop(&mut self) {
-        // SAFETY: one owning handle, with the backend kept alive.
-        unsafe { (self.backend.release)(self.handle.as_ptr()) }
-    }
-}
 
 fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
     let words = match dtype {
@@ -4174,7 +4161,7 @@ impl Kernel for WordLayoutKernel {
 }
 
 struct DriftKernel {
-    handle: NonNull<NxrtDriftExecutable>,
+    handle: drift::HostExecutable,
     output_shapes: Vec<Option<Vec<usize>>>,
     input_shapes: Vec<Vec<usize>>,
     backend: Arc<Backend>,
@@ -4185,13 +4172,6 @@ struct DriftKernel {
 unsafe impl Send for DriftKernel {}
 // SAFETY: identical to Send, with no Rust mutable state behind shared references.
 unsafe impl Sync for DriftKernel {}
-
-impl Drop for DriftKernel {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned and released exactly once here.
-        unsafe { (self.backend.release)(self.handle.as_ptr()) }
-    }
-}
 
 fn words_per_element(dtype: DataType) -> Option<i32> {
     if matches!(dtype, DataType::Undefined | DataType::String) {

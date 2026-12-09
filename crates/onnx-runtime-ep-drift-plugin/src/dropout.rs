@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +12,7 @@ fn compile(
     api: &builder::Api,
     words: i32,
     mask_elements: Option<i32>,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let Some(elements) = mask_elements else {
         return builder::copy_words(api, words);
     };

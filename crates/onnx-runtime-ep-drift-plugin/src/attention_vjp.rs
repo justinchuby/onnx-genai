@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -444,7 +443,7 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-fn compile(api: &Api, dims: [i32; 16]) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, dims: [i32; 16]) -> Result<crate::drift::HostExecutable> {
     let [
         batch,
         sq,

@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -483,7 +482,7 @@ const BINARY_FINISH: &str = r#"
 "#;
 
 impl LinearModel {
-    fn compile(&self, rows: i32, storage: i32) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    fn compile(&self, rows: i32, storage: i32) -> Result<crate::drift::HostExecutable> {
         let mut builder = Builder::new(&self.backend.builder_api)?;
         let features = self.features as i32;
         let input = if features == 0 {

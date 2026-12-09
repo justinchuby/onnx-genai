@@ -1,7 +1,4 @@
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -582,7 +579,7 @@ pub(super) fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
 fn compile_packing(
     backend: &Backend,
     geometry: PackingGeometry,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let [
         outer,
         inner,

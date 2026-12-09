@@ -1,9 +1,6 @@
 //! GPU deformable convolution over ONNX NCHW tensors.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -340,7 +337,7 @@ const ACCUMULATE: &str = r#"
     }
 "#;
 
-fn compile(api: &Api, g: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+fn compile(api: &Api, g: &Descriptor) -> Result<crate::drift::HostExecutable> {
     for axis in 0..2 {
         let last_center = i64::from(g.output[axis] - 1) * i64::from(g.strides[axis])
             + i64::from(g.kernel[axis] - 1) * i64::from(g.dilations[axis])

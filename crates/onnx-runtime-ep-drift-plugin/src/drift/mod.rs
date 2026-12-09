@@ -50,6 +50,7 @@ fn call(
     )))
 }
 
+#[derive(Debug)]
 struct Owned<T> {
     raw: NonNull<T>,
     release: unsafe extern "C" fn(*mut T),
@@ -122,6 +123,47 @@ impl Api {
             table,
             _library: Some(library),
         }))
+    }
+}
+
+/// Owns a host executable and keeps the shared library live through release.
+#[derive(Debug)]
+pub(crate) struct HostExecutable {
+    handle: Owned<ffi::NxrtDriftExecutable>,
+    _library: Option<Arc<libloading::Library>>,
+}
+
+impl HostExecutable {
+    /// # Safety
+    /// The builder must belong to this API. Every ID must be live in the
+    /// builder, which must remain valid until compilation returns.
+    pub(crate) unsafe fn compile(
+        api: &Api,
+        builder: NonNull<ffi::NxrtDriftBuilder>,
+        outputs: &[ffi::NxrtDriftValue],
+    ) -> Result<Self> {
+        let compile = entry(api.table().compile, "compile")?;
+        let release = entry(api.table().release_executable, "release_executable")?;
+        let handle = Owned::new("compile Drift host graph", release, |out, error| {
+            // SAFETY: the caller keeps the builder and its output IDs live.
+            unsafe {
+                compile(
+                    builder.as_ptr(),
+                    outputs.as_ptr(),
+                    outputs.len(),
+                    out,
+                    error,
+                )
+            }
+        })?;
+        Ok(Self {
+            handle,
+            _library: api._library.clone(),
+        })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut ffi::NxrtDriftExecutable {
+        self.handle.ptr()
     }
 }
 

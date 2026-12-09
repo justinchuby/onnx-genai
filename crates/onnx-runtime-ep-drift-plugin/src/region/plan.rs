@@ -203,7 +203,7 @@ pub(super) unsafe fn compile(
     instructions: &[RegionNode],
     results: &[u32],
     action: &str,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let constants: Vec<_> = constant_data
         .iter()
         .map(|ptr| NonNull::new(ptr.cast_mut()))

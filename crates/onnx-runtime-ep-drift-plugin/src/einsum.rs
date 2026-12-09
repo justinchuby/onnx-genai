@@ -2,7 +2,6 @@
 
 use std::{
     ffi::{CStr, CString},
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -488,7 +487,7 @@ impl Kernel for EinsumKernel {
 }
 
 impl Geometry {
-    fn compile(&self, api: &Api) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    fn compile(&self, api: &Api) -> Result<crate::drift::HostExecutable> {
         let mut builder = Builder::new(api)?;
         let shape = [1, 1, 1, self.output_elements];
         let output = if self.reduction_elements == 0 {

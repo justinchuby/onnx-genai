@@ -1,7 +1,5 @@
 //! Shared attention scores, row softmax, value reduction and cache assembly.
 
-use std::ptr::NonNull;
-
 use onnx_runtime_ep_api::{EpError, Result};
 
 use crate::region::builder::{Api, Builder, Value};
@@ -657,7 +655,7 @@ pub(crate) fn compile(
     api: &Api,
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     let [
         batch,
         qh,
@@ -800,7 +798,7 @@ pub(crate) fn compile_multi_head(
     api: &Api,
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     use crate::lowering_binary::ElementwiseOperation;
     let [
         batch,
@@ -957,7 +955,7 @@ pub(crate) fn compile_packed(
     ]: [i32; 9],
     segments: &[i32],
     mask_shape: Option<[i32; 4]>,
-) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+) -> Result<crate::drift::HostExecutable> {
     use crate::lowering_binary::ElementwiseOperation;
     use crate::region::builder::WordFormat;
     let mut builder = Builder::new(api)?;
