@@ -1458,6 +1458,11 @@ impl ExecutionProvider for DriftProvider {
                 ),
             ));
         }
+        if self.backend.builder_api.add_subgroup_shader.is_some() {
+            passes.push(Box::new(
+                onnx_runtime_optimizer::transpose_matmul::TransposeMatMulFusion,
+            ));
+        }
         passes.push(Box::new(region::FuseRegions));
         passes
     }

@@ -47,6 +47,7 @@ pub mod quantized_grouped;
 pub mod quantized_matmul;
 pub mod recognition;
 pub mod routed_moe;
+pub mod transpose_matmul;
 
 pub use constant_folding::ConstantFolding;
 pub use dead_node::DeadNodeElimination;
