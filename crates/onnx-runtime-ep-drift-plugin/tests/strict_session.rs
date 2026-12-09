@@ -10918,6 +10918,8 @@ fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
                 [-7, 12, 3],
                 [9, -21, -5],
                 [1, 1, 7],
+                [0, 1024, 1],
+                [0, 1025, 1],
                 [i32::MAX as i64, i32::MIN as i64, i32::MIN as i64],
             ],
         ),
@@ -10928,6 +10930,8 @@ fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
                 [-4_294_967_298, 7_000_000_000, 4_294_967_295],
                 [i64::MAX, i64::MIN, i64::MIN],
                 [3, -9, 1],
+                [-1023, 1, 1],
+                [1024, -1, -1],
                 [9_007_199_254_740_993, 9_007_199_254_741_019, 4],
             ],
         ),
@@ -18236,37 +18240,44 @@ fn strict_session() -> anyhow::Result<()> {
         "PASS: strict FP32 Pow crosses an independent Cast into its reduction region when private"
     );
 
-    let mut unsqueeze = Graph::new();
-    unsqueeze.opset_imports.insert(String::new(), 14);
-    let data = unsqueeze.create_named_value("data", DataType::Int64, static_shape([3]));
-    let axes = unsqueeze.create_named_value("axes", DataType::Int64, static_shape([1]));
-    let output = unsqueeze.create_named_value("output", DataType::Int64, static_shape([3, 1]));
-    unsqueeze.add_input(data);
-    unsqueeze.add_output(output);
-    unsqueeze.set_initializer(
-        axes,
-        onnx_runtime_ir::WeightRef::Inline(
-            onnx_runtime_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![1],
-                (-1i64).to_le_bytes().to_vec(),
-            )
-            .into(),
-        ),
-    );
-    unsqueeze.insert_node(Node::new(
-        NodeId(0),
-        "Unsqueeze",
-        vec![Some(data), Some(axes)],
-        vec![output],
-    ));
-    let values = [i64::MIN, 0x7fc0_0001_ffff_ffff, i64::MAX];
-    let data = Tensor::from_i64(&[3], &values)?;
-    let actual = build(unsqueeze)?.run(&[("data", &data)])?;
-    anyhow::ensure!(
-        actual[0].to_vec_i64() == values,
-        "incorrect ML Drift INT64 Unsqueeze bits"
-    );
+    for len in [3, 4096, 4097] {
+        let mut unsqueeze = Graph::new();
+        unsqueeze.opset_imports.insert(String::new(), 14);
+        let data = unsqueeze.create_named_value("data", DataType::Int64, static_shape([len]));
+        let axes = unsqueeze.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let output =
+            unsqueeze.create_named_value("output", DataType::Int64, static_shape([len, 1]));
+        unsqueeze.add_input(data);
+        unsqueeze.add_output(output);
+        unsqueeze.set_initializer(
+            axes,
+            onnx_runtime_ir::WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (-1i64).to_le_bytes().to_vec(),
+                )
+                .into(),
+            ),
+        );
+        unsqueeze.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(data), Some(axes)],
+            vec![output],
+        ));
+        let values: Vec<_> = [i64::MIN, 0x7fc0_0001_ffff_ffff, i64::MAX]
+            .into_iter()
+            .cycle()
+            .take(len)
+            .collect();
+        let data = Tensor::from_i64(&[len], &values)?;
+        let actual = build(unsqueeze)?.run(&[("data", &data)])?;
+        anyhow::ensure!(
+            actual[0].shape == [len, 1] && actual[0].to_vec_i64() == values,
+            "incorrect ML Drift INT64 Unsqueeze bits"
+        );
+    }
     println!("PASS: strict INT64 Unsqueeze preserves all bits");
 
     let mut unsqueeze_f32 = Graph::new();

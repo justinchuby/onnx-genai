@@ -1,4 +1,4 @@
-//! GPU construction of a Range with a runtime scalar extent.
+//! Construction of a Range with a runtime scalar extent.
 
 use std::{
     ffi::{c_char, c_void},
@@ -35,15 +35,17 @@ pub(super) fn supports(dtypes: &[DataType]) -> bool {
         if start == limit && limit == delta)
 }
 
-pub(super) fn prepare(backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare(backend: Arc<Backend>, host: Box<dyn Kernel>) -> Box<dyn Kernel> {
     Box::new(RangeKernel {
         backend,
+        host,
         compiled: Mutex::new(None),
     })
 }
 
 struct RangeKernel {
     backend: Arc<Backend>,
+    host: Box<dyn Kernel>,
     compiled: Mutex<Option<(Geometry, DeviceGraph)>>,
 }
 
@@ -117,6 +119,12 @@ impl Kernel for RangeKernel {
         output.validate()?;
         if count == 0 {
             return Ok(());
+        }
+        // Small integer sequences already have host scalar inputs and can
+        // become shape or index metadata without a device round trip.
+        const MAX_HOST_RANGE_ELEMENTS: usize = 1024;
+        if mode != 0 && count <= MAX_HOST_RANGE_ELEMENTS {
+            return self.host.execute(inputs, std::slice::from_mut(output));
         }
         let count = i32::try_from(count)
             .ok()
