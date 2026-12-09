@@ -62,10 +62,21 @@ dependency warnings are retained in build logs; no lint allowances were added.
 
 ## Integration status and reproduction
 
-**The MLX consumer is a local candidate, not a merged or released plugin.** Its
-GitHub repository could not be resolved through the authenticated API. The
-shared IR implementation and reproducible consumer patch land in nxrt; upstream
-MLX integration remains outstanding.
+**Upstream integration completed in [MLX EP #188](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/188)**
+(merge `7494ea70089216ac56c60346ba4526b3752f1fc9`). The initial lookup used an
+account without repository access; switching to the authorized account restored
+Git and REST access. That earlier lookup was not evidence of a repository outage.
+
+The integrated plugin passes 316 lib tests and strict Clippy on M1 Max, plus the
+fixed/mutable whole-Session GPU tests. Each process captures both packed
+projections and reuses them. Integrated logs and fingerprints are retained in
+that PR's `docs/validation/shared-topk-capture-20261208` artifact. Its dylib SHA256
+is `78dfc61c257627f316d155546581b5b80d89d4da58536a4c3a765eca2760d19b`.
+
+The archive below remains the historical isolated baseline/candidate study;
+its source snapshots, logs and fingerprints are not relabeled as the integrated
+plugin. No released binary is implied. The plugin's development Git dependency
+must move to a registry version containing this API before Rust crate publication.
 
 `mlx-source-snapshot.tar.gz` preserves the complete Rust/plugin source snapshot
 and MIT license, including its pre-existing uncommitted files. Its Git base is
