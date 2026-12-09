@@ -150,20 +150,33 @@ typedef struct NxrtDriftRegionNode {
 typedef struct NxrtDriftLoweringBuilder NxrtDriftLoweringBuilder;
 typedef struct NxrtDriftLoweringValue NxrtDriftLoweringValue;
 
+enum NxrtDriftElementwisePrimitive {
+  NXRT_DRIFT_ELEMENTWISE_ADD = 0,
+  NXRT_DRIFT_ELEMENTWISE_MUL = 1,
+  NXRT_DRIFT_ELEMENTWISE_DIV = 2,
+  NXRT_DRIFT_ELEMENTWISE_SUB = 3,
+};
+
 // The builder and value handles are borrowed only for the lowering callback.
-// Tile and binary return builder-owned values valid until that callback returns.
+// Primitives return builder-owned values valid until that callback returns.
 // A primitive returns null and writes a diagnostic on failure.
 typedef struct NxrtDriftLoweringApi {
   const NxrtDriftLoweringValue *(*tile)(
       NxrtDriftLoweringBuilder *, const NxrtDriftLoweringValue *,
       const int32_t shape[4], char *, size_t);
-  const NxrtDriftLoweringValue *(*binary)(
-      NxrtDriftLoweringBuilder *, uint32_t op, const NxrtDriftLoweringValue *,
+  const NxrtDriftLoweringValue *(*elementwise)(
+      NxrtDriftLoweringBuilder *, uint32_t primitive, const NxrtDriftLoweringValue *,
       const NxrtDriftLoweringValue *, char *, size_t);
+  // Copies the shader from the supplied byte span. The shader uses tensors
+  // named left, right and output. Output has the same FP32 shape as left.
+  const NxrtDriftLoweringValue *(*add_gpu_operation)(
+      NxrtDriftLoweringBuilder *, const NxrtDriftLoweringValue *,
+      const NxrtDriftLoweringValue *, const char *code, size_t code_len,
+      char *, size_t);
 } NxrtDriftLoweringApi;
 
-// Return zero and publish the result from binary on success. Otherwise return
-// nonzero and write a diagnostic to the supplied error buffer.
+// Return zero and publish the result from elementwise or add_gpu_operation on
+// success. Otherwise return nonzero and write a diagnostic to the error buffer.
 typedef int32_t (*NxrtDriftLowerRegionBinary)(
     const NxrtDriftLoweringApi *, NxrtDriftLoweringBuilder *, uint32_t op,
     const NxrtDriftLoweringValue *, const NxrtDriftLoweringValue *,
@@ -171,13 +184,13 @@ typedef int32_t (*NxrtDriftLowerRegionBinary)(
     const NxrtDriftLoweringValue **result, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v4(
+nxrt_drift_compile_typed_region_v5(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
     size_t node_count, const uint32_t *outputs, size_t output_count,
     NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size);
 
-// The v4 region symbol above identifies the backend ABI for both compile entry
+// The v5 region symbol above identifies the backend ABI for both compile entry
 // points. The Rust callback verifies the output shape and lowers broadcasting.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],

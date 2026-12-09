@@ -3,6 +3,8 @@
 use std::ffi::c_char;
 use std::ptr::{self, NonNull};
 
+use super::{ADD_CODE, SUB_CODE, binary_shader::BinaryShader};
+
 #[repr(C)]
 pub(super) struct Builder {
     _private: [u8; 0],
@@ -21,7 +23,7 @@ type Tile = unsafe extern "C" fn(
     usize,
 ) -> *const Value;
 
-type Binary = unsafe extern "C" fn(
+type Elementwise = unsafe extern "C" fn(
     *mut Builder,
     u32,
     *const Value,
@@ -30,10 +32,115 @@ type Binary = unsafe extern "C" fn(
     usize,
 ) -> *const Value;
 
+type AddGpuOperation = unsafe extern "C" fn(
+    *mut Builder,
+    *const Value,
+    *const Value,
+    *const c_char,
+    usize,
+    *mut c_char,
+    usize,
+) -> *const Value;
+
 #[repr(C)]
 pub(super) struct BuilderApi {
     tile: Option<Tile>,
-    binary: Option<Binary>,
+    elementwise: Option<Elementwise>,
+    add_gpu_operation: Option<AddGpuOperation>,
+}
+
+#[repr(u32)]
+enum ElementwiseOperation {
+    Add = 0,
+    Mul = 1,
+    Div = 2,
+    Sub = 3,
+}
+
+enum Operation {
+    Elementwise(ElementwiseOperation),
+    Shader(BinaryShader),
+}
+
+impl Operation {
+    fn from_opcode(opcode: u32) -> Result<Self, String> {
+        use BinaryShader as S;
+        use ElementwiseOperation as E;
+        Ok(match opcode {
+            ADD_CODE => Self::Elementwise(E::Add),
+            1 => Self::Elementwise(E::Mul),
+            2 => Self::Elementwise(E::Div),
+            3 => Self::Shader(S::Pow),
+            SUB_CODE => Self::Elementwise(E::Sub),
+            40 => Self::Shader(S::Maximum),
+            41 => Self::Shader(S::Minimum),
+            46 => Self::Shader(S::LeakyRelu),
+            47 => Self::Shader(S::Elu),
+            48 => Self::Shader(S::Celu),
+            49 => Self::Shader(S::ThresholdRelu),
+            _ => {
+                return Err(format!(
+                    "unsupported FP32 binary opcode {opcode}; compile a supported operation or rebuild matching Drift libraries"
+                ));
+            }
+        })
+    }
+}
+
+// Resolve the available primitive before changing the builder.
+enum EmitBinary {
+    Elementwise(Elementwise, ElementwiseOperation),
+    Shader(AddGpuOperation, String),
+}
+
+impl EmitBinary {
+    fn bind(api: &BuilderApi, opcode: u32, right: Shape, output: Shape) -> Result<Self, String> {
+        match Operation::from_opcode(opcode)? {
+            Operation::Elementwise(op) => api.elementwise.map(|call| Self::Elementwise(call, op))
+                .ok_or_else(|| "missing native Elementwise primitive; rebuild the matching Drift plugin and backend".to_owned()),
+            Operation::Shader(shader) => api.add_gpu_operation.map(|call| Self::Shader(call, shader.source(right, output)))
+                .ok_or_else(|| "missing native AddGpuOperation primitive; rebuild the matching Drift plugin and backend".to_owned()),
+        }
+    }
+
+    /// The builder and both operands must be live handles from the active callback.
+    unsafe fn emit(
+        self,
+        builder: *mut Builder,
+        left: *const Value,
+        right: *const Value,
+    ) -> Result<NonNull<Value>, String> {
+        let mut error = [0; 1024];
+        // SAFETY: the caller supplies live handles and both primitives consume
+        // their borrowed arguments synchronously. The shader source is copied.
+        let value = unsafe {
+            match self {
+                Self::Elementwise(call, op) => call(
+                    builder,
+                    op as u32,
+                    left,
+                    right,
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
+                Self::Shader(call, source) => call(
+                    builder,
+                    left,
+                    right,
+                    source.as_ptr().cast(),
+                    source.len(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                ),
+            }
+        };
+        NonNull::new(value.cast_mut()).ok_or_else(|| {
+            format!(
+                "could not emit the Drift binary operation: {}; verify the backend",
+                super::native_detail(&error)
+            )
+        })
+    }
 }
 
 pub(super) type LowerRegionBinary = unsafe extern "C" fn(
@@ -117,11 +224,10 @@ pub(super) unsafe extern "C" fn lower_region_binary(
                 *output_shape.cast::<Shape>(),
             )
         };
-        let binary = api.binary.ok_or(
-            "missing native binary callback; rebuild the matching Drift plugin and backend",
-        )?;
-        let mut native_error = [0; 1024];
-        let expanded = if expand_left(left_dims, right_dims, output_dims)? {
+        let needs_tile = expand_left(left_dims, right_dims, output_dims)?;
+        let operation = EmitBinary::bind(api, opcode, right_dims, output_dims)?;
+        let expanded = if needs_tile {
+            let mut native_error = [0; 1024];
             let tile = api.tile.ok_or(
                 "missing native tile callback; rebuild the matching Drift plugin and backend",
             )?;
@@ -145,24 +251,9 @@ pub(super) unsafe extern "C" fn lower_region_binary(
         } else {
             left
         };
-        native_error.fill(0);
-        // SAFETY: the original and tiled handles remain live for the callback.
-        let value = unsafe {
-            binary(
-                builder,
-                opcode,
-                expanded,
-                right,
-                native_error.as_mut_ptr(),
-                native_error.len(),
-            )
-        };
-        NonNull::new(value.cast_mut()).ok_or_else(|| {
-            format!(
-                "could not emit the Drift binary operation: {}; verify the backend",
-                super::native_detail(&native_error)
-            )
-        })
+        // SAFETY: both handles belong to the active builder and stay live
+        // until the synchronous primitive returns.
+        unsafe { operation.emit(builder, expanded, right) }
     });
     let message = match outcome {
         Ok(Ok(value)) => {
@@ -191,6 +282,7 @@ mod tests {
     #[derive(Default)]
     struct MockBuilder {
         opcode: u32,
+        shader: Vec<u8>,
         tiles: usize,
         binary_calls: usize,
         tile_shape: [i32; 4],
@@ -258,6 +350,21 @@ mod tests {
         }
     }
 
+    unsafe extern "C" fn add_gpu_operation(
+        context: *mut Builder,
+        _left: *const Value,
+        _right: *const Value,
+        source: *const c_char,
+        len: usize,
+        _error: *mut c_char,
+        _error_size: usize,
+    ) -> *const Value {
+        // SAFETY: the mock context and the shader bytes are borrowed for this call.
+        let builder = unsafe { &mut *context.cast::<MockBuilder>() };
+        builder.shader = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), len) }.to_vec();
+        ptr::addr_of!(builder.output).cast()
+    }
+
     fn run(
         builder: &mut MockBuilder,
         left: [i32; 4],
@@ -266,14 +373,16 @@ mod tests {
     ) -> (i32, *const Value, String) {
         let api = BuilderApi {
             tile: Some(tile),
-            binary: Some(binary),
+            elementwise: Some(binary),
+            add_gpu_operation: None,
         };
-        run_with_api(&api, builder, left, right, output)
+        run_with_api(&api, builder, SUB_CODE, left, right, output)
     }
 
     fn run_with_api(
         api: &BuilderApi,
         builder: &mut MockBuilder,
+        opcode: u32,
         left: [i32; 4],
         right: [i32; 4],
         output: [i32; 4],
@@ -287,7 +396,7 @@ mod tests {
             lower_region_binary(
                 api,
                 ptr::from_mut(builder).cast(),
-                17,
+                opcode,
                 ptr::from_ref(&left_value).cast(),
                 ptr::from_ref(&right_value).cast(),
                 left.as_ptr(),
@@ -313,7 +422,7 @@ mod tests {
         assert_eq!(builder.tiles, 1);
         assert_eq!(builder.tile_shape, [1, 1, 2, 3]);
         assert_eq!(builder.binary_calls, 1);
-        assert_eq!(builder.opcode, 17);
+        assert_eq!(builder.opcode, 3);
         assert_eq!(builder.binary_left, ptr::addr_of!(builder.tiled).cast());
         assert_eq!(result, ptr::addr_of!(builder.output).cast());
 
@@ -362,13 +471,39 @@ mod tests {
 
         let api = BuilderApi {
             tile: Some(tile),
-            binary: None,
+            elementwise: None,
+            add_gpu_operation: None,
         };
-        let (status, result, error) = run_with_api(&api, &mut builder, scalar, scalar, scalar);
+        let (status, result, error) =
+            run_with_api(&api, &mut builder, SUB_CODE, scalar, scalar, scalar);
         assert_eq!(status, -1);
         assert!(result.is_null());
-        assert!(error.contains("binary callback"), "{error}");
+        assert!(error.contains("Elementwise primitive"), "{error}");
         assert_eq!((builder.tiles, builder.binary_calls), (0, 0));
+    }
+
+    #[test]
+    fn submits_custom_shader_source_without_an_onnx_opcode() {
+        let mut builder = MockBuilder::default();
+        let api = BuilderApi {
+            tile: Some(tile),
+            elementwise: None,
+            add_gpu_operation: Some(add_gpu_operation),
+        };
+        let shape = [1, 1, 1, 4];
+        let (status, result, _) = run_with_api(&api, &mut builder, 3, shape, shape, shape);
+        assert_eq!(status, 0);
+        assert_eq!(result, ptr::addr_of!(builder.output).cast());
+        assert_eq!(builder.binary_calls, 0);
+        assert_eq!(
+            builder.shader,
+            BinaryShader::Pow.source(shape, shape).as_bytes()
+        );
+
+        let (status, result, error) = run_with_api(&api, &mut builder, 999, shape, shape, shape);
+        assert_eq!(status, -1);
+        assert!(result.is_null());
+        assert!(error.contains("unsupported FP32 binary opcode 999"));
     }
 
     #[test]

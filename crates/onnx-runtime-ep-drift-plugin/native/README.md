@@ -21,9 +21,9 @@ serializes calls on each compiled graph. Its lowering covers dense FP32 elementw
 Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right matrix, and row-wise FP32
 matrix Gather with integer indices. Host staging is explicit.
 
-Standalone and fused FP32 binary broadcasts use the same Rust lowering during
-compilation. Rust validates shapes and selects tiling through borrowed Drift
-builder handles. The plugin and backend must come from matching builds.
+Standalone and fused FP32 binary operations use the same Rust lowering during
+compilation. Rust validates shapes, selects tiling and emits built-in elementwise
+operations or custom shader source through borrowed Drift builder handles. The plugin and backend must come from matching builds.
 
 | Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |

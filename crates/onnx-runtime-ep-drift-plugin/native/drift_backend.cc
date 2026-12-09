@@ -466,9 +466,9 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
   return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
 }
 
-enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
+enum class FloatBinaryAction { kApplyMask, kShiftedExp, kNormalizeUnlessZero,
   kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
+  kNormalize, kPow
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -618,29 +618,6 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kNormalizeUnlessZero) {
       op->code_ += "  " + result_lane + " = " + b + " == 0.0f ? " + a +
                    " : " + a + " / " + b + ";\n";
-    } else if (action == FloatBinaryAction::kThresholdRelu) {
-      op->code_ += "  " + result_lane + " = " + a + " > " + b +
-                   " ? " + a + " : 0.0f;\n";
-    } else if (action == FloatBinaryAction::kLeakyRelu ||
-               action == FloatBinaryAction::kElu || action == FloatBinaryAction::kCelu) {
-      op->code_ += "  " + result_lane + " = " + a + ";\n";
-      op->code_ += "  if (" + a + " < 0.0f) {\n";
-      if (action == FloatBinaryAction::kLeakyRelu) {
-        op->code_ += "    " + result_lane + " = " + b + " * " + a + ";\n";
-      } else {
-        const std::string exponent = action == FloatBinaryAction::kCelu
-            ? a + " / " + b : a;
-        op->code_ += "    float exponent = " + exponent + ";\n";
-        op->code_ += "    float delta = exponent > -0.0001f ? "
-                     "exponent * (1.0f + 0.5f * exponent) : exp(exponent) - 1.0f;\n";
-        op->code_ += "    " + result_lane + " = " + b + " * delta;\n";
-      }
-      op->code_ += "  }\n";
-    } else {
-      const auto kernel = action == FloatBinaryAction::kMax ? "max(" : "min(";
-      op->code_ += "  if (" + magnitude(a) + " > 0x7f800000u) {\n    " + result_lane + " = " + a +
-                   ";\n  } else if (" + magnitude(b) + " > 0x7f800000u) {\n    " + result_lane + " = " + b +
-                   ";\n  } else {\n    " + result_lane + " = " + kernel + a + ", " + b + ");\n  }\n";
     }
   }
   op->code_ += "  args.output.Write(result, x, y, s, b);\n}\n";
@@ -1808,6 +1785,12 @@ struct NxrtDriftLoweringBuilder {
     return value == &left || value == &right ||
            (value == &tiled_view && tiled.has_value());
   }
+
+  const NxrtDriftLoweringValue *save_result(ml_drift::TensorHandle value) {
+    result.emplace(std::move(value));
+    result_view.tensor = &*result;
+    return &result_view;
+  }
 };
 
 namespace {
@@ -1834,43 +1817,73 @@ const NxrtDriftLoweringValue *LoweringTile(
   return nullptr;
 }
 
-const NxrtDriftLoweringValue *LoweringBinary(
-    NxrtDriftLoweringBuilder *context, uint32_t op,
+ml_drift::OperationType ElementwisePrimitive(uint32_t primitive) {
+  using ml_drift::OperationType;
+  switch (primitive) {
+    case NXRT_DRIFT_ELEMENTWISE_ADD: return OperationType::kAdd;
+    case NXRT_DRIFT_ELEMENTWISE_MUL: return OperationType::kMul;
+    case NXRT_DRIFT_ELEMENTWISE_DIV: return OperationType::kDiv;
+    case NXRT_DRIFT_ELEMENTWISE_SUB: return OperationType::kSub;
+    default:
+      throw std::invalid_argument(
+          "Unknown ML Drift elementwise primitive " + std::to_string(primitive) +
+          "; load a matching plugin and backend");
+  }
+}
+
+const NxrtDriftLoweringValue *LoweringElementwise(
+    NxrtDriftLoweringBuilder *context, uint32_t primitive,
     const NxrtDriftLoweringValue *left,
     const NxrtDriftLoweringValue *right, char *error, size_t error_size) {
   try {
     if (!context || !context->is_operand(left) || !context->is_operand(right) ||
         context->result) {
       throw std::invalid_argument(
-          "ML Drift region binary operation requires a live builder, its operands and an unused result");
+          "ML Drift elementwise requires a live builder, its operands and an unused result");
     }
-    auto &builder = context->builder;
-    if (op == NXRT_DRIFT_MAXIMUM || op == NXRT_DRIFT_MINIMUM) {
-      context->result.emplace(FloatBinary(
-          builder, *left->tensor, *right->tensor,
-          op == NXRT_DRIFT_MAXIMUM ? FloatBinaryAction::kMax
-                                   : FloatBinaryAction::kMin));
-    } else if (op >= NXRT_DRIFT_REGION_LEAKY_RELU &&
-               op <= NXRT_DRIFT_REGION_THRESHOLD_RELU) {
-      constexpr FloatBinaryAction actions[] = {
-          FloatBinaryAction::kLeakyRelu, FloatBinaryAction::kElu,
-          FloatBinaryAction::kCelu, FloatBinaryAction::kThresholdRelu};
-      context->result.emplace(FloatBinary(
-          builder, *left->tensor, *right->tensor,
-          actions[op - NXRT_DRIFT_REGION_LEAKY_RELU]));
-    } else {
-      context->result.emplace(LowerBinary(builder, *left->tensor, *right->tensor, op));
-    }
-    context->result_view.tensor = &*context->result;
-    return &context->result_view;
+    return context->save_result(context->builder.Elementwise(
+        *left->tensor, *right->tensor, ElementwisePrimitive(primitive)));
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
   } catch (...) {
     SetError(error, error_size,
-             "ML Drift region binary operation raised an unknown native exception; rebuild the matching plugin and backend");
+             "ML Drift elementwise raised an unknown native exception; rebuild the matching plugin and backend");
   }
   return nullptr;
 }
+
+const NxrtDriftLoweringValue *LoweringAddGpuOperation(
+    NxrtDriftLoweringBuilder *context, const NxrtDriftLoweringValue *left,
+    const NxrtDriftLoweringValue *right, const char *code, size_t code_len,
+    char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!context || !context->is_operand(left) || !context->is_operand(right) ||
+        context->result || !code || code_len == 0) {
+      throw std::invalid_argument(
+          "ML Drift custom operation requires a live builder, its operands, nonempty shader code and an unused result");
+    }
+    auto &builder = context->builder;
+    const auto output =
+        builder.AddTensor(left->tensor->tensor_desc.GetBHWCShape(), DataType::kFloat32);
+    auto operation = std::make_unique<GPUOperation>();
+    operation->AddSrcTensor("left", left->tensor->tensor_desc);
+    operation->AddSrcTensor("right", right->tensor->tensor_desc);
+    operation->AddDstTensor("output", output.tensor_desc);
+    operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    operation->code_.assign(code, code_len);
+    builder.AddGpuOperation({*left->tensor, *right->tensor}, output,
+                            std::move(operation), "onnx_float_binary");
+    return context->save_result(output);
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+  } catch (...) {
+    SetError(error, error_size,
+             "ML Drift custom operation raised an unknown native exception; rebuild the matching plugin and backend");
+  }
+  return nullptr;
+}
+
 ml_drift::TensorHandle LowerBinaryThroughRust(
     ml_drift::GpuModelBuilder &builder, uint32_t op,
     const ml_drift::TensorHandle &left, const ml_drift::TensorHandle &right,
@@ -1881,7 +1894,8 @@ ml_drift::TensorHandle LowerBinaryThroughRust(
   const int32_t right_dims[] = {b.b, b.h, b.w, b.c};
   NxrtDriftLoweringBuilder context{builder, {&left}, {&right}};
   const NxrtDriftLoweringValue *result = nullptr;
-  constexpr NxrtDriftLoweringApi api{LoweringTile, LoweringBinary};
+  constexpr NxrtDriftLoweringApi api{
+      LoweringTile, LoweringElementwise, LoweringAddGpuOperation};
   char error[1024] = {};
   if (lower_binary(&api, &context, op, &context.left, &context.right, left_dims,
                    right_dims, output, &result, error, sizeof(error)) != 0) {
@@ -1899,7 +1913,7 @@ ml_drift::TensorHandle LowerBinaryThroughRust(
 }  // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v4(
+nxrt_drift_compile_typed_region_v5(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
     size_t node_count, const uint32_t *outputs, size_t output_count,

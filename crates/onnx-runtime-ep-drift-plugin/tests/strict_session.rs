@@ -16137,16 +16137,28 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         f32::NEG_INFINITY,
         f32::NAN,
     ];
-    for shape in [vec![], vec![bases.len()]] {
+    for (base_shape, shape) in [
+        (vec![bases.len()], vec![]),
+        (vec![bases.len()], vec![bases.len()]),
+        (vec![1, 1, 2, 2, 2], vec![1, 1, 2, 2, 2]),
+    ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 15);
-        let a = graph.create_named_value("base", DataType::Float32, static_shape([bases.len()]));
+        let a = graph.create_named_value(
+            "base",
+            DataType::Float32,
+            static_shape(base_shape.iter().copied()),
+        );
         let b = graph.create_named_value(
             "exponent",
             DataType::Float32,
             static_shape(shape.iter().copied()),
         );
-        let y = graph.create_named_value("output", DataType::Float32, static_shape([bases.len()]));
+        let y = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            static_shape(base_shape.iter().copied()),
+        );
         graph.add_input(a);
         graph.add_input(b);
         graph.add_output(y);
@@ -16157,9 +16169,10 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         } else {
             vec![2.0, 3.0, -3.0, 0.5, 3.0, -3.0, 3.0, 0.0]
         };
-        let base = Tensor::from_f32(&[bases.len()], &bases)?;
+        let base = Tensor::from_f32(&base_shape, &bases)?;
         let exponent = Tensor::from_f32(&shape, &exponents)?;
         let output = build(graph)?.run(&[("base", &base), ("exponent", &exponent)])?;
+        assert_eq!(output[0].shape, base_shape);
         for (index, actual) in output[0].to_vec_f32().into_iter().enumerate() {
             let expected = bases[index].powf(exponents[index % exponents.len()]);
             anyhow::ensure!(
