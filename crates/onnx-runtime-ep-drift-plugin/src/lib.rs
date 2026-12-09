@@ -180,13 +180,11 @@ struct Backend {
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
     compile_block_fp4_matmul: block_fp4_matmul::Compile,
-    compile_dequantize_packed: packed_codecs::CompileDequantize,
     compile_packing: packed_codecs::CompilePacking,
     compile_grouped_matmul: grouped_matmul::Compile,
     compile_qmoe: qmoe::Compile,
     compile_block_fp8_matmul: block_fp_matmul::Compile,
     compile_matmul_nbits: matmul_nbits::Compile,
-    compile_resident_gather_block_quantized: gather_block_quantized::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
     compile_mrotary_packed: rotary::Compile,
@@ -309,9 +307,6 @@ impl Backend {
                 compile_packing: *library
                     .get(b"nxrt_drift_compile_packing")
                     .map_err(symbol_error)?,
-                compile_dequantize_packed: *library
-                    .get(b"nxrt_drift_compile_dequantize_packed")
-                    .map_err(symbol_error)?,
                 compile_qmoe: *library
                     .get(b"nxrt_drift_compile_qmoe")
                     .map_err(symbol_error)?,
@@ -320,9 +315,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_matmul_nbits: *library
                     .get(b"nxrt_drift_compile_matmul_nbits")
-                    .map_err(symbol_error)?,
-                compile_resident_gather_block_quantized: *library
-                    .get(b"nxrt_drift_compile_resident_gather_block_quantized")
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")

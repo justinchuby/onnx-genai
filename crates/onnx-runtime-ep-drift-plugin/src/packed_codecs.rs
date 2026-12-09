@@ -12,11 +12,9 @@ use onnx_runtime_ir::{
 
 use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
+    region::builder::{Builder, WordFormat},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type CompileDequantize =
-    unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn is_dequantize(node: &Node, opset: u64) -> bool {
     node.is_default_domain() && opset >= 29 && node.op_type == "DequantizePacked"
@@ -117,16 +115,20 @@ impl Kernel for Dequantize {
         let mut error = [0; 1024];
         let mut cache = self.graph.lock().map_err(|_| invalid())?;
         if cache.is_none() {
-            // SAFETY: the native descriptor reads five initialized dimensions.
-            let handle = unsafe {
-                (self.backend.compile_dequantize_packed)(
-                    self.geometry.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            let [count, format, block, bytes, storage] = self.geometry;
+            let mut builder = Builder::new(&self.backend.builder_api)?;
+            let input = builder.word_input([1, 1, 1, (count / block * bytes + 3) / 4])?;
+            let source = [DECODE_START, &decode_program(format), DECODE_END]
+                .concat()
+                .replace("args.block", &block.to_string())
+                .replace("args.bytes", &bytes.to_string());
+            let result = builder.named_shader([(c"src", input)], [1, 1, 1, count], &source)?;
+            let packed = match storage {
+                1 => Some(WordFormat::Float16),
+                2 => Some(WordFormat::BFloat16),
+                _ => None,
             };
-            let handle = NonNull::new(handle)
-                .ok_or_else(|| diagnostic("compile DequantizePacked", &error))?;
+            let handle = builder.finish_flat_float(result, count, packed)?;
             *cache = Some(DeviceGraph {
                 handle,
                 backend: Arc::clone(&self.backend),
@@ -366,3 +368,206 @@ impl Kernel for PackingKernel {
         }
     }
 }
+
+fn packed_byte(position: &str) -> String {
+    let word = format!("(({position}) / 4)");
+    format!(
+        "((ucl::Reinterpret<int, uint>(args.src.Read(0, 0, {word} / 4)[{word} % 4]) >> ucl::Convert<uint>(8 * (({position}) % 4))) & 255u)"
+    )
+}
+
+fn read(code: &mut String, name: &str, offset: &str) {
+    use std::fmt::Write;
+    writeln!(
+        code,
+        "    uint {name} = {};",
+        packed_byte(&format!("base + ({offset})"))
+    )
+    .unwrap();
+}
+
+fn half(code: &mut String, name: &str, offset: i32) {
+    use std::fmt::Write;
+    writeln!(code, "    float {name} = 0.0f;").unwrap();
+    writeln!(
+        code,
+        "    uint {name}_bits = {} | ({} << 8u);",
+        packed_byte(&format!("base + {offset}")),
+        packed_byte(&format!("base + {}", offset + 1)),
+    )
+    .unwrap();
+    code.push_str(
+        &HALF
+            .replace("BITS", &format!("{name}_bits"))
+            .replace("VALUE", name),
+    );
+}
+
+fn decode_program(format: i32) -> String {
+    use std::fmt::Write;
+    let mut code = String::new();
+    match format {
+        2 | 3 | 6..=9 => {
+            let affine = matches!(format, 3 | 7);
+            half(&mut code, "delta", 0);
+            if format >= 8 {
+                read(
+                    &mut code,
+                    "byte",
+                    if format == 8 { "2 + i" } else { "4 + i" },
+                );
+                code.push_str(Q8);
+            } else {
+                let five = format >= 6;
+                let metadata = if affine { 4 } else { 2 };
+                let low = metadata + if five { 4 } else { 0 };
+                read(&mut code, "low", &format!("{low} + i % 16"));
+                code.push_str("    uint q = (low >> ucl::Convert<uint>(4 * (i / 16))) & 15u;\n");
+                if five {
+                    read(&mut code, "high", &format!("{metadata} + i / 8"));
+                    code.push_str("    q |= ((high >> ucl::Convert<uint>(i % 8)) & 1u) << 4u;\n");
+                }
+                if affine {
+                    half(&mut code, "minimum", 2);
+                    code.push_str("    result[lane] = delta * ucl::Convert<float>(q) + minimum;\n");
+                } else {
+                    let zero = if five { 16 } else { 8 };
+                    writeln!(code, "    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>(q) - {zero});").unwrap();
+                }
+            }
+        }
+        10 | 11 => {
+            let offset = if format == 10 { 16 } else { 32 };
+            read(
+                &mut code,
+                "code_byte",
+                &format!("{offset} + (i / 128) * 32 + i % 32"),
+            );
+            code.push_str(
+                "    uint q = (code_byte >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;\n",
+            );
+            if format == 10 {
+                read(&mut code, "scale_byte", "i / 16");
+                half(&mut code, "delta", 80);
+                half(&mut code, "minimum", 82);
+                code.push_str(Q2K);
+            } else {
+                read(&mut code, "high", "i % 32");
+                read(&mut code, "scale_low", "96 + (i / 16) % 8");
+                read(&mut code, "scale_high", "104 + (i / 16) % 4");
+                half(&mut code, "delta", 108);
+                code.push_str(Q3K);
+            }
+        }
+        12 | 13 => {
+            let offset = if format == 12 { 16 } else { 48 };
+            read(
+                &mut code,
+                "code_byte",
+                &format!("{offset} + (i / 64) * 32 + i % 32"),
+            );
+            code.push_str(
+                "    uint q = (code_byte >> ucl::Convert<uint>(4 * ((i / 32) % 2))) & 15u;\n",
+            );
+            if format == 13 {
+                read(&mut code, "high", "16 + i % 32");
+                code.push_str("    q |= ((high >> ucl::Convert<uint>(i / 32)) & 1u) << 4u;\n");
+            }
+            half(&mut code, "delta", 0);
+            half(&mut code, "minimum", 2);
+            read(&mut code, "coeff_byte", "4 + i / 32");
+            read(&mut code, "offset_byte", "8 + i / 32");
+            read(&mut code, "upper_byte", "i / 32");
+            code.push_str(Q45K);
+        }
+        14 => {
+            read(&mut code, "low", "(i / 128) * 64 + i % 64");
+            read(&mut code, "upper", "128 + (i / 128) * 32 + i % 32");
+            read(&mut code, "coeff_byte", "192 + i / 16");
+            half(&mut code, "delta", 208);
+            code.push_str(Q6K);
+        }
+        _ => unreachable!("geometry accepts only supported GGUF codecs"),
+    }
+    code
+}
+
+const DECODE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int i = index % args.block;
+    int base = (index / args.block) * args.bytes;
+"#;
+
+const DECODE_END: &str = r#"
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const HALF: &str = r#"
+  {
+    uint fraction = BITS & 1023u;
+    uint sign = (BITS & 0x8000u) << 16u;
+    uint exponent = (BITS >> 10u) & 31u;
+    uint widened = sign;
+    if (exponent == 31u) {
+      widened = sign | 0x7f800000u | (fraction << 13u);
+    } else if (exponent != 0u) {
+      widened = sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+    } else if (fraction != 0u) {
+      uint power = 113u;
+      while (fraction < 1024u) {
+        fraction <<= 1u;
+        power -= 1u;
+      }
+      widened = sign | (power << 23u) | ((fraction & 1023u) << 13u);
+    }
+    VALUE = ucl::Reinterpret<uint, float>(widened);
+  }
+"#;
+
+const Q8: &str = r#"
+    int q = ucl::Convert<int>(byte ^ 128u) - 128;
+    result[lane] = delta * ucl::Convert<float>(q);
+"#;
+
+const Q2K: &str = r#"
+    float coefficient = delta * ucl::Convert<float>(scale_byte & 15u);
+    float offset = minimum * ucl::Convert<float>(scale_byte >> 4u);
+    result[lane] = coefficient * ucl::Convert<float>(q) - offset;
+"#;
+
+const Q3K: &str = r#"
+    uint low = (scale_low >> ucl::Convert<uint>(4 * (i / 128))) & 15u;
+    uint upper = (scale_high >> ucl::Convert<uint>(2 * (i / 64))) & 3u;
+    int coefficient = ucl::Convert<int>(low | (upper << 4u)) - 32;
+    int digit = ucl::Convert<int>(q) -
+        4 * (1 - ucl::Convert<int>((high >> ucl::Convert<uint>(i / 32)) & 1u));
+    result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
+"#;
+
+const Q45K: &str = r#"
+    uint coefficient = coeff_byte & 63u;
+    uint offset = offset_byte & 63u;
+    if (i >= 128) {
+      coefficient = (offset_byte & 15u) | ((upper_byte >> 6u) << 4u);
+      offset = (offset_byte >> 4u) | ((coeff_byte >> 6u) << 4u);
+    }
+    float scaled = delta * ucl::Convert<float>(coefficient);
+    result[lane] = scaled * ucl::Convert<float>(q) - minimum * ucl::Convert<float>(offset);
+"#;
+
+const Q6K: &str = r#"
+    uint q = (low >> ucl::Convert<uint>(4 * ((i / 64) % 2))) & 15u;
+    uint high = (upper >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;
+    int digit = ucl::Convert<int>(q | (high << 4u)) - 32;
+    int coefficient = ucl::Convert<int>(coeff_byte ^ 128u) - 128;
+    result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
+"#;
