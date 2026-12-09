@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -160,7 +159,11 @@ impl FlatTranspose {
         })
     }
 
-    fn compile_handle(&self, backend: &Backend, width: i32) -> Result<NonNull<c_void>> {
+    fn compile_handle(
+        &self,
+        backend: &Backend,
+        width: i32,
+    ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         use std::fmt::Write;
 
         let invalid =

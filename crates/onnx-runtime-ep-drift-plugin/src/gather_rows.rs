@@ -1,6 +1,6 @@
 //! FP32 row gather for dynamic and immutable embedding tables.
 
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::Result;
 
@@ -12,7 +12,7 @@ pub(super) fn compile(
     columns: i32,
     count: i32,
     constant: Option<&[f32]>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let mut builder = Builder::new(api)?;
     let shape = [1, 1, rows, columns];
     let table = match constant {

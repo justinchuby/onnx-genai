@@ -27,6 +27,15 @@ impl<'a> WordInput<'a> {
         Self { bytes, staging }
     }
 
+    pub(super) fn words(&self) -> &[u32] {
+        if !self.staging.is_empty() {
+            return &self.staging;
+        }
+        // SAFETY: construction stages empty, partial or unaligned input. The
+        // remaining input spans complete aligned words and is borrowed here.
+        unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast(), self.bytes.len() / 4) }
+    }
+
     pub(super) fn as_ptr(&self) -> *const u32 {
         if self.staging.is_empty() {
             self.bytes.as_ptr().cast()

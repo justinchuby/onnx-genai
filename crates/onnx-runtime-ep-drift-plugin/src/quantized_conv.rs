@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr,
     sync::{Arc, Mutex},
 };
@@ -416,7 +415,7 @@ fn compile_graph(
     geometry: &Geometry,
     bias: bool,
     bounds: (i32, i32),
-) -> Result<std::ptr::NonNull<c_void>> {
+) -> Result<std::ptr::NonNull<crate::NxrtDriftExecutable>> {
     use std::fmt::Write;
     let [
         x_rows,

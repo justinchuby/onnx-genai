@@ -622,7 +622,7 @@ impl Kernel for PackedGrouped {
                             pointers.as_ptr(),
                             outputs.as_ptr(),
                             2,
-                            fill_selected_experts,
+                            Some(fill_selected_experts),
                             std::ptr::from_mut(&mut fill).cast(),
                             error.as_mut_ptr(),
                             error.len(),

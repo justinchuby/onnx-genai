@@ -1,7 +1,6 @@
 //! Routed GPU projections over the original group weight bank.
 
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -260,7 +259,7 @@ fn compile(
         bias,
         storage,
     ]: [i32; 8],
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let count = |dims: &[i32]| {
         dims.iter()
             .try_fold(1i32, |n, &d| n.checked_mul(d))

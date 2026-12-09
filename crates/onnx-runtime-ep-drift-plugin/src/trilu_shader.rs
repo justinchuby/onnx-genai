@@ -1,6 +1,6 @@
 //! Bit-preserving triangular masking over Drift's integer word buffers.
 
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::{EpError, Result};
 
@@ -11,7 +11,7 @@ pub(super) fn compile(
     [matrices, rows, columns]: [i32; 3],
     width: usize,
     upper: bool,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let invalid = || {
         EpError::KernelFailed("ML Drift Trilu requires nonempty matrices representable as 1-, 2-, 4-, 8- or 16-byte elements".into())
     };

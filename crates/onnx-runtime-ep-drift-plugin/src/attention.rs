@@ -1,16 +1,11 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::Arc,
-};
+use std::{ffi::c_void, sync::Arc};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+pub(super) mod lowering;
 
 pub(super) struct Attention<'a> {
     inputs: &'a [Vec<usize>],
@@ -196,26 +191,9 @@ impl<'a> Attention<'a> {
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        let mut error = [0; 1024];
-        let mask = self
-            .mask
-            .as_ref()
-            .map_or(std::ptr::null(), |dims| dims.as_ptr());
-        // SAFETY: the geometry and optional mask descriptors remain live for compilation.
-        let handle = unsafe {
-            (backend.compile_attention)(
-                self.geometry.as_ptr(),
-                mask,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let handle = lowering::compile(&backend.builder_api, self.geometry, self.mask)?;
         Ok(Box::new(AttentionKernel {
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile Attention", &error))?,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
             inputs: self.inputs.to_vec(),
             outputs: self.outputs,
             mask: self.mask.is_some(),

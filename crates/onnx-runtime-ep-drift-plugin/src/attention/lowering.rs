@@ -1,0 +1,1117 @@
+//! Shared attention scores, row softmax, value reduction and cache assembly.
+
+use std::ptr::NonNull;
+
+use onnx_runtime_ep_api::{EpError, Result};
+
+use crate::region::builder::{Api, Builder, Value};
+
+const CACHE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int token = ucl::GetGlobalId<0>();
+  int head = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (token >= args.output.Width() || head >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int batch = head / args.heads;
+  args.lengths::type entries = args.lengths.Read(0, 0, batch / 4, 0);
+  int total = entries[batch % 4];
+  int offset = total - args.current.Width();
+  float4 result = args.output::zero_value;
+  if (token >= offset && token < total) {
+    result = args.current.Read(token - offset, head, slice, 0);
+  }
+"#;
+
+const CACHE_PAST: &str = r#"
+  if (token < offset) {
+    result = args.past.Read(token, head, slice, 0);
+  }
+"#;
+
+const CACHE_END: &str = r#"
+  args.output.Write(result, token, head, slice, 0);
+}
+"#;
+
+const SCORE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int qpos = ucl::GetGlobalId<0>();
+  int head = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (qpos >= args.output.Width() || head >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int batch = head / args.query_heads;
+  int key_head = head / args.head_group;
+  int causal_frontier = args.causal_offset;
+  int valid = args.output.Channels();
+"#;
+
+const SCORE_LENGTHS: &str = r#"
+  args.lengths::type entries = args.lengths.Read(0, 0, batch / 4, 0);
+  valid = entries[batch % 4];
+  causal_frontier = valid - args.output.Width();
+"#;
+
+const SCORE_BOUNDS: &str = r#"
+  float negative_infinity = ucl::Reinterpret<int, float>(args.masked_bits);
+  float4 result = args.output::zero_value;
+  for (int lane = 0; lane < 4; ++lane) {
+    int kpos = slice * 4 + lane;
+    if (kpos < args.output.Channels()) {
+      bool blocked = kpos >= valid || (args.causal != 0 && kpos - qpos > causal_frontier);
+"#;
+
+const SCORE_WINDOW: &str = r#"
+      if (!blocked) {
+        blocked = qpos + causal_frontier - kpos >= args.window;
+      }
+"#;
+
+const SCORE_BLOCKED: &str = r#"
+      if (blocked) {
+        result[lane] = ucl::Reinterpret<int, float>(args.blocked_bits);
+      } else {
+"#;
+
+const SCORE_DOT: &str = r#"
+        float score = 0.0f;
+        for (int d = 0; d < args.query.Slices(); ++d) {
+"#;
+
+const SCORE_BF16: &str = r#"
+          float4 q = args.query.Read(qpos, head, d, 0);
+          float4 k = args.key.Read(kpos, key_head, d, 0);
+          for (int feature = 0; feature < min(4, args.query.Channels() - d * 4); ++feature) {
+            uint qb = ucl::Reinterpret<float, uint>(q[feature]);
+            uint kb = ucl::Reinterpret<float, uint>(k[feature]);
+            uint qmag = qb & 0x7fffffffu;
+            uint kmag = kb & 0x7fffffffu;
+            bool q_small = qmag != 0u && qmag < 0x00800000u;
+            bool k_small = kmag != 0u && kmag < 0x00800000u;
+            if (q_small || k_small) {
+              // Two finite subnormal FP32 inputs multiply below the FP32 range.
+              if (!q_small || !k_small) {
+                uint raw = q_small ? qb : kb;
+                float other = q_small ? k[feature] : q[feature];
+                uint fraction = raw & 0x007fffffu;
+                uint exponent = 65u;
+                while ((fraction & 0x00800000u) == 0u) {
+                  fraction <<= 1u;
+                  exponent -= 1u;
+                }
+                float widened = ucl::Reinterpret<uint, float>(
+                    (raw & 0x80000000u) | (exponent << 23u) | (fraction & 0x007fffffu));
+                score += (other * widened) * 5.42101086242752217e-20f;
+              }
+            } else {
+              score += q[feature] * k[feature];
+            }
+          }
+"#;
+
+const SCORE_FP32: &str = r#"
+          float4 q = args.query.Read(qpos, head, d, 0) * args.root_scale;
+          float4 k = args.key.Read(kpos, key_head, d, 0) * args.root_scale;
+          if (d * 4 + 3 < args.query.Channels()) {
+            score += dot(q, k);
+          } else {
+            for (int feature = 0; feature < args.query.Channels() - d * 4; ++feature) {
+              score += q[feature] * k[feature];
+            }
+          }
+"#;
+
+const SCORE_DOT_END: &str = r#"
+        }
+"#;
+
+const SCORE_CAP: &str = r#"
+        score = args.softcap * tanh(score / args.softcap);
+"#;
+
+const MASK_START: &str = r#"
+        int mb = batch;
+        int mh = head % args.query_heads;
+        int mq = qpos;
+        int mk = kpos;
+        if (args.mask_batches == 1) { mb = 0; }
+        if (args.mask_heads == 1) { mh = 0; }
+        if (args.mask.Width() == 1) { mq = 0; }
+        if (args.scalar_mask != 0) { mk = 0; }
+        if (mk >= args.mask.Channels()) {
+"#;
+
+const MASK_END: &str = r#"
+        } else {
+          float4 bias = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+          score += bias[mk % 4];
+        }
+"#;
+
+const SCORE_PADDING: &str = r#"
+        bool keep;
+        if (args.padding_mode <= 2) {
+          int limit = args.output.Channels();
+          int start = 0;
+          int end = 0;
+          int batches = args.output.Height() / args.query_heads;
+          for (int bound = 0; bound < args.padding_mode; ++bound) {
+            int index = (batch + bound * batches) * args.padding_words;
+            int4 words = args.padding.Read(0, 0, index / 4, 0);
+            int lane = index % 4;
+            int low = words[lane];
+            int high = low < 0 ? -1 : 0;
+            if (args.padding_words == 2) {
+              high = words[lane + 1];
+            }
+            int clamped = 0;
+            if (high >= 0) {
+              clamped = high > 0 || low < 0 ? limit : min(low, limit);
+            }
+            if (bound == 0) {
+              end = clamped;
+            } else {
+              start = clamped;
+            }
+          }
+          keep = kpos >= start && kpos < end;
+        } else {
+          int row = args.padding_mode == 3 ? batch : batch * args.output.Width() + qpos;
+          int index = (row * args.output.Channels() + kpos) * args.padding_words;
+          int4 words = args.padding.Read(0, 0, index / 4, 0);
+          int lane = index % 4;
+          int low = words[lane];
+          keep = low > 0;
+          if (args.padding_words == 2) {
+            int high = words[lane + 1];
+            keep = high > 0 || (high == 0 && low != 0);
+          }
+        }
+        if (!keep) score += args.padding_filter;
+"#;
+
+const SCORE_END: &str = r#"
+        result[lane] = score;
+      }
+    }
+  }
+  args.output.Write(result, qpos, head, slice, 0);
+}
+"#;
+
+const SOFTMAX_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      ucl::GetGlobalId<2>() != 0) return;
+  float maximum = 0.0f;
+  bool any = false;
+  bool nonfinite = false;
+  float nan_value = 0.0f;
+"#;
+
+const SOFTMAX_SINK: &str = r#"
+  float sink_score = args.sink.Read(0, 0, y / 4, 0)[y % 4];
+  uint sink_bits = ucl::Reinterpret<float, uint>(sink_score);
+  nonfinite = (sink_bits & 0x7fffffffu) > 0x7f800000u;
+  if (nonfinite) {
+    nan_value = sink_score;
+  } else if (sink_bits != 0xff800000u) {
+    maximum = sink_score;
+    any = true;
+  }
+"#;
+
+const SOFTMAX_MAX: &str = r#"
+  for (int slice = 0; slice < args.scores.Slices(); ++slice) {
+    float4 scores = args.scores.Read(x, y, slice, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      if (slice * 4 + lane < args.scores.Channels()) {
+        float score = scores[lane];
+        uint bits = ucl::Reinterpret<float, uint>(score);
+        if ((bits & 0x7fffffffu) > 0x7f800000u) {
+          nonfinite = true;
+          nan_value = score;
+        } else if (bits != 0xff800000u) {
+          if (!any || score > maximum) { maximum = score; }
+          any = true;
+        }
+      }
+    }
+  }
+  bool maximum_infinite = ucl::Reinterpret<float, uint>(maximum) == 0x7f800000u;
+"#;
+
+const SOFTMAX_EXPORTER: &str = r#"
+  if (maximum_infinite && !nonfinite) {
+    nonfinite = true;
+    nan_value = ucl::Reinterpret<int, float>(args.exporter_nan_bits);
+  }
+"#;
+
+const SOFTMAX_TOTAL: &str = r#"
+  float total = 0.0f;
+  if (any && !nonfinite) {
+"#;
+
+const SOFTMAX_SINK_TOTAL: &str = r#"
+    if (maximum_infinite) {
+      if (sink_score == maximum) total = 1.0f;
+    } else {
+      total = exp(sink_score - maximum);
+    }
+"#;
+
+const SOFTMAX_END: &str = r#"
+    for (int slice = 0; slice < args.scores.Slices(); ++slice) {
+      float4 scores = args.scores.Read(x, y, slice, 0);
+      for (int lane = 0; lane < 4; ++lane) {
+        if (slice * 4 + lane < args.scores.Channels()) {
+          if (maximum_infinite) {
+            if (scores[lane] == maximum) { total += 1.0f; }
+          } else {
+            total += exp(scores[lane] - maximum);
+          }
+        }
+      }
+    }
+  }
+  for (int slice = 0; slice < args.scores.Slices(); ++slice) {
+    float4 result = args.output::zero_value;
+    if (nonfinite) {
+      result = ucl::Init<float4>(nan_value);
+    } else if (total > 0.0f) {
+      float4 scores = args.scores.Read(x, y, slice, 0);
+      for (int lane = 0; lane < 4; ++lane) {
+        if (slice * 4 + lane < args.scores.Channels()) {
+          if (maximum_infinite) {
+            if (scores[lane] == maximum) { result[lane] = 1.0f / total; }
+          } else {
+            result[lane] = exp(scores[lane] - maximum) / total;
+          }
+        }
+      }
+    }
+    args.output.Write(result, x, y, slice, 0);
+  }
+}
+"#;
+
+const VALUES_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int qpos = ucl::GetGlobalId<0>();
+  int head = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (qpos >= args.output.Width() || head >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int value_head = head / args.head_group;
+  float4 sum = args.output::zero_value;
+"#;
+
+const VALUES_PULLBACK: &str = r#"
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 grad = args.probabilities.Read(qpos, head, block, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int token = block * 4 + lane;
+      if (token < args.values.Width()) {
+        float4 scaled = args.values.Read(token, value_head, slice, 0) * args.pullback_root;
+        sum += grad[lane] * scaled;
+      }
+    }
+  }
+  sum *= args.pullback_root;
+"#;
+
+const VALUES_FP32: &str = r#"
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 prob = args.probabilities.Read(qpos, head, block, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int token = block * 4 + lane;
+      if (token < args.values.Width() && prob[lane] != 0.0f) {
+        sum += prob[lane] * args.values.Read(token, value_head, slice, 0);
+      }
+    }
+  }
+"#;
+
+const VALUES_SMALL: &str = r#"
+  // Keep tiny BF16 weighted sums in a normal FP32 range. The storage
+  // codecs preserve these bits, but denormal arithmetic may flush on the GPU.
+  float4 small = args.output::zero_value;
+"#;
+
+const VALUES_BF16: &str = r#"
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 prob = args.probabilities.Read(qpos, head, block, 0);
+    for (int lane = 0; lane < 4; ++lane) {
+      int token = block * 4 + lane;
+      if (token < args.values.Width() && prob[lane] != 0.0f) {
+        float4 value = args.values.Read(token, value_head, slice, 0);
+        uint weight_bits = ucl::Reinterpret<float, uint>(prob[lane]);
+        uint weight_exp = (weight_bits >> 23u) & 255u;
+        for (int feature = 0; feature < 4; ++feature) {
+          uint bits = ucl::Reinterpret<float, uint>(value[feature]);
+          uint exponent = (bits >> 23u) & 255u;
+          if (weight_exp != 0u && weight_exp != 255u && exponent != 255u &&
+              exponent + weight_exp < 160u) {
+            uint magnitude = bits & 0x7fffffffu;
+            if (magnitude != 0u) {
+              uint sign = bits & 0x80000000u;
+              uint fraction = bits & 0x007fffffu;
+              uint widened_exponent = exponent + 64u;
+              if (exponent == 0u) {
+                widened_exponent = 65u;
+                while ((fraction & 0x00800000u) == 0u) {
+                  fraction <<= 1u;
+                  widened_exponent -= 1u;
+                }
+              }
+              float widened = ucl::Reinterpret<uint, float>(
+                  sign | (widened_exponent << 23u) | (fraction & 0x007fffffu));
+              small[feature] += prob[lane] * widened;
+            }
+          } else {
+            sum[feature] += prob[lane] * value[feature];
+          }
+        }
+      }
+    }
+  }
+  for (int feature = 0; feature < 4; ++feature) {
+    uint bits = ucl::Reinterpret<float, uint>(small[feature]);
+    uint sign = bits & 0x80000000u;
+    uint exponent = (bits >> 23u) & 255u;
+    uint fraction = bits & 0x007fffffu;
+    if (exponent > 64u) {
+      uint restored = sign | ((exponent - 64u) << 23u) | fraction;
+      sum[feature] += ucl::Reinterpret<uint, float>(restored);
+    } else if (exponent >= 57u && sum[feature] == 0.0f) {
+      // Encode the BF16 subnormal directly, including ties-to-even.
+      uint shift = 81u - exponent;
+      uint significand = fraction | 0x00800000u;
+      uint midpoint = 1u << (shift - 1u);
+      uint truncated = significand >> shift;
+      uint remainder = significand & ((1u << shift) - 1u);
+      if (remainder > midpoint || (remainder == midpoint && (truncated & 1u) != 0u)) {
+        truncated += 1u;
+      }
+      sum[feature] = ucl::Reinterpret<uint, float>(sign | (truncated << 16u));
+    }
+  }
+"#;
+
+const VALUES_END: &str = r#"
+  args.output.Write(sum, qpos, head, slice, 0);
+}
+"#;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Padding {
+    pub tensor: Value,
+    pub mode: i32,
+    pub words: i32,
+    pub filter: f32,
+}
+
+pub(crate) struct Bias {
+    pub tensor: Value,
+    pub batches: i32,
+    pub heads: i32,
+    pub scalar: bool,
+}
+
+pub(crate) struct ScoreOptions {
+    pub query_heads: i32,
+    pub lengths: Option<Value>,
+    pub mask: Option<Bias>,
+    pub causal: bool,
+    pub causal_offset: i32,
+    pub scale: f32,
+    pub softcap: f32,
+    pub split_scale: bool,
+    pub window: i32,
+    pub padding: Option<Padding>,
+    pub finite_causal_fill: bool,
+    pub bfloat: bool,
+    pub exporter_bias: bool,
+    pub empty_external_bias: bool,
+}
+
+fn literal(value: f32) -> String {
+    format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", value.to_bits())
+}
+
+fn specialize(mut code: String, constants: &[(&str, i32)]) -> String {
+    for &(name, value) in constants {
+        code = code.replace(&format!("args.{name}"), &value.to_string());
+    }
+    code
+}
+
+pub(crate) fn scores(
+    builder: &mut Builder<'_>,
+    query: Value,
+    key: Value,
+    o: ScoreOptions,
+) -> Result<Value> {
+    let [b, h, q, _] = query.shape();
+    let [_, kh, k, _] = key.shape();
+    let mut inputs = vec![(c"query", query), (c"key", key)];
+    let mut code = String::from(SCORE_START);
+    if let Some(lengths) = o.lengths {
+        inputs.push((c"lengths", lengths));
+        code.push_str(SCORE_LENGTHS);
+    }
+    code.push_str(SCORE_BOUNDS);
+    if o.window > 0 {
+        code.push_str(SCORE_WINDOW);
+    }
+    if o.exporter_bias && o.causal {
+        code.push_str("{\n");
+    } else {
+        code.push_str(SCORE_BLOCKED);
+    }
+    code.push_str(SCORE_DOT);
+    code.push_str(if o.bfloat { SCORE_BF16 } else { SCORE_FP32 });
+    code.push_str(SCORE_DOT_END);
+    if !o.split_scale {
+        code.push_str("score *= args.score_scale;\n");
+    }
+    if o.softcap > 0.0 {
+        code.push_str(SCORE_CAP);
+    }
+    if let Some(mask) = o.mask {
+        inputs.push((c"mask", mask.tensor));
+        code.push_str(MASK_START);
+        code.push_str(if o.exporter_bias {
+            ADD_NEGATIVE_INFINITY
+        } else {
+            "score = negative_infinity;\n"
+        });
+        code.push_str(MASK_END);
+        code = specialize(
+            code,
+            &[
+                ("mask_batches", mask.batches),
+                ("mask_heads", mask.heads),
+                ("scalar_mask", i32::from(mask.scalar)),
+            ],
+        );
+    }
+    if o.empty_external_bias {
+        code.push_str(ADD_NEGATIVE_INFINITY);
+    }
+    if o.exporter_bias && o.causal {
+        code.push_str("if (blocked) {\n");
+        code.push_str(ADD_NEGATIVE_INFINITY);
+        code.push_str("} else { score += 0.0f; }\n");
+    }
+    if let Some(padding) = o.padding {
+        inputs.push((c"padding", padding.tensor));
+        code.push_str(SCORE_PADDING);
+        code = specialize(
+            code,
+            &[
+                ("padding_mode", padding.mode),
+                ("padding_words", padding.words),
+            ],
+        )
+        .replace("args.padding_filter", &literal(padding.filter));
+    }
+    code.push_str(SCORE_END);
+    code = specialize(
+        code,
+        &[
+            ("head_group", h / kh),
+            ("query_heads", o.query_heads),
+            ("causal_offset", o.causal_offset),
+            ("causal", i32::from(o.causal)),
+            ("window", o.window),
+        ],
+    )
+    .replace(
+        "ucl::Reinterpret<int, float>(args.masked_bits)",
+        &literal(f32::NEG_INFINITY),
+    )
+    .replace(
+        "ucl::Reinterpret<int, float>(args.blocked_bits)",
+        &literal(if o.finite_causal_fill {
+            -f32::MAX
+        } else {
+            f32::NEG_INFINITY
+        }),
+    )
+    .replace(
+        "args.root_scale",
+        &literal(if o.split_scale { o.scale.sqrt() } else { 1.0 }),
+    )
+    .replace("args.score_scale", &literal(o.scale))
+    .replace("args.softcap", &literal(o.softcap));
+    builder.named_shader(&inputs, [b, h, q, k], &code)
+}
+
+pub(crate) fn softmax(
+    builder: &mut Builder<'_>,
+    scores: Value,
+    sink: Option<Value>,
+    exporter: bool,
+) -> Result<Value> {
+    let mut inputs = vec![(c"scores", scores)];
+    if let Some(sink) = sink {
+        inputs.push((c"sink", sink));
+    }
+    let code = [
+        SOFTMAX_START,
+        if sink.is_some() { SOFTMAX_SINK } else { "" },
+        SOFTMAX_MAX,
+        if exporter { SOFTMAX_EXPORTER } else { "" },
+        SOFTMAX_TOTAL,
+        if sink.is_some() {
+            SOFTMAX_SINK_TOTAL
+        } else {
+            ""
+        },
+        SOFTMAX_END,
+    ]
+    .concat()
+    .replace(
+        "ucl::Reinterpret<int, float>(args.exporter_nan_bits)",
+        &literal(f32::NAN),
+    );
+    let shape @ [_, heads, queries, _] = scores.shape();
+    builder.named_shader_grid(&inputs, shape, Some([queries, heads, 1]), &code)
+}
+
+pub(crate) fn values(
+    builder: &mut Builder<'_>,
+    probabilities: Value,
+    value: Value,
+    bfloat: bool,
+    pullback_root: Option<f32>,
+) -> Result<Value> {
+    let [b, heads, q, _] = probabilities.shape();
+    let [_, kh, _, width] = value.shape();
+    let mut parts = vec![VALUES_START];
+    if pullback_root.is_some() {
+        parts.push(VALUES_PULLBACK);
+    } else if bfloat {
+        parts.extend([VALUES_SMALL, VALUES_BF16]);
+    } else {
+        parts.push(VALUES_FP32);
+    }
+    parts.push(VALUES_END);
+    let code = parts
+        .concat()
+        .replace("args.head_group", &(heads / kh).to_string())
+        .replace("args.pullback_root", &literal(pullback_root.unwrap_or(1.0)));
+    builder.named_shader(
+        [(c"probabilities", probabilities), (c"values", value)],
+        [b, heads, q, width],
+        &code,
+    )
+}
+
+pub(crate) fn cache(
+    builder: &mut Builder<'_>,
+    current: Value,
+    past: Option<Value>,
+    lengths: Value,
+    capacity: i32,
+    heads: i32,
+) -> Result<Value> {
+    let mut inputs = vec![(c"current", current), (c"lengths", lengths)];
+    if let Some(past) = past {
+        inputs.push((c"past", past));
+    }
+    let [_, batch_heads, _, width] = current.shape();
+    let shader = [
+        CACHE_START,
+        if past.is_some() { CACHE_PAST } else { "" },
+        CACHE_END,
+    ]
+    .concat()
+    .replace("args.heads", &heads.to_string());
+    builder.named_shader(inputs, [1, batch_heads, capacity, width], &shader)
+}
+
+pub(crate) fn transpose_sequence(
+    builder: &mut Builder<'_>,
+    value: Value,
+    batch: i32,
+    seq: i32,
+    heads: i32,
+    channels: i32,
+) -> Result<Value> {
+    let split = builder.reshape(value, [batch, seq, heads, channels])?;
+    let transposed = builder.transpose(split, [0, 2, 1, 3], [batch, heads, seq, channels])?;
+    builder.reshape(transposed, [1, batch * heads, seq, channels])
+}
+
+pub(crate) fn copy(builder: &mut Builder<'_>, value: Value) -> Result<Value> {
+    builder.named_shader([(c"src", value)], value.shape(), COPY)
+}
+
+pub(crate) fn compile(
+    api: &Api,
+    d: [i32; 16],
+    mask_shape: Option<[i32; 4]>,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let [
+        batch,
+        qh,
+        kh,
+        queries,
+        keys,
+        past,
+        depth,
+        value_depth,
+        flags,
+        scale,
+        softcap,
+        scalar,
+        capacity,
+        window,
+        _,
+        _,
+    ] = d;
+    let causal = flags & 1 != 0;
+    let present = flags & 2 != 0;
+    let sequence_first = flags & 4 != 0;
+    let external = flags & 8 != 0;
+    let contrib = flags & 16 != 0;
+    let packed = flags & 32 != 0;
+    let mut builder = Builder::new(api)?;
+    let bind = |builder: &mut Builder<'_>, heads, seq, channels| {
+        if sequence_first && seq > 1 && heads > 1 {
+            let input = builder.float_input([batch, seq, heads, channels])?;
+            transpose_sequence(builder, input, batch, seq, heads, channels)
+        } else {
+            builder.float_input([1, batch * heads, seq, channels])
+        }
+    };
+    let (q, mut k, mut v) = if packed {
+        let input =
+            builder.float_input([batch, queries, 1, qh * depth + kh * (depth + value_depth)])?;
+        let mut select = |offset, heads, channels| {
+            let value = builder.slice_value(
+                input,
+                [batch, queries, 1, heads * channels],
+                [0, 0, 0, offset, 1, 1, 1, 1],
+            )?;
+            transpose_sequence(&mut builder, value, batch, queries, heads, channels)
+        };
+        (
+            select(0, qh, depth)?,
+            select(qh * depth, kh, depth)?,
+            select((qh + kh) * depth, kh, value_depth)?,
+        )
+    } else {
+        (
+            bind(&mut builder, qh, queries, depth)?,
+            bind(&mut builder, kh, keys, depth)?,
+            bind(&mut builder, kh, keys, value_depth)?,
+        )
+    };
+    let mask = if let Some([batches, heads, q, k]) = mask_shape {
+        let tensor = builder.float_input([1, batches * heads, q, k])?;
+        Some(Bias {
+            tensor,
+            batches,
+            heads,
+            scalar: scalar != 0,
+        })
+    } else {
+        None
+    };
+    let prior = if past > 0 {
+        Some((
+            builder.float_input([1, batch * kh, past, depth])?,
+            builder.float_input([1, batch * kh, past, value_depth])?,
+        ))
+    } else {
+        None
+    };
+    let lengths = external
+        .then(|| builder.word_input([1, 1, 1, batch]))
+        .transpose()?;
+    if contrib {
+        let lengths = lengths.ok_or_else(|| {
+            EpError::KernelFailed("Drift GroupQueryAttention requires cache lengths".into())
+        })?;
+        k = cache(&mut builder, k, prior.map(|v| v.0), lengths, capacity, kh)?;
+        v = cache(&mut builder, v, prior.map(|v| v.1), lengths, capacity, kh)?;
+    } else if let Some((past_k, past_v)) = prior {
+        k = builder.concat(&[past_k, k], [1, batch * kh, keys + past, depth], 2)?;
+        v = builder.concat(&[past_v, v], [1, batch * kh, keys + past, value_depth], 2)?;
+    }
+    let logits = scores(
+        &mut builder,
+        q,
+        k,
+        ScoreOptions {
+            query_heads: qh,
+            lengths,
+            mask,
+            causal,
+            causal_offset: past,
+            scale: f32::from_bits(scale as u32),
+            softcap: f32::from_bits(softcap as u32),
+            split_scale: !contrib,
+            window,
+            padding: None,
+            finite_causal_fill: false,
+            bfloat: false,
+            exporter_bias: false,
+            empty_external_bias: false,
+        },
+    )?;
+    let probability = softmax(&mut builder, logits, None, false)?;
+    let mut output = values(&mut builder, probability, v, false, None)?;
+    if sequence_first && queries > 1 && qh > 1 {
+        output = builder.reshape(output, [batch, qh, queries, value_depth])?;
+        output = builder.transpose(output, [0, 2, 1, 3], [batch, queries, qh, value_depth])?;
+    }
+    if present {
+        if past == 0 && !contrib {
+            k = copy(&mut builder, k)?;
+            v = copy(&mut builder, v)?;
+        }
+        builder.finish(&[output, k, v])
+    } else {
+        builder.finish(&[output])
+    }
+}
+
+const COPY: &str = r#"
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  args.output.Write(args.src.Read(x, y, s, b), x, y, s, b);
+}
+"#;
+
+pub(crate) fn compile_multi_head(
+    api: &Api,
+    d: [i32; 16],
+    mask_shape: Option<[i32; 4]>,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    use crate::lowering_binary::ElementwiseOperation;
+    let [
+        batch,
+        heads,
+        queries,
+        keys,
+        past,
+        depth,
+        value_depth,
+        requested,
+        flags,
+        scale,
+        padding_mode,
+        padding_words,
+        filter,
+        _,
+        _,
+        _,
+    ] = d;
+    let mut builder = Builder::new(api)?;
+    let pretransposed = flags & 1 != 0;
+    let total = keys + past;
+    let q = builder.float_input([batch, queries, 1, heads * depth])?;
+    let mut k = builder.float_input(if pretransposed {
+        [1, batch * heads, keys, depth]
+    } else {
+        [batch, keys, 1, heads * depth]
+    })?;
+    let mut v = builder.float_input(if pretransposed {
+        [1, batch * heads, keys, value_depth]
+    } else {
+        [batch, keys, 1, heads * value_depth]
+    })?;
+    let bias = if flags & 2 != 0 {
+        let width = i64::from(heads) * (2 * i64::from(depth) + i64::from(value_depth));
+        if width > i64::from(i32::MAX - 3) {
+            return Err(EpError::KernelFailed(
+                "ML Drift MultiHeadAttention projection bias exceeds GPU capacity".into(),
+            ));
+        }
+        Some(builder.float_input([1, 1, 1, width as i32])?)
+    } else {
+        None
+    };
+    let normalize = |builder: &mut Builder<'_>, mut input: Value, seq, channels, offset| {
+        if let Some(bias) = bias {
+            let slice = builder.slice_value(
+                bias,
+                [1, 1, 1, heads * channels],
+                [0, 0, 0, offset, 1, 1, 1, 1],
+            )?;
+            let slice = builder.tile(slice, input.shape())?;
+            input = builder.elementwise(ElementwiseOperation::Add, input, slice, input.shape())?;
+        }
+        transpose_sequence(builder, input, batch, seq, heads, channels)
+    };
+    let q = normalize(&mut builder, q, queries, depth, 0)?;
+    if !pretransposed {
+        k = normalize(&mut builder, k, keys, depth, heads * depth)?;
+        v = normalize(&mut builder, v, keys, value_depth, 2 * heads * depth)?;
+    }
+    let padding = if padding_mode != 0 {
+        let words = match padding_mode {
+            1 => i64::from(batch),
+            2 => 3 * i64::from(batch) + 2,
+            3 => i64::from(batch) * i64::from(total),
+            _ => i64::from(batch) * i64::from(queries) * i64::from(total),
+        } * i64::from(padding_words);
+        if words > i64::from(i32::MAX - 3) {
+            return Err(EpError::KernelFailed(
+                "ML Drift MultiHeadAttention padding mask exceeds GPU capacity".into(),
+            ));
+        }
+        let tensor = builder.word_input([1, 1, 1, words as i32])?;
+        Some(Padding {
+            tensor,
+            mode: padding_mode,
+            words: padding_words,
+            filter: f32::from_bits(filter as u32),
+        })
+    } else {
+        None
+    };
+    let mask = if let Some([batches, heads, queries, keys]) = mask_shape {
+        let tensor = builder.float_input([1, batches * heads, queries, keys])?;
+        Some(Bias {
+            tensor,
+            batches,
+            heads,
+            scalar: false,
+        })
+    } else {
+        None
+    };
+    if past > 0 {
+        let past_k = builder.float_input([1, batch * heads, past, depth])?;
+        let past_v = builder.float_input([1, batch * heads, past, value_depth])?;
+        k = builder.concat(&[past_k, k], [1, batch * heads, total, depth], 2)?;
+        v = builder.concat(&[past_v, v], [1, batch * heads, total, value_depth], 2)?;
+    }
+    let logits = scores(
+        &mut builder,
+        q,
+        k,
+        ScoreOptions {
+            query_heads: heads,
+            lengths: None,
+            mask,
+            causal: flags & 4 != 0 && queries > 1,
+            causal_offset: past,
+            scale: f32::from_bits(scale as u32),
+            softcap: 0.0,
+            split_scale: false,
+            window: -1,
+            padding,
+            finite_causal_fill: true,
+            bfloat: false,
+            exporter_bias: false,
+            empty_external_bias: false,
+        },
+    )?;
+    let probability = softmax(&mut builder, logits, None, false)?;
+    let joined = values(&mut builder, probability, v, false, None)?;
+    let joined = builder.reshape(joined, [batch, heads, queries, value_depth])?;
+    let output = builder.transpose(joined, [0, 2, 1, 3], [batch, queries, heads, value_depth])?;
+    let mut outputs = vec![output];
+    for (flag, tensor) in [(2, k), (4, v)] {
+        if requested & flag != 0 {
+            outputs.push(if past == 0 && pretransposed {
+                copy(&mut builder, tensor)?
+            } else {
+                tensor
+            });
+        }
+    }
+    if requested & 8 != 0 {
+        outputs.push(logits);
+    }
+    builder.finish(&outputs)
+}
+
+pub(crate) fn compile_packed(
+    api: &Api,
+    [
+        tokens,
+        heads,
+        depth,
+        value_depth,
+        batch,
+        padded,
+        flags,
+        scale,
+        storage,
+    ]: [i32; 9],
+    segments: &[i32],
+    mask_shape: Option<[i32; 4]>,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    use crate::lowering_binary::ElementwiseOperation;
+    use crate::region::builder::WordFormat;
+    let mut builder = Builder::new(api)?;
+    let format = match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    };
+    let bind = |builder: &mut Builder<'_>, shape: [i32; 4]| {
+        if format.is_some() {
+            let value = builder.flat_float_input(shape.iter().product(), format)?;
+            builder.reshape(value, shape)
+        } else {
+            builder.float_input(shape)
+        }
+    };
+    let q_width = heads * depth;
+    let v_width = heads * value_depth;
+    let (mut q, mut k, mut v) = if flags & 1 != 0 {
+        let packed = bind(&mut builder, [tokens, heads, 3, depth])?;
+        let mut plane = |index| {
+            let part = builder.slice_value(
+                packed,
+                [tokens, heads, 1, depth],
+                [0, 0, index, 0, 1, 1, 1, 1],
+            )?;
+            builder.reshape(part, [1, 1, tokens, q_width])
+        };
+        (plane(0)?, plane(1)?, plane(2)?)
+    } else {
+        (
+            bind(&mut builder, [1, 1, tokens, q_width])?,
+            bind(&mut builder, [1, 1, tokens, q_width])?,
+            bind(&mut builder, [1, 1, tokens, v_width])?,
+        )
+    };
+    if flags & 2 != 0 {
+        let width = i64::from(q_width) * 2 + i64::from(v_width);
+        if width > i64::from(i32::MAX - 3) {
+            return Err(EpError::KernelFailed(
+                "ML Drift PackedMultiHeadAttention bias exceeds GPU capacity".into(),
+            ));
+        }
+        let bias = bind(&mut builder, [1, 1, 1, width as i32])?;
+        let add = |builder: &mut Builder<'_>, input: Value, offset, width| {
+            let bias =
+                builder.slice_value(bias, [1, 1, 1, width], [0, 0, 0, offset, 1, 1, 1, 1])?;
+            let bias = builder.tile(bias, input.shape())?;
+            builder.elementwise(ElementwiseOperation::Add, input, bias, input.shape())
+        };
+        q = add(&mut builder, q, 0, q_width)?;
+        k = add(&mut builder, k, q_width, q_width)?;
+        v = add(&mut builder, v, 2 * q_width, v_width)?;
+    }
+    let mask = if let Some([batches, mask_heads, _, _]) = mask_shape {
+        Some((
+            bind(&mut builder, [1, batches * mask_heads, padded, padded])?,
+            batches,
+            mask_heads,
+        ))
+    } else {
+        None
+    };
+    let mut parts = Vec::with_capacity(batch as usize);
+    let mut start = 0;
+    for (sequence, &len) in segments.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let split = |builder: &mut Builder<'_>, input, channels| {
+            let rows = if len == tokens {
+                input
+            } else {
+                builder.slice_value(
+                    input,
+                    [1, 1, len, heads * channels],
+                    [0, 0, start, 0, 1, 1, 1, 1],
+                )?
+            };
+            transpose_sequence(builder, rows, 1, len, heads, channels)
+        };
+        let qr = split(&mut builder, q, depth)?;
+        let kr = split(&mut builder, k, depth)?;
+        let vr = split(&mut builder, v, value_depth)?;
+        let bias = if let Some((mask, batches, mask_heads)) = mask {
+            let offset = if batches == 1 {
+                0
+            } else {
+                sequence as i32 * mask_heads
+            };
+            let tensor = builder.slice_value(
+                mask,
+                [1, mask_heads, len, len],
+                [0, offset, 0, 0, 1, 1, 1, 1],
+            )?;
+            Some(Bias {
+                tensor,
+                batches: 1,
+                heads: mask_heads,
+                scalar: false,
+            })
+        } else {
+            None
+        };
+        let logits = scores(
+            &mut builder,
+            qr,
+            kr,
+            ScoreOptions {
+                query_heads: heads,
+                lengths: None,
+                mask: bias,
+                causal: false,
+                causal_offset: 0,
+                scale: f32::from_bits(scale as u32),
+                softcap: 0.0,
+                split_scale: false,
+                window: -1,
+                padding: None,
+                finite_causal_fill: false,
+                bfloat: storage == 2,
+                exporter_bias: false,
+                empty_external_bias: false,
+            },
+        )?;
+        let probability = softmax(&mut builder, logits, None, false)?;
+        let context = values(&mut builder, probability, vr, storage == 2, None)?;
+        let rows = builder.transpose(context, [0, 2, 1, 3], [1, len, heads, value_depth])?;
+        parts.push(builder.reshape(rows, [1, 1, len, v_width])?);
+        start += len;
+    }
+    let output = match parts.as_slice() {
+        [single] => *single,
+        _ => builder.concat(&parts, [1, 1, tokens, v_width], 2)?,
+    };
+    if format.is_some() {
+        let count = tokens * v_width;
+        let flat = builder.reshape(output, [1, 1, 1, count])?;
+        builder.finish_flat_float(flat, count, format)
+    } else {
+        builder.finish(&[output])
+    }
+}
+
+// Preserve IEEE addition when the GPU compiler treats arithmetic with a
+// statically known infinity as undefined under fast math.
+const ADD_NEGATIVE_INFINITY: &str = r#"
+          {
+            uint score_bits = ucl::Reinterpret<float, uint>(score);
+            uint magnitude = score_bits & 0x7fffffffu;
+            if (score_bits == 0x7f800000u || magnitude > 0x7f800000u) {
+              score = ucl::Reinterpret<uint, float>(0x7fc00000u);
+            } else {
+              score = negative_infinity;
+            }
+          }
+"#;

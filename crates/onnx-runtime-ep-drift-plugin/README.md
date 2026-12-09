@@ -2,7 +2,7 @@
 
 ML Drift runs ONNX operators through the nxrt Session plugin bridge. Set
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` to a backend library exposing the ABI in
-[`drift_backend.h`](native/drift_backend.h). Drift compiles claimed nodes into
+[`mldrift.h`](../onnx-runtime-mldrift-sys/include/mldrift.h). Drift compiles claimed nodes into
 GPU graphs and manages device allocations, dispatch, and completion. Sessions
 can use ordinary host bindings or Metal shared bindings for supported dense
 FP32 tensors.

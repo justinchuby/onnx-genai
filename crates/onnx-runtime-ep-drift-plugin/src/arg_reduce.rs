@@ -60,24 +60,20 @@ impl ArgReduction {
         backend: Arc<Backend>,
         input_shape: Vec<usize>,
     ) -> Result<Box<dyn Kernel>> {
-        const ARG_REDUCTION: u32 = 18;
-        let mut error = [0; 1024];
-        // SAFETY: both descriptors have four elements and remain live for compilation.
-        let handle = unsafe {
-            (backend.compile_layout)(
-                ARG_REDUCTION,
-                self.input.as_ptr(),
-                self.parameters.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let mut builder = region::builder::Builder::new(&backend.builder_api)?;
+        let input = builder.float_input(self.input)?;
+        let [axis, minimum, last, _] = self.parameters;
+        let indices = select_axis_index(
+            &mut builder,
+            input,
+            self.input,
+            axis as usize,
+            minimum != 0,
+            last != 0,
+        )?;
+        let handle = builder.finish(&[indices])?;
         Ok(Box::new(ArgKernel {
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile ArgMax or ArgMin", &error))?,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
             input_shape,
             output_shape: self.output_shape,
         }))
@@ -143,4 +139,57 @@ impl Kernel for ArgKernel {
         }
         Ok(())
     }
+}
+
+const SELECT_AXIS_INDEX: &str = r#"
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  args.output::type indices;
+  for (int lane = 0; lane < 4; ++lane) {
+    int c = s * 4 + lane;
+    indices[lane] = 0;
+    if (c < args.output.Channels()) {
+      float4 first = args.src.Read(x, y, s, b);
+      float best = first[lane];
+      for (int i = 1; i < args.length; ++i) {
+        int src_b = args.axis == 0 ? i : b;
+        int src_y = args.axis == 1 ? i : y;
+        int src_x = args.axis == 2 ? i : x;
+        int src_c = args.axis == 3 ? i : c;
+        float4 packed_lanes = args.src.Read(src_x, src_y, src_c / 4, src_b);
+        float candidate = packed_lanes[src_c % 4];
+        bool better = args.minimum != 0 ? candidate < best : candidate > best;
+        if (better || (args.last != 0 && candidate == best)) {
+          best = candidate;
+          indices[lane] = i;
+        }
+      }
+    }
+  }
+  args.output.Write(indices, x, y, s, b);
+}
+"#;
+
+pub(super) fn select_axis_index(
+    builder: &mut region::builder::Builder<'_>,
+    input: region::builder::Value,
+    mut output: [i32; 4],
+    axis: usize,
+    minimum: bool,
+    last: bool,
+) -> Result<region::builder::Value> {
+    let length = output[axis];
+    output[axis] = 1;
+    let source = SELECT_AXIS_INDEX
+        .replace("args.length", &length.to_string())
+        .replace("args.axis", &axis.to_string())
+        .replace("args.minimum", &i32::from(minimum).to_string())
+        .replace("args.last", &i32::from(last).to_string());
+    builder.named_word_shader([(c"src", input)], output, None, &source)
 }

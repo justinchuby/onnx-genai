@@ -1,9 +1,9 @@
 #include "drift_ffi_internal.h"
 
-extern "C" const NxrtDriftApiV2 *nxrt_drift_api_v2() {
+extern "C" const NxrtDriftApiV3 *nxrt_drift_api_v3() {
   using namespace nxrt_drift_ffi;
-  static constexpr NxrtDriftApiV2 api{
-      .backend_name = nxrt_drift_backend_name,
+  static constexpr NxrtDriftApiV3 api{
+      .backend_name = BackendName,
       .open_device = OpenDevice,
       .release_device = ReleaseDevice,
       .device_info = DeviceInfo,
@@ -36,6 +36,12 @@ extern "C" const NxrtDriftApiV2 *nxrt_drift_api_v2() {
       .compile = Compile,
       .release_executable = ReleaseExecutable,
       .execute = Execute,
+      .run_host = RunHost,
+      .run_host_mapped = RunHostMapped,
+      .run_host_filled = RunHostFilled,
+      .allocate_shared_tensor = AllocateSharedTensor,
+      .release_shared_tensor = ReleaseSharedTensor,
+      .shared_tensor_transfers = SharedTensorTransfers,
   };
   return &api;
 }

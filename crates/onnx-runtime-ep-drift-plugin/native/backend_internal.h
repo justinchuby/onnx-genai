@@ -1,7 +1,7 @@
 #ifndef NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 #define NXRT_ML_DRIFT_BACKEND_INTERNAL_H_
 
-#include "drift_backend.h"
+#include "mldrift.h"
 
 #include <cstring>
 #include <memory>

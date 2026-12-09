@@ -1,6 +1,6 @@
 //! Rust lowering for the recurrent linear-attention shader.
 
-use std::{ffi::c_void, ptr::NonNull};
+use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::Result;
 
@@ -23,7 +23,7 @@ pub(super) fn compile(
     input_projections: Option<InputProjections>,
     shared_weights: Option<SharedProjectionWeights>,
     stream: Option<StreamProjection>,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let [
         batch_count,
         sequence,

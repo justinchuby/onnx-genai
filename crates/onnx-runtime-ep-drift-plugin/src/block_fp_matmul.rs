@@ -248,7 +248,7 @@ fn finish(
     n: i32,
     format: WordFormat,
     bias: bool,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let elements = count(rows, n)?;
     if bias {
         let bias = builder.flat_float_input(n, Some(format))?;
@@ -261,7 +261,10 @@ fn finish(
     builder.finish_flat_float(output, elements, Some(format))
 }
 
-fn compile_fp8(api: &Api, [rows, k, n, block, flags]: [i32; 5]) -> Result<NonNull<c_void>> {
+fn compile_fp8(
+    api: &Api,
+    [rows, k, n, block, flags]: [i32; 5],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let x_count = count(rows, k)?;
     let w_count = count(n, k)?;
     let groups = 1 + (k - 1) / block;
@@ -300,7 +303,7 @@ fn compile_fp8(api: &Api, [rows, k, n, block, flags]: [i32; 5]) -> Result<NonNul
 pub(super) fn compile_fp4(
     api: &Api,
     [rows, k, n, block, flags]: [i32; 5],
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let format = format(flags);
     let mut builder = Builder::new(api)?;
     let output = if k == 0 {

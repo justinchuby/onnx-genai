@@ -147,7 +147,57 @@ pub type NxrtDriftFillWeightsV1 = ::std::option::Option<
 >;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct NxrtDriftApiV2 {
+pub struct NxrtDriftSharedTensor {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct NxrtDriftInputMapping {
+    pub input_index: usize,
+    pub base: *const ::std::os::raw::c_void,
+    pub bytes: usize,
+}
+pub type NxrtDriftFillInput = ::std::option::Option<
+    unsafe extern "C" fn(
+        context: *mut ::std::os::raw::c_void,
+        data: *mut ::std::os::raw::c_void,
+        bytes: usize,
+    ) -> ::std::os::raw::c_int,
+>;
+pub type NxrtDriftRunHost = ::std::option::Option<
+    unsafe extern "C" fn(
+        graph: *mut NxrtDriftExecutable,
+        inputs: *const *const ::std::os::raw::c_void,
+        outputs: *const *mut ::std::os::raw::c_void,
+        error: *mut ::std::os::raw::c_char,
+        error_size: usize,
+    ) -> ::std::os::raw::c_int,
+>;
+pub type NxrtDriftRunHostMapped = ::std::option::Option<
+    unsafe extern "C" fn(
+        graph: *mut NxrtDriftExecutable,
+        inputs: *const *const ::std::os::raw::c_void,
+        outputs: *const *mut ::std::os::raw::c_void,
+        mapping: *const NxrtDriftInputMapping,
+        error: *mut ::std::os::raw::c_char,
+        error_size: usize,
+    ) -> ::std::os::raw::c_int,
+>;
+pub type NxrtDriftRunHostFilled = ::std::option::Option<
+    unsafe extern "C" fn(
+        graph: *mut NxrtDriftExecutable,
+        inputs: *const *const ::std::os::raw::c_void,
+        outputs: *const *mut ::std::os::raw::c_void,
+        input_index: usize,
+        fill: NxrtDriftFillInput,
+        context: *mut ::std::os::raw::c_void,
+        error: *mut ::std::os::raw::c_char,
+        error_size: usize,
+    ) -> ::std::os::raw::c_int,
+>;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct NxrtDriftApiV3 {
     pub backend_name:
         ::std::option::Option<unsafe extern "C" fn() -> *const ::std::os::raw::c_char>,
     pub open_device: ::std::option::Option<
@@ -403,7 +453,27 @@ pub struct NxrtDriftApiV2 {
             arg3: NxrtDriftError,
         ) -> NxrtDriftStatus,
     >,
+    pub run_host: NxrtDriftRunHost,
+    pub run_host_mapped: NxrtDriftRunHostMapped,
+    pub run_host_filled: NxrtDriftRunHostFilled,
+    pub allocate_shared_tensor: ::std::option::Option<
+        unsafe extern "C" fn(
+            bytes: usize,
+            data: *mut *mut ::std::os::raw::c_void,
+            error: *mut ::std::os::raw::c_char,
+            error_size: usize,
+        ) -> *mut NxrtDriftSharedTensor,
+    >,
+    pub release_shared_tensor:
+        ::std::option::Option<unsafe extern "C" fn(tensor: *mut NxrtDriftSharedTensor)>,
+    pub shared_tensor_transfers: ::std::option::Option<
+        unsafe extern "C" fn(
+            tensor: *const NxrtDriftSharedTensor,
+            device_reads: *mut u64,
+            device_writes: *mut u64,
+        ),
+    >,
 }
 unsafe extern "C" {
-    pub fn nxrt_drift_api_v2() -> *const NxrtDriftApiV2;
+    pub fn nxrt_drift_api_v3() -> *const NxrtDriftApiV3;
 }

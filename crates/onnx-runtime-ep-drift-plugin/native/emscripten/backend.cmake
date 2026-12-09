@@ -25,28 +25,10 @@ target_link_libraries(nxrt_drift_browser_backend PRIVATE
 )
 set_target_properties(nxrt_drift_browser_backend PROPERTIES SUFFIX ".wasm")
 
-# Emscripten keeps only named exports in SIDE_MODULE=2. Derive the browser ABI
-# exports from the native header, excluding Metal shared tensor functions.
-set(nxrt_drift_header "${nxrt_drift_native}/drift_backend.h")
-set(nxrt_drift_primitive_header "${nxrt_drift_sys_include}/mldrift.h")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${nxrt_drift_header}" "${nxrt_drift_primitive_header}")
-file(READ "${nxrt_drift_header}" nxrt_drift_declarations)
-file(READ "${nxrt_drift_primitive_header}" nxrt_drift_primitive_declarations)
-string(REGEX MATCHALL "nxrt_drift_(api_v[0-9]+|backend_name|compile[a-z_0-9]*|run|release)\\("
-  nxrt_drift_exports "${nxrt_drift_declarations}${nxrt_drift_primitive_declarations}")
-set(nxrt_drift_quoted_exports "")
-foreach(nxrt_drift_symbol IN LISTS nxrt_drift_exports)
-  string(REGEX REPLACE "\\($" "" nxrt_drift_symbol "${nxrt_drift_symbol}")
-  list(APPEND nxrt_drift_quoted_exports "\"_${nxrt_drift_symbol}\"")
-endforeach()
-list(REMOVE_DUPLICATES nxrt_drift_quoted_exports)
-list(JOIN nxrt_drift_quoted_exports "," nxrt_drift_exports_json)
-set(nxrt_drift_exports_file "${CMAKE_CURRENT_BINARY_DIR}/nxrt_drift_browser_exports.json")
-file(WRITE "${nxrt_drift_exports_file}" "[${nxrt_drift_exports_json}]\n")
+# Emscripten SIDE_MODULE=2 retains the versioned query and its reachable table.
 target_link_options(nxrt_drift_browser_backend PRIVATE
   --no-entry -sSIDE_MODULE=2
-  "-sEXPORTED_FUNCTIONS=@${nxrt_drift_exports_file}"
+  "-sEXPORTED_FUNCTIONS=['_nxrt_drift_api_v3']"
 )
 
 if(NXRT_DRIFT_BROWSER_JSPI)

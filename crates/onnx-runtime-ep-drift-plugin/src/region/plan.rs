@@ -1,13 +1,12 @@
 //! Verify and optimize the region program before sending it to the Drift builder.
 
-use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::{
     Backend, COMPARE_SELECT_CODE, CONCAT, MATMUL, RMS, RegionInput, RegionNode, SMALL_ATTENTION,
-    SUB_CODE, diagnostic, rewrites,
+    SUB_CODE, rewrites,
 };
 use super::{FP32_REGION_INPUT, I64_CAST_REGION_INPUT};
 
@@ -204,7 +203,7 @@ pub(super) unsafe fn compile(
     instructions: &[RegionNode],
     results: &[u32],
     action: &str,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let constants: Vec<_> = constant_data
         .iter()
         .map(|ptr| NonNull::new(ptr.cast_mut()))
@@ -223,41 +222,23 @@ pub(super) unsafe fn compile(
         })
         .collect();
     plan.optimize(inputs, &constants, &scalar_constants, results);
-    if let Some(commands) =
-        super::builder::Commands::resolve(inputs, &plan.instructions, &plan.values)
-    {
-        // SAFETY: this forwards the validated constant extent contract above.
-        return unsafe {
-            commands.compile(
-                &backend.builder_api,
-                inputs,
-                &constants,
-                &plan.instructions,
-                &plan.values,
-                results,
-            )
-        };
-    }
-
-    let mut error = [0; 1024];
-    // SAFETY: plan validation establishes descriptor and array extents. All
-    // pointers and the lowering callback remain live until compilation returns.
-    let handle = unsafe {
-        (backend.compile_region)(
-            inputs.as_ptr(),
-            inputs.len(),
-            constant_data.as_ptr(),
-            plan.instructions.as_ptr(),
-            plan.instructions.len(),
-            plan.values.as_ptr().cast(),
-            results.as_ptr(),
-            results.len(),
-            super::super::lowering_binary::lower_region_binary,
-            error.as_mut_ptr(),
-            error.len(),
+    let commands = super::builder::Commands::resolve(inputs, &plan.instructions, &plan.values)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{action}: live region instruction has no primitive lowering"
+            ))
+        })?;
+    // SAFETY: this forwards the validated constant extent contract above.
+    unsafe {
+        commands.compile(
+            &backend.builder_api,
+            inputs,
+            &constants,
+            &plan.instructions,
+            &plan.values,
+            results,
         )
-    };
-    NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))
+    }
 }
 
 #[cfg(test)]

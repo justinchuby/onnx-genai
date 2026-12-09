@@ -1,7 +1,7 @@
 //! Layer, instance, group and RMS normalization on the GPU.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -13,15 +13,13 @@ use onnx_runtime_ir::{
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    lowering_binary::ElementwiseOperation as Binary,
+    region::builder::{Api, Builder, ReductionPrimitive, UnaryPrimitive, Value, WordFormat},
     word_buffer::{WordInput, with_word_output},
 };
 
-pub(super) type Compile =
-    unsafe extern "C" fn(*const Descriptor, *mut c_char, usize) -> *mut c_void;
-
 #[derive(PartialEq, Eq)]
-#[repr(C)]
-pub(super) struct Descriptor {
+struct Descriptor {
     input: [i32; 4],
     scale: [i32; 4],
     bias: [i32; 4],
@@ -618,27 +616,12 @@ impl Kernel for Normalization {
         let graph = match cache.as_ref() {
             Some((key, graph)) if *key == descriptor => graph,
             _ => {
-                // SAFETY: descriptor and diagnostic writes are live for native compilation.
-                let handle = unsafe {
-                    let compile = match self.spec.kind {
-                        Kind::Layer => self.backend.compile_layer_normalization,
-                        Kind::Instance => self.backend.compile_instance_normalization,
-                        Kind::Rms {
-                            simplified: false, ..
-                        } => self.backend.compile_rms_normalization,
-                        Kind::Rms {
-                            simplified: true, ..
-                        } => self.backend.compile_simplified_rms_normalization,
-                        Kind::Group { .. } => self.backend.compile_group_normalization,
-                    };
-                    compile(&descriptor, error.as_mut_ptr(), error.len())
-                };
+                let handle = compile(&self.backend.builder_api, &self.spec.kind, &descriptor)?;
                 &cache
                     .insert((
                         descriptor,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic(self.spec.op(), &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -674,4 +657,157 @@ impl Kernel for Normalization {
             })
         }
     }
+}
+
+fn format(storage: i32) -> Option<WordFormat> {
+    match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    }
+}
+
+fn round(builder: &mut Builder<'_>, value: Value, storage: i32) -> Result<Value> {
+    let Some(format) = format(storage) else {
+        return Ok(value);
+    };
+    let shape = value.shape();
+    let count = shape.iter().product();
+    let value = builder.reshape(value, [1, 1, 1, count])?;
+    let packed = builder.cast_float16_words(value, count, format, false)?;
+    let value = builder.cast_float16_words(packed, count, format, true)?;
+    builder.reshape(value, shape)
+}
+
+fn broadcast(builder: &mut Builder<'_>, op: Binary, left: Value, right: Value) -> Result<Value> {
+    let right = builder.tile(right, left.shape())?;
+    builder.elementwise(op, left, right, left.shape())
+}
+
+fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let mut builder = Builder::new(api)?;
+    let group = matches!(kind, Kind::Group { .. });
+    let instance = matches!(kind, Kind::Instance);
+    let layer = matches!(kind, Kind::Layer);
+    let rms = matches!(kind, Kind::Rms { .. });
+    let simplified = matches!(
+        kind,
+        Kind::Rms {
+            simplified: true,
+            ..
+        }
+    );
+    let count = g.rows * g.columns;
+    let x = builder.flat_float_input(count, format(g.storage))?;
+    let x = builder.reshape(x, [1, 1, g.rows, g.columns])?;
+    let compute = if (group || rms) && g.stash != g.storage {
+        round(&mut builder, x, g.stash)?
+    } else {
+        x
+    };
+    let scale = builder.flat_float_input(g.scale.iter().product(), format(g.scale_storage))?;
+    let scale = builder.reshape(scale, g.scale)?;
+    let reduce_mean = |builder: &mut Builder<'_>, value| {
+        let reduced = builder.reduce(value, ReductionPrimitive::Mean, 8)?;
+        round(builder, reduced, g.stash)
+    };
+    let mean = if rms {
+        None
+    } else {
+        Some(reduce_mean(&mut builder, compute)?)
+    };
+    let mut centered = if let Some(mean) = mean {
+        let value = broadcast(&mut builder, Binary::Sub, compute, mean)?;
+        round(&mut builder, value, g.stash)?
+    } else {
+        compute
+    };
+    if instance {
+        let residual = reduce_mean(&mut builder, centered)?;
+        centered = broadcast(&mut builder, Binary::Sub, centered, residual)?;
+    }
+    let square_input = if group { compute } else { centered };
+    let squares = builder.elementwise(
+        Binary::Mul,
+        square_input,
+        square_input,
+        square_input.shape(),
+    )?;
+    let squares = round(&mut builder, squares, g.stash)?;
+    let mut variance = reduce_mean(&mut builder, squares)?;
+    if group {
+        // GroupNormalization defines variance as E[X²] - E[X]².
+        let mean = mean.ok_or_else(|| failure("missing group mean"))?;
+        let mean_square = builder.elementwise(Binary::Mul, mean, mean, mean.shape())?;
+        let mean_square = round(&mut builder, mean_square, g.stash)?;
+        let value = builder.elementwise(Binary::Sub, variance, mean_square, variance.shape())?;
+        variance = round(&mut builder, value, g.stash)?;
+    }
+    let epsilon = builder.float_constant([1; 4], &[f32::from_bits(g.epsilon_bits)])?;
+    let epsilon = round(&mut builder, epsilon, g.stash)?;
+    let stable = broadcast(&mut builder, Binary::Add, variance, epsilon)?;
+    let stable = round(&mut builder, stable, g.stash)?;
+    let stddev = builder.unary(stable, UnaryPrimitive::Sqrt)?;
+    let stddev = round(&mut builder, stddev, g.stash)?;
+    let inverse = if layer || g.flags & 4 != 0 {
+        let numerator = builder.float_constant([1; 4], &[1.0])?;
+        let numerator = builder.tile(numerator, stddev.shape())?;
+        Some(builder.elementwise(Binary::Div, numerator, stddev, stddev.shape())?)
+    } else {
+        None
+    };
+    let normalized = if layer {
+        broadcast(
+            &mut builder,
+            Binary::Mul,
+            centered,
+            inverse.ok_or_else(|| failure("missing inverse standard deviation"))?,
+        )?
+    } else {
+        let divided = broadcast(&mut builder, Binary::Div, centered, stddev)?;
+        round(&mut builder, divided, g.stash)?
+    };
+    let round_affine = |builder: &mut Builder<'_>, value| {
+        if instance || simplified {
+            Ok(value)
+        } else {
+            round(builder, value, g.scale_storage)
+        }
+    };
+    let normalized = builder.reshape(normalized, g.input)?;
+    let normalized = round_affine(&mut builder, normalized)?;
+    let mut y = broadcast(&mut builder, Binary::Mul, normalized, scale)?;
+    if g.flags & 1 != 0 {
+        let bias = builder.flat_float_input(g.bias.iter().product(), format(g.storage))?;
+        let bias = builder.reshape(bias, g.bias)?;
+        let scaled = round_affine(&mut builder, y)?;
+        y = broadcast(&mut builder, Binary::Add, scaled, bias)?;
+    }
+    let flat = |builder: &mut Builder<'_>, value, len, storage| {
+        let value = builder.reshape(value, [1, 1, 1, len])?;
+        if let Some(format) = format(storage) {
+            builder.cast_float16_words(value, len, format, false)
+        } else {
+            Ok(value)
+        }
+    };
+    let y = flat(
+        &mut builder,
+        y,
+        count,
+        if simplified {
+            g.storage
+        } else {
+            g.scale_storage
+        },
+    )?;
+    let mut outputs = vec![y];
+    for (flag, value) in [(2, mean), (4, inverse)] {
+        if g.flags & flag != 0 {
+            let value =
+                value.ok_or_else(|| failure("missing requested normalization statistic"))?;
+            outputs.push(flat(&mut builder, value, g.rows, g.stat_storage)?);
+        }
+    }
+    builder.finish(&outputs)
 }

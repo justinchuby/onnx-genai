@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -308,20 +307,12 @@ impl Kernel for GroupQueryKernel {
         {
             let mut geometry = self.geometry;
             geometry[12] = capacity as i32;
-            // SAFETY: the descriptor is live and this operator does not accept an additive mask.
-            let handle = unsafe {
-                (self.backend.compile_attention)(
-                    geometry.as_ptr(),
-                    std::ptr::null(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
+            let handle =
+                super::attention::lowering::compile(&self.backend.builder_api, geometry, None)?;
             *compiled = Some((
                 capacity,
                 DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile GroupQueryAttention", &error))?,
+                    handle,
                     backend: Arc::clone(&self.backend),
                 },
             ));

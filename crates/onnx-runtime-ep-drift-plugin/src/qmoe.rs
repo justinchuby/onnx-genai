@@ -1,6 +1,6 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::{self, NonNull},
+    ffi::c_void,
+    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -12,18 +12,12 @@ use onnx_runtime_ir::{
 
 use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
 
 const BANK_SLOTS: [usize; 4] = [2, 3, 5, 6];
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const f32,
-    *const *const c_void,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "QMoE" && opset == 1
@@ -310,7 +304,7 @@ impl Kernel for QMoe {
         let mut geometry = spec.geometry;
         geometry[12] = storage as i32;
         let cache = &mut graphs[storage];
-        let compile = !cache.as_ref().is_some_and(|(key, _)| *key == geometry);
+        let needs_compile = !cache.as_ref().is_some_and(|(key, _)| *key == geometry);
         let is_constant = |slot| {
             BANK_SLOTS
                 .iter()
@@ -319,7 +313,7 @@ impl Kernel for QMoe {
         };
         let buffers: [Option<WordInput<'_>>; 8] = std::array::from_fn(|slot| {
             let view = inputs.get(slot)?;
-            if view.is_absent() || (!compile && is_constant(slot)) {
+            if view.is_absent() || (!needs_compile && is_constant(slot)) {
                 return None;
             }
             // SAFETY: the checked binding is nonempty and contiguous host data.
@@ -327,28 +321,15 @@ impl Kernel for QMoe {
                 unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
             Some(WordInput::new(bytes))
         });
-        if compile {
-            let immutable_banks = std::array::from_fn::<_, 4, _>(|index| {
+        if needs_compile {
+            let banks = std::array::from_fn(|index| {
                 if self.constants[index] {
-                    buffers[BANK_SLOTS[index]]
-                        .as_ref()
-                        .map_or(ptr::null(), |data| data.as_ptr().cast())
+                    buffers[BANK_SLOTS[index]].as_ref().map(WordInput::words)
                 } else {
-                    ptr::null()
+                    None
                 }
             });
-            // SAFETY: the descriptor and optional bank buffers match the native
-            // compiler protocol. Compilation copies bank data before returning.
-            let handle = unsafe {
-                (self.backend.compile_qmoe)(
-                    geometry.as_ptr(),
-                    spec.activation.as_ptr(),
-                    immutable_banks.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            let handle = NonNull::new(handle).ok_or_else(|| diagnostic("compile QMoE", &error))?;
+            let handle = compile(&self.backend.builder_api, geometry, spec.activation, banks)?;
             super::region::record_resident_initializers(
                 self.constants.iter().filter(|&&value| value).count(),
             );
@@ -385,4 +366,364 @@ impl Kernel for QMoe {
             })
         }
     }
+}
+
+const ROUTE: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.width) return;
+  int row = ucl::GetGlobalId<1>() * args.width + x;
+  if (row >= args.rows) return;
+  int base = row * args.experts;
+  float max_score = ucl::Reinterpret<uint, float>(0xff800000u);
+  for (int expert = 0; expert < args.experts; ++expert) {
+    int at = base + expert;
+    max_score = max(max_score, args.router.Read(0, 0, at / 4)[at % 4]);
+  }
+  float all_sum = 0.0f;
+  if (args.normalize == 0) {
+    for (int expert = 0; expert < args.experts; ++expert) {
+      int at = base + expert;
+      all_sum += exp(args.router.Read(0, 0, at / 4)[at % 4] - max_score);
+    }
+  }
+  uint previous_key = 0u;
+  int previous_expert = -1;
+  for (int slot = 0; slot < args.count; ++slot) {
+    uint best = 0u;
+    int selected = -1;
+    float selected_score = 0.0f;
+    for (int expert = 0; expert < args.experts; ++expert) {
+      int at = base + expert;
+      float score = args.router.Read(0, 0, at / 4)[at % 4];
+      uint key = ucl::Reinterpret<float, uint>(score);
+      if ((key & 0x7fffffffu) == 0u) {
+        key = 0u;
+      }
+      if ((key & 0x80000000u) != 0u) {
+        key = ~key;
+      } else {
+        key = key | 0x80000000u;
+      }
+      bool eligible = slot == 0 || key < previous_key ||
+                      (key == previous_key && expert > previous_expert);
+      if (eligible && (selected < 0 || key > best)) {
+        best = key;
+        selected = expert;
+        selected_score = score;
+      }
+    }
+    float numerator = exp(selected_score - max_score);
+    int4 route = ucl::Init<int4>(0);
+    route.x = selected;
+    route.y = ucl::Reinterpret<float, int>(numerator);
+    route.z = ucl::Reinterpret<float, int>(all_sum);
+    args.output.Write(route, 0, 0, row * args.count + slot);
+    previous_key = best;
+    previous_expert = selected;
+  }
+}
+"#;
+
+const DOT: &str = r#"
+      int byte_index = weight_row * args.pitch + feature / args.pack;
+      int word_index = byte_index / 4;
+      uint word = ucl::Reinterpret<int, uint>(args.weight.Read(0, 0, word_index / 4)[word_index % 4]);
+      int shift = (byte_index % 4) * 8 + (feature % args.pack) * args.bits;
+      int q = ucl::Convert<int>((word >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+      int scale_index = weight_row * args.groups + feature / args.block;
+      float scale = args.scales.Read(0, 0, scale_index / 4)[scale_index % 4];
+      int index = source_base + feature;
+      float source = args.source.Read(0, 0, index / 4)[index % 4];
+      sum += source * (ucl::Convert<float>(q - args.midpoint) * scale);
+"#;
+
+const BIAS: &str = r#"
+    sum += args.bias.Read(0, 0, weight_row / 4)[weight_row % 4];
+"#;
+
+const FIRST: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int at = slice * 4 + lane;
+    if (at >= args.output.Channels()) continue;
+    int route_index = at / args.inter;
+    int column = at % args.inter;
+    int expert = args.routes.Read(0, 0, route_index).x;
+    int source_base = (route_index / args.count) * args.hidden;
+    float gate = 0.0f;
+    float linear = 0.0f;
+    int projections = 1;
+    if (args.fusion != 0) {
+      projections = 2;
+    }
+    for (int branch = 0; branch < projections; ++branch) {
+      int weight_row = expert * args.fc1 + column;
+      if (args.fusion == 1) {
+        weight_row = expert * args.fc1 + 2 * column + branch;
+      } else if (args.fusion == 2) {
+        weight_row += branch * args.inter;
+      }
+      float sum = 0.0f;
+      for (int feature = 0; feature < args.hidden; ++feature) {
+"#;
+
+const FIRST_END: &str = r#"
+      if (branch == 0) {
+        gate = sum;
+      } else {
+        linear = sum;
+      }
+    }
+    if (args.function == 0) {
+      gate = max(0.0f, gate);
+    } else if (args.function == 1) {
+      gate = 0.5f * gate * (1.0f + tanh(0.7978845608f * (gate + 0.044715f * gate * gate * gate)));
+    } else if (args.function == 2) {
+      gate = gate / (1.0f + exp(-gate));
+    } else if (args.function == 3) {
+      gate = min(gate, args.limit);
+      linear = clamp(linear, -args.limit, args.limit);
+      gate = gate / (1.0f + exp(-args.alpha * gate)) * (linear + args.beta);
+    }
+    result[lane] = gate;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const SECOND: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int at = slice * 4 + lane;
+    if (at >= args.output.Channels()) continue;
+    int row = at / args.hidden;
+    int column = at % args.hidden;
+    float mixture = 0.0f;
+    float denominator = 0.0f;
+    if (args.normalize == 0) {
+      denominator = ucl::Reinterpret<int, float>(args.routes.Read(0, 0, row * args.count).z);
+    } else {
+      for (int slot = 0; slot < args.count; ++slot) {
+        denominator += ucl::Reinterpret<int, float>(args.routes.Read(0, 0, row * args.count + slot).y);
+      }
+    }
+    for (int slot = 0; slot < args.count; ++slot) {
+      int route_index = row * args.count + slot;
+      int4 routing = args.routes.Read(0, 0, route_index);
+      float weight = ucl::Reinterpret<int, float>(routing.y) / denominator;
+      int source_base = route_index * args.inter;
+      int weight_row = routing.x * args.hidden + column;
+      float sum = 0.0f;
+      for (int feature = 0; feature < args.inter; ++feature) {
+"#;
+
+const SECOND_END: &str = r#"
+      mixture += weight * sum;
+    }
+    result[lane] = mixture;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+fn flat(elements: i32) -> [i32; 4] {
+    [1, 1, 1, elements]
+}
+
+fn word_bank(builder: &mut Builder<'_>, count: i32, bank: Option<&[u32]>) -> Result<Value> {
+    if let Some(bank) = bank {
+        // SAFETY: u32 and i32 have the same layout and every bit pattern is valid.
+        let words = unsafe { std::slice::from_raw_parts(bank.as_ptr().cast(), bank.len()) };
+        builder.word_constant(flat(count), words)
+    } else {
+        builder.word_input(flat(count))
+    }
+}
+
+fn float_bank(
+    builder: &mut Builder<'_>,
+    count: i32,
+    format: Option<WordFormat>,
+    bank: Option<&[u32]>,
+) -> Result<Value> {
+    if let Some(format) = format {
+        let bank = word_bank(builder, (count + 1) / 2, bank)?;
+        builder.cast_float16_words(bank, count, format, true)
+    } else if let Some(bank) = bank {
+        // SAFETY: u32 and f32 have the same layout and every bit pattern is valid.
+        let values = unsafe { std::slice::from_raw_parts(bank.as_ptr().cast(), bank.len()) };
+        builder.float_constant(flat(count), values)
+    } else {
+        builder.float_input(flat(count))
+    }
+}
+
+fn compile(
+    api: &Api,
+    [
+        rows,
+        hidden,
+        fc1,
+        inter,
+        experts,
+        k,
+        bits,
+        block,
+        normalize,
+        function,
+        fusion,
+        biases,
+        storage,
+    ]: [i32; 13],
+    [alpha, beta, limit]: [f32; 3],
+    [w1, s1, w2, s2]: [Option<&[u32]>; 4],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let format = match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    };
+    let mut builder = Builder::new(api)?;
+    let pack = 8 / bits;
+    let pitch = |count| (count - 1) / pack + 1;
+    let group = |count| if block == 0 { count } else { block };
+    let count = rows * hidden;
+    let values = builder.flat_float_input(count, format)?;
+    let router = builder.flat_float_input(rows * experts, format)?;
+    let w1 = word_bank(
+        &mut builder,
+        (experts * fc1 * pitch(hidden) - 1) / 4 + 1,
+        w1,
+    )?;
+    let s1 = float_bank(
+        &mut builder,
+        experts * fc1 * (hidden / group(hidden)),
+        format,
+        s1,
+    )?;
+    let b1 = if biases & 1 != 0 {
+        Some(builder.flat_float_input(experts * fc1, format)?)
+    } else {
+        None
+    };
+    let w2 = word_bank(
+        &mut builder,
+        (experts * hidden * pitch(inter) - 1) / 4 + 1,
+        w2,
+    )?;
+    let s2 = float_bank(
+        &mut builder,
+        experts * hidden * (inter / group(inter)),
+        format,
+        s2,
+    )?;
+    let b2 = if biases & 2 != 0 {
+        Some(builder.flat_float_input(experts * hidden, format)?)
+    } else {
+        None
+    };
+
+    let route_width = rows.min(1024);
+    let route_source = specialize(
+        ROUTE.to_owned(),
+        &[
+            ("width", route_width),
+            ("rows", rows),
+            ("experts", experts),
+            ("count", k),
+            ("normalize", normalize),
+        ],
+    );
+    let routes = builder.named_word_shader(
+        [(c"router", router)],
+        flat(rows * k * 4),
+        Some([route_width, (rows - 1) / route_width + 1, 1]),
+        &route_source,
+    )?;
+    let project = |builder: &mut Builder<'_>,
+                   source,
+                   weight,
+                   scales,
+                   bias,
+                   features,
+                   elements,
+                   start,
+                   end| {
+        let grid = word_grid(elements as usize);
+        let mut inputs = vec![
+            (c"source", source),
+            (c"routes", routes),
+            (c"weight", weight),
+            (c"scales", scales),
+        ];
+        if let Some(bias) = bias {
+            inputs.push((c"bias", bias));
+        }
+        let template = flat_program(
+            grid,
+            &[
+                start,
+                DOT,
+                "}\n",
+                if bias.is_some() { BIAS } else { "" },
+                end,
+            ],
+        );
+        let shader = specialize(
+            template,
+            &[
+                ("pitch", pitch(features)),
+                ("pack", pack),
+                ("bits", bits),
+                ("mask", (1 << bits) - 1),
+                ("midpoint", 1 << (bits - 1)),
+                ("block", group(features)),
+                ("groups", features / group(features)),
+                ("hidden", hidden),
+                ("inter", inter),
+                ("count", k),
+                ("fc1", fc1),
+                ("function", function),
+                ("fusion", fusion),
+                ("normalize", normalize),
+            ],
+        );
+        let scalar = |v: f32| format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", v.to_bits());
+        let shader = shader
+            .replace("args.alpha", &scalar(alpha))
+            .replace("args.beta", &scalar(beta))
+            .replace("args.limit", &scalar(limit));
+        builder.named_shader_grid(&inputs, flat(elements), Some(grid), &shader)
+    };
+    let activated = project(
+        &mut builder,
+        values,
+        w1,
+        s1,
+        b1,
+        hidden,
+        rows * k * inter,
+        FIRST,
+        FIRST_END,
+    )?;
+    let output = project(
+        &mut builder,
+        activated,
+        w2,
+        s2,
+        b2,
+        inter,
+        count,
+        SECOND,
+        SECOND_END,
+    )?;
+    builder.finish_flat_float(output, count, format)
+}
+
+fn specialize(mut code: String, constants: &[(&str, i32)]) -> String {
+    for &(name, value) in constants {
+        code = code.replace(&format!("args.{name}"), &value.to_string());
+    }
+    code
 }

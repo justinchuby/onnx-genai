@@ -2,7 +2,6 @@
 
 use std::{
     f64::consts::{PI, TAU},
-    ffi::{c_char, c_void},
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -11,19 +10,11 @@ use onnx_runtime_ep_api::{EpError, Result, TensorMut, TensorView};
 use onnx_runtime_ir::dft::DftMode;
 use rustfft::{FftPlanner, num_complex::Complex64};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    i32,
-    i32,
-    *const f32,
-    *const f32,
-    *const f32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, word_grid},
+};
 
 pub(super) struct Transform {
     pub outer: usize,
@@ -172,26 +163,18 @@ impl Fourier {
                 } else {
                     bluestein(length, fft_len, mode.inverse())
                 };
-                // SAFETY: dimensions fit the checked geometry and the table buffers live through compilation.
-                let handle = unsafe {
-                    (self.backend.compile_fourier)(
-                        key.as_ptr(),
-                        framing_key.as_ptr(),
-                        i32::from(mode.inverse()),
-                        i32::from(mode == DftMode::RealInverse),
-                        twiddles.as_ptr().cast(),
-                        tables.chirp.as_ptr().cast(),
-                        tables.spectrum.as_ptr().cast(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(
+                    &self.backend.builder_api,
+                    cache_key,
+                    mode,
+                    &twiddles,
+                    &tables,
+                )?;
                 &cache
                     .insert((
                         cache_key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Fourier transform", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -230,4 +213,264 @@ impl Fourier {
         }
         Ok(())
     }
+}
+
+const LOAD: &str = r#"
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int complex_index = word / 2;
+    int batch = complex_index / args.fft_len;
+    int bits = complex_index % args.fft_len;
+    int j = 0;
+    for (int stage = 0; stage < args.stages; ++stage) {
+      j = j * 2 + bits % 2;
+      bits /= 2;
+    }
+    if (j >= args.length) continue;
+    int k = j;
+    float conjugate = 1.0f;
+    if (args.real_inverse != 0 && j > args.length / 2) {
+      k = args.length - j;
+      conjugate = -1.0f;
+    }
+    if (k >= args.signal_len) continue;
+"#;
+
+const FRAME: &str = r#"
+    int source = (batch / args.frames * args.signal_len +
+                  (batch % args.frames) * args.frame_step + k) * args.components;
+"#;
+
+const INDEX: &str = r#"
+    int source = ((batch / args.inner * args.signal_len + k) * args.inner +
+                  batch % args.inner) * args.components;
+"#;
+
+const READ: &str = r#"
+    float4 data = args.signal.Read(0, 0, source / 4);
+    float re = data[source % 4];
+    float im = 0.0f;
+    if (args.components == 2) {
+      im = data[source % 4 + 1] * conjugate;
+      if (args.real_inverse != 0 && (k == 0 || k * 2 == args.length)) im = 0.0f;
+    }
+"#;
+
+const WINDOW: &str = r#"
+    float weight = args.window.Read(0, 0, j / 4)[j % 4];
+    re *= weight;
+    im *= weight;
+"#;
+
+const PRECHIRP: &str = r#"
+    float4 phase = args.chirp.Read(0, 0, j / 2);
+    float c = phase[(j % 2) * 2];
+    float s = phase[(j % 2) * 2 + 1];
+    result[lane] = re * c - im * s;
+    result[lane + 1] = re * s + im * c;
+"#;
+
+const BUTTERFLY: &str = r#"
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int index = word / 2;
+    int local_index = index % args.half_span;
+    int a = index / (2 * args.half_span) * (2 * args.half_span) + local_index;
+    int b = a + args.half_span;
+    int k = local_index * args.step;
+    float4 x = args.input.Read(0, 0, a / 2);
+    float4 y = args.input.Read(0, 0, b / 2);
+    float4 tw = args.twiddle.Read(0, 0, k / 2);
+    float c = tw[(k % 2) * 2];
+    float s = tw[(k % 2) * 2 + 1] * args.sign;
+    float br = y[(b % 2) * 2];
+    float bi = y[(b % 2) * 2 + 1];
+    float direction = 1.0f;
+    if (index % (2 * args.half_span) >= args.half_span) direction = -1.0f;
+    result[lane] = x[(a % 2) * 2] + direction * (br * c - bi * s);
+    result[lane + 1] = x[(a % 2) * 2 + 1] + direction * (br * s + bi * c);
+  }
+"#;
+
+const MULTIPLY: &str = r#"
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int index = word / 2;
+    int bits = index % args.fft_len;
+    int k = 0;
+    for (int stage = 0; stage < args.stages; ++stage) {
+      k = k * 2 + bits % 2;
+      bits /= 2;
+    }
+    int source = index / args.fft_len * args.fft_len + k;
+    float4 data = args.input.Read(0, 0, source / 2);
+    float4 weights = args.spectrum.Read(0, 0, k / 2);
+    float re = data[(source % 2) * 2];
+    float im = data[(source % 2) * 2 + 1];
+    float c = weights[(k % 2) * 2];
+    float s = weights[(k % 2) * 2 + 1];
+    result[lane] = re * c - im * s;
+    result[lane + 1] = re * s + im * c;
+  }
+"#;
+
+const STORE: &str = r#"
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int element = word / args.output_components;
+    int k = (element / args.inner) % args.output_len;
+    int batch = (element / args.inner / args.output_len) * args.inner + element % args.inner;
+    int source = batch * args.fft_len + k;
+    float4 data = args.input.Read(0, 0, source / 2);
+    int part = word % args.output_components;
+"#;
+
+const POSTCHIRP: &str = r#"
+    float4 phase = args.chirp.Read(0, 0, k / 2);
+    float c = phase[(k % 2) * 2];
+    float s = phase[(k % 2) * 2 + 1];
+    float re = data[(source % 2) * 2];
+    float im = data[(source % 2) * 2 + 1];
+    float value = re * c - im * s;
+    if (part != 0) value = re * s + im * c;
+    result[lane] = value * args.scale;
+"#;
+
+fn compile(
+    api: &Api,
+    (geometry, framing): WorkspaceKey,
+    mode: DftMode,
+    twiddles: &[[f32; 2]],
+    tables: &BluesteinTables,
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let [
+        outer,
+        inner,
+        signal_len,
+        components,
+        length,
+        output_len,
+        output_components,
+        fft_len,
+    ] = geometry;
+    let [frames, step, windowed] = framing;
+    let convolution = fft_len != length;
+    let signal_outer = if frames == 0 { outer } else { outer / frames };
+    let signal_count = (signal_outer * inner * signal_len * components).max(1);
+    let workspace = outer * inner * fft_len * 2;
+    let output_count = outer * inner * output_len * output_components;
+    let mut builder = Builder::new(api)?;
+    let signal = builder.float_input(flat(signal_count))?;
+    let mut load_inputs = vec![(c"signal", signal)];
+    let mut load = vec![LOAD, if frames == 0 { INDEX } else { FRAME }, READ];
+    if windowed != 0 {
+        load_inputs.push((c"window", builder.float_input(flat(length))?));
+        load.push(WINDOW);
+    }
+    let chirp = if convolution {
+        let chirp = builder.float_constant(flat(2 * length), tables.chirp.as_flattened())?;
+        load_inputs.push((c"chirp", chirp));
+        load.push(PRECHIRP);
+        Some(chirp)
+    } else {
+        load.push("result[lane] = re; result[lane + 1] = im;\n");
+        None
+    };
+    load.push("}\n");
+    let stages = fft_len.trailing_zeros() as i32;
+    let params = [
+        ("frames", frames),
+        ("frame_step", step),
+        ("inner", inner),
+        ("signal_len", signal_len),
+        ("components", components),
+        ("length", length),
+        ("fft_len", fft_len),
+        ("stages", stages),
+        ("real_inverse", i32::from(mode == DftMode::RealInverse)),
+    ];
+    let mut work = stage(&mut builder, &load_inputs, workspace, &load, &params)?;
+    let twiddle = builder.float_constant(flat(fft_len.max(2)), twiddles.as_flattened())?;
+    let transform = |builder: &mut Builder<'_>, mut input, backward| {
+        let butterfly = BUTTERFLY.replace("args.sign", if backward { "1.0f" } else { "-1.0f" });
+        for level in 0..stages {
+            let half = 1 << level;
+            input = stage(
+                builder,
+                &[(c"input", input), (c"twiddle", twiddle)],
+                workspace,
+                &[&butterfly],
+                &[("half_span", half), ("step", fft_len / (2 * half))],
+            )?;
+        }
+        Ok::<_, EpError>(input)
+    };
+    work = transform(&mut builder, work, !convolution && mode.inverse())?;
+    if convolution {
+        let spectrum = builder.float_constant(flat(2 * fft_len), tables.spectrum.as_flattened())?;
+        work = stage(
+            &mut builder,
+            &[(c"input", work), (c"spectrum", spectrum)],
+            workspace,
+            &[MULTIPLY],
+            &[("fft_len", fft_len), ("stages", stages)],
+        )?;
+        work = transform(&mut builder, work, true)?;
+    }
+    let divisor = (if convolution { f64::from(fft_len) } else { 1.0 })
+        * (if mode.inverse() {
+            f64::from(length)
+        } else {
+            1.0
+        });
+    let scale = (1.0 / divisor) as f32;
+    let scale = format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", scale.to_bits());
+    let mut inputs = vec![(c"input", work)];
+    let tail = if let Some(chirp) = chirp {
+        inputs.push((c"chirp", chirp));
+        POSTCHIRP
+    } else {
+        "result[lane] = data[(source % 2) * 2 + part] * args.scale;\n"
+    };
+    let store = [STORE, tail, "}\n"].concat().replace("args.scale", &scale);
+    let output = stage(
+        &mut builder,
+        &inputs,
+        output_count,
+        &[&store],
+        &[
+            ("inner", inner),
+            ("output_len", output_len),
+            ("output_components", output_components),
+            ("fft_len", fft_len),
+        ],
+    )?;
+    builder.finish(&[output])
+}
+
+fn flat(count: i32) -> [i32; 4] {
+    [1, 1, 1, count]
+}
+
+fn stage(
+    builder: &mut Builder<'_>,
+    inputs: &[(&std::ffi::CStr, Value)],
+    count: i32,
+    parts: &[&str],
+    params: &[(&str, i32)],
+) -> Result<Value> {
+    let grid = word_grid(count as usize);
+    let mut source = flat_program(grid, &["float4 result = ucl::Init<float4>(0.0f);\n"]);
+    for part in parts {
+        source.push_str(part);
+    }
+    source.push_str("args.output.Write(result, 0, 0, slice);\n}\n");
+    for &(name, value) in params {
+        source = source.replace(&format!("args.{name}"), &value.to_string());
+    }
+    builder.named_shader_grid(inputs, flat(count), Some(grid), &source)
 }

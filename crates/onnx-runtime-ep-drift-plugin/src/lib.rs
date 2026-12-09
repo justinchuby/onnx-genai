@@ -30,7 +30,7 @@ mod compress;
 mod deform_conv;
 mod det;
 mod dft;
-// The primitive ABI is compiled independently of the deployed v8 loader.
+// The primitive ABI is shared by the native and browser backends.
 #[allow(dead_code)]
 mod drift;
 mod dropout;
@@ -115,114 +115,31 @@ struct DriftNode {
     right: u32,
 }
 
-type CompileBroadcast = unsafe extern "C" fn(
-    u32,
-    *const i32,
-    *const i32,
-    *const i32,
-    lowering_binary::LowerRegionBinary,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
-type CompileLayout =
-    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
-type Run = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    *mut c_char,
-    usize,
-) -> i32;
-#[repr(C)]
-struct InputMapping {
-    input_index: usize,
-    base: *const c_void,
-    bytes: usize,
-}
-type RunMapped = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    *const InputMapping,
-    *mut c_char,
-    usize,
-) -> i32;
-type FillInput = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32;
-type RunFilled = unsafe extern "C" fn(
-    *mut c_void,
-    *const *const c_void,
-    *const *mut c_void,
-    usize,
-    FillInput,
-    *mut c_void,
-    *mut c_char,
-    usize,
-) -> i32;
-type Release = unsafe extern "C" fn(*mut c_void);
-
-type CompileRegion = unsafe extern "C" fn(
-    *const region::RegionInput,
-    usize,
-    *const *const f32,
-    *const region::RegionNode,
-    usize,
-    *const u8,
-    *const u32,
-    usize,
-    lowering_binary::LowerRegionBinary,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
+use mldrift_sys::v3::{
+    NxrtDriftExecutable, NxrtDriftInputMapping as InputMapping, NxrtDriftRunHostFilled,
+    NxrtDriftRunHostMapped,
+};
 
 struct Backend {
     primitive_api: drift::Api,
     name: String,
-    compile_region: CompileRegion,
     builder_api: region::builder::Api,
-    compile_qmoe: qmoe::Compile,
-    compile_rotary: rotary::Compile,
-    compile_mrotary: rotary::Compile,
-    compile_mrotary_packed: rotary::Compile,
-    compile_attention: attention::Compile,
-    compile_multi_head_attention: attention::Compile,
-    compile_packed_attention: packed_attention::Compile,
-    compile_paged_attention: paged_attention::Compile,
-    compile_fourier: fourier::Compile,
-    compile_tfidf: tfidf::Compile,
-    compile_linear_regressor: ml_linear::Compile,
-    compile_linear_classifier: ml_linear::CompileClassifier,
-    compile_svm_regressor: ml_linear::CompileSvm,
-    compile_svm_classifier: ml_linear::CompileSvmClassifier,
-    compile_ml_preprocess: ml_preprocess::Compile,
-    compile_layer_normalization: layer_normalization::Compile,
-    compile_rms_normalization: layer_normalization::Compile,
-    compile_simplified_rms_normalization: layer_normalization::Compile,
-    compile_instance_normalization: layer_normalization::Compile,
-    compile_group_normalization: layer_normalization::Compile,
-    compile_attention_vjp: unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void,
-    compile_det: det::Compile,
-    compile_varlen_conv: packed_ssm::Compile,
-    compile_gated_delta: packed_ssm::Compile,
-    compile_inverse: matrix_ops::Compile,
-    compile_elementary_contrib: elementary_contrib::Compile,
-    compile_deform_conv: deform_conv::Compile,
-    compile_random: random::Compile,
-    compile_loss: loss::Compile,
-    compile_sampler: sampler::Compile,
-    compile_recurrent: recurrent::Compile,
-    compile_broadcast: CompileBroadcast,
-    compile_layout: CompileLayout,
-    run: Run,
-    run_mapped: Option<RunMapped>,
-    run_filled: Option<RunFilled>,
-    release: Release,
-    _library: Arc<libloading::Library>,
+    run: unsafe extern "C" fn(
+        *mut NxrtDriftExecutable,
+        *const *const c_void,
+        *const *mut c_void,
+        *mut c_char,
+        usize,
+    ) -> i32,
+    run_mapped: NxrtDriftRunHostMapped,
+    run_filled: NxrtDriftRunHostFilled,
+    release: unsafe extern "C" fn(*mut NxrtDriftExecutable),
 }
 
 impl Backend {
     fn load(path: &Path) -> Result<Self> {
         // SAFETY: a plugin library explicitly supplied by the caller must honor
-        // the ABI in drift_backend.h. The owned library outlives every symbol.
+        // the ABI in mldrift.h. The owned library outlives every symbol.
         unsafe {
             let library =
                 libloading::Library::new(path).map_err(|error| EpError::EpLoadFailed {
@@ -231,152 +148,43 @@ impl Backend {
                         "select a built ML Drift backend using {BACKEND_PATH}: {error}"
                     ),
                 })?;
-            let symbol_error = |error| EpError::EpLoadFailed {
-                path: path.to_path_buf(),
-                reason: format!("rebuild the ML Drift backend with drift_backend.h: {error}"),
-            };
-            let query_name: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = library
-                .get(b"nxrt_drift_backend_name")
-                .map_err(symbol_error)?;
-            let name = query_name();
-            if name.is_null() {
-                return Err(EpError::EpLoadFailed {
-                    path: path.to_path_buf(),
-                    reason: "ML Drift backend did not report its identity; rebuild the library"
-                        .into(),
-                });
-            }
-            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
             let library = Arc::new(library);
             let primitive_api = drift::Api::query(Arc::clone(&library), path)?
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.to_path_buf(),
-                    reason: "backend does not export nxrt_drift_api_v2; rebuild the matching plugin and ML Drift backend".into(),
+                    reason: "backend does not export nxrt_drift_api_v3; rebuild the matching plugin and ML Drift backend".into(),
                 })?;
+            let missing = |entry| EpError::EpLoadFailed {
+                path: path.to_path_buf(),
+                reason: format!("ML Drift v3 omits {entry}; rebuild the matching backend"),
+            };
+            let table = primitive_api.table();
+            let name = table.backend_name.ok_or_else(|| missing("backend_name"))?();
+            if name.is_null() {
+                return Err(missing("a backend name"));
+            }
+            let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            let run = table.run_host.ok_or_else(|| missing("run_host"))?;
+            let run_mapped = table.run_host_mapped;
+            let run_filled = table.run_host_filled;
+            let release = table
+                .release_executable
+                .ok_or_else(|| missing("release_executable"))?;
             let builder_api =
                 region::builder::Api::new(primitive_api.clone()).map_err(|error| {
                     EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: format!("query ML Drift v2 builder capabilities: {error}"),
+                        reason: format!("query ML Drift v3 builder capabilities: {error}"),
                     }
                 })?;
             Ok(Self {
                 primitive_api,
                 name,
-                compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region_v6")
-                    .map_err(symbol_error)?,
                 builder_api,
-                compile_attention: *library
-                    .get(b"nxrt_drift_compile_attention")
-                    .map_err(symbol_error)?,
-                compile_paged_attention: *library
-                    .get(b"nxrt_drift_compile_paged_attention_stage")
-                    .map_err(symbol_error)?,
-                compile_packed_attention: *library
-                    .get(b"nxrt_drift_compile_packed_attention")
-                    .map_err(symbol_error)?,
-                compile_multi_head_attention: *library
-                    .get(b"nxrt_drift_compile_multi_head_attention")
-                    .map_err(symbol_error)?,
-                compile_mrotary: *library
-                    .get(b"nxrt_drift_compile_mrotary")
-                    .map_err(symbol_error)?,
-                compile_mrotary_packed: *library
-                    .get(b"nxrt_drift_compile_mrotary_packed")
-                    .map_err(symbol_error)?,
-                compile_rotary: *library
-                    .get(b"nxrt_drift_compile_rotary")
-                    .map_err(symbol_error)?,
-                compile_qmoe: *library
-                    .get(b"nxrt_drift_compile_qmoe")
-                    .map_err(symbol_error)?,
-                compile_loss: *library
-                    .get(b"nxrt_drift_compile_loss")
-                    .map_err(symbol_error)?,
-                compile_ml_preprocess: *library
-                    .get(b"nxrt_drift_compile_ml_preprocess")
-                    .map_err(symbol_error)?,
-                compile_svm_classifier: *library
-                    .get(b"nxrt_drift_compile_svm_classifier")
-                    .map_err(symbol_error)?,
-                compile_svm_regressor: *library
-                    .get(b"nxrt_drift_compile_svm_regressor")
-                    .map_err(symbol_error)?,
-                compile_linear_classifier: *library
-                    .get(b"nxrt_drift_compile_linear_classifier")
-                    .map_err(symbol_error)?,
-                compile_linear_regressor: *library
-                    .get(b"nxrt_drift_compile_linear_regressor")
-                    .map_err(symbol_error)?,
-                compile_tfidf: *library
-                    .get(b"nxrt_drift_compile_tfidf")
-                    .map_err(symbol_error)?,
-                compile_group_normalization: *library
-                    .get(b"nxrt_drift_compile_group_normalization")
-                    .map_err(symbol_error)?,
-                compile_instance_normalization: *library
-                    .get(b"nxrt_drift_compile_instance_normalization")
-                    .map_err(symbol_error)?,
-                compile_simplified_rms_normalization: *library
-                    .get(b"nxrt_drift_compile_simplified_rms_normalization")
-                    .map_err(symbol_error)?,
-                compile_rms_normalization: *library
-                    .get(b"nxrt_drift_compile_rms_normalization")
-                    .map_err(symbol_error)?,
-                compile_layer_normalization: *library
-                    .get(b"nxrt_drift_compile_layer_normalization")
-                    .map_err(symbol_error)?,
-                compile_attention_vjp: *library
-                    .get(b"nxrt_drift_compile_attention_vjp")
-                    .map_err(symbol_error)?,
-                compile_det: *library
-                    .get(b"nxrt_drift_compile_determinant")
-                    .map_err(symbol_error)?,
-                compile_inverse: *library
-                    .get(b"nxrt_drift_compile_inverse")
-                    .map_err(symbol_error)?,
-                compile_varlen_conv: *library
-                    .get(b"nxrt_drift_compile_varlen_conv")
-                    .map_err(symbol_error)?,
-                compile_gated_delta: *library
-                    .get(b"nxrt_drift_compile_gated_delta")
-                    .map_err(symbol_error)?,
-                compile_elementary_contrib: *library
-                    .get(b"nxrt_drift_compile_elementary_contrib")
-                    .map_err(symbol_error)?,
-                compile_deform_conv: *library
-                    .get(b"nxrt_drift_compile_deform_convolution")
-                    .map_err(symbol_error)?,
-                compile_recurrent: *library
-                    .get(b"nxrt_drift_compile_recurrent")
-                    .map_err(symbol_error)?,
-                compile_random: *library
-                    .get(b"nxrt_drift_compile_random")
-                    .map_err(symbol_error)?,
-                compile_sampler: *library
-                    .get(b"nxrt_drift_compile_sampler")
-                    .map_err(symbol_error)?,
-                compile_fourier: *library
-                    .get(b"nxrt_drift_compile_fourier")
-                    .map_err(symbol_error)?,
-                compile_broadcast: *library
-                    .get(b"nxrt_drift_compile_broadcast")
-                    .map_err(symbol_error)?,
-                compile_layout: *library
-                    .get(b"nxrt_drift_compile_layout")
-                    .map_err(symbol_error)?,
-                run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
-                run_mapped: library
-                    .get::<RunMapped>(b"nxrt_drift_run_mapped")
-                    .ok()
-                    .map(|symbol| *symbol),
-                run_filled: library
-                    .get::<RunFilled>(b"nxrt_drift_run_filled")
-                    .ok()
-                    .map(|symbol| *symbol),
-                release: *library.get(b"nxrt_drift_release").map_err(symbol_error)?,
-                _library: library,
+                run,
+                run_mapped,
+                run_filled,
+                release,
             })
         }
     }
@@ -2795,31 +2603,16 @@ impl ExecutionProvider for DriftProvider {
             })?;
             use region::builder::LayoutPrimitive;
             let primitive = match shape.native_op {
-                LayoutOp::Transpose => Some(LayoutPrimitive::Transpose(shape.permutation)),
-                LayoutOp::Softmax => Some(LayoutPrimitive::Softmax),
-                LayoutOp::Mean => Some(LayoutPrimitive::ChannelMean),
-                LayoutOp::Shrink => Some(LayoutPrimitive::Shrink(
-                    shrink::Threshold::from_geometry(shape.permutation),
-                )),
-                _ => None,
+                LayoutOp::Transpose => LayoutPrimitive::Transpose(shape.permutation),
+                LayoutOp::Softmax => LayoutPrimitive::Softmax,
+                LayoutOp::Mean => LayoutPrimitive::ChannelMean,
+                LayoutOp::Shrink => {
+                    LayoutPrimitive::Shrink(shrink::Threshold::from_geometry(shape.permutation))
+                }
+                op => LayoutPrimitive::Axis(op, shape.permutation),
             };
-            let handle = if let Some(primitive) = primitive {
-                region::builder::layout(&self.backend.builder_api, shape.input, primitive)?
-            } else {
-                let mut error = [0; 1024];
-                // SAFETY: the backend borrows two four-element layout descriptors.
-                let handle = unsafe {
-                    (self.backend.compile_layout)(
-                        shape.native_op as u32,
-                        shape.input.as_ptr(),
-                        shape.permutation.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
-                NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile layout operation", &error))?
-            };
+            let handle =
+                region::builder::layout(&self.backend.builder_api, shape.input, primitive)?;
             return Ok(Box::new(DriftKernel {
                 handle,
                 output_shapes: vec![Some(shape.output)],
@@ -2847,23 +2640,15 @@ impl ExecutionProvider for DriftProvider {
                     node.op_type
                 ))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: the v6 backend borrows the three shapes and calls the
-            // Rust lowering synchronously during compilation.
-            let handle = unsafe {
-                (self.backend.compile_broadcast)(
-                    code,
-                    shape.left.as_ptr(),
-                    shape.right.as_ptr(),
-                    shape.output_bhwc.as_ptr(),
-                    lowering_binary::lower_region_binary,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
+            let handle = region::builder::broadcast(
+                &self.backend.builder_api,
+                code,
+                shape.left,
+                shape.right,
+                shape.output_bhwc,
+            )?;
             return Ok(Box::new(DriftKernel {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile broadcast", &error))?,
+                handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
@@ -4233,7 +4018,7 @@ impl WordLayout {
 }
 
 struct DeviceGraph {
-    handle: NonNull<c_void>,
+    handle: NonNull<NxrtDriftExecutable>,
     backend: Arc<Backend>,
 }
 
@@ -4388,7 +4173,7 @@ impl Kernel for WordLayoutKernel {
 }
 
 struct DriftKernel {
-    handle: NonNull<c_void>,
+    handle: NonNull<NxrtDriftExecutable>,
     output_shapes: Vec<Option<Vec<usize>>>,
     input_shapes: Vec<Vec<usize>>,
     backend: Arc<Backend>,

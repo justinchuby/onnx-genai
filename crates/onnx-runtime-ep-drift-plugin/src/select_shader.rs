@@ -1,6 +1,6 @@
 //! Comparison, selection and fixed-width word programs.
 
-use std::{ffi::c_void, fmt::Write, ptr::NonNull};
+use std::{fmt::Write, ptr::NonNull};
 
 use onnx_runtime_ep_api::{EpError, Result};
 
@@ -30,7 +30,7 @@ pub(super) fn compile(
     operation: Operation,
     inputs: &[Shape],
     output: Shape,
-) -> Result<NonNull<c_void>> {
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
     let (count, word_inputs, select, paired) = match operation {
         Operation::Predicate(op) => match op {
             SelectOp::Where => (3, false, true, false),

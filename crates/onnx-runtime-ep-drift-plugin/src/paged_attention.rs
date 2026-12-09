@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    ffi::{c_char, c_void},
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -8,10 +7,15 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape, as_static_shape};
 
-use super::{Backend, DeviceGraph, checked_dims, diagnostic, word_buffer::WordInput};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const i32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph,
+    attention::lowering::{self, ScoreOptions},
+    checked_dims, diagnostic,
+    lowering_binary::ElementwiseOperation,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, WordFormat, word_grid},
+    word_buffer::WordInput,
+};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "com.microsoft" && node.op_type == "PagedAttention" && opset == 1
@@ -760,16 +764,12 @@ impl Kernel for PagedAttention {
                 graph
             }
             _ => {
-                // SAFETY: the geometry and both segment arrays live throughout compilation.
-                let handle = unsafe {
-                    (self.backend.compile_paged_attention)(
-                        geometry.descriptor.as_ptr(),
-                        schedule.queries.as_ptr(),
-                        schedule.history.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(
+                    &self.backend.builder_api,
+                    geometry.descriptor,
+                    &schedule.queries,
+                    &schedule.history,
+                )?;
                 &compiled
                     .insert((
                         geometry,
@@ -777,8 +777,7 @@ impl Kernel for PagedAttention {
                         schedule.history,
                         DeviceGraph {
                             backend: Arc::clone(&self.backend),
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile PagedAttention", &error))?,
+                            handle,
                         },
                     ))
                     .3
@@ -830,3 +829,425 @@ impl Kernel for PagedAttention {
         Ok(())
     }
 }
+
+const ROW_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    uint cache_word = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int index = word * 2 + part;
+      if (index >= args.elements) continue;
+      int row = index / args.width;
+      int feature = index % args.width;
+      int map_row = args.map_start + row;
+      int selected = args.rows.Read(0, 0, map_row / 4, 0)[map_row % 4];
+      uint bits = 0u;
+"#;
+
+const ROW_UPDATE: &str = r#"
+      if (selected >= 0 && selected < args.update_rows) {
+        int src_index = selected * args.width + feature;
+        int source_word = src_index / 2;
+        int source = args.updates.Read(0, 0, source_word / 4, 0)[source_word % 4];
+        bits = ucl::Reinterpret<int, uint>(source) >> ucl::Convert<uint>(16 * (src_index % 2));
+      } else {
+        int source = args.base.Read(0, 0, slice, 0)[lane];
+        bits = ucl::Reinterpret<int, uint>(source) >> ucl::Convert<uint>(16 * part);
+      }
+"#;
+
+const ROW_GATHER: &str = r#"
+      if (selected >= 0 && selected < args.base_rows) {
+        int src_index = selected * args.width + feature;
+        int source_word = src_index / 2;
+        int source = args.base.Read(0, 0, source_word / 4, 0)[source_word % 4];
+        bits = ucl::Reinterpret<int, uint>(source) >> ucl::Convert<uint>(16 * (src_index % 2));
+      }
+"#;
+
+const ROW_END: &str = r#"
+      cache_word |= (bits & 0xffffu) << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(cache_word);
+  }
+  args.output.Write(result, 0, 0, slice, 0);
+}
+"#;
+
+const ROTARY: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float4 result = args.src.Read(0, 0, slice, 0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int channel = index % args.depth - args.offset;
+    if (channel < 0 || channel >= 2 * args.half) continue;
+    int token = index / args.depth / args.heads;
+    int position = args.positions.Read(0, 0, token / 4, 0)[token % 4];
+    bool upper = channel >= args.half;
+    int pair = channel % args.half;
+    int adjacent = channel + args.half;
+    if (upper) adjacent = channel - args.half;
+    if (args.interleaved != 0) {
+      upper = (channel % 2) != 0;
+      pair = channel / 2;
+      adjacent = channel ^ 1;
+    }
+    int partner = index - channel + adjacent;
+    int angle = position * args.half + pair;
+    float other = args.src.Read(0, 0, partner / 4, 0)[partner % 4];
+    float c = args.cosine.Read(0, 0, angle / 4, 0)[angle % 4];
+    float s = args.sine.Read(0, 0, angle / 4, 0)[angle % 4];
+    if (!upper) other = -other;
+    result[lane] = result[lane] * c + other * s;
+  }
+  args.output.Write(result, 0, 0, slice, 0);
+}
+"#;
+
+fn compile(
+    api: &Api,
+    d: [i32; 19],
+    queries: &[i32],
+    history: &[i32],
+) -> Result<NonNull<crate::NxrtDriftExecutable>> {
+    let [
+        tokens,
+        sequences,
+        heads,
+        kv_heads,
+        depth,
+        value_depth,
+        blocks,
+        block_size,
+        storage,
+        scale,
+        latent,
+        rotary_rows,
+        half,
+        offset,
+        interleaved,
+        has_sink,
+        epsilon,
+        window,
+        softcap,
+    ] = d;
+    let scale = f32::from_bits(scale as u32);
+    let epsilon = f32::from_bits(epsilon as u32);
+    let softcap = f32::from_bits(softcap as u32);
+    let bfloat = storage == 2;
+    let format = if bfloat {
+        WordFormat::BFloat16
+    } else {
+        WordFormat::Float16
+    };
+    let rotary = rotary_rows > 0;
+    let norm = epsilon > 0.0;
+    let slots = blocks * block_size;
+    let total_active = queries
+        .iter()
+        .zip(history)
+        .map(|(&q, &p)| q + p)
+        .sum::<i32>();
+    let q_count = tokens * heads * depth;
+    let k_count = tokens * kv_heads * depth;
+    let mut builder = Builder::new(api)?;
+    let q_port = bind_packed(&mut builder, q_count)?;
+    let k_port = bind_packed(&mut builder, k_count)?;
+    let v_port = if latent == 0 {
+        Some(bind_packed(&mut builder, tokens * kv_heads * value_depth)?)
+    } else {
+        None
+    };
+    let k_cache = bind_packed(&mut builder, slots * kv_heads * depth)?;
+    let v_cache = if latent == 0 {
+        Some(bind_packed(&mut builder, slots * kv_heads * value_depth)?)
+    } else {
+        None
+    };
+    let angles = if rotary {
+        let count = rotary_rows * half;
+        Some((
+            bind_packed(&mut builder, count)?,
+            bind_packed(&mut builder, count)?,
+            count,
+        ))
+    } else {
+        None
+    };
+    let sink = (has_sink != 0)
+        .then(|| bind_packed(&mut builder, heads))
+        .transpose()?;
+    let weights = if norm {
+        Some((
+            bind_packed(&mut builder, depth)?,
+            bind_packed(&mut builder, depth)?,
+        ))
+    } else {
+        None
+    };
+    let write = builder.word_input([1, 1, 1, slots])?;
+    let read = builder.word_input([1, 1, 1, total_active])?;
+    let positions = rotary
+        .then(|| builder.word_input([1, 1, 1, tokens]))
+        .transpose()?;
+
+    let mut query = builder.cast_float16_words(q_port, q_count, format, true)?;
+    let key = if rotary || norm {
+        let mut key = builder.cast_float16_words(k_port, k_count, format, true)?;
+        if let Some((q_norm, k_norm)) = weights {
+            let normalize = |builder: &mut Builder<'_>, input, weights, count| {
+                let shape = [1, 1, count / depth, depth];
+                let rows = builder.reshape(input, shape)?;
+                let rows = builder.rms_normalization(rows, epsilon)?;
+                let weight = builder.cast_float16_words(weights, depth, format, true)?;
+                let weight = builder.tile(weight, shape)?;
+                let result = builder.elementwise(ElementwiseOperation::Mul, rows, weight, shape)?;
+                builder.reshape(result, [1, 1, 1, count])
+            };
+            query = normalize(&mut builder, query, q_norm, q_count)?;
+            key = normalize(&mut builder, key, k_norm, k_count)?;
+        }
+        if let (Some((cos, sin, count)), Some(positions)) = (angles, positions) {
+            let cos = builder.cast_float16_words(cos, count, format, true)?;
+            let sin = builder.cast_float16_words(sin, count, format, true)?;
+            let rotate = |builder: &mut Builder<'_>, source: Value, heads| {
+                let code = shader_parameters(
+                    ROTARY,
+                    &[
+                        ("depth", depth),
+                        ("heads", heads),
+                        ("offset", offset),
+                        ("half", half),
+                        ("interleaved", interleaved),
+                    ],
+                );
+                builder.named_shader(
+                    [
+                        (c"src", source),
+                        (c"cosine", cos),
+                        (c"sine", sin),
+                        (c"positions", positions),
+                    ],
+                    source.shape(),
+                    &code,
+                )
+            };
+            query = rotate(&mut builder, query, heads)?;
+            key = rotate(&mut builder, key, kv_heads)?;
+        }
+        let packed = builder.cast_float16_words(key, k_count, format, false)?;
+        if norm {
+            packed
+        } else {
+            let words = (k_count + 1) / 2;
+            let grid = word_grid(words as usize);
+            let code = flat_program(grid, &[PACK_ROTATED])
+                .replace("HEAD_WIDTH", &depth.to_string())
+                .replace("ROTARY_START", &offset.to_string())
+                .replace("ROTARY_END", &(offset + 2 * half).to_string());
+            builder.named_word_shader(
+                [(c"packed", packed), (c"original", k_port)],
+                [1, 1, 1, words],
+                Some(grid),
+                &code,
+            )?
+        }
+    } else {
+        k_port
+    };
+    let sink = sink
+        .map(|sink| builder.cast_float16_words(sink, heads, format, true))
+        .transpose()?;
+    let next_k = cache_rows(
+        &mut builder,
+        k_cache,
+        write,
+        kv_heads * depth,
+        slots,
+        slots,
+        0,
+        Some((key, tokens)),
+    )?;
+    let next_v = v_cache
+        .zip(v_port)
+        .map(|(base, updates)| {
+            cache_rows(
+                &mut builder,
+                base,
+                write,
+                kv_heads * value_depth,
+                slots,
+                slots,
+                0,
+                Some((updates, tokens)),
+            )
+        })
+        .transpose()?;
+    let query = builder.reshape(query, [1, 1, tokens, heads * depth])?;
+    let mut parts = Vec::with_capacity(sequences as usize);
+    let mut query_start = 0;
+    let mut read_start = 0;
+    for (&q, &past) in queries.iter().zip(history) {
+        if q == 0 {
+            continue;
+        }
+        let qr = if q == tokens {
+            query
+        } else {
+            builder.slice_value(
+                query,
+                [1, 1, q, heads * depth],
+                [0, 0, query_start, 0, 1, 1, 1, 1],
+            )?
+        };
+        let qr = lowering::transpose_sequence(&mut builder, qr, 1, q, heads, depth)?;
+        let total = q + past;
+        // Read staged pages, including the original slots for suppressed writes.
+        let collect = |builder: &mut Builder<'_>, base, depth| {
+            let packed = cache_rows(
+                builder,
+                base,
+                read,
+                kv_heads * depth,
+                slots,
+                total,
+                read_start,
+                None,
+            )?;
+            let unpacked =
+                builder.cast_float16_words(packed, total * kv_heads * depth, format, true)?;
+            lowering::transpose_sequence(builder, unpacked, 1, total, kv_heads, depth)
+        };
+        let kr = collect(&mut builder, next_k, depth)?;
+        let vr = if let Some(next_v) = next_v {
+            collect(&mut builder, next_v, value_depth)?
+        } else if value_depth == depth {
+            kr
+        } else {
+            builder.slice_value(
+                kr,
+                [1, kv_heads, total, value_depth],
+                [0, 0, 0, 0, 1, 1, 1, 1],
+            )?
+        };
+        let scores = lowering::scores(
+            &mut builder,
+            qr,
+            kr,
+            ScoreOptions {
+                query_heads: heads,
+                lengths: None,
+                mask: None,
+                causal: true,
+                causal_offset: past,
+                scale,
+                softcap,
+                split_scale: false,
+                window,
+                padding: None,
+                finite_causal_fill: false,
+                bfloat,
+                exporter_bias: false,
+                empty_external_bias: false,
+            },
+        )?;
+        let probabilities = lowering::softmax(&mut builder, scores, sink, false)?;
+        let value = lowering::values(&mut builder, probabilities, vr, bfloat, None)?;
+        let rows = builder.transpose(value, [0, 2, 1, 3], [1, q, heads, value_depth])?;
+        parts.push(builder.reshape(rows, [1, 1, q, heads * value_depth])?);
+        query_start += q;
+        read_start += total;
+    }
+    let rows = if let [only] = parts.as_slice() {
+        *only
+    } else {
+        builder.concat(&parts, [1, 1, tokens, heads * value_depth], 2)?
+    };
+    let count = tokens * heads * value_depth;
+    let flat = builder.reshape(rows, [1, 1, 1, count])?;
+    let y = builder.cast_float16_words(flat, count, format, false)?;
+    let outputs = [Some(y), Some(next_k), next_v]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    builder.finish(&outputs)
+}
+
+fn bind_packed(builder: &mut Builder<'_>, elements: i32) -> Result<Value> {
+    builder.word_input([1, 1, 1, (elements + 1) / 2])
+}
+
+fn shader_parameters(source: &str, parameters: &[(&str, i32)]) -> String {
+    parameters
+        .iter()
+        .fold(source.to_owned(), |code, &(name, value)| {
+            code.replace(&format!("args.{name}"), &value.to_string())
+        })
+}
+
+fn cache_rows(
+    builder: &mut Builder<'_>,
+    base: Value,
+    row_map: Value,
+    width: i32,
+    base_rows: i32,
+    result_rows: i32,
+    map_start: i32,
+    updates: Option<(Value, i32)>,
+) -> Result<Value> {
+    let count = result_rows * width;
+    let mut input = vec![(c"base", base), (c"rows", row_map)];
+    if let Some((updates, _)) = updates {
+        input.push((c"updates", updates));
+    }
+    let shader = [
+        ROW_START,
+        if updates.is_some() {
+            ROW_UPDATE
+        } else {
+            ROW_GATHER
+        },
+        ROW_END,
+    ]
+    .concat();
+    let code = shader_parameters(
+        &shader,
+        &[
+            ("width", width),
+            ("elements", count),
+            ("base_rows", base_rows),
+            ("map_start", map_start),
+            ("update_rows", updates.map_or(0, |(_, rows)| rows)),
+        ],
+    );
+    builder.named_word_shader(input, [1, 1, 1, (count + 1) / 2], None, &code)
+}
+
+const PACK_ROTATED: &str = r#"
+  int4 packed = args.packed.Read(0, 0, slice);
+  int4 original = args.original.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    uint mask = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int channel = (2 * word + part) % HEAD_WIDTH;
+      if (channel < ROTARY_START || channel >= ROTARY_END) {
+        mask |= 0xffffu << ucl::Convert<uint>(16 * part);
+      }
+    }
+    uint a = ucl::Reinterpret<int, uint>(packed[lane]);
+    uint b = ucl::Reinterpret<int, uint>(original[lane]);
+    packed[lane] = ucl::Reinterpret<uint, int>((a & ~mask) | (b & mask));
+  }
+  args.output.Write(packed, 0, 0, slice);
+}
+"#;

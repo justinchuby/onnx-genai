@@ -6,6 +6,7 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use mldrift_sys::v3::NxrtDriftSharedTensor;
 use onnx_runtime_ir::{DataType, checked_expected_bytes};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -14,16 +15,17 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
-type Allocate = unsafe extern "C" fn(usize, *mut *mut c_void, *mut c_char, usize) -> *mut c_void;
-type Release = unsafe extern "C" fn(*mut c_void);
-type Transfers = unsafe extern "C" fn(*const c_void, *mut u64, *mut u64);
+type Allocate =
+    unsafe extern "C" fn(usize, *mut *mut c_void, *mut c_char, usize) -> *mut NxrtDriftSharedTensor;
+type Release = unsafe extern "C" fn(*mut NxrtDriftSharedTensor);
+type Transfers = unsafe extern "C" fn(*const NxrtDriftSharedTensor, *mut u64, *mut u64);
 
 /// Loaded Drift backend with support for shared tensor allocations.
 pub struct SharedBackend {
     allocate: Allocate,
     release: Release,
     transfers: Transfers,
-    _library: libloading::Library,
+    _api: super::drift::Api,
 }
 
 impl SharedBackend {
@@ -32,33 +34,41 @@ impl SharedBackend {
     /// # Safety
     /// The library must be trusted and implement the ML Drift backend ABI.
     pub unsafe fn load(path: &Path) -> Result<Arc<Self>> {
-        // SAFETY: the backend path is explicitly chosen for this trusted native EP.
-        unsafe {
-            let library = libloading::Library::new(path).map_err(|error| {
+        // SAFETY: the caller vouches for the backend library and ABI.
+        let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
+            invalid(format!("Load Drift backend '{}': {error}", path.display()))
+        })?;
+        let api = unsafe { super::drift::Api::query(Arc::new(library), path) }
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| {
                 invalid(format!(
-                    "Load Drift shared tensor backend '{}': {error}",
+                    "Drift backend '{}' lacks nxrt_drift_api_v3; rebuild the matching backend",
                     path.display()
                 ))
             })?;
-            let symbol_error = |error| {
-                invalid(format!(
-                    "Drift backend '{}' does not expose the shared tensor ABI: {error}",
-                    path.display()
-                ))
-            };
-            Ok(Arc::new(Self {
-                allocate: *library
-                    .get(b"nxrt_drift_allocate_shared_tensor")
-                    .map_err(symbol_error)?,
-                release: *library
-                    .get(b"nxrt_drift_release_shared_tensor")
-                    .map_err(symbol_error)?,
-                transfers: *library
-                    .get(b"nxrt_drift_shared_tensor_transfers")
-                    .map_err(symbol_error)?,
-                _library: library,
-            }))
-        }
+        Self::from_api(api, path)
+    }
+
+    fn from_api(api: super::drift::Api, path: &Path) -> Result<Arc<Self>> {
+        let missing = |entry| {
+            invalid(format!(
+                "Drift backend '{}' omits {entry}; rebuild the matching backend",
+                path.display()
+            ))
+        };
+        let table = api.table();
+        Ok(Arc::new(Self {
+            allocate: table
+                .allocate_shared_tensor
+                .ok_or_else(|| missing("allocate_shared_tensor"))?,
+            release: table
+                .release_shared_tensor
+                .ok_or_else(|| missing("release_shared_tensor"))?,
+            transfers: table
+                .shared_tensor_transfers
+                .ok_or_else(|| missing("shared_tensor_transfers"))?,
+            _api: api,
+        }))
     }
 
     /// Allocates a nonempty, dense FP32 shared tensor.
@@ -102,7 +112,7 @@ impl SharedBackend {
 /// Owns a shared tensor and keeps its backend loaded until release.
 pub struct SharedTensor {
     backend: Arc<SharedBackend>,
-    handle: NonNull<c_void>,
+    handle: NonNull<NxrtDriftSharedTensor>,
     data: NonNull<f32>,
     bytes: usize,
     shape: Vec<usize>,
@@ -199,8 +209,8 @@ pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
         if backend.name != "metal" {
             return Ok(1);
         }
-        // SAFETY: selected_backend verified that this is the configured Drift backend.
-        let allocator = unsafe { SharedBackend::load(&path) }.map_err(|error| error.to_string())?;
+        let allocator = SharedBackend::from_api(backend.primitive_api.clone(), &path)
+            .map_err(|error| error.to_string())?;
         let api = SharedTensorApi {
             context: Box::into_raw(Box::new(allocator)).cast(),
             allocate: Some(allocate_shared),

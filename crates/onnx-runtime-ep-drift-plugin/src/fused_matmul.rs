@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -236,7 +235,7 @@ impl Plan {
         }
     }
 
-    fn compile(&self, api: &Api) -> Result<NonNull<c_void>> {
+    fn compile(&self, api: &Api) -> Result<NonNull<crate::NxrtDriftExecutable>> {
         let mut builder = Builder::new(api)?;
         let format = match self.storage {
             1 => Some(WordFormat::Float16),
