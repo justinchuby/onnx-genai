@@ -1,0 +1,424 @@
+use super::*;
+
+pub(super) struct GatherShape {
+    pub(super) outer: i32,
+    pub(super) rows: i32,
+    pub(super) columns: i32,
+    pub(super) indices: i32,
+    pub(super) output: Vec<usize>,
+    pub(super) embedding: bool,
+}
+
+impl GatherShape {
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Gather"
+            || !node.is_default_domain()
+            || opset < 1
+            || node.inputs.len() != 2
+            || node.inputs.iter().any(Option::is_none)
+            || node.outputs.len() != 1
+            || node.attributes.keys().any(|name| name != "axis")
+        {
+            return None;
+        }
+        let [data, indices] = shapes else { return None };
+        let axis = match node.attr("axis") {
+            Some(value) => value.as_int()?,
+            None => 0,
+        };
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], data.len()).ok()?[0];
+        let count = |dims: &[usize]| {
+            let count = onnx_runtime_ir::checked_numel(dims)?;
+            (count <= (i32::MAX - 3) as usize).then_some(count as i32)
+        };
+        let outer = count(&data[..axis])?;
+        let rows = count(&data[axis..=axis])?;
+        let columns = count(&data[axis + 1..])?;
+        let index_count = count(indices)?;
+        count(data)?;
+        let mut output = data[..axis].to_vec();
+        output.extend_from_slice(indices);
+        output.extend_from_slice(&data[axis + 1..]);
+        count(&output)?;
+        Some(Self {
+            outer,
+            rows,
+            columns,
+            indices: index_count,
+            output,
+            embedding: data.len() == 2 && axis == 0,
+        })
+    }
+
+    pub(super) fn geometry(&self, dtype: DataType) -> Option<[i32; 4]> {
+        let columns = self.columns.checked_mul(words_per_element(dtype)?)?;
+        let outer_columns = i64::from(self.outer) * i64::from(columns);
+        let rows = i64::from(self.rows.max(self.indices));
+        (outer_columns <= i64::from(i32::MAX - 3) / rows.max(1)).then_some([
+            self.outer,
+            self.rows,
+            columns,
+            self.indices,
+        ])
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        matches!(dtypes, [dtype, DataType::Int32 | DataType::Int64] if self.geometry(*dtype).is_some())
+    }
+}
+
+pub(super) struct GatherNd {
+    pub(super) axes: Vec<usize>,
+    pub(super) opset: u64,
+    pub(super) rows: i32,
+    pub(super) columns: i32,
+    pub(super) tuples: usize,
+    pub(super) tuples_per_batch: usize,
+    pub(super) rows_per_batch: usize,
+    pub(super) output: Vec<usize>,
+}
+
+impl GatherNd {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "GatherND"
+            || !node.is_default_domain()
+            || opset < 11
+            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+            || node.outputs.len() != 1
+            || node.attributes.keys().any(|key| key != "batch_dims")
+        {
+            return None;
+        }
+        let batch_dims = match node.attr("batch_dims") {
+            None => 0,
+            Some(value) if opset >= 12 => usize::try_from(value.as_int()?).ok()?,
+            _ => return None,
+        };
+        let [data, indices] = shapes else { return None };
+        let (&tuple_width, index_prefix) = indices.split_last()?;
+        let end = batch_dims.checked_add(tuple_width)?;
+        if tuple_width == 0
+            || batch_dims > index_prefix.len()
+            || end > data.len()
+            || data[..batch_dims] != index_prefix[..batch_dims]
+        {
+            return None;
+        }
+        checked_dims(data)?;
+        checked_dims(indices)?;
+        let axes = data[batch_dims..end].to_vec();
+        let tuples = index_prefix.iter().product::<usize>();
+        let mut output = index_prefix.to_vec();
+        output.extend_from_slice(&data[end..]);
+        checked_dims(&output)?;
+        Some(Self {
+            opset,
+            rows: data[..end].iter().product::<usize>() as i32,
+            columns: data[end..].iter().product::<usize>() as i32,
+            tuples,
+            tuples_per_batch: index_prefix[batch_dims..].iter().product(),
+            rows_per_batch: axes.iter().product(),
+            axes,
+            output,
+        })
+    }
+
+    pub(super) fn columns_in_words(&self, dtype: DataType) -> Option<i32> {
+        let width = words_per_element(dtype)?;
+        let columns = self.columns.checked_mul(width)?;
+        let rows = i64::from(self.rows).max(self.tuples as i64);
+        (rows * i64::from(columns) <= i64::from(i32::MAX - 3)).then_some(columns)
+    }
+
+    pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
+        matches!(dtypes, [data, indices] if self.columns_in_words(*data).is_some()
+            && onnx_runtime_ir::scatter::validate_nd_index_type("GatherND", self.opset, *indices).is_ok())
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(GatherNdKernel {
+            backend: Arc::clone(backend),
+            graph: Mutex::new(None),
+            spec: self,
+            shapes: shapes.to_vec(),
+        }))
+    }
+}
+
+pub(super) struct GatherNdKernel {
+    pub(super) backend: Arc<Backend>,
+    pub(super) graph: Mutex<Option<(i32, DeviceGraph)>>,
+    pub(super) spec: GatherNd,
+    pub(super) shapes: Vec<Vec<usize>>,
+}
+
+impl Kernel for GatherNdKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([data, indices], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift GatherND requires data, indices and one output".into(),
+            ));
+        };
+        let valid = |input: &TensorView| {
+            input.device.device_type.is_host_accessible()
+                && input.is_contiguous()
+                && !input.is_absent()
+        };
+        if !valid(data)
+            || !valid(indices)
+            || data.shape != self.shapes[0]
+            || indices.shape != self.shapes[1]
+            || !self.spec.supports(&[data.dtype, indices.dtype])
+            || output.shape != self.spec.output
+            || output.dtype != data.dtype
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift GatherND requires dense whole-word data and supported integer tuple indices"
+                    .into(),
+            ));
+        }
+        data.validate()?;
+        indices.validate()?;
+        output.validate()?;
+        let source = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if !source.is_aligned() || !destination.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift GatherND received a null or unaligned tensor buffer".into(),
+            ));
+        }
+        let k = self.spec.axes.len();
+        let mut rows = Vec::with_capacity(self.spec.tuples);
+        for tuple in 0..self.spec.tuples {
+            let mut row = 0;
+            for (axis, &extent) in self.spec.axes.iter().enumerate() {
+                let slot = tuple * k + axis;
+                // SAFETY: indices is a validated contiguous integer tensor and slot lies within its shape.
+                let coord = unsafe {
+                    if indices.dtype == DataType::Int64 {
+                        indices.data_ptr::<i64>().add(slot).read_unaligned()
+                    } else {
+                        i64::from(indices.data_ptr::<i32>().add(slot).read_unaligned())
+                    }
+                };
+                let end = extent as i64;
+                if coord < -end || coord >= end {
+                    return Err(EpError::KernelFailed(format!(
+                        "ML Drift GatherND tuple {tuple} coordinate {axis} value {coord} is outside [{}, {end})",
+                        -end
+                    )));
+                }
+                let index = if coord < 0 { coord + end } else { coord };
+                row = row * extent + index as usize;
+            }
+            let batch = tuple / self.spec.tuples_per_batch;
+            rows.push((batch * self.spec.rows_per_batch + row) as i32);
+        }
+        let columns = self.spec.columns_in_words(data.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift GatherND exceeds backend word capacity".into())
+        })?;
+        let mut cache = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift GatherND graph cache lock is poisoned".into())
+        })?;
+        let mut error = [0; 1024];
+        let graph = match cache.as_ref() {
+            Some((cached, graph)) if *cached == columns => graph,
+            _ => {
+                let geometry = [1, self.spec.rows, columns, self.spec.tuples as i32];
+                let handle = compress::compile_indexed_copy(&self.backend.builder_api, geometry)?;
+                &cache
+                    .insert((
+                        columns,
+                        DeviceGraph {
+                            handle,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        // SAFETY: source, resolved row indices and output span the compiled dense matrices.
+        let status = unsafe {
+            graph.handle.run(
+                &[source.cast(), rows.as_ptr().cast()],
+                &[destination.cast()],
+                &mut error,
+            )
+        };
+        if status != 0 {
+            return Err(diagnostic("execute GatherND", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i32>> {
+    let count = input.shape.iter().product();
+    let convert = |index: i64| -> Result<i32> {
+        let bound = i64::from(bound);
+        if index < -bound || index >= bound {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather index {index} is outside [{}, {bound}); provide an index within the table",
+                -bound
+            )));
+        }
+        Ok(if index < 0 {
+            (index + bound) as i32
+        } else {
+            index as i32
+        })
+    };
+    if input.dtype == DataType::Int64 {
+        let data = input.data_ptr::<i64>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .copied()
+                .map(convert)
+                .collect();
+        }
+    } else {
+        let data = input.data_ptr::<i32>();
+        if !data.is_null() && data.is_aligned() {
+            // SAFETY: runtime validated the dense host view against the compiled shape.
+            return unsafe { std::slice::from_raw_parts(data, count) }
+                .iter()
+                .map(|&index| convert(i64::from(index)))
+                .collect();
+        }
+    }
+    Err(EpError::KernelFailed(
+        "ML Drift Gather index tensor is null or unaligned".into(),
+    ))
+}
+
+pub(super) struct GatherKernel {
+    pub(super) backend: Arc<Backend>,
+    pub(super) compiled: Mutex<Option<((bool, bool, i32), DeviceGraph)>>,
+    pub(super) shape: GatherShape,
+    pub(super) input_shapes: Vec<Vec<usize>>,
+    pub(super) immutable_table: bool,
+    pub(super) host_lookup: Option<Box<dyn Kernel>>,
+}
+
+impl Kernel for GatherKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_table = constants.first() == Some(&true);
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([table, indices], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather requires two inputs and one output".into(),
+            ));
+        };
+        if !self.shape.supports(&[table.dtype, indices.dtype])
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || output.dtype != table.dtype
+            || output.shape != self.shape.output
+            || !output.device.device_type.is_host_accessible()
+            || !output.is_contiguous()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Gather requires dense host inputs {:?} and same-type output {:?}",
+                self.input_shapes, self.shape.output
+            )));
+        }
+        table.validate()?;
+        indices.validate()?;
+        output.validate()?;
+        if let Some(lookup) = &self.host_lookup
+            && matches!(table.dtype, DataType::Int32 | DataType::Int64)
+        {
+            return lookup.execute(inputs, std::slice::from_mut(output));
+        }
+        let normalized = if self.shape.indices == 0 {
+            Vec::new()
+        } else {
+            normalize_indices(indices, self.shape.rows)?
+        };
+        if self.shape.output.contains(&0) {
+            return Ok(());
+        }
+        let geometry = self.shape.geometry(table.dtype).ok_or_else(|| {
+            EpError::KernelFailed("ML Drift Gather exceeds GPU word capacity".into())
+        })?;
+        let embedding = self.shape.embedding && table.dtype == DataType::Float32;
+        let immutable = embedding && self.immutable_table;
+        let key = (embedding, immutable, geometry[2]);
+        let table = table.data_ptr::<f32>();
+        let output = output.data_ptr_mut::<f32>();
+        if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Gather table or output is null or unaligned".into(),
+            ));
+        }
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Gather graph lock was poisoned".into()))?;
+        let mut error = [0; 1024];
+        let graph = match compiled.as_ref() {
+            Some((cached_key, graph)) if *cached_key == key => graph,
+            _ => {
+                let handle = if embedding {
+                    let constant = if immutable {
+                        let count = self.shape.rows as usize * self.shape.columns as usize;
+                        // SAFETY: the validated, aligned and contiguous FP32 table covers these elements.
+                        Some(unsafe { std::slice::from_raw_parts(table, count) })
+                    } else {
+                        None
+                    };
+                    gather_rows::compile(
+                        &self.backend.builder_api,
+                        self.shape.rows,
+                        self.shape.columns,
+                        self.shape.indices,
+                        constant,
+                    )?
+                } else {
+                    compress::compile_indexed_copy(&self.backend.builder_api, geometry)?
+                };
+                &compiled
+                    .insert((
+                        key,
+                        DeviceGraph {
+                            handle,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .1
+            }
+        };
+        let sources = [table.cast::<c_void>(), normalized.as_ptr().cast::<c_void>()];
+        let inputs = if immutable {
+            &sources[1..]
+        } else {
+            &sources[..]
+        };
+        // SAFETY: the live inputs and output match the graph's compiled signature.
+        let status = unsafe {
+            graph
+                .handle
+                .run(&inputs, &[output.cast::<c_void>()], &mut error)
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Gather", &error));
+        }
+        Ok(())
+    }
+}
