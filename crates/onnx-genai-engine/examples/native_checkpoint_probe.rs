@@ -411,6 +411,7 @@ struct ProcessUsage {
     cpu_seconds: f64,
     minor_page_faults: u64,
     major_page_faults: u64,
+    peak_rss_bytes: Option<u64>,
 }
 
 impl ProcessUsage {
@@ -419,6 +420,7 @@ impl ProcessUsage {
             cpu_seconds: self.cpu_seconds - earlier.cpu_seconds,
             minor_page_faults: self.minor_page_faults - earlier.minor_page_faults,
             major_page_faults: self.major_page_faults - earlier.major_page_faults,
+            peak_rss_bytes: self.peak_rss_bytes,
         }
     }
 }
@@ -438,6 +440,13 @@ fn process_usage() -> Option<ProcessUsage> {
             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1e6,
         minor_page_faults: u64::try_from(usage.ru_minflt).ok()?,
         major_page_faults: u64::try_from(usage.ru_majflt).ok()?,
+        peak_rss_bytes: if cfg!(target_os = "macos") {
+            u64::try_from(usage.ru_maxrss).ok()
+        } else if cfg!(target_os = "linux") {
+            u64::try_from(usage.ru_maxrss).ok()?.checked_mul(1024)
+        } else {
+            None
+        },
     })
 }
 #[cfg(not(unix))]
@@ -525,7 +534,7 @@ fn benchmark_forward(
             file.flush()?;
             println!(
                 "{}",
-                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"peak_rss_bytes":usage.and_then(|u|u.peak_rss_bytes),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
             );
         }
     }

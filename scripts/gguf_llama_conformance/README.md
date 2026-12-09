@@ -88,3 +88,50 @@ unchanged. The resulting SHA-256s are
 `06f4a130de04c04ff5e8b47481fea758ebdf07de889ab86e5791b4c87c7b6879` (float) and
 `dc2d4cd330a981f32771633e580c2c04ebaab3fccd3e97302e622c00e129af04` (Q4_0).
 The quantized differences are not diagnosed by this test.
+
+## Matched Qwen4 GGUF timing
+
+Use `scripts/benchmark_gguf_llama.py` for performance comparisons. It accepts
+the first shard of a split GGUF and records the identity of every shard. Build
+the Native probe with `--release`. For a same-device Metal comparison, configure
+the reference with `-DLLAMA_PROBE_METAL=ON`, and use a machine on which both
+runtimes can load the complete checkpoint and access the Metal device.
+
+```sh
+cargo build --locked --release -p onnx-genai-engine --no-default-features \
+  --features native-backend --example native_checkpoint_probe
+cmake -S scripts/gguf_llama_conformance -B /path/to/metal-llama-probe \
+  -DLLAMA_CPP_SOURCE=/path/to/llama.cpp -DCMAKE_BUILD_TYPE=Release -DLLAMA_PROBE_METAL=ON
+cmake --build /path/to/metal-llama-probe --target llama_checkpoint_probe
+
+python3 scripts/benchmark_gguf_llama.py \
+  --model /models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+  --native-probe target/release/examples/native_checkpoint_probe \
+  --llama-probe /path/to/metal-llama-probe/llama_checkpoint_probe \
+  --out /path/to/fresh-comparison \
+  --host-bytes "$HOST_ALLOWANCE_BYTES" --context 128 --threads 4 --gpu-layers 999 \
+  --atol "$LOGIT_ATOL" --rtol "$LOGIT_RTOL" \
+  --native-env="NXRT_ML_DRIFT_BACKEND_LIBRARY=$DRIFT_METAL_BACKEND" \
+  --native-arg=--plugin --native-arg="$DRIFT_PLUGIN" --native-arg=metal \
+  --native-arg="$WEIGHTS_ARENA_BYTES" --native-arg="$SESSION_ARENA_BYTES" \
+  --native-arg="$STEP_ARENA_BYTES" \
+  100 200 300
+```
+
+Set the backing and arena capacities for the measured device, and choose the
+logit tolerances before the run. Use `--gpu-layers 0` and omit the Native plugin
+options for a CPU control. The reference records requested offload and retains
+its stderr for inspecting actual placement. The Native probe writes the
+compiled graph and plugin partitions. Check both before attributing a result
+to GPU execution. Record the source revisions and build settings of the loaded
+Drift libraries alongside the result directory.
+
+The driver alternates process order across pairs and excludes warmups from the
+reported prefill and steady-state cached decode rates. Both probes use the same
+raw prompt IDs and teacher-force the final prompt ID at every decode step.
+Timing ends at synchronized host logits, before checking or writing the row.
+Load time is separate. Prefill here measures the forward to host logits, so it
+does not include tokenization, sampling, streaming, or request-level TTFT.
+Peak RSS is the process high-water mark on macOS and Linux and does not include
+a separate GPU memory measurement. Retain the full numerical comparison when
+interpreting any speed ratio.
