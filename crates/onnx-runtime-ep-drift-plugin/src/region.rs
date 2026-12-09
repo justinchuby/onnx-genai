@@ -1,5 +1,6 @@
 //! Compile static FP32 regions into one ML Drift graph.
 
+pub(super) mod builder;
 mod plan;
 mod rewrites;
 

@@ -209,6 +209,52 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
                             NxrtDriftLowerRegionBinary lower_binary, char *error,
                             size_t error_size);
 
+typedef struct NxrtDriftBuilderOutput {
+  uint32_t id;
+  int32_t shape[4];
+} NxrtDriftBuilderOutput;
+
+// The builder is an owned, single-threaded handle. Release it exactly once,
+// including after a failed call or successful finalize. Values belong to one
+// builder. UINT32_MAX signals an error and invalidates further builder calls
+// except release. Shapes and axes are in BHWC order.
+typedef struct NxrtDriftBuilderApi {
+  void *(*create)(char *error, size_t error_size);
+  void (*release)(void *builder);
+  uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
+  // Copies the dense FP32 data during the call.
+  uint32_t (*constant)(void *builder, const int32_t shape[4], const float *data,
+                       char *, size_t);
+  uint32_t (*tile)(void *builder, uint32_t value, const int32_t shape[4],
+                   char *, size_t);
+  uint32_t (*reshape)(void *builder, uint32_t value, const int32_t shape[4],
+                      char *, size_t);
+  uint32_t (*transpose)(void *builder, uint32_t value, const int32_t perm[4],
+                        char *, size_t);
+  uint32_t (*elementwise)(void *builder, uint32_t primitive, uint32_t left,
+                          uint32_t right, char *, size_t);
+  // Copies the shader byte span. The shader binds FP32 tensors left, right,
+  // and output, with output having the same shape as left.
+  uint32_t (*add_gpu_operation)(void *builder, uint32_t left, uint32_t right,
+                                 const char *code, size_t code_len, char *,
+                                 size_t);
+  // Transfers the compiled graph to the caller. Release the graph separately
+  // with nxrt_drift_release. Output shapes must match the caller's buffers.
+  // Output order and duplicate bindings are preserved.
+  NxrtDriftGraph *(*finalize)(void *builder, const NxrtDriftBuilderOutput *outputs,
+                              size_t output_count, char *, size_t);
+  uint32_t (*concat)(void *builder, uint32_t left, uint32_t right,
+                      uint32_t axis, char *, size_t);
+  uint32_t (*softmax)(void *builder, uint32_t value, char *, size_t);
+  uint32_t (*reduce_mean)(void *builder, uint32_t value, uint32_t axis,
+                           char *, size_t);
+  uint32_t (*rms_normalization)(void *builder, uint32_t value, float epsilon,
+                                 char *, size_t);
+} NxrtDriftBuilderApi;
+
+// The function table remains valid while the backend library is loaded.
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApi *nxrt_drift_builder_api_v1(void);
+
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
   NXRT_DRIFT_SOFTMAX_LAST = 1,

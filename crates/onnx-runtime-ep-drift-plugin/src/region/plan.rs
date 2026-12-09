@@ -13,7 +13,7 @@ use super::{FP32_REGION_INPUT, I64_CAST_REGION_INPUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum ValuePlan {
+pub(super) enum ValuePlan {
     Unused = 0,
     Live = 1,
     PackedProjection = 2,
@@ -59,7 +59,7 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift region: {detail}"))
 }
 
-fn elements(shape: [i32; 4]) -> Option<i32> {
+pub(super) fn elements(shape: [i32; 4]) -> Option<i32> {
     shape.into_iter().try_fold(1i32, |product, dim| {
         if dim <= 0 {
             return None;
@@ -223,6 +223,22 @@ pub(super) unsafe fn compile(
         })
         .collect();
     plan.optimize(inputs, &constants, &scalar_constants, results);
+    if let Some(commands) =
+        super::builder::Commands::resolve(inputs, &plan.instructions, &plan.values)
+    {
+        // SAFETY: this forwards the validated constant extent contract above.
+        return unsafe {
+            commands.compile(
+                &backend.builder_api,
+                inputs,
+                &constants,
+                &plan.instructions,
+                &plan.values,
+                results,
+            )
+        };
+    }
+
     let mut error = [0; 1024];
     // SAFETY: plan validation establishes descriptor and array extents. All
     // pointers and the lowering callback remain live until compilation returns.

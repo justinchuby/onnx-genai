@@ -163,6 +163,7 @@ struct Backend {
     name: String,
     compile: Compile,
     compile_region: CompileRegion,
+    builder_api: region::builder::Api,
     compile_matmul: CompileMatMul,
     compile_matmul_integer: matmul_integer::Compile,
     compile_quantized_conv: quantized_conv::Compile,
@@ -286,6 +287,21 @@ impl Backend {
                 compile_region: *library
                     .get(b"nxrt_drift_compile_typed_region_v6")
                     .map_err(symbol_error)?,
+                builder_api: {
+                    let get: libloading::Symbol<region::builder::GetApi> = library
+                        .get(b"nxrt_drift_builder_api_v1")
+                        .map_err(symbol_error)?;
+                    let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
+                        path: path.to_path_buf(),
+                        reason: "Drift backend returned no v1 builder table; rebuild the matching plugin and backend".into(),
+                    })?;
+                    region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "Drift v1 builder omits {name}; rebuild the matching plugin and backend"
+                        ),
+                    })?
+                },
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
