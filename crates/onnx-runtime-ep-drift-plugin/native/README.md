@@ -21,6 +21,10 @@ serializes calls on each compiled graph. Its lowering covers dense FP32 elementw
 Softmax and ReduceMean, and FP32 MatMul with matching batches or a shared right matrix, and row-wise FP32
 matrix Gather with integer indices. Host staging is explicit.
 
+Fused-region FP32 Add validation and lowering run in Rust during compilation
+through borrowed native builder handles. Other region lowerings remain native;
+the plugin and backend must come from matching builds.
+
 | Backend argument | Shared library Bazel target | Backend dependency |
 | --- | --- | --- |
 | `metal` | `libnxrt_drift_metal.dylib` | Xcode and a Metal GPU |
