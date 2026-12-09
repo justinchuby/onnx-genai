@@ -5602,39 +5602,6 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
-                             size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4) {
-      throw std::invalid_argument("ML Drift Cast input count is out of range");
-    }
-    const BHWC input_shape(1, 1, elements, 2);
-    const BHWC output_shape(1, 1, elements, 1);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
-    const auto output = LowerI64ToF32(builder, source);
-    graph->inputs = {source.id};
-    graph->outputs = {output.id};
-    graph->input_ports = {{input_shape, DataType::kInt32}};
-    graph->output_ports = {{output_shape}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Cast",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
 namespace {
 
 ml_drift::TensorHandle Binarize(ml_drift::GpuModelBuilder &builder,
@@ -9156,81 +9123,6 @@ MAIN_FUNCTION($0) {
     if (outputs & 4) add_output(key_gradient(p, g), kheads, sk);
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift AttentionVJP",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_sum_to_shape(const int32_t geometry[3], const int32_t *stages,
-                               size_t stage_count, char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!geometry || (stage_count != 0 && !stages)) {
-      throw std::invalid_argument("ML Drift SumToShape requires geometry and reduction stages");
-    }
-    const int input_count = geometry[0], output_count = geometry[1], storage = geometry[2];
-    if (input_count < 0 || output_count <= 0 || storage < 0 || storage > 2 ||
-        ((stage_count == 0) != (input_count == 0))) {
-      throw std::invalid_argument("ML Drift SumToShape has invalid reduction geometry");
-    }
-    Channels(&output_count, 1);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const DataType dtype = storage ? DataType::kInt32 : DataType::kFloat32;
-    const BHWC output_shape(1, 1, 1, storage ? (output_count + 1) / 2 : output_count);
-    const BHWC input_shape(1, 1, 1, std::max(1, storage ? (input_count + 1) / 2 : input_count));
-    const auto input = builder.AddTensor(input_shape, dtype);
-    TensorHandle output;
-    if (input_count == 0) {
-      output = builder.AddTensor(output_shape, dtype);
-      auto fill = FlatOutputProgram(output);
-      fill->AddSrcTensor("placeholder", input.tensor_desc);
-      if (storage) {
-        fill->code_ += R"(
-  args.dst.Write(ucl::Init<int4>(args.placeholder.Read(0, 0, 0).x), 0, 0, slice);
-}
-)";
-      } else {
-        fill->code_ += R"(
-  args.dst.Write(ucl::Init<float4>(args.placeholder.Read(0, 0, 0).x), 0, 0, slice);
-}
-)";
-      }
-      builder.AddGpuOperation({input}, output, std::move(fill), "onnax_sum_to_shape_zero");
-    } else {
-      auto values = storage ? UnpackFloat16Words(builder, input, input_count, storage == 2)
-                            : input;
-      int count = input_count;
-      for (size_t stage = 0; stage < stage_count; ++stage) {
-        const auto *shape = stages + stage * 3;
-        if (Channels(shape, 3) != count || shape[1] <= 1) {
-          throw std::invalid_argument("ML Drift SumToShape reduction stage does not match its input");
-        }
-        auto matrix = builder.Reshape(values, BHWC(1, shape[0], shape[1], shape[2]));
-        values = builder.Reduce(matrix, Reduce::Type::kSum, {Axis::kWidth});
-        count /= shape[1];
-      }
-      if (count != output_count) {
-        throw std::invalid_argument("ML Drift SumToShape reduction stages do not reach the target count");
-      }
-      values = builder.Reshape(values, BHWC(1, 1, 1, count));
-      output = storage ? PackFloat16Words(builder, values, count, storage == 2) : values;
-    }
-    graph->inputs = {input.id};
-    graph->input_ports = {{input_shape, dtype}};
-    graph->outputs = {output.id};
-    graph->output_ports = {{output_shape, dtype}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift SumToShape",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

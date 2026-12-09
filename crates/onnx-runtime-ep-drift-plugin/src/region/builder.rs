@@ -319,7 +319,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn reshape(&mut self, input: Value, output: Shape) -> Result<Value> {
+    pub(crate) fn reshape(&mut self, input: Value, output: Shape) -> Result<Value> {
         if input.shape == output {
             return Ok(input);
         }
@@ -343,7 +343,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn i64_import(&mut self, output: Shape) -> Result<Value> {
+    pub(crate) fn i64_import(&mut self, output: Shape) -> Result<Value> {
         let count = elements(output)
             .filter(|&count| count <= (i32::MAX - 3) / 4)
             .ok_or_else(|| {
@@ -1041,7 +1041,7 @@ pub(crate) enum ProjectionOutputs<'a> {
     Joined { shape: Shape, shader: &'a str },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WordFormat {
     Float16 = 1,
     BFloat16 = 2,
@@ -1055,7 +1055,11 @@ pub(crate) struct ShaderPort<'a> {
 }
 
 impl Builder<'_> {
-    fn flat_float_input(&mut self, count: i32, packed: Option<WordFormat>) -> Result<Value> {
+    pub(crate) fn flat_float_input(
+        &mut self,
+        count: i32,
+        packed: Option<WordFormat>,
+    ) -> Result<Value> {
         if let Some(format) = packed {
             let words = self.word_input([1, 1, 1, (count + 1) / 2])?;
             self.cast_float16_words(words, count, format, true)
@@ -1065,7 +1069,7 @@ impl Builder<'_> {
         }
     }
 
-    fn finish_flat_float(
+    pub(crate) fn finish_flat_float(
         mut self,
         result: Value,
         count: i32,
