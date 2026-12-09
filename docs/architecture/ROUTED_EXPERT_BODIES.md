@@ -117,6 +117,14 @@ not total active memory, physical residency or expert placement. No limit is
 selected automatically, and no new per-inference option query, reservation or
 quota return is added.
 
+The [cold-configuration qualification](../validation/plugin-cold-config-20261208/README.md)
+checks standard getters, creation-failure cleanup, actual MLX option precedence,
+compile-off behavior and default capture. A configured 512 MiB MLX free-cache
+short run of the original model preserves all complete vocabulary outputs.
+MLX [#190](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/190) fixes the
+session compile-off switch to remove regional capture as well as whole-plan
+capture; it leaves enabled families' independent guards intact.
+
 The standalone Host advertises its actual CPU Host-device identity to the
 explicit backend; it does not infer or synthesize a GPU inventory from a provider
 name. A backend must accept that Host binding or manage its own accelerator
