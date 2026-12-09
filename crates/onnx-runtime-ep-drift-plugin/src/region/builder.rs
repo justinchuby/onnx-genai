@@ -66,7 +66,7 @@ builder_functions! {
     batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, projection::FillWeights, *mut c_char, usize) -> u32,
     add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
-    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
+    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, u32, *const c_char, usize, *mut c_char, usize) -> u32,
     unary: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     strided_slice: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, *const i32, *const i32, *mut c_char, usize) -> u32,
     padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
@@ -117,12 +117,12 @@ pub(crate) struct ShaderInput {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
-struct Value {
+pub(crate) struct Value {
     id: u32,
     shape: Shape,
 }
 
-struct Builder<'a> {
+pub(crate) struct Builder<'a> {
     api: &'a Api,
     handle: NonNull<c_void>,
 }
@@ -135,7 +135,7 @@ impl Drop for Builder<'_> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(api: &'a Api) -> Result<Self> {
+    pub(crate) fn new(api: &'a Api) -> Result<Self> {
         let mut error = [0; 1024];
         // SAFETY: the loaded API receives a writable diagnostic buffer.
         let handle = unsafe { (api.create)(error.as_mut_ptr(), error.len()) };
@@ -210,7 +210,7 @@ impl<'a> Builder<'a> {
         self.geometry("reshape", input, output, output, self.api.reshape)
     }
 
-    fn word_input(&mut self, shape: Shape) -> Result<Value> {
+    pub(crate) fn word_input(&mut self, shape: Shape) -> Result<Value> {
         let api = self.api;
         self.value("bind INT32 words", shape, |handle, error, capacity| {
             // SAFETY: the word shape is borrowed for this call.
@@ -425,10 +425,20 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    fn named_shader<const N: usize>(
+    pub(crate) fn named_shader<const N: usize>(
         &mut self,
         inputs: [(&CStr, Value); N],
         output: Shape,
+        source: &str,
+    ) -> Result<Value> {
+        self.typed_shader(inputs, output, ShaderStorage::Float32, source)
+    }
+
+    fn typed_shader<const N: usize>(
+        &mut self,
+        inputs: [(&CStr, Value); N],
+        output: Shape,
+        storage: ShaderStorage,
         source: &str,
     ) -> Result<Value> {
         let inputs = inputs.map(|(name, value)| ShaderInput {
@@ -445,6 +455,7 @@ impl<'a> Builder<'a> {
                     inputs.as_ptr(),
                     inputs.len(),
                     output.as_ptr(),
+                    storage as u32,
                     source.as_ptr().cast(),
                     source.len(),
                     error,
@@ -455,7 +466,11 @@ impl<'a> Builder<'a> {
     }
 
     fn slice(&mut self, input: Value, instruction: &RegionNode) -> Result<Value> {
-        let slice = layout::Slice::new(input.shape, instruction.output, instruction.geometry)?;
+        self.slice_value(input, instruction.output, instruction.geometry)
+    }
+
+    fn slice_value(&mut self, input: Value, output: Shape, geometry: [i32; 8]) -> Result<Value> {
+        let slice = layout::Slice::new(input.shape, output, geometry)?;
         let swap = |builder: &mut Self, value: Value| {
             let permutation = layout::SWAP_WIDTH_CHANNELS;
             builder.geometry(
@@ -537,7 +552,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
+    pub(crate) fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
         let mut error = [0; 1024];
         // SAFETY: output IDs, expected shapes and the diagnostic buffer remain live through
         // synchronous compilation. The returned graph owns its native backend.
@@ -554,6 +569,30 @@ impl<'a> Builder<'a> {
     }
 }
 
+#[repr(u32)]
+enum ShaderStorage {
+    Float32 = 0,
+    Int32 = 1,
+}
+
+pub(crate) fn word_shader<const N: usize>(
+    api: &Api,
+    inputs: [(&CStr, Shape); N],
+    output: Shape,
+    source: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let mut values = Vec::with_capacity(N);
+    for (name, shape) in inputs {
+        values.push((name, builder.word_input(shape)?));
+    }
+    let values: [(&CStr, Value); N] = values
+        .try_into()
+        .map_err(|_| invalid("word shader input count changed"))?;
+    let output = builder.typed_shader(values, output, ShaderStorage::Int32, source)?;
+    builder.finish(&[output])
+}
+
 pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void>> {
     let [batch, right_batch, rows, inner, columns] = dims;
     let mut builder = Builder::new(api)?;
@@ -566,6 +605,44 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void
     };
     let output = [1, batch, rows, columns];
     let result = builder.dynamic_matmul(left, right, output)?;
+    builder.finish(&[result])
+}
+
+pub(crate) fn expand(api: &Api, input: Shape, output: Shape) -> Result<NonNull<c_void>> {
+    if input
+        .into_iter()
+        .zip(output)
+        .any(|(from, to)| from != 1 && from != to)
+    {
+        return Err(invalid(format!(
+            "cannot expand {input:?} to {output:?}; each source extent must match or be one"
+        )));
+    }
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this declares an unbound FP32 runtime input port.
+    let input = unsafe { builder.input(input, None)? };
+    let result = builder.tile(input, output)?;
+    builder.finish(&[result])
+}
+
+pub(crate) fn slice(
+    api: &Api,
+    input: Shape,
+    starts: Shape,
+    steps: Shape,
+    output: Shape,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this declares an unbound FP32 runtime input port.
+    let input = unsafe { builder.input(input, None)? };
+    let geometry = std::array::from_fn(|axis| {
+        if axis < 4 {
+            starts[axis]
+        } else {
+            steps[axis - 4]
+        }
+    });
+    let result = builder.slice_value(input, output, geometry)?;
     builder.finish(&[result])
 }
 
@@ -1923,6 +2000,7 @@ MAIN_FUNCTION($0) {
         inputs: *const ShaderInput,
         count: usize,
         output: *const i32,
+        _: u32,
         _: *const c_char,
         _: usize,
         _: *mut c_char,

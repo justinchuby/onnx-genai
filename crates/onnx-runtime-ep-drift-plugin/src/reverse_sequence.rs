@@ -1,6 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -10,10 +9,7 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{DataType, Node, checked_numel};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, u32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
 pub(super) struct ReverseSequence {
     axes: Axes,
@@ -140,23 +136,21 @@ impl Kernel for ReverseKernel {
         let device = match graph.as_ref() {
             Some((cached, device)) if *cached == words => device,
             _ => {
-                // SAFETY: all geometry is positive and was checked against the signed backend limits.
-                let handle = unsafe {
-                    (self.backend.compile_reverse_sequence)(
-                        plan.batch as i32,
-                        plan.time as i32,
-                        words,
-                        u32::from(plan.batch_first),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let batch = plan.batch as i32;
+                let time = plan.time as i32;
+                let shape = [1, 1, batch * time, words];
+                let shader = reverse_shader(batch, time, plan.batch_first);
+                let handle = builder::word_shader(
+                    &self.backend.builder_api,
+                    [(c"input", shape), (c"lengths", [1, 1, batch, 1])],
+                    shape,
+                    &shader,
+                )?;
                 &graph
                     .insert((
                         words,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile ReverseSequence", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -219,4 +213,35 @@ impl Kernel for ReverseKernel {
         }
         Ok(())
     }
+}
+
+fn reverse_shader(batch: i32, time: i32, batch_first: bool) -> String {
+    let (b, t, src) = if batch_first {
+        (
+            format!("block / {time}"),
+            format!("block % {time}"),
+            format!("b * {time} + src_time"),
+        )
+    } else {
+        (
+            format!("block % {batch}"),
+            format!("block / {batch}"),
+            format!("src_time * {batch} + b"),
+        )
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int block = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (block >= args.output.Width() || slice >= args.output.Slices()) return;
+  int b = {b};
+  int t = {t};
+  int length = args.lengths.Read(b, 0, 0).x;
+  int src_time = t < length ? length - 1 - t : t;
+  int src = {src};
+  args.output.Write(args.input.Read(src, 0, slice), block, 0, slice);
+}}
+"#
+    )
 }

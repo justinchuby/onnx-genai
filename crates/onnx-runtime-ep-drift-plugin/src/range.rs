@@ -1,8 +1,7 @@
 //! Construction of a Range with a runtime scalar extent.
 
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
@@ -12,9 +11,8 @@ use onnx_runtime_ir::{
     range::{float32_len, integer_len},
 };
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
 type Geometry = [i32; 2];
 
 pub(super) fn matches(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> bool {
@@ -139,16 +137,12 @@ impl Kernel for RangeKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: the word count fits the backend's signed indexing range.
-                let handle = unsafe {
-                    (self.backend.compile_range)(count, mode, error.as_mut_ptr(), error.len())
-                };
+                let handle = compile(&self.backend.builder_api, geometry)?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Range", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -171,3 +165,83 @@ impl Kernel for RangeKernel {
         Ok(())
     }
 }
+
+fn compile(api: &builder::Api, [count, mode]: Geometry) -> Result<std::ptr::NonNull<c_void>> {
+    let params_shape = [1, 1, 1, 4];
+    let shape = [1, 1, 1, count * mode.max(1)];
+    if mode == 0 {
+        // Keep the rounded product in a separate dispatch before adding the
+        // start value, matching CPU arithmetic on drivers that contract FMA.
+        let mut graph = builder::Builder::new(api)?;
+        let params = graph.word_input(params_shape)?;
+        let product = graph.named_shader([(c"params", params)], shape, FLOAT_PRODUCT)?;
+        let result = graph.named_shader(
+            [(c"params", params), (c"product", product)],
+            shape,
+            FLOAT_ADD,
+        )?;
+        graph.finish(&[result])
+    } else {
+        let shader = INTEGER_RANGE.replace("WORDS_PER_VALUE", &mode.to_string());
+        builder::word_shader(api, [(c"params", params_shape)], shape, &shader)
+    }
+}
+
+const FLOAT_PRODUCT: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float step = ucl::Reinterpret<int, float>(args.params.Read(0, 0, 0).z);
+  float4 value = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    value[lane] = ucl::Convert<float>(index) * step;
+  }
+  args.output.Write(value, 0, 0, slice);
+}
+"#;
+
+const FLOAT_ADD: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float start = ucl::Reinterpret<int, float>(args.params.Read(0, 0, 0).x);
+  float4 value = args.product.Read(0, 0, slice) + ucl::Init<float4>(start);
+  args.output.Write(value, 0, 0, slice);
+}
+"#;
+
+const INTEGER_RANGE: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 parameters = args.params.Read(0, 0, 0);
+  uint start_low = ucl::Reinterpret<int, uint>(parameters.x);
+  uint start_high = ucl::Reinterpret<int, uint>(parameters.y);
+  uint step_low = ucl::Reinterpret<int, uint>(parameters.z);
+  uint step_high = ucl::Reinterpret<int, uint>(parameters.w);
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = slice * 4 + lane;
+    if (word < args.output.Channels()) {
+      uint index = ucl::Convert<uint>(word / WORDS_PER_VALUE);
+      uint low = start_low + index * step_low;
+      uint value = low;
+      if (WORDS_PER_VALUE == 2 && (word & 1) != 0) {
+        // Upper half of a 32-by-32 product using 16-bit limbs.
+        uint index_low = index & 65535u;
+        uint index_high = index >> 16u;
+        uint delta_low = step_low & 65535u;
+        uint delta_high = step_low >> 16u;
+        uint middle = index_high * delta_low + ((index_low * delta_low) >> 16u);
+        uint cross = index_low * delta_high + (middle & 65535u);
+        uint high_product = index_high * delta_high + (middle >> 16u) + (cross >> 16u);
+        value = start_high + index * step_high + high_product;
+        if (low < start_low) value += 1u;
+      }
+      result[lane] = ucl::Reinterpret<uint, int>(value);
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

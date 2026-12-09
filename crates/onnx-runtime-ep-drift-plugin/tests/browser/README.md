@@ -91,14 +91,10 @@ successful handles until the host module is destroyed.
 The packaged Session host includes an optional test using the FP32
 SmolLM2-135M-Instruct ONNX export with `input_ids`, `attention_mask`, `position_ids`, and
 `past_key_values.*` / `present.*` ports. Externalize its initializer data
-without changing the graph or weights using Python's `onnx` package. Run
-the shared decoder preparation script first to add inferred intermediate
-value information.
+without changing the graph or weights using Python's `onnx` package.
 
 ```sh
-python3 crates/onnx-runtime-ep-drift-plugin/native/decoder_prepare.py \
-  /path/to/model.onnx /path/to/model-inferred.onnx
-python3 - /path/to/model-inferred.onnx /tmp/nxrt-smollm2-external <<'PY'
+python3 - /path/to/model.onnx /tmp/nxrt-smollm2-external <<'PY'
 from pathlib import Path
 import sys
 import onnx
@@ -106,8 +102,11 @@ import onnx
 destination = Path(sys.argv[2])
 destination.mkdir(parents=True, exist_ok=True)
 model = onnx.load(sys.argv[1])
+annotated = onnx.shape_inference.infer_shapes(
+    model, check_type=True, strict_mode=True, data_prop=True,
+)
 onnx.save_model(
-    model, destination / "smollm2.onnx", save_as_external_data=True,
+    annotated, destination / "smollm2.onnx", save_as_external_data=True,
     all_tensors_to_one_file=True, location="weights.data", size_threshold=4096,
 )
 PY

@@ -128,8 +128,8 @@ fn trilu_preserves_fixed_width_bits_and_runtime_diagonals() -> anyhow::Result<()
 }
 
 #[test]
-#[ignore = "requires a new Drift plugin and a backend built before width-aware Trilu"]
-fn rejects_stale_trilu_backend() -> anyhow::Result<()> {
+#[ignore = "requires a new Drift plugin and a backend with the previous builder ABI"]
+fn rejects_stale_builder_backend() -> anyhow::Result<()> {
     let backend = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
             .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the old Drift backend")?,
@@ -143,11 +143,11 @@ fn rejects_stale_trilu_backend() -> anyhow::Result<()> {
         .build()
     {
         Err(error) => format!("{error:#}"),
-        Ok(_) => anyhow::bail!("the plugin unexpectedly accepted a stale Trilu backend"),
+        Ok(_) => anyhow::bail!("the plugin unexpectedly accepted a stale builder backend"),
     };
     anyhow::ensure!(
         error.contains(&backend.display().to_string())
-            && error.contains("nxrt_drift_compile_trilu_v2")
+            && error.contains("nxrt_drift_builder_api_v5")
             && error.contains("rebuild"),
         "stale backend error must name the library and explain how to rebuild it: {error}"
     );

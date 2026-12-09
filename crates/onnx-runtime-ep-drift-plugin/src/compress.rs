@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -7,9 +7,35 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, checked_numel};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+/// Compile the bit-preserving row copy shared by Compress, Gather and GatherND.
+pub(super) fn compile_indexed_copy(
+    api: &builder::Api,
+    [outer, rows, inner, selected]: [i32; 4],
+) -> Result<NonNull<c_void>> {
+    const SOURCE: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int outer = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || outer >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  int selected = args.indices.Read(row, 0, 0).x;
+  int4 words = args.input.Read(selected, outer, slice);
+  args.output.Write(words, row, outer, slice);
+}
+"#;
+    builder::word_shader(
+        api,
+        [
+            (c"input", [1, outer, rows, inner]),
+            (c"indices", [1, 1, selected, 1]),
+        ],
+        [1, outer, selected, inner],
+        SOURCE,
+    )
+}
 
 pub(super) struct Compress {
     input: Vec<usize>,
@@ -164,20 +190,12 @@ impl Kernel for CompressKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: all dimensions form a checked four-integer descriptor.
-                let handle = unsafe {
-                    (self.backend.compile_indexed_copy)(
-                        geometry.as_ptr(),
-                        message.as_mut_ptr(),
-                        message.len(),
-                    )
-                };
+                let handle = compile_indexed_copy(&self.backend.builder_api, geometry)?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Compress", &message))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))

@@ -248,7 +248,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV4 {
+typedef struct NxrtDriftBuilderApiV5 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -294,9 +294,9 @@ typedef struct NxrtDriftBuilderApiV4 {
                                        const char *code, size_t code_len,
                                        char *, size_t);
   // Copies the shader and source names. Sources retain their tensor types.
-  // The FP32 destination is named output.
+  // The destination is named output. Storage: 0 = FP32, 1 = INT32.
   uint32_t (*add_shader)(void *builder, const NxrtDriftShaderInput *inputs,
-                         size_t input_count, const int32_t output[4],
+                         size_t input_count, const int32_t output[4], uint32_t output_storage,
                          const char *code, size_t code_len, char *, size_t);
   uint32_t (*unary)(void *builder, uint32_t primitive, uint32_t value,
                      char *, size_t);
@@ -308,10 +308,10 @@ typedef struct NxrtDriftBuilderApiV4 {
   uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
                         const int32_t after[4], uint32_t reflect, float constant,
                         char *, size_t);
-} NxrtDriftBuilderApiV4;
+} NxrtDriftBuilderApiV5;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV5 *nxrt_drift_builder_api_v5(void);
 
 // Optional 32-wide subgroup shader primitive with an explicit global grid.
 typedef uint32_t (*NxrtDriftAddSubgroupShader)(
@@ -401,11 +401,6 @@ nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *d
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_select(uint32_t select, const int32_t *shapes,
                          const int32_t *output, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_reverse_sequence(int32_t batch, int32_t time, int32_t words,
-                                    uint32_t batch_first, char *error,
-                                    size_t error_size);
 
 // Integer codes and optional zero points use signed INT32 wire lanes.
 // lower < upper selects quantization and specifies its saturation bounds.
@@ -504,16 +499,7 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size);
 
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_expand(const int32_t *input, const int32_t *output,
-                         char *error, size_t error_size);
-
 // Positive BHWC input and output sizes with resolved first indices and strides.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_slice(const int32_t *input, const int32_t *starts,
-                        const int32_t *strides, const int32_t *counts,
-                        char *error, size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size);
@@ -582,11 +568,6 @@ nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
 
 // Trilu preserves fixed-width element bits. The second input is an INT32
 // scalar diagonal normalized to [-rows, columns] before submission.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_trilu_v2(int32_t matrices, int32_t rows, int32_t columns,
-                            uint32_t element_bytes, uint32_t upper, char *error,
-                            size_t error_size);
-
 // Compile a bit-preserving GPU copy of contiguous 32-bit words.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_copy_words(int32_t words, char *error, size_t error_size);
@@ -606,11 +587,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
                                    size_t rank, int32_t elements, int32_t element_bytes,
                                    char *error, size_t error_size);
-
-// Range mode: 0 = FP32, 1 = INT32, 2 = INT64.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_range(int32_t count, int32_t mode, char *error,
-                         size_t error_size);
 
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
@@ -833,18 +809,6 @@ nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
 NxrtDriftGraph *
 nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
                           size_t error_size);
-
-NxrtDriftGraph *
-nxrt_drift_compile_one_hot(const int32_t geometry[4], char *error,
-                          size_t error_size);
-
-NxrtDriftGraph *
-nxrt_drift_compile_eye_like(const int32_t geometry[4], uint32_t one_low,
-                            uint32_t one_high, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_indexed_copy(const int32_t geometry[4], char *error,
-                           size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,

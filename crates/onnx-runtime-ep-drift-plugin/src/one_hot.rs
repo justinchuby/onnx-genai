@@ -1,18 +1,13 @@
 //! Dense OneHot generation with a runtime depth and bit-preserving values.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, checked_numel, squeeze::normalize_axes};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
 type Geometry = [i32; 4];
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) struct OneHot {
     axis: usize,
@@ -172,20 +167,22 @@ impl Kernel for OneHotKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: the descriptor and output error buffer are valid throughout compilation.
-                let handle = unsafe {
-                    (self.backend.compile_one_hot)(
-                        geometry.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let [count, depth, inner, width] = geometry;
+                let source = one_hot_shader(depth, inner, width);
+                let handle = builder::word_shader(
+                    &self.backend.builder_api,
+                    [
+                        (c"indices", [1, 1, 1, count]),
+                        (c"values", [1, 1, 1, 2 * width]),
+                    ],
+                    [1, 1, 1, words as i32],
+                    &source,
+                )?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile OneHot", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -221,4 +218,30 @@ impl Kernel for OneHotKernel {
         }
         Ok(())
     }
+}
+
+fn one_hot_shader(depth: i32, inner: i32, width: i32) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  int4 values = args.values.Read(0, 0, 0);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int word = s * 4 + lane;
+    if (word < args.output.Channels()) {{
+      int element = word / {width};
+      int group = element / {inner};
+      int index = group / {depth} * {inner} + element % {inner};
+      int4 choices = args.indices.Read(0, 0, index / 4);
+      int offset = word % {width};
+      if (choices[index % 4] == group % {depth}) offset += {width};
+      result[lane] = values[offset];
+    }}
+  }}
+  args.output.Write(result, 0, 0, s);
+}}
+"#
+    )
 }
