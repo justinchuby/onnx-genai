@@ -731,7 +731,7 @@ pub(crate) struct ShaderPort<'a> {
     pub name: &'a CStr,
     pub shape: Shape,
     pub packed: Option<WordFormat>,
-    pub preprocess: Option<&'a str>,
+    pub transform: Option<&'a str>,
 }
 
 impl Builder<'_> {
@@ -809,7 +809,7 @@ pub(crate) fn fixed_shader_graph(
             // SAFETY: external FP32 ports have no borrowed constant backing.
             unsafe { builder.input(port.shape, None)? }
         };
-        let input = if let Some(source) = port.preprocess {
+        let input = if let Some(source) = port.transform {
             builder.named_shader([(c"input", input)], port.shape, source)?
         } else {
             input
@@ -851,10 +851,22 @@ pub(crate) fn fixed_shader_graph(
         )?;
     }
     for (port, result) in outputs.iter().zip(&mut results) {
-        if let Some(format) = port.packed {
+        let pack = |builder: &mut Builder<'_>, value: Value, format| {
             let count = count(port.shape)?;
-            let flat = builder.reshape(*result, [1, 1, 1, count])?;
-            *result = builder.cast_float16_words(flat, count, format, false)?;
+            let flat = builder.reshape(value, [1, 1, 1, count])?;
+            builder.cast_float16_words(flat, count, format, false)
+        };
+        if let Some(source) = port.transform {
+            if let Some(format) = port.packed {
+                let rounded = pack(&mut builder, *result, format)?;
+                let floats =
+                    builder.cast_float16_words(rounded, count(port.shape)?, format, true)?;
+                *result = builder.reshape(floats, port.shape)?;
+            }
+            *result = builder.named_shader([(c"input", *result)], port.shape, source)?;
+        }
+        if let Some(format) = port.packed {
+            *result = pack(&mut builder, *result, format)?;
         }
     }
     builder.finish(&results)
