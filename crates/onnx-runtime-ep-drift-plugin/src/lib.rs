@@ -171,7 +171,7 @@ impl Backend {
                 .release_executable
                 .ok_or_else(|| missing("release_executable"))?;
             let builder_api =
-                region::builder::Api::new(primitive_api.clone()).map_err(|error| {
+                region::builder::Api::new(primitive_api.clone(), &name).map_err(|error| {
                     EpError::EpLoadFailed {
                         path: path.to_path_buf(),
                         reason: format!("query ML Drift v3 builder capabilities: {error}"),

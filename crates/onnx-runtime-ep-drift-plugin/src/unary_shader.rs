@@ -272,3 +272,38 @@ const TRIG_POLYNOMIAL: &str = r#"
     }
     if ((quadrant & 2) != 0) value = -value;
 "#;
+
+// GLSL log has undefined behavior for nonpositive values and may flush subnormals.
+// Classify the original FP32 bits before invoking the intrinsic.
+pub(crate) const GLES_LOG: &str = r#"
+MAIN_FUNCTION($0) {
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  float4 value = args.src.Read(x, y, s, b);
+  float4 result;
+  for (int lane = 0; lane < 4; ++lane) {
+    uint bits = floatBitsToUint(value[lane]);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude == 0u) {
+      result[lane] = uintBitsToFloat(0xff800000u);
+    } else if (magnitude > 0x7f800000u) {
+      result[lane] = value[lane];
+    } else if ((bits & 0x80000000u) != 0u) {
+      result[lane] = uintBitsToFloat(0x7fc00000u);
+    } else if (magnitude < 0x00800000u) {
+      // A positive subnormal is its integer mantissa times 2^-149.
+      result[lane] = log(float(magnitude)) - 103.2789299034f;
+    } else if (magnitude == 0x7f800000u) {
+      result[lane] = value[lane];
+    } else {
+      result[lane] = log(value[lane]);
+    }
+  }
+  args.output.Write(result, x, y, s, b);
+}
+"#;

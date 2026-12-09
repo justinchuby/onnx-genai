@@ -447,8 +447,6 @@ NxrtDriftStatus Unary(NxrtDriftBuilder *builder, NxrtDriftUnary operation,
     const auto kind = Primitive(operation, operations, "Unknown Drift unary primitive");
     const auto &value = Value(context, input);
     RequireFloat(value, "Native Drift unary primitives currently require FP32 storage");
-    if (operation == NXRT_DRIFT_FFI_LOG)
-      return LowerLog(graph, value, context.backend->Info());
     return graph.Elementwise(value, kind);
   });
 }
