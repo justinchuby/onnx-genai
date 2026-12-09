@@ -456,3 +456,83 @@ fn metal_v1_session_graph_moves_between_threads() -> anyhow::Result<()> {
     assert_eq!(output.as_slice(), f32_bytes(&[3.0, -1.0]));
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v1 Metal backend with ordered batch support"]
+fn metal_v1_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
+    use super::builder::{Binary, Unary};
+
+    let device = metal_device()?;
+    let info = device.info()?;
+    assert_ne!(
+        info.capabilities & ffi::NXRT_DRIFT_FFI_ORDERED_BATCH as u64,
+        0,
+        "the Metal backend must advertise ordered batch submission"
+    );
+
+    let tensor = Tensor::new([1, 1, 1, 8], Scalar::F32)?;
+    let mut builder = device.builder()?;
+    let input = builder.input(tensor)?;
+    let one = builder.constant(
+        Tensor::new([1, 1, 1, 1], Scalar::F32)?,
+        &1_f32.to_ne_bytes(),
+    )?;
+    let incremented = builder.binary(Binary::Add, &input, &one)?;
+    let negated = builder.unary(Unary::Neg, &incremented)?;
+    let executable = builder.compile(&[incremented, negated])?;
+
+    let values = [1., -2., 3., -4., 5., -6., 7., -8.];
+    let host = f32_bytes(&values);
+    let mut first = device.allocate(host.len(), true)?;
+    let mut second = device.allocate(host.len(), true)?;
+    let mut third = device.allocate(host.len(), true)?;
+    let mut last_negated = device.allocate(host.len(), true)?;
+    first.host_bytes()?.copy_from_slice(&host);
+    second.host_bytes()?.fill(0);
+    third.host_bytes()?.fill(0);
+    last_negated.host_bytes()?.fill(0);
+
+    let a = first.span(0..host.len())?;
+    let b = second.span(0..host.len())?;
+    let c = third.span(0..host.len())?;
+    let negated = last_negated.span(0..host.len())?;
+    // Use the same executable with distinct bindings at each dispatch. The
+    // chain reads the preceding result, overwrites the initial input only at
+    // the end, and writes the secondary output to one shared span each time.
+    device.execute(&[
+        Dispatch {
+            executable: &executable,
+            inputs: &[a],
+            outputs: &[b, negated],
+        },
+        Dispatch {
+            executable: &executable,
+            inputs: &[b],
+            outputs: &[c, negated],
+        },
+        Dispatch {
+            executable: &executable,
+            inputs: &[c],
+            outputs: &[a, negated],
+        },
+    ])?;
+
+    assert_eq!(
+        &*second.host_bytes()?,
+        f32_bytes(&values.map(|x| x + 1.)).as_slice()
+    );
+    assert_eq!(
+        &*third.host_bytes()?,
+        f32_bytes(&values.map(|x| x + 2.)).as_slice()
+    );
+    assert_eq!(
+        &*first.host_bytes()?,
+        f32_bytes(&values.map(|x| x + 3.)).as_slice()
+    );
+    assert_eq!(
+        &*last_negated.host_bytes()?,
+        f32_bytes(&values.map(|x| -(x + 3.))).as_slice()
+    );
+    Ok(())
+}
