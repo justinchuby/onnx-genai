@@ -267,6 +267,65 @@ fn extend_projection(
     Some(())
 }
 
+fn input_head_transpose(
+    graph: &Graph,
+    output: ValueId,
+    expected_heads: usize,
+) -> Option<([onnx_runtime_ir::NodeId; 3], ValueId, i64)> {
+    let producer = |value: ValueId| graph.value(value).producer.map(|id| graph.node(id));
+    let flatten = producer(output)?;
+    let (transposed, flat_shape) = reshape(graph, flatten)?;
+    let transpose = producer(transposed)?;
+    let [Some(factored)] = transpose.inputs.as_slice() else {
+        return None;
+    };
+    if !standard(graph, transpose, "Transpose", 1)
+        || transpose.outputs.as_slice() != [Some(transposed)]
+        || transpose.attributes.len() != 1
+        || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 1, 3, 2, 4])
+    {
+        return None;
+    }
+    let split = producer(*factored)?;
+    let (input, target) = reshape(graph, split)?;
+    let [0, 0, outer, inner, channels] = target.as_slice() else {
+        return None;
+    };
+    let heads = outer.checked_mul(*inner)?;
+    let width = heads.checked_mul(*channels)?;
+    if *outer <= 1
+        || *inner <= 1
+        || *channels <= 0
+        || usize::try_from(heads).ok()? != expected_heads
+        || flat_shape != [0, 0, width]
+        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).tensor_shape()? != graph.value(output).tensor_shape()?
+        || graph.value(input).tensor_shape()?.last()?.as_static() != usize::try_from(width).ok()
+    {
+        return None;
+    }
+    Some(([split.id, transpose.id, flatten.id], input, *outer))
+}
+
+fn input_beta_sigmoid(
+    graph: &Graph,
+    output: ValueId,
+) -> Option<(onnx_runtime_ir::NodeId, ValueId)> {
+    let sigmoid = graph.node(graph.value(output).producer?);
+    let [Some(input)] = sigmoid.inputs.as_slice() else {
+        return None;
+    };
+    if !standard(graph, sigmoid, "Sigmoid", 13)
+        || !sigmoid.attributes.is_empty()
+        || sigmoid.outputs.as_slice() != [Some(output)]
+        || graph.value(*input).dtype != DataType::Float32
+        || graph.value(*input).tensor_shape()? != graph.value(output).tensor_shape()?
+    {
+        return None;
+    }
+    Some((sigmoid.id, *input))
+}
+
 // Match X / sqrt(sum(X², axis=-1, keepdims=1) + epsilon) on individual heads.
 fn head_l2(
     graph: &Graph,
@@ -432,6 +491,50 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             if let Ok(heads) =
                 onnx_runtime_ir::linear_attention::Heads::from_node(&proposal.replacement, Some(29))
             {
+                let mut groups = [1; 3];
+                for (group, slot) in groups.iter_mut().zip([2, 4, 5]) {
+                    let Some(output) = proposal.replacement.inputs[slot] else {
+                        continue;
+                    };
+                    let Some((nodes, input, outer)) =
+                        input_head_transpose(graph, output, heads.state)
+                    else {
+                        continue;
+                    };
+                    let mut reordered = ClosedReplacement {
+                        source_nodes: proposal.source_nodes.clone(),
+                        replacement: proposal.replacement.clone(),
+                    };
+                    reordered.source_nodes.extend(nodes);
+                    reordered.replacement.inputs[slot] = Some(input);
+                    if closed(&reordered) {
+                        proposal = reordered;
+                        *group = outer;
+                    }
+                }
+                if groups != [1; 3] {
+                    proposal.replacement.attributes.insert(
+                        "gate_input_head_groups".into(),
+                        Attribute::Ints(groups.to_vec()),
+                    );
+                }
+                if let Some(output) = proposal.replacement.inputs[5]
+                    && let Some((node, input)) = input_beta_sigmoid(graph, output)
+                {
+                    let mut activated = ClosedReplacement {
+                        source_nodes: proposal.source_nodes.clone(),
+                        replacement: proposal.replacement.clone(),
+                    };
+                    activated.source_nodes.push(node);
+                    activated.replacement.inputs[5] = Some(input);
+                    if closed(&activated) {
+                        proposal = activated;
+                        proposal
+                            .replacement
+                            .attributes
+                            .insert("beta_sigmoid".into(), Attribute::Int(1));
+                    }
+                }
                 for (slot, count, attr) in [
                     (0, heads.query, "query_l2_epsilon"),
                     (1, heads.key, "key_l2_epsilon"),
