@@ -13,14 +13,16 @@
 
 /// Explicit retained Host capacities for one native plugin session.
 ///
-/// The selected plugin rounds and admits each actual arena at cold load time.
+/// Minimum capacity is required; preferred capacity is a single non-reclaiming
+/// cold admission attempt. The selected plugin rounds both bounds before
+/// admitting one actual arena; no backing is created for a declined preference.
 /// Cloning this configuration prepares independent arenas for each new session;
 /// it does not share backing or create another memory budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativePluginHostArenaCapacities {
-    pub weights: u64,
-    pub session_workspace: u64,
-    pub step_workspace: u64,
+    pub weights: onnx_runtime_ep_api::CapacityRange,
+    pub session_workspace: onnx_runtime_ep_api::CapacityRange,
+    pub step_workspace: onnx_runtime_ep_api::CapacityRange,
 }
 
 /// Device requested for a native decode session.
@@ -242,17 +244,11 @@ pub(crate) fn prepare_plugin_host_arenas(
     };
     let (domain, funding) = plugin_host_funding(cpu)?;
     let factory = NativeArenaFactory::load(library).with_context(||format!("load native arena factory from plugin '{}'; select a resource-enabled plugin exporting nxrt_get_native_arena_factory", library.display()))?;
-    let mut scopes = Vec::with_capacity(3);
-    for (class, requested) in [
+    let scopes = factory.prepare_scopes(&funding, &[
         (ResourceClass::Weights, capacities.weights),
-        (
-            ResourceClass::SessionWorkspace,
-            capacities.session_workspace,
-        ),
+        (ResourceClass::SessionWorkspace, capacities.session_workspace),
         (ResourceClass::StepWorkspace, capacities.step_workspace),
-    ] {
-        scopes.push(factory.prepare_scope(&funding, class, requested).with_context(||format!("prepare plugin {class:?} Host arena ({requested} requested bytes) from '{}'; check the selected native factory and available actual Host capacity before loading the model", library.display()))?);
-    }
+    ]).with_context(|| format!("prepare plugin Host arena group from '{}'; reduce the required minima or make actual Host capacity available", library.display()))?;
     Ok(Some(ExecutionResources::new(domain.clone(), scopes)?))
 }
 
@@ -932,9 +928,9 @@ mod tests {
             &cpu,
             missing,
             Some(NativePluginHostArenaCapacities {
-                weights: 64,
-                session_workspace: 64,
-                step_workspace: 64,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
             }),
         );
         let Err(error) = result else {
@@ -968,9 +964,9 @@ mod tests {
             &cpu,
             std::path::Path::new("/nonexistent/nxrt-arena-plugin.dylib"),
             Some(NativePluginHostArenaCapacities {
-                weights: 64,
-                session_workspace: 64,
-                step_workspace: 64,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
             }),
         );
         let Err(error) = result else {

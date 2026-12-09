@@ -1579,7 +1579,15 @@ fn check_whole_packed_moe(
             ResourceClass::StepWorkspace,
         ]
         .into_iter()
-        .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+        .map(|class| {
+            factory
+                .prepare_scope(
+                    &funding,
+                    class,
+                    onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+                )
+                .unwrap()
+        })
         .collect();
         Arc::new(ExecutionResources::new(domain, scopes).unwrap())
     };

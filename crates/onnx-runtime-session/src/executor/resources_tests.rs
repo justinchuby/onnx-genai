@@ -412,7 +412,15 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
             ResourceClass::StepWorkspace,
         ]
         .into_iter()
-        .map(|class| factory.prepare_scope(&funding, class, 8 << 20).unwrap())
+        .map(|class| {
+            factory
+                .prepare_scope(
+                    &funding,
+                    class,
+                    onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                )
+                .unwrap()
+        })
         .collect();
         let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
         let plugin = Arc::new(
@@ -612,7 +620,11 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -654,7 +666,11 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         // Fixture-only fresh grants exercise scope retirement. Production
         // Session uses one retained coarse envelope, not per-token admission.
         let step = factory
-            .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
             .unwrap();
         assert_ne!(previous_identity, Some(step.identity()));
         previous_identity = Some(step.identity());
@@ -807,7 +823,11 @@ fn check_mlx_immutable_source_import(compiled: bool) {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -865,7 +885,11 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         // Fixture-only fresh grants exercise scope retirement. Production
         // Session uses one retained coarse envelope, not per-token admission.
         let step = factory
-            .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
             .unwrap();
         assert_ne!(previous_identity, Some(step.identity()));
         previous_identity = Some(step.identity());
@@ -1052,7 +1076,11 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let _persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -1103,7 +1131,11 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     let base = mapping.bytes().as_ptr();
     drop(mapping);
     let step = factory
-        .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::StepWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let resources = ExecutionResources::new(domain, vec![persistent, step])
         .unwrap()
@@ -1234,10 +1266,18 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
     let width = 128;
     let payload_bytes = (width * width * size_of::<f32>()) as u64;
     let weights_a = factory
-        .prepare_scope(&funding_a, ResourceClass::Weights, payload_bytes)
+        .prepare_scope(
+            &funding_a,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(payload_bytes),
+        )
         .unwrap();
     let weights_b = factory
-        .prepare_scope(&funding_b, ResourceClass::Weights, payload_bytes)
+        .prepare_scope(
+            &funding_b,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(payload_bytes),
+        )
         .unwrap();
     assert!(weights_a.capacity() >= payload_bytes && weights_a.capacity() < 2 * payload_bytes);
     assert!(weights_b.capacity() >= payload_bytes && weights_b.capacity() < 2 * payload_bytes);
@@ -1247,10 +1287,18 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
             vec![
                 weights,
                 factory
-                    .prepare_scope(funding, ResourceClass::SessionWorkspace, 8 << 20)
+                    .prepare_scope(
+                        funding,
+                        ResourceClass::SessionWorkspace,
+                        onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                    )
                     .unwrap(),
                 factory
-                    .prepare_scope(funding, ResourceClass::StepWorkspace, 8 << 20)
+                    .prepare_scope(
+                        funding,
+                        ResourceClass::StepWorkspace,
+                        onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                    )
                     .unwrap(),
             ],
         )
@@ -1462,10 +1510,18 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let factory = NativeArenaFactory::load(&path).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let weights = factory
-        .prepare_scope(&funding, ResourceClass::Weights, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let arena_bytes = persistent.capacity() + weights.capacity();
     let base =
@@ -1565,7 +1621,11 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
     let mut previous = None;
     for (iteration, rows) in [1usize, 3, 2, 1].into_iter().enumerate() {
         let step = factory
-            .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
             .unwrap();
         assert_ne!(previous, Some(step.identity()));
         previous = Some(step.identity());

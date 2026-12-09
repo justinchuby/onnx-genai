@@ -185,7 +185,15 @@ fn check(compiled: bool) {
         ResourceClass::StepWorkspace,
     ]
     .into_iter()
-    .map(|class| factory.prepare_scope(&funding, class, 8 << 20).unwrap())
+    .map(|class| {
+        factory
+            .prepare_scope(
+                &funding,
+                class,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
+            .unwrap()
+    })
     .collect();
     let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let plugin = Arc::new(
@@ -497,7 +505,15 @@ fn completion_gate(mode: u32, scoped: bool) {
                 ResourceClass::StepWorkspace,
             ]
             .into_iter()
-            .map(|class| factory.prepare_scope(&funding, class, 8 << 20).unwrap())
+            .map(|class| {
+                factory
+                    .prepare_scope(
+                        &funding,
+                        class,
+                        onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                    )
+                    .unwrap()
+            })
             .collect();
             builder = builder
                 .execution_resources(Arc::new(ExecutionResources::new(domain, scopes).unwrap()));

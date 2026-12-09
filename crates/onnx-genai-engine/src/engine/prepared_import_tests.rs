@@ -1044,9 +1044,9 @@ fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
         require_full_graph: false,
         dimension_overrides: vec![],
         host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: 1 << 20,
-            session_workspace: 1 << 20,
-            step_workspace: 1 << 20,
+            weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
         }),
     });
     let options = SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));

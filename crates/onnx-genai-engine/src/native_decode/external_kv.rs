@@ -481,9 +481,9 @@ mod tests {
             require_full_graph: true,
             dimension_overrides: vec![],
             host_arenas: Some(crate::NativePluginHostArenaCapacities {
-                weights: 4096,
-                session_workspace: 4096,
-                step_workspace: 4096,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
             }),
         };
         let error = NativeExternalKvDecoder::<Unallocated>::new(

@@ -5495,9 +5495,9 @@ fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
         require_full_graph: false,
         dimension_overrides: vec![],
         host_arenas: Some(crate::NativePluginHostArenaCapacities {
-            weights: 1024,
-            session_workspace: 1024,
-            step_workspace: 1024,
+            weights: onnx_runtime_ep_api::CapacityRange::exact(1024),
+            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
+            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
         }),
     };
     assert_eq!(

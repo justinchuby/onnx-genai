@@ -597,7 +597,7 @@ The explicit choice requires Native support and rejects an ORT backend selection
 ```rust
 use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
     NativePluginHostArenaCapacities};
-use onnx_runtime_ep_api::ExpertCachePolicy;
+use onnx_runtime_ep_api::{CapacityRange, ExpertCachePolicy};
 
 let config = EngineConfig {
     decode_backend: EngineDecodeBackend::Native,
@@ -608,9 +608,9 @@ let config = EngineConfig {
         provider_name: plugin_provider,
         device_label: plugin_device,
         host_arenas: NativePluginHostArenaCapacities {
-            weights: 16 << 20,
-            session_workspace: 32 << 20,
-            step_workspace: 64 << 20,
+            weights: CapacityRange::exact(16 << 20),
+            session_workspace: CapacityRange::exact(32 << 20),
+            step_workspace: CapacityRange::new(32 << 20, 64 << 20)?,
         },
         cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
         offload_graph: false,
@@ -647,7 +647,7 @@ native_checkpoint_probe --hybrid-experts \
   model.gguf /tmp/fresh-hybrid-output 42949672960 32 100 200 300
 ```
 
-The three final option values are Host weights/session/step arena bytes. Add
+The three final option values are Host weights/session/step arena capacities: decimal `BYTES` requires that size; `MIN:PREFERRED` explicitly permits a smaller arena. The minimum must be positive. Add
 `--plan-only` to compile without a forward. The plan records the exact placement;
 normal execution writes two complete logits rows with fixed teacher-forced
 inputs for an independent comparison. `--benchmark WARMUPS RUNS DECODE_STEPS`
@@ -802,3 +802,23 @@ and quarantine remain responsible for actual device completion and backing;
 dropping the wrapper does not certify completion or immediate physical release.
 Errors still propagate. This does not add an automatic CPU fallback for opaque
 plugin failures, per-expert resource grants, a readiness flag or a mutable pool.
+
+### Cold native arena capacity selection
+
+`NativeArenaFactory::prepare_scope` and Engine Host arena fields use the existing
+`CapacityRange`. The backend certifies rounded minimum and preferred sizes before
+funding. A preference gets one exact non-reclaiming admission attempt; an
+unsupported or capacity-declined optional admission uses the required minimum.
+Only the minimum may invoke the existing pressure policy. No native backing is
+created for a declined preference, and no intermediate unverified byte count is
+passed to the backend.
+
+Engine prepares its three arenas as a group with `prepare_scopes`. If an earlier
+preference crowds out a later required minimum, a typed admission refusal drops
+the incomplete group and permits one all-minimum retry. Native create errors,
+configuration errors and ownership failures abort without replay. This is cold
+preparation before graph compilation or inference; it adds no per-expert or
+per-token admission. Chosen sizes remain inspectable through each scope's
+capacity. A caller must supply a minimum adequate for its actual workload; this
+is not automatic workload sizing, selective paging, a device OOM recovery rule,
+or a total process/device memory ceiling.

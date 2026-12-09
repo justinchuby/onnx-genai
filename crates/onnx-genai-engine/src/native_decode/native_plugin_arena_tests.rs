@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 
 fn capacities(bytes: u64) -> NativePluginHostArenaCapacities {
     NativePluginHostArenaCapacities {
-        weights: bytes,
-        session_workspace: bytes,
-        step_workspace: bytes,
+        weights: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(bytes),
     }
 }
 

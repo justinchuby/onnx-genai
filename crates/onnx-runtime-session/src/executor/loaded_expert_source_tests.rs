@@ -316,7 +316,15 @@ fn check_loaded_sources(q4: bool) {
         ResourceClass::StepWorkspace,
     ]
     .into_iter()
-    .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+    .map(|class| {
+        factory
+            .prepare_scope(
+                &funding,
+                class,
+                onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+            )
+            .unwrap()
+    })
     .collect();
     let envelope = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let plugin = Arc::new(

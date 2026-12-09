@@ -113,7 +113,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         ]
         .into_iter()
         .map(|class| {
-            let scope = factory.prepare_scope(&funding, class, 16 << 20).unwrap();
+            let scope = factory
+                .prepare_scope(
+                    &funding,
+                    class,
+                    onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+                )
+                .unwrap();
             if class == ResourceClass::StepWorkspace {
                 step_slot = Some(scope.slot());
             }
