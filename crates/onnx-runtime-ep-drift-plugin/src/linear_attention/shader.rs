@@ -480,6 +480,7 @@ fn readout_shader(
         epsilon,
         sigmoid,
         head_group,
+        gate_input_group,
     }: Readout,
 ) -> String {
     let output_head = if head_group == 1 {
@@ -488,6 +489,10 @@ fn readout_shader(
         format!(
             "(head % {head_group}) * (args.output.Width() / {head_group}) + head / {head_group}"
         )
+    };
+    let gate_head = match gate_input_group {
+        None | Some(1) => "head".into(),
+        Some(group) => format!("(head % {group}) * (args.gate.Width() / {group}) + head / {group}"),
     };
     let apply = if sigmoid { "sigmoid" } else { "sigmoid * gate" };
     format!(
@@ -506,7 +511,7 @@ MAIN_FUNCTION($0) {{
   float rms = sqrt(squares / ucl::Convert<float>(args.output.Channels()) + {epsilon:e}f);
   float4 y = args.readout.Read(head, token, slice) / rms;
   float4 scale = args.scale.Read(0, 0, slice);
-  float4 g = args.gate.Read(head, token, slice);
+  float4 g = args.gate.Read({gate_head}, token, slice);
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     float gate = g[lane];

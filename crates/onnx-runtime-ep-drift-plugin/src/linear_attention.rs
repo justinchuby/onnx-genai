@@ -34,6 +34,7 @@ struct Readout {
     epsilon: f32,
     sigmoid: bool,
     head_group: i32,
+    gate_input_group: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +267,7 @@ impl Spec {
                 "readout_epsilon"
                 | "readout_gate"
                 | "readout_head_group"
+                | "readout_gate_input_group"
                 | "readout_projection"
                 | "query_l2_epsilon"
                 | "key_l2_epsilon"
@@ -338,10 +340,21 @@ impl Spec {
                     .filter(|&n| n > 1 && heads.output.is_multiple_of(n as usize))
                     .ok_or_else(|| error("readout head group must divide the output head count"))?,
             };
+            let gate_input_group = node
+                .attr("readout_gate_input_group")
+                .map(|value| {
+                    value
+                        .as_int()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|&n| n > 0 && heads.output.is_multiple_of(n as usize))
+                        .ok_or_else(|| error("gate input group must divide the readout head count"))
+                })
+                .transpose()?;
             Some(Readout {
                 epsilon,
                 sigmoid,
                 head_group,
+                gate_input_group,
             })
         } else {
             None
@@ -429,10 +442,17 @@ impl Spec {
                 )));
             }
         }
-        if self.readout.is_some()
+        if let Some(readout) = self.readout
             && (actuator != DataType::Float32
                 || shapes.get(6).is_none_or(|shape| shape.len() != 1)
-                || shapes.get(7).is_none_or(|shape| shape.len() != 4)
+                || shapes.get(7).is_none_or(|shape| {
+                    shape.len()
+                        != if readout.gate_input_group.is_some() {
+                            3
+                        } else {
+                            4
+                        }
+                })
                 || dtypes.get(6..8) != Some(&[DataType::Float32; 2]))
         {
             return Err(error(
@@ -767,15 +787,19 @@ impl Kernel for LinearAttention {
             q.dtype,
             state_type,
         )?;
-        let readout_inputs = if self.spec.readout.is_some() {
+        let readout_inputs = if let Some(readout) = self.spec.readout {
             let [Some(scale), Some(gate)] = [input(6), input(7)] else {
                 return Err(error("readout is missing scale or gate"));
             };
-            let [batch, seq, _] = geom.output;
+            let [batch, seq, hidden] = geom.output;
             let width = geom.state[3];
             if q.dtype != DataType::Float32
                 || scale.shape != [width]
-                || gate.shape != [batch, seq, self.spec.heads.output, width]
+                || if readout.gate_input_group.is_some() {
+                    gate.shape != [batch, seq, hidden]
+                } else {
+                    gate.shape != [batch, seq, self.spec.heads.output, width]
+                }
             {
                 return Err(error(
                     "readout scale and gate do not match the computed output heads",
