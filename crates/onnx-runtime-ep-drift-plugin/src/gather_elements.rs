@@ -8,7 +8,14 @@ use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
 use super::{
-    Backend, DeviceGraph, bhwc, diagnostic, normalize_indices, region::builder, words_per_element,
+    Backend, DeviceGraph, bhwc, diagnostic,
+    drift::{
+        builder::{Scalar, Tensor},
+        session_graph::SessionGraph,
+    },
+    normalize_indices,
+    region::builder,
+    words_per_element,
 };
 
 pub(super) struct GatherElements {
@@ -67,7 +74,7 @@ impl GatherElements {
         matches!(dtypes, [data, DataType::Int32 | DataType::Int64] if self.words(*data).is_some())
     }
 
-    fn compile_graph(&self, api: &builder::Api, words: i32) -> Result<NonNull<c_void>> {
+    fn compile_graph(&self, backend: &Arc<Backend>, words: i32) -> Result<Compiled> {
         let input_words = self.data.iter().product::<i32>() * words;
         let output_elements = self.indices.iter().product::<i32>();
         let output_words = output_elements * words;
@@ -89,18 +96,47 @@ impl GatherElements {
             )
             .replace("INPUT_HEIGHT_STRIDE", &(input_w * input_c).to_string())
             .replace("INPUT_WIDTH_STRIDE", &input_c.to_string());
-        // The caller supplies dense ONNX order. Flat ports preserve that order
-        // independently of how Drift packs the batch and channel dimensions.
-        builder::word_shader_grid(
-            api,
-            [
-                (c"data", [1, 1, 1, input_words]),
-                (c"indices", [1, 1, 1, output_elements]),
-            ],
-            [1, 1, 1, output_words],
+        // Flat ports preserve the dense ONNX order independently of device packing.
+        let data_shape = [1, 1, 1, input_words];
+        let indices_shape = [1, 1, 1, output_elements];
+        let output_shape = [1, 1, 1, output_words];
+        if let Some(api) = &backend.primitive_api {
+            let graph =
+                SessionGraph::prepare(api, output_words as usize * size_of::<i32>(), |graph| {
+                    let data = graph.input(Tensor::new(data_shape, Scalar::I32)?)?;
+                    let indices = graph.input(Tensor::new(indices_shape, Scalar::I32)?)?;
+                    // SAFETY: grid/axis bounds guard the output, and Rust validates the
+                    // indices and dense word extent before executing the generated shader.
+                    let values = unsafe {
+                        graph.shader(
+                            &shader,
+                            &[(c"data", &data), (c"indices", &indices)],
+                            &[(c"output", Tensor::new(output_shape, Scalar::I32)?)],
+                            Some(grid.map(|n| n as u32)),
+                            None,
+                        )?
+                    };
+                    values.into_iter().next().ok_or_else(|| {
+                        EpError::KernelFailed(
+                            "ML Drift GatherElements shader returned no output".into(),
+                        )
+                    })
+                })?;
+            if let Some(graph) = graph {
+                return Ok(Compiled::Primitive(graph));
+            }
+        }
+        let handle = builder::word_shader_grid(
+            &backend.builder_api,
+            [(c"data", data_shape), (c"indices", indices_shape)],
+            output_shape,
             Some(grid),
             &shader,
-        )
+        )?;
+        Ok(Compiled::Existing(DeviceGraph {
+            handle,
+            backend: Arc::clone(backend),
+        }))
     }
 
     pub(super) fn compile(
@@ -117,9 +153,14 @@ impl GatherElements {
     }
 }
 
+enum Compiled {
+    Primitive(SessionGraph),
+    Existing(DeviceGraph),
+}
+
 struct GatherElementsKernel {
     backend: Arc<Backend>,
-    compiled: Mutex<Option<(i32, DeviceGraph)>>,
+    compiled: Mutex<Option<(i32, Compiled)>>,
     spec: GatherElements,
     shapes: Vec<Vec<usize>>,
 }
@@ -156,6 +197,12 @@ impl Kernel for GatherElementsKernel {
         data.validate()?;
         indices.validate()?;
         output.validate()?;
+        let input_bytes = data.checked_byte_size().ok_or_else(|| {
+            EpError::KernelFailed("ML Drift GatherElements input byte extent overflow".into())
+        })?;
+        let output_bytes = output.checked_byte_size().ok_or_else(|| {
+            EpError::KernelFailed("ML Drift GatherElements output byte extent overflow".into())
+        })?;
         let data = data.data_ptr::<u32>();
         let destination = output.data_ptr_mut::<u32>();
         if data.is_null()
@@ -175,24 +222,36 @@ impl Kernel for GatherElementsKernel {
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift GatherElements graph cache lock is poisoned".into())
         })?;
-        let mut error = [0; 1024];
-        let graph = match compiled.as_ref() {
-            Some((cached, graph)) if *cached == word_width => graph,
-            _ => {
-                let handle = self
-                    .spec
-                    .compile_graph(&self.backend.builder_api, word_width)?;
-                &compiled
-                    .insert((
-                        word_width,
-                        DeviceGraph {
-                            handle,
-                            backend: Arc::clone(&self.backend),
-                        },
-                    ))
-                    .1
+        if !compiled
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == word_width)
+        {
+            let graph = self.spec.compile_graph(&self.backend, word_width)?;
+            *compiled = Some((word_width, graph));
+        }
+        let graph = &mut compiled.as_mut().expect("graph cached after compilation").1;
+        let graph = match graph {
+            Compiled::Primitive(graph) => {
+                {
+                    // SAFETY: tensor validation established the input extent and normalized
+                    // indices are owned for the entire synchronous call.
+                    let values = unsafe { std::slice::from_raw_parts(data.cast(), input_bytes) };
+                    let indices = unsafe {
+                        std::slice::from_raw_parts(
+                            indices.as_ptr().cast(),
+                            indices.len() * size_of::<i32>(),
+                        )
+                    };
+                    graph.run(&[values, indices])?;
+                }
+                // SAFETY: the input borrows ended before writing the validated output span.
+                let output =
+                    unsafe { std::slice::from_raw_parts_mut(destination.cast(), output_bytes) };
+                return graph.read_output(output);
             }
+            Compiled::Existing(graph) => graph,
         };
+        let mut error = [0; 1024];
         // SAFETY: validated dense tensors and the normalized indices remain live through the call.
         let status = unsafe {
             (graph.backend.run)(

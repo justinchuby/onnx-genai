@@ -187,6 +187,7 @@ type CompileRegion = unsafe extern "C" fn(
 ) -> *mut c_void;
 
 struct Backend {
+    primitive_api: Option<drift::Api>,
     name: String,
     compile: Compile,
     compile_region: CompileRegion,
@@ -260,7 +261,7 @@ struct Backend {
     run_mapped: Option<RunMapped>,
     run_filled: Option<RunFilled>,
     release: Release,
-    _library: libloading::Library,
+    _library: Arc<libloading::Library>,
 }
 
 impl Backend {
@@ -291,7 +292,10 @@ impl Backend {
                 });
             }
             let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+            let library = Arc::new(library);
+            let primitive_api = drift::Api::query(Arc::clone(&library), path)?;
             Ok(Self {
+                primitive_api,
                 name,
                 compile_region: *library
                     .get(b"nxrt_drift_compile_typed_region_v6")

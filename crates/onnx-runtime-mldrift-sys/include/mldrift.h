@@ -54,6 +54,9 @@ enum {
   NXRT_DRIFT_FFI_IMPORT_HOST = 1u << 1,
   NXRT_DRIFT_FFI_ORDERED_BATCH = 1u << 2,
   NXRT_DRIFT_FFI_TYPED_F16 = 1u << 3,
+  // The entire device and all its children can move together between threads.
+  // Calls still require exclusive, synchronous access.
+  NXRT_DRIFT_FFI_THREAD_TRANSFER = 1u << 4,
 };
 
 // A zero limit means the backend did not report it.
@@ -126,7 +129,8 @@ enum {
   NXRT_DRIFT_FFI_REDUCE_MAX_V1, NXRT_DRIFT_FFI_REDUCE_MIN_V1, NXRT_DRIFT_FFI_REDUCE_MEAN_V1,
 };
 
-// A device and its children stay on the caller thread. A builder owns its graph
+// A device and its children stay on the caller thread unless THREAD_TRANSFER
+// is advertised. A builder owns its graph
 // until compilation. A failed
 // mutation poisons the builder. Release each successfully created handle once.
 // Child handles retain their device. No function retains caller-owned arrays,

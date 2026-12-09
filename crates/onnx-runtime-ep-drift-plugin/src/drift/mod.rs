@@ -6,12 +6,14 @@ use std::{
     path::Path,
     ptr::{self, NonNull},
     rc::Rc,
+    sync::Arc,
 };
 
 use mldrift_sys::v1 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 pub(crate) mod builder;
+pub(crate) mod session_graph;
 use builder::{Executable, Tensor};
 
 fn invalid(message: impl std::fmt::Display) -> EpError {
@@ -79,9 +81,37 @@ impl<T> Drop for Owned<T> {
     }
 }
 
-struct Api {
+#[derive(Clone)]
+pub(crate) struct Api {
     table: ffi::NxrtDriftApiV1,
-    _library: libloading::Library,
+    _library: Arc<libloading::Library>,
+}
+
+impl Api {
+    /// # Safety
+    /// The loaded library must be trusted and implement the ABI for any
+    /// versioned symbol it defines.
+    pub(crate) unsafe fn query(
+        library: Arc<libloading::Library>,
+        path: &Path,
+    ) -> Result<Option<Self>> {
+        // SAFETY: the caller vouches for the native library and its ABI.
+        let Ok(query) = (unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV1>(b"nxrt_drift_api_v1")
+        }) else {
+            return Ok(None);
+        };
+        // SAFETY: the versioned query returns the static table for this live library.
+        let table = unsafe { query().as_ref().copied() }.ok_or_else(|| EpError::EpLoadFailed {
+            path: path.to_owned(),
+            reason: "ML Drift v1 returned a null API table".into(),
+        })?;
+        Ok(Some(Self {
+            table,
+            _library: library,
+        }))
+    }
 }
 
 struct DeviceInner {
@@ -96,29 +126,19 @@ pub(crate) struct Device(Rc<DeviceInner>);
 impl Device {
     /// # Safety
     /// The library at `path` must be trusted native code implementing mldrift.h.
+    #[cfg(test)]
     pub(crate) unsafe fn open(path: &Path, ordinal: u32) -> Result<Self> {
-        let load_error = |reason| EpError::EpLoadFailed {
+        let failure = |reason| EpError::EpLoadFailed {
             path: path.to_owned(),
             reason,
         };
         // SAFETY: the caller vouches for the native library and its ABI.
         let library = unsafe { libloading::Library::new(path) }
-            .map_err(|error| load_error(format!("load ML Drift v1: {error}")))?;
-        // SAFETY: the versioned query has the signature defined by the v1 header.
-        let table = unsafe {
-            let query = library
-                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV1>(b"nxrt_drift_api_v1")
-                .map_err(|error| load_error(format!("resolve nxrt_drift_api_v1: {error}")))?;
-            query().as_ref().copied()
-        }
-        .ok_or_else(|| load_error("ML Drift v1 returned a null API table".into()))?;
-        Self::open_device(
-            Api {
-                table,
-                _library: library,
-            },
-            ordinal,
-        )
+            .map_err(|error| failure(format!("load ML Drift v1: {error}")))?;
+        // SAFETY: same trust boundary as loading the backend.
+        let api = unsafe { Api::query(Arc::new(library), path)? }
+            .ok_or_else(|| failure("backend does not export nxrt_drift_api_v1".into()))?;
+        Self::open_device(api, ordinal)
     }
 
     fn open_device(api: Api, ordinal: u32) -> Result<Self> {

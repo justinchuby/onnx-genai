@@ -13,8 +13,8 @@
 namespace nxrt_drift_ffi {
 
 // The mutex serializes buffer transfers and execution on a device. Backend
-// contexts can have thread affinity, so callers keep the device and its children
-// on one thread. Serialization alone does not grant cross-thread use.
+// contexts can have thread affinity. Only a backend advertising thread transfer
+// permits moving the device and its children under exclusive ownership.
 struct DeviceState {
   std::unique_ptr<nxrt_drift::Backend> backend;
   std::mutex mutex;

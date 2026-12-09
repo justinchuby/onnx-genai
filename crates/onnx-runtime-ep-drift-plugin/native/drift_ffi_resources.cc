@@ -236,6 +236,9 @@ NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
     };
     *out = {};
     out->capabilities = NXRT_DRIFT_FFI_HOST_VISIBLE | NXRT_DRIFT_FFI_IMPORT_HOST;
+    if (gpu.IsApiMetal()) {
+      out->capabilities |= NXRT_DRIFT_FFI_THREAD_TRANSFER;
+    }
     if (gpu.supported_wave_sizes.size() == 1) {
       out->subgroup_width = positive(gpu.supported_wave_sizes.front());
     }

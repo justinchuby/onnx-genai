@@ -113,7 +113,7 @@ fn device() -> Device {
     Device::open_device(
         Api {
             table,
-            _library: libloading::os::unix::Library::this().into(),
+            _library: Arc::new(libloading::os::unix::Library::this().into()),
         },
         0,
     )
@@ -417,5 +417,42 @@ MAIN_FUNCTION($0) {
         outputs: &[output.span(0..bytes)?],
     }])?;
     assert!(output.host_bytes()?.iter().all(|&byte| byte == 4));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
+fn metal_v1_session_graph_moves_between_threads() -> anyhow::Result<()> {
+    use super::{builder::Unary, session_graph::SessionGraph};
+
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    // SAFETY: the tests load the trusted Metal backend from the build.
+    let api = unsafe { Api::query(Arc::new(libloading::Library::new(&path)?), &path)? }
+        .ok_or_else(|| anyhow::anyhow!("Metal backend lacks the v1 ABI"))?;
+    let tensor = Tensor::new([1, 1, 1, 2], Scalar::F32)?;
+    let graph = SessionGraph::prepare(&api, 8, |builder| {
+        let input = builder.input(tensor)?;
+        builder.unary(Unary::Neg, &input)
+    })?
+    .ok_or_else(|| {
+        anyhow::anyhow!("Metal backend does not advertise transfer of exclusive device state")
+    })?;
+    let graph = std::thread::spawn(move || -> anyhow::Result<SessionGraph> {
+        let mut graph = graph;
+        drop(api);
+        let mut output = [0; 8];
+        graph.run(&[&f32_bytes(&[2.0, -4.0])])?;
+        graph.read_output(&mut output)?;
+        assert_eq!(output.as_slice(), f32_bytes(&[-2.0, 4.0]));
+        Ok(graph)
+    })
+    .join()
+    .expect("Metal execution thread did not panic")?;
+    let mut graph = graph;
+    let mut output = [0; 8];
+    graph.run(&[&f32_bytes(&[-3.0, 1.0])])?;
+    graph.read_output(&mut output)?;
+    assert_eq!(output.as_slice(), f32_bytes(&[3.0, -1.0]));
     Ok(())
 }
