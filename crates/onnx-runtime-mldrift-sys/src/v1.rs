@@ -50,6 +50,7 @@ pub const NXRT_DRIFT_FFI_HOST_VISIBLE: _bindgen_ty_3 = 1;
 pub const NXRT_DRIFT_FFI_IMPORT_HOST: _bindgen_ty_3 = 2;
 pub const NXRT_DRIFT_FFI_ORDERED_BATCH: _bindgen_ty_3 = 4;
 pub const NXRT_DRIFT_FFI_TYPED_F16: _bindgen_ty_3 = 8;
+pub const NXRT_DRIFT_FFI_THREAD_TRANSFER: _bindgen_ty_3 = 16;
 pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
