@@ -1,0 +1,2768 @@
+diff --git a/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs b/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
+index fcc377545..2a5a2fc44 100644
+--- a/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
++++ b/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
+@@ -8,6 +8,7 @@ use onnx_genai_engine::{
+ use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
+ 
+ fn main() -> anyhow::Result<()> {
++    let mut retained_state = false;
+     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+     let mut plan_only = false;
+     let mut benchmark = None;
+@@ -19,6 +20,10 @@ fn main() -> anyhow::Result<()> {
+                 plan_only = true;
+                 args.remove(0);
+             }
++            Some("--plugin-retained-state") => {
++                retained_state = true;
++                args.remove(0);
++            }
+             Some("--benchmark") => {
+                 ensure!(
+                     args.len() >= 4,
+@@ -111,7 +116,7 @@ fn main() -> anyhow::Result<()> {
+     }
+     ensure!(
+         args.len() >= 5,
+-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
++        "usage: native_checkpoint_probe [--plugin-retained-state] [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+     );
+     ensure!(
+         !plan_only || benchmark.is_none(),
+@@ -179,6 +184,16 @@ fn main() -> anyhow::Result<()> {
+     let native = engine
+         .native_decode_session_mut()
+         .context("requested Native checkpoint has no decoder session")?;
++    let retained_state_ports = if retained_state {
++        let count = native.enable_plugin_replacement_state()?;
++        ensure!(
++            count > 0,
++            "--plugin-retained-state selected no eligible compiled replacement-state ports; use a supporting plugin and fixed replacement state"
++        );
++        Some(count)
++    } else {
++        None
++    };
+     let graph = native.compiled_graph();
+     let mut operators = BTreeMap::<String, usize>::new();
+     let mut packed = Vec::new();
+@@ -251,7 +266,7 @@ fn main() -> anyhow::Result<()> {
+                 plan_path.display()
+             )
+         })?;
+-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
++    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"plugin_retained_replacement_ports":retained_state_ports,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+     plan_file.flush()?;
+     if plan_only {
+         println!(
+@@ -336,16 +351,22 @@ fn main() -> anyhow::Result<()> {
+ #[derive(Clone, Copy)]
+ struct ProcessUsage {
+     cpu_seconds: f64,
+-    minor_page_faults: u64,
+-    major_page_faults: u64,
++    minor_page_faults: Option<u64>,
++    major_page_faults: Option<u64>,
+ }
+ 
+ impl ProcessUsage {
+     fn since(self, earlier: Self) -> Self {
+         Self {
+             cpu_seconds: self.cpu_seconds - earlier.cpu_seconds,
+-            minor_page_faults: self.minor_page_faults - earlier.minor_page_faults,
+-            major_page_faults: self.major_page_faults - earlier.major_page_faults,
++            minor_page_faults: self
++                .minor_page_faults
++                .zip(earlier.minor_page_faults)
++                .and_then(|(after, before)| after.checked_sub(before)),
++            major_page_faults: self
++                .major_page_faults
++                .zip(earlier.major_page_faults)
++                .and_then(|(after, before)| after.checked_sub(before)),
+         }
+     }
+ }
+@@ -363,8 +384,8 @@ fn process_usage() -> Option<ProcessUsage> {
+         cpu_seconds: usage.ru_utime.tv_sec as f64
+             + usage.ru_stime.tv_sec as f64
+             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1e6,
+-        minor_page_faults: u64::try_from(usage.ru_minflt).ok()?,
+-        major_page_faults: u64::try_from(usage.ru_majflt).ok()?,
++        minor_page_faults: u64::try_from(usage.ru_minflt).ok(),
++        major_page_faults: u64::try_from(usage.ru_majflt).ok(),
+     })
+ }
+ #[cfg(not(unix))]
+@@ -452,9 +473,31 @@ fn benchmark_forward(
+             file.flush()?;
+             println!(
+                 "{}",
+-                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
++                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.and_then(|u|u.minor_page_faults),"major_page_faults":usage.and_then(|u|u.major_page_faults),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+             );
+         }
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::ProcessUsage;
++    #[test]
++    fn regressing_fault_counter_keeps_cpu_timing_without_wrapping() {
++        let before = ProcessUsage {
++            cpu_seconds: 2.0,
++            minor_page_faults: Some(100),
++            major_page_faults: Some(10),
++        };
++        let after = ProcessUsage {
++            cpu_seconds: 2.5,
++            minor_page_faults: Some(95),
++            major_page_faults: Some(12),
++        };
++        let delta = after.since(before);
++        assert_eq!(delta.cpu_seconds, 0.5);
++        assert_eq!(delta.minor_page_faults, None);
++        assert_eq!(delta.major_page_faults, Some(2));
++    }
++}
+diff --git a/crates/onnx-genai-engine/src/native_decode/backend.rs b/crates/onnx-genai-engine/src/native_decode/backend.rs
+index a9bd3e0e9..3bd06941f 100644
+--- a/crates/onnx-genai-engine/src/native_decode/backend.rs
++++ b/crates/onnx-genai-engine/src/native_decode/backend.rs
+@@ -261,6 +261,7 @@ impl NativeDecodeSession {
+         }
+         if target_len == 0 {
+             let initial = self.initial_replacement_map()?;
++            self.clear_opaque_state_values();
+             self.past = initial;
+             self.current_len = 0;
+             self.last_conditioning = None;
+diff --git a/crates/onnx-genai-engine/src/native_decode/cpu.rs b/crates/onnx-genai-engine/src/native_decode/cpu.rs
+index d1927eb3a..11e7bee3a 100644
+--- a/crates/onnx-genai-engine/src/native_decode/cpu.rs
++++ b/crates/onnx-genai-engine/src/native_decode/cpu.rs
+@@ -1165,6 +1165,22 @@ impl NativeDecodeSession {
+         supplied_inputs: &[(String, Tensor)],
+         purpose: NativeCpuForwardPurpose<'_>,
+     ) -> anyhow::Result<NativeCpuDecodeResult> {
++        if matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)) {
++            anyhow::ensure!(
++                self.opaque_state
++                    .as_ref()
++                    .is_none_or(|state| state.live.is_empty()),
++                "historical Native replay cannot export live opaque state after its original Host arena has been parked; begin through NativeDecodeSession::begin_historical_host_arena to export complete replacement values before lending storage, rather than supplying a raw Session ticket"
++            );
++        }
++        let mut opaque_next = if matches!(purpose, NativeCpuForwardPurpose::Generation) {
++            self.opaque_state
++                .as_ref()
++                .map(|state| state.prepare())
++                .transpose()?
++        } else {
++            None
++        };
+         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
+         let total_len = past_len
+             .checked_add(sequence_rows)
+@@ -1182,7 +1198,12 @@ impl NativeDecodeSession {
+             self.prepare_cpu_step_inputs(token_ids, past_len, total_len, supplied_inputs)?;
+         owned.reserve(self.kv_inputs.len());
+         for name in &self.kv_inputs {
+-            if !self.past.contains_key(name) {
++            if !self.past.contains_key(name)
++                && !self
++                    .opaque_state
++                    .as_ref()
++                    .is_some_and(|state| state.live.contains_key(name))
++            {
+                 owned.push((name.clone(), self.make_empty_past(name)?));
+             }
+         }
+@@ -1223,21 +1244,52 @@ impl NativeDecodeSession {
+         .transpose()?;
+         let run_result: anyhow::Result<_> = {
+             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
+-            let mut run = || match (purpose, &scoped_inputs) {
+-                (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => self
+-                    .session
+-                    .run_in_temporary_host_arena(ticket, inputs)
+-                    .map_err(anyhow::Error::from),
+-                (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
+-                    "historical Native target input has no complete Host loan set; abort its owning arena"
+-                ),
+-                (NativeCpuForwardPurpose::Generation, Some(inputs)) => self
+-                    .session
+-                    .run_host_inputs(inputs)
+-                    .map_err(anyhow::Error::from),
+-                (NativeCpuForwardPurpose::Generation, None) => {
+-                    self.session.run(&bindings).map_err(anyhow::Error::from)
++            let mut run = || {
++                if let Some(next) = opaque_next.as_mut() {
++                    let state = self.opaque_state.as_ref().context(
++                        "opaque candidate has no state plan; retain its original decoder",
++                    )?;
++                    let mut device_bindings = Vec::with_capacity(state.live.len() + next.len());
++                    for (name, tensor) in &state.live {
++                        device_bindings.push(onnx_runtime_session::PluginTensorBinding::input(
++                            name, tensor,
++                        ));
++                    }
++                    for (name, tensor) in next {
++                        let port = state
++                            .ports
++                            .get(name)
++                            .context("opaque candidate port disappeared; retain its state plan")?;
++                        device_bindings.push(onnx_runtime_session::PluginTensorBinding::output(
++                            &port.output,
++                            tensor,
++                        ));
++                    }
++                    return self
++                        .session
++                        .run_with_plugin_tensors(&bindings, &mut device_bindings)
++                        .map_err(anyhow::Error::from);
+                 }
++                let host_outputs = match (purpose, &scoped_inputs) {
++                    (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => self
++                        .session
++                        .run_in_temporary_host_arena(ticket, inputs)
++                        .map_err(anyhow::Error::from),
++                    (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
++                        "historical Native target input has no complete Host loan set; abort its owning arena"
++                    ),
++                    (NativeCpuForwardPurpose::Generation, Some(inputs)) => self
++                        .session
++                        .run_host_inputs(inputs)
++                        .map_err(anyhow::Error::from),
++                    (NativeCpuForwardPurpose::Generation, None) => {
++                        self.session.run(&bindings).map_err(anyhow::Error::from)
++                    }
++                }?;
++                Ok(host_outputs
++                    .into_iter()
++                    .map(Some)
++                    .collect::<onnx_runtime_session::DeviceBindingOutputs>())
+             };
+             if sequence_rows == 1 && !self.has_plugin_fused {
+                 let uses_decode_pool = self.uses_decode_pool;
+@@ -1266,6 +1318,19 @@ impl NativeDecodeSession {
+         let mut hidden = std::collections::BTreeMap::new();
+         let compressed_state_enabled = !self.compressed_state.is_empty();
+         for (metadata, tensor) in self.session.outputs().iter().zip(outputs) {
++            if let Some(past) = self.present_to_past.get(&metadata.name)
++                && let Some(next) = opaque_next.as_ref().and_then(|next| next.get(past))
++            {
++                anyhow::ensure!(
++                    tensor.is_none(),
++                    "opaque state '{}' unexpectedly returned Host payload; preserve its explicit plugin output binding",
++                    metadata.name
++                );
++                next.require_ready()?;
++                self.state_bindings.get(past).context("opaque output has no replacement contract; retain its actual declared state binding")?.validate_shape(past, next.dtype(), next.shape(), total_len)?;
++                continue;
++            }
++            let tensor = tensor.with_context(|| format!("Native decoder omitted unbound Host output '{}'; publish every declared output", metadata.name))?;
+             if metadata.name == self.logits {
+                 logits = Some(tensor);
+             } else if self.conditioning_outputs.contains(&metadata.name) {
+@@ -1396,15 +1461,28 @@ impl NativeDecodeSession {
+             }
+         }
+         for (present, past) in &self.present_to_past {
+-            if !next_past.contains_key(past) {
++            if !next_past.contains_key(past)
++                && !opaque_next
++                    .as_ref()
++                    .is_some_and(|next| next.contains_key(past))
++            {
+                 bail!("native decoder omitted present output '{present}'");
+             }
+         }
++        let next_past = next_past.finish()?;
+         let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+         drop(fetch_span);
+ 
+         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
+-        self.past = next_past.finish()?;
++        let opaque_next = opaque_next.map(|next| {
++            next.into_iter()
++                .map(|(name, tensor)| (name, Arc::new(tensor)))
++                .collect()
++        });
++        if let (Some(state), Some(next)) = (self.opaque_state.as_mut(), opaque_next) {
++            state.live = next;
++        }
++        self.past = next_past;
+         self.current_len = total_len;
+         Ok(result)
+     }
+diff --git a/crates/onnx-genai-engine/src/native_decode/load.rs b/crates/onnx-genai-engine/src/native_decode/load.rs
+index 294270c35..416257352 100644
+--- a/crates/onnx-genai-engine/src/native_decode/load.rs
++++ b/crates/onnx-genai-engine/src/native_decode/load.rs
+@@ -1332,6 +1332,7 @@ impl NativeDecodeSession {
+             compressed_state,
+             compressed_state_stats,
+             past: NativePastMap::empty(),
++            opaque_state: None,
+             cuda,
+             cpu_kv,
+             trace: TraceContext::noop(),
+diff --git a/crates/onnx-genai-engine/src/native_decode/mod.rs b/crates/onnx-genai-engine/src/native_decode/mod.rs
+index c7d8a9036..59375123c 100644
+--- a/crates/onnx-genai-engine/src/native_decode/mod.rs
++++ b/crates/onnx-genai-engine/src/native_decode/mod.rs
+@@ -28,8 +28,10 @@ mod cpu;
+ mod csa;
+ mod cuda;
+ mod external_kv;
++mod opaque_state;
+ pub(crate) use external_kv::ExternalKvLoop;
+ pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
++use opaque_state::OpaqueReplacementState;
+ mod hidden;
+ mod io;
+ #[cfg(test)]
+@@ -183,6 +185,7 @@ pub struct NativeDecodeSession {
+     compressed_state: csa::CompressedStatePlan,
+     compressed_state_stats: CompressedStatePathStats,
+     past: NativePastMap,
++    opaque_state: Option<OpaqueReplacementState>,
+     cuda: Option<DecodeCudaState>,
+     cpu_kv: Option<DecodeCpuKvState>,
+     trace: TraceContext,
+@@ -1084,9 +1087,24 @@ impl NativeDecodeSession {
+ 
+     pub(crate) fn past_snapshot_bytes(&mut self) -> anyhow::Result<u64> {
+         let node_bytes = self.node_state_payload_bytes()?;
+-        let past = self.past.values().try_fold(node_bytes, |sum, tensor| {
+-            sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
+-                .context("native state snapshot byte count overflow")
++        let past = self
++            .past
++            .iter()
++            .filter(|(name, _)| {
++                !self
++                    .opaque_state
++                    .as_ref()
++                    .is_some_and(|state| state.live.contains_key(*name))
++            })
++            .try_fold(node_bytes, |sum, (_, tensor)| {
++                sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
++                    .context("native state snapshot byte count overflow")
++            })?;
++        let past = self.opaque_state.as_ref().map_or(Ok(past), |state| {
++            state.live.values().try_fold(past, |sum, tensor| {
++                sum.checked_add(u64::try_from(tensor.byte_len())?)
++                    .context("opaque native snapshot byte count overflow")
++            })
+         })?;
+         let past = past
+             .checked_add(
+@@ -1195,6 +1213,7 @@ impl NativeDecodeSession {
+         &mut self,
+         purpose: NativeSnapshotPurpose,
+     ) -> anyhow::Result<NativePastSnapshot> {
++        self.materialize_opaque_state()?;
+         if !self.supports_past_snapshots() {
+             bail!(
+                 "complete native state snapshots require host-owned state; this decoder keeps state on the device"
+@@ -1289,6 +1308,7 @@ impl NativeDecodeSession {
+             .clone_admitted(Some(self.semantic_payload_scope()?))?;
+         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+         self.restore_node_states(&snapshot.node_states)?;
++        self.clear_opaque_state_values();
+         self.past = restored;
+         self.current_len = snapshot.len;
+         self.last_conditioning = snapshot.last_conditioning.clone();
+@@ -1313,6 +1333,7 @@ impl NativeDecodeSession {
+         self.validate_past_snapshot(snapshot)?;
+         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+         self.restore_node_states(&snapshot.node_states)?;
++        self.clear_opaque_state_values();
+         self.past = snapshot.past.clone();
+         self.current_len = snapshot.len;
+         self.last_conditioning = snapshot.last_conditioning.clone();
+@@ -1359,6 +1380,7 @@ impl NativeDecodeSession {
+             );
+             bail!("injected native state restore failure after CPU KV writes");
+         }
++        self.clear_opaque_state_values();
+         self.past = snapshot.past;
+         self.current_len = snapshot.len;
+         self.last_conditioning = snapshot.last_conditioning;
+@@ -1396,8 +1418,11 @@ impl NativeDecodeSession {
+     /// it is a prefix-sliceable append-only cache the ordinary rewind already
+     /// handles.
+     pub(crate) fn snapshot_recurrent_state(&mut self) -> anyhow::Result<RecurrentStateSnapshot> {
++        self.materialize_opaque_state()?;
+         if self.cuda.is_none() && self.current_len == 0 && self.past.is_empty() {
+-            self.past = self.initial_replacement_map()?;
++            let initial = self.initial_replacement_map()?;
++            self.clear_opaque_state_values();
++            self.past = initial;
+         }
+         if !self.has_recurrent_state() {
+             bail!("snapshot_recurrent_state requires a decoder that carries recurrent state");
+@@ -1453,6 +1478,7 @@ impl NativeDecodeSession {
+         snapshot: &RecurrentStateSnapshot,
+     ) -> anyhow::Result<()> {
+         self.ensure_partial_snapshot_context(snapshot.conditioning_identity)?;
++        self.materialize_opaque_state()?;
+         if let Some(device_scratch) = &snapshot.device_scratch {
+             let cuda = self.cuda.as_mut().context(
+                 "recurrent snapshot targets the CUDA fixed-state bindings but this session has no CUDA state",
+@@ -1480,7 +1506,9 @@ impl NativeDecodeSession {
+                     restored.insert_shared(name, Arc::clone(tensor));
+                 }
+             }
+-            self.past = restored.finish()?;
++            let restored = restored.finish()?;
++            self.clear_opaque_state_values();
++            self.past = restored;
+             return Ok(());
+         }
+         bail!("recurrent snapshot carried neither host nor device state");
+@@ -1592,6 +1620,7 @@ impl NativeDecodeSession {
+         target_len: usize,
+     ) -> anyhow::Result<()> {
+         self.ensure_partial_snapshot_context(snapshot.conditioning_identity)?;
++        self.materialize_opaque_state()?;
+         if snapshot.len != target_len {
+             bail!(
+                 "native state snapshot length {} does not match restore target {target_len}",
+@@ -1618,6 +1647,7 @@ impl NativeDecodeSession {
+             return Ok(());
+         }
+         let restored = self.stage_host_state_restore(snapshot, target_len)?;
++        self.clear_opaque_state_values();
+         self.past = restored;
+         self.current_len = target_len;
+         if target_len == 0 {
+@@ -1810,6 +1840,7 @@ impl NativeDecodeSession {
+                  KV device-resident or in-place (Inc-D)"
+             );
+         }
++        self.materialize_opaque_state()?;
+         let allocator = tensor::host_tensors_for_session(&self.session)?;
+         let mut staged = PendingPastMap::new(
+             self.semantic_payload_scope.as_ref(),
+@@ -1834,7 +1865,9 @@ impl NativeDecodeSession {
+                 .with_context(|| format!("seed native paged prefix KV '{name}'"))?;
+             staged.insert_owned(&name, tensor, shape.len())?;
+         }
+-        self.past = staged.finish()?;
++        let staged = staged.finish()?;
++        self.clear_opaque_state_values();
++        self.past = staged;
+         self.current_len = current_len;
+         Ok(())
+     }
+@@ -2539,8 +2572,9 @@ impl NativeDecodeSession {
+         let funding = self.semantic_payload_scope()?.host_resource_funding()?;
+         self.session.validate_temporary_host_arena(&funding).context("validate actual target Host arena and allocation authority before Model publication")
+     }
+-    /// Prepare only storage: no model input or seed executes here. The complete
+-    /// anchor continues to own CPU/KV/node/RNG/cursor/conditioning semantics.
++    /// Export retained replacement values before lending storage; no model input
++    /// or seed executes here. The complete anchor continues to own
++    /// CPU/KV/node/RNG/cursor/conditioning semantics.
+     pub(crate) fn begin_historical_host_arena(
+         &mut self,
+         maximum_runs: usize,
+@@ -2555,6 +2589,8 @@ impl NativeDecodeSession {
+                 )),
+             "historical storage isolation for the loaded decode-inline sibling family is not implemented yet; keep this target's original owner and do not advertise complete replay support"
+         );
++        self.session.ensure_original_host_arena().context("export retained Native state only before lending its original Host arena; finish the previous historical ticket before beginning another")?;
++        self.materialize_opaque_state().context("export complete retained Native replacement state through its original funded Host owner before parking historical storage")?;
+         let funding = self.semantic_payload_scope()?.host_resource_funding().context("obtain the original target Host books/process authority before historical arena admission")?;
+         self.session.begin_temporary_host_arena(&funding, maximum_runs).context("admit and move-preserve original target Host activation storage before historical replay")
+     }
+@@ -3208,11 +3244,15 @@ impl NativeDecodeSession {
+     }
+ }
+ 
+-/// Immutable Host map/tensor owners retained before a turn mutates physical
++/// Immutable Host and write-once plugin value owners retained before a turn mutates physical
+ /// state. Restoring this proof never allocates a replacement past map under
+ /// pressure. Dense in-place CPU buffers preserve prefix rows independently.
+ pub(crate) struct NativeHostPastCheckpoint {
+     past: NativePastMap,
++    opaque: std::collections::BTreeMap<
++        String,
++        Arc<onnx_runtime_ep_api::abi::opaque_tensor::PluginOpaqueTensor>,
++    >,
+     origin: Arc<()>,
+     len: usize,
+ }
+@@ -3220,6 +3260,11 @@ impl NativeDecodeSession {
+     pub(crate) fn capture_host_past_checkpoint(&self) -> Option<NativeHostPastCheckpoint> {
+         self.cuda.is_none().then(|| NativeHostPastCheckpoint {
+             past: self.past.clone(),
++            opaque: self
++                .opaque_state
++                .as_ref()
++                .map(|state| state.live.clone())
++                .unwrap_or_default(),
+             origin: Arc::clone(&self.physical_output_origin),
+             len: self.current_len,
+         })
+@@ -3243,6 +3288,13 @@ impl NativeDecodeSession {
+         if let Some(cpu) = &mut self.cpu_kv {
+             cpu.set_logical_len(checkpoint.len)?;
+         }
++        for tensor in checkpoint.opaque.values() {
++            tensor.require_execution_thread()?;
++        }
++        self.clear_opaque_state_values();
++        if let Some(state) = &mut self.opaque_state {
++            state.live = checkpoint.opaque;
++        }
+         self.past = checkpoint.past;
+         self.current_len = checkpoint.len;
+         Ok(())
+diff --git a/crates/onnx-genai-engine/src/native_decode/native_plugin_constant_fusion_tests.rs b/crates/onnx-genai-engine/src/native_decode/native_plugin_constant_fusion_tests.rs
+index d057348dc..00896d90a 100644
+--- a/crates/onnx-genai-engine/src/native_decode/native_plugin_constant_fusion_tests.rs
++++ b/crates/onnx-genai-engine/src/native_decode/native_plugin_constant_fusion_tests.rs
+@@ -74,7 +74,7 @@ fn op(
+     graph.insert_node(node);
+     output
+ }
+-fn native_session(
++pub(in crate::native_decode) fn native_session(
+     graph: Graph,
+ ) -> anyhow::Result<(InferenceSession, crate::EngineResourceGovernor)> {
+     let library = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
+diff --git a/crates/onnx-genai-engine/src/native_decode/opaque_state.rs b/crates/onnx-genai-engine/src/native_decode/opaque_state.rs
+new file mode 100644
+index 000000000..d02655df6
+--- /dev/null
++++ b/crates/onnx-genai-engine/src/native_decode/opaque_state.rs
+@@ -0,0 +1,377 @@
++//! Explicit complete replacement state owned by its actual native plugin.
++use super::*;
++use onnx_runtime_ep_api::abi::opaque_tensor::{PluginOpaqueTensor, PluginOpaqueTensorAllocator};
++use std::collections::BTreeMap;
++
++pub(super) struct OpaqueReplacementPort {
++    pub output: String,
++    pub dtype: DataType,
++    pub shape: Vec<usize>,
++    pub allocator: Arc<PluginOpaqueTensorAllocator>,
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::state_binding_tests as fixture;
++    use super::*;
++
++    #[test]
++    fn opaque_replacement_optin_preserves_native_cpu_state_and_send() -> anyhow::Result<()> {
++        fn assert_send<T: Send>() {}
++        assert_send::<NativeDecodeSession>();
++        let mut decoder = fixture::native()?;
++        let before = fixture::content(&decoder);
++        assert_eq!(decoder.enable_plugin_replacement_state()?, 0);
++        assert!(decoder.opaque_state.is_none());
++        assert_eq!(fixture::content(&decoder), before);
++        assert_eq!(decoder.decode(&[2, 3], 0)?[0], [0., 187.]);
++        decoder.reset()?;
++        assert_eq!(fixture::content(&decoder), before);
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "requires the production resource-enabled MLX plugin; run under the host computation lock"]
++    fn opaque_native_mixed_replacement_append_failure_snapshot_reset() -> anyhow::Result<()> {
++        let (session, governor) =
++            super::super::tests::native_plugin_constant_fusion_tests::native_session(
++                fixture::build_graph()?,
++            )?;
++        let io = fixture::resolved_io(fixture::io())?;
++        let mut decoder = NativeDecodeSession::from_session_with_io(session, &io)?;
++        decoder.bind_semantic_payload_scope(crate::ProcessorAllocationScope::external_host(
++            Arc::new(governor.memory().clone()),
++            &governor.process_memory_manager(),
++        )?)?;
++        let mut reference = fixture::native()?;
++        assert!(
++            decoder.enable_plugin_replacement_state()? > 0,
++            "actual MLX capability must cover at least one real fixed replacement port"
++        );
++        assert!(
++            !decoder
++                .opaque_state
++                .as_ref()
++                .unwrap()
++                .ports
++                .contains_key("table"),
++            "bounded dynamic replacement must retain its existing Host path"
++        );
++        assert!(
++            !decoder
++                .opaque_state
++                .as_ref()
++                .unwrap()
++                .ports
++                .contains_key("past_kv"),
++            "append state must not be treated as fixed replacement"
++        );
++        for tokens in [&[2, 3][..], &[4][..]] {
++            let past = reference.current_len;
++            let actual = decoder.decode(tokens, past)?;
++            let expected = reference.decode(tokens, past)?;
++            for row in 0..tokens.len() {
++                assert_eq!(actual[row], expected[row]);
++            }
++            assert!(!decoder.opaque_state.as_ref().unwrap().live.is_empty());
++            let retained = decoder.opaque_state.as_ref().unwrap().live.clone();
++            assert!(decoder.past_snapshot_bytes()? > 0);
++            for (name, value) in &retained {
++                assert!(
++                    Arc::ptr_eq(value, &decoder.opaque_state.as_ref().unwrap().live[name]),
++                    "capacity estimation must not export or replace live opaque state"
++                );
++            }
++            for name in decoder.opaque_state.as_ref().unwrap().live.keys() {
++                assert!(
++                    !decoder.past.contains_key(name),
++                    "opaque state must not keep a stale Host past copy"
++                );
++            }
++        }
++        let checkpoint = decoder.capture_host_past_checkpoint().unwrap();
++        let prior = decoder.opaque_state.as_ref().unwrap().live.clone();
++        let (input, owner) = prior.first_key_value().unwrap();
++        let output = &decoder.opaque_state.as_ref().unwrap().ports[input].output;
++        let (mut foreign, _foreign_governor) =
++            super::super::tests::native_plugin_constant_fusion_tests::native_session(
++                fixture::build_graph()?,
++            )?;
++        assert!(foreign.plugin_state_allocator(input, output)?.is_some());
++        let error = foreign
++            .materialize_plugin_tensor(owner)
++            .err()
++            .context("foreign Session unexpectedly exported another Session's opaque owner")?;
++        assert!(
++            error.to_string().contains("another Session storage domain"),
++            "{error}"
++        );
++        let mut foreign_bindings = [onnx_runtime_session::PluginTensorBinding::input(
++            input, owner,
++        )];
++        let error = foreign
++            .run_with_plugin_tensors(&[], &mut foreign_bindings)
++            .err()
++            .context("foreign Session unexpectedly accepted another Session's opaque input")?;
++        assert!(
++            error.to_string().contains("another Session storage domain"),
++            "{error}"
++        );
++        owner.require_ready()?;
++        let prior_host = fixture::content(&decoder);
++        let prior_len = decoder.current_len;
++        assert!(
++            decoder
++                .decode(&(0..33).collect::<Vec<_>>(), prior_len)
++                .is_err(),
++            "invalid bounded Host output must abort the whole mixed commit"
++        );
++        assert_eq!(decoder.current_len, prior_len);
++        assert_eq!(fixture::content(&decoder), prior_host);
++        for (name, owner) in &prior {
++            assert!(Arc::ptr_eq(
++                owner,
++                &decoder.opaque_state.as_ref().unwrap().live[name]
++            ));
++            owner.require_ready()?;
++        }
++        decoder.restore_host_past_checkpoint(checkpoint)?;
++        assert_eq!(
++            decoder.decode(&[5], prior_len)?[0],
++            reference.decode(&[5], prior_len)?[0]
++        );
++        let snapshot = decoder.snapshot_past()?;
++        assert!(
++            decoder.opaque_state.as_ref().unwrap().live.is_empty(),
++            "public snapshot explicitly exports through funded Host storage"
++        );
++        assert_eq!(fixture::content(&decoder), fixture::content(&reference));
++        let saved_len = decoder.current_len;
++        decoder.decode(&[6], saved_len)?;
++        let name = decoder
++            .opaque_state
++            .as_ref()
++            .unwrap()
++            .live
++            .keys()
++            .next()
++            .unwrap()
++            .clone();
++        let output = decoder.opaque_state.as_ref().unwrap().ports[&name]
++            .output
++            .clone();
++        let owner = decoder
++            .opaque_state
++            .as_mut()
++            .unwrap()
++            .live
++            .remove(&name)
++            .unwrap();
++        let mut ready_owner = Arc::try_unwrap(owner)
++            .map_err(|_| anyhow::anyhow!("fixture fresh output retained an unexpected alias"))?;
++        let before = decoder.session.materialize_plugin_tensor(&ready_owner)?;
++        let mut reused = [onnx_runtime_session::PluginTensorBinding::output(
++            &output,
++            &mut ready_owner,
++        )];
++        let error = decoder
++            .session
++            .run_with_plugin_tensors(&[], &mut reused)
++            .err()
++            .context("already-published owner was incorrectly accepted as a new output")?;
++        assert!(error.to_string().contains("fresh uninitialized"), "{error}");
++        let after = decoder.session.materialize_plugin_tensor(&ready_owner)?;
++        assert_eq!(
++            before.as_bytes(),
++            after.as_bytes(),
++            "rejected owner reuse must preserve the completed original value"
++        );
++        decoder
++            .opaque_state
++            .as_mut()
++            .unwrap()
++            .live
++            .insert(name, Arc::new(ready_owner));
++        decoder.restore_past_snapshot(&snapshot)?;
++        assert_eq!(decoder.current_len, saved_len);
++        assert_eq!(
++            decoder.decode(&[7], saved_len)?[0],
++            reference.decode(&[7], saved_len)?[0]
++        );
++        decoder.reset()?;
++        reference.reset()?;
++        assert!(decoder.opaque_state.as_ref().unwrap().live.is_empty());
++        assert_eq!(decoder.decode(&[8], 0)?[0], reference.decode(&[8], 0)?[0]);
++        assert!(!decoder.opaque_state.as_ref().unwrap().live.is_empty());
++        let original = fixture::content(&reference);
++        let arena = decoder.begin_historical_host_arena(1)?;
++        assert!(
++            decoder.opaque_state.as_ref().unwrap().live.is_empty(),
++            "the Native begin boundary must export state before parking storage"
++        );
++        assert_eq!(fixture::content(&decoder), original);
++        // Abort before any historical input: the exact original Host frame and
++        // exported logical state must still support a healthy next forward.
++        decoder.finish_historical_host_arena(arena)?;
++        assert_eq!(decoder.decode(&[9], 1)?[0], reference.decode(&[9], 1)?[0]);
++        let prior = decoder.opaque_state.as_ref().unwrap().live.clone();
++        let funding = decoder.semantic_payload_scope()?.host_resource_funding()?;
++        let raw = decoder.session.begin_temporary_host_arena(&funding, 1)?;
++        let error = decoder
++            .decode_historical_replay_input(&[10], 2, &raw)
++            .err()
++            .context("raw Session ticket unexpectedly exported live state after parking")?;
++        assert!(
++            error.to_string().contains("begin_historical_host_arena"),
++            "{error}"
++        );
++        decoder.session.finish_temporary_host_arena(raw)?;
++        for (name, owner) in &prior {
++            assert!(Arc::ptr_eq(
++                owner,
++                &decoder.opaque_state.as_ref().unwrap().live[name]
++            ));
++        }
++        assert_eq!(decoder.decode(&[10], 2)?[0], reference.decode(&[10], 2)?[0]);
++        Ok(())
++    }
++}
++pub(super) struct OpaqueReplacementState {
++    pub ports: BTreeMap<String, OpaqueReplacementPort>,
++    pub live: BTreeMap<String, Arc<PluginOpaqueTensor>>,
++}
++impl OpaqueReplacementState {
++    pub fn prepare(&self) -> anyhow::Result<BTreeMap<String, PluginOpaqueTensor>> {
++        for tensor in self.live.values() {
++            tensor.require_execution_thread()?;
++        }
++        self.ports
++            .iter()
++            .map(|(input, port)| {
++                Ok((
++                    input.clone(),
++                    port.allocator
++                        .allocate(port.dtype, &port.shape)
++                        .with_context(|| {
++                            format!(
++                                "allocate a fresh opaque replacement for Native state '{input}'"
++                            )
++                        })?,
++                ))
++            })
++            .collect()
++    }
++}
++impl NativeDecodeSession {
++    /// Keep fixed, complete replacement states in their actual plugin's native storage.
++    /// Append, indexed and dynamic state retain their existing explicit storage modes.
++    /// Returns the number of eligible ports. Unsupported plugin capability is not guessed.
++    pub fn enable_plugin_replacement_state(&mut self) -> anyhow::Result<usize> {
++        anyhow::ensure!(
++            self.cuda.is_none() && self.cpu_kv.is_none(),
++            "opaque replacement state requires an ordinary native plugin session; retain CUDA or CPU in-place state in its original mode"
++        );
++        if let Some(state) = &self.opaque_state {
++            return Ok(state.ports.len());
++        }
++        let mut ports = BTreeMap::new();
++        for input in self.state_bindings.replacements() {
++            let input_meta = self
++                .session
++                .inputs()
++                .iter()
++                .find(|port| &port.name == input)
++                .with_context(|| {
++                    format!("replacement state input '{input}' is absent from the native session")
++                })?;
++            let Some(shape) = input_meta
++                .shape
++                .iter()
++                .map(|dim| match dim {
++                    Dim::Static(v) if *v > 0 => Some(*v),
++                    _ => None,
++                })
++                .collect::<Option<Vec<_>>>()
++            else {
++                continue;
++            };
++            let Some((output, _)) = self.present_to_past.iter().find(|(_, past)| *past == input)
++            else {
++                continue;
++            };
++            let output_meta = self
++                .session
++                .outputs()
++                .iter()
++                .find(|port| &port.name == output)
++                .with_context(|| {
++                    format!("replacement state output '{output}' is absent from the native session")
++                })?;
++            if output_meta.dtype != input_meta.dtype || output_meta.shape != input_meta.shape {
++                continue;
++            }
++            let dtype = input_meta.dtype;
++            let Some(allocator) = self.session.plugin_state_allocator(input, output)
++                .with_context(|| format!("certify the actual native plugin owner of replacement state '{input}' -> '{output}'"))? else { continue; };
++            ports.insert(
++                input.clone(),
++                OpaqueReplacementPort {
++                    output: output.clone(),
++                    dtype,
++                    shape,
++                    allocator,
++                },
++            );
++        }
++        let count = ports.len();
++        if count > 0 {
++            self.opaque_state = Some(OpaqueReplacementState {
++                ports,
++                live: BTreeMap::new(),
++            });
++        }
++        Ok(count)
++    }
++
++    /// Materialize only at an explicit snapshot boundary. All exports stage before publication.
++    pub(super) fn materialize_opaque_state(&mut self) -> anyhow::Result<()> {
++        let Some(state) = &self.opaque_state else {
++            return Ok(());
++        };
++        if state.live.is_empty() {
++            return Ok(());
++        }
++        let mut staged = PendingPastMap::new(
++            self.semantic_payload_scope.as_ref(),
++            self.past
++                .iter()
++                .filter(|(name, _)| !state.live.contains_key(*name))
++                .map(|(name, value)| Ok((name.as_str(), value.shape.len(), false)))
++                .chain(
++                    state
++                        .live
++                        .iter()
++                        .map(|(name, value)| Ok((name.as_str(), value.shape().len(), true))),
++                ),
++        )?;
++        for (name, value) in &self.past {
++            if !state.live.contains_key(name) {
++                staged.insert_shared(name, Arc::clone(value));
++            }
++        }
++        for (name, value) in &state.live {
++            let tensor = self.session.materialize_plugin_tensor(value)
++                .with_context(|| format!("export opaque Native state '{name}' into its original funded Host snapshot path"))?;
++            staged.insert_owned(name, tensor, value.shape().len())?;
++        }
++        let host = staged.finish()?;
++        self.past = host;
++        self.clear_opaque_state_values();
++        Ok(())
++    }
++    pub(super) fn clear_opaque_state_values(&mut self) {
++        if let Some(state) = &mut self.opaque_state {
++            state.live.clear();
++        }
++    }
++}
+diff --git a/crates/onnx-genai-engine/src/native_decode/state_binding_tests.rs b/crates/onnx-genai-engine/src/native_decode/state_binding_tests.rs
+index 0e9526415..9ec1671a6 100644
+--- a/crates/onnx-genai-engine/src/native_decode/state_binding_tests.rs
++++ b/crates/onnx-genai-engine/src/native_decode/state_binding_tests.rs
+@@ -8,7 +8,7 @@ use onnx_genai_metadata::{
+ };
+ use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
+ use onnx_runtime_ir::{Attribute, Graph};
+-fn build_graph() -> anyhow::Result<Graph> {
++pub(super) fn build_graph() -> anyhow::Result<Graph> {
+     build_graph_with_width_control(false)
+ }
+ fn build_graph_with_width_control(width_control: bool) -> anyhow::Result<Graph> {
+@@ -158,7 +158,7 @@ fn contract(dtype: &str, shape: &[Option<i64>], batch: bool) -> TensorContract {
+         padding: vec![],
+     }
+ }
+-fn io() -> DecoderAbi {
++pub(super) fn io() -> DecoderAbi {
+     let port = |input: &str,
+                 output: &str,
+                 contract: TensorContract,
+@@ -279,7 +279,7 @@ fn io() -> DecoderAbi {
+         ..Default::default()
+     }
+ }
+-fn resolved_io(definition: DecoderAbi) -> anyhow::Result<DecoderAbi> {
++pub(super) fn resolved_io(definition: DecoderAbi) -> anyhow::Result<DecoderAbi> {
+     // Author the real canonical workflow once; actual initializer inputs and
+     // contracts are lowered by metadata, not injected as old init strings.
+     let ports = definition
+@@ -304,7 +304,7 @@ fn resolved_io(definition: DecoderAbi) -> anyhow::Result<DecoderAbi> {
+     onnx_genai_metadata::decoder_abi(&workflow, "decoder")
+         .context("lower actual typed state workflow into Native decode ABI")
+ }
+-fn native() -> anyhow::Result<NativeDecodeSession> {
++pub(super) fn native() -> anyhow::Result<NativeDecodeSession> {
+     let session = InferenceSession::builder()
+         .model_graph(
+             build_graph()?,
+@@ -318,7 +318,7 @@ fn native() -> anyhow::Result<NativeDecodeSession> {
+     native.bind_semantic_payload_scope(scope)?;
+     Ok(native)
+ }
+-fn content(native: &NativeDecodeSession) -> Vec<(String, Vec<usize>, Vec<u8>)> {
++pub(super) fn content(native: &NativeDecodeSession) -> Vec<(String, Vec<usize>, Vec<u8>)> {
+     let mut result = native
+         .past
+         .iter()
+diff --git a/crates/onnx-genai-engine/src/native_decode/tests.rs b/crates/onnx-genai-engine/src/native_decode/tests.rs
+index 8b765860c..d783a4ff0 100644
+--- a/crates/onnx-genai-engine/src/native_decode/tests.rs
++++ b/crates/onnx-genai-engine/src/native_decode/tests.rs
+@@ -7290,7 +7290,7 @@ mod engine_controlflow_snapshot_tests;
+ 
+ #[cfg(target_os = "macos")]
+ #[path = "native_plugin_constant_fusion_tests.rs"]
+-mod native_plugin_constant_fusion_tests;
++pub(super) mod native_plugin_constant_fusion_tests;
+ 
+ #[path = "tests/generic_producer_context.rs"]
+ mod generic_producer_context;
+diff --git a/crates/onnx-runtime-ep-api/include/nxrt_opaque_tensor.h b/crates/onnx-runtime-ep-api/include/nxrt_opaque_tensor.h
+new file mode 100644
+index 000000000..4460bc58a
+--- /dev/null
++++ b/crates/onnx-runtime-ep-api/include/nxrt_opaque_tensor.h
+@@ -0,0 +1,43 @@
++#ifndef NXRT_OPAQUE_TENSOR_H
++#define NXRT_OPAQUE_TENSOR_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Version 1: tokens are identifiers, NEVER host-readable dense storage.
++ * Allocate creates a unique uninitialized output slot. A synchronous Compute
++ * may publish it exactly once; input/export before initialization must fail.
++ * Each published tensor owns its actual native-funded Array/Data until release.
++ * Import/export execute on the producer thread. Releases may run on any thread.
++ * Callbacks catch all exceptions/panics and report errors; no unwinding across ABI.
++ * download only copies an already-completed contiguous tensor into caller-owned
++ * funded Host storage; no unscoped device materialization is permitted.
++ * validate(owner,0) proves a fresh never-published output slot; validate(owner,1)
++ * proves exact dtype/shape, native backing ownership and synchronous completion.
++ * memory_* describe the real plugin GPU tensor domain (ORT enum values).
++ */
++#define NXRT_OPAQUE_TENSOR_VERSION 1u
++typedef struct NxrtOpaqueTensorAllocatorApi {
++  uint32_t struct_size;
++  uint32_t memory_device_type;
++  uint32_t vendor_id;
++  uint32_t device_id;
++  uint32_t memory_type;
++  void *context;
++  int32_t (*allocate)(void *, int32_t, const int64_t *, size_t,
++                      void **owner, void **token, char *, size_t);
++  int32_t (*download)(void *owner, void *destination, size_t bytes, char *, size_t);
++  int32_t (*validate)(void *owner, uint32_t expected_ready, char *, size_t);
++  void (*release_tensor)(void *owner);
++  void (*release_allocator)(void *context);
++} NxrtOpaqueTensorAllocatorApi;
++/* 0 success, 1 unsupported, other nonzero failure. On failure no ownership transfers.
++ * Host retains the exact loaded image and registration until all owners release.
++ */
++int32_t nxrt_get_opaque_tensor_allocator(uint32_t version, const char *registration,
++                                       NxrtOpaqueTensorAllocatorApi *, char *, size_t);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/crates/onnx-runtime-ep-api/src/abi/host.rs b/crates/onnx-runtime-ep-api/src/abi/host.rs
+index 354569644..fde0fd25e 100644
+--- a/crates/onnx-runtime-ep-api/src/abi/host.rs
++++ b/crates/onnx-runtime-ep-api/src/abi/host.rs
+@@ -136,6 +136,11 @@ unsafe impl Send for HostInitializer {}
+ unsafe impl Sync for HostInitializer {}
+ 
+ pub(super) enum HostOrtValueStorage {
++    Opaque {
++        ptr: *mut c_void,
++        len: usize,
++        memory: HostMemoryDevice,
++    },
+     Owned(Vec<u8>),
+     Strings(Vec<Vec<u8>>),
+     Borrowed {
+@@ -151,7 +156,9 @@ impl HostOrtValue {
+         match &self.storage {
+             HostOrtValueStorage::Owned(data) => data.as_ptr().cast(),
+             HostOrtValueStorage::Strings(_) => ptr::null(),
+-            HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
++            HostOrtValueStorage::Borrowed { ptr, .. } | HostOrtValueStorage::Opaque { ptr, .. } => {
++                (*ptr).cast_const()
++            }
+             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
+         }
+     }
+@@ -160,7 +167,9 @@ impl HostOrtValue {
+         match &mut self.storage {
+             HostOrtValueStorage::Owned(data) => data.as_mut_ptr().cast(),
+             HostOrtValueStorage::Strings(_) => ptr::null_mut(),
+-            HostOrtValueStorage::Borrowed { ptr, .. } => *ptr,
++            HostOrtValueStorage::Borrowed { ptr, .. } | HostOrtValueStorage::Opaque { ptr, .. } => {
++                *ptr
++            }
+             // No mutable pointer exists for a shared, read-only mapping, and
+             // aliasing one mutably to satisfy a caller would be worse than
+             // refusing. The accessor turns this into an error status rather
+@@ -173,7 +182,9 @@ impl HostOrtValue {
+         match &self.storage {
+             HostOrtValueStorage::Owned(data) => data.len(),
+             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
+-            HostOrtValueStorage::Borrowed { len, .. } => *len,
++            HostOrtValueStorage::Borrowed { len, .. } | HostOrtValueStorage::Opaque { len, .. } => {
++                *len
++            }
+             HostOrtValueStorage::Retained(bytes) => bytes.len(),
+         }
+     }
+@@ -409,6 +420,13 @@ pub(super) struct HostKernelContext<'a> {
+ 
+ impl<'a> HostKernelContext<'a> {
+     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
++        Self::new_with_opaque(inputs, outputs, &[])
++    }
++    pub(super) fn new_with_opaque(
++        inputs: &'a [TensorView<'a>],
++        outputs: &mut [TensorMut<'_>],
++        opaque: &[super::opaque_tensor::OpaqueTensorBinding<'_>],
++    ) -> Result<Self> {
+         let input_views = inputs;
+         let inputs = inputs
+             .iter()
+@@ -416,7 +434,7 @@ impl<'a> HostKernelContext<'a> {
+                 if input.is_absent() {
+                     return Ok(None);
+                 }
+-                if !input.device.is_host_accessible() {
++                if !input.device.is_host_accessible() && !opaque.iter().any(|binding| !binding.writable && binding.token().as_ptr() == (input.data.0 as *mut u8).wrapping_add(input.byte_offset).cast::<c_void>()) {
+                     return Err(EpError::KernelFailed(format!(
+                         "plugin fused-subgraph input is on non-host-accessible device {:?}; fix by inserting a host/device copy boundary before plugin dispatch",
+                         input.device
+@@ -440,7 +458,7 @@ impl<'a> HostKernelContext<'a> {
+         let outputs = outputs
+             .iter_mut()
+             .map(|output| {
+-                if !output.device.is_host_accessible() {
++                if !output.device.is_host_accessible() && !opaque.iter().any(|binding| binding.writable && binding.token().as_ptr() == (output.data.0 as *mut u8).wrapping_add(output.byte_offset).cast::<c_void>()) {
+                     return Err(EpError::KernelFailed(format!(
+                         "plugin fused-subgraph output is on non-host-accessible device {:?}; fix by selecting a host-accessible plugin device or adding copy-out support",
+                         output.device
+@@ -472,10 +490,19 @@ impl<'a> HostKernelContext<'a> {
+         })
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn dynamic(
+         inputs: &'a [TensorView<'a>],
+         dtypes: &[DataType],
+         requested: &[bool],
++    ) -> Result<Self> {
++        Self::dynamic_with_opaque(inputs, dtypes, requested, &[])
++    }
++    pub(super) fn dynamic_with_opaque(
++        inputs: &'a [TensorView<'a>],
++        dtypes: &[DataType],
++        requested: &[bool],
++        opaque: &[super::opaque_tensor::OpaqueTensorBinding<'_>],
+     ) -> Result<Self> {
+         if dtypes.len() != requested.len() {
+             return Err(EpError::KernelFailed(format!(
+@@ -484,7 +511,7 @@ impl<'a> HostKernelContext<'a> {
+                 requested.len()
+             )));
+         }
+-        let mut context = Self::new(inputs, &mut [])?;
++        let mut context = Self::new_with_opaque(inputs, &mut [], opaque)?;
+         context.outputs = dtypes
+             .iter()
+             .map(|&dtype| HostOrtValue {
+@@ -505,6 +532,7 @@ impl<'a> HostKernelContext<'a> {
+             EpError::KernelFailed("plugin context was not allocated for dynamic outputs".into())
+         })?;
+         self.outputs.into_iter().zip(requested).enumerate().map(|(index, (value, requested))| {
++            if matches!(value.storage, HostOrtValueStorage::Opaque { .. }) { return Ok(None); }
+             if !requested { return Ok(None); }
+             let dims = value.tensor.dims.ok_or_else(|| EpError::KernelFailed(format!("plugin did not allocate requested dynamic output {index}; call KernelContext_GetOutput during Compute")))?;
+             let shape = dims.into_iter().map(|dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
+@@ -514,6 +542,91 @@ impl<'a> HostKernelContext<'a> {
+         }).collect()
+     }
+ 
++    pub(super) fn bind_opaque(
++        &mut self,
++        bindings: &[super::opaque_tensor::OpaqueTensorBinding<'_>],
++    ) -> Result<()> {
++        fn bind(
++            value: &mut HostOrtValue,
++            tensor: &super::opaque_tensor::PluginOpaqueTensor,
++        ) -> Result<()> {
++            if value.tensor.dtype != dtype_to_ort(tensor.dtype()) {
++                return Err(EpError::KernelFailed("opaque tensor dtype differs from the compiled plugin boundary; allocate the declared state dtype".into()));
++            }
++            let dims = tensor
++                .shape()
++                .iter()
++                .map(|&v| i64::try_from(v))
++                .collect::<std::result::Result<Vec<_>, _>>()
++                .map_err(|_| {
++                    EpError::KernelFailed(
++                        "opaque state dimension exceeds i64; use supported fixed extents".into(),
++                    )
++                })?;
++            if value
++                .tensor
++                .dims
++                .as_ref()
++                .is_some_and(|actual| actual != &dims)
++            {
++                return Err(EpError::KernelFailed("opaque tensor shape differs from the compiled boundary; retain a fixed-shape replacement contract".into()));
++            }
++            value.tensor.dims = Some(dims);
++            value.storage = HostOrtValueStorage::Opaque {
++                ptr: tensor.token().as_ptr(),
++                len: tensor.byte_len(),
++                memory: tensor.allocator().memory_info(),
++            };
++            Ok(())
++        }
++        for (index, binding) in bindings.iter().enumerate() {
++            if binding.writable {
++                binding.tensor.require_uninitialized()?;
++            } else {
++                binding.tensor.require_ready()?;
++            }
++            if bindings[..index].iter().any(|prior| {
++                prior.token() == binding.token() && (prior.writable || binding.writable)
++            }) {
++                return Err(EpError::KernelFailed("opaque output aliases another input or output; allocate a fresh candidate state before execution".into()));
++            }
++            if binding.output_slot.is_some()
++                && bindings[..index]
++                    .iter()
++                    .any(|prior| prior.output_slot == binding.output_slot)
++            {
++                return Err(EpError::KernelFailed("multiple opaque owners target the same compiled output slot; bind each state output once".into()));
++            }
++            if let Some(slot) = binding.output_slot {
++                if !binding.writable {
++                    return Err(EpError::KernelFailed(
++                        "opaque input was assigned an output slot; preserve binding access".into(),
++                    ));
++                }
++                let value = self.outputs.get_mut(slot).ok_or_else(|| EpError::KernelFailed(format!("opaque output slot {slot} exceeds the compiled plugin boundary; preserve its output permutation")))?;
++                bind(value, binding.tensor)?;
++            } else {
++                if binding.writable {
++                    return Err(EpError::KernelFailed("opaque output has no compiled slot; bind its actual plugin output position".into()));
++                }
++                let mut found = false;
++                for value in self
++                    .inputs
++                    .iter_mut()
++                    .flatten()
++                    .filter(|value| value.data_ptr() == binding.token().as_ptr().cast_const())
++                {
++                    bind(value, binding.tensor)?;
++                    found = true;
++                }
++                if !found {
++                    return Err(EpError::KernelFailed("opaque input token is absent from this kernel's boundary; certify its actual consumer before dispatch".into()));
++                }
++            }
++        }
++        Ok(())
++    }
++
+     pub(super) fn prepare_scratch(
+         &mut self,
+         provider: &'a dyn crate::ExecutionProvider,
+@@ -1190,6 +1303,8 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
+         GetTensorMemoryInfo: Some(host_get_tensor_memory_info),
+         CompareMemoryInfo: Some(host_compare_memory_info),
+         MemoryInfoGetDeviceType: Some(host_memory_info_device_type),
++        MemoryInfoGetVendorId: Some(host_memory_info_vendor_id),
++        MemoryInfoGetDeviceMemType: Some(host_memory_info_memory_type),
+         MemoryInfoGetName: Some(host_memory_info_name),
+         MemoryInfoGetId: Some(host_memory_info_id),
+         GetStringTensorDataLength: Some(host_string_tensor_data_length),
+@@ -1704,11 +1819,12 @@ unsafe extern "C" fn host_release_tensor_type_and_shape_info(
+ 
+ // This bridge exposes host-accessible tensor views as CPU-addressable memory.
+ // Device-native allocation and synchronization use the selected provider.
+-struct HostMemoryDevice {
+-    device_type: ort::OrtMemoryInfoDeviceType,
+-    memory_type: ort::OrtDeviceMemoryType,
+-    vendor_id: u32,
+-    device_id: u32,
++#[derive(Clone, Copy)]
++pub(super) struct HostMemoryDevice {
++    pub(super) device_type: ort::OrtMemoryInfoDeviceType,
++    pub(super) memory_type: ort::OrtDeviceMemoryType,
++    pub(super) vendor_id: u32,
++    pub(super) device_id: u32,
+ }
+ 
+ static HOST_CPU_MEMORY: HostMemoryDevice = HostMemoryDevice {
+@@ -1725,11 +1841,7 @@ fn host_cpu_memory_info() -> *const ort::OrtMemoryInfo {
+ unsafe extern "C" fn host_memory_info_get_memory_device(
+     info: *const ort::OrtMemoryInfo,
+ ) -> *const ort::OrtMemoryDevice {
+-    if info == host_cpu_memory_info() {
+-        info.cast()
+-    } else {
+-        ptr::null()
+-    }
++    info.cast()
+ }
+ 
+ unsafe extern "C" fn host_value_get_memory_device(
+@@ -1738,7 +1850,7 @@ unsafe extern "C" fn host_value_get_memory_device(
+     if value.is_null() {
+         ptr::null()
+     } else {
+-        host_cpu_memory_info().cast()
++        value_memory_info(ort_value_from_ptr(value)).cast()
+     }
+ }
+ 
+@@ -1746,28 +1858,51 @@ unsafe extern "C" fn host_memory_devices_equal(
+     left: *const ort::OrtMemoryDevice,
+     right: *const ort::OrtMemoryDevice,
+ ) -> bool {
+-    let cpu = host_cpu_memory_info().cast();
+-    left == cpu && right == cpu
++    if left.is_null() || right.is_null() {
++        return false;
++    }
++    let (left, right) = unsafe {
++        (
++            &*left.cast::<HostMemoryDevice>(),
++            &*right.cast::<HostMemoryDevice>(),
++        )
++    };
++    left.device_type == right.device_type
++        && left.memory_type == right.memory_type
++        && left.vendor_id == right.vendor_id
++        && left.device_id == right.device_id
+ }
+ 
+ unsafe extern "C" fn host_memory_device_type(
+-    _device: *const ort::OrtMemoryDevice,
++    device: *const ort::OrtMemoryDevice,
+ ) -> ort::OrtMemoryInfoDeviceType {
+-    HOST_CPU_MEMORY.device_type
++    if device.is_null() {
++        return HOST_CPU_MEMORY.device_type;
++    }
++    unsafe { (*device.cast::<HostMemoryDevice>()).device_type }
+ }
+ 
+ unsafe extern "C" fn host_memory_device_memory_type(
+-    _device: *const ort::OrtMemoryDevice,
++    device: *const ort::OrtMemoryDevice,
+ ) -> ort::OrtDeviceMemoryType {
+-    HOST_CPU_MEMORY.memory_type
++    if device.is_null() {
++        return HOST_CPU_MEMORY.memory_type;
++    }
++    unsafe { (*device.cast::<HostMemoryDevice>()).memory_type }
+ }
+ 
+-unsafe extern "C" fn host_memory_device_vendor_id(_device: *const ort::OrtMemoryDevice) -> u32 {
+-    HOST_CPU_MEMORY.vendor_id
++unsafe extern "C" fn host_memory_device_vendor_id(device: *const ort::OrtMemoryDevice) -> u32 {
++    if device.is_null() {
++        return 0;
++    }
++    unsafe { (*device.cast::<HostMemoryDevice>()).vendor_id }
+ }
+ 
+-unsafe extern "C" fn host_memory_device_id(_device: *const ort::OrtMemoryDevice) -> u32 {
+-    HOST_CPU_MEMORY.device_id
++unsafe extern "C" fn host_memory_device_id(device: *const ort::OrtMemoryDevice) -> u32 {
++    if device.is_null() {
++        return 0;
++    }
++    unsafe { (*device.cast::<HostMemoryDevice>()).device_id }
+ }
+ unsafe extern "C" fn host_get_tensor_memory_info(
+     value: *const ort::OrtValue,
+@@ -1777,10 +1912,16 @@ unsafe extern "C" fn host_get_tensor_memory_info(
+         return status_error("GetTensorMemoryInfo: null value/output; pass live tensor storage");
+     }
+     unsafe {
+-        *out = host_cpu_memory_info();
++        *out = value_memory_info(ort_value_from_ptr(value));
+     }
+     ptr::null_mut()
+ }
++fn value_memory_info(value: &HostOrtValue) -> *const ort::OrtMemoryInfo {
++    match &value.storage {
++        HostOrtValueStorage::Opaque { memory, .. } => std::ptr::from_ref(memory).cast(),
++        _ => host_cpu_memory_info(),
++    }
++}
+ unsafe extern "C" fn host_compare_memory_info(
+     left: *const ort::OrtMemoryInfo,
+     right: *const ort::OrtMemoryInfo,
+@@ -1850,7 +1991,11 @@ unsafe extern "C" fn host_memory_info_name(
+         return status_error("MemoryInfoGetName: null memory info/output pointer");
+     }
+     unsafe {
+-        *out = c"Cpu".as_ptr();
++        *out = if info == host_cpu_memory_info() {
++            c"Cpu".as_ptr()
++        } else {
++            c"OpaquePlugin".as_ptr()
++        };
+     }
+     ptr::null_mut()
+ }
+@@ -1862,18 +2007,22 @@ unsafe extern "C" fn host_memory_info_id(
+         return status_error("MemoryInfoGetId: null memory info/output pointer");
+     }
+     unsafe {
+-        *out = HOST_CPU_MEMORY.device_id as i32;
++        *out = (*info.cast::<HostMemoryDevice>()).device_id as i32;
+     }
+     ptr::null_mut()
+ }
+ 
+ unsafe extern "C" fn host_memory_info_device_type(
+-    _info: *const ort::OrtMemoryInfo,
++    info: *const ort::OrtMemoryInfo,
+     out: *mut ort::OrtMemoryInfoDeviceType,
+ ) {
+     if !out.is_null() {
+         unsafe {
+-            *out = HOST_CPU_MEMORY.device_type;
++            *out = if info.is_null() {
++                HOST_CPU_MEMORY.device_type
++            } else {
++                (*info.cast::<HostMemoryDevice>()).device_type
++            };
+         }
+     }
+ }
+@@ -3432,6 +3581,7 @@ mod tests {
+                 initializer_owners: owners,
+                 path: "cold-fixture".into(),
+                 lib: super::super::code::NativeCodeImage::current_process(),
++                registration: None,
+                 factory: Box::into_raw(factory).cast(),
+                 ep: Box::into_raw(ep).cast(),
+                 release_factory: Some(initializer_release_factory),
+@@ -4726,3 +4876,18 @@ mod tests {
+         );
+     }
+ }
++
++unsafe extern "C" fn host_memory_info_vendor_id(info: *const ort::OrtMemoryInfo) -> u32 {
++    if info.is_null() {
++        return 0;
++    }
++    unsafe { (*info.cast::<HostMemoryDevice>()).vendor_id }
++}
++unsafe extern "C" fn host_memory_info_memory_type(
++    info: *const ort::OrtMemoryInfo,
++) -> ort::OrtDeviceMemoryType {
++    if info.is_null() {
++        return HOST_CPU_MEMORY.memory_type;
++    }
++    unsafe { (*info.cast::<HostMemoryDevice>()).memory_type }
++}
+diff --git a/crates/onnx-runtime-ep-api/src/abi/mod.rs b/crates/onnx-runtime-ep-api/src/abi/mod.rs
+index 51973ebc2..5e0cab6df 100644
+--- a/crates/onnx-runtime-ep-api/src/abi/mod.rs
++++ b/crates/onnx-runtime-ep-api/src/abi/mod.rs
+@@ -30,6 +30,7 @@ mod host;
+ pub mod input_backing;
+ pub mod model_function;
+ pub mod native_arena;
++pub mod opaque_tensor;
+ mod output_allocation;
+ pub mod resources;
+ mod runtime;
+diff --git a/crates/onnx-runtime-ep-api/src/abi/opaque_tensor.rs b/crates/onnx-runtime-ep-api/src/abi/opaque_tensor.rs
+new file mode 100644
+index 000000000..15811888c
+--- /dev/null
++++ b/crates/onnx-runtime-ep-api/src/abi/opaque_tensor.rs
+@@ -0,0 +1,555 @@
++//! Explicit plugin-owned tensor handles. Tokens identify storage; they are never Host bytes.
++
++use crate::{EpError, Result};
++use onnx_runtime_ir::{DataType, checked_expected_bytes};
++use std::{
++    ffi::{CStr, CString, c_char, c_void},
++    ptr::{self, NonNull},
++    sync::{Arc, Mutex},
++    thread::ThreadId,
++};
++
++pub const VERSION: u32 = 1;
++pub type Release = unsafe extern "C" fn(*mut c_void);
++pub type Allocate = unsafe extern "C" fn(
++    *mut c_void,
++    i32,
++    *const i64,
++    usize,
++    *mut *mut c_void,
++    *mut *mut c_void,
++    *mut c_char,
++    usize,
++) -> i32;
++pub type Validate = unsafe extern "C" fn(*mut c_void, u32, *mut c_char, usize) -> i32;
++pub type Download =
++    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_char, usize) -> i32;
++
++#[repr(C)]
++#[derive(Default)]
++pub struct OpaqueTensorApi {
++    pub struct_size: u32,
++    pub memory_device_type: u32,
++    pub vendor_id: u32,
++    pub device_id: u32,
++    pub memory_type: u32,
++    pub context: *mut c_void,
++    pub allocate: Option<Allocate>,
++    pub download: Option<Download>,
++    pub validate: Option<Validate>,
++    pub release_tensor: Option<Release>,
++    pub release_allocator: Option<Release>,
++}
++
++type Get =
++    unsafe extern "C" fn(u32, *const c_char, *mut OpaqueTensorApi, *mut c_char, usize) -> i32;
++
++fn failure(operation: &str, status: i32, error: &[c_char]) -> EpError {
++    let bytes: Vec<u8> = error
++        .iter()
++        .take_while(|&&v| v != 0)
++        .map(|&v| v as u8)
++        .collect();
++    EpError::KernelFailed(format!(
++        "opaque plugin tensor {operation} returned {status}: {}; retain the selected plugin's original owner, execution thread and resource scopes",
++        String::from_utf8_lossy(&bytes)
++    ))
++}
++
++/// Allocation discovery is pinned to the very image and registration used to compile kernels.
++pub struct PluginOpaqueTensorAllocator {
++    api: OpaqueTensorApi,
++    lock: Mutex<()>,
++    pub(super) image: Arc<super::code::NativeCodeImage>,
++    pub(super) registration: Option<CString>,
++}
++// SAFETY: allocation callbacks serialize; release is explicitly cross-thread safe in this ABI.
++unsafe impl Send for PluginOpaqueTensorAllocator {}
++unsafe impl Sync for PluginOpaqueTensorAllocator {}
++
++impl super::PluginLibrary {
++    pub fn opaque_tensor_allocator(
++        &self,
++        registration: Option<&CStr>,
++    ) -> Result<Option<Arc<PluginOpaqueTensorAllocator>>> {
++        let Ok(get) = (unsafe {
++            self.image
++                .library()
++                .get::<Get>(b"nxrt_get_opaque_tensor_allocator\0")
++        }) else {
++            return Ok(None);
++        };
++        let registration = registration.map(CStr::to_owned);
++        let mut api = OpaqueTensorApi::default();
++        let mut error = [0; 1024];
++        let status = unsafe {
++            get(
++                VERSION,
++                registration.as_deref().unwrap_or(c"").as_ptr(),
++                &mut api,
++                error.as_mut_ptr(),
++                error.len(),
++            )
++        };
++        if status == 1 {
++            return Ok(None);
++        }
++        if status != 0 {
++            return Err(failure("discovery", status, &error));
++        }
++        let valid = api.struct_size as usize == std::mem::size_of::<OpaqueTensorApi>()
++            && api.memory_device_type == onnx_genai_ort_sys::OrtMemoryInfoDeviceType_GPU as u32
++            && !api.context.is_null()
++            && api.allocate.is_some()
++            && api.download.is_some()
++            && api.validate.is_some()
++            && api.release_tensor.is_some()
++            && api.release_allocator.is_some();
++        if !valid {
++            if !api.context.is_null() {
++                if let Some(release) = api.release_allocator {
++                    unsafe { release(api.context) };
++                }
++            }
++            return Err(EpError::KernelFailed("opaque tensor plugin returned an incomplete capability; rebuild the plugin against nxrt_opaque_tensor.h".into()));
++        }
++        Ok(Some(Arc::new(PluginOpaqueTensorAllocator {
++            api,
++            lock: Mutex::new(()),
++            image: self.image.clone(),
++            registration,
++        })))
++    }
++}
++
++impl PluginOpaqueTensorAllocator {
++    pub fn allocate(
++        self: &Arc<Self>,
++        dtype: DataType,
++        shape: &[usize],
++    ) -> Result<PluginOpaqueTensor> {
++        let bytes = checked_expected_bytes(dtype, shape).filter(|&b| b > 0).ok_or_else(|| EpError::KernelFailed(format!("opaque tensor requires a fixed nonempty shape, got {dtype:?} {shape:?}; retain this state on Host")))?;
++        let dimensions = shape
++            .iter()
++            .map(|&v| i64::try_from(v))
++            .collect::<std::result::Result<Vec<_>, _>>()
++            .map_err(|_| {
++                EpError::KernelFailed(
++                    "opaque tensor dimension exceeds i64; use a supported fixed shape".into(),
++                )
++            })?;
++        let _lock = self.lock.lock().map_err(|_| {
++            EpError::KernelFailed(
++                "opaque allocator mutex was poisoned; recreate its plugin session".into(),
++            )
++        })?;
++        let (mut owner, mut token) = (ptr::null_mut(), ptr::null_mut());
++        let mut error = [0; 1024];
++        let status = unsafe {
++            self.api.allocate.unwrap()(
++                self.api.context,
++                dtype.to_onnx(),
++                dimensions.as_ptr(),
++                dimensions.len(),
++                &mut owner,
++                &mut token,
++                error.as_mut_ptr(),
++                error.len(),
++            )
++        };
++        if status != 0 {
++            return Err(failure("allocation", status, &error));
++        }
++        let (Some(owner), Some(token)) = (NonNull::new(owner), NonNull::new(token)) else {
++            if !owner.is_null() {
++                unsafe { self.api.release_tensor.unwrap()(owner) };
++            }
++            return Err(EpError::KernelFailed(
++                "opaque allocator returned a null owner/token; repair its ownership callback"
++                    .into(),
++            ));
++        };
++        Ok(PluginOpaqueTensor {
++            allocator: self.clone(),
++            owner,
++            token,
++            dtype,
++            shape: shape.to_vec(),
++            bytes,
++            thread: std::thread::current().id(),
++        })
++    }
++    pub fn belongs_to(&self, library: &super::PluginLibrary, registration: Option<&CStr>) -> bool {
++        Arc::ptr_eq(&self.image, &library.image) && self.registration.as_deref() == registration
++    }
++    pub(super) fn memory_info(&self) -> super::host::HostMemoryDevice {
++        super::host::HostMemoryDevice {
++            device_type: self.api.memory_device_type as _,
++            memory_type: self.api.memory_type as _,
++            vendor_id: self.api.vendor_id,
++            device_id: self.api.device_id,
++        }
++    }
++    pub fn same_allocator(&self, other: &Self) -> bool {
++        std::ptr::eq(self, other)
++    }
++}
++impl Drop for PluginOpaqueTensorAllocator {
++    fn drop(&mut self) {
++        unsafe { self.api.release_allocator.unwrap()(self.api.context) };
++    }
++}
++
++pub struct PluginOpaqueTensor {
++    allocator: Arc<PluginOpaqueTensorAllocator>,
++    owner: NonNull<c_void>,
++    token: NonNull<c_void>,
++    dtype: DataType,
++    shape: Vec<usize>,
++    bytes: usize,
++    thread: ThreadId,
++}
++// SAFETY: moving/dropping handles is permitted; every execution/download checks producer affinity.
++unsafe impl Send for PluginOpaqueTensor {}
++unsafe impl Sync for PluginOpaqueTensor {}
++impl PluginOpaqueTensor {
++    /// An identifier only. It must never be dereferenced, staged or wrapped as a Host tensor.
++    pub fn token(&self) -> NonNull<c_void> {
++        self.token
++    }
++    pub fn byte_len(&self) -> usize {
++        self.bytes
++    }
++    pub fn dtype(&self) -> DataType {
++        self.dtype
++    }
++    pub fn shape(&self) -> &[usize] {
++        &self.shape
++    }
++    pub fn allocator(&self) -> &Arc<PluginOpaqueTensorAllocator> {
++        &self.allocator
++    }
++    pub fn require_execution_thread(&self) -> Result<()> {
++        if self.thread != std::thread::current().id() {
++            return Err(EpError::KernelFailed("opaque plugin state was moved to another execution thread; execute, snapshot or reset it on its original generation worker".into()));
++        }
++        Ok(())
++    }
++    pub fn require_ready(&self) -> Result<()> {
++        self.validate_state(1)
++    }
++    pub fn require_uninitialized(&self) -> Result<()> {
++        self.validate_state(0)
++    }
++    fn validate_state(&self, expected_ready: u32) -> Result<()> {
++        self.require_execution_thread()?;
++        let mut error = [0; 1024];
++        let status = unsafe {
++            self.allocator.api.validate.unwrap()(
++                self.owner.as_ptr(),
++                expected_ready,
++                error.as_mut_ptr(),
++                error.len(),
++            )
++        };
++        if status != 0 {
++            return Err(failure("completion validation", status, &error));
++        }
++        Ok(())
++    }
++    pub fn download_into(&self, destination: &mut [u8]) -> Result<()> {
++        self.require_ready()?;
++        if destination.len() != self.bytes {
++            return Err(EpError::KernelFailed(format!(
++                "opaque state export needs {} Host bytes, got {}; allocate its exact funded snapshot shape",
++                self.bytes,
++                destination.len()
++            )));
++        }
++        let mut error = [0; 1024];
++        let status = unsafe {
++            self.allocator.api.download.unwrap()(
++                self.owner.as_ptr(),
++                destination.as_mut_ptr().cast(),
++                destination.len(),
++                error.as_mut_ptr(),
++                error.len(),
++            )
++        };
++        if status != 0 {
++            return Err(failure("Host export", status, &error));
++        }
++        Ok(())
++    }
++}
++impl Drop for PluginOpaqueTensor {
++    fn drop(&mut self) {
++        unsafe { self.allocator.api.release_tensor.unwrap()(self.owner.as_ptr()) };
++    }
++}
++
++/// One synchronous kernel loan; output loans are exclusive and never alias prior state.
++#[derive(Clone, Copy)]
++pub struct OpaqueTensorBinding<'a> {
++    pub(super) tensor: &'a PluginOpaqueTensor,
++    pub(super) writable: bool,
++    pub(super) output_slot: Option<usize>,
++}
++impl<'a> OpaqueTensorBinding<'a> {
++    pub fn input(tensor: &'a PluginOpaqueTensor) -> Self {
++        Self {
++            tensor,
++            writable: false,
++            output_slot: None,
++        }
++    }
++    pub fn output(tensor: &'a mut PluginOpaqueTensor, slot: usize) -> Self {
++        Self {
++            tensor,
++            writable: true,
++            output_slot: Some(slot),
++        }
++    }
++    pub fn with_output_slot(self, slot: usize) -> Self {
++        Self {
++            output_slot: Some(slot),
++            ..self
++        }
++    }
++    pub fn dtype(&self) -> DataType {
++        self.tensor.dtype()
++    }
++    pub fn shape(&self) -> &[usize] {
++        self.tensor.shape()
++    }
++    pub fn byte_len(&self) -> usize {
++        self.tensor.byte_len()
++    }
++    pub fn is_output(&self) -> bool {
++        self.writable
++    }
++    pub fn tensor(&self) -> &'a PluginOpaqueTensor {
++        self.tensor
++    }
++    pub fn output_slot(&self) -> Option<usize> {
++        self.output_slot
++    }
++    pub fn token(&self) -> NonNull<c_void> {
++        self.tensor.token()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    struct Owner {
++        bytes: Vec<u8>,
++        released: Arc<AtomicUsize>,
++        ready: bool,
++    }
++    unsafe extern "C" fn allocate(
++        context: *mut c_void,
++        _: i32,
++        _: *const i64,
++        _: usize,
++        owner: *mut *mut c_void,
++        token: *mut *mut c_void,
++        _: *mut c_char,
++        _: usize,
++    ) -> i32 {
++        let released = unsafe { &*context.cast::<Arc<AtomicUsize>>() }.clone();
++        let mut value = Box::new(Owner {
++            bytes: vec![0x35; 8],
++            released,
++            ready: false,
++        });
++        unsafe {
++            *token = value.bytes.as_mut_ptr().cast();
++            *owner = Box::into_raw(value).cast();
++        }
++        0
++    }
++    unsafe extern "C" fn download(
++        owner: *mut c_void,
++        dst: *mut c_void,
++        bytes: usize,
++        _: *mut c_char,
++        _: usize,
++    ) -> i32 {
++        let owner = unsafe { &*owner.cast::<Owner>() };
++        if bytes != owner.bytes.len() {
++            return 2;
++        }
++        unsafe {
++            ptr::copy_nonoverlapping(owner.bytes.as_ptr(), dst.cast(), bytes);
++        }
++        0
++    }
++    unsafe extern "C" fn validate(
++        owner: *mut c_void,
++        expected: u32,
++        _: *mut c_char,
++        _: usize,
++    ) -> i32 {
++        let owner = unsafe { &*owner.cast::<Owner>() };
++        if u32::from(owner.ready) == expected {
++            0
++        } else {
++            2
++        }
++    }
++    unsafe extern "C" fn release_tensor(owner: *mut c_void) {
++        let owner = unsafe { Box::from_raw(owner.cast::<Owner>()) };
++        owner.released.fetch_add(1, Ordering::SeqCst);
++    }
++    unsafe extern "C" fn release_allocator(context: *mut c_void) {
++        drop(unsafe { Box::from_raw(context.cast::<Arc<AtomicUsize>>()) });
++    }
++    fn allocator() -> (Arc<PluginOpaqueTensorAllocator>, Arc<AtomicUsize>) {
++        let released = Arc::new(AtomicUsize::new(0));
++        let image = super::super::code::NativeCodeImage::current_process();
++        let allocator = Arc::new(PluginOpaqueTensorAllocator {
++            api: OpaqueTensorApi {
++                struct_size: std::mem::size_of::<OpaqueTensorApi>() as _,
++                memory_device_type: 1,
++                vendor_id: 77,
++                device_id: 3,
++                memory_type: 0,
++                context: Box::into_raw(Box::new(released.clone())).cast(),
++                allocate: Some(allocate),
++                download: Some(download),
++                validate: Some(validate),
++                release_tensor: Some(release_tensor),
++                release_allocator: Some(release_allocator),
++            },
++            lock: Mutex::new(()),
++            image,
++            registration: Some(c"opaque-test".to_owned()),
++        });
++        (allocator, released)
++    }
++
++    #[test]
++    fn opaque_owner_exports_exact_bytes_and_survives_allocator_handle() {
++        let (allocator, released) = allocator();
++        let tensor = allocator.allocate(DataType::Float32, &[2]).unwrap();
++        assert!(allocator.allocate(DataType::Float32, &[0]).is_err());
++        drop(allocator);
++        tensor.require_uninitialized().unwrap();
++        assert!(tensor.require_ready().is_err());
++        unsafe {
++            (*tensor.owner.as_ptr().cast::<Owner>()).ready = true;
++        }
++        tensor.require_ready().unwrap();
++        assert!(tensor.require_uninitialized().is_err());
++        assert!(tensor.download_into(&mut [0; 7]).is_err());
++        let mut bytes = [0; 8];
++        tensor.download_into(&mut bytes).unwrap();
++        assert_eq!(bytes, [0x35; 8]);
++        assert_eq!(released.load(Ordering::SeqCst), 0);
++        drop(tensor);
++        assert_eq!(released.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn opaque_allocator_identity_preserves_default_versus_empty_registration() {
++        let (mut allocator, _) = allocator();
++        let library = super::super::PluginLibrary {
++            path: "opaque-test".into(),
++            image: allocator.image.clone(),
++        };
++        assert!(allocator.belongs_to(&library, Some(c"opaque-test")));
++        assert!(!allocator.belongs_to(&library, None));
++        Arc::get_mut(&mut allocator).unwrap().registration = None;
++        assert!(allocator.belongs_to(&library, None));
++        assert!(!allocator.belongs_to(&library, Some(c"")));
++        let another_image = super::super::PluginLibrary {
++            path: "opaque-test".into(),
++            image: super::super::code::NativeCodeImage::current_process(),
++        };
++        assert!(!allocator.belongs_to(&another_image, None));
++    }
++
++    #[test]
++    fn opaque_owner_move_rejects_execution_but_releases_on_foreign_thread() {
++        let (allocator, released) = allocator();
++        let tensor = allocator.allocate(DataType::Float32, &[2]).unwrap();
++        std::thread::spawn(move || {
++            assert!(tensor.require_execution_thread().is_err());
++            assert!(tensor.download_into(&mut [0; 8]).is_err());
++        })
++        .join()
++        .unwrap();
++        assert_eq!(released.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn opaque_dynamic_output_keeps_device_metadata_and_never_returns_host_bytes() {
++        use super::super::host::{HostKernelContext, ort_api};
++        use onnx_genai_ort_sys as ort;
++        let (allocator, _) = allocator();
++        let mut tensor = allocator.allocate(DataType::Float32, &[2]).unwrap();
++        let bindings = [OpaqueTensorBinding::output(&mut tensor, 0)];
++        let mut context = HostKernelContext::dynamic(&[], &[DataType::Float32], &[true]).unwrap();
++        context.bind_opaque(&bindings).unwrap();
++        let api = unsafe { &*ort_api() };
++        let raw = (&mut context as *mut HostKernelContext<'_>).cast::<ort::OrtKernelContext>();
++        let mut value = ptr::null_mut();
++        assert!(
++            unsafe {
++                api.KernelContext_GetOutput.unwrap()(raw, 0, [2_i64].as_ptr(), 1, &mut value)
++            }
++            .is_null()
++        );
++        let mut info = ptr::null();
++        assert!(unsafe { api.GetTensorMemoryInfo.unwrap()(value, &mut info) }.is_null());
++        let mut device = ort::OrtMemoryInfoDeviceType_CPU;
++        unsafe { api.MemoryInfoGetDeviceType.unwrap()(info, &mut device) };
++        assert_eq!(device, ort::OrtMemoryInfoDeviceType_GPU);
++        assert_eq!(unsafe { api.MemoryInfoGetVendorId.unwrap()(info) }, 77);
++        let mut token = ptr::null_mut();
++        assert!(unsafe { api.GetTensorMutableData.unwrap()(value, &mut token) }.is_null());
++        assert_eq!(token, bindings[0].token().as_ptr());
++        assert!(context.into_dynamic_outputs().unwrap()[0].is_none());
++        // Merely requesting a slot does not publish an output. The Session's
++        // post-Compute validation must reject a plugin that omitted its write.
++        assert!(bindings[0].tensor().require_ready().is_err());
++    }
++
++    #[test]
++    fn opaque_nonhost_input_requires_an_explicit_matching_loan() {
++        use super::super::host::HostKernelContext;
++        let (allocator, _) = allocator();
++        let tensor = allocator.allocate(DataType::Float32, &[2]).unwrap();
++        unsafe {
++            (*tensor.owner.as_ptr().cast::<Owner>()).ready = true;
++        }
++        let view = crate::TensorView::new(
++            crate::DevicePtr(tensor.token().as_ptr().cast_const()),
++            DataType::Float32,
++            &[2],
++            &[1],
++            onnx_runtime_ir::DeviceId::new(onnx_runtime_ir::DeviceType::Custom(u32::MAX), 0),
++        );
++        let inputs = [view, view];
++        assert!(HostKernelContext::dynamic(&inputs, &[], &[]).is_err());
++        let bindings = [OpaqueTensorBinding::input(&tensor)];
++        let mut context =
++            HostKernelContext::dynamic_with_opaque(&inputs, &[], &[], &bindings).unwrap();
++        context.bind_opaque(&bindings).unwrap();
++        let api = unsafe { &*super::super::host::ort_api() };
++        let raw = (&context as *const HostKernelContext<'_>).cast();
++        for slot in 0..2 {
++            let mut value = ptr::null();
++            assert!(
++                unsafe { api.KernelContext_GetInput.unwrap()(raw, slot, &mut value) }.is_null()
++            );
++            let mut info = ptr::null();
++            assert!(unsafe { api.GetTensorMemoryInfo.unwrap()(value, &mut info) }.is_null());
++            assert_eq!(unsafe { api.MemoryInfoGetVendorId.unwrap()(info) }, 77);
++        }
++        assert!(context.into_dynamic_outputs().unwrap().is_empty());
++    }
++}
+diff --git a/crates/onnx-runtime-ep-api/src/abi/runtime.rs b/crates/onnx-runtime-ep-api/src/abi/runtime.rs
+index dd58c2140..458628a2e 100644
+--- a/crates/onnx-runtime-ep-api/src/abi/runtime.rs
++++ b/crates/onnx-runtime-ep-api/src/abi/runtime.rs
+@@ -24,6 +24,7 @@ pub(super) struct PluginRuntime {
+     pub(super) path: std::path::PathBuf,
+     // Kept as a lifetime anchor for every function pointer and plugin object released in Drop.
+     pub(super) lib: Arc<super::code::NativeCodeImage>,
++    pub(super) registration: Option<std::ffi::CString>,
+     pub(super) factory: *mut ort::OrtEpFactory,
+     pub(super) ep: *mut ort::OrtEp,
+     pub(super) release_factory:
+@@ -139,6 +140,7 @@ impl PluginRuntime {
+         Ok(Self {
+             path: library_path.to_path_buf(),
+             lib,
++            registration: registration_name.map(CStr::to_owned),
+             factory,
+             ep,
+             release_factory,
+@@ -261,6 +263,15 @@ impl PluginCompiledKernel {
+                 return Err(EpError::KernelFailed("plugin execution resources belong to another model domain; prepare scopes from this compiled graph's domain".into()));
+             }
+         }
++        for binding in execution.opaque_tensors() {
++            let allocator = binding.tensor.allocator();
++            if !Arc::ptr_eq(&allocator.image, &self.shared.runtime.lib)
++                || allocator.registration != self.shared.runtime.registration
++            {
++                return Err(EpError::KernelFailed("opaque tensor belongs to another pinned plugin image or registration; bind only its actual producer/consumer artifact".into()));
++            }
++        }
++        context.bind_opaque(execution.opaque_tensors())?;
+         context.resources = execution.resources();
+         context.native_code = Some(&self.shared.runtime.lib);
+         context.prepare_scratch(
+@@ -375,7 +386,11 @@ impl Kernel for PluginCompiledKernel {
+         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
+     ) -> Result<()> {
+         self.compute(
+-            HostKernelContext::new(inputs, outputs)?,
++            HostKernelContext::new_with_opaque(
++                inputs,
++                outputs,
++                kernel_execution_context.opaque_tensors(),
++            )?,
+             kernel_execution_context,
+         )
+         .map(|_| ())
+@@ -396,7 +411,12 @@ impl Kernel for PluginCompiledKernel {
+             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
+         })?;
+         self.compute(
+-            HostKernelContext::dynamic(inputs, dtypes, requested)?,
++            HostKernelContext::dynamic_with_opaque(
++                inputs,
++                dtypes,
++                requested,
++                kernel_execution_context.opaque_tensors(),
++            )?,
+             kernel_execution_context,
+         )?
+         .into_dynamic_outputs()
+diff --git a/crates/onnx-runtime-ep-api/src/resources.rs b/crates/onnx-runtime-ep-api/src/resources.rs
+index 33cc51d6d..ccdc34be6 100644
+--- a/crates/onnx-runtime-ep-api/src/resources.rs
++++ b/crates/onnx-runtime-ep-api/src/resources.rs
+@@ -381,6 +381,7 @@ impl ExecutionResources {
+ /// retaining the same outer resource envelope; this context has no issuer.
+ #[derive(Clone, Copy)]
+ pub struct KernelExecutionContext<'a> {
++    opaque_tensors: &'a [crate::abi::opaque_tensor::OpaqueTensorBinding<'a>],
+     workspace: Option<WorkspaceView>,
+     resources: Option<&'a ExecutionResources>,
+ }
+@@ -392,8 +393,19 @@ impl<'a> KernelExecutionContext<'a> {
+         Self {
+             workspace,
+             resources,
++            opaque_tensors: &[],
+         }
+     }
++    pub fn with_opaque_tensors(
++        mut self,
++        tensors: &'a [crate::abi::opaque_tensor::OpaqueTensorBinding<'a>],
++    ) -> Self {
++        self.opaque_tensors = tensors;
++        self
++    }
++    pub fn opaque_tensors(&self) -> &'a [crate::abi::opaque_tensor::OpaqueTensorBinding<'a>] {
++        self.opaque_tensors
++    }
+     pub fn workspace(&self) -> Option<WorkspaceView> {
+         self.workspace
+     }
+@@ -401,7 +413,7 @@ impl<'a> KernelExecutionContext<'a> {
+         self.resources
+     }
+     pub fn for_workspace(&self, workspace: Option<WorkspaceView>) -> Self {
+-        Self::new(workspace, self.resources)
++        Self::new(workspace, self.resources).with_opaque_tensors(self.opaque_tensors)
+     }
+     pub fn input_source(
+         &self,
+diff --git a/crates/onnx-runtime-session/src/executor/build.rs b/crates/onnx-runtime-session/src/executor/build.rs
+index e7d69e176..2b6df6ae7 100644
+--- a/crates/onnx-runtime-session/src/executor/build.rs
++++ b/crates/onnx-runtime-session/src/executor/build.rs
+@@ -1891,6 +1891,7 @@ impl Executor {
+         let node_run_states = Arc::clone(&node_state_scope.registry);
+         let (buffers, artifact_transaction) = pending_buffers.into_parts();
+         let mut exec = Self {
++            opaque_allocator: None,
+             load_limits,
+             temporary_host_arena: None,
+             execution_resources,
+diff --git a/crates/onnx-runtime-session/src/executor/dispatch.rs b/crates/onnx-runtime-session/src/executor/dispatch.rs
+index 00620be15..5535743ee 100644
+--- a/crates/onnx-runtime-session/src/executor/dispatch.rs
++++ b/crates/onnx-runtime-session/src/executor/dispatch.rs
+@@ -968,10 +968,14 @@ impl Executor {
+                     ep.name(), node_id.0, node.op_type,
+                 )).into());
+             }
+-            if in_infos
+-                .iter()
+-                .any(|info| info.present && !info.device.is_host_accessible())
+-            {
++            if in_infos.iter().any(|info| {
++                info.present
++                    && !info.device.is_host_accessible()
++                    && !external
++                        .opaque
++                        .values()
++                        .any(|binding| binding.token().as_ptr() as usize == info.base_ptr)
++            }) {
+                 return Err(EpError::KernelFailed(format!(
+                     "provider '{}' graph node #{} ('{}') requests host-owned dynamic outputs with device-only inputs; implement a device output path before claiming this graph",
+                     ep.name(), node_id.0, node.op_type,
+@@ -1008,17 +1012,27 @@ impl Executor {
+                 node,
+                 workspace_planning,
+             )?;
++            let opaque = super::opaque::opaque_loans(node, external);
+             let result = kernel.execute_kernel_sized(
+                 &views,
+                 &requested,
+                 onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                     workspace.view(),
+                     ctx.execution_resources.map(Arc::as_ref),
+-                ),
++                )
++                .with_opaque_tensors(&opaque),
+             )?;
++            let host_requested = node
++                .outputs
++                .iter()
++                .zip(&requested)
++                .map(|(id, &requested)| {
++                    requested && !id.is_some_and(|id| external.opaque.contains_key(&id))
++                })
++                .collect::<Vec<_>>();
+             validate_kernel_sized_outputs(
+                 &result,
+-                &requested,
++                &host_requested,
+                 &declared,
+                 &format!(
+                     "provider '{}' graph node #{} ('{}')",
+@@ -1057,6 +1071,12 @@ impl Executor {
+             self.scratch_materialized_inputs = materialized;
+             self.scratch_output_shapes = output_shapes;
+             for (value, output) in output_ids.into_iter().zip(result) {
++                if let Some(value) = value
++                    && let Some(binding) = external.opaque.get(&value)
++                {
++                    resolved.insert(value, binding.shape().to_vec());
++                    continue;
++                }
+                 if let (Some(value), Some(output)) = (value, output) {
+                     self.store_output_bytes(
+                         value,
+@@ -2557,6 +2577,7 @@ impl KernelDispatchContext<'_> {
+         views: &[TensorView],
+         outs: &mut [TensorMut],
+     ) -> Result<()> {
++        let opaque = super::opaque::opaque_loans(node, self.external);
+         let kernel = compiled.kernel();
+         let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
+             outs.iter().map(OutputMetadata::from_view).collect();
+@@ -2644,7 +2665,8 @@ impl KernelDispatchContext<'_> {
+                     onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                         workspace.view(),
+                         self.execution_resources.map(Arc::as_ref),
+-                    ),
++                    )
++                    .with_opaque_tensors(&opaque),
+                 ),
+                 None => {
+                     match routed_program {
+@@ -2665,7 +2687,8 @@ impl KernelDispatchContext<'_> {
+                                 onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                     workspace.view(),
+                                     self.execution_resources.map(Arc::as_ref),
+-                                ),
++                                )
++                                .with_opaque_tensors(&opaque),
+                                 driver,
+                             )
+                         }
+@@ -2675,7 +2698,8 @@ impl KernelDispatchContext<'_> {
+                             onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                 workspace.view(),
+                                 self.execution_resources.map(Arc::as_ref),
+-                            ),
++                            )
++                            .with_opaque_tensors(&opaque),
+                         ),
+                     }
+                 }
+diff --git a/crates/onnx-runtime-session/src/executor/mod.rs b/crates/onnx-runtime-session/src/executor/mod.rs
+index 38dc8cf94..06a8939be 100644
+--- a/crates/onnx-runtime-session/src/executor/mod.rs
++++ b/crates/onnx-runtime-session/src/executor/mod.rs
+@@ -1184,6 +1184,7 @@ use workspace_reuse::{
+     WorkspaceCompletion, WorkspaceLane, WorkspacePair, WorkspaceReplacement, workspace_high_water,
+ };
+ mod bindings;
++mod opaque;
+ #[cfg(test)]
+ use bindings::{AxisBound, PlannedInputShape};
+ mod build;
+diff --git a/crates/onnx-runtime-session/src/executor/opaque.rs b/crates/onnx-runtime-session/src/executor/opaque.rs
+new file mode 100644
+index 000000000..4ca8bf318
+--- /dev/null
++++ b/crates/onnx-runtime-session/src/executor/opaque.rs
+@@ -0,0 +1,226 @@
++use super::*;
++use onnx_runtime_ep_api::abi::opaque_tensor::{OpaqueTensorBinding, PluginOpaqueTensorAllocator};
++
++impl Executor {
++    pub(crate) fn materialize_plugin_tensor(
++        &self,
++        tensor: &onnx_runtime_ep_api::abi::opaque_tensor::PluginOpaqueTensor,
++    ) -> Result<Tensor> {
++        if self
++            .opaque_allocator
++            .as_ref()
++            .is_none_or(|allocator| !allocator.same_allocator(tensor.allocator()))
++        {
++            return Err(SessionError::UnsupportedModel { reason: "opaque snapshot belongs to another Session storage domain; export it through its original Session".into() });
++        }
++        tensor.require_ready()?;
++        let mut output = self
++            .host_tensor_allocator()?
++            .zeros(tensor.dtype(), tensor.shape().to_vec())?;
++        tensor.download_into(output.unique_host_bytes_mut()?)?;
++        Ok(output)
++    }
++
++    pub(crate) fn plugin_state_allocator(
++        &mut self,
++        input: &str,
++        output: &str,
++    ) -> Result<Option<Arc<PluginOpaqueTensorAllocator>>> {
++        let Some(value) = self
++            .graph
++            .outputs
++            .iter()
++            .find(|&&id| self.graph.value(id).name.as_deref() == Some(output))
++            .copied()
++        else {
++            return Err(SessionError::UnsupportedModel {
++                reason: format!(
++                    "opaque state output '{output}' is absent; supply an actual graph output"
++                ),
++            });
++        };
++        let allocator = if let Some(allocator) = &self.opaque_allocator {
++            allocator.clone()
++        } else {
++            let Some(producer) = self.graph.value(value).producer else {
++                return Ok(None);
++            };
++            let Some(allocator) =
++                crate::plugin_provider::opaque_allocator_for_node(self.graph.node(producer))?
++            else {
++                return Ok(None);
++            };
++            allocator
++        };
++        if !self.opaque_port_supported(input, false, &allocator)?
++            || !self.opaque_port_supported(output, true, &allocator)?
++        {
++            return Ok(None);
++        }
++        self.opaque_allocator = Some(allocator.clone());
++        Ok(Some(allocator))
++    }
++
++    pub(crate) fn opaque_port_supported(
++        &self,
++        name: &str,
++        output: bool,
++        allocator: &PluginOpaqueTensorAllocator,
++    ) -> Result<bool> {
++        let ports = if output {
++            &self.graph.outputs
++        } else {
++            &self.graph.inputs
++        };
++        let Some(value) = ports
++            .iter()
++            .find(|&&id| self.graph.value(id).name.as_deref() == Some(name))
++            .copied()
++        else {
++            return Ok(false);
++        };
++        let captures = self.graph.captured_inputs_by_node();
++        let mut connected = false;
++        for node in self.graph.nodes.values() {
++            let uses = node
++                .input_values()
++                .chain(captures.get(&node.id).into_iter().flatten().copied())
++                .any(|id| id == value);
++            let produces = node.output_values().any(|id| id == value);
++            if uses || produces {
++                connected = true;
++                if !crate::plugin_provider::node_accepts_opaque_allocator(node, allocator)? {
++                    return Ok(false);
++                }
++            }
++        }
++        Ok(connected && (!output || self.graph.value(value).producer.is_some()))
++    }
++
++    pub(crate) fn run_with_plugin_tensors(
++        &mut self,
++        inputs: &[(&str, &Tensor)],
++        bindings: &mut [crate::PluginTensorBinding<'_>],
++    ) -> Result<crate::DeviceBindingOutputs> {
++        if self.heterogeneous.is_some() {
++            return Err(SessionError::UnsupportedModel { reason: "opaque plugin tensor bindings require one executor's proven plugin boundaries; use explicit transfers for heterogeneous plans".into() });
++        }
++        let mut external = ExternalBindings {
++            lifetime: RunBindingLifetime::Scoped,
++            ..Default::default()
++        };
++        let mut names = HashSet::new();
++        for entry in bindings.iter() {
++            let name = entry.name();
++            let loan = entry.binding();
++            loan.tensor().require_execution_thread()?;
++            if loan.is_output() { loan.tensor().require_uninitialized()?; } else { loan.tensor().require_ready()?; }
++            if self
++                .opaque_allocator
++                .as_ref()
++                .is_none_or(|allocator| !allocator.same_allocator(loan.tensor().allocator()))
++            {
++                return Err(SessionError::UnsupportedModel {
++                    reason: format!(
++                        "opaque tensor '{name}' belongs to another Session storage domain; allocate it through this Session's plugin_state_allocator"
++                    ),
++                });
++            }
++            if !names.insert(name) || inputs.iter().any(|(input, _)| *input == name) {
++                return Err(SessionError::UnsupportedModel {
++                    reason: format!(
++                        "opaque tensor binding '{name}' is duplicated or also supplied as Host bytes; bind each graph port once"
++                    ),
++                });
++            }
++            if !self.opaque_port_supported(name, loan.is_output(), loan.tensor().allocator())? {
++                return Err(SessionError::UnsupportedModel {
++                    reason: format!(
++                        "opaque tensor port '{name}' has a foreign, Host or uncompiled producer/consumer; retain this state on Host or explicitly transfer it"
++                    ),
++                });
++            }
++            let ports = if loan.is_output() {
++                &self.graph.outputs
++            } else {
++                &self.graph.inputs
++            };
++            let value = *ports
++                .iter()
++                .find(|&&id| self.graph.value(id).name.as_deref() == Some(name))
++                .unwrap();
++            let declared = self.graph.value(value);
++            if declared.tensor_dtype() != Some(loan.dtype())
++                || declared.tensor_shape().is_none_or(|shape| {
++                    shape.len() != loan.shape().len()
++                        || shape
++                            .iter()
++                            .zip(loan.shape())
++                            .any(|(dim, &n)| dim.as_static().is_some_and(|d| d != n))
++                })
++            {
++                return Err(SessionError::UnsupportedModel {
++                    reason: format!(
++                        "opaque tensor '{name}' {:?} {:?} differs from its graph contract; allocate a matching typed state owner",
++                        loan.dtype(),
++                        loan.shape()
++                    ),
++                });
++            }
++            // These are metadata-only tokens. All executable users above are
++            // certified plugin artifacts; only the opaque ABI may consume them.
++            // The non-Host device prevents generic Host shape/data reads.
++            let metadata = ExternalValue {
++                backing_source: None,
++                dtype: loan.dtype(),
++                shape: loan.shape().to_vec(),
++                accepts_subshape: false,
++                strides: None,
++                fixed_stride_shape: None,
++                ptr: loan.token().as_ptr() as usize,
++                len: loan.byte_len(),
++                alignment: 1,
++                device: onnx_runtime_ir::DeviceId::new(
++                    onnx_runtime_ir::DeviceType::Custom(u32::MAX),
++                    0,
++                ),
++            };
++            if loan.is_output() {
++                external.outputs.insert(value, metadata);
++            } else {
++                external.inputs.insert(value, metadata);
++            }
++            external.opaque.insert(value, loan);
++        }
++        let result = self.run_scoped(inputs, &HashMap::new(), &external);
++        self.release_workspaces()?;
++        let result = result?;
++        for entry in bindings.iter().filter(|entry| entry.binding().is_output()) {
++            entry.binding().tensor().require_ready()?;
++        }
++        result.into_iter().map(|output| match output {
++            None => Ok(None), Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)), Some(SessionOutput::Sequence(_)) => Err(SessionError::UnsupportedModel { reason: "opaque tensor execution cannot return Sequence values; use ordinary run_outputs".into() })
++        }).collect()
++    }
++}
++
++pub(super) fn opaque_loans<'a>(
++    node: &Node,
++    external: &'a ExternalBindings<'a>,
++) -> Vec<OpaqueTensorBinding<'a>> {
++    let mut loans = node
++        .input_values()
++        .filter_map(|id| {
++            external
++                .opaque
++                .get(&id)
++                .map(|binding| OpaqueTensorBinding::input(binding.tensor()))
++        })
++        .collect::<Vec<_>>();
++    for (slot, id) in node.outputs.iter().enumerate() {
++        if let Some(binding) = id.and_then(|id| external.opaque.get(&id)) {
++            loans.push(binding.with_output_slot(slot));
++        }
++    }
++    loans
++}
+diff --git a/crates/onnx-runtime-session/src/executor/state.rs b/crates/onnx-runtime-session/src/executor/state.rs
+index c618005f4..c5330c82d 100644
+--- a/crates/onnx-runtime-session/src/executor/state.rs
++++ b/crates/onnx-runtime-session/src/executor/state.rs
+@@ -405,6 +405,7 @@ impl ProviderArtifactReadiness {
+ /// The compiled, runnable graph: buffers + plan + kernel cache. Owned by the
+ /// public [`InferenceSession`](crate::InferenceSession).
+ pub(crate) struct Executor {
++    pub(super) opaque_allocator: Option<Arc<onnx_runtime_ep_api::abi::opaque_tensor::PluginOpaqueTensorAllocator>>,
+     pub(super) load_limits: onnx_runtime_loader::OnnxLoadLimits,
+     pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,
+     pub(super) execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+@@ -2272,6 +2273,7 @@ pub(super) enum RunBindingLifetime {
+ 
+ #[derive(Default)]
+ pub(super) struct ExternalBindings<'input> {
++    pub(super) opaque: HashMap<ValueId, onnx_runtime_ep_api::abi::opaque_tensor::OpaqueTensorBinding<'input>>,
+     pub(super) device_bindings: &'input [DeviceIoBinding],
+     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
+     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
+@@ -2307,6 +2309,7 @@ impl<'input> ExternalBindings<'input> {
+             }
+         }
+         ExternalBindings {
++            opaque: HashMap::new(),
+             lifetime: self.lifetime,
+             inputs: self.inputs,
+             outputs: self.outputs,
+diff --git a/crates/onnx-runtime-session/src/lib.rs b/crates/onnx-runtime-session/src/lib.rs
+index 479487577..d9ec3ca80 100644
+--- a/crates/onnx-runtime-session/src/lib.rs
++++ b/crates/onnx-runtime-session/src/lib.rs
+@@ -87,6 +87,8 @@ pub struct SessionBufferAllocation<'a> {
+ mod epcontext;
+ mod executor;
+ mod external_tensor_binding;
++mod opaque_tensor_binding;
++pub use opaque_tensor_binding::PluginTensorBinding;
+ mod fp16_decode;
+ pub mod hetero;
+ mod input;
+diff --git a/crates/onnx-runtime-session/src/opaque_tensor_binding.rs b/crates/onnx-runtime-session/src/opaque_tensor_binding.rs
+new file mode 100644
+index 000000000..be0fead61
+--- /dev/null
++++ b/crates/onnx-runtime-session/src/opaque_tensor_binding.rs
+@@ -0,0 +1,103 @@
++//! Explicit plugin tokens, separate from dense device memory bindings.
++use crate::{DeviceBindingOutputs, InferenceSession, Result, Tensor};
++use onnx_runtime_ep_api::abi::opaque_tensor::{
++    OpaqueTensorBinding, PluginOpaqueTensor, PluginOpaqueTensorAllocator,
++};
++use std::sync::Arc;
++
++/// A synchronous loan of a plugin-owned value. The token never denotes Host bytes.
++pub struct PluginTensorBinding<'a> {
++    name: &'a str,
++    binding: OpaqueTensorBinding<'a>,
++}
++impl<'a> PluginTensorBinding<'a> {
++    pub fn input(name: &'a str, tensor: &'a PluginOpaqueTensor) -> Self {
++        Self {
++            name,
++            binding: OpaqueTensorBinding::input(tensor),
++        }
++    }
++    pub fn output(name: &'a str, tensor: &'a mut PluginOpaqueTensor) -> Self {
++        Self {
++            name,
++            binding: OpaqueTensorBinding::output(tensor, 0),
++        }
++    }
++    pub(crate) fn name(&self) -> &str {
++        self.name
++    }
++    pub(crate) fn binding(&self) -> OpaqueTensorBinding<'a> {
++        self.binding
++    }
++}
++impl InferenceSession {
++    /// Discover a capability only when the actual producer and every consumer
++    /// of both state ports belong to one pinned plugin image and registration.
++    pub fn plugin_state_allocator(
++        &mut self,
++        input: &str,
++        output: &str,
++    ) -> Result<Option<Arc<PluginOpaqueTensorAllocator>>> {
++        self.exec.plugin_state_allocator(input, output)
++    }
++
++    /// Explicitly export one retained value into this Session's funded Host storage.
++    pub fn materialize_plugin_tensor(&self, tensor: &PluginOpaqueTensor) -> Result<Tensor> {
++        self.exec.materialize_plugin_tensor(tensor)
++    }
++
++    /// Run synchronously with explicit plugin-owned state and ordinary Host I/O.
++    /// Outputs must be fresh. Discard all candidate output owners after an error;
++    /// a producer may have completed before a later node failed. Commit them
++    /// to application state only after this method succeeds.
++    pub fn run_with_plugin_tensors(
++        &mut self,
++        inputs: &[(&str, &Tensor)],
++        bindings: &mut [PluginTensorBinding<'_>],
++    ) -> Result<DeviceBindingOutputs> {
++        self.exec.run_with_plugin_tensors(inputs, bindings)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
++
++    #[test]
++    fn ordinary_cpu_state_declines_plugin_storage_and_remains_executable() {
++        let mut graph = Graph::new();
++        graph.opset_imports.insert(String::new(), 13);
++        let past = graph.create_named_value("past", DataType::Float32, static_shape([2]));
++        let present = graph.create_named_value("present", DataType::Float32, static_shape([2]));
++        graph.add_input(past);
++        graph.add_output(present);
++        graph.insert_node(Node::new(
++            NodeId(0),
++            "Identity",
++            vec![Some(past)],
++            vec![present],
++        ));
++        let mut session = InferenceSession::from_graph(graph).unwrap();
++        assert!(
++            session
++                .plugin_state_allocator("past", "present")
++                .unwrap()
++                .is_none()
++        );
++        let error = session
++            .plugin_state_allocator("past", "missing")
++            .err()
++            .unwrap()
++            .to_string();
++        assert!(
++            error.contains("missing") && error.contains("actual graph output"),
++            "{error}"
++        );
++        let input = Tensor::from_f32(&[2], &[1.25, -3.5]).unwrap();
++        let outputs = session
++            .run_with_plugin_tensors(&[("past", &input)], &mut [])
++            .unwrap();
++        assert_eq!(outputs[0].as_ref().unwrap().to_vec_f32(), vec![1.25, -3.5]);
++    }
++}
+diff --git a/crates/onnx-runtime-session/src/plugin_provider.rs b/crates/onnx-runtime-session/src/plugin_provider.rs
+index 89d4758e8..0e67e128f 100644
+--- a/crates/onnx-runtime-session/src/plugin_provider.rs
++++ b/crates/onnx-runtime-session/src/plugin_provider.rs
+@@ -202,6 +202,20 @@ struct TensorBodyKernel {
+     output_order: Vec<usize>,
+ }
+ impl TensorBodyKernel {
++    fn opaque_loans<'a>(
++        &self,
++        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'a>,
++    ) -> onnx_runtime_ep_api::Result<
++        Vec<onnx_runtime_ep_api::abi::opaque_tensor::OpaqueTensorBinding<'a>>,
++    > {
++        context.opaque_tensors().iter().map(|binding| {
++            if let Some(slot) = binding.output_slot() {
++                let inner = self.output_order.iter().position(|&original| original == slot).ok_or_else(|| EpError::KernelFailed(format!("opaque output slot {slot} is absent from the actual plugin boundary permutation; rebuild its compiled artifact")))?;
++                Ok(binding.with_output_slot(inner))
++            } else { Ok(*binding) }
++        }).collect()
++    }
++
+     fn inputs<'a>(
+         &self,
+         inputs: &[onnx_runtime_ep_api::TensorView<'a>],
+@@ -238,6 +252,7 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+         kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+     ) -> onnx_runtime_ep_api::Result<()> {
+         let workspace = kernel_execution_context.workspace();
++        let opaque = self.opaque_loans(kernel_execution_context)?;
+ 
+         let inputs = self.inputs(inputs, outputs.len())?;
+         let mut loans: smallvec::SmallVec<[_; 4]> = outputs.iter_mut().map(Some).collect();
+@@ -265,7 +280,9 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+         self.kernel.execute_in_context(
+             &inputs,
+             &mut ordered,
+-            kernel_execution_context.for_workspace(workspace),
++            kernel_execution_context
++                .for_workspace(workspace)
++                .with_opaque_tensors(&opaque),
+         )
+     }
+     fn has_kernel_sized_outputs(&self) -> bool {
+@@ -278,6 +295,7 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+         kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+     ) -> onnx_runtime_ep_api::Result<Vec<Option<onnx_runtime_ep_api::KernelSizedOutput>>> {
+         let workspace = kernel_execution_context.workspace();
++        let opaque = self.opaque_loans(kernel_execution_context)?;
+ 
+         let inputs = self.inputs(inputs, requested.len())?;
+         let requested: smallvec::SmallVec<[_; 4]> = self
+@@ -288,7 +306,9 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+         let values = self.kernel.execute_kernel_sized(
+             &inputs,
+             &requested,
+-            kernel_execution_context.for_workspace(workspace),
++            kernel_execution_context
++                .for_workspace(workspace)
++                .with_opaque_tensors(&opaque),
+         )?;
+         if values.len() != self.output_order.len() {
+             return Err(EpError::KernelFailed(
+@@ -1344,3 +1364,31 @@ mod domain_tests {
+ #[cfg(test)]
+ #[path = "plugin_provider/fallback_tests.rs"]
+ mod fallback_tests;
++
++/// Discover storage through the actual artifact's pinned image, never node attributes.
++pub(crate) fn opaque_allocator_for_node(
++    node: &Node,
++) -> onnx_runtime_ep_api::Result<
++    Option<Arc<onnx_runtime_ep_api::abi::opaque_tensor::PluginOpaqueTensorAllocator>>,
++> {
++    let Some(artifact) = node.runtime_artifact::<PluginArtifact>() else {
++        return Ok(None);
++    };
++    artifact
++        .provider
++        .library()?
++        .opaque_tensor_allocator(artifact.provider.registration.as_deref())
++}
++
++pub(crate) fn node_accepts_opaque_allocator(
++    node: &Node,
++    allocator: &onnx_runtime_ep_api::abi::opaque_tensor::PluginOpaqueTensorAllocator,
++) -> onnx_runtime_ep_api::Result<bool> {
++    let Some(artifact) = node.runtime_artifact::<PluginArtifact>() else {
++        return Ok(false);
++    };
++    Ok(allocator.belongs_to(
++        artifact.provider.library()?,
++        artifact.provider.registration.as_deref(),
++    ))
++}
+diff --git a/docs/performance/MLX_DECODE_PERF.md b/docs/performance/MLX_DECODE_PERF.md
+index 7640ab53b..2d07ab710 100644
+--- a/docs/performance/MLX_DECODE_PERF.md
++++ b/docs/performance/MLX_DECODE_PERF.md
+@@ -149,3 +149,43 @@ NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
+ 
+ The test is explicitly ignored in GPU-less runs and requires the real plugin
+ path when selected. It never substitutes a CPU-typed mock for this GPU check.
++
++## Native Qwen4 investigation (2026-12-07)
++
++The July measurements above use ORT and a different model. They are not evidence
++for the current Native GGUF path. Native acceptance uses the original
++`ggml-org/Qwen4-35B-A3B-GGUF` Q4_K_M checkpoint at revision
++`06c1bf24df22f0045948928730f4ac8169a81f30`, with ORT deliberately unavailable.
++
++On the 32 GiB M1 Max, the current short teacher-forced control is approximately
++4–6 seconds per decode token with the MLX plugin. Full-vocabulary comparison
++passes against Native CPU. This is a diagnostic baseline, not the expected
++throughput or a 200-token steady-state result. The weight-bandwidth estimate is
++an optimistic roof: it excludes graph submission, quantization, state transfers,
++cache traffic and synchronization. Reaching that estimate has not been shown.
++
++The actual compiled graph keeps all 120 Q4_K expert banks packed and routes all
++of them through device matvec; ordinary packed projections also use matvec.
++Recurrent state still requires an explicit retained-device boundary to avoid
++Host export and re-import. Such a boundary must preserve the actual Array/Data,
++allocator scope, loaded plugin image, completion and immutable value version.
++An identifier reservation is not dense Host or shared Metal payload storage.
++
++Controlled tests separate two effects:
++
++* A single 151 MB bank, imported from a real file mapping through the native
++  importer, takes approximately 0.8 ms in the small warmed harness, without
++  major faults. This timing includes host submission and evaluation.
++* All 120 real banks (18.12 GB) incur substantial first-touch page-in counts.
++  With only these weights and small activations, warmed fixed and rotating
++  selections reach approximately 29 ms per 120-bank forward, with no major
++  faults. This does not reproduce the full model's persistent fault counts.
++* Fresh expert-sized imports plus GPU concatenation reduce the initial page
++  footprint, but are slower than reusing whole-bank imports in this harness.
++  They are not a demonstrated steady-state optimization.
++
++Darwin major-fault counters are diagnostic page-in counts, not measured SSD
++bytes. Do not infer disk throughput from them. A production change must improve
++matched full-model runs, preserve complete logits, and retain healthy retry,
++reset and snapshot behavior. A local microbenchmark improvement alone is
++insufficient; regressions are withdrawn before landing.

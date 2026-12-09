@@ -1,0 +1,718 @@
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -22,6 +22,166 @@
+     shape: Vec<i32>,
+     permutations: Vec<Permutation>,
+     device_routes: Option<DeviceRouteProof>,
++}
++
++/// Sealed permission to construct lazy decode/view arrays inside a GPU region.
++/// It never authorizes a decoded value as a region output.
++#[derive(Clone, Copy)]
++pub(crate) struct GpuLazyRegion(());
++
++struct LazyPackedChain {
++    producers: Vec<usize>,
++    consumer: usize,
++    expanded: Vec<String>,
++}
++
++/// Exclusive, scope-local producer chains proven to take the GPU-lazy decoder.
++/// A shared/external/lexically captured value retains the old eager barrier.
++pub(crate) struct LazyPackedProducers {
++    chains: Vec<LazyPackedChain>,
++}
++impl LazyPackedProducers {
++    pub(crate) fn certify(nodes: &[NodeDesc]) -> Self {
++        let producers: HashMap<_, _> = nodes
++            .iter()
++            .enumerate()
++            .flat_map(|(i, node)| node.outputs.iter().map(move |out| (out.name.as_str(), i)))
++            .collect();
++        let mut uses: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
++        for (i, node) in nodes.iter().enumerate() {
++            for (slot, input) in node
++                .inputs
++                .iter()
++                .enumerate()
++                .filter(|(_, input)| input.source != Src::Absent)
++            {
++                uses.entry(&input.name).or_default().push((i, slot));
++            }
++        }
++        let mut chains = Vec::new();
++        for (consumer, node) in nodes.iter().enumerate() {
++            let Some(pattern) = &node.packed_weight else {
++                continue;
++            };
++            if !pattern.supports_regional_capture(node) {
++                continue;
++            }
++            let (root, mut value) = pattern.deferred_weight(node);
++            let mut next = (consumer, 1);
++            let mut path = Vec::new();
++            let mut expanded = Vec::new();
++            for _ in 0..=nodes.len() {
++                let Some(&index) = producers.get(value) else {
++                    break;
++                };
++                let producer = &nodes[index];
++                if !producer.domain.is_empty()
++                    || !producer.subgraphs.is_empty()
++                    || !producer.tensors.is_empty()
++                    || producer.outputs.len() != 1
++                    || producer.outputs[0].external
++                    || uses.get(value).is_none_or(|uses| uses.as_slice() != [next])
++                    || nested_desc_captures_name(nodes, value)
++                {
++                    break;
++                }
++                path.push(index);
++                expanded.push(value.to_string());
++                if value == root {
++                    if gpu_lazy_decode(producer) {
++                        chains.push(LazyPackedChain {
++                            producers: path,
++                            consumer,
++                            expanded,
++                        });
++                    }
++                    break;
++                }
++                // Only actual Transpose views are certified here. Reshape has a
++                // separate shape operand and deliberately keeps its old barrier.
++                if producer.op_type != "Transpose" || producer.inputs.len() != 1 {
++                    break;
++                }
++                next = (index, 0);
++                value = &producer.inputs[0].name;
++            }
++        }
++        Self { chains }
++    }
++    pub(crate) fn mask(&self, len: usize) -> Vec<bool> {
++        let mut mask = vec![false; len];
++        for chain in &self.chains {
++            for &index in &chain.producers {
++                mask[index] = true;
++            }
++        }
++        mask
++    }
++    pub(crate) fn retain_same_span(&mut self, spans: &[Option<usize>]) -> bool {
++        let before = self.chains.len();
++        self.chains.retain(|chain| {
++            spans[chain.consumer].is_some()
++                && chain
++                    .producers
++                    .iter()
++                    .all(|&index| spans[index] == spans[chain.consumer])
++        });
++        self.chains.len() != before
++    }
++    pub(crate) fn requirement(&self, range: std::ops::Range<usize>) -> Option<GpuLazyRegion> {
++        self.chains
++            .iter()
++            .any(|chain| chain.producers.iter().any(|index| range.contains(index)))
++            .then_some(GpuLazyRegion(()))
++    }
++    pub(crate) fn allows_outputs(&self, range: std::ops::Range<usize>, outputs: &[String]) -> bool {
++        !self.chains.iter().any(|chain| {
++            chain.producers.iter().any(|index| range.contains(index))
++                && chain.expanded.iter().any(|name| outputs.contains(name))
++        })
++    }
++}
++
++fn gpu_lazy_decode(node: &NodeDesc) -> bool {
++    if node.op_type != "DequantizePacked"
++        || node.since_version != 29
++        || node.inputs.len() != 1
++        || node.outputs.len() != 1
++        || !matches!(node.outputs[0].otype, FLOAT | FLOAT16 | BFLOAT16)
++    {
++        return false;
++    }
++    let Some(format) = node
++        .strings
++        .get("format")
++        .and_then(|format| PackedFormat::parse(format).ok())
++    else {
++        return false;
++    };
++    if format.gpu_id().is_none() {
++        return false;
++    }
++    let Some(shape) = node.int_arrays.get("shape") else {
++        return false;
++    };
++    if shape.is_empty()
++        || shape
++            .iter()
++            .any(|&dim| !(0..=i64::from(i32::MAX)).contains(&dim))
++        || shape.last().unwrap() % format.geometry().0 as i64 != 0
++    {
++        return false;
++    }
++    let Ok(count) = super::element_count(shape, "GPU-lazy DequantizePacked") else {
++        return false;
++    };
++    if count == 0 {
++        return true;
++    }
++    let width = count.min(65536);
++    // Same geometry as gpu::dequantize: this proves it cannot return None and
++    // fall through to a Host decoder. Actual payload dtype/size still validate.
++    i32::try_from(count.div_ceil(width)).is_ok()
+ }
+ 
+ /// In-range provenance, not a cached observation of routing values. The TopK is in this
+@@ -1345,6 +1505,7 @@
+             grouped.compile_shape_safety,
+             CompileShapeSafety::EagerOnly { .. }
+         ));
++        nodes.last_mut().unwrap().outputs[0].external = true;
+         let mut plan = crate::engine::Plan::new(nodes);
+         plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
+         plan.regional = crate::regional::Schedule::build_for_test(&plan.nodes);
+@@ -1357,7 +1518,11 @@
+             "private score dependencies are explicit region live-outs"
+         );
+         let outputs = plan.regional.as_ref().unwrap().captured_outputs();
+-        assert!(outputs.contains(&"scores"));
++        assert!(outputs.contains(&"y"));
++        assert_eq!(
++            plan.regional.as_ref().unwrap().captured_gpu_lazy_decodes(),
++            1
++        );
+         assert!(!outputs.contains(&"decoded"));
+         let mut dependencies = Vec::new();
+         plan.nodes
+@@ -1366,6 +1531,14 @@
+             .visit_runtime_dependencies(&mut |input| dependencies.push(input.name.as_str()));
+         assert!(dependencies.contains(&"scores") && dependencies.contains(&"packed"));
+         assert!(!dependencies.contains(&"decoded"));
++        let mut split = plan.nodes.clone();
++        let barrier = node("Identity", &["barrier_input"], "barrier");
++        split.insert(2, barrier); // This test node retains its explicit EagerOnly safety.
++        let schedule = crate::regional::Schedule::build_for_test(&split).unwrap();
++        assert!(
++            schedule.captured_outputs().contains(&"scores"),
++            "a real cross-region private score remains an explicit liveout"
++        );
+     }
+ 
+     #[test]
+@@ -1385,7 +1558,7 @@
+         recognize_with_policy(&mut nodes, true).unwrap();
+         let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+         let outputs = schedule.captured_outputs();
+-        assert!(outputs.contains(&"x") && outputs.contains(&"result"));
++        assert!(outputs.contains(&"result"));
+         assert!(!outputs.contains(&"decoded") && !outputs.contains(&"view"));
+         let mut product = nodes
+             .iter()
+@@ -1662,6 +1835,56 @@
+         }
+     }
+ 
++    /// Inspect the real replay output DAG before eval. Public graph printing is
++    /// metadata-only; a removed bank decode must not remain a CustomKernel input.
++    fn output_has_decoded_kernel(output: mlx::mlx_array, shape: &[i32]) -> bool {
++        struct File(*mut libc::FILE);
++        impl Drop for File {
++            fn drop(&mut self) {
++                unsafe {
++                    libc::fclose(self.0);
++                }
++            }
++        }
++        let file = File(unsafe { libc::tmpfile() });
++        assert!(!file.0.is_null());
++        let namer = unsafe { mlx::mlx_node_namer_new() };
++        let mut outputs = crate::mlx::VectorArray::new();
++        outputs.append(output);
++        let status = unsafe { mlx::mlx_print_graph(file.0.cast(), namer, outputs.as_raw()) };
++        unsafe {
++            mlx::mlx_node_namer_free(namer);
++        }
++        assert_eq!(status, 0);
++        assert_eq!(unsafe { libc::fflush(file.0) }, 0);
++        assert_eq!(unsafe { libc::fseek(file.0, 0, libc::SEEK_END) }, 0);
++        let length = unsafe { libc::ftell(file.0) };
++        assert!(length >= 0);
++        unsafe {
++            libc::rewind(file.0);
++        }
++        let mut bytes = vec![0; length as usize];
++        assert_eq!(
++            unsafe { libc::fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), file.0) },
++            bytes.len()
++        );
++        let text = String::from_utf8(bytes).unwrap();
++        let shape = format!(
++            "[({}),",
++            shape
++                .iter()
++                .map(i32::to_string)
++                .collect::<Vec<_>>()
++                .join(",")
++        );
++        text.lines()
++            .filter(|line| line.starts_with("CustomKernel "))
++            .any(|line| {
++                line.split_once(" -> ")
++                    .is_some_and(|(_, outputs)| outputs.contains(&shape))
++            })
++    }
++
+     fn captured_shape_sequence(
+         grouped: bool,
+         force_dense_fallback: bool,
+@@ -1756,6 +1979,21 @@
+             1,
+             "the actual product must enter a shape-keyed template"
+         );
++        assert_eq!(
++            schedule.captured_gpu_lazy_decodes(),
++            1,
++            "the complete decode/view/product chain must share a template"
++        );
++        assert!(
++            !schedule.captured_outputs().iter().any(|name| [
++                "decoded",
++                "weight_view",
++                "restored_weight"
++            ]
++            .contains(name)),
++            "expanded weights must never be region liveouts"
++        );
++
+         let stream = Stream::new_default_gpu();
+         let mut plan = crate::engine::Plan::new(Vec::new());
+         let mut previous = Vec::new();
+@@ -1848,6 +2086,16 @@
+                 "new Host-data failures must destroy only their native family; repeated known rejection must preserve the usable decode family"
+             );
+             let y = ctx.resolve(&reference("result")).unwrap();
++            let decoded_shape = if grouped {
++                vec![experts, n, k]
++            } else {
++                vec![n, k]
++            };
++            assert_eq!(
++                output_has_decoded_kernel(y, &decoded_shape),
++                force_dense_fallback && rows > 4,
++                "actual replay graph must contain decoded W only for the legal small rank-2 fallback, S={rows}"
++            );
+             let mut outputs = VectorArray::new();
+             outputs.append(y);
+             crate::mlx::eval(&outputs).unwrap();
+@@ -1880,34 +2128,163 @@
+                     }
+                 }
+             }
+-            #[cfg(nxrt_resources)]
+-            {
+-                let decoded = ctx.env_get("decoded").unwrap();
+-                let mut error = [0; 256];
+-                assert_ne!(
+-                    unsafe {
+-                        ort::nxrt_mlx_validate_retained_array(
+-                            decoded.ctx,
+-                            error.as_mut_ptr(),
+-                            error.len(),
+-                        )
+-                    },
+-                    0
+-                );
+-                let message = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+-                if force_dense_fallback && rows > 4 {
+-                    assert!(
+-                        !message.contains("completed synchronous evaluation"),
+-                        "unsupported fastpath must really consume/evaluate rank-2 decoded W, not merely claim a fallback: {message}"
++        }
++    }
++
++    #[test]
++    fn regional_gpu_lazy_producers_keep_shared_external_mixed_and_captured_weights_as_barriers() {
++        let mut decode = node("DequantizePacked", &["packed"], "decoded");
++        decode.strings.insert("format".into(), "gguf:q4_0".into());
++        decode.int_arrays.insert("shape".into(), vec![5, 32]);
++        let mut transpose = node("Transpose", &["decoded"], "weight");
++        transpose.int_arrays.insert("perm".into(), vec![1, 0]);
++        let mut product = node("MatMul", &["x", "weight"], "y");
++        product.outputs[0].external = true;
++        let mut base = vec![decode, transpose, product];
++        for node in &mut base {
++            node.compile_shape_safety = CompileShapeSafety::Shapeless;
++        }
++        recognize_with_policy(&mut base, true).unwrap();
++        assert_eq!(
++            crate::regional::Schedule::build_for_test(&base)
++                .unwrap()
++                .captured_gpu_lazy_decodes(),
++            1
++        );
++        for variant in 0..5 {
++            let mut nodes = base.clone();
++            match variant {
++                0 => {
++                    // Two genuine packed consumers share W.
++                    let mut other = nodes[2].clone();
++                    other.outputs[0].name = "other".into();
++                    nodes.push(other);
++                }
++                1 => nodes[0].outputs[0].external = true,
++                2 => {
++                    // An otherwise unused ordinary branch still owns a logical use.
++                    nodes.insert(2, node("Identity", &["decoded"], "dead_view"));
++                }
++                3 => {
++                    let mut branch = node("If", &["condition"], "branch_result");
++                    branch.subgraphs.push(crate::engine::SubgraphDesc {
++                        attr_name: "then_branch".into(),
++                        input_names: vec![],
++                        local_initializer_names: vec![],
++                        output_names: vec!["decoded".into()],
++                        nodes: vec![],
++                    });
++                    nodes.push(branch);
++                }
++                _ => {
++                    // A legitimate constant Reshape remains deliberately outside
++                    // this phase's GPU-lazy Transpose-only permission.
++                    let payload: std::sync::Arc<crate::host_bytes::HostBytes> = std::sync::Arc::new(
++                        [5i64, 32]
++                            .into_iter()
++                            .flat_map(i64::to_ne_bytes)
++                            .collect::<Vec<_>>()
++                            .into(),
+                     );
+-                } else {
+-                    assert!(
+-                        message.contains("completed synchronous evaluation"),
+-                        "decoded bank was evaluated: {message}"
+-                    );
++                    let mut reshape = node("Reshape", &["decoded", "target_shape"], "reshaped");
++                    reshape.inputs[1].source = Src::Initializer;
++                    reshape.inputs[1].init = Some(crate::engine::InitData {
++                        data: payload.as_ptr().cast(),
++                        dtype: INT64,
++                        shape: vec![2],
++                        count: 2,
++                        owned: Some(payload),
++                    });
++                    nodes[1].inputs[0] = reference("reshaped");
++                    nodes.insert(1, reshape);
++                    recognize_with_policy(&mut nodes, true).unwrap();
+                 }
+             }
+-        }
++            let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
++            assert_eq!(
++                schedule.captured_gpu_lazy_decodes(),
++                0,
++                "variant {variant} must retain its old producer barriers"
++            );
++        }
++        let mut cpu_only = base[0].clone();
++        cpu_only
++            .strings
++            .insert("format".into(), "gguf:iq2_xxs".into());
++        assert!(!gpu_lazy_decode(&cpu_only));
++        let mut wrong_dtype = base[0].clone();
++        wrong_dtype.outputs[0].otype = super::super::DOUBLE;
++        assert!(!gpu_lazy_decode(&wrong_dtype));
++        let mut wrong_block = base[0].clone();
++        wrong_block.int_arrays.insert("shape".into(), vec![5, 31]);
++        assert!(!gpu_lazy_decode(&wrong_block));
++        let mut split = base.clone();
++        split.insert(2, node("Identity", &["barrier_input"], "barrier"));
++        assert_eq!(
++            crate::regional::Schedule::build_for_test(&split)
++                .unwrap()
++                .captured_gpu_lazy_decodes(),
++            0,
++            "a producer may not escape across an eager span boundary"
++        );
++    }
++
++    #[test]
++    fn regional_gpu_lazy_permission_requires_the_actual_gpu_stream() {
++        use crate::mlx::{Array, Stream, VectorArray};
++        crate::mlx::install_error_handler();
++        let mut decode = node("DequantizePacked", &["packed"], "decoded");
++        decode.strings.insert("format".into(), "gguf:q4_0".into());
++        decode.int_arrays.insert("shape".into(), vec![2, 32]);
++        let mut transpose = node("Transpose", &["decoded"], "weight");
++        transpose.int_arrays.insert("perm".into(), vec![1, 0]);
++        let mut product = node("MatMul", &["x", "weight"], "y");
++        product.outputs[0].external = true;
++        let mut nodes = vec![decode, transpose, product];
++        for node in &mut nodes {
++            node.compile_shape_safety = CompileShapeSafety::Shapeless;
++        }
++        recognize_with_policy(&mut nodes, true).unwrap();
++        let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
++        assert_eq!(schedule.captured_gpu_lazy_decodes(), 1);
++        let stream = Stream::new_default_cpu();
++        let mut plan = crate::engine::Plan::new(Vec::new());
++        let mut ctx = TranslationContext::new(
++            &mut plan,
++            std::ptr::null(),
++            std::ptr::null_mut(),
++            stream.as_raw(),
++            &crate::resources::OperationResources::UNMANAGED,
++        );
++        let mut bytes = Vec::new();
++        for code in [0x98u8, 0xbau8] {
++            bytes.extend([0, 0x3c]);
++            bytes.extend([code; 16]);
++        }
++        let packed = ctx.keep(Array::from_data(
++            bytes.as_ptr().cast(),
++            &[bytes.len() as i32],
++            mlx::mlx_dtype__MLX_UINT8,
++        ));
++        ctx.seed("packed".into(), packed);
++        let values = [0.125f32; 32];
++        let x = ctx.keep(Array::from_data(
++            values.as_ptr().cast(),
++            &[1, 32],
++            mlx::mlx_dtype__MLX_FLOAT32,
++        ));
++        ctx.seed("x".into(), x);
++        schedule.execute(&mut ctx, &nodes).unwrap();
++        assert!(
++            schedule.trace_counts().iter().all(|&count| count == 0),
++            "a CPU stream must use the original eager lowering before any lazy GPU template trace"
++        );
++        let y = ctx.resolve(&reference("y")).unwrap();
++        let mut outputs = VectorArray::new();
++        outputs.append(y);
++        crate::mlx::eval(&outputs).unwrap();
++        let actual = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), 2) };
++        assert_eq!(actual, &[2.0, 10.0]);
+     }
+ 
+     #[test]
+--- a/rust/src/ops/packed/mod.rs
++++ b/rust/src/ops/packed/mod.rs
+@@ -22,8 +22,8 @@
+ 
+ pub(super) use fusion::execute;
+ pub(crate) use fusion::{
+-    FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
+-    protected_grouped_regions, recognize,
++    FusedWeight, GpuLazyRegion, LazyPackedProducers, body_region_rejection, fusion_enabled,
++    partition_regions, protected_grouped_regions, recognize,
+ };
+ 
+ const UINT8: ort::ONNXTensorElementDataType =
+--- a/rust/src/regional.rs
++++ b/rust/src/regional.rs
+@@ -56,6 +56,7 @@
+     outputs: Vec<String>,
+     /// Immutable count from the actual parameterized template, computed once.
+     packed_nodes: usize,
++    gpu_lazy: Option<crate::ops::packed::GpuLazyRegion>,
+ }
+ impl Schema {
+     /// Retain only explicitly certified fixed bindings, not a copy of Parent's
+@@ -212,7 +213,10 @@
+ 
+ /// Keep genuine owned and certified context initializers constant. Every other
+ /// external binding is parameterized so Parent's name cache cannot shadow it.
+-fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<TensorRef>) {
++fn parameterized(
++    nodes: &[NodeDesc],
++    gpu_lazy: &[bool],
++) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<TensorRef>) {
+     let produced: HashSet<_> = nodes
+         .iter()
+         .flat_map(|n| n.outputs.iter().map(|o| o.name.as_str()))
+@@ -221,7 +225,7 @@
+     let mut args = Vec::new();
+     let mut fixed = Vec::new();
+     let mut template = nodes.to_vec();
+-    for node in &mut template {
++    for (index, node) in template.iter_mut().enumerate() {
+         node.visit_runtime_dependencies_mut(&mut |input| {
+             if input.source == Src::Absent
+                 || owned_initializer(input)
+@@ -252,7 +256,11 @@
+         });
+         // Only the independent template gains this capability. The original
+         // whole-plan descriptor remains EagerOnly and keeps its atomic proof.
+-        if packed_capture_candidate(node) {
++        if gpu_lazy.get(index).copied().unwrap_or(false) {
++            node.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
++                reason: "exclusive GPU-lazy packed producer cannot escape this exact-shape template",
++            };
++        } else if packed_capture_candidate(node) {
+             node.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
+                 reason: "packed Metal dispatch metadata is specialized to the full input shapes",
+             };
+@@ -276,15 +284,17 @@
+ // Inspect borrowed structure BEFORE cloning. Constant tensor attributes own
+ // Vec payloads, and nested bodies can contain arbitrarily large literals.
+ // They remain eager boundaries; genuine InitData owners use Arc instead.
+-fn structurally_eligible(node: &NodeDesc) -> bool {
++fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
+     node.subgraphs.is_empty()
+         && node.tensors.is_empty()
+         && (!opaque_inputs(node) || packed_capture_candidate(node))
+         && crate::registry::semantic_state(node) == SemanticState::Stateless
+-        && (node.compile_shape_safety.allows_shape_keyed() || packed_capture_candidate(node))
++        && (node.compile_shape_safety.allows_shape_keyed()
++            || packed_capture_candidate(node)
++            || gpu_lazy)
+ }
+ fn eligible(node: &NodeDesc) -> bool {
+-    structurally_eligible(node)
++    structurally_eligible(node, false)
+         && crate::compiled::general_enabled(false, std::slice::from_ref(node))
+ }
+ fn uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+@@ -330,6 +340,25 @@
+         self.regions
+             .iter()
+             .map(|region| region.schema.packed_nodes)
++            .sum()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn captured_gpu_lazy_decodes(&self) -> usize {
++        self.regions
++            .iter()
++            .filter(|region| region.schema.gpu_lazy.is_some())
++            .map(|region| {
++                region
++                    .state
++                    .template
++                    .plan
++                    .borrow()
++                    .nodes
++                    .iter()
++                    .filter(|node| node.op_type == "DequantizePacked")
++                    .count()
++            })
+             .sum()
+     }
+ 
+@@ -409,19 +438,44 @@
+                 }
+             }
+         }
+-        let safe: Vec<_> = nodes
+-            .iter()
+-            .enumerate()
+-            .map(|(index, node)| {
+-                if deferred.contains(&index) || !structurally_eligible(node) {
+-                    return false;
+-                }
+-                let (template, _, _) = parameterized(std::slice::from_ref(node));
+-                eligible(&template[0])
+-            })
+-            .collect();
+-        // Preserve existing whole-compiled or wholly-eager plans unchanged.
+-        if safe.iter().all(|v| *v) || safe.iter().all(|v| !*v) {
++        let mut lazy = crate::ops::packed::LazyPackedProducers::certify(nodes);
++        let (safe, gpu_lazy) = loop {
++            let gpu_lazy = lazy.mask(nodes.len());
++            let safe: Vec<_> = nodes
++                .iter()
++                .enumerate()
++                .map(|(index, node)| {
++                    if (deferred.contains(&index) && !gpu_lazy[index])
++                        || !structurally_eligible(node, gpu_lazy[index])
++                    {
++                        return false;
++                    }
++                    let (template, _, _) =
++                        parameterized(std::slice::from_ref(node), &gpu_lazy[index..=index]);
++                    eligible(&template[0])
++                })
++                .collect();
++            let mut span = 0;
++            let mut previous = false;
++            let spans: Vec<_> = safe
++                .iter()
++                .map(|&eligible| {
++                    if eligible && !previous {
++                        span += 1;
++                    }
++                    previous = eligible;
++                    eligible.then_some(span)
++                })
++                .collect();
++            // Revoking one chain can split another chain's span, so repeat
++            // monotonically until every authorized producer shares its consumer.
++            if !lazy.retain_same_span(&spans) {
++                break (safe, gpu_lazy);
++            }
++        };
++        // Keep ordinary whole-compiled graphs unchanged. A certified all-safe
++        // packed graph still needs this internal route: whole-General stays off.
++        if safe.iter().all(|v| !*v) || (safe.iter().all(|v| *v) && !gpu_lazy.iter().any(|v| *v)) {
+             return None;
+         }
+         let mut regions = Vec::new();
+@@ -439,7 +493,8 @@
+                 start = end;
+                 continue;
+             }
+-            let (template, arguments, fixed_initializers) = parameterized(&nodes[start..end]);
++            let (template, arguments, fixed_initializers) =
++                parameterized(&nodes[start..end], &gpu_lazy[start..end]);
+             // Recheck the entire parameterized region: outside values must not
+             // inherit a host-parameter guard from a former CtxInput/constant.
+             if !template.iter().all(eligible) {
+@@ -454,7 +509,12 @@
+                 .filter(|o| o.external || live.contains(&o.name))
+                 .map(|o| o.name.clone())
+                 .collect();
++            if !lazy.allows_outputs(start..end, &outputs) {
++                // A proof/liveness disagreement must never export a decoded bank.
++                return None;
++            }
+             if !outputs.is_empty() {
++                let gpu_lazy = lazy.requirement(start..end);
+                 let packed_nodes = template
+                     .iter()
+                     .filter(|node| node.packed_weight.is_some())
+@@ -477,6 +537,7 @@
+                         fixed_initializers,
+                         outputs,
+                         packed_nodes,
++                        gpu_lazy,
+                     },
+                     needs_preflight: nodes[start..end]
+                         .iter()
+@@ -523,6 +584,16 @@
+     ) -> Result<bool, MlxError> {
+         if let Some(reason) = self.state.disabled.as_deref() {
+             crate::trace::tracer().record_region(partition, id, original.len(), "NA", Some(reason));
++            return Ok(false);
++        }
++        if self.schema.gpu_lazy.is_some() && !crate::mlx::metal::is_gpu(parent)? {
++            crate::trace::tracer().record_region(
++                partition,
++                id,
++                original.len(),
++                "NA",
++                Some("GPU-lazy packed producers require the actual GPU execution stream"),
++            );
+             return Ok(false);
+         }
+         if self.needs_preflight && !crate::compiled::validate_preflight(parent, original)? {
+@@ -1234,7 +1305,7 @@
+             },
+         );
+         assert!(
+-            !structurally_eligible(&literal),
++            !structurally_eligible(&literal, false),
+             "tensor payload is rejected before parameterized calls nodes.to_vec"
+         );
+         let matmul = node(

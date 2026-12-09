@@ -1,0 +1,23 @@
+{
+  "framework-current": {
+    "source": "/private/tmp/nxrt-qwen4-hybrid-20261207",
+    "base": "1737c57aa51cdc364573db3188fe8e8688491140",
+    "untracked": []
+  },
+  "mlx-opaque": {
+    "source": "/private/tmp/nxrt-qwen4-hybrid-mlx-source",
+    "base": "268df04cb09084aa458b0a8bb177e9485302f458",
+    "untracked": [
+      "rust/src/device/opaque.rs"
+    ]
+  },
+  "mlx-regional-r5": {
+    "source": "/private/tmp/nxrt-qwen4-regional-mlx-source",
+    "base": "268df04cb09084aa458b0a8bb177e9485302f458",
+    "untracked": [
+      "rust/src/device/opaque.rs",
+      "rust/src/ops/packed/fusion_microbench.rs",
+      "rust/src/ops/shape/scatter_add_tests.rs"
+    ]
+  }
+}

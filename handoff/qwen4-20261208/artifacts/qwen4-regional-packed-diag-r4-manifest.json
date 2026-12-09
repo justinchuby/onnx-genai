@@ -1,0 +1,18 @@
+{
+  "baseline": "/private/tmp/qwen4-regional-packed-diag-baseline",
+  "bytes": 6102480,
+  "delta_from_R3": "/private/tmp/qwen4-regional-packed-diag-r4.patch",
+  "image": "/private/tmp/nxrt-qwen4-regional-packed-diag-r4-frozen/libonnxruntime_mlx_ep.dylib",
+  "scope": "trace-only packed_nodes schema count, plus one baseline registry semantic_state cfg visibility fix; no math/eligibility/barrier changes",
+  "sha256": "79943b706acdf327095deae4a6b4218fc5612a81f46dd088719854706ade9e20",
+  "unchanged_R3_image": "/private/tmp/nxrt-qwen4-regional-packed-r3-frozen/libonnxruntime_mlx_ep.dylib",
+  "unchanged_R3_sha256": "1de774c2b51a5dcb078c168534c2b27a966031898261d752165d7a0da02eeb71",
+  "validation": {
+    "nonresource_lib_check": "passed",
+    "packed_certification_tests": 20,
+    "regional_tests": 27,
+    "release": "passed",
+    "strict": "passed"
+  },
+  "validation_log": "/private/tmp/qwen4-regional-packed-diag-validate3.log"
+}

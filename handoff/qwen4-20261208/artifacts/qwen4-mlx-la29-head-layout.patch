@@ -1,0 +1,649 @@
+--- a/rust/src/ops/ssm.rs
++++ b/rust/src/ops/ssm.rs
+@@ -1072,29 +1072,113 @@
+         return Err("LinearAttention: wide recurrence kernel failed".to_string());
+     }
+     Ok(Some((ctx.keep(results.get(0)), ctx.keep(results.get(1)))))
++}
++
++/// Compact query/key heads are distinct from the recurrent value/state heads in ONNX 29.
++#[derive(Debug, PartialEq, Eq)]
++struct LinearAttentionHeads {
++    query: i64,
++    key: i64,
++    state: i64,
++    output: i64,
+ }
++
++impl LinearAttentionHeads {
++    fn state_output_dtype(
++        version: i32,
++        query: crate::sys::ort::ONNXTensorElementDataType,
++        past: Option<crate::sys::ort::ONNXTensorElementDataType>,
++    ) -> Option<crate::sys::ort::ONNXTensorElementDataType> {
++        past.or_else(|| (version >= 29).then_some(query))
++    }
++
++    fn validate_schema(
++        standard: bool,
++        version: i32,
++        value_present: bool,
++        trajectory: bool,
++    ) -> Result<(), String> {
++        if trajectory {
++            return Err("LinearAttention states trajectory output is not supported".into());
++        }
++        if standard && version < 29 && value_present {
++            return Err("v_num_heads is not an attribute of LinearAttention 27".into());
++        }
++        Ok(())
++    }
+ 
++    fn resolve(
++        standard: bool,
++        version: i32,
++        query: i64,
++        key: i64,
++        value: i64,
++    ) -> Result<Self, String> {
++        if query <= 0 || key <= 0 || query > i32::MAX as i64 || key > i32::MAX as i64 {
++            return Err("LinearAttention head counts must be positive i32 values".into());
++        }
++        if value < 0 || value > i32::MAX as i64 || (value != 0 && (!standard || version < 29)) {
++            return Err(
++                "v_num_heads requires standard LinearAttention 29 and a nonnegative i32 value"
++                    .into(),
++            );
++        }
++        if value > 0 {
++            if query != key || value % key != 0 {
++                return Err("positive v_num_heads requires q_num_heads == kv_num_heads and v_num_heads divisible by kv_num_heads".into());
++            }
++            Ok(Self {
++                query,
++                key,
++                state: value,
++                output: value,
++            })
++        } else {
++            if (standard && query % key != 0) || (!standard && query % key != 0 && key % query != 0)
++            {
++                return Err("incompatible LinearAttention query/key head ratio".into());
++            }
++            Ok(Self {
++                query,
++                key,
++                state: key,
++                output: query.max(key),
++            })
++        }
++    }
++}
++
+ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+     let rule = str_attr(n, "update_rule", "gated_delta");
+     let uses_decay = rule_uses_decay(&rule);
+     let uses_beta = rule_uses_beta(&rule);
+-    let hq = *n
+-        .ints
+-        .get("q_num_heads")
+-        .ok_or("MLX LinearAttention: q_num_heads missing")? as i32;
+-    let h = *n
+-        .ints
+-        .get("kv_num_heads")
+-        .ok_or("MLX LinearAttention: kv_num_heads missing")? as i32;
++    LinearAttentionHeads::validate_schema(
++        n.domain.is_empty() || n.domain == "ai.onnx",
++        n.since_version,
++        n.ints.contains_key("v_num_heads"),
++        n.outputs.get(2).is_some_and(|out| !out.name.is_empty()),
++    )?;
++    let heads = LinearAttentionHeads::resolve(
++        n.domain.is_empty() || n.domain == "ai.onnx",
++        n.since_version,
++        *n.ints.get("q_num_heads").unwrap_or(&0),
++        *n.ints.get("kv_num_heads").unwrap_or(&0),
++        *n.ints.get("v_num_heads").unwrap_or(&0),
++    )?;
++    let hq = heads.query as i32;
++    let h = heads.state as i32;
+     let state_window = *n.ints.get("state_window").unwrap_or(&0) as i32;
+ 
+     let query = ctx.resolve(&n.inputs[0])?; // (B, T, Hq*d_k)
+     let key = ctx.resolve(&n.inputs[1])?; // (B, T, Hk*d_k)
+     let value = ctx.resolve(&n.inputs[2])?; // (B, T, H*d_v)
+     let dt = ctx.dtype_of(query);
++    let standard29 = (n.domain.is_empty() || n.domain == "ai.onnx") && n.since_version >= 29;
+     let state_dt = if present(n, 3) {
+         let past = ctx.resolve(&n.inputs[3])?;
+         ctx.dtype_of(past)
++    } else if standard29 {
++        dt
+     } else if n.outputs.len() >= 2 && !n.outputs[1].name.is_empty() {
+         mlx_dtype_from_onnx(n.outputs[1].otype)
+     } else {
+@@ -1130,6 +1214,11 @@
+     }
+     let d_k = qsh[2] / hq;
+     let d_v = vsh[2] / h;
++    if (n.domain.is_empty() || n.domain == "ai.onnx")
++        && i64::from(ksh[2]) != heads.key * i64::from(d_k)
++    {
++        return Err("LinearAttention key must use kv_num_heads compact heads".into());
++    }
+     let n_k_heads = ksh[2] / d_k;
+     if ksh[2] % d_k != 0 || n_k_heads <= 0 || h % n_k_heads != 0 {
+         return Err("MLX LinearAttention: kv_num_heads must be divisible by key heads".to_string());
+@@ -1205,15 +1294,22 @@
+ 
+     let wide_bf16 = (257..=512).contains(&d_k)
+         && (dt == mlx::mlx_dtype__MLX_BFLOAT16 || state_dt == mlx::mlx_dtype__MLX_BFLOAT16);
+-    let working_dt = if wide_bf16 {
++    let working_dt = if standard29 || wide_bf16 {
+         mlx::mlx_dtype__MLX_FLOAT32
+     } else {
+         state_dt
+     };
+-    let initial_state = state;
+-    if wide_bf16 {
++    let stored_initial_state = state;
++    // ONNX 29 computes the complete recurrence in FP32, independently of activation and
++    // persistent-state storage. Preserve legacy 27 / com.microsoft precision policy.
++    if standard29 || wide_bf16 {
+         state = ctx.astype(state, working_dt)?;
+     }
++    let initial_state = if standard29 {
++        state
++    } else {
++        stored_initial_state
++    };
+ 
+     // 3D -> 4D (B, H, T, ·): reshape by head count, transpose heads before T, tile Q/K for GQA.
+     let to_heads = |ctx: &mut TranslationContext,
+@@ -1289,6 +1385,7 @@
+                 ctx.bind(&n.outputs[0], output);
+             }
+             if !n.outputs[1].name.is_empty() {
++                let present = ctx.astype(present, state_dt)?;
+                 ctx.bind(&n.outputs[1], present);
+             }
+             ctx.mark_fast("mlx_linear_attention_scan");
+@@ -1304,6 +1401,7 @@
+                     ctx.bind(&n.outputs[0], output);
+                 }
+                 if !n.outputs[1].name.is_empty() {
++                    let present = ctx.astype(present, state_dt)?;
+                     ctx.bind(&n.outputs[1], present);
+                 }
+                 ctx.mark_fast("mlx_linear_attention_scan");
+@@ -1414,7 +1512,7 @@
+         } else {
+             state
+         };
+-        let ps = if wide_bf16 {
++        let ps = if standard29 || wide_bf16 {
+             ctx.astype(ps, state_dt)?
+         } else {
+             ps
+@@ -1427,8 +1525,10 @@
+ 
+ fn linear_attention_common_claim(node: &NodeView, allow_mixed_state: bool) -> ClaimResult {
+     require!(
+-        (3..=6).contains(&node.num_inputs()) && node.num_outputs() == 2,
+-        "expects 3-6 inputs and two outputs, got {}in/{}out",
++        (3..=6).contains(&node.num_inputs())
++            && (2..=3).contains(&node.num_outputs())
++            && !node.output_present(2),
++        "expects 3-6 inputs and two outputs; states trajectory is unsupported, got {}in/{}out",
+         node.num_inputs(),
+         node.num_outputs()
+     );
+@@ -1439,16 +1539,21 @@
+     );
+     let rule = node.string_attr("update_rule", "gated_delta");
+     require!(is_known_rule(&rule), "unsupported update_rule {rule:?}");
+-    let hq = node.int_attr("q_num_heads", 0);
+-    let h = node.int_attr("kv_num_heads", 0);
+-    require!(
+-        hq > 0
+-            && h > 0
+-            && hq <= i32::MAX as i64
+-            && h <= i32::MAX as i64
+-            && (hq % h == 0 || h % hq == 0),
+-        "q_num_heads and kv_num_heads must be positive and one must divide the other, got q={hq}, kv={h}"
+-    );
++    LinearAttentionHeads::validate_schema(
++        allow_mixed_state,
++        node.since_version(),
++        node.has_attr("v_num_heads"),
++        node.output_present(2),
++    )?;
++    let heads = LinearAttentionHeads::resolve(
++        allow_mixed_state,
++        node.since_version(),
++        node.int_attr("q_num_heads", 0),
++        node.int_attr("kv_num_heads", 0),
++        node.int_attr("v_num_heads", 0),
++    )?;
++    let hq = heads.query;
++    let h = heads.state;
+     let (q, k, v) = match (node.input_info(0), node.input_info(1), node.input_info(2)) {
+         (Some(a), Some(b), Some(c)) => (a, b, c),
+         _ => deny!("missing tensor type/shape info on query, key, or value"),
+@@ -1479,7 +1584,7 @@
+     );
+     require!(
+         v.shape.len() == 3 && v.shape[2] > 0 && v.shape[2] % h == 0,
+-        "value hidden size must be a positive multiple of kv_num_heads"
++        "value hidden size must be a positive multiple of resolved state heads"
+     );
+     let d_v = v.shape[2] / h;
+     require!(
+@@ -1563,7 +1668,7 @@
+             decay.shape.len() == 3
+                 && compatible_shape(&decay.shape[..2], &q.shape[..2])
+                 && (decay.shape[2] == h || decay.shape[2] == h * d_k),
+-            "decay must have shape [B,T,kv_num_heads] or [B,T,kv_num_heads*d_k]"
++            "decay must have shape [B,T,state_heads] or [B,T,state_heads*d_k]"
+         );
+     }
+     if node.input_present(5) {
+@@ -1572,7 +1677,7 @@
+             beta.shape.len() == 3
+                 && compatible_shape(&beta.shape[..2], &q.shape[..2])
+                 && (beta.shape[2] == 1 || beta.shape[2] == h),
+-            "beta must have shape [B,T,1] or [B,T,kv_num_heads]"
++            "beta must have shape [B,T,1] or [B,T,state_heads]"
+         );
+     }
+     Ok(())
+@@ -1592,31 +1697,36 @@
+     let k = node.input_info(1).unwrap();
+     let v = node.input_info(2).unwrap();
+     let out = node.output_info(0).unwrap();
+-    let hq = node.int_attr("q_num_heads", 0);
+-    let h = node.int_attr("kv_num_heads", 0);
+-    require!(
+-        hq % h == 0,
+-        "ai.onnx LinearAttention requires q_num_heads divisible by kv_num_heads"
+-    );
+-    let d_k = q.shape[2] / hq;
+-    let d_v = v.shape[2] / h;
++    let heads = LinearAttentionHeads::resolve(
++        true,
++        node.since_version(),
++        node.int_attr("q_num_heads", 0),
++        node.int_attr("kv_num_heads", 0),
++        node.int_attr("v_num_heads", 0),
++    )?;
++    let d_k = q.shape[2] / heads.query;
++    let d_v = v.shape[2] / heads.state;
+     require!(
+-        k.shape[2] == h * d_k,
+-        "ai.onnx LinearAttention key must use kv_num_heads heads"
++        k.shape[2] == heads.key * d_k,
++        "ai.onnx LinearAttention key must use kv_num_heads compact heads"
+     );
+     require!(
+-        out.shape.len() == 3 && out.shape[2] == hq * d_v,
+-        "ai.onnx LinearAttention output must have hidden size q_num_heads*d_v"
++        out.shape.len() == 3 && out.shape[2] == heads.output * d_v,
++        "ai.onnx LinearAttention output must use the resolved output heads"
+     );
+     if let Some(state_out) = node.output_info(1) {
+         require!(
+             is_mlx_float(state_out.dtype),
+             "ai.onnx LinearAttention present_state must have an MLX float dtype"
+         );
+-        if let Some(state_in) = node.input_info(3) {
++        if let Some(expected) = LinearAttentionHeads::state_output_dtype(
++            node.since_version(),
++            q.dtype,
++            node.input_info(3).map(|past| past.dtype),
++        ) {
+             require!(
+-                state_out.dtype == state_in.dtype,
+-                "present_state dtype must match past_state dtype"
++                state_out.dtype == expected,
++                "present_state dtype must match past_state, or query when past_state is absent in LinearAttention 29"
+             );
+         }
+     }
+@@ -1956,7 +2066,337 @@
+         mlx::{Array, Stream, VectorArray},
+         sys::ort,
+     };
++
++    #[test]
++    fn linear_attention_29_head_layout() {
++        assert_eq!(
++            LinearAttentionHeads::state_output_dtype(29, 1, None),
++            Some(1)
++        );
++        assert_eq!(
++            LinearAttentionHeads::state_output_dtype(29, 16, Some(1)),
++            Some(1)
++        );
++        assert_eq!(
++            LinearAttentionHeads::state_output_dtype(29, 1, Some(16)),
++            Some(16)
++        );
++        assert_eq!(LinearAttentionHeads::state_output_dtype(27, 1, None), None);
++        assert!(LinearAttentionHeads::validate_schema(true, 27, true, false).is_err());
++        assert!(LinearAttentionHeads::validate_schema(true, 29, true, false).is_ok());
++        assert!(LinearAttentionHeads::validate_schema(true, 29, false, true).is_err());
++        assert!(LinearAttentionHeads::validate_schema(true, 29, false, false).is_ok());
++        for version in [27, 29] {
++            let h = LinearAttentionHeads::resolve(true, version, 6, 2, 0).unwrap();
++            assert_eq!((h.state, h.output), (2, 6));
++        }
++        for ratio in [1, 2, 3] {
++            let h = LinearAttentionHeads::resolve(true, 29, 2, 2, 2 * ratio).unwrap();
++            assert_eq!(
++                (h.query, h.key, h.state, h.output),
++                (2, 2, 2 * ratio, 2 * ratio)
++            );
++        }
++        for (version, q, k, v) in [
++            (27, 2, 2, 4),
++            (29, 0, 2, 4),
++            (29, 2, -1, 4),
++            (29, 2, 2, -1),
++            (29, 4, 2, 4),
++            (29, 2, 2, 3),
++            (29, i64::MAX, 2, 0),
++            (29, 2, 2, i64::MAX),
++        ] {
++            assert!(LinearAttentionHeads::resolve(true, version, q, k, v).is_err());
++        }
++    }
++
++    // Runs the actual translator on CPU MLX, independently of GPU availability. Head-tagged
++    // inputs distinguish adjacent expansion from cyclic head mapping; continuation checks carry.
++    fn run_linear_attention_fixture(
++        version: i32,
++        expanded: bool,
++        time: i32,
++        offset: i32,
++        past: &[f32],
++        state_bf16: bool,
++        activation_bf16: bool,
++    ) -> (Vec<f32>, Vec<f32>) {
++        let stream = Stream::new_default_cpu();
++        let mut plan = Plan::new(Vec::new());
++        let mut ctx = TranslationContext::new(
++            &mut plan,
++            std::ptr::null(),
++            std::ptr::null_mut(),
++            stream.as_raw(),
++            &crate::resources::OperationResources::UNMANAGED,
++        );
++        let mut node = NodeDesc::new(
++            "LinearAttention".into(),
++            String::new(),
++            version,
++            crate::registry::CompileShapeSafety::Shapeless,
++        );
++        let (compact, heads, dk, dv) = (2, 6, 3, 2);
++        let qh = if expanded { heads } else { compact };
++        node.ints.extend([
++            ("q_num_heads".into(), i64::from(qh)),
++            ("kv_num_heads".into(), i64::from(qh)),
++            (
++                "v_num_heads".into(),
++                if expanded { 0 } else { i64::from(heads) },
++            ),
++        ]);
++        if version < 29 {
++            node.ints.remove("v_num_heads");
++        }
++        node.strings
++            .insert("update_rule".into(), "gated_delta".into());
++        node.floats.insert("scale".into(), 0.5);
++        let qk = |factor: f32| -> Vec<f32> {
++            (0..time)
++                .flat_map(|t| {
++                    (0..qh).flat_map(move |h| {
++                        let compact_h = if expanded { h / 3 } else { h };
++                        (0..dk).map(move |d| factor * (1 + compact_h * 3 + d + t + offset) as f32)
++                    })
++                })
++                .collect()
++        };
++        let float = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
++        let bf16 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
++        let state_type = if state_bf16 { bf16 } else { float };
++        let activation_type = if activation_bf16 { bf16 } else { float };
++        for (name, shape, data) in [
++            ("q", vec![1, time, qh * dk], qk(0.02)),
++            ("k", vec![1, time, qh * dk], qk(0.03)),
++            (
++                "v",
++                vec![1, time, heads * dv],
++                (0..time * heads * dv)
++                    .map(|i| (i + offset * heads * dv) as f32 * 0.01)
++                    .collect(),
++            ),
++            ("past", vec![1, heads, dk, dv], past.to_vec()),
++            (
++                "decay",
++                vec![1, time, heads],
++                vec![0.8; (time * heads) as usize],
++            ),
++            (
++                "beta",
++                vec![1, time, heads],
++                vec![0.4; (time * heads) as usize],
++            ),
++        ] {
++            let raw = ctx.keep(Array::from_data(
++                data.as_ptr().cast(),
++                &shape,
++                mlx::mlx_dtype__MLX_FLOAT32,
++            ));
++            let raw = if (name == "past" && state_bf16) || (name != "past" && activation_bf16) {
++                ctx.astype(raw, mlx::mlx_dtype__MLX_BFLOAT16).unwrap()
++            } else {
++                raw
++            };
++            ctx.bind(
++                &OutRef {
++                    name: name.into(),
++                    external: false,
++                    ctx_index: 0,
++                    otype: if name == "past" {
++                        state_type
++                    } else {
++                        activation_type
++                    },
++                },
++                raw,
++            );
++            node.inputs.push(TensorRef {
++                name: name.into(),
++                source: Src::Intermediate,
++                ..TensorRef::absent()
++            });
++        }
++        for (name, otype) in [("y", activation_type), ("present", state_type)] {
++            node.outputs.push(OutRef {
++                name: name.into(),
++                external: false,
++                ctx_index: 0,
++                otype,
++            });
++        }
++        linear_attention_op(&mut ctx, &node).unwrap();
++        let mut read = |name: &str, len: usize| {
++            let a = ctx
++                .resolve(&TensorRef {
++                    name: name.into(),
++                    source: Src::Intermediate,
++                    ..TensorRef::absent()
++                })
++                .unwrap();
++            let a = ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
++            let mut arrays = VectorArray::new();
++            arrays.append(a);
++            crate::mlx::eval(&arrays).unwrap();
++            if len == 0 {
++                return Vec::new();
++            }
++            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(a), len).to_vec() }
++        };
++        (
++            read("y", (time * heads * dv) as usize),
++            read("present", (heads * dk * dv) as usize),
++        )
++    }
+ 
++    fn round_bf16(x: f32) -> f32 {
++        let bits = x.to_bits();
++        f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
++    }
++
++    fn linear_attention_scalar_reference(
++        time: usize,
++        offset: usize,
++        past: &[f32],
++        activation_bf16: bool,
++        state_bf16: bool,
++    ) -> (Vec<f32>, Vec<f32>) {
++        let activation = |x| if activation_bf16 { round_bf16(x) } else { x };
++        let storage = |x| if state_bf16 { round_bf16(x) } else { x };
++        let mut state: Vec<_> = past.iter().copied().map(storage).collect();
++        let mut output = Vec::new();
++        // Quantize only incoming activations and state, and the two outgoing boundaries.
++        // No storage rounding occurs between recurrence steps within a single invocation.
++        for t in 0..time {
++            for h in 0..6 {
++                let q: Vec<_> = (0..3)
++                    .map(|d| activation(0.02 * (1 + h / 3 * 3 + d + t + offset) as f32) * 0.5)
++                    .collect();
++                let k: Vec<_> = (0..3)
++                    .map(|d| activation(0.03 * (1 + h / 3 * 3 + d + t + offset) as f32))
++                    .collect();
++                for d in 0..3 {
++                    for v in 0..2 {
++                        state[(h * 3 + d) * 2 + v] *= activation(0.8_f32).exp();
++                    }
++                }
++                for v in 0..2 {
++                    let retrieval: f32 = (0..3).map(|d| k[d] * state[(h * 3 + d) * 2 + v]).sum();
++                    let delta = activation(0.4)
++                        * (activation(((t + offset) * 12 + h * 2 + v) as f32 * 0.01) - retrieval);
++                    for d in 0..3 {
++                        state[(h * 3 + d) * 2 + v] += k[d] * delta;
++                    }
++                    output.push(activation(
++                        (0..3).map(|d| q[d] * state[(h * 3 + d) * 2 + v]).sum(),
++                    ));
++                }
++            }
++        }
++        (output, state.into_iter().map(storage).collect())
++    }
++
++    fn assert_linear_attention_reference(
++        actual: &(Vec<f32>, Vec<f32>),
++        expected: &(Vec<f32>, Vec<f32>),
++    ) {
++        for (actual, expected) in actual
++            .0
++            .iter()
++            .chain(&actual.1)
++            .zip(expected.0.iter().chain(&expected.1))
++        {
++            assert!((actual - expected).abs() < 2e-6, "{actual} != {expected}");
++        }
++    }
++
++    #[test]
++    fn linear_attention_29_compact_matches_expanded_and_split() {
++        let past = vec![0.02; 6 * 3 * 2];
++        for state_bf16 in [false, true] {
++            for activation_bf16 in [false, true] {
++                for time in [0, 1, 3] {
++                    let compact = run_linear_attention_fixture(
++                        29,
++                        false,
++                        time,
++                        0,
++                        &past,
++                        state_bf16,
++                        activation_bf16,
++                    );
++                    let expanded = run_linear_attention_fixture(
++                        29,
++                        true,
++                        time,
++                        0,
++                        &past,
++                        state_bf16,
++                        activation_bf16,
++                    );
++                    assert_eq!(compact, expanded);
++                    if !state_bf16 && !activation_bf16 {
++                        let legacy =
++                            run_linear_attention_fixture(27, true, time, 0, &past, false, false);
++                        assert_eq!(compact, legacy);
++                    }
++                    let reference = linear_attention_scalar_reference(
++                        time as usize,
++                        0,
++                        &past,
++                        activation_bf16,
++                        state_bf16,
++                    );
++                    assert_linear_attention_reference(&compact, &reference);
++                    if time == 3 {
++                        let first = run_linear_attention_fixture(
++                            29,
++                            false,
++                            2,
++                            0,
++                            &past,
++                            state_bf16,
++                            activation_bf16,
++                        );
++                        let reference_first = linear_attention_scalar_reference(
++                            2,
++                            0,
++                            &past,
++                            activation_bf16,
++                            state_bf16,
++                        );
++                        assert_linear_attention_reference(&first, &reference_first);
++                        let last = run_linear_attention_fixture(
++                            29,
++                            false,
++                            1,
++                            2,
++                            &first.1,
++                            state_bf16,
++                            activation_bf16,
++                        );
++                        let reference_last = linear_attention_scalar_reference(
++                            1,
++                            2,
++                            &reference_first.1,
++                            activation_bf16,
++                            state_bf16,
++                        );
++                        assert_linear_attention_reference(&last, &reference_last);
++                        // BF16 present-state storage is rounded at the split; comparing the
++                        // split to an uninterrupted FP32 working state is not normative.
++                        if !state_bf16 {
++                            let mut joined = first.0;
++                            joined.extend(last.0);
++                            assert_linear_attention_reference(&compact, &(joined, last.1));
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn linear_attention_scan_declines_cpu_stream() {
+         let stream = Stream::new_default_cpu();

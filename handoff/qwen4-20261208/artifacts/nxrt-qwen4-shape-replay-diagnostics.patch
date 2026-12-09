@@ -1,0 +1,166 @@
+diff --git a/crates/onnx-runtime-session/src/executor/dynamic_shapes.rs b/crates/onnx-runtime-session/src/executor/dynamic_shapes.rs
+index 6262d98c4..63e4db68f 100644
+--- a/crates/onnx-runtime-session/src/executor/dynamic_shapes.rs
++++ b/crates/onnx-runtime-session/src/executor/dynamic_shapes.rs
+@@ -387,13 +387,59 @@ pub(super) fn plugin_fused_output_shapes(
+     let mut resolved: HashMap<ValueId, Vec<usize>> = HashMap::new();
+     let mut shape_data: HashMap<ValueId, ShapeData> = HashMap::new();
+     let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
++    // Construct diagnostic payloads only on the existing failure branches.
++    // Successful replay, including unprofiled decode, performs no logging or
++    // extra shape-data reads. The first failure still returns None unchanged.
++    let report_failure = |phase: &str,
++                          inner: Option<&Node>,
++                          value: Option<ValueId>,
++                          concrete: Option<&[usize]>,
++                          bindings: &HashMap<SymbolId, usize>,
++                          resolved: &HashMap<ValueId, Vec<usize>>,
++                          shape_data: &HashMap<ValueId, ShapeData>| {
++        if !profile_ops_enabled() {
++            return;
++        }
++        let missing_int_slots: Vec<_> = input_values.iter().enumerate()
++            .filter(|(_, values)| values.is_none()).map(|(slot, _)| slot).collect();
++        let missing_float_slots: Vec<_> = input_float_values.iter().enumerate()
++            .filter(|(_, values)| values.is_none()).map(|(slot, _)| slot).collect();
++        let inner_inputs = inner.map(|inner| inner.inputs.iter().enumerate().map(|(slot, value)| {
++            value.map(|value| {
++                let metadata = shape_graph.value(value);
++                let data = shape_data.get(&value);
++                (slot, value, metadata.name.as_deref(), metadata.dtype, &metadata.shape,
++                    resolved.get(&value), data.is_some_and(|data| shape_data_as_i64(data).is_some()),
++                    data.is_some_and(|data| data.float_elems.is_some()))
++            })
++        }).collect::<Vec<_>>());
++        let declared = value.map(|value| {
++            let metadata = shape_graph.value(value);
++            (value, metadata.name.as_deref(), &metadata.shape)
++        });
++        eprintln!(
++            "[onnx-genai-profile] plugin shape replay failed: boundary=#{} '{}' {}::{}; \
++             phase={phase}; inner={:?}; value_declared={declared:?}; concrete={concrete:?}; \
++             bindings={bindings:?}; boundary_input_shapes={input_shapes:?}; \
++             boundary_input_dtypes={input_dtypes:?}; \
++             boundary_missing_int_value_slots={missing_int_slots:?}; \
++             boundary_missing_float_value_slots={missing_float_slots:?}; \
++             inner_inputs(slot,value,name,dtype,declared,resolved,has_int_data,has_float_data)={inner_inputs:?}",
++            node.id.0, node.name, node.domain, node.op_type,
++            inner.map(|inner| (inner.id, inner.name.as_str(), inner.domain.as_str(), inner.op_type.as_str())),
++        );
++    };
+     for (index, &value) in shape_graph.inputs.iter().enumerate() {
+         let shape = input_shapes.get(index)?.clone();
+-        bind_shape_symbols(
++        if bind_shape_symbols(
+             shape_graph.value(value).shape.as_slice(),
+             &shape,
+             &mut bindings,
+-        )?;
++        ).is_none() {
++            report_failure("boundary_input_symbol_binding", None, Some(value), Some(&shape),
++                &bindings, &resolved, &shape_data);
++            return None;
++        }
+         resolved.insert(value, shape.clone());
+         if let Some(data) = shape_data_from_runtime_input(
+             input_dtypes[index],
+@@ -407,11 +453,15 @@ pub(super) fn plugin_fused_output_shapes(
+ 
+     for (&value, weight) in &shape_graph.initializers {
+         let dims = weight.dims().to_vec();
+-        bind_shape_symbols(
++        if bind_shape_symbols(
+             shape_graph.value(value).shape.as_slice(),
+             &dims,
+             &mut bindings,
+-        )?;
++        ).is_none() {
++            report_failure("initializer_symbol_binding", None, Some(value), Some(&dims),
++                &bindings, &resolved, &shape_data);
++            return None;
++        }
+         resolved.insert(value, dims);
+         if let WeightRef::Inline(tensor) = weight
+             && let Some(data) = ShapeData::from_tensor(tensor.dtype, &tensor.dims, &tensor.data)
+@@ -461,7 +511,12 @@ pub(super) fn plugin_fused_output_shapes(
+                     value_type: None,
+                 })
+             })
+-            .collect::<Option<Vec<_>>>()?;
++            .collect::<Option<Vec<_>>>();
++        let Some(inputs) = inputs else {
++            report_failure("inner_input_resolution", Some(inner), None, None,
++                &bindings, &resolved, &shape_data);
++            return None;
++        };
+ 
+         let mut interner = SymbolInterner::new(0x8000_0000);
+         if let Ok(outputs) = registry.infer_node(
+@@ -480,11 +535,15 @@ pub(super) fn plugin_fused_output_shapes(
+                         .map(|dim| usize::try_from(dim.as_const()?).ok())
+                         .collect::<Option<Vec<_>>>();
+                     if let Some(shape) = concrete {
+-                        bind_shape_symbols(
++                        if bind_shape_symbols(
+                             shape_graph.value(output).shape.as_slice(),
+                             &shape,
+                             &mut bindings,
+-                        )?;
++                        ).is_none() {
++                            report_failure("inferred_output_symbol_binding", Some(inner), Some(output), Some(&shape),
++                                &bindings, &resolved, &shape_data);
++                            return None;
++                        }
+                         resolved.insert(output, shape);
+                     }
+                 }
+@@ -503,24 +562,32 @@ pub(super) fn plugin_fused_output_shapes(
+             .any(|output| !resolved.contains_key(output))
+         {
+             let inner_opset = effective_opset(shape_graph, inner);
+-            let out_shapes = dynamic_output_shapes(
++            let Some(out_shapes) = dynamic_output_shapes(
+                 inner,
+                 &node_input_shapes,
+                 &node_input_dtypes,
+                 &node_input_values,
+                 &node_input_float_values,
+                 inner_opset,
+-            )?;
++            ) else {
++                report_failure("inner_dynamic_output_shapes", Some(inner), None, None,
++                    &bindings, &resolved, &shape_data);
++                return None;
++            };
+             if out_shapes.len() != inner.outputs.len() {
+                 return None;
+             }
+             for (&output, shape) in inner.outputs.iter().zip(out_shapes) {
+                 let Some(output) = output else { continue };
+-                bind_shape_symbols(
++                if bind_shape_symbols(
+                     shape_graph.value(output).shape.as_slice(),
+                     &shape,
+                     &mut bindings,
+-                )?;
++                ).is_none() {
++                    report_failure("dynamic_output_symbol_binding", Some(inner), Some(output), Some(&shape),
++                        &bindings, &resolved, &shape_data);
++                    return None;
++                }
+                 resolved.insert(output, shape);
+             }
+         }
+@@ -534,6 +601,12 @@ pub(super) fn plugin_fused_output_shapes(
+                 .get(output)
+                 .cloned()
+                 .or_else(|| substitute(&shape_graph.value(*output).shape, &bindings))
++                .or_else(|| {
++                    let producer = shape_graph.value(*output).producer.map(|id| shape_graph.node(id));
++                    report_failure("boundary_output_resolution", producer, Some(*output), None,
++                        &bindings, &resolved, &shape_data);
++                    None
++                })
+         })
+         .collect()
+ }

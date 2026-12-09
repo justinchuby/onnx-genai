@@ -1,0 +1,197 @@
+--- a/rust/src/ops/packed/fusion_microbench.rs
++++ b/rust/src/ops/packed/fusion_microbench.rs
+@@ -1,4 +1,4 @@
+-//! Opt-in kernel isolation, not a checkpoint/no-copy or end-to-end model benchmark.
++//! Opt-in kernel and backing isolation, not an end-to-end checkpoint benchmark.
+ 
+ use super::*;
+ use crate::engine::{OutRef, Plan};
+@@ -113,6 +113,18 @@
+     k: i32,
+     flatten: bool,
+ ) -> Measurements {
++    run_backing_case(label, encoded, experts, n, k, flatten, None)
++}
++
++fn run_backing_case(
++    label: &str,
++    encoded: &[u8],
++    experts: i32,
++    n: i32,
++    k: i32,
++    flatten: bool,
++    mapped: Option<(std::sync::Arc<crate::host_bytes::HostBytes>, bool)>,
++) -> Measurements {
+     let stream = Stream::new_default_gpu();
+     let mut plan = Plan::new(Vec::new());
+     let mut ctx = TranslationContext::new(
+@@ -131,13 +143,24 @@
+     } else {
+         (1, SELECTED)
+     };
+-    let packed = ctx.keep(Array::from_data(
+-        encoded.as_ptr().cast(),
+-        &[encoded.len() as i32],
+-        mlx::mlx_dtype__MLX_UINT8,
+-    ));
+-    // Materialize owned MLX storage before timing. No GGUF mmap/no-copy import, no
+-    // explicit residency/wired policy, and no model/native resource admission is exercised.
++    let source = match &mapped {
++        None => "owned_materialized_MLX",
++        Some((_, false)) => "real_mmap_managed_MLX",
++        Some((_, true)) => "real_mmap_native_immutable_import",
++    };
++    let packed = match mapped {
++        None => Array::from_data(
++            encoded.as_ptr().cast(),
++            &[encoded.len() as i32],
++            mlx::mlx_dtype__MLX_UINT8,
++        ),
++        Some((storage, false)) => {
++            Array::from_owned_data(storage, &[encoded.len() as i32], mlx::mlx_dtype__MLX_UINT8)
++        }
++        Some((storage, true)) => native_mapped_array(storage, encoded.len()),
++    };
++    let packed = ctx.keep(packed);
++    // Materialize the identical weight leaf before all timed iterations.
+     evaluate(packed);
+     bind(
+         &mut ctx,
+@@ -202,6 +225,7 @@
+     ctx.set_general_trace();
+     let mut outputs = Vec::new();
+     for iteration in 0..=WARM_ITERATIONS {
++        let fault_start = process_faults();
+         let cpu_start = process_cpu_seconds();
+         let started = Instant::now();
+         // A new nonzero varying input dependency forces real execution on every iteration.
+@@ -227,7 +251,8 @@
+         eprintln!(
+             "q4k_microbench {}",
+             serde_json::json!({
+-                "source":"owned_materialized_MLX_not_checkpoint_or_nocopy",
++                "source":source,
++                "fault_delta": fault_start.zip(process_faults()).map(|(a,b)| [b.0-a.0,b.1-a.1]),
+                 "case":label,"experts":experts,"encoded_bytes":encoded.len(),
+                 "M":m,"S":slots,"N":n,"K":k,"iteration":iteration,
+                 "phase":if iteration==0 {"cold_first_eval"} else {"warm"},
+@@ -274,3 +299,119 @@
+         }
+     }
+ }
++
++#[cfg(unix)]
++fn process_faults() -> Option<(i64, i64)> {
++    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
++    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
++        return None;
++    }
++    let usage = unsafe { usage.assume_init() };
++    Some((usage.ru_minflt as i64, usage.ru_majflt as i64))
++}
++#[cfg(not(unix))]
++fn process_faults() -> Option<(i64, i64)> {
++    None
++}
++
++#[cfg(nxrt_resources)]
++fn native_mapped_array(
++    storage: std::sync::Arc<crate::host_bytes::HostBytes>,
++    bytes: usize,
++) -> Array {
++    unsafe extern "C" fn release(owner: *mut std::ffi::c_void) {
++        drop(unsafe { std::sync::Arc::<crate::host_bytes::HostBytes>::from_raw(owner.cast()) });
++    }
++    let (base, backing_bytes, offset) = storage.window().expect("actual mmap owner required");
++    let mut array = Array::new();
++    let stream = Stream::new_default_cpu();
++    assert_eq!(
++        unsafe {
++            mlx::mlx_zeros(
++                array.as_mut_ptr(),
++                [bytes as i32].as_ptr(),
++                1,
++                mlx::mlx_dtype__MLX_UINT8,
++                stream.as_raw(),
++            )
++        },
++        0
++    );
++    let mut source: ort::NxrtSourceInfo = unsafe { std::mem::zeroed() };
++    source.struct_size = std::mem::size_of_val(&source) as u32;
++    source.present = 1;
++    source.identity = base as u64;
++    source.base = base.cast();
++    source.backing_bytes = backing_bytes as u64;
++    source.view_offset = offset as u64;
++    source.view_bytes = bytes as u64;
++    // Test-owned mapping lifetime, exercising the production native importer;
++    // this fixture is not an Engine resource-admission benchmark.
++    source.funded_bytes = backing_bytes as u64;
++    source.funding_tier = 1;
++    let owner = std::sync::Arc::into_raw(storage).cast_mut().cast();
++    let mut error = [0; 1024];
++    let status = unsafe {
++        ort::nxrt_mlx_import_immutable(
++            array.as_raw().ctx,
++            &source,
++            owner,
++            Some(release),
++            error.as_mut_ptr(),
++            error.len(),
++        )
++    };
++    assert_eq!(
++        status,
++        0,
++        "native mmap import: {}",
++        unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
++    );
++    array
++}
++#[cfg(not(nxrt_resources))]
++fn native_mapped_array(_: std::sync::Arc<crate::host_bytes::HostBytes>, _: usize) -> Array {
++    panic!("native mmap benchmark requires nxrt resource SDK")
++}
++
++#[test]
++#[ignore = "explicit 151MB mmap/no-copy backing isolation; requires canonical host lock"]
++fn q4k_mmap_vs_owned_gpu() {
++    use std::io::Write;
++    let encoded = encoded_bank();
++    let path = std::env::temp_dir().join(format!("nxrt-q4k-mmap-micro-{}.bin", std::process::id()));
++    struct Cleanup(std::path::PathBuf);
++    impl Drop for Cleanup {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_file(&self.0);
++        }
++    }
++    let cleanup = Cleanup(path.clone());
++    let mut file = std::fs::OpenOptions::new()
++        .create_new(true)
++        .write(true)
++        .open(&path)
++        .unwrap();
++    file.write_all(&encoded).unwrap();
++    file.sync_all().unwrap();
++    drop(file);
++    let mapped = crate::host_bytes::map_file_range(&path, 0, encoded.len())
++        .unwrap()
++        .expect("mapped initializers must be enabled for this fixture");
++    assert!(mapped.window().is_some());
++    let reference = run_case("owned_control_before", &encoded, EXPERTS, 512, 2048, false);
++    for (label, backing) in [
++        ("mapped_managed", Some((mapped.clone(), false))),
++        ("mapped_native", Some((mapped.clone(), true))),
++        ("owned_control_after", None),
++    ] {
++        let actual = run_backing_case(label, &encoded, EXPERTS, 512, 2048, false, backing);
++        assert_eq!(reference.header, actual.header);
++        assert_eq!(
++            reference.outputs, actual.outputs,
++            "backing must not change numerical outputs"
++        );
++    }
++    drop(mapped);
++    drop(cleanup);
++}

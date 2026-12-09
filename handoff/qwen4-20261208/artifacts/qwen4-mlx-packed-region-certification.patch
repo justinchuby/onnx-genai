@@ -1,0 +1,1223 @@
+diff --git a/rust/src/capability.rs b/rust/src/capability.rs
+index 6c8d64f..2b2152d 100644
+--- a/rust/src/capability.rs
++++ b/rust/src/capability.rs
+@@ -12,7 +12,8 @@ use crate::engine::is_separate_qkv_attention_op;
+ use crate::factory::ORT_API_VERSION;
+ use crate::ort_graph::{NodeMetadata, OrtGraphSnapshot};
+ use crate::partition::{
+-    build_contiguous_clusters, build_convex_clusters_with_regions, infer_layer_boundary_values,
++    AtomicRegion, broken_atomic_region_nodes, build_contiguous_clusters,
++    build_convex_clusters_with_regions, infer_layer_boundary_values,
+     split_annotated_layer_clusters,
+ };
+ use crate::registry::{ClaimResult, CompilePartitionClass, NodeView, claimable};
+@@ -138,7 +139,7 @@ pub(crate) unsafe fn get_capability(
+             metadata.domain == "com.microsoft" && metadata.op_type == "MatMulNBits"
+         });
+ 
+-        let supported: Vec<bool> = node_order
++        let mut supported: Vec<bool> = node_order
+             .iter()
+             .map(|&node_id| {
+                 if in_cf_body {
+@@ -182,6 +183,30 @@ pub(crate) unsafe fn get_capability(
+             .iter()
+             .map(|&node| NodeView::new(ort_api, raw_nodes_by_id[&node]))
+             .collect::<Vec<_>>();
++        let mut protected_regions = Vec::new();
++        for region in crate::ops::packed::protected_grouped_regions(&lookup_views) {
++            let mut internal_values = Vec::new();
++            for name in region.internal_names {
++                let Some(&value) = snapshot.value_by_name.get(&name) else {
++                    return ep_fail_status(
++                        api,
++                        format!(
++                            "packed source region intermediate {name:?} is missing from the owned graph snapshot; preserve complete source metadata before partitioning"
++                        ),
++                    );
++                };
++                internal_values.push(value);
++            }
++            protected_regions.push(AtomicRegion {
++                nodes: region
++                    .nodes
++                    .into_iter()
++                    .map(|index| node_order[index])
++                    .collect(),
++                internal_values,
++                certifiable: region.certifiable,
++            });
++        }
+         let lookup_regions: Vec<Vec<_>> =
+             crate::ops::lut4::partition_regions(&lookup_views, &supported)
+                 .into_iter()
+@@ -397,7 +422,7 @@ pub(crate) unsafe fn get_capability(
+                 .as_deref(),
+             layer_boundary_outputs.len(),
+         );
+-        let clusters = match layer_partition_span {
++        clusters = match layer_partition_span {
+             Some(span) => split_annotated_layer_clusters(
+                 &snapshot.ir,
+                 clusters,
+@@ -407,6 +432,60 @@ pub(crate) unsafe fn get_capability(
+             None => clusters,
+         };
+ 
++        // Region preservation is a final execution invariant, not a best-effort
++        // clustering hint. Layer cuts, convexity fallback or declined consumers
++        // must never leave an expanded expert bank at a device boundary.
++        let positions: HashMap<_, _> = node_order
++            .iter()
++            .enumerate()
++            .map(|(i, &node)| (node, i))
++            .collect();
++        let mut guarded_declines = HashSet::new();
++        loop {
++            let broken = broken_atomic_region_nodes(
++                &snapshot.ir,
++                &clusters,
++                &protected_regions,
++                crate::ops::packed::fusion_enabled(),
++            );
++            let newly_declined: Vec<_> = broken
++                .into_iter()
++                .filter(|node| supported[positions[node]])
++                .collect();
++            if newly_declined.is_empty() {
++                break;
++            }
++            for node in newly_declined {
++                supported[positions[&node]] = false;
++                guarded_declines.insert(node);
++            }
++            clusters = if mixed_vision_quant_graph {
++                build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
++            } else {
++                build_convex_clusters_with_regions(
++                    &snapshot.ir,
++                    &node_order,
++                    &supported,
++                    &float64,
++                    &compile_class,
++                    &lookup_regions,
++                )
++            };
++            if let Some(span) = layer_partition_span {
++                clusters = split_annotated_layer_clusters(
++                    &snapshot.ir,
++                    clusters,
++                    &layer_boundary_outputs,
++                    span,
++                );
++            }
++        }
++        if !guarded_declines.is_empty() {
++            rejected.push(("packed source region".into(), guarded_declines.len(),
++                "packed GroupedMatMul lost its complete encoded region or fusion is disabled; the complete region remains on the fallback provider, without a decoded device boundary".into(),
++                guarded_declines.iter().take(16).map(|node| snapshot.nodes[node].name.clone()).collect()));
++        }
++
+         let add_fuse = ep_api.EpGraphSupportInfo_AddNodesToFuse.unwrap();
+         let mut claimed = 0usize;
+         for cluster in &clusters {
+diff --git a/rust/src/engine.rs b/rust/src/engine.rs
+index 437b80c..952db6e 100644
+--- a/rust/src/engine.rs
++++ b/rust/src/engine.rs
+@@ -135,6 +135,23 @@ impl TensorRef {
+     }
+ }
+ 
++/// Metadata can originate from the ONNX boundary or an existing MLX array.
++/// Keep that representation explicit instead of guessing an inverse dtype map.
++pub(crate) enum TensorDtype {
++    Onnx(ort::ONNXTensorElementDataType),
++    Mlx(mlxsys::mlx_dtype),
++}
++impl TensorDtype {
++    pub(crate) fn matches_onnx(&self, expected: ort::ONNXTensorElementDataType) -> bool {
++        match self {
++            Self::Onnx(actual) => *actual == expected,
++            Self::Mlx(actual) => {
++                crate::registry::is_movable(expected) && *actual == mlx_dtype_from_onnx(expected)
++            }
++        }
++    }
++}
++
+ /// A single node output reference.
+ #[derive(Clone)]
+ pub struct OutRef {
+@@ -2062,15 +2079,26 @@ impl<'a> TranslationContext<'a> {
+     }
+ 
+     pub fn tensor_shape(&mut self, r: &TensorRef) -> Result<Vec<i64>, MlxError> {
++        self.tensor_metadata(r).map(|(shape, _)| shape)
++    }
++
++    /// Metadata only: never wraps/copies a context payload or evaluates an array.
++    pub(crate) fn tensor_metadata(
++        &mut self,
++        r: &TensorRef,
++    ) -> Result<(Vec<i64>, TensorDtype), MlxError> {
+         match r.source {
+             Src::CtxInput => {
+                 if r.constant
+                     && let Some(init) = &r.init
+                 {
+-                    return Ok(init.shape.clone());
++                    return Ok((init.shape.clone(), TensorDtype::Onnx(init.dtype)));
+                 }
+                 if let Some(&array) = self.env.get(&r.name) {
+-                    return Ok(self.shape_of(array).into_iter().map(i64::from).collect());
++                    return Ok((
++                        self.shape_of(array).into_iter().map(i64::from).collect(),
++                        TensorDtype::Mlx(self.dtype_of(array)),
++                    ));
+                 }
+                 if self.in_general_trace || self.in_compiled_trace {
+                     return Err(format!(
+@@ -2079,17 +2107,20 @@ impl<'a> TranslationContext<'a> {
+                     ));
+                 }
+                 let value = read_ctx_input_value(self.ort_api, self.kctx, r.ctx_index)?;
+-                let (shape, _) = read_ort_tensor_metadata(unsafe { &*self.ort_api }, value)?;
+-                Ok(shape)
++                let (shape, dtype) = read_ort_tensor_metadata(unsafe { &*self.ort_api }, value)?;
++                Ok((shape, TensorDtype::Onnx(dtype)))
+             }
+             Src::Initializer => r
+                 .init
+                 .as_ref()
+-                .map(|init| init.shape.clone())
++                .map(|init| (init.shape.clone(), TensorDtype::Onnx(init.dtype)))
+                 .ok_or_else(|| format!("MLX: initializer {} has no metadata", r.name)),
+             Src::Intermediate => {
+                 let array = self.resolve(r)?;
+-                Ok(self.shape_of(array).into_iter().map(i64::from).collect())
++                Ok((
++                    self.shape_of(array).into_iter().map(i64::from).collect(),
++                    TensorDtype::Mlx(self.dtype_of(array)),
++                ))
+             }
+             Src::Absent => Err("MLX: absent tensor metadata input".into()),
+         }
+diff --git a/rust/src/ops/controlflow.rs b/rust/src/ops/controlflow.rs
+index f33231c..51e12b1 100644
+--- a/rust/src/ops/controlflow.rs
++++ b/rust/src/ops/controlflow.rs
+@@ -93,7 +93,9 @@ fn read_host_bool(ctx: &mut TranslationContext, r: &TensorRef, op: &str) -> Resu
+ /// Every node in a control-flow body must be MLX-translatable (recursively via the registry claim),
+ /// and the body must be free of float64 payload computation.
+ fn body_claimable(body: &GraphView) -> bool {
+-    !body.body_uses_float64_data() && body.all_nodes_claimable()
++    !body.body_uses_float64_data()
++        && body.all_nodes_claimable()
++        && super::packed::body_region_rejection(body).is_none()
+ }
+ 
+ /// Name the first body node the registry refuses, for a denial reason that can be acted on.
+@@ -104,6 +106,9 @@ fn body_rejection(body: &GraphView) -> String {
+                 ORT CPU"
+             .to_string();
+     }
++    if let Some(reason) = super::packed::body_region_rejection(body) {
++        return reason;
++    }
+     match body.first_unclaimable_node() {
+         Some((op_type, name, reason)) => {
+             let label = if name.is_empty() {
+diff --git a/rust/src/ops/packed/fusion.rs b/rust/src/ops/packed/fusion.rs
+index 8366dae..7d6f357 100644
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -7,7 +7,7 @@ use super::super::matmul::fused::{self, KernelKind, Routing};
+ use super::{BFLOAT16, FLOAT, FLOAT16, INT64, PackedFormat, dequantize_input, gpu};
+ use crate::engine::{MlxError, NodeDesc, Src, TensorRef, TranslationContext, mlx_dtype_from_onnx};
+ use crate::registry::{CompileShapeSafety, NodeView};
+-use crate::sys::mlx;
++use crate::sys::{mlx, ort};
+ 
+ #[derive(Clone)]
+ struct Permutation {
+@@ -107,6 +107,7 @@ fn trace_weight(
+     value: &TensorRef,
+     producers: &HashMap<&str, &NodeDesc>,
+     remaining: usize,
++    zero_views: bool,
+ ) -> Option<FusedWeight> {
+     let node = *producers.get(value.name.as_str())?;
+     if remaining == 0 || !node.domain.is_empty() || node.outputs.len() != 1 {
+@@ -139,7 +140,7 @@ fn trace_weight(
+         });
+     }
+     let input = node.inputs.first()?;
+-    let mut weight = trace_weight(input, producers, remaining - 1)?;
++    let mut weight = trace_weight(input, producers, remaining - 1, zero_views)?;
+     match node.op_type.as_str() {
+         "Reshape" if node.inputs.len() == 2 => {
+             weight.shape = reshape(
+@@ -157,7 +158,9 @@ fn trace_weight(
+             }
+             let mut sorted = axes.clone();
+             sorted.sort_unstable();
+-            if sorted.iter().copied().ne(0..rank as i64) || weight.shape.contains(&0) {
++            if sorted.iter().copied().ne(0..rank as i64)
++                || (!zero_views && weight.shape.contains(&0))
++            {
+                 return None;
+             }
+             let source = strides(&weight.shape)?;
+@@ -191,7 +194,12 @@ fn recognize_consumer(
+         return None;
+     }
+     let slot = usize::from(node.op_type != "Gather");
+-    let weight = trace_weight(node.inputs.get(slot)?, producers, producers.len() + 1)?;
++    let weight = trace_weight(
++        node.inputs.get(slot)?,
++        producers,
++        producers.len() + 1,
++        node.op_type == "GroupedMatMul",
++    )?;
+     let shape_matches = if node.op_type == "Conv" {
+         let shape = weight
+             .shape
+@@ -315,11 +323,173 @@ fn partition_region(
+     None
+ }
+ 
++pub(crate) fn fusion_enabled() -> bool {
++    !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PACKED_FUSION")
++        .is_some_and(|value| value != "0" && !value.is_empty())
++}
++
++/// Routed packed banks must never become decoded device boundary tensors.
++/// Discover the complete source region even when its consumer was declined or
++/// fusion was disabled: otherwise claiming only the decode expands every expert.
++pub(crate) struct ProtectedRegion {
++    pub nodes: Vec<usize>,
++    pub internal_names: Vec<String>,
++    pub certifiable: bool,
++}
++
++pub(crate) fn protected_grouped_regions(views: &[NodeView]) -> Vec<ProtectedRegion> {
++    let producers: HashMap<_, _> = views
++        .iter()
++        .enumerate()
++        .flat_map(|(index, view)| {
++            view.output_names()
++                .into_iter()
++                .map(move |name| (name, index))
++        })
++        .collect();
++    let capture_owners: Vec<_> = views
++        .iter()
++        .enumerate()
++        .filter_map(|(index, view)| (!view.subgraphs().is_empty()).then_some(index))
++        .collect();
++    let all_supported = vec![true; views.len()];
++    (0..views.len())
++        .filter_map(|consumer| {
++            let node = &views[consumer];
++            if node.op_type() != "GroupedMatMul" || !node.domain().is_empty() {
++                return None;
++            }
++            let mut name = node.input_names().get(1)?.clone();
++            let mut region = vec![consumer];
++            for _ in 0..views.len() {
++                let producer = *producers.get(&name)?;
++                let view = &views[producer];
++                if !view.domain().is_empty() || view.num_outputs() != 1 {
++                    return None;
++                }
++                region.push(producer);
++                match view.op_type().as_str() {
++                    "DequantizePacked" if view.since_version() == 29 && gpu::has_decoder(view) => {
++                        let internal: Vec<_> = region
++                            .iter()
++                            .filter(|&&index| index != consumer)
++                            .flat_map(|&index| views[index].output_names())
++                            .collect();
++                        let mut captured = false;
++                        for &owner in &capture_owners {
++                            if internal.iter().any(|name| {
++                                nested_view_captures_name(std::slice::from_ref(&views[owner]), name)
++                            }) {
++                                captured = true;
++                                region.push(owner);
++                            }
++                        }
++                        region.sort_unstable();
++                        region.dedup();
++                        let certifiable = !captured
++                            && partition_region(consumer, views, &all_supported, &producers)
++                                .is_some();
++                        return Some(ProtectedRegion {
++                            nodes: region,
++                            internal_names: internal,
++                            certifiable,
++                        });
++                    }
++                    "Transpose" | "Reshape" => {}
++                    _ => return None,
++                }
++                name = view.input_names().first()?.clone();
++            }
++            None
++        })
++        .collect()
++}
++
++fn nested_view_captures_name(views: &[NodeView], name: &str) -> bool {
++    let mut pending = views
++        .iter()
++        .flat_map(|node| node.subgraphs().into_iter().map(|(_, body)| body))
++        .collect::<Vec<_>>();
++    while let Some(body) = pending.pop() {
++        let nodes = body.nodes();
++        let shadowed =
++            body.input_names().iter().any(|local| local == name)
++                || nodes.iter().any(|node| {
++                    node.output_names().iter().any(|local| local == name)
++                        || node.input_names().iter().enumerate().any(|(slot, local)| {
++                            local == name && node.is_constant_initializer(slot)
++                        })
++                });
++        if shadowed {
++            continue;
++        }
++        if body.output_names().iter().any(|value| value == name)
++            || nodes
++                .iter()
++                .any(|node| node.input_names().iter().any(|value| value == name))
++        {
++            return true;
++        }
++        pending.extend(
++            nodes
++                .iter()
++                .flat_map(|node| node.subgraphs().into_iter().map(|(_, body)| body)),
++        );
++    }
++    false
++}
++
++fn nested_desc_captures_name(nodes: &[NodeDesc], name: &str) -> bool {
++    let mut pending = nodes
++        .iter()
++        .flat_map(|node| node.subgraphs.iter())
++        .collect::<Vec<_>>();
++    while let Some(body) = pending.pop() {
++        let shadowed = body.input_names.iter().any(|local| local == name)
++            || body.nodes.iter().any(|node| {
++                node.outputs.iter().any(|out| out.name == name)
++                    || node
++                        .inputs
++                        .iter()
++                        .any(|input| input.name == name && input.source == Src::Initializer)
++            });
++        if shadowed {
++            continue;
++        }
++        if body.output_names.iter().any(|value| value == name)
++            || body.nodes.iter().any(|node| {
++                node.inputs
++                    .iter()
++                    .any(|input| input.source != Src::Absent && input.name == name)
++            })
++        {
++            return true;
++        }
++        pending.extend(body.nodes.iter().flat_map(|node| node.subgraphs.iter()));
++    }
++    false
++}
++
++pub(crate) fn body_region_rejection(body: &crate::registry::GraphView) -> Option<String> {
++    let regions = protected_grouped_regions(&body.nodes());
++    let boundaries = body.output_names().into_iter().collect();
++    // Region certification already includes recursive lexical capture owners.
++    scoped_region_rejection(&regions, &boundaries, fusion_enabled())
++}
++
++fn scoped_region_rejection(
++    regions: &[ProtectedRegion],
++    boundaries: &std::collections::HashSet<String>,
++    enabled: bool,
++) -> Option<String> {
++    regions.iter().find_map(|region| {
++        (!enabled || !region.certifiable || region.internal_names.iter().any(|name| boundaries.contains(name)))
++            .then(|| format!("body cannot retain a certified packed GroupedMatMul region (fusion enabled={enabled}, certifiable={}): decoded/view values {:?} must stay internal rather than become body outputs or lexical captures; enable packed fusion and preserve a complete encoded region, or leave the control-flow owner on the fallback provider", region.certifiable, region.internal_names))
++    })
++}
++
+ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<Vec<usize>> {
+-    if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PACKED_FUSION")
+-        .is_some_and(|v| v != "0" && !v.is_empty())
+-        || !views.iter().any(|v| v.op_type() == "DequantizePacked")
+-    {
++    if !fusion_enabled() || !views.iter().any(|v| v.op_type() == "DequantizePacked") {
+         return Vec::new();
+     }
+     let producers = views
+@@ -336,13 +506,68 @@ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<V
+         .collect()
+ }
+ 
+-pub(crate) fn recognize(nodes: &mut [NodeDesc]) {
+-    if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PACKED_FUSION")
+-        .is_some_and(|value| value != "0" && !value.is_empty())
+-    {
+-        return;
++fn routed_packed_source(
++    node: &NodeDesc,
++    producers: &HashMap<&str, &NodeDesc>,
++    boundaries: &std::collections::HashSet<String>,
++    scope_nodes: &[NodeDesc],
++) -> Option<bool> {
++    if node.op_type != "GroupedMatMul" || !node.domain.is_empty() {
++        return None;
++    }
++    let mut input = node.inputs.get(1)?;
++    let mut internal = true;
++    for _ in 0..producers.len() {
++        let source = producers.get(input.name.as_str())?;
++        if !source.domain.is_empty() {
++            return None;
++        }
++        internal &= source.outputs.iter().all(|out| {
++            !out.external
++                && !boundaries.contains(&out.name)
++                && !nested_desc_captures_name(scope_nodes, &out.name)
++        });
++        match source.op_type.as_str() {
++            "DequantizePacked" => {
++                return (source.since_version == 29
++                    && source
++                        .outputs
++                        .first()
++                        .is_some_and(|out| matches!(out.otype, FLOAT | FLOAT16 | BFLOAT16))
++                    && source
++                        .strings
++                        .get("format")
++                        .and_then(|format| PackedFormat::parse(format).ok())
++                        .is_some_and(|format| format.gpu_id().is_some()))
++                .then_some(internal);
++            }
++            "Transpose" | "Reshape" => {
++                input = source.inputs.first()?;
++            }
++            _ => return None,
++        }
+     }
+-    let found = {
++    None
++}
++
++pub(crate) fn recognize(
++    nodes: &mut [NodeDesc],
++    boundaries: &std::collections::HashSet<String>,
++) -> Result<(), MlxError> {
++    recognize_in_scope(nodes, fusion_enabled(), boundaries)
++}
++
++#[cfg(test)]
++fn recognize_with_policy(nodes: &mut [NodeDesc], enabled: bool) -> Result<(), MlxError> {
++    recognize_in_scope(nodes, enabled, &std::collections::HashSet::new())
++}
++
++fn recognize_in_scope(
++    nodes: &mut [NodeDesc],
++    enabled: bool,
++    boundaries: &std::collections::HashSet<String>,
++) -> Result<(), MlxError> {
++    let (found, required) = {
+         let producers = nodes
+             .iter()
+             .flat_map(|node| {
+@@ -351,19 +576,41 @@ pub(crate) fn recognize(nodes: &mut [NodeDesc]) {
+                     .map(move |out| (out.name.as_str(), node))
+             })
+             .collect();
+-        nodes
+-            .iter()
+-            .map(|node| recognize_consumer(node, &producers))
+-            .collect::<Vec<_>>()
++        (
++            nodes
++                .iter()
++                .map(|node| recognize_consumer(node, &producers))
++                .collect::<Vec<_>>(),
++            nodes
++                .iter()
++                .map(|node| routed_packed_source(node, &producers, boundaries, nodes))
++                .collect::<Vec<_>>(),
++        )
+     };
+-    for (node, weight) in nodes.iter_mut().zip(found) {
+-        if let Some(weight) = weight {
+-            node.packed_weight = Some(Box::new(weight));
+-            node.compile_shape_safety = CompileShapeSafety::EagerOnly {
+-                reason: "packed consumers validate live routing and specialize decoded weight tiles",
+-            };
++    // Validate the complete plan before installing any certificates. A changed
++    // fusion setting between GetCapability and Compile must not select dense W.
++    for ((node, weight), required) in nodes.iter().zip(&found).zip(required) {
++        if let Some(internal) = required
++            && (!enabled || weight.is_none() || !internal)
++        {
++            return Err(format!(
++                "packed GroupedMatMul {:?} cannot certify a complete encoded-weight consumer (fusion enabled={enabled}, recognized={}, internal decoded values={internal}); retain its source region and static view metadata with packed fusion enabled and without expanded boundary outputs, or leave the complete region on the fallback provider",
++                node.outputs.first().map(|out| &out.name),
++                weight.is_some()
++            ));
++        }
++    }
++    if enabled {
++        for (node, weight) in nodes.iter_mut().zip(found) {
++            if let Some(weight) = weight {
++                node.packed_weight = Some(Box::new(weight));
++                node.compile_shape_safety = CompileShapeSafety::EagerOnly {
++                    reason: "packed consumers validate live routing and specialize decoded weight tiles",
++                };
++            }
+         }
+     }
++    Ok(())
+ }
+ 
+ impl FusedWeight {
+@@ -389,14 +636,16 @@ impl FusedWeight {
+         trans_b: bool,
+         routing: Option<&Routing>,
+     ) -> Result<Option<mlx::mlx_array>, MlxError> {
+-        if !gpu::is_gpu(ctx)? {
+-            return Ok(None);
+-        }
+         let [m, k, n] = geometry;
+         let dtype = mlx_dtype_from_onnx(self.decode.outputs[0].otype);
++        // No weight indexing/header is constructed for a zero-work matrix.
++        // Legal zero-dimensional views can carry zero strides and dimensions.
+         if shape.contains(&0) || k == 0 {
+             return ctx.zeros(shape, dtype).map(Some);
+         }
++        if !gpu::is_gpu(ctx)? {
++            return Ok(None);
++        }
+         let x = ctx.contiguous(inputs[0])?;
+         if routing.is_none() && m > 4 {
+             if let Some(transpose) = self.qmm_layout(k, n, trans_b)
+@@ -730,17 +979,387 @@ fn product(
+     Ok(true)
+ }
+ 
++/// Derive the grouped output from metadata before touching packed bytes or
++/// route values. Empty outputs are read-free; nonempty K=0 still validates IDs.
++fn grouped_empty_output(
++    ctx: &mut TranslationContext,
++    node: &NodeDesc,
++    pattern: &FusedWeight,
++) -> Result<bool, MlxError> {
++    let (xs, xdtype) = ctx.tensor_metadata(&node.inputs[0])?;
++    let (indices, idtype) = ctx.tensor_metadata(&node.inputs[2])?;
++    let trans_b = node.ints.get("transB").copied().unwrap_or(0) != 0;
++    let mut ws = pattern
++        .shape
++        .iter()
++        .copied()
++        .map(i64::from)
++        .collect::<Vec<_>>();
++    if trans_b {
++        ws.swap(1, 2);
++    }
++    let bias = if node
++        .inputs
++        .get(3)
++        .is_some_and(|input| input.source != Src::Absent)
++    {
++        Some(ctx.tensor_metadata(&node.inputs[3])?)
++    } else {
++        None
++    };
++    let dtype = node.outputs[0].otype;
++    if !xdtype.matches_onnx(dtype)
++        || ![
++            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
++            INT64,
++        ]
++        .into_iter()
++        .any(|dtype| idtype.matches_onnx(dtype))
++        || bias.as_ref().is_some_and(|(_, ty)| !ty.matches_onnx(dtype))
++    {
++        return Err("Packed GroupedMatMul: input/bias dtype must match output and route metadata must be INT32 or INT64; retain the declared tensor types".into());
++    }
++    super::super::matmul::grouped_geometry(
++        &xs,
++        &ws,
++        &indices,
++        bias.as_ref().map(|(shape, _)| shape.as_slice()),
++        None,
++    )?;
++    let shape = [xs[0], indices[1], ws[2]];
++    if !shape.contains(&0) {
++        return Ok(false);
++    }
++    let shape = shape
++        .into_iter()
++        .map(crate::engine::dim_i32)
++        .collect::<Result<Vec<_>, _>>()?;
++    let y = ctx.zeros(&shape, mlx_dtype_from_onnx(dtype))?;
++    ctx.bind(&node.outputs[0], y);
++    Ok(true)
++}
++
+ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<bool, MlxError> {
+     let Some(pattern) = &node.packed_weight else {
+         return Ok(false);
+     };
+-    if !gpu::is_gpu(ctx)? {
++    let routed = node.op_type == "GroupedMatMul";
++    if routed && grouped_empty_output(ctx, node, pattern)? {
++        return Ok(true);
++    }
++    if !gpu::is_gpu(ctx)? && !routed {
+         return Ok(false);
+     }
+     let packed = pattern.payload(ctx)?;
+-    if node.op_type == "Gather" {
+-        gather(ctx, node, pattern, packed)
++    let executed = if node.op_type == "Gather" {
++        gather(ctx, node, pattern, packed)?
+     } else {
+-        product(ctx, node, pattern, packed)
++        product(ctx, node, pattern, packed)?
++    };
++    if routed && !executed {
++        return Err("certified packed GroupedMatMul cannot execute this live geometry without expanding its entire weight bank; use supported input geometry or place the complete encoded region on the fallback provider".into());
++    }
++    Ok(executed)
++}
++
++#[cfg(test)]
++mod certification_tests {
++    use super::*;
++    use crate::engine::OutRef;
++
++    fn reference(name: &str) -> TensorRef {
++        TensorRef {
++            name: name.into(),
++            source: Src::Intermediate,
++            ..TensorRef::absent()
++        }
++    }
++    fn node(op: &str, inputs: &[&str], output: &str) -> NodeDesc {
++        let mut node = NodeDesc::new(
++            op.into(),
++            String::new(),
++            29,
++            CompileShapeSafety::EagerOnly {
++                reason: "test encoded source",
++            },
++        );
++        node.inputs = inputs.iter().map(|name| reference(name)).collect();
++        node.outputs = vec![OutRef {
++            name: output.into(),
++            external: false,
++            ctx_index: 0,
++            otype: FLOAT,
++        }];
++        node
++    }
++    fn source(depth: i64) -> Vec<NodeDesc> {
++        let mut decode = node("DequantizePacked", &["packed"], "decoded");
++        decode.strings.insert("format".into(), "gguf:q4_k".into());
++        decode.int_arrays.insert("shape".into(), vec![2, 4, depth]);
++        let mut grouped = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
++        grouped.ints.insert("transB".into(), 1);
++        vec![decode, grouped]
++    }
++
++    #[test]
++    fn packed_grouped_compile_certifies_encoded_and_zero_depth_banks() {
++        for depth in [0, 256] {
++            let mut nodes = source(depth);
++            recognize_with_policy(&mut nodes, true).unwrap();
++            assert!(nodes[1].packed_weight.is_some());
++        }
++    }
++
++    #[test]
++    fn packed_grouped_compile_rejects_disabled_fusion_but_preserves_standalone_decode() {
++        let mut nodes = source(256);
++        let error = recognize_with_policy(&mut nodes, false).unwrap_err();
++        assert!(error.contains("cannot certify"), "{error}");
++        assert!(nodes.iter().all(|node| node.packed_weight.is_none()));
++        nodes.pop();
++        recognize_with_policy(&mut nodes, false).unwrap();
++        let mut plain = vec![node("GroupedMatMul", &["x", "float_bank", "indices"], "y")];
++        recognize_with_policy(&mut plain, false).unwrap();
++        assert!(plain[0].packed_weight.is_none());
++    }
++
++    #[test]
++    fn packed_grouped_compile_rejects_an_uncertified_view_without_partial_publication() {
++        let mut nodes = source(256);
++        let mut view = node("Transpose", &["decoded"], "view");
++        view.int_arrays.insert("perm".into(), vec![0, 0, 1]);
++        let mut second = node("GroupedMatMul", &["x", "view", "indices"], "second");
++        second.ints.insert("transB".into(), 1);
++        // The first consumer is valid. Failure at the later shared consumer
++        // must not leave an already published certificate on the first one.
++        nodes.extend([view, second]);
++        let error = recognize_with_policy(&mut nodes, true).unwrap_err();
++        assert!(error.contains("cannot certify"), "{error}");
++        assert!(nodes.iter().all(|node| node.packed_weight.is_none()));
++    }
++
++    #[test]
++    fn packed_grouped_compile_rejects_expanded_boundaries_but_not_standalone_outputs() {
++        let mut nodes = source(256);
++        nodes[0].outputs[0].external = true;
++        let error = recognize_with_policy(&mut nodes, true).unwrap_err();
++        assert!(error.contains("internal decoded values=false"), "{error}");
++        assert!(nodes.iter().all(|node| node.packed_weight.is_none()));
++        nodes.pop();
++        recognize_with_policy(&mut nodes, true).unwrap();
++    }
++    #[test]
++    fn zero_transpose_and_reshape_certificates_execute_on_cpu_without_weight_headers() {
++        use crate::engine::{ConstTensor, Plan};
++        use crate::mlx::{Array, Stream};
++        for (source_shape, transposed) in
++            [([2, 0, 256], true), ([2, 4, 0], true), ([2, 4, 0], false)]
++        {
++            let mut nodes = source(source_shape[2]);
++            nodes[0]
++                .int_arrays
++                .insert("shape".into(), source_shape.to_vec());
++            let mut grouped = nodes.pop().unwrap();
++            grouped.inputs[1] = reference("view");
++            let mut view = if transposed {
++                let mut view = node("Transpose", &["decoded"], "view");
++                view.int_arrays.insert("perm".into(), vec![0, 2, 1]);
++                view
++            } else {
++                let mut shape = node("Constant", &[], "shape");
++                shape.outputs[0].otype = INT64;
++                shape.tensors.insert(
++                    "value".into(),
++                    ConstTensor {
++                        data: source_shape.iter().flat_map(|n| n.to_ne_bytes()).collect(),
++                        shape: vec![3],
++                        dtype: INT64,
++                        count: 3,
++                    },
++                );
++                nodes.push(shape);
++                let mut view = node("Reshape", &["decoded", "shape"], "view");
++                view.ints.insert("allowzero".into(), 1);
++                view
++            };
++            view.outputs[0].external = false;
++            nodes.extend([view, grouped]);
++            recognize_with_policy(&mut nodes, true).unwrap();
++            let grouped = nodes.last().unwrap();
++            let pattern = grouped.packed_weight.as_ref().unwrap();
++            let n = pattern.shape[1];
++            let k = pattern.shape[2];
++            let stream = Stream::new_default_cpu();
++            let mut plan = Plan::new(vec![]);
++            let mut ctx = TranslationContext::new(
++                &mut plan,
++                std::ptr::null(),
++                std::ptr::null_mut(),
++                stream.as_raw(),
++                &crate::resources::OperationResources::UNMANAGED,
++            );
++            let packed = ctx.zeros(&[0], mlx::mlx_dtype__MLX_UINT8).unwrap();
++            let mut packed_output = node("unused", &[], "packed").outputs.remove(0);
++            packed_output.otype = super::super::UINT8;
++            ctx.bind(&packed_output, packed);
++            let x = ctx.zeros(&[1, k], mlx::mlx_dtype__MLX_FLOAT32).unwrap();
++            ctx.bind(&node("unused", &[], "x").outputs[0], x);
++            let ids = [0i64, 1];
++            let indices = ctx.keep(Array::from_data(
++                ids.as_ptr().cast(),
++                &[1, 2],
++                mlx::mlx_dtype__MLX_INT64,
++            ));
++            let mut indices_output = node("unused", &[], "indices").outputs.remove(0);
++            indices_output.otype = INT64;
++            ctx.bind(&indices_output, indices);
++            // No decoded/view tensor is bound. A dense fallback would fail.
++            assert!(execute(&mut ctx, grouped).unwrap());
++            let y = ctx.resolve(&reference("y")).unwrap();
++            let y = ctx.contiguous_eval(y).unwrap();
++            assert_eq!(ctx.shape_of(y), [1, 2, n]);
++            let count = 2 * n as usize;
++            if count != 0 {
++                let values =
++                    unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), count) };
++                assert!(values.iter().all(|value| value.to_bits() == 0));
++            }
++            // A nonempty K=0 reduction validates IDs; empty Y reads none.
++            let ids = [0i64, 2];
++            let bad = ctx.keep(Array::from_data(
++                ids.as_ptr().cast(),
++                &[1, 2],
++                mlx::mlx_dtype__MLX_INT64,
++            ));
++            ctx.bind(&indices_output, bad);
++            if n == 0 {
++                assert!(
++                    execute(&mut ctx, grouped).unwrap(),
++                    "empty output must not read invalid route values"
++                );
++            } else {
++                assert!(
++                    execute(&mut ctx, grouped)
++                        .unwrap_err()
++                        .contains("outside [0,2)")
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn body_scope_outputs_and_disabled_fusion_are_refused_before_execution() {
++        let region = ProtectedRegion {
++            nodes: vec![0, 1],
++            internal_names: vec!["decoded".into()],
++            certifiable: true,
++        };
++        let decoded = std::collections::HashSet::from(["decoded".into()]);
++        let y = std::collections::HashSet::from(["y".into()]);
++        assert!(scoped_region_rejection(std::slice::from_ref(&region), &decoded, true).is_some());
++        assert!(scoped_region_rejection(std::slice::from_ref(&region), &y, false).is_some());
++        assert!(scoped_region_rejection(std::slice::from_ref(&region), &y, true).is_none());
++        assert!(scoped_region_rejection(&[], &decoded, false).is_none());
++        let mut nodes = source(256);
++        assert!(
++            !nodes[0].outputs[0].external,
++            "nested body outputs lack root external flags"
++        );
++        assert!(
++            recognize_in_scope(&mut nodes, true, &decoded)
++                .unwrap_err()
++                .contains("internal decoded values=false")
++        );
++        assert!(
++            recognize_in_scope(&mut nodes, false, &y)
++                .unwrap_err()
++                .contains("cannot certify")
++        );
++        recognize_in_scope(&mut nodes, true, &y).unwrap();
++    }
++    #[test]
++    fn empty_grouped_outputs_need_only_metadata_not_packed_or_route_payloads() {
++        use crate::engine::{InitData, Plan};
++        use crate::mlx::Stream;
++        fn metadata(name: &str, dtype: ort::ONNXTensorElementDataType, shape: &[i64]) -> TensorRef {
++            TensorRef {
++                name: name.into(),
++                source: Src::Initializer,
++                init: Some(InitData {
++                    data: std::ptr::null(),
++                    shape: shape.to_vec(),
++                    dtype,
++                    count: shape.iter().product::<i64>() as usize,
++                    owned: None,
++                }),
++                ..TensorRef::absent()
++            }
++        }
++        for (shape, m, selections) in [
++            ([2, 0, 256], 1, 2),
++            ([2, 4, 256], 0, 2),
++            ([2, 4, 256], 1, 0),
++        ] {
++            let mut nodes = source(256);
++            nodes[0].int_arrays.insert("shape".into(), shape.to_vec());
++            recognize_with_policy(&mut nodes, true).unwrap();
++            let mut grouped = nodes.pop().unwrap();
++            grouped.inputs[0] = metadata("unbound_x", FLOAT, &[m, shape[2]]);
++            grouped.inputs[2] = metadata("unbound_routes", INT64, &[m, selections]);
++            let stream = Stream::new_default_cpu();
++            let mut plan = Plan::new(vec![]);
++            let mut ctx = TranslationContext::new(
++                &mut plan,
++                std::ptr::null(),
++                std::ptr::null_mut(),
++                stream.as_raw(),
++                &crate::resources::OperationResources::UNMANAGED,
++            );
++            // Nothing binds packed, X, routes, decoded or view payloads.
++            assert!(execute(&mut ctx, &grouped).unwrap());
++            let y = ctx.resolve(&reference("y")).unwrap();
++            assert_eq!(
++                ctx.shape_of(y),
++                [m as i32, selections as i32, shape[1] as i32]
++            );
++            assert_eq!(ctx.size_of(y), 0);
++            grouped.inputs[0].init.as_mut().unwrap().dtype = INT64;
++            assert!(
++                execute(&mut ctx, &grouped)
++                    .unwrap_err()
++                    .contains("input/bias dtype")
++            );
++        }
++    }
++
++    #[test]
++    fn nested_alias_captures_cannot_export_decoded_banks_and_shadowing_stays_legal() {
++        use crate::engine::SubgraphDesc;
++        let mut inner_if = node("If", &["inner_condition"], "middle_alias");
++        inner_if.subgraphs.push(SubgraphDesc {
++            attr_name: "then_branch".into(),
++            input_names: vec![],
++            output_names: vec!["outer_value".into()],
++            nodes: vec![node("Identity", &["decoded"], "outer_value")],
++        });
++        let mut outer_if = node("If", &["condition"], "outer_alias");
++        outer_if.subgraphs.push(SubgraphDesc {
++            attr_name: "then_branch".into(),
++            input_names: vec![],
++            output_names: vec!["middle_alias".into()],
++            nodes: vec![inner_if],
++        });
++        let mut nodes = source(256);
++        nodes.push(outer_if);
++        assert!(nested_desc_captures_name(&nodes, "decoded"));
++        let outputs = std::collections::HashSet::from(["y".into(), "outer_alias".into()]);
++        let error = recognize_in_scope(&mut nodes, true, &outputs).unwrap_err();
++        assert!(error.contains("internal decoded values=false"), "{error}");
++        assert!(nodes.iter().all(|node| node.packed_weight.is_none()));
++        // A formal binding in the middle scope shadows the ancestor for all
++        // deeper bodies, even when their aliases use the same spelling.
++        nodes[2].subgraphs[0].input_names.push("decoded".into());
++        assert!(!nested_desc_captures_name(&nodes, "decoded"));
++        recognize_in_scope(&mut nodes, true, &outputs).unwrap();
+     }
+ }
+diff --git a/rust/src/ops/packed/mod.rs b/rust/src/ops/packed/mod.rs
+index 862aaa9..11cb1c4 100644
+--- a/rust/src/ops/packed/mod.rs
++++ b/rust/src/ops/packed/mod.rs
+@@ -21,7 +21,10 @@ mod iq_tables;
+ mod qmm;
+ 
+ pub(super) use fusion::execute;
+-pub(crate) use fusion::{FusedWeight, partition_regions, recognize};
++pub(crate) use fusion::{
++    FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
++    protected_grouped_regions, recognize,
++};
+ 
+ const UINT8: ort::ONNXTensorElementDataType =
+     ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+diff --git a/rust/src/partition.rs b/rust/src/partition.rs
+index 799b62b..d3957de 100644
+--- a/rust/src/partition.rs
++++ b/rust/src/partition.rs
+@@ -7,6 +7,65 @@ use onnx_runtime_ir::{Graph, NodeId, ValueId};
+ 
+ use crate::registry::CompilePartitionClass;
+ 
++/// A source region whose expanded intermediates may never cross an EP claim.
++/// The producer/consumer classifier owns this structural promise; partitioning
++/// does not know operator names or model identities.
++pub(crate) struct AtomicRegion {
++    pub nodes: Vec<NodeId>,
++    pub internal_values: Vec<ValueId>,
++    pub certifiable: bool,
++}
++
++/// Return complete regions that lost their atomic claim, including every
++/// overlapping region. Callers remove these nodes from support and repartition;
++/// deleting holes from an existing convex claim would itself be unsafe.
++pub(crate) fn broken_atomic_region_nodes(
++    graph: &Graph,
++    clusters: &[Vec<NodeId>],
++    regions: &[AtomicRegion],
++    enabled: bool,
++) -> HashSet<NodeId> {
++    if regions.is_empty() {
++        return HashSet::new();
++    }
++    let owners: HashMap<_, _> = clusters
++        .iter()
++        .enumerate()
++        .flat_map(|(owner, nodes)| nodes.iter().map(move |&node| (node, owner)))
++        .collect();
++    let mut declined = HashSet::new();
++    for region in regions {
++        let owner = region.nodes.first().and_then(|node| owners.get(node));
++        let complete = enabled
++            && region.certifiable
++            && owner.is_some()
++            && region.nodes.iter().all(|node| owners.get(node) == owner);
++        let internal = complete
++            && region.internal_values.iter().all(|value| {
++                !graph.outputs.contains(value)
++                    && graph
++                        .consumers(*value)
++                        .iter()
++                        .all(|node| owners.get(node) == owner)
++            });
++        if !internal {
++            declined.extend(region.nodes.iter().copied());
++        }
++    }
++    loop {
++        let before = declined.len();
++        for region in regions {
++            if region.nodes.iter().any(|node| declined.contains(node)) {
++                declined.extend(region.nodes.iter().copied());
++            }
++        }
++        if declined.len() == before {
++            break;
++        }
++    }
++    declined
++}
++
+ pub(crate) fn build_contiguous_clusters(
+     order: &[NodeId],
+     supported: &[bool],
+@@ -1274,3 +1333,120 @@ mod tests {
+         assert_eq!(boundaries[layers - 2], (layers - 2) * 4 + 3);
+     }
+ }
++
++#[cfg(test)]
++mod atomic_region_tests {
++    use super::*;
++    use onnx_runtime_ir::{DataType, Node, static_shape};
++
++    fn graph(parents: &[&[usize]]) -> (Graph, Vec<NodeId>, Vec<ValueId>) {
++        let mut graph = Graph::new();
++        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
++        graph.add_input(input);
++        let values: Vec<_> = (0..parents.len())
++            .map(|i| {
++                graph.create_named_value(format!("v{i}"), DataType::Float32, static_shape([1]))
++            })
++            .collect();
++        let nodes = parents
++            .iter()
++            .enumerate()
++            .map(|(i, parents)| {
++                let inputs = if parents.is_empty() {
++                    vec![Some(input)]
++                } else {
++                    parents.iter().map(|&p| Some(values[p])).collect()
++                };
++                graph.insert_node(Node::new(NodeId(0), "Compute", inputs, vec![values[i]]))
++            })
++            .collect();
++        (graph, nodes, values)
++    }
++    fn region(nodes: &[NodeId], values: &[ValueId]) -> AtomicRegion {
++        AtomicRegion {
++            nodes: nodes.to_vec(),
++            internal_values: values.to_vec(),
++            certifiable: true,
++        }
++    }
++
++    #[test]
++    fn final_atomic_guard_rejects_split_and_disabled_regions_without_hiding_standalone_nodes() {
++        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
++        let regions = [region(&nodes[..3], &values[..2])];
++        let complete = vec![nodes[..3].to_vec(), vec![nodes[3]]];
++        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
++        let expected = nodes[..3].iter().copied().collect::<HashSet<_>>();
++        let split = vec![nodes[..2].to_vec(), vec![nodes[2]], vec![nodes[3]]];
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &split, &regions, true),
++            expected
++        );
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &complete, &regions, false),
++            expected
++        );
++        assert!(broken_atomic_region_nodes(&graph, &complete, &[], false).is_empty());
++        let missing = vec![vec![nodes[0]], vec![nodes[3]]];
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &missing, &regions, true),
++            expected
++        );
++    }
++
++    #[test]
++    fn final_atomic_guard_closes_over_shared_decodes_and_external_uses() {
++        let (mut graph, nodes, values) = graph(&[&[], &[0], &[1], &[0], &[3], &[]]);
++        let regions = [
++            region(&[nodes[0], nodes[1], nodes[2]], &[values[0], values[1]]),
++            region(&[nodes[0], nodes[3], nodes[4]], &[values[0], values[3]]),
++        ];
++        let complete = vec![nodes[..5].to_vec(), vec![nodes[5]]];
++        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
++        let split = vec![
++            nodes[..3].to_vec(),
++            vec![nodes[3]],
++            vec![nodes[4]],
++            vec![nodes[5]],
++        ];
++        let expected = nodes[..5].iter().copied().collect::<HashSet<_>>();
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &split, &regions, true),
++            expected
++        );
++        graph.add_output(values[0]);
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &complete, &regions, true),
++            expected
++        );
++    }
++
++    #[test]
++    fn final_atomic_guard_declines_classifier_proved_capture_owners_together() {
++        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
++        // The facade with actual lexical/initializer metadata certifies scopes;
++        // the partitioner must not infer captures from a payload-free IR whose
++        // initializer map intentionally omits local backing owners.
++        let region = AtomicRegion {
++            nodes: nodes.clone(),
++            internal_values: values[..2].to_vec(),
++            certifiable: false,
++        };
++        let clusters = vec![nodes[..3].to_vec(), vec![nodes[3]]];
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &clusters, &[region], true),
++            nodes.into_iter().collect::<HashSet<_>>()
++        );
++    }
++
++    #[test]
++    fn final_atomic_guard_declines_uncertifiable_views() {
++        let (graph, nodes, values) = graph(&[&[], &[0], &[1]]);
++        let mut region = region(&nodes, &values[..2]);
++        region.certifiable = false;
++        assert_eq!(
++            broken_atomic_region_nodes(&graph, &[nodes.clone()], &[region], true),
++            nodes.into_iter().collect::<HashSet<_>>()
++        );
++    }
++}
+diff --git a/rust/src/plan_builder.rs b/rust/src/plan_builder.rs
+index 9098450..47c0fdd 100644
+--- a/rust/src/plan_builder.rs
++++ b/rust/src/plan_builder.rs
+@@ -559,7 +559,7 @@ fn build_graph(
+         .map(|value| snapshot.values[value].name.clone())
+         .collect();
+     crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
+-    crate::ops::packed::recognize(&mut nodes);
++    crate::ops::packed::recognize(&mut nodes, &graph_outputs)?;
+     Ok(nodes)
+ }
+ 

@@ -1,0 +1,184 @@
+--- a/rust/src/regional.rs
++++ b/rust/src/regional.rs
+@@ -54,6 +54,8 @@
+     arguments: Vec<TensorRef>,
+     fixed_initializers: Vec<TensorRef>,
+     outputs: Vec<String>,
++    /// Immutable count from the actual parameterized template, computed once.
++    packed_nodes: usize,
+ }
+ impl Schema {
+     /// Retain only explicitly certified fixed bindings, not a copy of Parent's
+@@ -327,17 +329,7 @@
+     pub(crate) fn captured_packed_nodes(&self) -> usize {
+         self.regions
+             .iter()
+-            .map(|region| {
+-                region
+-                    .state
+-                    .template
+-                    .plan
+-                    .borrow()
+-                    .nodes
+-                    .iter()
+-                    .filter(|node| node.packed_weight.is_some())
+-                    .count()
+-            })
++            .map(|region| region.schema.packed_nodes)
+             .sum()
+     }
+ 
+@@ -463,6 +455,10 @@
+                 .map(|o| o.name.clone())
+                 .collect();
+             if !outputs.is_empty() {
++                let packed_nodes = template
++                    .iter()
++                    .filter(|node| node.packed_weight.is_some())
++                    .count();
+                 let input_names = arguments.iter().map(|i| i.name.clone()).collect();
+                 let owner = Rc::new(Template {
+                     plan: RefCell::new(Plan::new(template)),
+@@ -480,6 +476,7 @@
+                         arguments,
+                         fixed_initializers,
+                         outputs,
++                        packed_nodes,
+                     },
+                     needs_preflight: nodes[start..end]
+                         .iter()
+@@ -715,7 +712,9 @@
+             let raw = parent.keep(arrays.get(index));
+             parent.seed(name.clone(), raw);
+         }
+-        crate::trace::tracer().record_region(partition, id, original.len(), cache, None);
++        crate::trace::tracer().record_region_success(partition, id, original.len(), cache, || {
++            self.schema.packed_nodes
++        });
+         Ok(true)
+     }
+ }
+--- a/rust/src/registry.rs
++++ b/rust/src/registry.rs
+@@ -307,7 +307,6 @@
+ 
+ /// The actual versioned lowering's semantic declaration; absent/custom entries
+ /// never inherit a provider-wide guarantee.
+-#[cfg(any(nxrt_resources, test))]
+ pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
+     let domain = if node.domain == "ai.onnx" {
+         ""
+--- a/rust/src/trace.rs
++++ b/rust/src/trace.rs
+@@ -550,25 +550,22 @@
+         cache: &str,
+         decline: Option<&str>,
+     ) {
+-        if !self.is_enabled() {
+-            return;
+-        }
+-        self.ctx.instant(
+-            if decline.is_some() {
+-                "mlx.region[eager]"
+-            } else {
+-                "mlx.region[general]"
+-            },
+-            "ep.region",
+-            Some(
+-                Args::new()
+-                    .with("partition_id", format!("{partition:x}"))
+-                    .with("region_id", region as u64)
+-                    .with("nodes", nodes as u64)
+-                    .with("cache", cache)
+-                    .with("decline", decline.unwrap_or("")),
+-            ),
+-        );
++        region_event(&self.ctx, partition, region, nodes, cache, decline, || None);
++    }
++
++    /// Load cold schema statistics only after the existing NoTrace gate.
++    #[inline]
++    pub(crate) fn record_region_success(
++        &self,
++        partition: usize,
++        region: usize,
++        nodes: usize,
++        cache: &str,
++        packed_nodes: impl FnOnce() -> usize,
++    ) {
++        region_event(&self.ctx, partition, region, nodes, cache, None, || {
++            Some(packed_nodes())
++        });
+     }
+ 
+     /// **Execution-path view** — record which path a Compute call fired (decode / prefill /
+@@ -1975,6 +1972,39 @@
+     }
+ }
+ 
++#[inline]
++fn region_event(
++    ctx: &TraceContext,
++    partition: usize,
++    region: usize,
++    nodes: usize,
++    cache: &str,
++    decline: Option<&str>,
++    packed_nodes: impl FnOnce() -> Option<usize>,
++) {
++    if !ctx.is_enabled() {
++        return;
++    }
++    let mut args = Args::new()
++        .with("partition_id", format!("{partition:x}"))
++        .with("region_id", region as u64)
++        .with("nodes", nodes as u64)
++        .with("cache", cache)
++        .with("decline", decline.unwrap_or(""));
++    if let Some(count) = packed_nodes() {
++        args = args.with("packed_nodes", count as u64);
++    }
++    ctx.instant(
++        if decline.is_some() {
++            "mlx.region[eager]"
++        } else {
++            "mlx.region[general]"
++        },
++        "ep.region",
++        Some(args),
++    );
++}
++
+ /// Only successful cold imports reach this event. Decimal text preserves source
+ /// identities beyond the exact integer range of JavaScript trace viewers.
+ #[cfg(any(nxrt_resources, test))]
+@@ -2035,6 +2065,29 @@
+ #[cfg(test)]
+ mod tests {
+     use super::{CacheState, ComputePath, Summary};
++
++    #[test]
++    fn regional_success_trace_reports_packed_members_without_notrace_work() {
++        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
++        super::region_event(&ctx, 7, 2, 9, "HIT", None, || Some(3));
++        super::region_event(&ctx, 7, 3, 4, "MISS", None, || Some(0));
++        let snapshot = events.events();
++        assert_eq!(snapshot[0].name, "mlx.region[general]");
++        assert_eq!(snapshot[0].cat, "ep.region");
++        assert_eq!(
++            snapshot[0].args.as_ref().unwrap()["packed_nodes"].as_u64(),
++            Some(3)
++        );
++        assert_eq!(snapshot[0].args.as_ref().unwrap()["cache"], "HIT");
++        assert_eq!(
++            snapshot[1].args.as_ref().unwrap()["packed_nodes"].as_u64(),
++            Some(0)
++        );
++        let disabled = onnx_runtime_tracer::TraceContext::noop();
++        super::region_event(&disabled, 7, 2, 9, "HIT", None, || {
++            panic!("NoTrace must not evaluate schema statistics")
++        });
++    }
+ 
+     #[test]
+     fn immutable_import_unsupported_records_repeated_exact_keys_and_reason() {

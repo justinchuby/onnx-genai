@@ -1,0 +1,416 @@
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -33,17 +33,32 @@
+ }
+ 
+ impl DeviceRouteProof {
+-    fn matches_extent(&self, shape: &[i32], experts: i32) -> bool {
++    /// TopK selects distinct source positions in each axis slice, even when values tie.
++    /// A value-preserving view cannot increase total occurrences of any expert. Therefore
++    /// the product of non-axis dimensions bounds routes per expert after flattening too.
++    fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
++        let rank = i64::try_from(shape.len()).ok()?;
+         let axis = if self.axis < 0 {
+-            self.axis + shape.len() as i64
++            self.axis.checked_add(rank)?
+         } else {
+             self.axis
+         };
+-        usize::try_from(axis)
+-            .ok()
+-            .and_then(|axis| shape.get(axis))
+-            .copied()
+-            == Some(experts)
++        let axis = usize::try_from(axis).ok()?;
++        if experts <= 0 || shape.get(axis).copied()? != experts {
++            return None;
++        }
++        let rows = shape
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| *i != axis)
++            .try_fold(1i32, |rows, (_, &dim)| {
++                (dim > 0)
++                    .then_some(dim)
++                    .and_then(|dim| rows.checked_mul(dim))
++            })?;
++        (1..=fused::SMALL_GROUP_ROWS)
++            .contains(&rows)
++            .then_some(rows)
+     }
+ }
+ 
+@@ -996,21 +1011,17 @@
+     } else {
+         None
+     };
+-    let device_route = if grouped
+-        && (1..=4).contains(&m)
+-        && pattern.k_contiguous(k, n, trans_b)
+-        && gpu::is_gpu(ctx)?
+-    {
++    let device_route = if grouped && pattern.k_contiguous(k, n, trans_b) && gpu::is_gpu(ctx)? {
+         if let Some(proof) = &pattern.device_routes {
+             let scores = ctx.resolve(&proof.scores)?;
+-            proof.matches_extent(&ctx.shape_of(scores), pattern.shape[0])
++            proof.decode_rows(&ctx.shape_of(scores), pattern.shape[0])
+         } else {
+-            false
++            None
+         }
+     } else {
+-        false
++        None
+     };
+-    let routing = if device_route {
++    let routing = if let Some(rows_per_expert_bound) = device_route {
+         let indices = ctx.resolve(&node.inputs[2])?;
+         let shape = ctx.shape_of(indices);
+         if !matches!(
+@@ -1028,7 +1039,11 @@
+             None,
+         )?;
+         if fused::device_decode_geometry(m, shape[1], n, true) {
+-            Some(Routing::proven_device(ctx.contiguous(indices)?, shape[1]))
++            Some(Routing::proven_device(
++                ctx.contiguous(indices)?,
++                shape[1],
++                rows_per_expert_bound,
++            ))
+         } else {
+             Some(routing(ctx, node, &xs, &[pattern.shape[0], k, n], bias)?)
+         }
+@@ -1224,9 +1239,9 @@
+             .collect();
+         let proof = device_route_proof(&reference("t"), &producers, nodes.len() + 1).unwrap();
+         assert_eq!(proof.scores.name, "scores");
+-        assert!(proof.matches_extent(&[1, 3], 3));
+-        assert!(!proof.matches_extent(&[1, 4], 3));
+-        assert!(!proof.matches_extent(&[], 3));
++        assert_eq!(proof.decode_rows(&[1, 3], 3), Some(1));
++        assert_eq!(proof.decode_rows(&[1, 4], 3), None);
++        assert_eq!(proof.decode_rows(&[], 3), None);
+         assert!(device_route_proof(&reference("values"), &producers, nodes.len() + 1).is_none());
+         assert!(device_route_proof(&reference("outside"), &producers, nodes.len() + 1).is_none());
+         assert!(device_route_proof(&reference("t"), &producers, 1).is_none());
+@@ -1245,18 +1260,77 @@
+             scores: reference("scores"),
+             axis: 1,
+         };
+-        assert!(positive.matches_extent(&[2, 3, 7], 3));
+-        assert!(!positive.matches_extent(&[2], 3));
++        assert_eq!(positive.decode_rows(&[2, 3, 2], 3), Some(4));
++        assert_eq!(positive.decode_rows(&[2], 3), None);
++        assert_eq!(positive.decode_rows(&[2, 3, 3], 3), None); // large R retains tiled routing
++        assert_eq!(positive.decode_rows(&[i32::MAX, 3, 2], 3), None); // product overflow
++        assert_eq!(positive.decode_rows(&[0, 3, 2], 3), None);
++        assert_eq!(positive.decode_rows(&[-1, 3, 2], 3), None);
++        let invalid_axis = DeviceRouteProof {
++            scores: reference("scores"),
++            axis: i64::MIN,
++        };
++        assert_eq!(invalid_axis.decode_rows(&[1, 3], 3), None);
+     }
+ 
+     #[test]
++    fn device_route_hidden_score_dependencies_keep_entire_claim_eager() {
++        // Scores are otherwise private to a potentially compilable prefix. A regional split
++        // must not hide them from the packed consumer's runtime expert-extent check.
++        let mut topk = node("TopK", &["scores"], "values");
++        topk.since_version = 1;
++        topk.ints.insert("k".into(), 8);
++        topk.outputs.push(OutRef {
++            name: "indices".into(),
++            external: false,
++            ctx_index: 0,
++            otype: INT64,
++        });
++        let mut nodes = vec![node("MatMul", &["router_x", "router_w"], "scores"), topk];
++        nodes.extend(source(256));
++        for node in &mut nodes {
++            node.compile_shape_safety = CompileShapeSafety::Shapeless;
++        }
++        recognize_with_policy(&mut nodes, true).unwrap();
++        let grouped = nodes.last().unwrap();
++        assert_eq!(
++            grouped
++                .packed_weight
++                .as_ref()
++                .unwrap()
++                .device_routes
++                .as_ref()
++                .unwrap()
++                .scores
++                .name,
++            "scores"
++        );
++        assert!(matches!(
++            grouped.compile_shape_safety,
++            CompileShapeSafety::EagerOnly { .. }
++        ));
++        let mut plan = crate::engine::Plan::new(nodes);
++        plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
++        plan.regional = crate::regional::Schedule::build(&plan.nodes);
++        assert!(
++            !plan.general.enabled,
++            "private runtime dependencies are not yet capture parameters"
++        );
++        assert!(
++            plan.regional.is_none(),
++            "private descriptors must block regional liveness splitting"
++        );
++    }
++
++    #[test]
+     fn device_decode_geometry_uses_rows_layout_and_checked_grid_not_slot_threshold() {
+         for slots in [1, 3, 8, 17] {
+             assert!(fused::device_decode_geometry(1, slots, 256, true));
+         }
+         assert!(fused::device_decode_geometry(4, 8, 256, true));
++        assert!(fused::device_decode_geometry(8, 1, 256, true));
++        assert!(fused::device_decode_geometry(24, 1, 256, true));
+         for (m, s, n, contiguous) in [
+-            (5, 8, 256, true),
+             (0, 8, 256, true),
+             (1, 0, 256, true),
+             (1, 8, 0, true),
+@@ -1267,8 +1341,7 @@
+         }
+     }
+ 
+-    #[test]
+-    fn device_routed_decode_matvec_matches_scalar_on_gpu() {
++    fn device_routed_topk_case(topk_rows: i32, flatten_down: bool, expect_device: bool) {
+         use crate::mlx::{Array, Stream, VectorArray};
+         let stream = Stream::new_default_gpu();
+         let mut plan = crate::engine::Plan::new(Vec::new());
+@@ -1279,7 +1352,16 @@
+             stream.as_raw(),
+             &crate::resources::OperationResources::UNMANAGED,
+         );
+-        let (experts, n, k, m, slots) = (17, 5, 64, 2, 8);
++        assert!(
++            gpu::is_gpu(&ctx).unwrap(),
++            "actual packed path fixture requires GPU execution"
++        );
++        let (experts, n, k, topk_slots) = (17, 5, 64, 8);
++        let (m, slots) = if flatten_down {
++            (topk_rows * topk_slots, 1)
++        } else {
++            (topk_rows, topk_slots)
++        };
+         let mut bytes = Vec::<u8>::new();
+         let mut decoded = Vec::<f32>::new();
+         for expert in 0..experts {
+@@ -1299,8 +1381,8 @@
+         }
+         let xdata: Vec<f32> = (0..m * k).map(|i| (i % 11) as f32 * 0.01 - 0.03).collect();
+         // Repeated experts and original slot order must survive without host grouping.
+-        let routes: Vec<i64> = (0..m)
+-            .flat_map(|_| (0..slots).map(|slot| i64::from(experts - 1 - slot)))
++        let routes: Vec<i64> = (0..topk_rows)
++            .flat_map(|_| (0..topk_slots).map(|slot| i64::from(experts - 1 - slot)))
+             .collect();
+         let x = ctx.keep(Array::from_data(
+             xdata.as_ptr().cast(),
+@@ -1317,12 +1399,12 @@
+             .int_arrays
+             .insert("shape".into(), vec![experts as i64, n as i64, k as i64]);
+         nodes[0].strings.insert("format".into(), "gguf:q4_0".into());
+-        let scores: Vec<f32> = (0..m)
++        let scores: Vec<f32> = (0..topk_rows)
+             .flat_map(|row| (0..experts).map(move |expert| (expert * (row + 1)) as f32))
+             .collect();
+         let scores = ctx.keep(Array::from_data(
+             scores.as_ptr().cast(),
+-            &[m, experts],
++            &[topk_rows, experts],
+             mlx::mlx_dtype__MLX_FLOAT32,
+         ));
+         for (name, array, otype) in [
+@@ -1347,7 +1429,7 @@
+         let mut topk = node("TopK", &["scores"], "top_values");
+         topk.since_version = 1;
+         topk.ints
+-            .extend([("axis".into(), -1), ("k".into(), i64::from(slots))]);
++            .extend([("axis".into(), -1), ("k".into(), i64::from(topk_slots))]);
+         topk.outputs.push(OutRef {
+             name: "top_indices".into(),
+             external: false,
+@@ -1355,7 +1437,25 @@
+             otype: INT64,
+         });
+         nodes.insert(0, topk);
+-        nodes.insert(1, node("Identity", &["top_indices"], "indices"));
++        if flatten_down {
++            let shape = [i64::from(m), i64::from(slots)];
++            let shape = ctx.from_host_i64(&shape, &[2]);
++            ctx.bind(
++                &OutRef {
++                    name: "route_shape".into(),
++                    external: false,
++                    ctx_index: 0,
++                    otype: INT64,
++                },
++                shape,
++            );
++            nodes.insert(
++                1,
++                node("Reshape", &["top_indices", "route_shape"], "indices"),
++            );
++        } else {
++            nodes.insert(1, node("Identity", &["top_indices"], "indices"));
++        }
+         recognize_with_policy(&mut nodes, true).unwrap();
+         let grouped = nodes.last().unwrap();
+         assert!(
+@@ -1369,8 +1469,22 @@
+         ctx.translate_nodes(&nodes[..2]).unwrap();
+         // A payload read of dynamic `indices` would fail in this mode. The product must
+         // remain lazy and use its live TopK axis proof rather than reading route values.
+-        ctx.set_general_trace();
++        if expect_device {
++            ctx.set_general_trace();
++        }
++        let _ = fused::take_test_kernel_kind();
+         assert!(execute(&mut ctx, grouped).unwrap());
++        let actual_path = fused::take_test_kernel_kind();
++        let expected_path = if expect_device {
++            KernelKind::Matvec
++        } else {
++            KernelKind::Tiled
++        };
++        assert_eq!(
++            actual_path,
++            Some(expected_path),
++            "actual packed GPU path: TopK rows={topk_rows}, flattened={flatten_down}, M={m}, S={slots}, N={n}, K={k}"
++        );
+         let y = ctx.resolve(&reference("y")).unwrap();
+         let mut arrays = VectorArray::new();
+         arrays.append(y);
+@@ -1397,6 +1511,23 @@
+     }
+ 
+     #[test]
++    fn device_routed_decode_matvec_matches_scalar_on_gpu() {
++        device_routed_topk_case(2, false, true);
++    }
++
++    #[test]
++    fn device_routed_flattened_down_uses_original_topk_rows_on_gpu() {
++        for rows in [1, 3, 4] {
++            device_routed_topk_case(rows, true, true);
++        }
++    }
++
++    #[test]
++    fn device_routed_large_original_topk_rows_preserve_tiled_fallback_on_gpu() {
++        device_routed_topk_case(5, true, false);
++    }
++
++    #[test]
+     fn packed_grouped_compile_certifies_encoded_and_zero_depth_banks() {
+         for depth in [0, 256] {
+             let mut nodes = source(depth);
+--- a/rust/src/ops/matmul/fused.rs
++++ b/rust/src/ops/matmul/fused.rs
+@@ -6,9 +6,11 @@
+ use crate::mlx::{Array, metal::Kernel};
+ use crate::sys::mlx;
+ 
++pub(crate) const SMALL_GROUP_ROWS: i32 = 4;
++
+ enum RoutingValues {
+     ValidatedHost(Vec<i64>),
+-    ProvenDevice,
++    ProvenDevice { rows_per_expert_bound: i32 },
+ }
+ 
+ pub(crate) struct Routing {
+@@ -18,7 +20,7 @@
+ }
+ 
+ pub(crate) fn device_decode_geometry(m: i32, slots: i32, n: i32, k_contiguous: bool) -> bool {
+-    (1..=4).contains(&m)
++    m > 0
+         && slots > 0
+         && n > 0
+         && k_contiguous
+@@ -29,17 +31,25 @@
+ }
+ 
+ impl Routing {
+-    /// Caller retains a structural in-range proof and checks its live axis extent before use.
+-    pub(crate) fn proven_device(indices: mlx::mlx_array, selections: i32) -> Self {
++    /// Caller retains local TopK provenance, verifies its live expert extent, and bounds
++    /// expert multiplicity by the product of the TopK input's non-selection dimensions.
++    pub(crate) fn proven_device(
++        indices: mlx::mlx_array,
++        selections: i32,
++        rows_per_expert_bound: i32,
++    ) -> Self {
+         Self {
+             indices,
+             selections,
+-            values: RoutingValues::ProvenDevice,
++            values: RoutingValues::ProvenDevice {
++                rows_per_expert_bound,
++            },
+         }
+     }
+ 
+     fn device_proven(&self) -> bool {
+-        matches!(self.values, RoutingValues::ProvenDevice)
++        matches!(self.values, RoutingValues::ProvenDevice { rows_per_expert_bound }
++            if (1..=SMALL_GROUP_ROWS).contains(&rows_per_expert_bound))
+     }
+ }
+ 
+@@ -122,11 +132,24 @@
+     })
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum KernelKind {
+     Matvec,
+     Tiled,
+ }
+ 
++// Production path marks are deliberately disabled without tracing. Tests observe the actual
++// successful dispatch choice directly, without changing tracing or process-global environment.
++#[cfg(test)]
++thread_local! {
++    static TEST_KERNEL_KIND: std::cell::Cell<Option<KernelKind>> = const { std::cell::Cell::new(None) };
++}
++
++#[cfg(test)]
++pub(crate) fn take_test_kernel_kind() -> Option<KernelKind> {
++    TEST_KERNEL_KIND.with(std::cell::Cell::take)
++}
++
+ pub(crate) struct Matmul<'a> {
+     /// x, w, xscale, wscale, xzero, wzero; unused parameters are scalar placeholders.
+     pub operands: [mlx::mlx_array; 6],
+@@ -168,9 +191,10 @@
+             ("GROUPED", i32::from(self.routing.is_some())),
+             ("K_CONTIGUOUS", i32::from(self.k_contiguous)),
+         ];
+-        let device_decode = self.routing.is_some_and(|r| r.device_proven()) && self.m <= 4;
+-        let vector =
+-            self.k_contiguous && (routes <= 4 || device_decode) && total.checked_mul(32).is_some();
++        let device_decode = self.routing.is_some_and(|r| r.device_proven());
++        let vector = self.k_contiguous
++            && (routes <= SMALL_GROUP_ROWS || device_decode)
++            && total.checked_mul(32).is_some();
+         let (grid, group, name, source, kind) = if vector {
+             let indices = self
+                 .routing
+@@ -236,6 +260,8 @@
+             group,
+         }
+         .run(ctx, &inputs)?;
++        #[cfg(test)]
++        TEST_KERNEL_KIND.with(|observed| observed.set(Some(kind)));
+         Ok(Some((y, kind)))
+     }
+ }

@@ -1,0 +1,804 @@
+--- a/rust/src/engine.rs
++++ b/rust/src/engine.rs
+@@ -214,6 +214,9 @@
+ /// fall-through to the enclosing scope (implicit inputs). Faithful port of the C++ `SubgraphDesc`.
+ #[derive(Clone)]
+ pub struct SubgraphDesc {
++    /// Local declarations, including unused/direct-return initializers. These
++    /// shadow enclosing names independently of which node operands mention them.
++    pub local_initializer_names: Vec<String>,
+     pub attr_name: String,
+     pub input_names: Vec<String>,
+     pub output_names: Vec<String>,
+@@ -249,6 +252,29 @@
+ }
+ 
+ impl NodeDesc {
++    /// Values actually consumed at runtime, including private fusion metadata.
++    /// Certified grouped packed kernels cannot fall back to decoded weights.
++    /// Other products retain ordinary inputs because their dense fallback is legal.
++    pub(crate) fn visit_runtime_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
++        for (index, input) in self.inputs.iter().enumerate() {
++            if self.packed_weight.is_some() && self.op_type == "GroupedMatMul" && index == 1 {
++                continue;
++            }
++            if input.source != Src::Absent {
++                visit(input);
++            }
++        }
++        if let Some(pattern) = &self.packed_weight {
++            pattern.visit_dependencies(visit);
++        }
++        if let Some(pattern) = &self.qdq {
++            pattern.visit_dependencies(visit);
++        }
++        if let Some(pattern) = &self.lut4 {
++            pattern.visit_dependencies(visit);
++        }
++    }
++
+     pub fn new(
+         op_type: String,
+         domain: String,
+@@ -3830,6 +3856,7 @@
+         let mut plan = Plan::new(vec![]);
+         let mut ctx = empty_context(&mut plan);
+         let mut body = SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec![],
+             output_names: vec![],
+@@ -4039,6 +4066,7 @@
+             otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+         });
+         let body = SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec!["weight".into()],
+             output_names: vec!["rounded".into()],
+--- a/rust/src/ops/elementary_contrib.rs
++++ b/rust/src/ops/elementary_contrib.rs
+@@ -405,6 +405,7 @@
+             let mut parent = node.clone();
+             parent.compile_shape_safety = CompileShapeSafety::Shapeless;
+             parent.subgraphs.push(crate::engine::SubgraphDesc {
++                local_initializer_names: Vec::new(),
+                 attr_name: "body".into(),
+                 input_names: vec![],
+                 output_names: vec![],
+--- a/rust/src/ops/lut4.rs
++++ b/rust/src/ops/lut4.rs
+@@ -33,6 +33,13 @@
+     transpose: bool,
+     rounding: i64,
+     output_type: ort::ONNXTensorElementDataType,
++}
++
++impl LookupMatMul {
++    pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
++        visit(&self.packed);
++        visit(&self.scales);
++    }
+ }
+ 
+ fn constant_metadata(input: &TensorRef, require_payload: bool) -> Option<&InitData> {
+--- a/rust/src/ops/matmul.rs
++++ b/rust/src/ops/matmul.rs
+@@ -935,6 +935,7 @@
+         for op in ["If", "Loop", "Scan"] {
+             parent.op_type = op.into();
+             parent.subgraphs = vec![SubgraphDesc {
++                local_initializer_names: Vec::new(),
+                 attr_name: "body".into(),
+                 input_names: vec![],
+                 output_names: vec![],
+@@ -1242,6 +1243,7 @@
+         parent.op_type = "If".into();
+         parent.compile_shape_safety = CompileShapeSafety::Shapeless;
+         parent.subgraphs.push(SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec![],
+--- a/rust/src/ops/nonzero.rs
++++ b/rust/src/ops/nonzero.rs
+@@ -204,6 +204,7 @@
+             &[attention, node.clone()]
+         ));
+         node.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec![],
+             output_names: vec![],
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -690,6 +690,20 @@
+ }
+ 
+ impl FusedWeight {
++    pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
++        self.decode.visit_runtime_dependencies(visit);
++        if let Some(proof) = &self.device_routes {
++            visit(&proof.scores);
++        }
++    }
++
++    /// The recognized decode root and original logical weight are lazy barriers,
++    /// not capture outputs. Their views must never force a whole bank expansion.
++    pub(crate) fn deferred_weight<'a>(&'a self, node: &'a NodeDesc) -> (&'a str, &'a str) {
++        let index = usize::from(node.op_type != "Gather");
++        (&self.decode.outputs[0].name, &node.inputs[index].name)
++    }
++
+     pub(crate) fn shape(&self) -> &[i32] {
+         &self.shape
+     }
+@@ -1278,7 +1292,7 @@
+     }
+ 
+     #[test]
+-    fn device_route_hidden_score_dependencies_keep_entire_claim_eager() {
++    fn device_route_hidden_score_dependencies_allow_safe_regional_capture() {
+         // Scores are otherwise private to a potentially compilable prefix. A regional split
+         // must not hide them from the packed consumer's runtime expert-extent check.
+         let mut topk = node("TopK", &["scores"], "values");
+@@ -1321,9 +1335,53 @@
+             "private runtime dependencies are not yet capture parameters"
+         );
+         assert!(
+-            plan.regional.is_none(),
+-            "private descriptors must block regional liveness splitting"
++            plan.regional.is_some(),
++            "private score dependencies are explicit region live-outs"
+         );
++        let outputs = plan.regional.as_ref().unwrap().captured_outputs();
++        assert!(outputs.contains(&"scores"));
++        assert!(!outputs.contains(&"decoded"));
++        let mut dependencies = Vec::new();
++        plan.nodes
++            .last()
++            .unwrap()
++            .visit_runtime_dependencies(&mut |input| dependencies.push(input.name.as_str()));
++        assert!(dependencies.contains(&"scores") && dependencies.contains(&"packed"));
++        assert!(!dependencies.contains(&"decoded"));
++    }
++
++    #[test]
++    fn regional_packed_views_remain_lazy_but_nonstrict_fallback_retains_logical_weight() {
++        let mut nodes = source(256);
++        let mut view = node("Transpose", &["decoded"], "view");
++        view.int_arrays.insert("perm".into(), vec![0, 2, 1]);
++        nodes.insert(1, view);
++        nodes.last_mut().unwrap().inputs[1] = reference("view");
++        nodes.last_mut().unwrap().ints.insert("transB".into(), 0);
++        nodes.insert(0, node("Identity", &["input"], "x"));
++        nodes.push(node("Identity", &["y"], "result"));
++        nodes.last_mut().unwrap().outputs[0].external = true;
++        for node in &mut nodes {
++            node.compile_shape_safety = CompileShapeSafety::Shapeless;
++        }
++        recognize_with_policy(&mut nodes, true).unwrap();
++        let schedule = crate::regional::Schedule::build(&nodes).unwrap();
++        let outputs = schedule.captured_outputs();
++        assert!(outputs.contains(&"x") && outputs.contains(&"result"));
++        assert!(!outputs.contains(&"decoded") && !outputs.contains(&"view"));
++        let mut product = nodes
++            .iter()
++            .find(|node| node.op_type == "GroupedMatMul")
++            .unwrap()
++            .clone();
++        let mut strict = Vec::new();
++        product.visit_runtime_dependencies(&mut |input| strict.push(input.name.clone()));
++        assert!(!strict.iter().any(|name| name == "view"));
++        product.op_type = "MatMul".into();
++        let mut fallback = Vec::new();
++        product.visit_runtime_dependencies(&mut |input| fallback.push(input.name.clone()));
++        assert!(fallback.iter().any(|name| name == "view"));
++        assert!(fallback.iter().any(|name| name == "packed"));
+     }
+ 
+     #[test]
+@@ -1345,7 +1403,12 @@
+         }
+     }
+ 
+-    fn device_routed_topk_case(topk_rows: i32, flatten_down: bool, expect_device: bool) {
++    fn device_routed_topk_case(
++        topk_rows: i32,
++        flatten_down: bool,
++        expect_device: bool,
++        regional: bool,
++    ) {
+         use crate::mlx::{Array, Stream, VectorArray};
+         let stream = Stream::new_default_gpu();
+         let mut plan = crate::engine::Plan::new(Vec::new());
+@@ -1412,7 +1475,11 @@
+             mlx::mlx_dtype__MLX_FLOAT32,
+         ));
+         for (name, array, otype) in [
+-            ("scores", scores, FLOAT),
++            (
++                if regional { "source_scores" } else { "scores" },
++                scores,
++                FLOAT,
++            ),
+             ("x", x, FLOAT),
+             (
+                 "packed",
+@@ -1453,15 +1520,42 @@
+                 },
+                 shape,
+             );
+-            nodes.insert(
+-                1,
+-                node("Reshape", &["top_indices", "route_shape"], "indices"),
+-            );
++            let mut view = node("Reshape", &["top_indices", "route_shape"], "indices");
++            // This shape was constructed from this fixture's concrete geometry,
++            // independently of scores/routes; it is not data-dependent payload.
++            view.inputs[1].shape_const = true;
++            nodes.insert(1, view);
+         } else {
+             nodes.insert(1, node("Identity", &["top_indices"], "indices"));
+         }
++        if regional {
++            // An unused decoded view may share a capture span with a live
++            // activation. Prove compiled argument pruning does not evaluate it.
++            let decode_index = nodes
++                .iter()
++                .position(|node| node.op_type == "DequantizePacked")
++                .unwrap();
++            let mut dead_view = node("Transpose", &["decoded"], "unused_bank_view");
++            dead_view.int_arrays.insert("perm".into(), vec![0, 2, 1]);
++            nodes.insert(decode_index + 1, dead_view);
++            nodes.insert(decode_index + 2, node("Identity", &["x"], "activation"));
++            nodes
++                .iter_mut()
++                .find(|node| node.op_type == "GroupedMatMul")
++                .unwrap()
++                .inputs[0] = reference("activation");
++            nodes.insert(0, node("Identity", &["source_scores"], "scores"));
++            nodes.push(node("Identity", &["y"], "result"));
++            nodes.last_mut().unwrap().outputs[0].external = true;
++            for node in &mut nodes {
++                node.compile_shape_safety = CompileShapeSafety::Shapeless;
++            }
++        }
+         recognize_with_policy(&mut nodes, true).unwrap();
+-        let grouped = nodes.last().unwrap();
++        let grouped = nodes
++            .iter()
++            .find(|node| node.op_type == "GroupedMatMul")
++            .unwrap();
+         assert!(
+             grouped
+                 .packed_weight
+@@ -1470,14 +1564,33 @@
+                 .device_routes
+                 .is_some()
+         );
+-        ctx.translate_nodes(&nodes[..2]).unwrap();
+         // A payload read of dynamic `indices` would fail in this mode. The product must
+         // remain lazy and use its live TopK axis proof rather than reading route values.
+-        if expect_device {
++        if expect_device && regional {
+             ctx.set_general_trace();
+         }
+         let _ = fused::take_test_kernel_kind();
+-        assert!(execute(&mut ctx, grouped).unwrap());
++        if regional {
++            let mut schedule = crate::regional::Schedule::build(&nodes).unwrap();
++            let outputs = schedule.captured_outputs();
++            assert!(outputs.contains(&"scores") && outputs.contains(&"result"));
++            assert!(!outputs.contains(&"decoded"));
++            schedule.execute(&mut ctx, &nodes).unwrap();
++            let traces = schedule.trace_counts();
++            assert!(traces.iter().all(|&count| count > 0));
++            schedule.execute(&mut ctx, &nodes).unwrap();
++            assert_eq!(
++                schedule.trace_counts(),
++                traces,
++                "second run reuses captured regions"
++            );
++        } else {
++            ctx.translate_nodes(&nodes[..2]).unwrap();
++            if expect_device {
++                ctx.set_general_trace();
++            }
++            assert!(execute(&mut ctx, grouped).unwrap());
++        }
+         let actual_path = fused::take_test_kernel_kind();
+         let expected_path = if expect_device {
+             KernelKind::Matvec
+@@ -1489,10 +1602,26 @@
+             Some(expected_path),
+             "actual packed GPU path: TopK rows={topk_rows}, flattened={flatten_down}, M={m}, S={slots}, N={n}, K={k}"
+         );
+-        let y = ctx.resolve(&reference("y")).unwrap();
++        let y = ctx
++            .resolve(&reference(if regional { "result" } else { "y" }))
++            .unwrap();
+         let mut arrays = VectorArray::new();
+         arrays.append(y);
+         crate::mlx::eval(&arrays).unwrap();
++        #[cfg(nxrt_resources)]
++        if regional {
++            let decoded = ctx.env_get("decoded").unwrap();
++            let mut error = [0; 256];
++            let status = unsafe {
++                ort::nxrt_mlx_validate_retained_array(decoded.ctx, error.as_mut_ptr(), error.len())
++            };
++            let message = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
++            assert_ne!(status, 0);
++            assert!(
++                message.contains("completed synchronous evaluation"),
++                "unused bank must remain unevaluated, not merely fail the later funding check: {message}"
++            );
++        }
+         let actual = unsafe {
+             std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), (m * slots * n) as usize)
+         };
+@@ -1515,20 +1644,27 @@
+     }
+ 
+     #[test]
++    fn regional_packed_private_scores_and_fallback_match_scalar_on_gpu() {
++        device_routed_topk_case(2, false, true, true);
++        device_routed_topk_case(3, true, true, true);
++        device_routed_topk_case(5, true, false, true);
++    }
++
++    #[test]
+     fn device_routed_decode_matvec_matches_scalar_on_gpu() {
+-        device_routed_topk_case(2, false, true);
++        device_routed_topk_case(2, false, true, false);
+     }
+ 
+     #[test]
+     fn device_routed_flattened_down_uses_original_topk_rows_on_gpu() {
+         for rows in [1, 3, 4] {
+-            device_routed_topk_case(rows, true, true);
++            device_routed_topk_case(rows, true, true, false);
+         }
+     }
+ 
+     #[test]
+     fn device_routed_large_original_topk_rows_preserve_tiled_fallback_on_gpu() {
+-        device_routed_topk_case(5, true, false);
++        device_routed_topk_case(5, true, false, false);
+     }
+ 
+     #[test]
+@@ -1767,6 +1903,7 @@
+         use crate::engine::SubgraphDesc;
+         let mut inner_if = node("If", &["inner_condition"], "middle_alias");
+         inner_if.subgraphs.push(SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec!["outer_value".into()],
+@@ -1774,6 +1911,7 @@
+         });
+         let mut outer_if = node("If", &["condition"], "outer_alias");
+         outer_if.subgraphs.push(SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec!["middle_alias".into()],
+--- a/rust/src/ops/qdq.rs
++++ b/rust/src/ops/qdq.rs
+@@ -22,6 +22,18 @@
+     w: NodeDesc,
+     weight_cast: Option<mlx::mlx_dtype>,
+     weight_transposed: bool,
++}
++
++impl QuantizedMatMul {
++    pub(crate) fn visit_dependencies<'a>(
++        &'a self,
++        visit: &mut dyn FnMut(&'a crate::engine::TensorRef),
++    ) {
++        self.w.visit_runtime_dependencies(visit);
++        if let Some(x) = &self.x {
++            x.visit_runtime_dependencies(visit);
++        }
++    }
+ }
+ 
+ fn dq_signature(
+@@ -1214,7 +1226,7 @@
+     }
+ 
+     #[test]
+-    fn regional_schedule_declines_private_descriptors_inside_nested_bodies() {
++    fn regional_schedule_retains_private_dependencies_inside_nested_bodies() {
+         let mut unique = NodeDesc::new(
+             "Unique".into(),
+             String::new(),
+@@ -1264,20 +1276,40 @@
+             ..output("Y")
+         }];
+         branch.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+-            output_names: vec!["M".into()],
++            output_names: vec!["Z".into()],
+             nodes: vec![hidden],
+         });
+         let mut nodes = vec![unique, math, branch];
++        let schedule = crate::regional::Schedule::build(&nodes).unwrap();
++        assert_eq!(
++            schedule.captured_outputs(),
++            ["M"],
++            "body-private DQ operands retain a prefix value without an explicit node input or body return"
++        );
++        nodes[2].subgraphs[0].input_names.push("M".into());
+         assert!(
+             crate::regional::Schedule::build(&nodes).is_none(),
+-            "nested hidden operands have no canonical liveness visitor; preserve old eager behavior"
++            "a body-local formal shadows the private dependency's outer spelling"
++        );
++        nodes[2].subgraphs[0].input_names.clear();
++        nodes[2].subgraphs[0].nodes[0]
++            .qdq
++            .as_mut()
++            .unwrap()
++            .w
++            .inputs[0]
++            .source = Src::Initializer;
++        assert!(
++            crate::regional::Schedule::build(&nodes).is_none(),
++            "private initializer refs never capture a same-named outer intermediate"
+         );
+         nodes[2].subgraphs[0].nodes[0].qdq = None;
+         assert!(
+-            crate::regional::Schedule::build(&nodes).is_some(),
+-            "without opaque descriptors the explicit lexical output is a complete dependency"
++            crate::regional::Schedule::build(&nodes).is_none(),
++            "removing the private reference leaves no live prefix output"
+         );
+     }
+ 
+--- a/rust/src/ops/quant.rs
++++ b/rust/src/ops/quant.rs
+@@ -4321,6 +4321,7 @@
+             CompileShapeSafety::Shapeless,
+         );
+         parent.subgraphs.push(SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec![],
+--- a/rust/src/ops/unique.rs
++++ b/rust/src/ops/unique.rs
+@@ -488,6 +488,7 @@
+         ));
+         let mut parent = NodeDesc::new("If".into(), "".into(), 13, CompileShapeSafety::Shapeless);
+         parent.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec![],
+--- a/rust/src/plan_builder.rs
++++ b/rust/src/plan_builder.rs
+@@ -518,7 +518,14 @@
+                 false,
+                 immutable_sources,
+             )?;
++            let mut local_initializer_names = child
++                .initializers
++                .keys()
++                .map(|value| child.values[value].name.clone())
++                .collect::<Vec<_>>();
++            local_initializer_names.sort();
+             node.subgraphs.push(SubgraphDesc {
++                local_initializer_names,
+                 attr_name: attr_name.clone(),
+                 input_names: child
+                     .graph_input_slots
+@@ -1201,6 +1208,7 @@
+         for parent in ["If", "Loop", "Scan"] {
+             let mut inner = test_node(parent, &[], "inner_output");
+             inner.subgraphs.push(SubgraphDesc {
++                local_initializer_names: Vec::new(),
+                 attr_name: "body".into(),
+                 input_names: vec![],
+                 output_names: vec!["tiled".into()],
+@@ -1208,6 +1216,7 @@
+             });
+             let mut outer = test_node("If", &["condition"], "outer_output");
+             outer.subgraphs.push(SubgraphDesc {
++                local_initializer_names: Vec::new(),
+                 attr_name: "then_branch".into(),
+                 input_names: vec![],
+                 output_names: vec!["inner_output".into()],
+@@ -1648,6 +1657,7 @@
+         );
+         let mut parent = node("If", vec![outer], vec![output("parent_out")]);
+         parent.subgraphs.push(SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".to_string(),
+             input_names: vec!["formal".to_string()],
+             output_names: vec!["nested_out".to_string()],
+--- a/rust/src/regional.rs
++++ b/rust/src/regional.rs
+@@ -3,7 +3,7 @@
+ //! Parent TranslationContext stays alive. Trace callbacks can touch only an
+ //! independently owned template, never the parent's Plan, cache or env.
+ use std::cell::{Cell, RefCell};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::ffi::c_void;
+ use std::ops::Range;
+ use std::panic::AssertUnwindSafe;
+@@ -190,14 +190,6 @@
+ fn opaque_inputs(node: &NodeDesc) -> bool {
+     node.qdq.is_some() || node.lut4.is_some() || node.packed_weight.is_some()
+ }
+-fn opaque_tree(node: &NodeDesc) -> bool {
+-    opaque_inputs(node)
+-        || node
+-            .subgraphs
+-            .iter()
+-            .any(|body| body.nodes.iter().any(opaque_tree))
+-}
+-
+ // Inspect borrowed structure BEFORE cloning. Constant tensor attributes own
+ // Vec payloads, and nested bodies can contain arbitrarily large literals.
+ // They remain eager boundaries; genuine InitData owners use Arc instead.
+@@ -214,33 +206,89 @@
+ }
+ fn uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+     for node in nodes {
+-        names.extend(
+-            node.inputs
+-                .iter()
+-                .filter(|i| i.source != Src::Absent)
+-                .map(|i| i.name.clone()),
+-        );
++        node.visit_runtime_dependencies(&mut |input| {
++            names.insert(input.name.clone());
++        });
+         for body in &node.subgraphs {
+-            // An empty branch/body may return a lexical capture directly,
+-            // without any node input referencing that outer value.
+-            names.extend(body.output_names.iter().cloned());
+-            uses(&body.nodes, names);
++            // Only lexical captures escape a body scope. Local formals,
++            // produced values and initializers can shadow outer names, even
++            // inside private descriptors or a deeper nested body.
++            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
++            uses(&body.nodes, &mut captures);
++            for name in body.input_names.iter().chain(&body.local_initializer_names) {
++                captures.remove(name);
++            }
++            for inner in &body.nodes {
++                for output in &inner.outputs {
++                    captures.remove(&output.name);
++                }
++                inner.visit_runtime_dependencies(&mut |input| {
++                    if input.source == Src::Initializer {
++                        captures.remove(&input.name);
++                    }
++                });
++            }
++            names.extend(captures);
+         }
+     }
+ }
+ 
+ impl Schedule {
++    #[cfg(test)]
++    pub(crate) fn captured_outputs(&self) -> Vec<&str> {
++        self.regions
++            .iter()
++            .flat_map(|region| region.schema.outputs.iter().map(String::as_str))
++            .collect()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn trace_counts(&self) -> Vec<u64> {
++        self.regions
++            .iter()
++            .map(|region| region.state.template.traces.get())
++            .collect()
++    }
++
+     pub(crate) fn build(nodes: &[NodeDesc]) -> Option<Self> {
+-        // Private composite descriptors contain additional operand references.
+-        // Until those expose a canonical visitor, keep such plans on their
+-        // existing path rather than invent incomplete live-in/liveness facts.
+-        if nodes.iter().any(opaque_tree) {
+-            return None;
++        // Leave recognized decoded roots and their views lazy in the parent.
++        // A compiled region output would evaluate a complete decoded bank even
++        // though the strict grouped consumer only needs its encoded source.
++        let producers: HashMap<_, _> = nodes
++            .iter()
++            .enumerate()
++            .flat_map(|(index, node)| {
++                node.outputs
++                    .iter()
++                    .map(move |out| (out.name.as_str(), index))
++            })
++            .collect();
++        let mut deferred = HashSet::new();
++        for node in nodes {
++            if let Some(pattern) = &node.packed_weight {
++                let (root, mut value) = pattern.deferred_weight(node);
++                let mut remaining = nodes.len() + 1;
++                loop {
++                    if remaining == 0 {
++                        return None;
++                    }
++                    remaining -= 1;
++                    let &index = producers.get(value)?;
++                    deferred.insert(index);
++                    if value == root {
++                        break;
++                    }
++                    // Recognition certifies a data-view chain: the first input
++                    // carries the weight; shape/axes operands remain normal refs.
++                    value = &nodes[index].inputs.first()?.name;
++                }
++            }
+         }
+         let safe: Vec<_> = nodes
+             .iter()
+-            .map(|node| {
+-                if !structurally_eligible(node) {
++            .enumerate()
++            .map(|(index, node)| {
++                if deferred.contains(&index) || !structurally_eligible(node) {
+                     return false;
+                 }
+                 let (template, _, _) = parameterized(std::slice::from_ref(node));
+@@ -691,6 +739,7 @@
+             &[("Z", true)],
+         );
+         branch.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec!["M".into()],
+@@ -702,6 +751,97 @@
+             schedule.regions[0].schema.outputs,
+             ["M", "Y"],
+             "an implicit lexical return is a live use even when the branch has no nodes"
++        );
++    }
++
++    #[test]
++    fn regional_nested_lexical_captures_respect_each_scope_shadowing() {
++        let mut nodes = mixed();
++        let mut outer = node("If", vec![], &[("Z", true)]);
++        let mut inner = node("If", vec![], &[("local_return", false)]);
++        inner.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
++            attr_name: "then_branch".into(),
++            input_names: vec![],
++            output_names: vec!["M".into()],
++            nodes: vec![],
++        });
++        outer.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
++            attr_name: "then_branch".into(),
++            input_names: vec![],
++            output_names: vec!["local_return".into()],
++            nodes: vec![inner],
++        });
++        nodes.push(outer);
++        assert!(
++            Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
++        );
++        nodes.last_mut().unwrap().subgraphs[0]
++            .input_names
++            .push("M".into());
++        assert!(
++            !Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
++        );
++        let body = &mut nodes.last_mut().unwrap().subgraphs[0];
++        body.input_names.clear();
++        body.nodes.insert(
++            0,
++            node(
++                "Identity",
++                vec![input("local_input", Src::CtxInput, 0)],
++                &[("M", false)],
++            ),
++        );
++        assert!(
++            !Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
++        );
++        let body = &mut nodes.last_mut().unwrap().subgraphs[0];
++        body.nodes.remove(0);
++        body.local_initializer_names.push("M".into());
++        assert!(
++            !Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
++        );
++    }
++
++    #[test]
++    fn regional_direct_initializer_return_does_not_capture_same_named_outer_value() {
++        let mut nodes = mixed();
++        let mut branch = node("If", vec![], &[("Z", true)]);
++        branch.subgraphs.push(crate::engine::SubgraphDesc {
++            attr_name: "then_branch".into(),
++            input_names: vec![],
++            local_initializer_names: vec!["M".into()],
++            output_names: vec!["M".into()],
++            nodes: vec![],
++        });
++        nodes.push(branch);
++        assert!(
++            !Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
++        );
++        nodes.last_mut().unwrap().subgraphs[0]
++            .local_initializer_names
++            .clear();
++        assert!(
++            Schedule::build(&nodes)
++                .unwrap()
++                .captured_outputs()
++                .contains(&"M")
+         );
+     }
+ 
+@@ -1068,6 +1208,7 @@
+         );
+         let mut nested = nodes[1].clone();
+         nested.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec![],
+             output_names: vec![],
+--- a/rust/src/runtime.rs
++++ b/rust/src/runtime.rs
+@@ -616,6 +616,7 @@
+         }
+         let mut outer = semantic_node("If");
+         outer.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "then_branch".into(),
+             input_names: vec![],
+             output_names: vec![],
+@@ -626,6 +627,7 @@
+         assert!(cause.contains("Bernoulli"));
+         let mut pure_outer = semantic_node("Scan");
+         pure_outer.subgraphs.push(crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec![],
+             output_names: vec![],
+@@ -657,6 +659,7 @@
+     fn semantic_if_and_loop_audit_all_nested_bodies() {
+         use crate::registry::SemanticState;
+         let branch = |name: &str, op: &str| crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: name.into(),
+             input_names: vec![],
+             output_names: vec!["result".into()],
+@@ -675,6 +678,7 @@
+         assert!(cause.contains("RandomNormalLike"));
+         let mut loop_node = semantic_node("Loop");
+         loop_node.subgraphs = vec![crate::engine::SubgraphDesc {
++            local_initializer_names: Vec::new(),
+             attr_name: "body".into(),
+             input_names: vec!["iteration".into(), "condition".into(), "state".into()],
+             output_names: vec!["condition".into(), "next_state".into()],

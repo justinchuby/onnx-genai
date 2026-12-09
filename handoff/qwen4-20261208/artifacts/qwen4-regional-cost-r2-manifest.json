@@ -1,0 +1,12 @@
+{
+  "image": "/private/tmp/nxrt-qwen4-regional-cost-r2-frozen/libonnxruntime_mlx_ep.dylib",
+  "sha256": "d712bb766d369d31d04c2c43a33e2bf23aca82170b9552ef34cbfbd74ef139d1",
+  "diagnostic_environment": "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES",
+  "valid_range": [
+    1,
+    4096
+  ],
+  "default": 1,
+  "validation_log": "/private/tmp/qwen4-regional-cost-validate.log",
+  "delta": "/private/tmp/qwen4-regional-cost-r2.patch"
+}

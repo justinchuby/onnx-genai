@@ -1,0 +1,21 @@
+{
+  "scope": "isolated R6-based numerical/kernel candidate, not the latest opaque/regional full-model plugin",
+  "upstream_base": "268df04cb09084aa458b0a8bb177e9485302f458",
+  "r6_patch_sha256": "be445d9e7e69d6076155c4b238e6aa8fb1f19ea52633f03dcb844973cbe450e9",
+  "production_patch_sha256": "784eb8f16566d1522ec9b49ba510c41fe9445d47bc86925b46f13dc27b5ed102",
+  "plugin_sha256": "c50955fd2403d2adf093854ce94686bfb0cf7ea966a626fcbdc11ae0984ff050",
+  "source_sha256": {
+    "rust/src/ops/packed/fusion.rs": "07abc050290391fe4f7a93e6d7b0ad6960ae1f3b6bee450d1f7edecdaed6af64",
+    "rust/src/ops/packed/mod.rs": "f665c5ffe013802603944569c8437382cb6c9a5bb6c975c2ab875baff553e556",
+    "rust/src/ops/qdq.rs": "3cf81ad5713682c828d15ba5206fe6abd2c1ff6966975f04353940e9c2ebe6ee",
+    "rust/src/ops/matmul/fused.rs": "a7a9571f50917aff25b771789100ffbc1f8bddd728a97f6f6b1b4fcc7c21223d",
+    "rust/src/ops/matmul/weight_matvec.metal": "55f4d4b4b3f3117fa47667b0d7bc575cc44ad5fbf2fb051374fce7d7ae4ab383",
+    "rust/src/ops/matmul/weight_matvec_q4k.metal": "ad67a7a2c1cae77ea083e941e9487b1f725d7aa58c58e6b5d6b52c397c57e4d5",
+    "rust/src/ops/packed/q4k_block_tests.rs": "bce8ffea0b0d91c2baffb3d1f87ea967310ff0b0c33cacb36edf773fd5358c18"
+  },
+  "validation_log": "/private/tmp/qwen4-q4k-hoist-production-ready.log",
+  "validation": "4 selected tests passed, strict library clippy passed, release build passed",
+  "review": "independent GPU and Cast agents report no blockers",
+  "micro_log": "/private/tmp/qwen4-q4k-hoist-block-test.log",
+  "micro_summary": "/private/tmp/qwen4-q4k-hoist-block-summary.json"
+}

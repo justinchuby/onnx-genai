@@ -1,0 +1,825 @@
+--- a/rust/src/engine.rs
++++ b/rust/src/engine.rs
+@@ -272,6 +272,29 @@
+         }
+         if let Some(pattern) = &self.lut4 {
+             pattern.visit_dependencies(visit);
++        }
++    }
++
++    /// The mutable counterpart is used only while constructing an independent
++    /// capture template: every external physical ref is parameterized together.
++    pub(crate) fn visit_runtime_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
++        let strict_packed = self.packed_weight.is_some() && self.op_type == "GroupedMatMul";
++        for (index, input) in self.inputs.iter_mut().enumerate() {
++            if strict_packed && index == 1 {
++                continue;
++            }
++            if input.source != Src::Absent {
++                visit(input);
++            }
++        }
++        if let Some(pattern) = &mut self.packed_weight {
++            pattern.visit_dependencies_mut(visit);
++        }
++        if let Some(pattern) = &mut self.qdq {
++            pattern.visit_dependencies_mut(visit);
++        }
++        if let Some(pattern) = &mut self.lut4 {
++            pattern.visit_dependencies_mut(visit);
+         }
+     }
+ 
+@@ -979,6 +1002,13 @@
+     pub shape: Vec<i64>,
+     pub count: usize,
+     pub dtype: ort::ONNXTensorElementDataType,
++}
++
++/// A trace can legitimately require eager Host data for one concrete shape.
++/// This is separate from native compilation/device failures.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum CaptureDeferral {
++    HostData,
+ }
+ 
+ /// Per-Compute execution context: builds the MLX graph for one forward pass, evals once, copies out.
+@@ -1044,6 +1074,7 @@
+     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
+     /// trace cleanly so the caller falls back to the eager translator instead of eval-ing a tracer.
+     in_general_trace: bool,
++    capture_deferral: Option<CaptureDeferral>,
+     /// Shared-buffer KV `present` outputs discovered during a COMPILED trace (`rope_dynamic`), as
+     /// `(present_output_name, past_input_ctx_index)`. Collected here (not written straight to a plan
+     /// slot) so the unified core can hand them to whichever `CompiledSubgraph` slot it is tracing.
+@@ -1097,6 +1128,7 @@
+             patched_alias_outputs: HashSet::new(),
+             borrowed_runtime_inputs: false,
+             in_general_trace: false,
++            capture_deferral: None,
+             compiled_kv_present: Vec::new(),
+             compiled_workspace_guards: Vec::new(),
+             shape_keyed_compile: false,
+@@ -2785,6 +2817,7 @@
+     /// stays alive for the rest of the run.
+     pub fn contiguous_eval(&mut self, a: mlxsys::mlx_array) -> Result<mlxsys::mlx_array, MlxError> {
+         if self.in_general_trace {
++            self.capture_deferral = Some(CaptureDeferral::HostData);
+             // A host-computed op (Det/NonZero/Unique) needs the input's DATA, but in a general
+             // compiled trace the inputs are shapeless tracer placeholders with no data. Fail the
+             // trace so `try_compiled_general` falls back to the eager translator (which evals real
+@@ -2827,6 +2860,7 @@
+             return self.read_ints(r);
+         }
+         if self.in_general_trace && !r.shape_const {
++            self.capture_deferral = Some(CaptureDeferral::HostData);
+             return Err(
+                 "MLX: data-dependent runtime shape cannot be read in a general trace".to_string(),
+             );
+@@ -3077,6 +3111,10 @@
+     }
+ 
+     /// Mark this context as a GENERAL compiled-subgraph trace (see [`Self::in_general_trace`]).
++    pub(crate) fn capture_deferral(&self) -> Option<CaptureDeferral> {
++        self.capture_deferral
++    }
++
+     pub(crate) fn set_general_trace(&mut self) {
+         self.in_general_trace = true;
+     }
+--- a/rust/src/ops/lut4.rs
++++ b/rust/src/ops/lut4.rs
+@@ -36,6 +36,11 @@
+ }
+ 
+ impl LookupMatMul {
++    pub(crate) fn visit_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
++        visit(&mut self.packed);
++        visit(&mut self.scales);
++    }
++
+     pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
+         visit(&self.packed);
+         visit(&self.scales);
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -690,6 +690,24 @@
+ }
+ 
+ impl FusedWeight {
++    /// These lowerings can emit a pure array graph under exact shape-keyed
++    /// capture. Grouped kernels retain the typed TopK proof and reject a live
++    /// geometry needing host route validation before publishing any result.
++    pub(crate) fn supports_regional_capture(&self, node: &NodeDesc) -> bool {
++        match node.op_type.as_str() {
++            "GroupedMatMul" => self.device_routes.is_some(),
++            "MatMul" | "Gemm" => true,
++            _ => false,
++        }
++    }
++
++    pub(crate) fn visit_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
++        self.decode.visit_runtime_dependencies_mut(visit);
++        if let Some(proof) = &mut self.device_routes {
++            visit(&mut proof.scores);
++        }
++    }
++
+     pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
+         self.decode.visit_runtime_dependencies(visit);
+         if let Some(proof) = &self.device_routes {
+@@ -1410,6 +1428,7 @@
+         regional: bool,
+     ) {
+         use crate::mlx::{Array, Stream, VectorArray};
++        crate::mlx::install_error_handler(); // Match CreateEpFactories: fallible traces must return errors, not exit.
+         let stream = Stream::new_default_gpu();
+         let mut plan = crate::engine::Plan::new(Vec::new());
+         let mut ctx = TranslationContext::new(
+@@ -1641,6 +1660,310 @@
+                 }
+             }
+         }
++    }
++
++    fn captured_shape_sequence(
++        grouped: bool,
++        force_dense_fallback: bool,
++        shapes: &[i32],
++        retrace_steps: &[usize],
++    ) {
++        use crate::mlx::{Array, Stream, VectorArray};
++        crate::mlx::install_error_handler();
++        let (experts, n, k, selections) = (
++            if grouped { 7 } else { 1 },
++            5,
++            32,
++            if grouped { 3 } else { 1 },
++        );
++        let mut bytes = Vec::new();
++        let mut dense = Vec::new();
++        for expert in 0..experts {
++            for col in 0..n {
++                bytes.extend([0u8, 0x3c]); // finite Q4_0 scale 1
++                for i in 0..16 {
++                    let low = (expert * 3 + col + i) % 16;
++                    let high = (expert * 3 + col + i + 16) % 16;
++                    bytes.push((low | (high << 4)) as u8);
++                }
++                dense.extend((0..k).map(|i| ((expert * 3 + col + i) % 16) as f32 - 8.0));
++            }
++        }
++        let mut decode = node("DequantizePacked", &["packed"], "decoded");
++        decode.strings.insert("format".into(), "gguf:q4_0".into());
++        decode.int_arrays.insert(
++            "shape".into(),
++            if grouped {
++                vec![experts, n, k]
++            } else {
++                vec![n, k]
++            }
++            .into_iter()
++            .map(i64::from)
++            .collect(),
++        );
++        let mut nodes = Vec::new();
++        if grouped {
++            nodes.push(node("Identity", &["raw_scores"], "scores"));
++            let mut topk = node("TopK", &["scores"], "top_values");
++            topk.since_version = 1;
++            topk.ints
++                .extend([("axis".into(), -1), ("k".into(), i64::from(selections))]);
++            topk.outputs.push(OutRef {
++                name: "indices".into(),
++                external: false,
++                ctx_index: 0,
++                otype: INT64,
++            });
++            nodes.push(topk);
++        }
++        nodes.push(decode);
++        let product = if grouped {
++            let mut product = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
++            product.ints.insert("transB".into(), 1);
++            product
++        } else {
++            let mut transpose = node("Transpose", &["decoded"], "weight_view");
++            transpose.int_arrays.insert("perm".into(), vec![1, 0]);
++            nodes.push(transpose);
++            if force_dense_fallback {
++                // Two genuine views exceed qmm_layout's single-view profile.
++                // M>4 must consume the original small rank-2 W fallback.
++                let mut restore = node("Transpose", &["weight_view"], "restored_weight");
++                restore.int_arrays.insert("perm".into(), vec![1, 0]);
++                nodes.push(restore);
++                let mut gemm = node("Gemm", &["x", "restored_weight"], "y");
++                gemm.ints.insert("transB".into(), 1);
++                gemm
++            } else {
++                node("MatMul", &["x", "weight_view"], "y")
++            }
++        };
++        nodes.push(product);
++        nodes.push(node("Identity", &["y"], "result"));
++        nodes.last_mut().unwrap().outputs[0].external = true;
++        for node in &mut nodes {
++            node.compile_shape_safety = CompileShapeSafety::Shapeless;
++        }
++        recognize_with_policy(&mut nodes, true).unwrap();
++        assert!(
++            !crate::compiled::general_enabled(false, &nodes),
++            "whole-General must retain its original EagerOnly guard"
++        );
++        let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
++        assert_eq!(
++            schedule.captured_packed_nodes(),
++            1,
++            "the actual product must enter a shape-keyed template"
++        );
++        let stream = Stream::new_default_gpu();
++        let mut plan = crate::engine::Plan::new(Vec::new());
++        let mut previous = Vec::new();
++        let mut deferred_shapes = std::collections::HashSet::new();
++        let mut packed_family_ready = false;
++        for (step, &rows) in shapes.iter().enumerate() {
++            // Fresh Compute arrays with the same retained executable cache.
++            let mut ctx = TranslationContext::new(
++                &mut plan,
++                std::ptr::null(),
++                std::ptr::null_mut(),
++                stream.as_raw(),
++                &crate::resources::OperationResources::UNMANAGED,
++            );
++            if !grouped || rows <= fused::SMALL_GROUP_ROWS {
++                ctx.set_general_trace(); // Supported paths cannot read Host payload/routes.
++            }
++            let packed = ctx.keep(Array::from_data(
++                bytes.as_ptr().cast(),
++                &[bytes.len() as i32],
++                mlx::mlx_dtype__MLX_UINT8,
++            ));
++            ctx.seed("packed".into(), packed);
++            let xdata: Vec<f32> = (0..rows * k)
++                .map(|i| ((i + step as i32 * 2) % 11) as f32 * 0.02 - 0.05)
++                .collect();
++            let x = ctx.keep(Array::from_data(
++                xdata.as_ptr().cast(),
++                &[rows, k],
++                mlx::mlx_dtype__MLX_FLOAT32,
++            ));
++            ctx.seed("x".into(), x);
++            if grouped {
++                let scores: Vec<f32> = (0..rows)
++                    .flat_map(|row| {
++                        (0..experts)
++                            .map(move |expert| ((expert + row + step as i32) % experts) as f32)
++                    })
++                    .collect();
++                let scores = ctx.keep(Array::from_data(
++                    scores.as_ptr().cast(),
++                    &[rows, experts],
++                    mlx::mlx_dtype__MLX_FLOAT32,
++                ));
++                ctx.seed("raw_scores".into(), scores);
++            }
++            let _ = fused::take_test_kernel_kind();
++            schedule.execute(&mut ctx, &nodes).unwrap();
++            let witness = fused::take_test_kernel_kind();
++            let counts = schedule.trace_counts();
++            if retrace_steps.contains(&step) {
++                assert_eq!(
++                    witness,
++                    if grouped && rows > fused::SMALL_GROUP_ROWS {
++                        Some(KernelKind::Tiled)
++                    } else if force_dense_fallback && rows > 4 {
++                        None
++                    } else {
++                        Some(KernelKind::Matvec)
++                    },
++                    "cold/retrace must select the real live-shape path with S={rows}, dense fallback={force_dense_fallback}"
++                );
++                assert!(counts.iter().sum::<u64>() > previous.iter().sum::<u64>());
++            } else {
++                assert_eq!(
++                    witness,
++                    if grouped && rows > fused::SMALL_GROUP_ROWS {
++                        Some(KernelKind::Tiled)
++                    } else {
++                        None
++                    },
++                    "cached traceable shapes replay compiled packed ops; deferred Host-route shapes remain eager"
++                );
++                assert_eq!(
++                    counts, previous,
++                    "S3 -> S1 -> S3 must reuse S3's exact grid specialization"
++                );
++            }
++            previous = counts;
++            if grouped && rows > fused::SMALL_GROUP_ROWS {
++                if deferred_shapes.insert(rows) {
++                    packed_family_ready = false;
++                }
++            } else {
++                packed_family_ready = true;
++            }
++            assert_eq!(
++                schedule.packed_native_families(),
++                usize::from(packed_family_ready),
++                "new Host-data failures must destroy only their native family; repeated known rejection must preserve the usable decode family"
++            );
++            let y = ctx.resolve(&reference("result")).unwrap();
++            let mut outputs = VectorArray::new();
++            outputs.append(y);
++            crate::mlx::eval(&outputs).unwrap();
++            let actual = unsafe {
++                std::slice::from_raw_parts(
++                    mlx::mlx_array_data_float32(y),
++                    (rows * selections * n) as usize,
++                )
++            };
++            for row in 0..rows {
++                for slot in 0..selections {
++                    let expert = if grouped {
++                        (experts - 1 - slot - row - step as i32 + 2 * experts) % experts
++                    } else {
++                        0
++                    };
++                    for col in 0..n {
++                        let expected: f32 = (0..k)
++                            .map(|i| {
++                                xdata[(row * k + i) as usize]
++                                    * dense[((expert * n + col) * k + i) as usize]
++                            })
++                            .sum();
++                        assert!(
++                            (actual[((row * selections + slot) * n + col) as usize] - expected)
++                                .abs()
++                                < 2e-5,
++                            "S={rows}, step={step}, row={row}, slot={slot}, col={col}"
++                        );
++                    }
++                }
++            }
++            #[cfg(nxrt_resources)]
++            {
++                let decoded = ctx.env_get("decoded").unwrap();
++                let mut error = [0; 256];
++                assert_ne!(
++                    unsafe {
++                        ort::nxrt_mlx_validate_retained_array(
++                            decoded.ctx,
++                            error.as_mut_ptr(),
++                            error.len(),
++                        )
++                    },
++                    0
++                );
++                let message = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
++                if force_dense_fallback && rows > 4 {
++                    assert!(
++                        !message.contains("completed synchronous evaluation"),
++                        "unsupported fastpath must really consume/evaluate rank-2 decoded W, not merely claim a fallback: {message}"
++                    );
++                } else {
++                    assert!(
++                        message.contains("completed synchronous evaluation"),
++                        "decoded bank was evaluated: {message}"
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn regional_packed_shape_keyed_grids_retrace_and_reuse_on_gpu() {
++        captured_shape_sequence(true, false, &[3, 1, 3], &[0, 1]);
++        captured_shape_sequence(false, false, &[3, 1, 3], &[0, 1]);
++    }
++
++    #[test]
++    fn regional_packed_nonstrict_unsupported_fastpath_uses_real_fallback_on_gpu() {
++        captured_shape_sequence(false, true, &[5, 1, 5], &[0, 1]);
++    }
++
++    #[test]
++    fn regional_packed_host_prefill_defers_only_its_signature_and_decode_still_captures_on_gpu() {
++        captured_shape_sequence(true, false, &[5, 1, 5, 1, 6, 1, 1], &[0, 1, 4, 5]);
++    }
++
++    #[test]
++    fn regional_packed_mutable_dependencies_cover_private_refs_and_preserve_fallback() {
++        let mut topk = node("TopK", &["scores"], "values");
++        topk.outputs.push(OutRef {
++            name: "indices".into(),
++            external: false,
++            ctx_index: 0,
++            otype: INT64,
++        });
++        let mut nodes = vec![topk];
++        nodes.extend(source(256));
++        recognize_with_policy(&mut nodes, true).unwrap();
++        let original = nodes.last().unwrap();
++        let mut template = original.clone();
++        template.visit_runtime_dependencies_mut(&mut |input| {
++            input.ctx_index = 991;
++            input.source = Src::CtxInput;
++        });
++        let mut names = Vec::new();
++        template.visit_runtime_dependencies(&mut |input| {
++            assert_eq!(input.ctx_index, 991);
++            names.push(input.name.clone());
++        });
++        assert!(
++            names.iter().any(|name| name == "packed") && names.iter().any(|name| name == "scores")
++        );
++        assert_eq!(
++            template.inputs[1].source, original.inputs[1].source,
++            "strict logical W is not a runtime dependency"
++        );
++        assert_eq!(template.inputs[1].ctx_index, original.inputs[1].ctx_index);
++        template.op_type = "MatMul".into();
++        template.visit_runtime_dependencies_mut(&mut |input| input.ctx_index = 992);
++        assert_eq!(
++            template.inputs[1].ctx_index, 992,
++            "non-strict fallback still consumes the original decoded W"
++        );
++        original.visit_runtime_dependencies(&mut |input| assert_ne!(input.ctx_index, 991));
+     }
+ 
+     #[test]
+--- a/rust/src/ops/qdq.rs
++++ b/rust/src/ops/qdq.rs
+@@ -25,6 +25,16 @@
+ }
+ 
+ impl QuantizedMatMul {
++    pub(crate) fn visit_dependencies_mut(
++        &mut self,
++        visit: &mut dyn FnMut(&mut crate::engine::TensorRef),
++    ) {
++        self.w.visit_runtime_dependencies_mut(visit);
++        if let Some(x) = &mut self.x {
++            x.visit_runtime_dependencies_mut(visit);
++        }
++    }
++
+     pub(crate) fn visit_dependencies<'a>(
+         &'a self,
+         visit: &mut dyn FnMut(&'a crate::engine::TensorRef),
+--- a/rust/src/regional.rs
++++ b/rust/src/regional.rs
+@@ -9,7 +9,9 @@
+ use std::panic::AssertUnwindSafe;
+ use std::rc::Rc;
+ 
+-use crate::engine::{MlxError, NodeDesc, Plan, Src, TensorRef, TranslationContext};
++use crate::engine::{
++    CaptureDeferral, MlxError, NodeDesc, Plan, Src, TensorRef, TranslationContext,
++};
+ use crate::mlx::{Closure, VectorArray};
+ use crate::registry::SemanticState;
+ use crate::sys::{mlx as mlxsys, ort};
+@@ -95,20 +97,53 @@
+     fixed_bound: bool,
+ }
+ type ShapeSignature = Vec<(mlxsys::mlx_dtype, Vec<i64>)>;
++struct ShapeEntry {
++    signature: ShapeSignature,
++    traceable: bool,
++}
+ #[derive(Default)]
+ struct ShapeCache {
+-    signatures: Vec<ShapeSignature>,
++    signatures: Vec<ShapeEntry>,
+ }
+ impl ShapeCache {
+-    fn admit(&mut self, key: ShapeSignature) -> bool {
+-        if self.signatures.contains(&key) {
++    fn admit(&mut self, key: &ShapeSignature) -> bool {
++        if let Some(entry) = self.signatures.iter().find(|entry| &entry.signature == key) {
++            return entry.traceable;
++        }
++        let entry = ShapeEntry {
++            signature: key.clone(),
++            traceable: true,
++        };
++        if self.signatures.len() < crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
++            self.signatures.push(entry);
+             return true;
+         }
+-        if self.signatures.len() >= crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
+-            return false;
+-        }
+-        self.signatures.push(key);
+-        true
++        // Expected Host-data deferrals produced no executable. Reuse their
++        // bounded slots before evicting or denying any usable specialization.
++        if let Some(rejected) = self.signatures.iter_mut().find(|entry| !entry.traceable) {
++            *rejected = entry;
++            return true;
++        }
++        false
++    }
++    fn decline(&mut self, key: &ShapeSignature) {
++        if let Some(entry) = self
++            .signatures
++            .iter_mut()
++            .find(|entry| &entry.signature == key)
++        {
++            entry.traceable = false;
++        }
++    }
++    fn retire_native_signatures(&mut self) {
++        // Dropping this family's native closure invalidates every executable
++        // key. Keep only bounded rejection facts, not fictitious native hits.
++        self.signatures.retain(|entry| !entry.traceable);
++    }
++    fn is_declined(&self, key: &ShapeSignature) -> bool {
++        self.signatures
++            .iter()
++            .any(|entry| &entry.signature == key && !entry.traceable)
+     }
+ }
+ 
+@@ -144,6 +179,7 @@
+     traces: Cell<u64>,
+     guards: Cell<usize>,
+     last_error: RefCell<Option<String>>,
++    deferral: Cell<Option<CaptureDeferral>>,
+ }
+ #[derive(Clone, Copy)]
+ struct Call {
+@@ -184,18 +220,18 @@
+     let mut fixed = Vec::new();
+     let mut template = nodes.to_vec();
+     for node in &mut template {
+-        for input in &mut node.inputs {
++        node.visit_runtime_dependencies_mut(&mut |input| {
+             if input.source == Src::Absent
+                 || owned_initializer(input)
+                 || produced.contains(input.name.as_str())
+             {
+-                continue;
++                return;
+             }
+             if fixed_context_initializer(input) {
+                 if seen.insert(input.name.clone()) {
+                     fixed.push(input.clone());
+                 }
+-                continue;
++                return;
+             }
+             if seen.insert(input.name.clone()) {
+                 let mut argument = input.clone();
+@@ -211,9 +247,25 @@
+             input.constant = false;
+             input.shape_const = false;
+             input.init = None;
++        });
++        // Only the independent template gains this capability. The original
++        // whole-plan descriptor remains EagerOnly and keeps its atomic proof.
++        if packed_capture_candidate(node) {
++            node.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
++                reason: "packed Metal dispatch metadata is specialized to the full input shapes",
++            };
+         }
+     }
+     (template, args, fixed)
++}
++
++fn packed_capture_candidate(node: &NodeDesc) -> bool {
++    node.qdq.is_none()
++        && node.lut4.is_none()
++        && node
++            .packed_weight
++            .as_ref()
++            .is_some_and(|pattern| pattern.supports_regional_capture(node))
+ }
+ 
+ fn opaque_inputs(node: &NodeDesc) -> bool {
+@@ -225,9 +277,9 @@
+ fn structurally_eligible(node: &NodeDesc) -> bool {
+     node.subgraphs.is_empty()
+         && node.tensors.is_empty()
+-        && !opaque_inputs(node)
++        && (!opaque_inputs(node) || packed_capture_candidate(node))
+         && crate::registry::semantic_state(node) == SemanticState::Stateless
+-        && node.compile_shape_safety.allows_shape_keyed()
++        && (node.compile_shape_safety.allows_shape_keyed() || packed_capture_candidate(node))
+ }
+ fn eligible(node: &NodeDesc) -> bool {
+     structurally_eligible(node)
+@@ -269,6 +321,42 @@
+             .iter()
+             .flat_map(|region| region.schema.outputs.iter().map(String::as_str))
+             .collect()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn captured_packed_nodes(&self) -> usize {
++        self.regions
++            .iter()
++            .map(|region| {
++                region
++                    .state
++                    .template
++                    .plan
++                    .borrow()
++                    .nodes
++                    .iter()
++                    .filter(|node| node.packed_weight.is_some())
++                    .count()
++            })
++            .sum()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn packed_native_families(&self) -> usize {
++        self.regions
++            .iter()
++            .filter(|region| {
++                region.state.closure.is_some()
++                    && region
++                        .state
++                        .template
++                        .plan
++                        .borrow()
++                        .nodes
++                        .iter()
++                        .any(|node| node.packed_weight.is_some())
++            })
++            .count()
+     }
+ 
+     #[cfg(test)]
+@@ -384,6 +472,7 @@
+                     traces: Cell::new(0),
+                     guards: Cell::new(0),
+                     last_error: RefCell::new(None),
++                    deferral: Cell::new(None),
+                 });
+                 regions.push(Region {
+                     schema: Schema {
+@@ -492,19 +581,23 @@
+         // Initial regional capture is explicitly shape-keyed, not shapeless.
+         // Key only shape+dtype, never contents/owner/expert identity. The native
+         // closure only sees admitted signatures; old shapes remain reusable.
+-        let signature = (0..input.size())
++        let signature: ShapeSignature = (0..input.size())
+             .map(|i| {
+                 let array = input.get(i);
+                 (array.dtype(), array.shape())
+             })
+             .collect();
+-        if !self.state.shapes.admit(signature) {
++        if !self.state.shapes.admit(&signature) {
+             crate::trace::tracer().record_region(
+                 partition,
+                 id,
+                 original.len(),
+                 "NA",
+-                Some("shape specialization limit"),
++                Some(if self.state.shapes.is_declined(&signature) {
++                    "this shape requires eager Host data"
++                } else {
++                    "shape specialization limit"
++                }),
+             );
+             return Ok(false);
+         }
+@@ -521,6 +614,7 @@
+         }));
+         let live = ActiveCall(&template.active);
+         *template.last_error.borrow_mut() = None;
++        template.deferral.set(None);
+         if self.state.closure.is_none() {
+             let base = Closure::new_func_payload(trace, Rc::as_ptr(&template).cast_mut().cast());
+             match Closure::compile(&base, false) {
+@@ -556,18 +650,38 @@
+         let arrays = match result {
+             Ok(arrays) => arrays,
+             Err(error) => {
+-                self.state.disabled = Some(failure_reason(
++                let reason = failure_reason(
+                     "application",
+                     error,
+                     template.last_error.borrow_mut().take(),
+-                ));
+-                crate::trace::tracer().record_region(
+-                    partition,
+-                    id,
+-                    original.len(),
+-                    "NA",
+-                    self.state.disabled.as_deref(),
+                 );
++                if template.deferral.take() == Some(CaptureDeferral::HostData)
++                    && template.guards.get() == 0
++                {
++                    self.state.shapes.decline(&signature);
++                    // apply() and its synchronous trace have ended, and the
++                    // ActiveCall was cleared above. Public MLX Closure teardown
++                    // erases this family's fun_id, including its empty failed
++                    // cache entry; never clear another region's native cache.
++                    drop(self.state.closure.take());
++                    self.state.shapes.retire_native_signatures();
++                    crate::trace::tracer().record_region(
++                        partition,
++                        id,
++                        original.len(),
++                        "NA",
++                        Some(&reason),
++                    );
++                } else {
++                    self.state.disabled = Some(reason);
++                    crate::trace::tracer().record_region(
++                        partition,
++                        id,
++                        original.len(),
++                        "NA",
++                        self.state.disabled.as_deref(),
++                    );
++                }
+                 return Ok(false);
+             }
+         };
+@@ -649,11 +763,12 @@
+                 let raw = context.keep(input.get(index));
+                 context.seed(name.clone(), raw);
+             }
+-            let arrays = context.run_array_trace(&template.outputs)?;
++            let arrays = context.run_array_trace(&template.outputs);
++            template.deferral.set(context.capture_deferral());
+             template
+                 .guards
+                 .set(context.compiled_workspace_guard_count());
+-            Ok(arrays)
++            arrays
+         })
+     }));
+     match result {
+@@ -1232,6 +1347,37 @@
+     }
+ 
+     #[test]
++    fn regional_host_data_deferrals_retire_native_signatures_and_leave_decode_eligible() {
++        let key = |rows| vec![(mlxsys::mlx_dtype__MLX_FLOAT32, vec![rows, 8])];
++        let mut cache = ShapeCache::default();
++        for rows in 5..100 {
++            assert!(cache.admit(&key(1)));
++            assert!(cache.admit(&key(rows)));
++            cache.decline(&key(rows));
++            cache.retire_native_signatures();
++            assert!(
++                !cache.admit(&key(rows)),
++                "known rejection stays eager without another native attempt"
++            );
++            assert!(
++                !cache
++                    .signatures
++                    .iter()
++                    .any(|entry| entry.signature == key(1)),
++                "a dropped native family cannot retain a fictitious executable key"
++            );
++        }
++        assert!(
++            cache.admit(&key(1)),
++            "rejected prefill signatures cannot exhaust decode capture eligibility"
++        );
++        assert_eq!(
++            cache.signatures.len(),
++            crate::compiled::MAX_COMPILED_SPECIALIZATIONS
++        );
++    }
++
++    #[test]
+     fn regional_shape_specializations_are_bounded_and_old_shapes_remain_usable() {
+         let mut cache = ShapeCache::default();
+         let key = |rows| {
+@@ -1242,15 +1388,15 @@
+         };
+         // Zero extent is an ordinary shape, not an omitted/bogus argument.
+         for rows in 0..crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
+-            assert!(cache.admit(key(rows as i64)));
++            assert!(cache.admit(&key(rows as i64)));
+         }
+         assert_eq!(cache.signatures.len(), 16);
+         assert!(
+-            !cache.admit(key(16)),
++            !cache.admit(&key(16)),
+             "17th shape declines before closure.apply"
+         );
+         assert!(
+-            cache.admit(key(0)) && cache.admit(key(7)),
++            cache.admit(&key(0)) && cache.admit(&key(7)),
+             "existing shapes remain reusable after the cap"
+         );
+         assert_eq!(
+@@ -1259,7 +1405,7 @@
+             "same shape with new X/W contents has no new key component"
+         );
+         assert!(
+-            !cache.admit(vec![(mlxsys::mlx_dtype__MLX_FLOAT16, vec![0, 8])]),
++            !cache.admit(&vec![(mlxsys::mlx_dtype__MLX_FLOAT16, vec![0, 8])]),
+             "dtype is a genuine specialization input"
+         );
+     }

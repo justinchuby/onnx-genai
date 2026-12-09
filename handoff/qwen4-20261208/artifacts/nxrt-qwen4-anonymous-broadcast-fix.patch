@@ -1,0 +1,441 @@
+diff --git a/crates/onnx-runtime-shape-inference/src/context.rs b/crates/onnx-runtime-shape-inference/src/context.rs
+index 83c8dc695..12e60c7a2 100644
+--- a/crates/onnx-runtime-shape-inference/src/context.rs
++++ b/crates/onnx-runtime-shape-inference/src/context.rs
+@@ -8,7 +8,6 @@ use onnx_runtime_ir::{DataType, Dim, Node, SymbolId, ValueId, normalize_domain};
+ 
+ use crate::dim_expr::DimExpr;
+ use crate::error::ShapeInferError;
+-use crate::infer::ANON_SYMBOL_FLOOR;
+ use crate::shape_data::ShapeData;
+ 
+ /// An inferred shape: an ordered list of symbolic dimension expressions. The
+@@ -195,15 +194,15 @@ pub struct SymbolInterner {
+     cache: HashMap<DimExpr, SymbolId>,
+     /// Symbols minted during inference, to be registered on the graph.
+     fresh: Vec<SymbolId>,
+-    /// Every `(loser, winner)` symbol pair that [`broadcast_dim`] unified when
+-    /// broadcasting two *distinct* symbolic dimensions onto one representative.
++    /// Every symbol pair that [`equal_dim`] unified
++    /// under an operator's actual equality constraint (not broadcasting).
+     /// This is additive bookkeeping: recording a pair never changes the returned
+     /// representative or any inferred dim, so inference output stays byte-
+     /// identical. Persisted onto [`Graph::symbol_unifications`] so downstream
+     /// consumers (e.g. capture-eligibility) can close over the equivalence
+     /// classes without re-implementing a partial copy of inference's unification.
+     ///
+-    /// [`broadcast_dim`]: InferenceContext::broadcast_dim
++    /// [`equal_dim`]: InferenceContext::equal_dim
+     /// [`Graph::symbol_unifications`]: onnx_runtime_ir::Graph::symbol_unifications
+     unifications: Vec<(SymbolId, SymbolId)>,
+     /// Every `(derived, source)` provenance edge recorded when [`lower`] interns
+@@ -249,10 +248,9 @@ impl SymbolInterner {
+         self.initial_floor
+     }
+ 
+-    /// Record that inference unified two distinct symbolic dimensions onto a
+-    /// single representative (the `(loser, winner)` substitution in
+-    /// [`broadcast_dim`](InferenceContext::broadcast_dim)). Order is irrelevant
+-    /// to consumers (they build an undirected equivalence relation); this is a
++    /// Record that an operator requires two symbolic dimensions to be equal.
++    /// Unlike broadcasting, this equality admits no independent unit extent.
++    /// Order is irrelevant to consumers (they build an undirected equivalence relation); this is a
+     /// pure append and does not influence the inferred shape.
+     fn record_unification(&mut self, a: SymbolId, b: SymbolId) {
+         self.unifications.push((a, b));
+@@ -530,10 +528,9 @@ impl<'a> InferenceContext<'a> {
+         self.interner
+     }
+ 
+-    /// Broadcast two shapes under NumPy rules. Where two distinct symbolic dims
+-    /// meet, keeps a deterministic representative symbol only when one side is
+-    /// anonymous; two distinct *named* graph dims degrade to a fresh symbol (see
+-    /// [`broadcast_dim`](Self::broadcast_dim)).
++    /// Broadcast two shapes under NumPy rules. Identical symbolic dimensions
++    /// keep their identity; distinct unknown dimensions yield a fresh derived
++    /// extent (see [`broadcast_dim`](Self::broadcast_dim)).
+     /// Errors only under [`MergePolicy::Strict`] on a concrete incompatibility.
+     pub fn broadcast(
+         &mut self,
+@@ -586,40 +583,32 @@ impl<'a> InferenceContext<'a> {
+             // must broadcast up to it, or the model is invalid).
+             (Some(_), None) => Ok(a.clone()),
+             (None, Some(_)) => Ok(b.clone()),
+-            // Two distinct symbolic dims. Broadcasting them is only well-defined
+-            // if they are equal *or* one of them is 1 at runtime — and a bare
+-            // symbol gives us no way to rule the latter out. Which of the two
+-            // cases holds decides whether unifying them is sound:
+-            //
+-            // * One side is an *anonymous* symbol (allocated at/above
+-            //   `ANON_SYMBOL_FLOOR`): it is an extent this pass invented for a
+-            //   value it could not track, so it carries no independent meaning
+-            //   and adopting the other side's identity is exactly the intended
+-            //   re-binding (e.g. a `Shape`-driven `Expand` target rediscovering
+-            //   the graph's real `seq_len`). Unify, keeping the smaller id so a
+-            //   named graph symbol always wins over an anonymous one.
+-            // * Both sides are *named graph dim-params* (`batch`, `seq_len`, …):
+-            //   the model author declared them as separate, independently valued
+-            //   dimensions. Unifying them would assert an equality the graph
+-            //   explicitly declines to state, and it is silently wrong for the
+-            //   common export that leans on `batch == 1` to broadcast a batch
+-            //   dim against a sequence dim (rank-3 `MatMul` rhs right-aligning
+-            //   under a rank-4 lhs). Picking either name propagates a dimension
+-            //   that is wrong whenever the *other* one is the non-1 side, so we
+-            //   degrade to a fresh symbol — the honest "unknown" — and let the
+-            //   concrete pass bind the real extent.
+-            //
+-            // A derived expression (not a bare symbol) has no id to compare, so
+-            // it likewise stays a fresh opaque symbol.
++            // Distinct unknown dimensions may be equal, or either may be 1.
++            // Anonymous dimensions still describe independent live extents
++            // (for example two NonZero cardinalities); allocating them during
++            // inference does not prove equality. Keep only dependence on both
++            // operands, so later runtime binding can validate real equalities.
++            (None, None) => Ok(self.fresh_broadcast_dim(a, b)),
++        }
++    }
++
++    /// Reconcile dimensions an operator requires to be equal, such as Concat's
++    /// non-concatenated axes. This is stronger than broadcast compatibility:
++    /// a runtime 1 cannot stand in for a different non-unit extent.
++    pub fn equal_dim(&mut self, a: &DimExpr, b: &DimExpr) -> Result<DimExpr, ShapeInferError> {
++        if a == b {
++            return Ok(a.clone());
++        }
++        match (a.as_const(), b.as_const()) {
++            (Some(x), Some(y)) if x == y => Ok(a.clone()),
++            (Some(x), Some(y)) => Err(ShapeInferError::Invalid {
++                op: self.node.op_type.clone(),
++                detail: format!("dimensions required to be equal differ: {x} != {y}"),
++            }),
++            (Some(_), None) => Ok(a.clone()),
++            (None, Some(_)) => Ok(b.clone()),
+             (None, None) => match (a.as_symbol(), b.as_symbol()) {
+-                (Some(sa), Some(sb)) if sa.0 >= ANON_SYMBOL_FLOOR || sb.0 >= ANON_SYMBOL_FLOOR => {
+-                    // Record the equivalence before returning. This is the SINGLE
+-                    // chokepoint every broadcasting handler funnels through
+-                    // (elementwise `broadcast`, `MatMul` batch dims, `Einsum`
+-                    // ellipsis, `Concat` non-concat axes, `Expand`), so recording
+-                    // here captures every symbol substitution inference performs —
+-                    // complete by construction, with no per-op enumeration. It is
+-                    // additive: the returned representative is unchanged.
++                (Some(sa), Some(sb)) => {
+                     self.interner.record_unification(sa, sb);
+                     Ok(if sa.0 <= sb.0 { a.clone() } else { b.clone() })
+                 }
+diff --git a/crates/onnx-runtime-shape-inference/src/handlers/movement/concat_slice.rs b/crates/onnx-runtime-shape-inference/src/handlers/movement/concat_slice.rs
+index 9d38f8ace..9239ca8f8 100644
+--- a/crates/onnx-runtime-shape-inference/src/handlers/movement/concat_slice.rs
++++ b/crates/onnx-runtime-shape-inference/src/handlers/movement/concat_slice.rs
+@@ -76,7 +76,7 @@ pub fn concat(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+                         }
+                         (None, Some(_)) => out[non_concat_axis] = incoming.clone(),
+                         (None, None) if current != incoming => {
+-                            out[non_concat_axis] = ctx.broadcast_dim(current, incoming)?;
++                            out[non_concat_axis] = ctx.equal_dim(current, incoming)?;
+                         }
+                         _ => {}
+                     }
+diff --git a/crates/onnx-runtime-shape-inference/tests/graph_inference.rs b/crates/onnx-runtime-shape-inference/tests/graph_inference.rs
+index 7d179459b..2cc108b2e 100644
+--- a/crates/onnx-runtime-shape-inference/tests/graph_inference.rs
++++ b/crates/onnx-runtime-shape-inference/tests/graph_inference.rs
+@@ -2464,19 +2464,17 @@ fn sole_symbol(dim: &Dim) -> onnx_runtime_ir::SymbolId {
+ 
+ // Path-B completeness: the authoritative symbol-lineage records are populated at
+ // the single `broadcast_dim` chokepoint, so they capture symbol substitutions
+-// from EVERY broadcasting handler — not just elementwise. These exercise the two
+-// non-elementwise handlers the prior executor closure missed (`MatMul` batch
+-// dims via `linalg.rs`, `Concat` non-concat axes via `movement/concat_slice.rs`);
+-// `Einsum`/`Expand` funnel through the same chokepoint and are covered by
+-// construction.
++// from every broadcasting handler — not just elementwise. MatMul batch dims,
++// Einsum ellipsis and Expand use broadcast dependence; Concat non-concat axes
++// use their stronger equality contract instead.
+ //
+ // Which record gets written depends on whether collapsing the two dims onto one
+ // representative is *sound*, which these two pairs of tests pin:
+ //
+-//   * anonymous vs named  -> `symbol_unifications`, output keeps the named symbol
+-//   * named vs named      -> `symbol_derivations`, output is a fresh unknown
++//   * different broadcast dims -> `symbol_derivations`, output is a fresh unknown
++//   * actual equality (Concat non-concat axes) -> `symbol_unifications`
+ #[test]
+-fn broadcast_unifies_anonymous_symbol_into_named_for_matmul_batch_dims() {
++fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
+     let mut graph = Graph::new();
+     graph.opset_imports.insert(String::new(), 17);
+     let a = graph.intern_symbol("a");
+@@ -2505,18 +2503,14 @@ fn broadcast_unifies_anonymous_symbol_into_named_for_matmul_batch_dims() {
+         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
+         .expect("infer MatMul with an anonymous batch dim");
+ 
+-    // The anonymous side carries no independent meaning, so it adopts the named
+-    // symbol — this is what lets a data-dependent extent re-bind to a real dim.
+-    assert_eq!(
+-        graph.value(out).shape,
+-        vec![Dim::Symbolic(a), Dim::Static(8), Dim::Static(32)],
+-        "an anonymous batch dim must re-bind to the named graph symbol"
+-    );
+-    assert!(
+-        unifies(&graph, a, anon),
+-        "the MatMul batch-dim broadcast must be recorded as an authoritative unification, got {:?}",
+-        graph.symbol_unifications
+-    );
++    let shape = &graph.value(out).shape;
++    assert_eq!(shape[1..], [Dim::Static(8), Dim::Static(32)]);
++    let fresh = sole_symbol(&shape[0]);
++    assert_ne!(fresh, a);
++    assert_ne!(fresh, anon);
++    assert!(!unifies(&graph, a, anon));
++    assert!(derives(&graph, fresh, a) && derives(&graph, fresh, anon),
++        "independent cardinalities must remain separate but retain both dependencies");
+ }
+ 
+ #[test]
+@@ -2571,12 +2565,12 @@ fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
+ }
+ 
+ #[test]
+-fn broadcast_records_symbol_unification_for_concat_non_concat_axes() {
++fn equality_records_symbol_unification_for_concat_non_concat_axes() {
+     let mut graph = Graph::new();
+     graph.opset_imports.insert(String::new(), 17);
+     let a = graph.intern_symbol("a");
+     let anon = onnx_runtime_ir::SymbolId(ANON_FLOOR + 7);
+-    // Concatenate along axis 1; the non-concat axis 0 broadcasts a and anon.
++    // Concatenate along axis 1; the non-concat axis 0 requires a == anon.
+     let in0 = graph.create_named_value(
+         "in0",
+         DataType::Float32,
+@@ -2609,7 +2603,7 @@ fn broadcast_records_symbol_unification_for_concat_non_concat_axes() {
+     );
+     assert!(
+         unifies(&graph, a, anon),
+-        "the Concat non-concat-axis broadcast must be recorded as an authoritative unification, \
++        "the Concat non-concat-axis equality must be recorded as an authoritative unification, \
+          got {:?}",
+         graph.symbol_unifications
+     );
+diff --git a/crates/onnx-runtime-shape-inference/tests/op_rules.rs b/crates/onnx-runtime-shape-inference/tests/op_rules.rs
+index a391222ae..eacaed783 100644
+--- a/crates/onnx-runtime-shape-inference/tests/op_rules.rs
++++ b/crates/onnx-runtime-shape-inference/tests/op_rules.rs
+@@ -2561,24 +2561,24 @@ fn add_symbolic_vs_concrete_prefers_concrete() {
+ }
+ 
+ #[test]
+-fn add_two_distinct_symbols_keeps_named_representative() {
+-    // Broadcasting a data-dependent/anonymous symbol (high-range id, as minted
+-    // by inference for an unresolved extent) against a named graph symbol
+-    // (low-range id) must re-unify onto the *named* one — never a fresh symbol
+-    // — so the session can bind it. This is the invariant that keeps a
+-    // `Shape`-driven `Expand`/`Add` chain resolvable end-to-end.
+-    let named = sym(1);
+-    let anon = sym(0x8000_0000);
++fn add_distinct_unknown_symbols_preserves_independent_cardinalities() {
++    let named = SymbolId(1);
++    let anonymous = SymbolId(0x8000_0000);
+     let n = node("Add", 2, 1);
+-    // Order-independent: named wins whether it is the left or the right operand.
+-    let outs = run(
+-        &n,
+-        vec![f32in(vec![anon.clone()]), f32in(vec![named.clone()])],
+-        13,
+-    );
+-    assert_eq!(out_shape(&outs), vec![named.clone()]);
+-    let outs = run(&n, vec![f32in(vec![named.clone()]), f32in(vec![anon])], 13);
+-    assert_eq!(out_shape(&outs), vec![named]);
++    let registry = InferenceRegistry::default_registry();
++    let imports = HashMap::from([(String::new(), 13)]);
++    for (a, b) in [(named, anonymous), (anonymous, named)] {
++        let mut interner = SymbolInterner::new(anonymous.0 + 1);
++        let outputs = registry.infer_node(&n, &imports,
++            vec![f32in(vec![DimExpr::symbol(a)]), f32in(vec![DimExpr::symbol(b)])],
++            MergePolicy::Strict, &mut interner).unwrap();
++        let fresh = out_shape(&outputs)[0].as_symbol().unwrap();
++        assert_ne!(fresh, named);
++        assert_ne!(fresh, anonymous);
++        assert!(interner.unifications().is_empty());
++        assert!(interner.derivations().contains(&(fresh, named)));
++        assert!(interner.derivations().contains(&(fresh, anonymous)));
++    }
+ }
+ 
+ #[test]
+@@ -6971,7 +6971,7 @@ fn einsum_ellipsis_uses_the_inference_context_lineage_chokepoint() {
+     imports.insert(String::new(), 12);
+     let anonymous = SymbolId(0x8000_0001);
+     let named = SymbolId(7);
+-    let mut interner = SymbolInterner::new(0x8000_0000);
++    let mut interner = SymbolInterner::new(anonymous.0 + 1);
+     let output = reg
+         .infer_node(
+             &node,
+@@ -6984,8 +6984,14 @@ fn einsum_ellipsis_uses_the_inference_context_lineage_chokepoint() {
+             &mut interner,
+         )
+         .unwrap();
+-    assert_eq!(out_shape(&output), vec![DimExpr::symbol(named), c(3)]);
+-    assert_eq!(interner.unifications(), &[(anonymous, named)]);
++    let shape = out_shape(&output);
++    assert_eq!(shape[1], c(3));
++    let fresh = shape[0].as_symbol().unwrap();
++    assert_ne!(fresh, anonymous);
++    assert_ne!(fresh, named);
++    assert!(interner.unifications().is_empty());
++    assert!(interner.derivations().contains(&(fresh, anonymous)));
++    assert!(interner.derivations().contains(&(fresh, named)));
+ }
+ 
+ #[test]
+diff --git a/crates/onnx-runtime-shape-inference/tests/broadcast_cardinality.rs b/crates/onnx-runtime-shape-inference/tests/broadcast_cardinality.rs
+new file mode 100644
+index 000000000..3da2885eb
+--- /dev/null
++++ b/crates/onnx-runtime-shape-inference/tests/broadcast_cardinality.rs
+@@ -0,0 +1,144 @@
++//! Independent data-dependent extents are not equality constraints, even when
++//! their symbols were allocated by inference rather than named by a model.
++use onnx_runtime_ir::{DataType, Dim, Graph, Node, NodeId, SymbolId, ValueId};
++use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
++
++fn cardinality_graph(unknown_input_rank: bool) -> (Graph, [NodeId; 2], [ValueId; 2], ValueId) {
++    let mut graph = Graph::new();
++    graph.opset_imports.insert(String::new(), 17);
++    let mut producers = Vec::new();
++    let mut counts = Vec::new();
++    for (name, symbol) in [("left", SymbolId(0x8000_0007)), ("right", SymbolId(0x8000_0009))] {
++        let input = graph.create_named_value(format!("{name}_data"), DataType::Bool,
++            vec![Dim::Static(8)]);
++        graph.add_input(input);
++        if unknown_input_rank {
++            graph.mark_value_shape_unknown(input);
++        }
++        // Intermediate value_info may describe a known-rank index tensor even
++        // when its source has unknown rank. Its cardinality remains unknown.
++        let count = graph.create_named_value(name, DataType::Int64,
++            vec![Dim::Static(1), Dim::Symbolic(symbol)]);
++        producers.push(graph.insert_node(Node::new(NodeId(0), "NonZero",
++            vec![Some(input)], vec![count])));
++        graph.add_output(count);
++        counts.push(count);
++    }
++    let output = graph.create_named_value("sum", DataType::Int64, vec![]);
++    graph.mark_value_shape_unknown(output);
++    graph.insert_node(Node::new(NodeId(0), "Add",
++        vec![Some(counts[0]), Some(counts[1])], vec![output]));
++    graph.add_output(output);
++    (graph, producers.try_into().unwrap(), counts.try_into().unwrap(), output)
++}
++
++fn infer(graph: &mut Graph) -> Result<(), onnx_runtime_shape_inference::ShapeInferError> {
++    let imports = graph.opset_imports.clone();
++    InferenceRegistry::default_registry().infer_graph(graph, &imports, MergePolicy::Strict)?;
++    Ok(())
++}
++
++#[test]
++fn anonymous_cardinality_broadcast_keeps_independent_extents_across_growth_and_reset() {
++    for unknown_input_rank in [false, true] {
++        let (mut graph, producers, inputs, output) = cardinality_graph(unknown_input_rank);
++        infer(&mut graph).unwrap();
++        let symbol = |value| match graph.value(value).shape[1] {
++            Dim::Symbolic(symbol) => symbol,
++            other => panic!("expected unknown cardinality, got {other:?}"),
++        };
++        let left = symbol(inputs[0]);
++        let right = symbol(inputs[1]);
++        let result = symbol(output);
++        assert_ne!(left, right);
++        assert_ne!(result, left, "unit broadcasting must not assert output == left");
++        assert_ne!(result, right, "unit broadcasting must not assert output == right");
++        assert!(graph.symbol_unifications.is_empty());
++        assert!(graph.symbol_derivations.contains(&(result, left)));
++        assert!(graph.symbol_derivations.contains(&(result, right)));
++
++        // Model a partition boundary after the data-dependent producers have
++        // executed. Reuse its inferred graph through growth, zero-cardinality
++        // cases, an invalid request, and reset; do not weaken symbol binding.
++        graph.remove_nodes(&producers);
++        graph.set_inputs(inputs.to_vec());
++        for (a, b) in [(1, 1), (1, 2), (1, 3), (2, 1), (0, 1), (1, 0), (2, 3), (1, 1)] {
++            let mut concrete = graph.clone();
++            for (input, count) in inputs.into_iter().zip([a, b]) {
++                concrete.value_mut(input).set_tensor_facts(DataType::Int64,
++                    vec![Dim::Static(1), Dim::Static(count)]);
++            }
++            let reference = onnx_runtime_ir::broadcast_shapes(&[1, a], &[1, b]);
++            match reference {
++                Ok(expected) => {
++                    infer(&mut concrete).unwrap();
++                    assert_eq!(concrete.value(output).shape,
++                        expected.into_iter().map(Dim::Static).collect::<Vec<_>>(),
++                        "unknown_input_rank={unknown_input_rank}: {a} versus {b}");
++                }
++                Err(_) => assert!(infer(&mut concrete).is_err(),
++                    "incompatible cardinalities must remain errors"),
++            }
++        }
++    }
++}
++
++#[test]
++fn concat_nonconcat_axes_retain_actual_symbol_equalities_and_reject_unit_mismatch() {
++    for (left, right) in [(SymbolId(3), SymbolId(0x8000_0007)),
++        (SymbolId(0x8000_0007), SymbolId(0x8000_0009))] {
++        let mut graph = Graph::new();
++        graph.opset_imports.insert(String::new(), 17);
++        let a = graph.create_named_value("a", DataType::Float32,
++            vec![Dim::Symbolic(left), Dim::Static(3)]);
++        let b = graph.create_named_value("b", DataType::Float32,
++            vec![Dim::Symbolic(right), Dim::Static(5)]);
++        graph.set_inputs(vec![a, b]);
++        let output = graph.create_named_value("concat", DataType::Float32, vec![]);
++        graph.mark_value_shape_unknown(output);
++        let mut concat = Node::new(NodeId(0), "Concat", vec![Some(a), Some(b)], vec![output]);
++        concat.attributes.insert("axis".into(), onnx_runtime_ir::Attribute::Int(1));
++        graph.insert_node(concat);
++        graph.add_output(output);
++        infer(&mut graph).unwrap();
++        assert!(graph.symbol_unifications.iter().any(|&(a, b)|
++            a == left && b == right || a == right && b == left));
++        for (left_extent, right_extent) in [(1, 1), (2, 2), (1, 2), (1, 1)] {
++            let mut concrete = graph.clone();
++            concrete.value_mut(a).set_tensor_facts(DataType::Float32,
++                vec![Dim::Static(left_extent), Dim::Static(3)]);
++            concrete.value_mut(b).set_tensor_facts(DataType::Float32,
++                vec![Dim::Static(right_extent), Dim::Static(5)]);
++            if left_extent == right_extent {
++                infer(&mut concrete).unwrap();
++                assert_eq!(concrete.value(output).shape,
++                    vec![Dim::Static(left_extent), Dim::Static(8)]);
++            } else {
++                assert!(infer(&mut concrete).is_err(),
++                    "Concat non-concat axes require equality, not broadcasting");
++            }
++        }
++    }
++}
++
++#[test]
++fn broadcast_retains_true_shared_symbols_and_static_unit_rules() {
++    use onnx_runtime_shape_inference::{DimExpr, NodeIo, SymbolInterner, TypeInfo};
++    let symbol = SymbolId(0x8000_0007);
++    let symbolic = DimExpr::symbol(symbol);
++    let constant = DimExpr::constant;
++    let node = Node::new(NodeId(0), "Add", vec![Some(ValueId(0)), Some(ValueId(1))], vec![ValueId(2)]);
++    let imports = std::collections::HashMap::from([(String::new(), 17)]);
++    for (right, expected) in [(symbolic.clone(), symbolic.clone()),
++        (constant(1), symbolic.clone()), (constant(8), constant(8))] {
++        let inputs = [symbolic.clone(), right].into_iter().map(|dim| NodeIo {
++            type_info: Some(TypeInfo::new(DataType::Float32, vec![dim])),
++            ..Default::default()
++        }).collect();
++        let mut interner = SymbolInterner::new(symbol.0 + 1);
++        let output = InferenceRegistry::default_registry().infer_node(&node, &imports,
++            inputs, MergePolicy::Strict, &mut interner).unwrap();
++        assert_eq!(output[0].type_info.as_ref().unwrap().shape, vec![expected]);
++        assert!(interner.fresh_symbols().is_empty(), "proved identities need no fresh extent");
++    }
++}

@@ -1,0 +1,134 @@
+--- a/rust/src/resources.rs
++++ b/rust/src/resources.rs
+@@ -500,7 +500,17 @@
+                     });
+                     Ok(Some(raw))
+                 }
+-                1 => Ok(None), // NXRT_ARENA_UNSUPPORTED: scoped copy remains valid.
++                1 => {
++                    crate::trace::tracer().record_immutable_import_unsupported(
++                        info.identity,
++                        info.view_offset,
++                        info.view_bytes,
++                        dtype,
++                        shape,
++                        &native_error("immutable source no-copy", status, &error),
++                    );
++                    Ok(None) // Keep the original scoped-copy fallback unchanged.
++                }
+                 _ => Err(native_error("import immutable input", status, &error)),
+             }
+         }
+--- a/rust/src/trace.rs
++++ b/rust/src/trace.rs
+@@ -685,6 +685,39 @@
+         self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
+         immutable_import_event(&self.ctx, source_identity, view_offset, bytes, dtype, shape);
+     }
++    /// Unsupported imports are deliberately not cached yet. Report every attempt so a
++    /// repeated immutable source can be distinguished from unrelated dynamic inputs.
++    #[cfg(nxrt_resources)]
++    pub(crate) fn record_immutable_import_unsupported(
++        &self,
++        source_identity: u64,
++        view_offset: u64,
++        bytes: u64,
++        dtype: crate::sys::mlx::mlx_dtype,
++        shape: &[i32],
++        reason: &str,
++    ) {
++        if std::env::var_os("ONNXRUNTIME_EP_MLX_IMMUTABLE_IMPORT_DIAGNOSTICS")
++            .is_some_and(|value| value != "0" && !value.is_empty())
++        {
++            eprintln!(
++                "mlx.immutable_import_unsupported {}",
++                serde_json::json!({
++                    "source_identity": source_identity.to_string(), "view_offset": view_offset,
++                    "bytes": bytes, "dtype": dtype, "shape": shape, "status": 1, "reason": reason,
++                })
++            );
++        }
++        immutable_import_unsupported_event(
++            &self.ctx,
++            source_identity,
++            view_offset,
++            bytes,
++            dtype,
++            shape,
++            reason,
++        );
++    }
+     /// Registered mutable backing only. Cache hits never issue a retain or quota request.
+     pub(crate) fn record_input_wrap(&self, index: usize, persistent: Option<bool>) {
+         if !self.is_enabled() {
+@@ -1966,6 +1999,35 @@
+                 .with("bytes", bytes)
+                 .with("dtype", dtype as u64)
+                 .with("shape", shape.to_vec()),
++        ),
++    );
++}
++
++#[cfg(any(nxrt_resources, test))]
++fn immutable_import_unsupported_event(
++    ctx: &TraceContext,
++    source_identity: u64,
++    view_offset: u64,
++    bytes: u64,
++    dtype: crate::sys::mlx::mlx_dtype,
++    shape: &[i32],
++    reason: &str,
++) {
++    if !ctx.is_enabled() {
++        return;
++    }
++    ctx.instant(
++        "mlx.immutable_import_unsupported".to_string(),
++        "ep.input_source",
++        Some(
++            Args::new()
++                .with("source_identity", source_identity.to_string())
++                .with("view_offset", view_offset)
++                .with("bytes", bytes)
++                .with("dtype", dtype as u64)
++                .with("shape", shape.to_vec())
++                .with("status", 1u64)
++                .with("reason", reason.to_string()),
+         ),
+     );
+ }
+@@ -1975,6 +2037,34 @@
+     use super::{CacheState, ComputePath, Summary};
+ 
+     #[test]
++    fn immutable_import_unsupported_records_repeated_exact_keys_and_reason() {
++        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
++        let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
++        for _ in 0..2 {
++            super::immutable_import_unsupported_event(
++                &ctx,
++                u64::MAX,
++                16384,
++                150994944,
++                dtype,
++                &[150994944],
++                "page range unsupported",
++            );
++        }
++        let snapshot = events.events();
++        assert_eq!(snapshot.len(), 2);
++        assert_eq!(snapshot[0].name, "mlx.immutable_import_unsupported");
++        assert_eq!(snapshot[0].args, snapshot[1].args);
++        let args = snapshot[0].args.as_ref().unwrap();
++        assert_eq!(args["source_identity"], u64::MAX.to_string());
++        assert_eq!(args["bytes"].as_u64(), Some(150994944));
++        assert_eq!(args["reason"], "page range unsupported");
++        let disabled = onnx_runtime_tracer::TraceContext::noop();
++        super::immutable_import_unsupported_event(&disabled, 1, 0, 1, dtype, &[1], "unsupported");
++        assert!(!disabled.is_enabled());
++    }
++
++    #[test]
+     fn immutable_import_event_preserves_exact_source_key_and_layout() {
+         let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+         let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;

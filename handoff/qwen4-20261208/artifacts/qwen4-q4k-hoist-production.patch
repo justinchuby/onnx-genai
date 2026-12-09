@@ -1,0 +1,687 @@
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -22,6 +22,21 @@
+     shape: Vec<i32>,
+     permutations: Vec<Permutation>,
+     device_routes: Option<DeviceRouteProof>,
++}
++
++/// Proof that every logical K coordinate maps to one complete source row.
++/// The block reader consumes this capability, never the first-step locality hint.
++pub(crate) struct FullLinearReduction {
++    k: i32,
++    n: i32,
++    expert_stride: usize,
++    column_stride: usize,
++}
++
++impl FullLinearReduction {
++    pub(crate) fn matches(&self, k: i32, n: i32) -> bool {
++        self.k == k && self.n == n
++    }
+ }
+ 
+ /// In-range provenance, not a cached observation of routing values. The TopK is in this
+@@ -742,7 +757,8 @@
+         }
+         let one = ctx.scalar_f32(1.0);
+         let zero = ctx.scalar_i32(0);
+-        let header = self.matmul_header(k, n, trans_b);
++        let linear = self.full_linear_reduction(k, n, trans_b);
++        let header = self.matmul_header_with_linear(k, n, trans_b, linear.as_ref());
+         let Some((y, kind)) = (fused::Matmul {
+             operands: [x, inputs[1], one, one, zero, zero],
+             m,
+@@ -750,6 +766,7 @@
+             n,
+             routing,
+             k_contiguous: self.k_contiguous(k, n, trans_b),
++            q4k_linear: linear.as_ref(),
+             header: &header,
+             shape,
+             dtype,
+@@ -759,6 +776,7 @@
+             return Ok(None);
+         };
+         ctx.mark_fast(match kind {
++            KernelKind::Matvec if linear.is_some() => "mlx_packed_q4k_matvec",
+             KernelKind::Matvec => "mlx_packed_matvec",
+             KernelKind::Tiled => "mlx_packed_tiled_matmul",
+         });
+@@ -791,7 +809,23 @@
+         header
+     }
+ 
++    #[cfg(test)]
+     fn matmul_header(&self, k: i32, n: i32, trans_b: bool) -> String {
++        self.matmul_header_with_linear(
++            k,
++            n,
++            trans_b,
++            self.full_linear_reduction(k, n, trans_b).as_ref(),
++        )
++    }
++
++    fn matmul_header_with_linear(
++        &self,
++        k: i32,
++        n: i32,
++        trans_b: bool,
++        linear: Option<&FullLinearReduction>,
++    ) -> String {
+         let mut header = self.header();
+         let logical = if trans_b {
+             format!("(size_t(expert) * {n} + col) * {k} + k")
+@@ -833,7 +867,86 @@
+ "#
+         )
+         .expect("String writes cannot fail");
++        if let Some(linear) = linear {
++            let expert_stride = linear.expert_stride;
++            let column_stride = linear.column_stride;
++            writeln!(header, "\ninline size_t mlx_weight_source_index(uint expert, uint k, uint col) {{ return size_t(expert) * {expert_stride}ul + size_t(col) * {column_stride}ul + k; }}").expect("String writes cannot fail");
++        }
+         header
++    }
++
++    fn full_linear_reduction(&self, k: i32, n: i32, trans_b: bool) -> Option<FullLinearReduction> {
++        let rank = self.shape.len();
++        if !matches!(self.format, PackedFormat::Q4K)
++            || k <= 0
++            || n <= 0
++            || k % 256 != 0
++            || !(2..=3).contains(&rank)
++            || self.shape[rank - 2 + usize::from(trans_b)] != k
++            || self.shape[rank - 1 - usize::from(trans_b)] != n
++        {
++            return None;
++        }
++        let decoded = self.decode.int_arrays.get("shape")?;
++        // Conservatively retain the original last K dimension. A reshape that
++        // changes its extent, even to another block-aligned extent, stays generic.
++        if decoded.last().copied()? != i64::from(k) {
++            return None;
++        }
++        let source_elements = decoded.iter().try_fold(1usize, |count, &dim| {
++            count.checked_mul(usize::try_from(dim).ok()?)
++        })?;
++        let e = if rank == 3 {
++            usize::try_from(self.shape[0]).ok()?
++        } else {
++            1
++        };
++        let ku = usize::try_from(k).ok()?;
++        let nu = usize::try_from(n).ok()?;
++        if e == 0 || e.checked_mul(nu)?.checked_mul(ku)? != source_elements {
++            return None;
++        }
++        let (expert_stride, column_stride, reduction_stride) = if self.permutations.is_empty() {
++            (
++                if rank == 3 { nu.checked_mul(ku)? } else { 0 },
++                if trans_b { ku } else { 1 },
++                if trans_b { 1 } else { nu },
++            )
++        } else if let [permutation] = self.permutations.as_slice() {
++            if permutation.dimensions != self.shape {
++                return None;
++            }
++            (
++                if rank == 3 {
++                    permutation.source_strides[0]
++                } else {
++                    0
++                },
++                permutation.source_strides[rank - 1 - usize::from(trans_b)],
++                permutation.source_strides[rank - 2 + usize::from(trans_b)],
++            )
++        } else {
++            return None;
++        };
++        if reduction_stride != 1
++            || (e > 1 && expert_stride % ku != 0)
++            || (nu > 1 && column_stride % ku != 0)
++        {
++            return None;
++        }
++        let last = (e - 1)
++            .checked_mul(expert_stride)?
++            .checked_add((nu - 1).checked_mul(column_stride)?)?
++            .checked_add(ku - 1)?;
++        if last >= source_elements {
++            return None;
++        }
++        Some(FullLinearReduction {
++            k,
++            n,
++            expert_stride,
++            column_stride,
++        })
+     }
+ 
+     fn k_contiguous(&self, k: i32, n: i32, trans_b: bool) -> bool {
+@@ -1211,6 +1324,75 @@
+         let mut grouped = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
+         grouped.ints.insert("transB".into(), 1);
+         vec![decode, grouped]
++    }
++
++    #[test]
++    fn q4k_block_reader_requires_a_complete_affine_k_proof() {
++        let decode = source(256).remove(0);
++        let mut weight = FusedWeight {
++            decode,
++            format: PackedFormat::Q4K,
++            shape: vec![2, 4, 256],
++            permutations: vec![],
++            device_routes: None,
++        };
++        let enabled = |weight: &FusedWeight| {
++            weight
++                .matmul_header(256, 4, true)
++                .contains("inline size_t mlx_weight_source_index")
++        };
++        assert!(enabled(&weight));
++        let identity = Permutation {
++            dimensions: weight.shape.clone(),
++            source_strides: vec![1024, 256, 1],
++        };
++        weight.permutations = vec![identity.clone()];
++        assert!(enabled(&weight));
++        weight.permutations = vec![identity.clone(), identity];
++        assert!(
++            weight.k_contiguous(256, 4, true),
++            "a first-step hint is insufficient"
++        );
++        assert!(!enabled(&weight));
++        weight.permutations = vec![Permutation {
++            dimensions: weight.shape.clone(),
++            source_strides: vec![1024, 1, 4],
++        }];
++        assert!(!enabled(&weight));
++        weight.permutations.clear();
++        weight
++            .decode
++            .int_arrays
++            .insert("shape".into(), vec![4, 512]);
++        assert!(
++            !enabled(&weight),
++            "changed original K stays on the generic path"
++        );
++        weight
++            .decode
++            .int_arrays
++            .insert("shape".into(), vec![8, 256]);
++        assert!(
++            enabled(&weight),
++            "row-preserving reshape retains the complete K interval"
++        );
++        weight.permutations = vec![Permutation {
++            dimensions: weight.shape.clone(),
++            source_strides: vec![4096, 256, 1],
++        }];
++        assert!(
++            !enabled(&weight),
++            "affine bounds must cover the actual source"
++        );
++        weight.permutations.clear();
++        weight.format = PackedFormat::Q8_0;
++        assert!(!enabled(&weight));
++        weight.format = PackedFormat::Q4K;
++        assert!(
++            !weight
++                .matmul_header(4, 256, false)
++                .contains("inline size_t mlx_weight_source_index")
++        );
+     }
+ 
+     #[test]
+@@ -1789,3 +1971,7 @@
+         recognize_in_scope(&mut nodes, true, &outputs).unwrap();
+     }
+ }
++
++#[cfg(test)]
++#[path = "q4k_block_tests.rs"]
++mod q4k_block_tests;
+--- a/rust/src/ops/packed/mod.rs
++++ b/rust/src/ops/packed/mod.rs
+@@ -22,7 +22,7 @@
+ 
+ pub(super) use fusion::execute;
+ pub(crate) use fusion::{
+-    FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
++    FullLinearReduction, FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
+     protected_grouped_regions, recognize,
+ };
+ 
+--- a/rust/src/ops/qdq.rs
++++ b/rust/src/ops/qdq.rs
+@@ -869,6 +869,7 @@
+                 n: self.n,
+                 routing: self.routing,
+                 k_contiguous: self.trans_b,
++                q4k_linear: None,
+                 header: &header,
+                 shape,
+                 dtype: F32,
+--- a/rust/src/ops/matmul/fused.rs
++++ b/rust/src/ops/matmul/fused.rs
+@@ -142,12 +142,21 @@
+ // successful dispatch choice directly, without changing tracing or process-global environment.
+ #[cfg(test)]
+ thread_local! {
+-    static TEST_KERNEL_KIND: std::cell::Cell<Option<KernelKind>> = const { std::cell::Cell::new(None) };
++    static TEST_KERNEL_KIND: std::cell::Cell<Option<(KernelKind, &'static std::ffi::CStr)>> = const { std::cell::Cell::new(None) };
+ }
+ 
+ #[cfg(test)]
+ pub(crate) fn take_test_kernel_kind() -> Option<KernelKind> {
+-    TEST_KERNEL_KIND.with(std::cell::Cell::take)
++    TEST_KERNEL_KIND
++        .with(std::cell::Cell::take)
++        .map(|(kind, _)| kind)
++}
++
++#[cfg(test)]
++pub(crate) fn take_test_kernel_name() -> Option<&'static std::ffi::CStr> {
++    TEST_KERNEL_KIND
++        .with(std::cell::Cell::take)
++        .map(|(_, name)| name)
+ }
+ 
+ pub(crate) struct Matmul<'a> {
+@@ -159,6 +168,7 @@
+     pub routing: Option<&'a Routing>,
+     /// Load-order hint; the reader still maps every element to its source address.
+     pub k_contiguous: bool,
++    pub q4k_linear: Option<&'a super::super::packed::FullLinearReduction>,
+     pub header: &'a str,
+     pub shape: &'a [i32],
+     pub dtype: mlx::mlx_dtype,
+@@ -201,11 +211,22 @@
+                 .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
+             inputs.push(("indices", indices));
+             let threads = total * 32;
++            let (name, source) = if self
++                .q4k_linear
++                .is_some_and(|linear| linear.matches(self.k, self.n))
++            {
++                (
++                    c"mlx_weight_matvec_q4k",
++                    include_str!("weight_matvec_q4k.metal"),
++                )
++            } else {
++                (c"mlx_weight_matvec", include_str!("weight_matvec.metal"))
++            };
+             (
+                 [threads, 1, 1],
+                 [threads.min(256), 1, 1],
+-                c"mlx_weight_matvec",
+-                include_str!("weight_matvec.metal"),
++                name,
++                source,
+                 KernelKind::Matvec,
+             )
+         } else {
+@@ -261,7 +282,7 @@
+         }
+         .run(ctx, &inputs)?;
+         #[cfg(test)]
+-        TEST_KERNEL_KIND.with(|observed| observed.set(Some(kind)));
++        TEST_KERNEL_KIND.with(|observed| observed.set(Some((kind, name))));
+         Ok(Some((y, kind)))
+     }
+ }
+--- /dev/null
++++ b/rust/src/ops/matmul/weight_matvec_q4k.metal
+@@ -0,0 +1,50 @@
++size_t out = thread_position_in_grid.x / 32;
++uint lane = thread_position_in_grid.x % 32;
++if (out >= size_t(M) * S * N) { return; }
++uint col = out % N;
++size_t route = out / N;
++uint row = route / S;
++uint expert = GROUPED ? uint(indices[route]) : 0;
++float sum = 0.0f;
++size_t first = mlx_weight_source_index(expert, 0, col);
++// The packed proof certifies the complete linear K interval. Irregular/partial block rows keep
++// the original expression instead of inventing a quantization tail contract.
++if ((first % 256) != 0 || (K % 256) != 0) {
++    for (uint k = lane; k < K; k += 32) {
++        float weight = float(WT(mlx_weight_w(w, wscale, wzero, expert, k, col)));
++        sum = precise::fma(mlx_weight_x(x, xscale, xzero, row, k), weight, sum);
++    }
++} else {
++    for (uint block_k = 0; block_k < K; block_k += 256) {
++        size_t index = mlx_weight_source_index(expert, block_k, col);
++        device const uchar* b = w + (index / 256) * 144;
++        float d = mlx_packed_half(b, 0);
++        float dmin = mlx_packed_half(b, 2);
++        uint scales0 = uint(b[4]) | (uint(b[5]) << 8) | (uint(b[6]) << 16) | (uint(b[7]) << 24);
++        uint scales1 = uint(b[8]) | (uint(b[9]) << 8) | (uint(b[10]) << 16) | (uint(b[11]) << 24);
++        uint scales2 = uint(b[12]) | (uint(b[13]) << 8) | (uint(b[14]) << 16) | (uint(b[15]) << 24);
++        #pragma unroll
++        for (uint group = 0; group < 8; ++group) {
++            uint shift = (group % 4) * 8;
++            uint scale, minimum;
++            if (group < 4) {
++                scale = (scales0 >> shift) & 63;
++                minimum = (scales1 >> shift) & 63;
++            } else {
++                uint tail = (scales2 >> shift) & 255;
++                scale = (tail & 15) | (((scales0 >> (shift + 6)) & 3) << 4);
++                minimum = (tail >> 4) | (((scales1 >> (shift + 6)) & 3) << 4);
++            }
++            float scaled_d = precise::fma(d, float(scale), -0.0f);
++            float scaled_min = precise::fma(dmin, float(minimum), -0.0f);
++            uint q = (uint(b[16 + (group / 2) * 32 + lane]) >> (4 * (group % 2))) & 15;
++            float value = precise::fma(scaled_d, float(q), -0.0f);
++            value = precise::fma(-1.0f, scaled_min, value);
++            float weight = float(WT(value));
++            uint k = block_k + group * 32 + lane;
++            sum = precise::fma(mlx_weight_x(x, xscale, xzero, row, k), weight, sum);
++        }
++    }
++}
++sum = simd_sum(sum);
++if (lane == 0) { y[out] = WT(sum); }
+--- /dev/null
++++ b/rust/src/ops/packed/q4k_block_tests.rs
+@@ -0,0 +1,297 @@
++//! Numerical regression for the blocked Q4K reader against the unchanged generic shader.
++use super::*;
++use crate::engine::Plan;
++use crate::mlx::{Array, Stream, VectorArray};
++
++fn evaluate(array: mlx::mlx_array) {
++    let mut roots = VectorArray::new();
++    roots.append(array);
++    crate::mlx::eval(&roots).unwrap();
++}
++
++#[test]
++#[ignore = "requires actual Metal execution; run under the host computation lock"]
++fn q4k_block_reader_preserves_rounding_boundaries_offsets_and_nonfinite_values() {
++    for dtype in [
++        mlx::mlx_dtype__MLX_FLOAT32,
++        mlx::mlx_dtype__MLX_FLOAT16,
++        mlx::mlx_dtype__MLX_BFLOAT16,
++    ] {
++        let round = |v: f32| {
++            if dtype == mlx::mlx_dtype__MLX_FLOAT16 {
++                half::f16::from_f32(v).to_f32()
++            } else if dtype == mlx::mlx_dtype__MLX_BFLOAT16 {
++                half::bf16::from_f32(v).to_f32()
++            } else {
++                v
++            }
++        };
++
++        for (k, n, experts, nonfinite) in [
++            (1, 256, 1, false),
++            (33, 256, 2, false),
++            (257, 256, 2, false),
++            (511, 256, 2, false),
++            (768, 256, 1, false),
++            (512, 3, 2, false),
++            (512, 17, 2, false),
++            (256, 8, 1, true),
++            (0, 3, 1, false),
++            (256, 0, 1, false),
++        ] {
++            let count = k * n * experts;
++            assert_eq!(count % 256, 0);
++            let mut encoded = vec![0u8; count as usize / 256 * 144];
++            for (block, b) in encoded.chunks_exact_mut(144).enumerate() {
++                let d = if nonfinite {
++                    [0x7c00u16, 0xfc00, 0x7e01, 0x7c01, 0, 0x8000, 0x3000, 0x3000][block % 8]
++                } else {
++                    0x3000
++                };
++                let dmin = if nonfinite && block % 8 == 7 {
++                    0x7c00u16
++                } else {
++                    0x2800
++                };
++                b[..2].copy_from_slice(&d.to_le_bytes());
++                b[2..4].copy_from_slice(&dmin.to_le_bytes());
++                for (i, v) in b[4..].iter_mut().enumerate() {
++                    *v = ((i * 37 + block * 13 + 5) % 256) as u8;
++                }
++            }
++            let decoded = if count > 0 {
++                super::super::decode_packed(&encoded, PackedFormat::Q4K, &[count as i64 / 256, 256])
++                    .unwrap()
++            } else {
++                vec![]
++            };
++            for offset in [0, 17] {
++                let stream = Stream::new_default_gpu();
++                let mut plan = Plan::new(vec![]);
++                let mut ctx = TranslationContext::new(
++                    &mut plan,
++                    std::ptr::null(),
++                    std::ptr::null_mut(),
++                    stream.as_raw(),
++                    &crate::resources::OperationResources::UNMANAGED,
++                );
++                let mut padded = vec![123u8; offset];
++                padded.extend_from_slice(&encoded);
++                padded.extend_from_slice(&[222; 19]);
++                let all = ctx.keep(Array::from_data(
++                    padded.as_ptr().cast(),
++                    &[padded.len() as i32],
++                    mlx::mlx_dtype__MLX_UINT8,
++                ));
++                let packed = ctx
++                    .slice(all, &[offset as i32], &[(offset + encoded.len()) as i32])
++                    .unwrap();
++                let values: Vec<f32> = (0..k).map(|i| ((i % 7) as f32 - 3.0) / 128.0).collect();
++                let x = ctx.keep(Array::from_data(
++                    values.as_ptr().cast(),
++                    &[1, k],
++                    mlx::mlx_dtype__MLX_FLOAT32,
++                ));
++                let x = ctx.astype(x, dtype).unwrap();
++                let one = ctx.scalar_f32(1.0);
++                let zero = ctx.scalar_i32(0);
++                let indices =
++                    ctx.from_host_i64(&(0..i64::from(experts)).collect::<Vec<_>>(), &[1, experts]);
++                let mut header = format!(
++                    "{}\ninline size_t mlx_packed_source_index(size_t i) {{ return i; }}\ntemplate<typename X,typename S,typename Z> inline float mlx_weight_x(X x,S,Z,uint row,uint k) {{ return float(x[size_t(row)*{k}+k]); }}\ntemplate<typename W,typename S,typename Z> inline float mlx_weight_w(W w,S,Z,uint expert,uint k,uint col) {{ return mlx_packed_value<8, 256, 144>(w, (size_t(expert)*{n}+col)*{k}+k); }}\n",
++                    gpu::DECODE
++                );
++                header.push_str(&format!("\ninline size_t mlx_weight_source_index(uint expert,uint k,uint col) {{ return (size_t(expert)*{n}+col)*{k}+k; }}\n"));
++                let mut result = Vec::new();
++                for reader in 0..2 {
++                    let hoist = reader != 0;
++                    let shape = [1, experts, n];
++                    let total = experts * n;
++                    let y = if total == 0 || k == 0 {
++                        ctx.zeros(&shape, dtype).unwrap()
++                    } else {
++                        crate::mlx::metal::Kernel {
++                            name: if hoist {
++                                c"mlx_weight_matvec_q4k"
++                            } else {
++                                c"mlx_weight_matvec"
++                            },
++                            source: if hoist {
++                                include_str!("../matmul/weight_matvec_q4k.metal")
++                            } else {
++                                include_str!("../matmul/weight_matvec.metal")
++                            },
++                            header: &header,
++                            templates: &[
++                                ("M", 1),
++                                ("K", k),
++                                ("N", n),
++                                ("S", experts),
++                                ("GROUPED", 1),
++                                ("K_CONTIGUOUS", 1),
++                            ],
++                            shape: &shape,
++                            dtype,
++                            grid: [total * 32, 1, 1],
++                            group: [(total * 32).min(256), 1, 1],
++                        }
++                        .run(
++                            &mut ctx,
++                            &[
++                                ("x", x),
++                                ("w", packed),
++                                ("xscale", one),
++                                ("wscale", one),
++                                ("xzero", zero),
++                                ("wzero", zero),
++                                ("indices", indices),
++                            ],
++                        )
++                        .unwrap()
++                    };
++                    evaluate(y);
++                    let array = std::mem::ManuallyDrop::new(Array::from_raw(y));
++                    assert_eq!(array.shape(), vec![1, i64::from(experts), i64::from(n)]);
++                    let raw_bits = if total == 0 {
++                        vec![]
++                    } else {
++                        unsafe {
++                            std::slice::from_raw_parts(
++                                ctx.host_ptr(y),
++                                total as usize * mlx::mlx_dtype_size(dtype),
++                            )
++                        }
++                        .to_vec()
++                    };
++                    let y = ctx.astype(y, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
++                    evaluate(y);
++                    let actual = if total == 0 {
++                        vec![]
++                    } else {
++                        unsafe {
++                            std::slice::from_raw_parts(
++                                mlx::mlx_array_data_float32(y),
++                                total as usize,
++                            )
++                        }
++                        .to_vec()
++                    };
++                    for (row, &value) in actual.iter().enumerate() {
++                        let expected: f64 = if k == 0 {
++                            0.0
++                        } else {
++                            values
++                                .iter()
++                                .zip(&decoded[row * k as usize..(row + 1) * k as usize])
++                                .map(|(&a, &b)| f64::from(round(a)) * f64::from(round(b)))
++                                .sum()
++                        };
++                        let expected = f64::from(round(expected as f32));
++                        if expected.is_nan() {
++                            assert!(value.is_nan());
++                        } else if expected.is_infinite() {
++                            assert_eq!(value as f64, expected);
++                        } else {
++                            assert!(
++                                (value as f64 - expected).abs() <= 2e-4 * (1.0 + expected.abs()),
++                                "k{k} n{n} offset{offset}: {value} vs {expected}"
++                            );
++                        }
++                    }
++                    result.push(raw_bits);
++                }
++                assert_eq!(
++                    result[0], result[1],
++                    "Q4K k{k},n{n},e{experts},offset{offset},nonfinite{nonfinite}: shader rounding/order changed"
++                );
++            }
++        }
++    }
++}
++
++#[test]
++#[ignore = "requires actual Metal execution; run under the host computation lock"]
++fn q4k_block_reader_production_dispatch_is_selected() {
++    use crate::engine::{OutRef, Plan};
++    let stream = Stream::new_default_gpu();
++    let mut plan = Plan::new(vec![]);
++    let mut ctx = TranslationContext::new(
++        &mut plan,
++        std::ptr::null(),
++        std::ptr::null_mut(),
++        stream.as_raw(),
++        &crate::resources::OperationResources::UNMANAGED,
++    );
++    let reference = |name: &str| TensorRef {
++        name: name.into(),
++        source: Src::Intermediate,
++        ..TensorRef::absent()
++    };
++    let output = |name: &str| OutRef {
++        name: name.into(),
++        external: false,
++        ctx_index: 0,
++        otype: FLOAT,
++    };
++    let mut encoded = vec![0u8; 2 * 3 * 144];
++    for (row, block) in encoded.chunks_exact_mut(144).enumerate() {
++        block[..2].copy_from_slice(&0x3000u16.to_le_bytes());
++        block[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
++        block[4..16].fill(0x11);
++        block[16..].fill((row + 1) as u8);
++    }
++    let packed = ctx.keep(Array::from_data(
++        encoded.as_ptr().cast(),
++        &[encoded.len() as i32],
++        mlx::mlx_dtype__MLX_UINT8,
++    ));
++    ctx.bind(&output("packed"), packed);
++    let input: Vec<f32> = (0..256).map(|i| ((i % 7) as f32 - 3.0) / 128.0).collect();
++    let x = ctx.keep(Array::from_data(
++        input.as_ptr().cast(),
++        &[1, 256],
++        mlx::mlx_dtype__MLX_FLOAT32,
++    ));
++    ctx.bind(&output("x"), x);
++    let indices = ctx.from_host_i64(&[0, 1], &[1, 2]);
++    ctx.bind(&output("indices"), indices);
++    let mut dq = NodeDesc::new(
++        "DequantizePacked".into(),
++        String::new(),
++        29,
++        CompileShapeSafety::Shapeless,
++    );
++    dq.inputs = vec![reference("packed")];
++    dq.outputs = vec![output("decoded")];
++    dq.strings.insert("format".into(), "gguf:q4_k".into());
++    dq.int_arrays.insert("shape".into(), vec![2, 3, 256]);
++    let mut mm = NodeDesc::new(
++        "GroupedMatMul".into(),
++        String::new(),
++        29,
++        CompileShapeSafety::Shapeless,
++    );
++    mm.inputs = vec![reference("x"), reference("decoded"), reference("indices")];
++    mm.outputs = vec![output("y")];
++    mm.ints.insert("transB".into(), 1);
++    let mut nodes = vec![dq, mm];
++    recognize_with_policy(&mut nodes, true).unwrap();
++    let _ = fused::take_test_kernel_name();
++    assert!(execute(&mut ctx, &nodes[1]).unwrap());
++    assert_eq!(
++        fused::take_test_kernel_name(),
++        Some(c"mlx_weight_matvec_q4k")
++    );
++    let y = ctx.resolve(&reference("y")).unwrap();
++    evaluate(y);
++    let actual = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), 6) };
++    let decoded = super::super::decode_packed(&encoded, PackedFormat::Q4K, &[2, 3, 256]).unwrap();
++    for (row, &value) in actual.iter().enumerate() {
++        let expected: f64 = input
++            .iter()
++            .zip(&decoded[row * 256..(row + 1) * 256])
++            .map(|(&a, &b)| f64::from(a) * f64::from(b))
++            .sum();
++        assert!((f64::from(value) - expected).abs() <= 2e-4 * (1.0 + expected.abs()));
++    }
++}

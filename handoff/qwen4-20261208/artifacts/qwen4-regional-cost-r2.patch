@@ -1,0 +1,340 @@
+--- a/rust/src/ops/packed/fusion.rs
++++ b/rust/src/ops/packed/fusion.rs
+@@ -1329,7 +1329,7 @@
+         ));
+         let mut plan = crate::engine::Plan::new(nodes);
+         plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
+-        plan.regional = crate::regional::Schedule::build(&plan.nodes);
++        plan.regional = crate::regional::Schedule::build_for_test(&plan.nodes);
+         assert!(
+             !plan.general.enabled,
+             "private runtime dependencies are not yet capture parameters"
+@@ -1365,7 +1365,7 @@
+             node.compile_shape_safety = CompileShapeSafety::Shapeless;
+         }
+         recognize_with_policy(&mut nodes, true).unwrap();
+-        let schedule = crate::regional::Schedule::build(&nodes).unwrap();
++        let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+         let outputs = schedule.captured_outputs();
+         assert!(outputs.contains(&"x") && outputs.contains(&"result"));
+         assert!(!outputs.contains(&"decoded") && !outputs.contains(&"view"));
+@@ -1571,7 +1571,7 @@
+         }
+         let _ = fused::take_test_kernel_kind();
+         if regional {
+-            let mut schedule = crate::regional::Schedule::build(&nodes).unwrap();
++            let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+             let outputs = schedule.captured_outputs();
+             assert!(outputs.contains(&"scores") && outputs.contains(&"result"));
+             assert!(!outputs.contains(&"decoded"));
+--- a/rust/src/ops/qdq.rs
++++ b/rust/src/ops/qdq.rs
+@@ -1283,7 +1283,7 @@
+             nodes: vec![hidden],
+         });
+         let mut nodes = vec![unique, math, branch];
+-        let schedule = crate::regional::Schedule::build(&nodes).unwrap();
++        let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+         assert_eq!(
+             schedule.captured_outputs(),
+             ["M"],
+@@ -1291,7 +1291,7 @@
+         );
+         nodes[2].subgraphs[0].input_names.push("M".into());
+         assert!(
+-            crate::regional::Schedule::build(&nodes).is_none(),
++            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+             "a body-local formal shadows the private dependency's outer spelling"
+         );
+         nodes[2].subgraphs[0].input_names.clear();
+@@ -1303,12 +1303,12 @@
+             .inputs[0]
+             .source = Src::Initializer;
+         assert!(
+-            crate::regional::Schedule::build(&nodes).is_none(),
++            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+             "private initializer refs never capture a same-named outer intermediate"
+         );
+         nodes[2].subgraphs[0].nodes[0].qdq = None;
+         assert!(
+-            crate::regional::Schedule::build(&nodes).is_none(),
++            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+             "removing the private reference leaves no live prefix output"
+         );
+     }
+--- a/rust/src/regional.rs
++++ b/rust/src/regional.rs
+@@ -16,6 +16,35 @@
+ 
+ pub(crate) struct Schedule {
+     regions: Vec<Region>,
++}
++
++/// Diagnostic structural cost gate, read once while constructing each schedule.
++/// Counts ONNX nodes, including views/constants: this is an explicit A/B knob,
++/// not an estimate of GPU work or a model-specific performance promise.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct RegionPolicy {
++    minimum_nodes: usize,
++}
++impl Default for RegionPolicy {
++    fn default() -> Self {
++        Self { minimum_nodes: 1 }
++    }
++}
++impl RegionPolicy {
++    fn parse_minimum(value: &str) -> Result<Self, String> {
++        let minimum_nodes = value.parse::<usize>().ok().filter(|n| (1..=4096).contains(n))
++            .ok_or_else(|| "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES must be an integer in 1..=4096; unset it to retain the default policy".to_string())?;
++        Ok(Self { minimum_nodes })
++    }
++    fn from_environment() -> Result<Self, String> {
++        match std::env::var("ONNXRUNTIME_EP_MLX_MIN_REGION_NODES") {
++            Ok(value) => Self::parse_minimum(&value),
++            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
++            Err(error) => Err(format!(
++                "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES is not valid UTF-8: {error}; unset it before constructing the plan"
++            )),
++        }
++    }
+ }
+ 
+ struct Schema {
+@@ -251,6 +280,22 @@
+     }
+ 
+     pub(crate) fn build(nodes: &[NodeDesc]) -> Option<Self> {
++        let policy = match RegionPolicy::from_environment() {
++            Ok(policy) => policy,
++            Err(error) => {
++                log::warn!("MLX regional capture disabled: {error}");
++                return None;
++            }
++        };
++        Self::build_with_policy(nodes, policy)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn build_for_test(nodes: &[NodeDesc]) -> Option<Self> {
++        Self::build_with_policy(nodes, RegionPolicy::default())
++    }
++
++    fn build_with_policy(nodes: &[NodeDesc], policy: RegionPolicy) -> Option<Self> {
+         // Leave recognized decoded roots and their views lazy in the parent.
+         // A compiled region output would evaluate a complete decoded bank even
+         // though the strict grouped consumer only needs its encoded source.
+@@ -309,6 +354,10 @@
+             let mut end = start + 1;
+             while end < nodes.len() && safe[end] {
+                 end += 1;
++            }
++            if end - start < policy.minimum_nodes {
++                start = end;
++                continue;
+             }
+             let (template, arguments, fixed_initializers) = parameterized(&nodes[start..end]);
+             // Recheck the entire parameterized region: outside values must not
+@@ -701,6 +750,34 @@
+     }
+ 
+     #[test]
++    fn regional_cost_policy_is_bounded_and_keeps_unsupported_work_eager() {
++        for invalid in [
++            "",
++            "0",
++            "-1",
++            "4097",
++            "999999999999999999999999999999",
++            "16.0",
++            " 16",
++        ] {
++            assert!(RegionPolicy::parse_minimum(invalid).is_err(), "{invalid:?}");
++        }
++        for count in [1, 8, 16, 32, 4096] {
++            assert_eq!(
++                RegionPolicy::parse_minimum(&count.to_string())
++                    .unwrap()
++                    .minimum_nodes,
++                count
++            );
++        }
++        assert_eq!(RegionPolicy::default().minimum_nodes, 1);
++        let nodes = mixed();
++        let keep = Schedule::build_with_policy(&nodes, RegionPolicy { minimum_nodes: 3 }).unwrap();
++        assert_eq!(keep.regions[0].schema.range, 1..4);
++        assert!(Schedule::build_with_policy(&nodes, RegionPolicy { minimum_nodes: 4 }).is_none());
++    }
++
++    #[test]
+     fn regional_schema_retains_intermediate_weight_arguments_and_residual_liveouts() {
+         let mut nodes = mixed();
+         nodes.push(node(
+@@ -708,7 +785,7 @@
+             vec![input("M", Src::Intermediate, 0)],
+             &[("Z", true)],
+         ));
+-        let schedule = Schedule::build(&nodes)
++        let schedule = Schedule::build_for_test(&nodes)
+             .expect("pure mathematical suffix should form an internal region");
+         assert_eq!(schedule.regions.len(), 1);
+         let region = &schedule.regions[0];
+@@ -746,7 +823,7 @@
+             nodes: vec![],
+         });
+         nodes.push(branch);
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         assert_eq!(
+             schedule.regions[0].schema.outputs,
+             ["M", "Y"],
+@@ -775,7 +852,7 @@
+         });
+         nodes.push(outer);
+         assert!(
+-            Schedule::build(&nodes)
++            Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -784,7 +861,7 @@
+             .input_names
+             .push("M".into());
+         assert!(
+-            !Schedule::build(&nodes)
++            !Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -800,7 +877,7 @@
+             ),
+         );
+         assert!(
+-            !Schedule::build(&nodes)
++            !Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -809,7 +886,7 @@
+         body.nodes.remove(0);
+         body.local_initializer_names.push("M".into());
+         assert!(
+-            !Schedule::build(&nodes)
++            !Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -829,7 +906,7 @@
+         });
+         nodes.push(branch);
+         assert!(
+-            !Schedule::build(&nodes)
++            !Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -838,7 +915,7 @@
+             .local_initializer_names
+             .clear();
+         assert!(
+-            Schedule::build(&nodes)
++            Schedule::build_for_test(&nodes)
+                 .unwrap()
+                 .captured_outputs()
+                 .contains(&"M")
+@@ -847,7 +924,7 @@
+ 
+     #[test]
+     fn regional_bindings_use_current_same_shape_x_weights_and_empty_arrays() {
+-        let schedule = Schedule::build(&mixed()).unwrap();
++        let schedule = Schedule::build_for_test(&mixed()).unwrap();
+         let region = &schedule.regions[0];
+         for (x, weight) in [
+             (vec![1., 2.], vec![3., 4.]),
+@@ -887,7 +964,7 @@
+         // A runtime bank may have immutable bytes, but unlike a Graph
+         // initializer its binding has not been certified constant by parsing.
+         assert!(!nodes[1].inputs[1].constant);
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         assert!(!schedule.regions[0].schema.arguments[1].constant);
+         let template = schedule.regions[0].state.template.plan.borrow();
+         let weight = &template.nodes[0].inputs[1];
+@@ -912,7 +989,7 @@
+     fn regional_fixed_graph_initializer_is_constant_without_copying_large_payload() {
+         let mut nodes = mixed();
+         fixed_metadata(&mut nodes[1].inputs[1]);
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let region = &schedule.regions[0];
+         assert_eq!(region.schema.arguments.len(), 1);
+         assert_eq!(region.schema.arguments[0].name, "U");
+@@ -938,7 +1015,7 @@
+         // Metadata and an immutable source view are insufficient: only the
+         // parser's constant-initializer certification makes the binding fixed.
+         nodes[1].inputs[1].constant = false;
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let region = &schedule.regions[0];
+         assert!(region.schema.fixed_initializers.is_empty());
+         assert_eq!(region.schema.arguments.len(), 2);
+@@ -959,7 +1036,7 @@
+         second.name = "V".into();
+         second.ctx_index = 2;
+         nodes[3].inputs[1] = second;
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let region = &schedule.regions[0];
+         let parent_owner = Arc::new(vec![7u8, 8, 9]);
+         let weak = Arc::downgrade(&parent_owner);
+@@ -1005,7 +1082,7 @@
+         metadata.shape = vec![16];
+         metadata.dtype = 2;
+         metadata.count = 16;
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let schema = &schedule.regions[0].schema;
+         let storage = Arc::new(crate::host_bytes::HostBytes::from(vec![11u8; 16]));
+         let weak = Arc::downgrade(&storage);
+@@ -1055,7 +1132,7 @@
+             &[("Y", true)],
+         );
+         let nodes = vec![literal, matmul];
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let region = &schedule.regions[0];
+         assert_eq!(region.schema.range, 1..2);
+         assert_eq!(
+@@ -1096,7 +1173,7 @@
+ 
+     #[test]
+     fn regional_guard_decline_is_permanent_and_precedes_output_publication() {
+-        let mut schedule = Schedule::build(&mixed()).unwrap();
++        let mut schedule = Schedule::build_for_test(&mixed()).unwrap();
+         let state = &mut schedule.regions[0].state;
+         assert!(
+             state.accept_outputs(1, 3, 1).is_err(),
+@@ -1134,7 +1211,7 @@
+             count: 4,
+             owned: Some(storage.clone()),
+         });
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         let region = &schedule.regions[0];
+         assert_eq!(
+             region.schema.arguments.len(),
+@@ -1199,11 +1276,11 @@
+             &[("reshaped", true)],
+         );
+         nodes.push(reshape);
+-        let schedule = Schedule::build(&nodes).unwrap();
++        let schedule = Schedule::build_for_test(&nodes).unwrap();
+         assert!(schedule.regions.iter().all(|r| r.schema.range.end <= 4));
+-        assert!(Schedule::build(&[nodes[0].clone()]).is_none());
+-        assert!(
+-            Schedule::build(&nodes[1..4]).is_none(),
++        assert!(Schedule::build_for_test(&[nodes[0].clone()]).is_none());
++        assert!(
++            Schedule::build_for_test(&nodes[1..4]).is_none(),
+             "whole-safe graphs keep existing whole compilation"
+         );
+         let mut nested = nodes[1].clone();

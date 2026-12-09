@@ -1,0 +1,519 @@
+diff --git a/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs b/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
+index f93f52489..72a4096eb 100644
+--- a/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
++++ b/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
+@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
+     let mut plan_only = false;
+     let mut benchmark = None;
+     let mut device = NativeDecodeDevice::Cpu;
++    let mut offload_graph = false;
+     loop {
+         match args.first().map(String::as_str) {
+             Some("--plan-only") => {
+@@ -34,6 +35,10 @@ fn main() -> anyhow::Result<()> {
+                 benchmark = Some((values[0], values[1], values[2]));
+                 args.drain(..4);
+             }
++            Some("--hybrid-graph") => {
++                offload_graph = true;
++                args.remove(0);
++            }
+             Some("--hybrid-experts") => {
+                 ensure!(
+                     args.len() >= 10,
+@@ -44,6 +49,7 @@ fn main() -> anyhow::Result<()> {
+                     registration_name: None,
+                     provider_name: args[2].clone(),
+                     device_label: args[3].clone(),
++                    offload_graph: false,
+                     cache: onnx_runtime_ep_api::ExpertCachePolicy::new(
+                         args[4]
+                             .parse()
+@@ -72,12 +78,18 @@ fn main() -> anyhow::Result<()> {
+     }
+     ensure!(
+         args.len() >= 5,
+-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
++        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-graph] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+     );
+     ensure!(
+         !plan_only || benchmark.is_none(),
+         "--plan-only and --benchmark are mutually exclusive"
+     );
++    if offload_graph {
++        let NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut device else {
++            anyhow::bail!("--hybrid-graph requires --hybrid-experts with an explicit plugin and arenas");
++        };
++        *offload_graph = true;
++    }
+     let prefix = PathBuf::from(&args[1]);
+     let host_bytes: u64 = args[2]
+         .parse()
+diff --git a/crates/onnx-genai-engine/src/engine/decode_backend.rs b/crates/onnx-genai-engine/src/engine/decode_backend.rs
+index c4c03d464..74e741300 100644
+--- a/crates/onnx-genai-engine/src/engine/decode_backend.rs
++++ b/crates/onnx-genai-engine/src/engine/decode_backend.rs
+@@ -664,6 +664,7 @@ mod hybrid_expert_backend_tests {
+             registration_name: None,
+             provider_name: "test_target".into(),
+             device_label: "test_device".into(),
++            offload_graph: false,
+             host_arenas: crate::NativePluginHostArenaCapacities {
+                 weights: 1 << 20,
+                 session_workspace: 1 << 20,
+@@ -693,15 +694,20 @@ mod hybrid_expert_backend_tests {
+     #[cfg(feature = "native-backend")]
+     #[test]
+     fn hybrid_expert_offloading_preserves_explicit_native_configuration() {
+-        let selected = device();
+-        let config = EngineConfig {
+-            decode_backend: EngineDecodeBackend::Native,
+-            native_device: Some(selected.clone()),
+-            ..Default::default()
+-        };
+-        let actual = admit_hybrid_expert_backend(config).unwrap();
+-        assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
+-        assert_eq!(actual.native_device, Some(selected));
++        for graph_offload in [false, true] {
++            let mut selected = device();
++            if let crate::NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut selected {
++                *offload_graph = graph_offload;
++            }
++            let config = EngineConfig {
++                decode_backend: EngineDecodeBackend::Native,
++                native_device: Some(selected.clone()),
++                ..Default::default()
++            };
++            let actual = admit_hybrid_expert_backend(config).unwrap();
++            assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
++            assert_eq!(actual.native_device, Some(selected));
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/onnx-genai-engine/src/native_decode_device.rs b/crates/onnx-genai-engine/src/native_decode_device.rs
+index d0a5179dc..d777a108f 100644
+--- a/crates/onnx-genai-engine/src/native_decode_device.rs
++++ b/crates/onnx-genai-engine/src/native_decode_device.rs
+@@ -31,8 +31,9 @@ pub enum NativeDecodeDevice {
+     Cuda {
+         index: Option<u32>,
+     },
+-    /// Keep the graph, routing and mutable state on CPU while placing eligible
+-    /// exported expert programs on a strict tensor-body plugin. The cache byte
++    /// Place eligible exported expert programs on a strict tensor-body plugin.
++    /// Optionally offload other supported graph partitions to the same target,
++    /// retaining CPU fallback for unsupported operations. The cache byte
+     /// limit applies to each exporting operation, not the entire model or VRAM.
+     HybridExperts {
+         library: std::path::PathBuf,
+@@ -44,6 +45,9 @@ pub enum NativeDecodeDevice {
+         /// imports and bounded plugin scratch under this Engine's Host domain.
+         host_arenas: NativePluginHostArenaCapacities,
+         cache: onnx_runtime_ep_api::ExpertCachePolicy,
++        /// Let the plugin claim non-expert graph partitions after sparse/routed
++        /// normalization. False keeps graph execution on the CPU primary.
++        offload_graph: bool,
+     },
+     Plugin {
+         library: std::path::PathBuf,
+@@ -86,7 +90,7 @@ pub(crate) fn hybrid_expert_execution_provider(
+     device: &NativeDecodeDevice,
+     cpu: std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+ ) -> anyhow::Result<(
+-    std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
++    std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+     std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+ )> {
+     use anyhow::Context;
+@@ -97,6 +101,7 @@ pub(crate) fn hybrid_expert_execution_provider(
+         device_label,
+         host_arenas,
+         cache,
++        offload_graph,
+     } = device
+     else {
+         anyhow::bail!(
+@@ -116,6 +121,19 @@ pub(crate) fn hybrid_expert_execution_provider(
+             onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(*cache),
+         )
+         .context("install target expert cache on the original CPU execution provider")?;
++    let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
++        std::sync::Arc::new(
++            onnx_runtime_session::PluginExecutionProvider::new(
++                library.clone(), registration_name.clone(), provider_name.clone(),
++                device_label.clone(), provider,
++            ).with_context(|| format!(
++                "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
++                library.display()
++            ))?,
++        )
++    } else {
++        provider
++    };
+     Ok((provider, std::sync::Arc::new(resources)))
+ }
+ 
+diff --git a/crates/onnx-runtime-ep-api/src/provider.rs b/crates/onnx-runtime-ep-api/src/provider.rs
+index 1d2da45de..581927d9c 100644
+--- a/crates/onnx-runtime-ep-api/src/provider.rs
++++ b/crates/onnx-runtime-ep-api/src/provider.rs
+@@ -2906,7 +2906,20 @@ pub trait ExecutionProvider: Send + Sync {
+         false
+     }
+ 
+-    /// EP-specific optimization passes, run after the generic optimizer.
++    /// Normalize boundaries that must remain with this provider before an
++    /// enclosing provider partitions the remaining source graph. These passes
++    /// must not lower unrelated compute into provider-private operations.
++    /// Hosts run this phase before `custom_passes`; a composite provider runs
++    /// its fallback's preparation before its own claims, then the fallback's
++    /// ordinary passes on the remaining graph. Each phase runs exactly once.
++    fn partition_preparation_passes(
++        &self,
++    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
++        Vec::new()
++    }
++
++    /// EP-specific optimization passes, after partition preparation and the
++    /// generic optimizer. Composite providers preserve their fallback's order.
+     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+         Vec::new()
+     }
+diff --git a/crates/onnx-runtime-ep-cpu/src/optimizer.rs b/crates/onnx-runtime-ep-cpu/src/optimizer.rs
+index 14996de1f..16fd06601 100644
+--- a/crates/onnx-runtime-ep-cpu/src/optimizer.rs
++++ b/crates/onnx-runtime-ep-cpu/src/optimizer.rs
+@@ -82,12 +82,24 @@ impl Default for ProjectionFusion {
+ 
+ /// The ordered CPU EP optimization registry.
+ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
+-    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
++    let mut passes = cpu_partition_preparation_passes();
++    passes.extend(cpu_compute_optimization_passes());
++    passes
++}
++
++/// Preserve sparse reads and routed projection boundaries before an enclosing
++/// device provider claims the remaining standard compute. In particular, a
++/// rejected device decode must not materialize an entire sparse table on CPU.
++pub(crate) fn cpu_partition_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
++    vec![
+         Box::new(onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion),
+         Box::new(onnx_runtime_optimizer::affine_gather::AffineGatherFusion),
+         Box::new(onnx_runtime_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
+-        Box::new(CpuSiluFusion),
+-    ];
++    ]
++}
++
++pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
++    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(CpuSiluFusion)];
+     let projection_fusion = ProjectionFusion::new();
+     if projection_fusion.enabled() {
+         passes.push(Box::new(projection_fusion));
+diff --git a/crates/onnx-runtime-ep-cpu/src/provider.rs b/crates/onnx-runtime-ep-cpu/src/provider.rs
+index 289c9537a..0f90837ec 100644
+--- a/crates/onnx-runtime-ep-cpu/src/provider.rs
++++ b/crates/onnx-runtime-ep-cpu/src/provider.rs
+@@ -30,7 +30,7 @@ use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout}
+ 
+ use crate::CpuMemoryResources;
+ use crate::kernels::build_cpu_registry_with_resources;
+-use crate::optimizer::cpu_optimization_passes;
++use crate::optimizer::{cpu_compute_optimization_passes, cpu_partition_preparation_passes};
+ 
+ /// CPU execution provider. Always available; the fallback EP for any op.
+ ///
+@@ -137,6 +137,29 @@ fn default_cpu_memory() -> std::sync::Arc<dyn onnx_runtime_memory_api::DeviceAll
+ }
+ 
+ impl CpuExecutionProvider {
++    /// The explicit expert target determines which boundaries must survive an
++    /// enclosing device claim. Ordinary CPU/plugin placement retains its prior
++    /// optimization order and does not preempt standard grouped device kernels.
++    fn expert_boundary_passes(
++        &self,
++    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
++        let mut passes = cpu_partition_preparation_passes();
++        if self.context.registry.supports(
++            onnx_runtime_ir::routed_moe::softmax_first::OP,
++            onnx_runtime_ir::RUNTIME_DOMAIN,
++            1,
++        ) {
++            // Source arithmetic must be recognized before CPU SiLU/identity
++            // rewrites; this remains immediately after grouped normalization.
++            passes.insert(1, Box::new(
++                onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
++                    crate::kernels::routed_moe::softmax_first::admits,
++                ),
++            ));
++        }
++        passes
++    }
++
+     /// Construct a CPU EP bound to `CPU:0` with all Phase-1 kernels registered.
+     pub fn new() -> Result<Self> {
+         Self::with_resources(CpuMemoryResources::default())
+@@ -1194,29 +1217,30 @@ impl ExecutionProvider for CpuExecutionProvider {
+         factory.create(&versioned, shapes)
+     }
+ 
+-    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+-        let mut passes = cpu_optimization_passes();
+-        if self.context.registry.supports(
+-            onnx_runtime_ir::routed_moe::softmax_first::OP,
+-            onnx_runtime_ir::RUNTIME_DOMAIN,
+-            1,
+-        ) {
+-            // Keep explicit source arithmetic intact until this topology pass.
+-            passes.insert(
+-                1,
+-                Box::new(
+-                    onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
+-                        crate::kernels::routed_moe::softmax_first::admits,
+-                    ),
+-                ),
+-            );
++    fn partition_preparation_passes(
++        &self,
++    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
++        if self.expert_target.is_some() {
++            self.expert_boundary_passes()
++        } else {
++            Vec::new()
+         }
++    }
++
++    fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
++        let mut passes = if self.expert_target.is_some() {
++            Vec::new()
++        } else {
++            self.expert_boundary_passes()
++        };
++        passes.extend(cpu_compute_optimization_passes());
+         if self.context.registry.supports(
+             onnx_runtime_ir::routed_moe::OP,
+             onnx_runtime_ir::RUNTIME_DOMAIN,
+             1,
+         ) {
+-            // Run after the affine grouped projection rewrite.
++            // This consumes the earlier grouped rewrite and CPU compute
++            // normalizations. Keep its established position after those passes.
+             passes.push(Box::new(
+                 onnx_runtime_optimizer::routed_moe::RoutedMoeFusion,
+             ));
+@@ -2499,6 +2523,36 @@ mod tests {
+         ep.deallocate_workspace(next).unwrap();
+     }
+ 
++    #[test]
++    fn expert_partition_preparation_preserves_cpu_order_and_is_explicit() {
++        let mut cpu = CpuExecutionProvider::with_resources_and_backend(
++            CpuMemoryResources::default(), crate::CpuBackend::Generic,
++        );
++        cpu.initialize(&EpConfig::default()).unwrap();
++        let names = |passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>>| {
++            passes.iter().map(|pass| pass.name().to_owned()).collect::<Vec<_>>()
++        };
++        assert!(cpu.partition_preparation_passes().is_empty());
++        let ordinary = names(cpu.custom_passes());
++        let target = std::sync::Arc::new(CpuExecutionProvider::with_resources_and_backend(
++            CpuMemoryResources::default(), crate::CpuBackend::Generic,
++        ));
++        let hybrid = cpu.fork_with_all_expert_body_provider(
++            target,
++            onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(
++                onnx_runtime_ep_api::ExpertCachePolicy::new(2 << 20, 0.5, 8).unwrap(),
++            ),
++        ).unwrap();
++        let preparation = names(hybrid.partition_preparation_passes());
++        assert!(preparation.iter().any(|name| name == "QuantizedGroupedFusion"));
++        assert!(preparation.iter().any(|name| name == "DequantizePackedGatherFusion"));
++        let compute = names(hybrid.custom_passes());
++        assert!(!compute.iter().any(|name| preparation.contains(name)));
++        let mut combined = preparation;
++        combined.extend(compute);
++        assert_eq!(combined, ordinary, "direct CPU arithmetic/pass order must be unchanged");
++    }
++
+     #[test]
+     fn identity_and_lifecycle() {
+         let mut ep = CpuExecutionProvider::new().unwrap();
+diff --git a/crates/onnx-runtime-ep-plugin/src/compile_optimizer.rs b/crates/onnx-runtime-ep-plugin/src/compile_optimizer.rs
+index 665162fe9..503b1f06a 100644
+--- a/crates/onnx-runtime-ep-plugin/src/compile_optimizer.rs
++++ b/crates/onnx-runtime-ep-plugin/src/compile_optimizer.rs
+@@ -30,7 +30,11 @@ pub(crate) fn optimize<'a>(
+     let mut graph = seed_metadata(original, metadata);
+     let mut admitted = Cow::Borrowed(original);
+     let context = PassContext::new();
+-    for pass in provider.custom_passes() {
++    for pass in provider
++        .partition_preparation_passes()
++        .into_iter()
++        .chain(provider.custom_passes())
++    {
+         // IR clones share immutable payload owners, including expert banks.
+         let mut candidate = graph.as_ref().clone();
+         onnx_runtime_optimizer::run_passes(&mut candidate, std::slice::from_ref(&pass), &context)
+diff --git a/crates/onnx-runtime-session/src/executor/build.rs b/crates/onnx-runtime-session/src/executor/build.rs
+index b5513074f..5769475e4 100644
+--- a/crates/onnx-runtime-session/src/executor/build.rs
++++ b/crates/onnx-runtime-session/src/executor/build.rs
+@@ -73,7 +73,8 @@ pub(super) fn run_ep_scoped_passes(
+     weights: &Arc<WeightStore>,
+     ep: &dyn ExecutionProvider,
+ ) -> Result<()> {
+-    let passes = ep.custom_passes();
++    let mut passes = ep.partition_preparation_passes();
++    passes.extend(ep.custom_passes());
+     if passes.is_empty() {
+         return Ok(());
+     }
+diff --git a/crates/onnx-runtime-session/src/plugin_provider.rs b/crates/onnx-runtime-session/src/plugin_provider.rs
+index 01606511d..4192bb350 100644
+--- a/crates/onnx-runtime-session/src/plugin_provider.rs
++++ b/crates/onnx-runtime-session/src/plugin_provider.rs
+@@ -384,18 +384,39 @@ impl ExecutionProvider for PluginExecutionProvider {
+                     .retains_model_function(node, opset, dtypes, function, has_local_calls))
+     }
+ 
++    fn nested_graph_policy(&self) -> onnx_runtime_ep_api::NestedGraphPolicy {
++        if self.allow_cpu_fallback {
++            self.cpu.nested_graph_policy()
++        } else {
++            onnx_runtime_ep_api::NestedGraphPolicy::PartitionIndependently
++        }
++    }
++
+     fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
+         use onnx_runtime_ep_api::Kernel;
+-        graph
+-            .nodes
+-            .iter()
+-            .filter(|(_, node)| is_plugin_fused(node))
+-            .filter_map(|(id, node)| match artifact_kernel(node, &self.identity) {
+-                Ok(kernel) if kernel.has_kernel_sized_outputs() => Some(Ok(id)),
+-                Ok(_) => None,
+-                Err(error) => Some(Err(error)),
+-            })
+-            .collect()
++        let mut claims = Vec::new();
++        let mut seen = HashSet::new();
++        if self.allow_cpu_fallback {
++            for id in self.cpu.claim_graph(graph)? {
++                let node = graph.try_node(id).ok_or_else(|| EpError::KernelFailed(format!(
++                    "plugin CPU fallback '{}' claimed missing graph node #{}; return only live nodes from this graph",
++                    self.cpu.name(), id.0,
++                )))?;
++                if is_plugin_fused(node) || !seen.insert(id) {
++                    return Err(EpError::KernelFailed(format!(
++                        "plugin CPU fallback '{}' returned an overlapping or duplicate graph claim for node #{} '{}'; preserve plugin artifact ownership and claim each fallback node once",
++                        self.cpu.name(), id.0, node.name,
++                    )));
++                }
++                claims.push(id);
++            }
++        }
++        for (id, node) in graph.nodes.iter().filter(|(_, node)| is_plugin_fused(node)) {
++            if artifact_kernel(node, &self.identity)?.has_kernel_sized_outputs() {
++                claims.push(id);
++            }
++        }
++        Ok(claims)
+     }
+ 
+     fn get_graph_kernel(
+@@ -404,7 +425,13 @@ impl ExecutionProvider for PluginExecutionProvider {
+         shapes: &[Vec<usize>],
+         opset: u64,
+     ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
+-        self.get_kernel(request.node, shapes, opset)
++        if is_plugin_fused(request.node) || !self.allow_cpu_fallback {
++            return self.get_kernel(request.node, shapes, opset);
++        }
++        // Preserve the complete original graph, immutable resolver, resources,
++        // positional boundary and executor scope. Leaf get_kernel loses the
++        // capability needed by independently placed fallback expert bodies.
++        self.cpu.get_graph_kernel(request, shapes, opset)
+     }
+ 
+     fn get_tensor_body_kernel(
+@@ -565,7 +592,14 @@ impl ExecutionProvider for PluginExecutionProvider {
+     }
+ 
+     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+-        vec![Box::new(PluginFusionPass {
++        // This wrapper has no separate preparation phase: it consumes each
++        // fallback phase here exactly once, around its own device partition.
++        let mut passes = if self.allow_cpu_fallback {
++            self.cpu.partition_preparation_passes()
++        } else {
++            Vec::new()
++        };
++        passes.push(Box::new(PluginFusionPass {
+             library: self.library.clone(),
+             registration_name: self.registration_name.clone(),
+             device_label: self.device_label.clone(),
+@@ -573,7 +607,11 @@ impl ExecutionProvider for PluginExecutionProvider {
+             cpu: self.cpu.clone(),
+             allow_cpu_fallback: self.allow_cpu_fallback,
+             function_matcher: PluginFunctionMatcher::load(&self.library),
+-        })]
++        }));
++        if self.allow_cpu_fallback {
++            passes.extend(self.cpu.custom_passes());
++        }
++        passes
+     }
+ }
+ 
+@@ -1282,3 +1320,7 @@ mod domain_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++#[path = "plugin_provider/fallback_tests.rs"]
++mod fallback_tests;
+diff --git a/docs/architecture/ROUTED_EXPERT_BODIES.md b/docs/architecture/ROUTED_EXPERT_BODIES.md
+index 5e43699ff..bdde6376c 100644
+--- a/docs/architecture/ROUTED_EXPERT_BODIES.md
++++ b/docs/architecture/ROUTED_EXPERT_BODIES.md
+@@ -343,9 +343,13 @@ activation and reduction contracts without a second routing authority.
+ ## Engine hybrid expert placement
+ 
+ `NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a
+-strict plugin only for exported expert programs. It does not place the whole
+-graph on the plugin or use ORT. Routing, independent projection boundaries,
+-activations and model state remain with their original graph operations.
++strict plugin for exported expert programs. With `offload_graph: false`, other
++graph operations remain on CPU. With `offload_graph: true`, the same plugin may
++claim supported non-expert partitions, with CPU fallback for the remainder.
++Sparse-gather and routed-packed normalization precede plugin claims so indirect
++embedding lookup does not decode an entire table and expert cache boundaries
++remain visible. Both modes preserve original routing, projection boundaries,
++activations and state semantics, and execute without ORT.
+ The explicit choice requires Native support and rejects an ORT backend selection.
+ 
+ ```rust
+@@ -366,6 +370,7 @@ let config = EngineConfig {
+             step_workspace: 64 << 20,
+         },
+         cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
++        offload_graph: false,
+     }),
+     ..Default::default()
+ };
+@@ -408,3 +413,10 @@ Use the same binary, checkpoint, inputs and thread configuration for CPU and
+ hybrid arms; inspect target traces separately to establish actual target calls.
+ Successful graph construction or a CPU output alone does not establish target
+ execution or a performance improvement.
++
++The checkpoint probe accepts `--hybrid-graph` together with `--hybrid-experts`
++to measure the explicit graph-offload mode. Inspect the compiled graph and
++actual target trace before interpreting performance: capability and partition
++cost determine which partitions the plugin accepts. Unsupported target expert
++programs remain errors; ordinary unclaimed graph nodes use the declared CPU
++fallback. This is synchronous execution and does not imply overlap.

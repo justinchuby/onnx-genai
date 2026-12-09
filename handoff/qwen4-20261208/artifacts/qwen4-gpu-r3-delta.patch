@@ -1,0 +1,394 @@
+--- a/crates/onnx-runtime-ep-cpu/src/optimizer.rs
++++ b/crates/onnx-runtime-ep-cpu/src/optimizer.rs
+@@ -82,7 +82,8 @@
+ 
+ /// The ordered CPU EP optimization registry.
+ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
+-    let mut passes = cpu_partition_preparation_passes();
++    let mut passes = cpu_routed_preparation_passes();
++    passes.extend(cpu_sparse_preparation_passes());
+     passes.extend(cpu_compute_optimization_passes());
+     passes
+ }
+@@ -90,9 +91,14 @@
+ /// Preserve sparse reads and routed projection boundaries before an enclosing
+ /// device provider claims the remaining standard compute. In particular, a
+ /// rejected device decode must not materialize an entire sparse table on CPU.
+-pub(crate) fn cpu_partition_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
++pub(crate) fn cpu_routed_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
++    vec![Box::new(onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion)]
++}
++
++/// Fusing a unique decoded-table consumer preserves sparse reads without
++/// claiming any independent grouped matrix-multiply boundary.
++pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
+     vec![
+-        Box::new(onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion),
+         Box::new(onnx_runtime_optimizer::affine_gather::AffineGatherFusion),
+         Box::new(onnx_runtime_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
+     ]
+--- a/crates/onnx-runtime-ep-cpu/src/provider.rs
++++ b/crates/onnx-runtime-ep-cpu/src/provider.rs
+@@ -30,7 +30,7 @@
+ 
+ use crate::CpuMemoryResources;
+ use crate::kernels::build_cpu_registry_with_resources;
+-use crate::optimizer::{cpu_compute_optimization_passes, cpu_partition_preparation_passes};
++use crate::optimizer::{cpu_compute_optimization_passes, cpu_routed_preparation_passes, cpu_sparse_preparation_passes};
+ 
+ /// CPU execution provider. Always available; the fallback EP for any op.
+ ///
+@@ -143,7 +143,7 @@
+     fn expert_boundary_passes(
+         &self,
+     ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+-        let mut passes = cpu_partition_preparation_passes();
++        let mut passes = cpu_routed_preparation_passes();
+         if self.context.registry.supports(
+             onnx_runtime_ir::routed_moe::softmax_first::OP,
+             onnx_runtime_ir::RUNTIME_DOMAIN,
+@@ -1220,11 +1220,16 @@
+     fn partition_preparation_passes(
+         &self,
+     ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+-        if self.expert_target.is_some() {
++        let mut passes = if self.expert_target.is_some() {
+             self.expert_boundary_passes()
+         } else {
+             Vec::new()
+-        }
++        };
++        // A sparse Gather's exclusive decoded producer cannot simultaneously
++        // be the directly decoded bank of a GroupedMatMul. Shared/escaping
++        // decoded values are deliberately not fused by either recognizer.
++        passes.extend(cpu_sparse_preparation_passes());
++        passes
+     }
+ 
+     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+@@ -2532,8 +2537,10 @@
+         let names = |passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>>| {
+             passes.iter().map(|pass| pass.name().to_owned()).collect::<Vec<_>>()
+         };
+-        assert!(cpu.partition_preparation_passes().is_empty());
+-        let ordinary = names(cpu.custom_passes());
++        let sparse = names(cpu.partition_preparation_passes());
++        assert_eq!(sparse, ["AffineGatherFusion", "DequantizePackedGatherFusion"]);
++        let mut ordinary = sparse;
++        ordinary.extend(names(cpu.custom_passes()));
+         let target = std::sync::Arc::new(CpuExecutionProvider::with_resources_and_backend(
+             CpuMemoryResources::default(), crate::CpuBackend::Generic,
+         ));
+@@ -2550,7 +2557,19 @@
+         assert!(!compute.iter().any(|name| preparation.contains(name)));
+         let mut combined = preparation;
+         combined.extend(compute);
+-        assert_eq!(combined, ordinary, "direct CPU arithmetic/pass order must be unchanged");
++        // Sparse roots and directly decoded grouped banks do not compete;
++        // only the relative phase of the routed boundary changes.
++        for passes in [&combined, &ordinary] {
++            let grouped = passes.iter().position(|name| name == "QuantizedGroupedFusion").unwrap();
++            let silu = passes.iter().position(|name| name == "CpuSiluFusion").unwrap();
++            assert!(grouped < silu);
++            if let Some(softmax) = passes.iter().position(|name| name == "SoftmaxFirstMoeFusion") {
++                assert!(grouped < softmax && softmax < silu);
++            }
++        }
++        combined.sort();
++        ordinary.sort();
++        assert_eq!(combined, ordinary, "each normalization must run exactly once");
+     }
+ 
+     #[test]
+@@ -3928,3 +3947,7 @@
+         assert!(error.contains("probe compiler deliberately"), "{error}");
+     }
+ }
++
++#[cfg(test)]
++#[path = "provider/partition_tests.rs"]
++mod partition_tests;
+--- a/crates/onnx-genai-engine/src/engine/prepared_import.rs
++++ b/crates/onnx-genai-engine/src/engine/prepared_import.rs
+@@ -517,7 +517,7 @@
+         use sha2::{Digest, Sha256};
+         ensure!(
+             config.decode_backend != EngineDecodeBackend::Ort,
+-            "bare GGUF source '{}' requires Native CPU graph import; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
++            "bare GGUF source '{}' requires Native graph import with original Host source ownership; ORT is an explicit reference backend and cannot consume this admitted keyed-source capability",
+             path.display()
+         );
+         let device = resolve_native_decode_device(config.native_device.clone(), session_options)
+@@ -525,9 +525,11 @@
+         ensure!(
+             matches!(
+                 device,
+-                crate::NativeDecodeDevice::Cpu | crate::NativeDecodeDevice::HybridExperts { .. }
++                crate::NativeDecodeDevice::Cpu
++                    | crate::NativeDecodeDevice::HybridExperts { .. }
++                    | crate::NativeDecodeDevice::Plugin { host_arenas: Some(_), .. }
+             ),
+-            "bare GGUF graph import requires a CPU primary executor, but the requested or automatically resolved device is {device:?}; select Native CPU or HybridExperts, or use a package supporting that device; no CPU fallback was performed"
++            "bare GGUF graph import requires actual Host resources for its original keyed sources, but the requested or automatically resolved device is {device:?}; select Native CPU, HybridExperts, or Plugin with explicit host_arenas, or use a package supporting that device; no CPU fallback was performed"
+         );
+         ensure!(
+             config.startup_lora.is_empty() || config.mmproj.is_none(),
+--- a/crates/onnx-genai-engine/src/engine/prepared_import_tests.rs
++++ b/crates/onnx-genai-engine/src/engine/prepared_import_tests.rs
+@@ -1020,6 +1020,51 @@
+         &expected["logits"],
+         "frozen Native CPU placement retry logits",
+     );
++}
++
++#[test]
++fn bare_gguf_scoped_plugin_preparation_preserves_exact_placement_authority() {
++    let source = tempfile::tempdir().unwrap();
++    let path = source.path().join("scoped-plugin.gguf");
++    std::fs::write(&path, oracle::Fixture::new(12, vec![2, 4, 6]).bare_container()).unwrap();
++    // Preparation proves the original source and placement without loading an
++    // execution image. The actual selected plugin is validated at load time.
++    let library = source.path().join("plugin-image.dylib");
++    std::fs::write(&library, []).unwrap();
++    let mut policy = config();
++    policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
++        library, registration_name: None, provider_name: "test-plugin".into(),
++        require_full_graph: false, dimension_overrides: vec![],
++        host_arenas: Some(crate::NativePluginHostArenaCapacities {
++            weights: 1 << 20, session_workspace: 1 << 20, step_workspace: 1 << 20,
++        }),
++    });
++    let options = SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));
++    let selection = onnx_genai_ort::ModelPackageSelection {
++        execution_provider: Some("CPUExecutionProvider".into()), ..Default::default()
++    };
++    let prepared = PreparedModel::resolve(&path, &policy, &options, &selection, None,
++        ModelLoadControl::uncancelled()).unwrap();
++    assert_eq!(Some(prepared.import().unwrap().device.clone()), policy.native_device);
++    prepared.validate_authority(&policy, None).unwrap();
++    for change in 0..3 {
++        let mut changed = policy.clone();
++        let Some(crate::NativeDecodeDevice::Plugin { host_arenas, dimension_overrides,
++            require_full_graph, .. }) = &mut changed.native_device else { unreachable!() };
++        match change {
++            0 => *host_arenas = None,
++            1 => dimension_overrides.push(("input_ids".into(), 0, 1)),
++            _ => *require_full_graph = true,
++        }
++        let error = prepared.validate_authority(&changed, None).unwrap_err();
++        assert!(format!("{error:#}").contains("admitted Native placement"), "{error:#}");
++    }
++    let mut unscoped = policy;
++    let Some(crate::NativeDecodeDevice::Plugin { host_arenas, .. }) = &mut unscoped.native_device else { unreachable!() };
++    *host_arenas = None;
++    let error = PreparedModel::resolve(&path, &unscoped, &options, &selection, None,
++        ModelLoadControl::uncancelled()).err().expect("unscoped plugin must not bypass original Host admission");
++    assert!(format!("{error:#}").contains("explicit host_arenas"), "{error:#}");
+ }
+ 
+ #[test]
+--- a/crates/onnx-genai-engine/src/engine/load.rs
++++ b/crates/onnx-genai-engine/src/engine/load.rs
+@@ -1064,7 +1064,7 @@
+                 return if startup_lora {
+                     result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
+                 } else if prepared.is_imported() {
+-                    result.context("load the admitted direct GGUF product on Native CPU; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
++                    result.context("load the admitted direct GGUF product on its selected Native placement; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
+                 } else {
+                     augment_backend_error(result, EngineDecodeBackend::Native)
+                 };
+@@ -2960,7 +2960,11 @@
+ ) -> DeviceCompatibilityDomain {
+     match device {
+         crate::native_decode::NativeDecodeDevice::Cpu
+-        | crate::native_decode::NativeDecodeDevice::HybridExperts { .. } => {
++        | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
++        | crate::native_decode::NativeDecodeDevice::Plugin { host_arenas: Some(_), .. } => {
++            // Scoped plugin inputs and fallback tensors retain original Host
++            // backing. The plugin's native scopes govern its device work;
++            // source admission must keep the actual Host authority/domain.
+             DeviceCompatibilityDomain::Host
+         }
+         crate::native_decode::NativeDecodeDevice::Cuda { index } => {
+@@ -5476,3 +5480,22 @@
+         assert_eq!(scheduler.bytes_per_token, None);
+     }
+ }
++
++#[cfg(all(test, feature = "native-backend"))]
++#[test]
++fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
++    let mut device = crate::NativeDecodeDevice::Plugin {
++        library: "not-loaded.dylib".into(), registration_name: None,
++        provider_name: "SelectedPlugin".into(), require_full_graph: false,
++        dimension_overrides: vec![],
++        host_arenas: Some(crate::NativePluginHostArenaCapacities {
++            weights: 1024, session_workspace: 1024, step_workspace: 1024,
++        }),
++    };
++    assert_eq!(native_device_domain(&device), DeviceCompatibilityDomain::Host);
++    let crate::NativeDecodeDevice::Plugin { host_arenas, .. } = &mut device else { unreachable!() };
++    *host_arenas = None;
++    assert_eq!(native_device_domain(&device), DeviceCompatibilityDomain::Accelerator {
++        backend: "selectedplugin".into(), index: 0,
++    });
++}
+--- a/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
++++ b/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs
+@@ -39,7 +39,26 @@
+                 offload_graph = true;
+                 args.remove(0);
+             }
++            Some("--plugin") => {
++                ensure!(matches!(device, NativeDecodeDevice::Cpu) && !offload_graph,
++                    "--plugin cannot be combined with --hybrid-experts or --hybrid-graph; select one explicit placement");
++                ensure!(args.len() >= 6,
++                    "--plugin requires LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES");
++                device = NativeDecodeDevice::Plugin {
++                    library: args[1].clone().into(), registration_name: None,
++                    provider_name: args[2].clone(), require_full_graph: false,
++                    dimension_overrides: vec![],
++                    host_arenas: Some(NativePluginHostArenaCapacities {
++                        weights: args[3].parse().context("parse plugin Host weights arena bytes")?,
++                        session_workspace: args[4].parse().context("parse plugin Host session arena bytes")?,
++                        step_workspace: args[5].parse().context("parse plugin Host step arena bytes")?,
++                    }),
++                };
++                args.drain(..6);
++            }
+             Some("--hybrid-experts") => {
++                ensure!(matches!(device, NativeDecodeDevice::Cpu),
++                    "--hybrid-experts cannot be combined with --plugin or repeated; select one explicit placement");
+                 ensure!(
+                     args.len() >= 10,
+                     "--hybrid-experts requires LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES"
+@@ -78,13 +97,15 @@
+     }
+     ensure!(
+         args.len() >= 5,
+-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--hybrid-graph] [--hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
++        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+     );
+     ensure!(
+         !plan_only || benchmark.is_none(),
+         "--plan-only and --benchmark are mutually exclusive"
+     );
+     if offload_graph {
++        ensure!(!matches!(device, NativeDecodeDevice::Plugin { .. }),
++            "--hybrid-graph cannot be combined with --plugin; select whole-graph plugin placement or cached expert placement");
+         let NativeDecodeDevice::HybridExperts { offload_graph, .. } = &mut device else {
+             anyhow::bail!("--hybrid-graph requires --hybrid-experts with an explicit plugin and arenas");
+         };
+--- /dev/null
++++ b/crates/onnx-runtime-ep-cpu/src/provider/partition_tests.rs
+@@ -0,0 +1,109 @@
++use super::*;
++use onnx_runtime_ir::{Attribute, Graph, NodeId, ValueId, static_shape};
++use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
++
++struct Fixture {
++    graph: Graph,
++    sparse_decode: NodeId,
++    expert_decode: NodeId,
++    grouped: NodeId,
++}
++fn decoded(graph: &mut Graph, name: &str, shape: &[usize]) -> (ValueId, NodeId) {
++    let count: usize = shape.iter().product();
++    let packed = graph.create_named_value(format!("{name}_packed"), DataType::Uint8,
++        static_shape([count / 32 * 18]));
++    graph.add_input(packed);
++    let values = graph.create_named_value(name, DataType::Float32, static_shape(shape.iter().copied()));
++    let mut node = Node::new(NodeId(0), "DequantizePacked", vec![Some(packed)], vec![values]);
++    node.attributes.insert("format".into(), Attribute::String("gguf:q4_0".into()));
++    node.attributes.insert("shape".into(), Attribute::Ints(shape.iter().map(|&n| n as i64).collect()));
++    let id = graph.insert_node(node);
++    (values, id)
++}
++fn fixture(table_shape: &[usize], shared_expert_decode: bool) -> Fixture {
++    let mut graph = Graph::new();
++    graph.opset_imports.insert(String::new(), 29);
++    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([1]));
++    graph.add_input(indices);
++    let (table, sparse_decode) = decoded(&mut graph, "table", table_shape);
++    let mut gathered_shape = vec![1];
++    gathered_shape.extend_from_slice(&table_shape[1..]);
++    let gathered = graph.create_named_value("gathered", DataType::Float32, static_shape(gathered_shape));
++    graph.insert_node(Node::new(NodeId(0), "Gather", vec![Some(table), Some(indices)], vec![gathered]));
++    graph.add_output(gathered);
++    let (experts, expert_decode) = decoded(&mut graph, "experts", &[2, 32, 32]);
++    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
++    let routes = graph.create_named_value("routes", DataType::Int64, static_shape([1, 1]));
++    graph.add_input(x);
++    graph.add_input(routes);
++    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 32]));
++    let mut node = Node::new(NodeId(0), "GroupedMatMul", vec![Some(x), Some(experts), Some(routes)], vec![y]);
++    node.attributes.insert("transB".into(), Attribute::Int(1));
++    let grouped = graph.insert_node(node);
++    graph.add_output(y);
++    if shared_expert_decode {
++        let selected = graph.create_named_value("shared_selected", DataType::Float32, static_shape([1, 32, 32]));
++        graph.insert_node(Node::new(NodeId(0), "Gather", vec![Some(experts), Some(indices)], vec![selected]));
++        graph.add_output(selected);
++    }
++    Fixture { graph, sparse_decode, expert_decode, grouped }
++}
++fn cpu() -> CpuExecutionProvider {
++    let mut cpu = CpuExecutionProvider::with_resources_and_backend(CpuMemoryResources::default(), crate::CpuBackend::Generic);
++    cpu.initialize(&EpConfig::default()).unwrap();
++    cpu
++}
++fn run(graph: &mut Graph, passes: Vec<Box<dyn OptimizationPass>>) {
++    for pass in passes { pass.run(graph, &PassContext::new()).unwrap(); }
++    graph.validate().unwrap();
++}
++fn signature(graph: &Graph) -> Vec<String> {
++    graph.nodes.iter().map(|(id, n)| format!("{id:?} {}::{} {:?} {:?}", n.domain, n.op_type, n.inputs, n.outputs)).collect()
++}
++
++#[test]
++fn sparse_partition_preparation_keeps_whole_bank_grouped_matmul_for_device_claim() {
++    let cpu = cpu();
++    // Rank-3 sparse tables are legal too: correctness follows whole-row block
++    // geometry and exclusive decoded use, not a model-specific table rank.
++    for shape in [&[4, 32][..], &[4, 2, 32][..]] {
++        let mut f = fixture(shape, false);
++        let mut reference = f.graph.clone();
++        run(&mut reference, crate::optimizer::cpu_optimization_passes());
++        run(&mut f.graph, cpu.partition_preparation_passes());
++        assert!(f.graph.try_node(f.sparse_decode).is_none());
++        assert!(f.graph.try_node(f.expert_decode).is_some());
++        assert_eq!(f.graph.node(f.grouped).op_type, "GroupedMatMul");
++        run(&mut f.graph, cpu.custom_passes());
++        assert_eq!(signature(&f.graph), signature(&reference));
++    }
++}
++
++#[test]
++fn shared_decoded_expert_bank_cannot_be_erased_by_sparse_preparation() {
++    let cpu = cpu();
++    let mut f = fixture(&[4, 32], true);
++    let mut reference = f.graph.clone();
++    run(&mut reference, crate::optimizer::cpu_optimization_passes());
++    run(&mut f.graph, cpu.partition_preparation_passes());
++    assert!(f.graph.try_node(f.sparse_decode).is_none());
++    assert!(f.graph.try_node(f.expert_decode).is_some(), "shared decoded value must remain live");
++    assert_eq!(f.graph.node(f.grouped).op_type, "GroupedMatMul");
++    run(&mut f.graph, cpu.custom_passes());
++    assert_eq!(signature(&f.graph), signature(&reference));
++}
++
++#[test]
++fn explicit_expert_partition_preparation_canonicalizes_both_disjoint_boundaries() {
++    let target = std::sync::Arc::new(cpu());
++    let cpu = cpu();
++    let hybrid = cpu.fork_with_all_expert_body_provider(target,
++        onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(
++            onnx_runtime_ep_api::ExpertCachePolicy::new(2 << 20, 0.5, 8).unwrap(),
++        )).unwrap();
++    let mut f = fixture(&[4, 32], false);
++    run(&mut f.graph, hybrid.partition_preparation_passes());
++    assert!(f.graph.try_node(f.sparse_decode).is_none());
++    assert!(f.graph.try_node(f.expert_decode).is_none());
++    assert_eq!(f.graph.node(f.grouped).op_type, "PackedGroupedMatMul");
++}
