@@ -2184,7 +2184,8 @@ NxrtDriftGraph *FinalizeDriftBuilder(void *opaque,
               "ML Drift builder needs a runtime input and at least one output to compile");
         }
         for (size_t i = 0; i < count; ++i) {
-          auto output = context.value(outputs[i].id);
+          auto output = context.tensor(outputs[i].id);
+          const auto dtype = output.tensor_desc.GetDataType();
           const auto shape = output.tensor_desc.GetBHWCShape();
           if (shape != BuilderShape(outputs[i].shape)) {
             throw std::invalid_argument(
@@ -2195,12 +2196,12 @@ NxrtDriftGraph *FinalizeDriftBuilder(void *opaque,
           if (context.imported.count(output.id) ||
               std::find(graph.outputs.begin(), graph.outputs.end(), output.id) !=
                   graph.outputs.end()) {
-            const auto copy = builder.AddTensor(shape, DataType::kFloat32);
+            const auto copy = builder.AddTensor(shape, dtype);
             builder.Copy(output, copy);
             output = copy;
           }
           graph.outputs.push_back(output.id);
-          graph.output_ports.push_back({shape});
+          graph.output_ports.push_back({shape, dtype});
         }
         GpuModel model;
         nxrt_drift::Check("Finalize Rust ML Drift graph",
@@ -2408,6 +2409,54 @@ uint32_t DriftBuilderAddSubgroupShader(
                           error, error_size, grid);
 }
 
+uint32_t DriftBuilderAddMultiOutputShader(
+    void *opaque, const NxrtDriftShaderInput *inputs, size_t input_count,
+    const NxrtDriftShaderOutput *outputs, size_t output_count,
+    const int32_t grid[3], const char *code, size_t code_len,
+    char *error, size_t error_size) {
+  return WithDriftBuilder(opaque, error, error_size, uint32_t{UINT32_MAX},
+      [&](PersistentDriftBuilder &context) {
+        using namespace ml_drift;
+        if ((input_count && !inputs) || !outputs || output_count == 0 ||
+            output_count > UINT32_MAX - context.values.size() ||
+            !grid || grid[0] <= 0 || grid[1] <= 0 || grid[2] <= 0 ||
+            !code || code_len == 0) {
+          throw std::invalid_argument(
+              "ML Drift multi-output shader requires valid operand arrays, nonempty outputs and source, and a positive grid");
+        }
+        std::unordered_set<std::string_view> names;
+        const auto checked_name = [&](const char *raw) {
+          const std::string_view name = raw ? raw : "";
+          if (!ValidShaderInputName(name) || !names.insert(name).second) {
+            throw std::invalid_argument(
+                "ML Drift multi-output shader ports require distinct identifier names other than output");
+          }
+          return std::string(name);
+        };
+        auto operation = std::make_unique<FixedGridOperation>(int3(grid[0], grid[1], grid[2]));
+        std::vector<TensorHandle> sources;
+        std::vector<TensorHandle> destinations;
+        sources.reserve(input_count);
+        destinations.reserve(output_count);
+        for (size_t i = 0; i < input_count; ++i) {
+          const auto &tensor = context.tensor(inputs[i].id);
+          operation->AddSrcTensor(checked_name(inputs[i].name), tensor.tensor_desc);
+          sources.push_back(tensor);
+        }
+        for (size_t i = 0; i < output_count; ++i) {
+          const auto name = checked_name(outputs[i].name);
+          const auto tensor = context.builder->AddTensor(BuilderShape(outputs[i].shape), DataType::kFloat32);
+          operation->AddDstTensor(name, tensor.tensor_desc);
+          destinations.push_back(tensor);
+        }
+        operation->code_.assign(code, code_len);
+        context.builder->AddGpuOperation(sources, destinations, std::move(operation), "rust_drift_multi_output_shader");
+        const auto first = static_cast<uint32_t>(context.values.size());
+        context.values.insert(context.values.end(), destinations.begin(), destinations.end());
+        return first;
+      });
+}
+
 ml_drift::OperationType DriftUnaryPrimitive(uint32_t primitive) {
   using ml_drift::OperationType;
   constexpr OperationType operations[] = {
@@ -2507,6 +2556,10 @@ uint32_t DriftBuilderPadding(void *opaque, uint32_t input,
   });
 }
 }  // namespace
+
+extern "C" NxrtDriftAddMultiOutputShader nxrt_drift_builder_multi_output_shader_v1() {
+  return DriftBuilderAddMultiOutputShader;
+}
 
 extern "C" NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1() {
   try {
@@ -8565,6 +8618,29 @@ TensorHandle PackFloat16Words(GpuModelBuilder &builder,
 
 } // namespace
 
+extern "C" uint32_t nxrt_drift_builder_cast_float16_words_v1(
+    void *opaque, uint32_t input, int32_t elements, uint32_t format,
+    uint32_t unpack, char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    using namespace ml_drift;
+    if (elements <= 0 || elements >= INT32_MAX ||
+        (format != 1 && format != 2) || unpack > 1) {
+      throw std::invalid_argument(
+          "ML Drift word cast requires a positive element count, FP16 or BF16 format, and a pack or unpack direction");
+    }
+    const auto dtype = unpack ? DataType::kInt32 : DataType::kFloat32;
+    const auto &source = context.value(input, dtype);
+    const auto extent = unpack ? (elements + 1) / 2 : elements;
+    if (source.tensor_desc.GetBHWCShape() != BHWC(1, 1, 1, extent)) {
+      throw std::invalid_argument(
+          "ML Drift word cast input must be flat with the declared element extent");
+    }
+    return unpack ? UnpackFloat16Words(*context.builder, source, elements, format == 2)
+                  : PackFloat16Words(*context.builder, source, elements, format == 2);
+  });
+}
+
+
 namespace {
 
 std::string PackedByte(const std::string &position) {
@@ -12763,217 +12839,6 @@ nxrt_drift_compile_tfidf(const int32_t geometry[8], int32_t mode,
     graph->output_ports = {{result_shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift TfIdfVectorizer",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_linear_attention(const int32_t geometry[15], float scale,
-                                    char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!geometry) throw std::invalid_argument("ML Drift LinearAttention geometry is missing");
-    const int b_count = geometry[0], seq = geometry[1], q_heads = geometry[2];
-    const int k_heads = geometry[3], state_heads = geometry[4];
-    const int dk = geometry[5], dv = geometry[6];
-    const int decay = geometry[7], beta = geometry[8];
-    const bool past = geometry[9] != 0, present = geometry[10] != 0;
-    const bool trajectory = geometry[11] != 0;
-    const int window = geometry[12], storage = geometry[13], state_storage = geometry[14];
-    if (b_count <= 0 || seq <= 0 || q_heads <= 0 || k_heads <= 0 ||
-        state_heads <= 0 || dk <= 0 || dv <= 0 ||
-        state_heads % k_heads != 0 ||
-        std::max(q_heads, state_heads) % std::min(q_heads, state_heads) != 0 ||
-        (decay < 0 || decay > 2) || (beta < 0 || beta > 2) ||
-        window < 0 || int64_t(seq) + window > INT32_MAX ||
-        (window > 0 && trajectory) || storage < 0 || storage > 2 ||
-        state_storage < 0 || state_storage > 2 || !std::isfinite(scale)) {
-      throw std::invalid_argument("ML Drift LinearAttention has invalid head, state, or storage geometry");
-    }
-    const auto size = [](const BHWC &shape) {
-      const int dims[] = {shape.b, shape.h, shape.w, shape.c};
-      return Channels(dims, 4);
-    };
-    const int window_dims[] = {b_count, std::max(1, window)};
-    const int state_batches = Channels(window_dims, 2);
-    const int work_dims[] = {b_count, state_heads};
-    const int work_rows = Channels(work_dims, 2);
-    const int token_dims[] = {b_count, seq};
-    const int token_rows = Channels(token_dims, 2);
-    const int present_dims[] = {state_batches, state_heads};
-    const int present_rows = Channels(present_dims, 2);
-    const int slices = 1 + (dv - 1) / 4;
-    const int out_heads = std::max(q_heads, state_heads);
-    const BHWC q_shape(1, token_rows, q_heads, dk);
-    const BHWC k_shape(1, token_rows, k_heads, dk);
-    const BHWC v_shape(1, token_rows, state_heads, dv);
-    const BHWC present_shape(1, present_rows, dk, dv);
-    const BHWC y_shape(1, token_rows, out_heads, dv);
-    const int trajectory_dims[] = {b_count, seq, state_heads};
-    const BHWC states_shape(1, trajectory ? Channels(trajectory_dims, 3) : 1, dk, dv);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto input = [&](const BHWC &shape, int type) {
-      const int count = size(shape);
-      const auto dtype = type ? DataType::kInt32 : DataType::kFloat32;
-      const auto port_shape = type ? BHWC(1, 1, 1, (count + 1) / 2) : shape;
-      const auto port = builder.AddTensor(port_shape, dtype);
-      graph->inputs.push_back(port.id);
-      graph->input_ports.push_back({port_shape, dtype});
-      if (!type) return port;
-      return builder.Reshape(UnpackFloat16Words(builder, port, count, type == 2), shape);
-    };
-    const auto q = input(q_shape, storage);
-    const auto k = input(k_shape, storage);
-    const auto v = input(v_shape, storage);
-    const auto y = builder.AddTensor(y_shape, DataType::kFloat32);
-    std::vector<TensorHandle> sources{q, k, v};
-    std::vector<TensorHandle> destinations{y};
-    auto op = std::make_unique<FixedGridOperation>(int3(work_rows, slices, 1));
-    op->AddSrcTensor("q", q.tensor_desc);
-    op->AddSrcTensor("k", k.tensor_desc);
-    op->AddSrcTensor("v", v.tensor_desc);
-    op->AddDstTensor("dst", y.tensor_desc);
-    const auto add_operand = [&](const char *name, const BHWC &shape, int type) {
-      const auto tensor = input(shape, type);
-      sources.push_back(tensor);
-      op->AddSrcTensor(name, tensor.tensor_desc);
-    };
-    if (past) add_operand("past", present_shape, state_storage);
-    if (decay) add_operand("decay", BHWC(1, token_rows, state_heads, decay == 2 ? dk : 1), storage);
-    if (beta) add_operand("beta", BHWC(1, token_rows, beta == 2 ? state_heads : 1, 1), storage);
-    if (present) {
-      size(present_shape);
-      const auto tensor = builder.AddTensor(present_shape, DataType::kFloat32);
-      destinations.push_back(tensor);
-      op->AddDstTensor("present", tensor.tensor_desc);
-    }
-    if (trajectory) {
-      size(states_shape);
-      const auto tensor = builder.AddTensor(states_shape, DataType::kFloat32);
-      destinations.push_back(tensor);
-      op->AddDstTensor("history", tensor.tensor_desc);
-    }
-    op->args_.AddInt("state_heads", state_heads);
-    op->args_.AddInt("k_repeat", state_heads / k_heads);
-    op->args_.AddInt("query_group", std::max(q_heads / state_heads, 1));
-    op->args_.AddInt("query_repeat", std::max(state_heads / q_heads, 1));
-    op->args_.AddInt("key_width", dk);
-    op->args_.AddInt("batch_count", b_count);
-    op->args_.AddInt("sequence", seq);
-    if (window && present) op->args_.AddInt("window", window);
-    if (window && past) op->args_.AddInt("past_row_offset", (window - 1) * work_rows);
-    op->args_.AddFloat("scale", scale);
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int row = ucl::GetGlobalId<0>();
-  int slice = ucl::GetGlobalId<1>();
-  if (row >= args.batch_count * args.state_heads || slice >= args.dst.Slices()) return;
-  int batch_index = row / args.state_heads;
-  int head = row % args.state_heads;
-  int key_head = head / args.k_repeat;
-)" + std::string("  float4 state[") + std::to_string(dk) + R"(];
-  for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-)";
-    if (past) {
-      op->code_ += window
-          ? "    state[key_dim] = args.past.Read(key_dim, args.past_row_offset + row, slice);\n"
-          : "    state[key_dim] = args.past.Read(key_dim, row, slice);\n";
-    } else op->code_ += "    state[key_dim] = ucl::Init<float4>(0.0f);\n";
-    op->code_ += "  }\n";
-    if (window && present) op->code_ += R"(
-  for (int slot = 0; slot < args.window - args.sequence; ++slot) {
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      args.present.Write(ucl::Init<float4>(0.0f), key_dim, slot * args.batch_count * args.state_heads + row, slice);
-    }
-  }
-)";
-    op->code_ += "  for (int time = 0; time < args.sequence; ++time) {\n    int token_row = batch_index * args.sequence + time;\n";
-    if (decay == 1) op->code_ += R"(
-    float factor = exp(args.decay.Read(head, token_row, 0).x);
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      state[key_dim] = state[key_dim] * factor;
-    }
-)";
-    if (decay == 2) op->code_ += R"(
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      float g = args.decay.Read(head, token_row, key_dim / 4)[key_dim % 4];
-      state[key_dim] = state[key_dim] * exp(g);
-    }
-)";
-    op->code_ += "    float4 delta = args.v.Read(head, token_row, slice);\n";
-    if (beta) {
-      op->code_ += R"(
-    float4 retrieved = ucl::Init<float4>(0.0f);
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
-      retrieved += state[key_dim] * key;
-    }
-)";
-      op->code_ += beta == 2 ? "    float rate = args.beta.Read(head, token_row, 0).x;\n"
-                             : "    float rate = args.beta.Read(0, token_row, 0).x;\n";
-      op->code_ += "    delta = (delta - retrieved) * rate;\n";
-    }
-    op->code_ += R"(
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
-      state[key_dim] += delta * key;
-    }
-    for (int group = 0; group < args.query_group; ++group) {
-      int output_head = head * args.query_group + group;
-      int query_head = output_head / args.query_repeat;
-      float4 readout = ucl::Init<float4>(0.0f);
-      for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-        float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
-        readout += state[key_dim] * query;
-      }
-      args.dst.Write(readout * args.scale, output_head, token_row, slice);
-    }
-)";
-    if (trajectory) op->code_ += R"(
-    for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-      args.history.Write(state[key_dim], key_dim, token_row * args.state_heads + head, slice);
-    }
-)";
-    if (window && present) op->code_ += R"(
-    int slot = time + args.window - args.sequence;
-    if (slot >= 0) {
-      for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-        args.present.Write(state[key_dim], key_dim, slot * args.batch_count * args.state_heads + row, slice);
-      }
-    }
-)";
-    op->code_ += "  }\n";
-    if (present && !window) op->code_ += R"(
-  for (int key_dim = 0; key_dim < args.key_width; ++key_dim) {
-    args.present.Write(state[key_dim], key_dim, row, slice);
-  }
-)";
-    op->code_ += "}\n";
-    builder.AddGpuOperation(sources, destinations, std::move(op), "nxrt_linear_attention");
-    for (size_t i = 0; i < destinations.size(); ++i) {
-      auto result = destinations[i];
-      const int type = i == 0 ? storage : state_storage;
-      const int count = size(result.tensor_desc.GetBHWCShape());
-      if (type) {
-        const auto flat = builder.Reshape(result, BHWC(1, 1, 1, count));
-        result = PackFloat16Words(builder, flat, count, type == 2);
-      }
-      graph->outputs.push_back(result.id);
-      graph->output_ports.push_back({result.tensor_desc.GetBHWCShape(),
-                                     type ? DataType::kInt32 : DataType::kFloat32});
-    }
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift LinearAttention",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

@@ -322,6 +322,24 @@ typedef uint32_t (*NxrtDriftAddSubgroupShader)(
     size_t code_len, char *error, size_t error_size);
 NXRT_DRIFT_EXPORT NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1(void);
 
+typedef struct NxrtDriftShaderOutput {
+  const char *name;
+  int32_t shape[4];
+} NxrtDriftShaderOutput;
+
+typedef uint32_t (*NxrtDriftAddMultiOutputShader)(
+    void *builder, const NxrtDriftShaderInput *inputs, size_t input_count,
+    const NxrtDriftShaderOutput *outputs, size_t output_count,
+    const int32_t grid[3], const char *code, size_t code_len,
+    char *error, size_t error_size);
+NXRT_DRIFT_EXPORT NxrtDriftAddMultiOutputShader nxrt_drift_builder_multi_output_shader_v1(void);
+
+// Convert flat packed FP16 (format 1) or BF16 (format 2) words to and from
+// FP32. The direction is 0 for pack or 1 for unpack.
+NXRT_DRIFT_EXPORT uint32_t nxrt_drift_builder_cast_float16_words_v1(
+    void *builder, uint32_t input, int32_t elements, uint32_t format,
+    uint32_t unpack, char *error, size_t error_size);
+
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
   NXRT_DRIFT_SOFTMAX_LAST = 1,
@@ -773,12 +791,6 @@ typedef struct NxrtDriftDeformConv {
 // words. Empty inputs bind a single dummy word in place of their data.
 // B, C, L, kernel width, history, dilation, bias/past/present flags,
 // storage (F32/F16/BF16), and activation (none/fused/round-before-SiLU).
-// Geometry: B, T, query/key/state heads, key/value dimensions, decay and
-// beta layout, past/present/trajectory flags, state window, activation/state storage.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_linear_attention(const int32_t geometry[15], float scale,
-                                    char *error, size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_varlen_conv(const int32_t *geometry, float scale, char *error, size_t error_size);
 
