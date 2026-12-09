@@ -110,6 +110,8 @@ pub(super) struct Spec {
     projection: Option<Projection>,
     input_l2: [Option<f32>; 2],
     gates: GateInputs,
+    convolution_qkv: Option<[usize; 3]>,
+    qkv_convolution: Option<QkvConvolution>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +119,41 @@ struct GateInputs {
     groups: [i32; 3],
     beta_sigmoid: bool,
     decay_softplus: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QkvConvolution {
+    taps: i32,
+    dilation: i32,
+    history: i32,
+    silu: bool,
+    token_major: bool,
+}
+
+impl QkvConvolution {
+    fn parse(attr: &onnx_runtime_ir::Attribute) -> Result<Self> {
+        let Some([taps, dilation, silu, token_major]) = attr.as_ints() else {
+            return Err(error(
+                "qkv_convolution requires tap count, dilation, activation and source layout",
+            ));
+        };
+        let history = onnx_runtime_ir::causal_conv_with_state::Dilation::from_value(*dilation)
+            .and_then(|d| d.history(*taps))
+            .map_err(error)?;
+        let int = |n| i32::try_from(n).map_err(|_| error("QKV convolution exceeds INT32 geometry"));
+        if history == 0 || !matches!(silu, 0 | 1) || !matches!(token_major, 0 | 1) {
+            return Err(error(
+                "QKV convolution requires nonempty history and none/SiLU activation",
+            ));
+        }
+        Ok(Self {
+            taps: int(*taps)?,
+            dilation: int(*dilation)?,
+            history: int(history)?,
+            silu: *silu == 1,
+            token_major: *token_major == 1,
+        })
+    }
 }
 
 struct Geometry {
@@ -152,7 +189,30 @@ impl Spec {
         let slot = |index| node.inputs.get(index).is_some_and(Option::is_some);
         let output = |index| node.outputs.get(index).is_some_and(Option::is_some);
         let present = output(1);
-        let trajectory = output(2);
+        let convolution_qkv = node
+            .attr("convolution_qkv_widths")
+            .map(|attr| {
+                let Some([q, k, v]) = attr.as_ints() else {
+                    return Err(error(
+                        "convolution_qkv_widths requires three positive widths",
+                    ));
+                };
+                let width = |value| {
+                    usize::try_from(value)
+                        .ok()
+                        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+                        .ok_or_else(|| {
+                            error("convolution QKV widths must be positive INT32 extents")
+                        })
+                };
+                Ok([width(*q)?, width(*k)?, width(*v)?])
+            })
+            .transpose()?;
+        let qkv_convolution = node
+            .attr("qkv_convolution")
+            .map(QkvConvolution::parse)
+            .transpose()?;
+        let trajectory = output(2) && (qkv_convolution.is_none() || output(3));
         let projected = node.attr("readout_projection").is_some();
         let decay_softplus = match node.attr("decay_softplus") {
             None => false,
@@ -165,7 +225,9 @@ impl Spec {
         };
         if !(fused || matches(node, opset))
             || if fused {
-                let arity = if decay_softplus {
+                let arity = if qkv_convolution.is_some() {
+                    13
+                } else if decay_softplus {
                     11
                 } else {
                     8 + usize::from(projected)
@@ -175,12 +237,18 @@ impl Spec {
                     || !slot(7)
                     || slot(8) != projected
                     || (decay_softplus && !(slot(9) && slot(10)))
+                    || (qkv_convolution.is_some()
+                        && (convolution_qkv.is_none() || !(slot(11) && slot(12) && output(2))))
             } else {
                 node.inputs.len() > 6
             }
-            || !(slot(0) && slot(1) && slot(2) && output(0))
+            || !(slot(0) && output(0))
+            || slot(1) != convolution_qkv.is_none()
+            || slot(2) != convolution_qkv.is_none()
             || node.outputs.len()
-                > if standard && has_trajectory(opset) {
+                > if qkv_convolution.is_some() {
+                    4
+                } else if standard && has_trajectory(opset) {
                     3
                 } else {
                     2
@@ -204,6 +272,8 @@ impl Spec {
                 | "gate_input_head_groups"
                 | "beta_sigmoid"
                 | "decay_softplus"
+                | "convolution_qkv_widths"
+                | "qkv_convolution"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -323,6 +393,8 @@ impl Spec {
             window,
             readout,
             input_l2: [query_l2?, key_l2?],
+            convolution_qkv,
+            qkv_convolution,
             gates: GateInputs {
                 groups,
                 beta_sigmoid,
@@ -339,8 +411,8 @@ impl Spec {
         let actuator = dtypes.first().copied().unwrap_or(DataType::Undefined);
         for (slot, rank, required) in [
             (0, 3, true),
-            (1, 3, true),
-            (2, 3, true),
+            (1, 3, self.convolution_qkv.is_none()),
+            (2, 3, self.convolution_qkv.is_none()),
             (3, if self.window > 0 { 5 } else { 4 }, self.past),
             (4, 3, self.decay),
             (5, 3, self.beta),
@@ -386,7 +458,36 @@ impl Spec {
                 "Softplus decay requires FP32 bias and multiplier vectors matching the state heads",
             ));
         }
-        let ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
+        if let Some(conv) = self.qkv_convolution {
+            let channels = shapes[0][1 + usize::from(conv.token_major)].as_static();
+            if dtypes.get(11..13) != Some(&[DataType::Float32; 2])
+                || !matches!(shapes.get(11).map(|shape| shape.as_slice()), Some([c, group @ .., taps])
+                    if c.as_static() == channels
+                        && matches!(group, [] | [onnx_runtime_ir::Dim::Static(1)])
+                        && taps.as_static() == Some(conv.taps as usize))
+                || !matches!(shapes.get(12).map(|shape| shape.as_slice()), Some([_, c, history])
+                    if c.as_static() == channels && history.as_static() == Some(conv.history as usize))
+            {
+                return Err(error(
+                    "QKV convolution weight or history shape differs from its source",
+                ));
+            }
+        }
+        let mut ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
+        if let Some(widths) = self.convolution_qkv
+            && let Some(raw) = ranks[0].take()
+        {
+            for (slot, shape) in qkv_shapes(
+                &raw,
+                widths,
+                self.qkv_convolution.is_some_and(|conv| conv.token_major),
+            )?
+            .into_iter()
+            .enumerate()
+            {
+                ranks[slot] = Some(shape.to_vec());
+            }
+        }
         let used: Vec<_> = (0..6)
             .map(|i| i < 3 || [self.past, self.decay, self.beta][i - 3])
             .collect();
@@ -573,6 +674,25 @@ impl Spec {
     }
 }
 
+fn qkv_shapes(source: &[usize], widths: [usize; 3], token_major: bool) -> Result<[[usize; 3]; 3]> {
+    let &[batch, second, third] = source else {
+        return Err(error(
+            "convolution QKV requires shape [batch, channels, tokens]",
+        ));
+    };
+    let (channels, tokens) = if token_major {
+        (third, second)
+    } else {
+        (second, third)
+    };
+    if widths.into_iter().try_fold(0usize, usize::checked_add) != Some(channels) {
+        return Err(error(
+            "convolution source channels must equal packed QKV widths",
+        ));
+    }
+    Ok(widths.map(|width| [batch, tokens, width]))
+}
+
 struct LinearAttention {
     spec: Spec,
     backend: Arc<Backend>,
@@ -592,13 +712,30 @@ impl Kernel for LinearAttention {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let [q, k, v, ..] = inputs else {
+        let [q, ..] = inputs else {
             return Err(error("bind query, key, and value"));
         };
         let input = |slot| {
             inputs
                 .get(slot)
                 .filter(|view: &&TensorView| !view.is_absent())
+        };
+        let unpacked_shapes;
+        let (k, v) = (input(1), input(2));
+        let [q_shape, k_shape, v_shape] = if let Some(widths) = self.spec.convolution_qkv {
+            unpacked_shapes = qkv_shapes(
+                q.shape,
+                widths,
+                self.spec
+                    .qkv_convolution
+                    .is_some_and(|conv| conv.token_major),
+            )?;
+            unpacked_shapes.each_ref().map(|shape| shape.as_slice())
+        } else {
+            let [Some(k), Some(v)] = [k, v] else {
+                return Err(error("bind separate key and value inputs"));
+            };
+            [q.shape, k.shape, v.shape]
         };
         let (past, decay, beta) = (
             input(3),
@@ -612,7 +749,8 @@ impl Kernel for LinearAttention {
         if y.is_absent()
             || self.spec.past != past.is_some()
             || self.spec.present != state_outputs.first().is_some_and(|s| !s.is_absent())
-            || self.spec.trajectory != state_outputs.get(1).is_some_and(|s| !s.is_absent())
+            || (self.spec.qkv_convolution.is_none()
+                && self.spec.trajectory != state_outputs.get(1).is_some_and(|s| !s.is_absent()))
             || (!self.spec.standard && q.dtype != state_type)
         {
             return Err(error(
@@ -620,9 +758,9 @@ impl Kernel for LinearAttention {
             ));
         }
         let geom = self.spec.geometry(
-            q.shape,
-            k.shape,
-            v.shape,
+            q_shape,
+            k_shape,
+            v_shape,
             past.map(|v| v.shape),
             decay.map(|v| v.shape),
             beta.map(|v| v.shape),
@@ -663,11 +801,45 @@ impl Kernel for LinearAttention {
         } else {
             [None, None]
         };
+        let convolution = if let Some(spec) = self.spec.qkv_convolution {
+            let [Some(weight), Some(history)] = [input(11), input(12)] else {
+                return Err(error("bind convolution weight and history"));
+            };
+            let [batch, channels, tokens] = [
+                q.shape[0],
+                q.shape[1 + usize::from(spec.token_major)],
+                q_shape[1],
+            ];
+            let history_shape = [batch, channels, spec.history as usize];
+            let history_bytes = onnx_runtime_ir::checked_numel(&history_shape)
+                .and_then(|elements| elements.checked_mul(4));
+            if !matches!(weight.shape, [c, group @ .., taps] if *c == channels
+                && matches!(group, [] | [1]) && *taps == spec.taps as usize)
+                || history.shape != history_shape
+                || history_bytes != Some(history.byte_size())
+                || tokens
+                    .checked_add(spec.history as usize)
+                    .is_none_or(|total| total > i32::MAX as usize)
+                || !(channels
+                    .checked_mul(spec.taps as usize)
+                    .is_some_and(|n| n <= i32::MAX as usize)
+                    && history_bytes.is_some_and(|n| n / 4 <= i32::MAX as usize))
+            {
+                return Err(error(
+                    "QKV convolution weight or history does not match the runtime input and GPU index bounds",
+                ));
+            }
+            Some((weight, history, history_shape))
+        } else {
+            None
+        };
         let mut sources = Vec::with_capacity(10);
         for view in [
             Some(q),
-            Some(k),
-            Some(v),
+            convolution.map(|(weight, _, _)| weight),
+            convolution.map(|(_, history, _)| history),
+            k,
+            v,
             past,
             decay,
             beta,
@@ -739,8 +911,26 @@ impl Kernel for LinearAttention {
         if let Some(state) = state_outputs.first().filter(|s| !s.is_absent()) {
             validate_output(state, geom.state_type, &geom.state_shape())?;
         }
-        if let Some(states) = state_outputs.get(1).filter(|s| !s.is_absent()) {
+        if let Some(states) = state_outputs
+            .get(1)
+            .filter(|s| self.spec.trajectory && !s.is_absent())
+        {
             validate_output(states, geom.state_type, &geom.trajectory_shape())?;
+        }
+        if let Some((_, history, shape)) = convolution {
+            let present = state_outputs
+                .get_mut(1 + usize::from(self.spec.trajectory))
+                .ok_or_else(|| error("bind present convolution history"))?;
+            validate_output(present, DataType::Float32, &shape)?;
+            super::causal_conv::copy_history(
+                q,
+                Some(history),
+                present,
+                [shape[0], shape[1], q_shape[1], shape[2]],
+                self.spec
+                    .qkv_convolution
+                    .is_some_and(|conv| conv.token_major),
+            );
         }
         let [batch, seq, hidden] = geom.output;
         if batch == 0 || hidden == 0 {
@@ -781,6 +971,8 @@ impl Kernel for LinearAttention {
                 self.spec.projection,
                 self.spec.input_l2,
                 self.spec.gates,
+                self.spec.convolution_qkv,
+                self.spec.qkv_convolution,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,
@@ -806,6 +998,7 @@ impl Kernel for LinearAttention {
         destinations.extend(
             state_outputs
                 .iter_mut()
+                .take(1 + usize::from(self.spec.trajectory))
                 .filter(|s| !s.is_absent())
                 .map(|s| (s.data_ptr_mut::<u8>(), s.byte_size())),
         );

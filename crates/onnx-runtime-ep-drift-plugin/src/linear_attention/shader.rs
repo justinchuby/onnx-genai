@@ -4,7 +4,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::{GateInputs, Projection, Readout, error};
+use super::{GateInputs, Projection, QkvConvolution, Readout, error};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
 pub(super) fn compile(
@@ -15,6 +15,8 @@ pub(super) fn compile(
     projection: Option<Projection>,
     input_l2: [Option<f32>; 2],
     gates: GateInputs,
+    convolution_qkv: Option<[usize; 3]>,
+    qkv_convolution: Option<QkvConvolution>,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -317,6 +319,43 @@ MAIN_FUNCTION($0) {{
             partials: i32::from(!subgroup),
             source,
         });
+    let fanout_source =
+        convolution_qkv.map(|widths| convolution_fanout(widths, sequence, qkv_convolution));
+    let mut fanout_inputs = Vec::new();
+    let fanout = if let Some(widths) = convolution_qkv {
+        let channels = widths.into_iter().sum::<usize>();
+        let channels =
+            i32::try_from(channels).map_err(|_| error("packed QKV channels exceed INT32"))?;
+        let count = product(channels, tokens)?;
+        let slices = inputs[..3]
+            .iter()
+            .map(|port| (port.shape[3] - 1) / 4 + 1)
+            .max()
+            .unwrap_or(1);
+        fanout_inputs.push((c"convolution", [1, 1, 1, count]));
+        if let Some(conv) = qkv_convolution {
+            fanout_inputs.push((c"weights", [1, 1, 1, product(channels, conv.taps)?]));
+            fanout_inputs.push((
+                c"history",
+                [
+                    1,
+                    1,
+                    1,
+                    product(product(batch_count, channels)?, conv.history)?,
+                ],
+            ));
+        }
+        Some(builder::ShaderFanout {
+            inputs: &fanout_inputs,
+            outputs: 3,
+            grid: [query_heads.max(key_heads).max(state_heads), tokens, slices],
+            source: fanout_source
+                .as_deref()
+                .expect("fanout source was generated"),
+        })
+    } else {
+        None
+    };
     builder::fixed_shader_graph(
         api,
         &inputs,
@@ -325,7 +364,92 @@ MAIN_FUNCTION($0) {{
         &source,
         readout,
         projection,
+        fanout,
     )
+}
+
+fn convolution_fanout(
+    widths: [usize; 3],
+    sequence: i32,
+    convolution: Option<QkvConvolution>,
+) -> String {
+    let total: usize = widths.iter().sum();
+    let mut source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int head = ucl::GetGlobalId<0>();
+  int token = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  int row = token / {sequence};
+  int time = token % {sequence};
+"#,
+    );
+    let load = if let Some(conv) = convolution {
+        let QkvConvolution {
+            taps,
+            dilation,
+            history,
+            silu,
+            token_major,
+        } = conv;
+        let activate = if silu {
+            "sum / (1.0f + exp(-sum))"
+        } else {
+            "sum"
+        };
+        let input_index = if token_major {
+            format!("(row * {sequence} + (position - {history})) * {total} + feature")
+        } else {
+            format!("(row * {total} + feature) * {sequence} + (position - {history})")
+        };
+        format!(
+            r#"
+        float sum = 0.0f;
+        for (int tap = 0; tap < {taps}; ++tap) {{
+          int position = time + tap * {dilation};
+          float value;
+          if (position >= {history}) {{
+            int x_index = {input_index};
+            value = args.convolution.Read(0, 0, x_index / 4)[x_index % 4];
+          }} else {{
+            int h_index = (row * {total} + feature) * {history} + position;
+            value = args.history.Read(0, 0, h_index / 4)[h_index % 4];
+          }}
+          int w_index = feature * {taps} + tap;
+          sum += value * args.weights.Read(0, 0, w_index / 4)[w_index % 4];
+        }}
+        values[lane] = {activate};
+"#
+        )
+    } else {
+        format!(
+            r#"
+        int index = (row * {total} + feature) * {sequence} + time;
+        values[lane] = args.convolution.Read(0, 0, index / 4)[index % 4];
+"#
+        )
+    };
+    let mut offset = 0;
+    for (name, width) in ["q", "k", "v"].into_iter().zip(widths) {
+        source.push_str(&format!(
+            r#"
+  if (head < args.{name}.Width() && token < args.{name}.Height() && slice < args.{name}.Slices()) {{
+    float4 values = ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int channel = slice * 4 + lane;
+      if (channel < args.{name}.Channels()) {{
+        int feature = {offset} + head * args.{name}.Channels() + channel;
+{load}
+      }}
+    }}
+    args.{name}.Write(values, head, token, slice);
+  }}
+"#,
+        ));
+        offset += width;
+    }
+    source.push_str("}\n");
+    source
 }
 
 fn l2_shader(epsilon: f32) -> String {

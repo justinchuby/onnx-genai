@@ -468,6 +468,188 @@ fn head_l2(
     ))
 }
 
+fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()> {
+    let producer = |value: ValueId| graph.value(value).producer.map(|id| graph.node(id));
+    let scalar = |id| {
+        if !graph.is_constant_initializer(id) {
+            return None;
+        }
+        let WeightRef::Inline(value) = graph.initializers.get(&id)? else {
+            return None;
+        };
+        if value.dtype != DataType::Int64 || value.dims != [1] {
+            return None;
+        }
+        Some(i64::from_le_bytes(value.data.as_slice().try_into().ok()?))
+    };
+    let mut slices = Vec::new();
+    let mut widths = Vec::new();
+    let mut common = None;
+    let mut start = 0i64;
+    for input in &proposal.replacement.inputs[..3] {
+        let output = (*input)?;
+        let node = producer(output)?;
+        let [Some(x), Some(begin), Some(end), Some(axis), steps @ ..] = node.inputs.as_slice()
+        else {
+            return None;
+        };
+        if !standard(graph, node, "Slice", 10)
+            || !node.attributes.is_empty()
+            || node.outputs.as_slice() != [Some(output)]
+            || !matches!(steps, [] | [None] | [Some(_)])
+            || matches!(steps, [Some(step)] if scalar(*step) != Some(1))
+            || scalar(*begin)? != start
+            || !matches!(scalar(*axis)?, -1 | 2)
+            || common.is_some_and(|previous| previous != *x)
+        {
+            return None;
+        }
+        let end = scalar(*end)?;
+        let width = end.checked_sub(start)?;
+        if width <= 0
+            || graph.value(output).dtype != DataType::Float32
+            || graph.value(output).tensor_shape()?.last()?.as_static()?
+                != usize::try_from(width).ok()?
+        {
+            return None;
+        }
+        widths.push(width);
+        slices.push(node.id);
+        common = Some(*x);
+        start = end;
+    }
+    let transpose = producer(common?)?;
+    let [Some(input)] = transpose.inputs.as_slice() else {
+        return None;
+    };
+    let source = graph.value(*input);
+    let shape = source.tensor_shape()?;
+    if !standard(graph, transpose, "Transpose", 1)
+        || transpose.attributes.len() != 1
+        || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 2, 1])
+        || shape.len() != 3
+        || shape[1].as_static()? != usize::try_from(start).ok()?
+        || source.dtype != DataType::Float32
+    {
+        return None;
+    }
+    proposal.source_nodes.extend(slices);
+    proposal.source_nodes.push(transpose.id);
+    proposal.replacement.inputs[..3].copy_from_slice(&[Some(*input), None, None]);
+    proposal
+        .replacement
+        .attributes
+        .insert("convolution_qkv_widths".into(), Attribute::Ints(widths));
+    Some(())
+}
+
+fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()> {
+    use onnx_runtime_ir::causal_conv_with_state::Dilation;
+
+    let input = proposal.replacement.inputs[0]?;
+    let conv = graph.node(graph.value(input).producer?);
+    if !standard(graph, conv, "CausalConvWithState", 29)
+        || !conv
+            .attributes
+            .keys()
+            .all(|name| matches!(name.as_str(), "dilation" | "activation"))
+    {
+        return None;
+    }
+    let [Some(x), Some(w), None, Some(past)] = conv.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(y), Some(present)] = conv.outputs.as_slice() else {
+        return None;
+    };
+    if *y != input
+        || graph.value(*x).tensor_shape()? != graph.value(input).tensor_shape()?
+        || [*x, *w, *past, *present]
+            .iter()
+            .any(|&id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    let [Dim::Static(channels), Dim::Static(1), Dim::Static(taps)] =
+        graph.value(*w).tensor_shape()?.as_slice()
+    else {
+        return None;
+    };
+    let source_shape = graph.value(*x).tensor_shape()?;
+    if source_shape.len() != 3 || source_shape[1].as_static() != Some(*channels) {
+        return None;
+    }
+    let dilation = Dilation::parse(conv, graph.effective_opset(conv)?).ok()?;
+    let history = dilation.history_usize(*taps).ok()?;
+    if history == 0 || i32::try_from(history).is_err() {
+        return None;
+    }
+    let silu = match conv.attr("activation").and_then(Attribute::as_str) {
+        Some("silu" | "swish") => 1,
+        None | Some("none") => 0,
+        _ => return None,
+    };
+    let taps = i64::try_from(*taps).ok()?;
+    proposal.source_nodes.push(conv.id);
+    let transpose = graph.value(*x).producer.map(|id| graph.node(id));
+    let source = transpose.and_then(|node| {
+        let [Some(source)] = node.inputs.as_slice() else {
+            return None;
+        };
+        let original = graph.value(*source);
+        if standard(graph, node, "Transpose", 1)
+            && node.outputs.as_slice() == [Some(*x)]
+            && node.attributes.len() == 1
+            && node.attr("perm").and_then(Attribute::as_ints) == Some(&[0, 2, 1])
+            && graph.consumers(*x) == [conv.id]
+            && original.dtype == DataType::Float32
+            && original
+                .tensor_shape()
+                .is_some_and(|shape| shape.len() == 3 && shape[2].as_static() == Some(*channels))
+        {
+            Some((node.id, *source))
+        } else {
+            None
+        }
+    });
+    let (input, token_major) = if let Some((id, source)) = source {
+        proposal.source_nodes.push(id);
+        (source, 1)
+    } else {
+        (*x, 0)
+    };
+    proposal.replacement.inputs[0] = Some(input);
+    proposal.replacement.inputs.resize(11, None);
+    let mut weight = *w;
+    if let Some(view) = graph.value(*w).producer.map(|id| graph.node(id))
+        && let Some((matrix, target)) = reshape(graph, view)
+        && target == [i64::try_from(*channels).ok()?, 1, taps]
+        && graph.consumers(*w) == [conv.id]
+        && graph.value(matrix).dtype == DataType::Float32
+        && graph.value(matrix).tensor_shape()?.as_slice()
+            == [
+                Dim::Static(*channels),
+                Dim::Static(usize::try_from(taps).ok()?),
+            ]
+    {
+        proposal.source_nodes.push(view.id);
+        weight = matrix;
+    }
+    proposal
+        .replacement
+        .inputs
+        .extend([Some(weight), Some(*past)]);
+    if proposal.replacement.outputs.last() == Some(&None) {
+        proposal.replacement.outputs.pop();
+    }
+    proposal.replacement.outputs.push(Some(*present));
+    proposal.replacement.attributes.insert(
+        "qkv_convolution".into(),
+        Attribute::Ints(vec![taps, dilation.value(), silu, token_major]),
+    );
+    Some(())
+}
+
 impl OptimizationPass for LinearAttentionReadoutFusion {
     fn name(&self) -> &str {
         "LinearAttentionReadoutFusion"
@@ -630,6 +812,20 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         proposal = normalized;
                     }
                 }
+            }
+            let mut packed = ClosedReplacement {
+                source_nodes: proposal.source_nodes.clone(),
+                replacement: proposal.replacement.clone(),
+            };
+            if convolution_qkv(graph, &mut packed).is_some() && closed(&packed) {
+                let mut convolved = ClosedReplacement {
+                    source_nodes: packed.source_nodes.clone(),
+                    replacement: packed.replacement.clone(),
+                };
+                if extend_convolution(graph, &mut convolved).is_some() && closed(&convolved) {
+                    packed = convolved;
+                }
+                proposal = packed;
             }
             if closed(&proposal) {
                 taken.extend(proposal.source_nodes.iter().copied());

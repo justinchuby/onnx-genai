@@ -783,6 +783,13 @@ pub(crate) struct ShaderProjection<'a> {
     pub source: &'a str,
 }
 
+pub(crate) struct ShaderFanout<'a> {
+    pub inputs: &'a [(&'a CStr, Shape)],
+    pub outputs: usize,
+    pub grid: [i32; 3],
+    pub source: &'a str,
+}
+
 pub(crate) fn fixed_shader_graph(
     api: &Api,
     ports: &[ShaderPort<'_>],
@@ -791,6 +798,7 @@ pub(crate) fn fixed_shader_graph(
     source: &str,
     readout: Option<ShaderReadout<'_>>,
     projection: Option<ShaderProjection<'_>>,
+    fanout: Option<ShaderFanout<'_>>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let count = |shape| {
@@ -799,8 +807,27 @@ pub(crate) fn fixed_shader_graph(
             .ok_or_else(|| invalid("packed shader tensor exceeds the word cast extent"))
     };
     let mut inputs = Vec::with_capacity(ports.len());
-    for port in ports {
-        let input = if let Some(format) = port.packed {
+    let fanout_values = if let Some(fanout) = fanout {
+        let inputs = fanout
+            .inputs
+            .iter()
+            .map(|&(name, shape)| {
+                // SAFETY: these are external FP32 operands with no attached constants.
+                unsafe { builder.input(shape, None) }.map(|value| (name, value))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let outputs: Vec<_> = ports[..fanout.outputs]
+            .iter()
+            .map(|p| (p.name, p.shape))
+            .collect();
+        builder.multi_output_shader(&inputs, &outputs, fanout.grid, fanout.source)?
+    } else {
+        Vec::new()
+    };
+    for (index, port) in ports.iter().enumerate() {
+        let input = if let Some(value) = fanout_values.get(index) {
+            *value
+        } else if let Some(format) = port.packed {
             let count = count(port.shape)?;
             let words = builder.word_input([1, 1, 1, (count + 1) / 2])?;
             let floats = builder.cast_float16_words(words, count, format, true)?;
