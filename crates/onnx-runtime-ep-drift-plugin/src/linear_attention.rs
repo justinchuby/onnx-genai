@@ -109,6 +109,13 @@ pub(super) struct Spec {
     readout: Option<Readout>,
     projection: Option<Projection>,
     input_l2: [Option<f32>; 2],
+    gates: GateInputs,
+}
+
+#[derive(Clone, Copy)]
+struct GateInputs {
+    groups: [i32; 3],
+    beta_sigmoid: bool,
 }
 
 struct Geometry {
@@ -171,8 +178,14 @@ impl Spec {
             match name.as_str() {
                 "q_num_heads" | "kv_num_heads" | "update_rule" | "scale" => {}
                 "state_window" if !standard => {}
-                "readout_epsilon" | "readout_gate" | "readout_head_group"
-                | "readout_projection" | "query_l2_epsilon" | "key_l2_epsilon"
+                "readout_epsilon"
+                | "readout_gate"
+                | "readout_head_group"
+                | "readout_projection"
+                | "query_l2_epsilon"
+                | "key_l2_epsilon"
+                | "gate_input_head_groups"
+                | "beta_sigmoid"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -256,6 +269,30 @@ impl Spec {
                 .transpose()
         });
         let [query_l2, key_l2] = input_l2;
+        let groups = match node.attr("gate_input_head_groups") {
+            None => [1; 3],
+            Some(attribute) => {
+                let Some([value, decay, beta]) = attribute.as_ints() else {
+                    return Err(error(
+                        "gate_input_head_groups requires value, decay and beta factors",
+                    ));
+                };
+                let group = |n| {
+                    i32::try_from(n)
+                        .ok()
+                        .filter(|&n| n > 0 && heads.state.is_multiple_of(n as usize))
+                        .ok_or_else(|| {
+                            error("gate input head group must divide the state head count")
+                        })
+                };
+                [group(*value)?, group(*decay)?, group(*beta)?]
+            }
+        };
+        let beta_sigmoid = match node.attr("beta_sigmoid") {
+            None => false,
+            Some(attribute) if attribute.as_int() == Some(1) && slot(5) => true,
+            _ => return Err(error("beta_sigmoid requires a beta operand and value 1")),
+        };
         Ok(Self {
             standard,
             heads,
@@ -268,6 +305,10 @@ impl Spec {
             window,
             readout,
             input_l2: [query_l2?, key_l2?],
+            gates: GateInputs {
+                groups,
+                beta_sigmoid,
+            },
             projection: node
                 .attr("readout_projection")
                 .map(Projection::parse)
@@ -691,6 +732,7 @@ impl Kernel for LinearAttention {
                 self.spec.readout,
                 self.spec.projection,
                 self.spec.input_l2,
+                self.spec.gates,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,

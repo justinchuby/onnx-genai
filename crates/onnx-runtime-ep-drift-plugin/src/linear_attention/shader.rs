@@ -4,7 +4,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::{Projection, Readout, error};
+use super::{GateInputs, Projection, Readout, error};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
 pub(super) fn compile(
@@ -14,6 +14,7 @@ pub(super) fn compile(
     readout: Option<Readout>,
     projection: Option<Projection>,
     input_l2: [Option<f32>; 2],
+    gates: GateInputs,
 ) -> Result<NonNull<c_void>> {
     let [
         batch_count,
@@ -157,27 +158,36 @@ MAIN_FUNCTION($0) {{
 "#);
     }
     source.push_str("  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
+    let [value_head, decay_head, beta_head] = gates.groups.map(|group| {
+        if group == 1 {
+            "head".into()
+        } else {
+            format!("((head % {group}) * ({state_heads} / {group}) + head / {group})")
+        }
+    });
     if decay == 1 {
-        source.push_str(
+        source.push_str(&format!(
             r#"
-    float factor = exp(args.decay.Read(head, token_row, 0).x);
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+    float factor = exp(args.decay.Read({decay_head}, token_row, 0).x);
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
       state[key_dim] = state[key_dim] * factor;
-    }
+    }}
 "#,
-        );
+        ));
     }
     if decay == 2 {
-        source.push_str(
+        source.push_str(&format!(
             r#"
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-      float g = args.decay.Read(head, token_row, key_dim / 4)[key_dim % 4];
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
+      float g = args.decay.Read({decay_head}, token_row, key_dim / 4)[key_dim % 4];
       state[key_dim] = state[key_dim] * exp(g);
-    }
+    }}
 "#,
-        );
+        ));
     }
-    source.push_str("    float4 delta = args.v.Read(head, token_row, slice);\n");
+    source.push_str(&format!(
+        "    float4 delta = args.v.Read({value_head}, token_row, slice);\n"
+    ));
     if beta != 0 {
         source.push_str(
             r#"
@@ -188,11 +198,15 @@ MAIN_FUNCTION($0) {{
     }
 "#,
         );
-        source.push_str(if beta == 2 {
-            "    float rate = args.beta.Read(head, token_row, 0).x;\n"
-        } else {
-            "    float rate = args.beta.Read(0, token_row, 0).x;\n"
-        });
+        let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
+        source.push_str(&format!(
+            "    float rate = args.beta.Read({beta_head}, token_row, 0).x;\n"
+        ));
+        if gates.beta_sigmoid {
+            source.push_str(
+                "    float beta_exp = exp(-abs(rate));\n    rate = rate >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);\n",
+            );
+        }
         source.push_str("    delta = (delta - retrieved) * rate;\n");
     }
     source.push_str(
