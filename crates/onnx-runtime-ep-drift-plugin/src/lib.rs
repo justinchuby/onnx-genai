@@ -63,6 +63,7 @@ mod ml_preprocess;
 mod multi_head_attention;
 mod non_max_suppression;
 mod nonzero;
+mod numeric_lookup;
 mod one_hot;
 mod one_hot_encoder;
 mod packed_attention;
@@ -195,8 +196,6 @@ struct Backend {
     compile_multi_head_attention: attention::Compile,
     compile_packed_attention: packed_attention::Compile,
     compile_paged_attention: paged_attention::Compile,
-    compile_one_hot_encoder: one_hot_encoder::Compile,
-    compile_affine_grid: affine_grid::Compile,
     compile_col2im: col2im::Compile,
     compile_grid_sample: grid_sample::Compile,
     compile_resize: resize::Compile,
@@ -209,7 +208,6 @@ struct Backend {
     compile_svm_classifier: ml_linear::CompileSvmClassifier,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
-    compile_label_encoder: label_encoder::Compile,
     compile_lp_normalization: axis_math::CompilePackedNormalization,
     compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
@@ -353,9 +351,6 @@ impl Backend {
                 compile_ml_preprocess: *library
                     .get(b"nxrt_drift_compile_ml_preprocess")
                     .map_err(symbol_error)?,
-                compile_label_encoder: *library
-                    .get(b"nxrt_drift_compile_label_encoder")
-                    .map_err(symbol_error)?,
                 compile_svm_classifier: *library
                     .get(b"nxrt_drift_compile_svm_classifier")
                     .map_err(symbol_error)?,
@@ -445,12 +440,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_col2im: *library
                     .get(b"nxrt_drift_compile_col2im")
-                    .map_err(symbol_error)?,
-                compile_affine_grid: *library
-                    .get(b"nxrt_drift_compile_affine_grid")
-                    .map_err(symbol_error)?,
-                compile_one_hot_encoder: *library
-                    .get(b"nxrt_drift_compile_one_hot_encoder")
                     .map_err(symbol_error)?,
                 compile_broadcast: *library
                     .get(b"nxrt_drift_compile_broadcast")

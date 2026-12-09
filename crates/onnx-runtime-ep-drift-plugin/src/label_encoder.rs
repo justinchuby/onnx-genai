@@ -1,17 +1,16 @@
 use std::{
     collections::BTreeMap,
-    ffi::{c_char, c_void},
-    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, i32, *const i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    numeric_lookup::{self, KeyMode},
+    region::builder::Builder,
+};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain == "ai.onnx.ml" && node.op_type == "LabelEncoder" && opset >= 2
@@ -193,21 +192,16 @@ impl Kernel for LabelEncoder {
             .lock()
             .map_err(|_| failure("compiled graph lock is poisoned"))?;
         if cached.as_ref().is_none_or(|(count, _)| *count != elements) {
-            // SAFETY: the native compiler copies the fixed-width dictionary rows.
-            let handle = unsafe {
-                (self.backend.compile_label_encoder)(
-                    elements,
-                    key_words,
-                    value_words,
-                    self.table.rows.len() as i32,
-                    i32::from(self.table.canonical_float),
-                    self.table.rows.as_ptr().cast(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            let mode = if self.table.canonical_float {
+                KeyMode::CanonicalFloat
+            } else {
+                KeyMode::Raw
             };
-            let handle =
-                NonNull::new(handle).ok_or_else(|| diagnostic("compile LabelEncoder", &error))?;
+            let mut builder = Builder::new(&self.backend.builder_api)?;
+            let input = builder.word_input([1, 1, elements, key_words])?;
+            let result =
+                numeric_lookup::emit(&mut builder, input, value_words, mode, &self.table.rows)?;
+            let handle = builder.finish(&[result])?;
             *cached = Some((
                 elements,
                 DeviceGraph {
