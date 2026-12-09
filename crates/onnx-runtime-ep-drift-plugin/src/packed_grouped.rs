@@ -202,6 +202,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     });
     Ok(Box::new(PackedGrouped {
         backend,
+        immutable_weights: false,
         subgroup,
         shader,
         reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
@@ -219,6 +220,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 struct PackedGrouped {
     backend: Arc<Backend>,
     subgroup: bool,
+    immutable_weights: bool,
     metadata: Metadata,
     up: Option<Metadata>,
     down: Option<Metadata>,
@@ -228,7 +230,45 @@ struct PackedGrouped {
     shader: String,
     reduction: Option<(i32, String)>,
     down_shader: Option<String>,
-    compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
+    compiled: Mutex<Option<ExpertGraph>>,
+}
+
+struct ExpertGraph {
+    key: [usize; 3],
+    graph: DeviceGraph,
+    resident: ResidentExperts,
+}
+
+#[derive(Default)]
+struct ResidentExperts {
+    address: usize,
+    slots: Vec<i32>,
+}
+
+impl ResidentExperts {
+    fn retain_slots(&self, selected: &mut [i32], routes: &mut [i32]) {
+        for (slot, &expert) in self.slots.iter().enumerate() {
+            let Some(current) = selected.iter().position(|&id| id == expert) else {
+                continue;
+            };
+            if current == slot {
+                continue;
+            }
+            selected.swap(slot, current);
+            for route in routes.chunks_exact_mut(2) {
+                if route[0] == slot as i32 {
+                    route[0] = current as i32;
+                } else if route[0] == current as i32 {
+                    route[0] = slot as i32;
+                }
+            }
+        }
+    }
+}
+
+struct FillExperts<'a, 'b> {
+    selected: &'a SelectedExperts<'a>,
+    resident: Option<&'b mut ResidentExperts>,
 }
 
 struct SelectedExperts<'a> {
@@ -242,14 +282,18 @@ struct SelectedExperts<'a> {
 }
 
 impl SelectedExperts<'_> {
-    fn copy_to(&self, destination: &mut [MaybeUninit<u8>]) -> bool {
+    fn copy_to(&self, destination: &mut [MaybeUninit<u8>], previous: &[i32]) -> bool {
         if destination.len() != self.experts.len() * self.expert_bytes {
             return false;
         }
-        for (chunk, &expert) in destination
+        for (slot, (chunk, &expert)) in destination
             .chunks_exact_mut(self.expert_bytes)
             .zip(self.experts)
+            .enumerate()
         {
+            if previous.get(slot) == Some(&expert) {
+                continue;
+            }
             let (gate, remaining) = chunk.split_at_mut(self.gate_bytes);
             let (up, down) = remaining.split_at_mut(self.up_bytes);
             if !copy_expert(self.gate, expert as usize, gate)
@@ -306,10 +350,23 @@ unsafe extern "C" fn fill_selected_experts(
 ) -> i32 {
     // SAFETY: Run invokes the callback synchronously with an exclusive span
     // from the live graph and the caller's SelectedExperts context.
-    let experts = unsafe { &*context.cast::<SelectedExperts<'_>>() };
+    let fill = unsafe { &mut *context.cast::<FillExperts<'_, '_>>() };
+    let address = destination as usize;
     let destination = unsafe { std::slice::from_raw_parts_mut(destination.cast(), bytes) };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        experts.copy_to(destination)
+        let Some(resident) = &mut fill.resident else {
+            return fill.selected.copy_to(destination, &[]);
+        };
+        if resident.address != address {
+            resident.slots.clear();
+        }
+        if !fill.selected.copy_to(destination, &resident.slots) {
+            return false;
+        }
+        resident.address = address;
+        resident.slots.clear();
+        resident.slots.extend_from_slice(fill.selected.experts);
+        true
     })) {
         Ok(true) => 0,
         _ => 1,
@@ -317,6 +374,12 @@ unsafe extern "C" fn fill_selected_experts(
 }
 
 impl Kernel for PackedGrouped {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_weights = constants.get(1) == Some(&true)
+            && (self.up.is_none() || constants.get(3) == Some(&true))
+            && (self.down.is_none() || constants.get(4) == Some(&true));
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let [x, gate, indices, rest @ ..] = inputs else {
             return Err(invalid("expected activation, gate weights and routing"));
@@ -415,40 +478,41 @@ impl Kernel for PackedGrouped {
             let selected_bytes = selected.len() * self.expert_bytes;
             let token_count = end_token - first_token;
             let key = [chunk.len(), selected_bytes, token_count];
-            let graph = match compiled.as_ref() {
-                Some((cached, graph)) if *cached == key => graph,
-                _ => {
-                    let rows = chunk.len() as i32;
-                    let handle = builder::packed_projection(
-                        &self.backend.builder_api,
-                        self.subgroup,
-                        [1, 1, token_count as i32, layout.k as i32],
-                        [1, 1, 1, 2 * rows],
-                        [1, 1, 1, (selected_bytes / 4) as i32],
-                        [1, 1, rows, layout.n as i32],
-                        (
-                            &self.shader,
-                            self.reduction
-                                .as_ref()
-                                .map(|(height, source)| (*height, source.as_str())),
-                        ),
-                        self.down_shader
-                            .as_deref()
-                            .map(|source| ([1, 1, rows, output_width as i32], source)),
-                    )?;
-                    &compiled
-                        .insert((
-                            key,
-                            DeviceGraph {
-                                handle,
-                                backend: Arc::clone(&self.backend),
-                            },
-                        ))
-                        .1
-                }
-            };
+            if compiled.as_ref().is_none_or(|tile| tile.key != key) {
+                let rows = chunk.len() as i32;
+                let handle = builder::packed_projection(
+                    &self.backend.builder_api,
+                    self.subgroup,
+                    [1, 1, token_count as i32, layout.k as i32],
+                    [1, 1, 1, 2 * rows],
+                    [1, 1, 1, (selected_bytes / 4) as i32],
+                    [1, 1, rows, layout.n as i32],
+                    (
+                        &self.shader,
+                        self.reduction
+                            .as_ref()
+                            .map(|(height, source)| (*height, source.as_str())),
+                    ),
+                    self.down_shader
+                        .as_deref()
+                        .map(|source| ([1, 1, rows, output_width as i32], source)),
+                )?;
+                *compiled = Some(ExpertGraph {
+                    key,
+                    graph: DeviceGraph {
+                        handle,
+                        backend: Arc::clone(&self.backend),
+                    },
+                    resident: ResidentExperts::default(),
+                });
+            }
+            let tile = compiled.as_mut().expect("expert graph was compiled");
+            let graph = &tile.graph;
+            if self.immutable_weights {
+                tile.resident.retain_slots(&mut selected, &mut route_slots);
+            }
             let activation_words = WordInput::new(activation_rows);
-            let mut experts = SelectedExperts {
+            let experts = SelectedExperts {
                 gate: weights,
                 up,
                 down,
@@ -470,16 +534,23 @@ impl Kernel for PackedGrouped {
                 with_word_output(destination, chunk.len() * output_width * 4, |destination| {
                     let outputs = [destination.cast()];
                     if let Some(run_filled) = graph.backend.run_filled {
+                        let mut fill = FillExperts {
+                            selected: &experts,
+                            resident: self.immutable_weights.then_some(&mut tile.resident),
+                        };
                         let status = run_filled(
                             graph.handle.as_ptr(),
                             pointers.as_ptr(),
                             outputs.as_ptr(),
                             2,
                             fill_selected_experts,
-                            std::ptr::from_mut(&mut experts).cast(),
+                            std::ptr::from_mut(&mut fill).cast(),
                             error.as_mut_ptr(),
                             error.len(),
                         );
+                        if status != 0 {
+                            tile.resident.slots.clear();
+                        }
                         match status {
                             0 => return Ok(()),
                             FILL_UNSUPPORTED => {}
@@ -501,7 +572,7 @@ impl Kernel for PackedGrouped {
                     // reads it only after copy_to initializes every byte.
                     let buffer =
                         std::slice::from_raw_parts_mut(staging.as_mut_ptr().cast(), selected_bytes);
-                    if !experts.copy_to(buffer) {
+                    if !experts.copy_to(buffer, &[]) {
                         return Err(invalid(
                             "selected expert staging does not match the compiled buffer",
                         ));
@@ -524,5 +595,23 @@ impl Kernel for PackedGrouped {
         }
         EXECUTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResidentExperts;
+
+    #[test]
+    fn retained_expert_slots_preserve_route_order_and_token_indices() {
+        let resident = ResidentExperts {
+            address: 1,
+            slots: vec![0, 1, 2, 3],
+        };
+        let mut selected = [3, 4, 0, 5];
+        let mut routes = [0, 0, 1, 0, 2, 1, 0, 1, 3, 1];
+        resident.retain_slots(&mut selected, &mut routes);
+        assert_eq!(selected, [0, 4, 5, 3]);
+        assert_eq!(routes, [3, 0, 1, 0, 0, 1, 3, 1, 2, 1]);
     }
 }
