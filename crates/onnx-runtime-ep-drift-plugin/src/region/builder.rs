@@ -717,6 +717,7 @@ pub(crate) struct PackedProjectionStage<'a> {
 pub(crate) enum ProjectionOutputs<'a> {
     Separate,
     SeparateWithTail { shape: Shape, shader: &'a str },
+    SeparateWithSubgroupTail { shape: Shape, shader: &'a str },
     DownOnly,
     Joined { shape: Shape, shader: &'a str },
 }
@@ -1007,6 +1008,19 @@ pub(crate) fn packed_projection_chain(
         stage.gate_output,
         stage.gate_shader,
     )?;
+    if let ProjectionOutputs::SeparateWithSubgroupTail { shape, shader } = stage.outputs {
+        let result = builder.subgroup_shader(
+            [
+                (c"x", gate),
+                (c"weights", weights),
+                (c"residual", activation),
+            ],
+            shape,
+            [32, shape[2], (shape[3] - 1) / 4 + 1],
+            shader,
+        )?;
+        return builder.finish(&[projected, result]);
+    }
     let down = append_projection(
         &mut builder,
         gate,
@@ -1023,6 +1037,7 @@ pub(crate) fn packed_projection_chain(
             builder.finish(&[projected, result])
         }
         ProjectionOutputs::DownOnly => builder.finish(&[down]),
+        ProjectionOutputs::SeparateWithSubgroupTail { .. } => unreachable!(),
         ProjectionOutputs::Joined { shape, shader } => {
             let joined = builder.named_shader(
                 [(c"projected", projected), (c"down", down)],
