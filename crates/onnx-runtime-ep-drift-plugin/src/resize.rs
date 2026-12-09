@@ -1,19 +1,16 @@
 //! Resolve ONNX sampling geometry on the host and sample dense float tensors on GPU.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{DevicePtr, EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ep_cpu::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node};
 
-use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
-
-pub(super) type Compile =
-    unsafe extern "C" fn(i32, i32, i32, i32, i32, f32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, WordFormat},
+    word_buffer::with_word_buffers,
+};
 
 pub(super) struct Sampling {
     resize: ResizeKernel,
@@ -285,7 +282,12 @@ impl Kernel for DriftResize {
         if output_count == 0 {
             return Ok(());
         }
-        let words = pack_tables(&plan, data.shape, output.shape)?;
+        let mut words = pack_tables(&plan, data.shape, output.shape)?;
+        // Keep the FP32 extrapolation bits in the live table for NaN and infinity.
+        if words.len() > (i32::MAX - 7) as usize {
+            return Err(failure("sampling table exceeds GPU index limits"));
+        }
+        words.extend([plan.extrapolation.to_bits() as i32, 0, 0, 0]);
         let extrapolation_bits = match data.dtype {
             DataType::Float16 if plan.nearest => half::f16::from_f32(plan.extrapolation).to_bits(),
             DataType::BFloat16 if plan.nearest => {
@@ -310,25 +312,47 @@ impl Kernel for DriftResize {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                // SAFETY: geometry fits the ABI and the diagnostic buffer is live.
-                let handle = unsafe {
-                    (self.backend.compile_resize)(
-                        key[0],
-                        key[1],
-                        key[2],
-                        key[3],
-                        key[4],
-                        plan.extrapolation,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
+                let format = match storage {
+                    1 => Some(WordFormat::Float16),
+                    2 => Some(WordFormat::BFloat16),
+                    _ => None,
+                };
+                let rank = key[3].to_string();
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let handle = if plan.nearest && format.is_some() {
+                    let data = builder.word_input([1, 1, 1, (input_count - 1) / 2 + 1])?;
+                    let table = builder.word_input([1, 1, 1, key[2]])?;
+                    let source = [SHADER_START, NEAREST_PACKED]
+                        .concat()
+                        .replace("args.rank", &rank)
+                        .replace("args.elements", &output_count.to_string())
+                        .replace("args.extrapolation_bits", &extrapolation_bits.to_string());
+                    let result = builder.named_word_shader(
+                        [(c"data", data), (c"table", table)],
+                        [1, 1, 1, (output_count - 1) / 2 + 1],
+                        None,
+                        &source,
+                    )?;
+                    builder.finish(&[result])?
+                } else {
+                    let data = builder.flat_float_input(input_count, format)?;
+                    let table = builder.word_input([1, 1, 1, key[2]])?;
+                    let source = [SHADER_START, INTERPOLATE]
+                        .concat()
+                        .replace("args.rank", &rank)
+                        .replace("args.nearest", if plan.nearest { "1" } else { "0" });
+                    let result = builder.named_shader(
+                        [(c"data", data), (c"table", table)],
+                        [1, 1, 1, output_count],
+                        &source,
+                    )?;
+                    builder.finish_flat_float(result, output_count, format)?
                 };
                 &compiled
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Resize", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -360,3 +384,115 @@ impl Kernel for DriftResize {
         }
     }
 }
+
+const SHADER_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+"#;
+
+const NEAREST_PACKED: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    uint result_word = 0u;
+    for (int part = 0; part < 2; ++part) {
+      int remaining = (slice * 4 + lane) * 2 + part;
+      if (remaining >= args.elements) continue;
+      int source = 0;
+      bool outside = false;
+      for (int axis = args.rank - 1; axis >= 0; --axis) {
+        int4 header = args.table.Read(0, 0, axis);
+        int coordinate = remaining % header.x;
+        remaining /= header.x;
+        if (header.w != 0) {
+          source += coordinate * header.y;
+        } else {
+          int4 record = args.table.Read(0, 0, header.z + coordinate * 3);
+          if (record.x == 0) {
+            outside = true;
+            break;
+          }
+          source += record.y * header.y;
+        }
+      }
+      uint value_bits = ucl::Convert<uint>(args.extrapolation_bits);
+      if (!outside) {
+        int word = source / 2;
+        uint source_word = ucl::Reinterpret<int, uint>(args.data.Read(0, 0, word / 4)[word % 4]);
+        value_bits = (source_word >> ucl::Convert<uint>(16 * (source % 2))) & 65535u;
+      }
+      result_word |= value_bits << ucl::Convert<uint>(16 * part);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(result_word);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const INTERPOLATE: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int remaining = index;
+    int fixed_offset = 0;
+    int combinations = 1;
+    int4 locations = ucl::Init<int4>(-1);
+    int4 counts = ucl::Init<int4>(1);
+    int4 strides = ucl::Init<int4>(0);
+    for (int axis = args.rank - 1; axis >= 0; --axis) {
+      int4 header = args.table.Read(0, 0, axis);
+      int coordinate = remaining % header.x;
+      remaining /= header.x;
+      if (header.w != 0) {
+        fixed_offset += coordinate * header.y;
+      } else {
+        int at = header.z + coordinate * 3;
+        int4 record = args.table.Read(0, 0, at);
+        if (record.x == 0) {
+          combinations = 0;
+          break;
+        }
+        if (args.nearest != 0) {
+          fixed_offset += record.y * header.y;
+        } else {
+          locations[axis] = at;
+          counts[axis] = record.x;
+          strides[axis] = header.y;
+          combinations *= record.x;
+        }
+      }
+    }
+    if (combinations == 0) {
+      result[lane] = ucl::Reinterpret<int, float>(args.table.Read(0, 0, args.table.Slices() - 1).x);
+    } else if (args.nearest != 0) {
+      result[lane] = args.data.Read(0, 0, fixed_offset / 4)[fixed_offset % 4];
+    } else {
+      float value = 0.0f;
+      for (int sample_id = 0; sample_id < combinations; ++sample_id) {
+        int sample_remaining = sample_id;
+        int source = fixed_offset;
+        float weight = 1.0f;
+        for (int axis = args.rank - 1; axis >= 0; --axis) {
+          int at = locations[axis];
+          if (at < 0) continue;
+          int tap = sample_remaining % counts[axis];
+          sample_remaining /= counts[axis];
+          int offset = 0;
+          if (tap < 3) {
+            offset = args.table.Read(0, 0, at)[tap + 1];
+          } else {
+            offset = args.table.Read(0, 0, at + 1).x;
+          }
+          source += offset * strides[axis];
+          int bits = args.table.Read(0, 0, at + 2)[tap];
+          weight *= ucl::Reinterpret<int, float>(bits);
+        }
+        value += weight * args.data.Read(0, 0, source / 4)[source % 4];
+      }
+      result[lane] = value;
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

@@ -1,14 +1,14 @@
 //! MaxRoiPool with exact integer bin edges and GPU reduction.
 
-use std::{
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, max_roi_pool::Attributes};
 
-use super::{Backend, DeviceGraph, diagnostic, roi_align::RoiPoolKind};
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    roi_align::{self, RoiPoolKind},
+};
 
 pub(super) fn prepare(attrs: Attributes, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(MaxRoiPool {
@@ -129,7 +129,13 @@ impl Kernel for MaxRoiPool {
                 for bin in 0..pooled {
                     let low = clip(bin * extent / pooled);
                     let high = clip(((bin + 1) * extent + pooled - 1) / pooled);
-                    metadata.extend([low, high, batch_id as i32, 0]);
+                    // The shader reconstructs negative infinity from runtime metadata on WGSL.
+                    metadata.extend([
+                        low,
+                        high,
+                        batch_id as i32,
+                        f32::NEG_INFINITY.to_bits() as i32,
+                    ]);
                 }
             }
         }
@@ -142,24 +148,18 @@ impl Kernel for MaxRoiPool {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: feature, output and table extents satisfy the shared ROI GPU ABI.
-                let handle = unsafe {
-                    (self.backend.compile_roi_pool)(
-                        geometry.as_ptr(),
-                        pooled_height as i32,
-                        pooled_width as i32,
-                        RoiPoolKind::MaxRoiPool as i32,
-                        output_count,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = roi_align::compile(
+                    &self.backend.builder_api,
+                    geometry,
+                    [pooled_height as i32, pooled_width as i32],
+                    RoiPoolKind::MaxRoiPool,
+                    output_count,
+                )?;
                 &compiled
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile MaxRoiPool", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
