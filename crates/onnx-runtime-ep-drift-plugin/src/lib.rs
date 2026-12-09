@@ -2972,20 +2972,32 @@ impl ExecutionProvider for DriftProvider {
                     node.op_type
                 ))
             })?;
-            let mut error = [0; 1024];
-            // SAFETY: the backend borrows two four-element layout descriptors.
-            let handle = unsafe {
-                (self.backend.compile_layout)(
-                    shape.native_op as u32,
-                    shape.input.as_ptr(),
-                    shape.permutation.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
+            use region::builder::LayoutPrimitive;
+            let primitive = match shape.native_op {
+                LayoutOp::Transpose => Some(LayoutPrimitive::Transpose(shape.permutation)),
+                LayoutOp::Softmax => Some(LayoutPrimitive::Softmax),
+                LayoutOp::Mean => Some(LayoutPrimitive::ChannelMean),
+                _ => None,
+            };
+            let handle = if let Some(primitive) = primitive {
+                region::builder::layout(&self.backend.builder_api, shape.input, primitive)?
+            } else {
+                let mut error = [0; 1024];
+                // SAFETY: the backend borrows two four-element layout descriptors.
+                let handle = unsafe {
+                    (self.backend.compile_layout)(
+                        shape.native_op as u32,
+                        shape.input.as_ptr(),
+                        shape.permutation.as_ptr(),
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                NonNull::new(handle)
+                    .ok_or_else(|| diagnostic("compile layout operation", &error))?
             };
             return Ok(Box::new(DriftKernel {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile layout operation", &error))?,
+                handle,
                 output_shapes: vec![Some(shape.output)],
                 input_shapes: shapes.to_vec(),
                 backend: Arc::clone(&self.backend),
@@ -3574,19 +3586,12 @@ impl Kernel for RepeatKernel {
         }) {
             return kernel.execute(&inputs[..1], outputs);
         }
-        let mut error = [0; 1024];
         let handle = if self.tile {
-            // SAFETY: both descriptors hold four positive BHWC dimensions.
-            let handle = unsafe {
-                (self.backend.compile_layout)(
-                    14,
-                    self.input_dims.as_ptr(),
-                    output_dims.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            NonNull::new(handle).ok_or_else(|| diagnostic("compile Tile", &error))?
+            region::builder::layout(
+                &self.backend.builder_api,
+                self.input_dims,
+                region::builder::LayoutPrimitive::Tile(output_dims),
+            )?
         } else {
             region::builder::expand(&self.backend.builder_api, self.input_dims, output_dims)?
         };

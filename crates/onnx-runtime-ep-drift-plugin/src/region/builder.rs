@@ -193,6 +193,27 @@ impl<'a> Builder<'a> {
         })
     }
 
+    fn softmax(&mut self, input: Value) -> Result<Value> {
+        let api = self.api;
+        self.value("softmax", input.shape, |handle, error, capacity| {
+            // SAFETY: the operand belongs to this builder.
+            unsafe { (api.softmax)(handle, input.id, error, capacity) }
+        })
+    }
+
+    fn channel_mean(&mut self, input: Value) -> Result<Value> {
+        let api = self.api;
+        let [b, h, w, _] = input.shape;
+        self.value(
+            "reduce channel mean",
+            [b, h, w, 1],
+            |handle, error, capacity| {
+                // SAFETY: the operand belongs to this builder and channels are axis 3.
+                unsafe { (api.reduce_mean)(handle, input.id, 3, error, capacity) }
+            },
+        )
+    }
+
     fn geometry(
         &mut self,
         action: &str,
@@ -663,6 +684,33 @@ pub(crate) fn concat(
     builder.finish(&[result])
 }
 
+pub(crate) enum LayoutPrimitive {
+    Transpose(Shape),
+    Softmax,
+    ChannelMean,
+    Tile(Shape),
+}
+
+pub(crate) fn layout(
+    api: &Api,
+    shape: Shape,
+    primitive: LayoutPrimitive,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this declares an unbound FP32 runtime input port.
+    let input = unsafe { builder.input(shape, None)? };
+    let result = match primitive {
+        LayoutPrimitive::Transpose(perm) => {
+            let output = perm.map(|axis| shape[axis as usize]);
+            builder.geometry("transpose", input, perm, output, api.transpose)?
+        }
+        LayoutPrimitive::Softmax => builder.softmax(input)?,
+        LayoutPrimitive::ChannelMean => builder.channel_mean(input)?,
+        LayoutPrimitive::Tile(output) => builder.tile(input, output)?,
+    };
+    builder.finish(&[result])
+}
+
 pub(crate) fn expand(api: &Api, input: Shape, output: Shape) -> Result<NonNull<c_void>> {
     if input
         .into_iter()
@@ -673,11 +721,7 @@ pub(crate) fn expand(api: &Api, input: Shape, output: Shape) -> Result<NonNull<c
             "cannot expand {input:?} to {output:?}; each source extent must match or be one"
         )));
     }
-    let mut builder = Builder::new(api)?;
-    // SAFETY: this declares an unbound FP32 runtime input port.
-    let input = unsafe { builder.input(input, None)? };
-    let result = builder.tile(input, output)?;
-    builder.finish(&[result])
+    layout(api, input, LayoutPrimitive::Tile(output))
 }
 
 pub(crate) fn slice(
@@ -1657,30 +1701,25 @@ impl Command {
                         left.shape
                     )));
                 }
-                builder.value("normalize", output, |handle, error, capacity| {
+                if matches!(self, Self::Softmax) {
+                    return builder.softmax(left);
+                }
+                builder.value("RMS normalization", output, |handle, error, capacity| {
                     // SAFETY: the operand belongs to this builder. RMS epsilon
                     // was checked and encoded by the Rust rewrite.
                     unsafe {
-                        match self {
-                            Self::Softmax => (api.softmax)(handle, left.id, error, capacity),
-                            _ => (api.rms_normalization)(
-                                handle,
-                                left.id,
-                                f32::from_ne_bytes(instruction.geometry[0].to_ne_bytes()),
-                                error,
-                                capacity,
-                            ),
-                        }
+                        (api.rms_normalization)(
+                            handle,
+                            left.id,
+                            f32::from_ne_bytes(instruction.geometry[0].to_ne_bytes()),
+                            error,
+                            capacity,
+                        )
                     }
                 })
             }
             Self::Mean => {
-                let reduced = [left.shape[0], left.shape[1], left.shape[2], 1];
-                let value =
-                    builder.value("reduce channel mean", reduced, |handle, error, capacity| {
-                        // SAFETY: the operand belongs to this builder and channels are axis 3.
-                        unsafe { (api.reduce_mean)(handle, left.id, 3, error, capacity) }
-                    })?;
+                let value = builder.channel_mean(left)?;
                 builder.reshape(value, output)
             }
         }
