@@ -487,6 +487,40 @@ fn gated_delta_mixer_bf16_stage_rounding_and_original_source_match_scalar() {
     run(DataType::BFloat16);
 }
 
+#[test]
+fn gated_rms_f32_uses_canonical_normalization() {
+    let dtype = DataType::Float32;
+    let fixture = Fixture::new(dtype);
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 30,
+        max_inline_bytes: 1024,
+    });
+    let x = builder
+        .input("x", dtype, vec![32.into(), DV.into()])
+        .unwrap();
+    let z = builder
+        .input("z", dtype, vec![32.into(), DV.into()])
+        .unwrap();
+    let outputs = RmsNormGated::new(
+        fixture.parameter("norm"),
+        EPS,
+        dtype,
+        GatedDeltaOutputGate::Silu,
+    )
+    .unwrap()
+    .forward(
+        &mut builder.ops(),
+        RmsNormGatedInputs { hidden: x, gate: z },
+    )
+    .unwrap();
+    builder.output("gated", &outputs.output).unwrap();
+    builder.output("weighted", &outputs.weighted).unwrap();
+    let graph = builder.finish().unwrap();
+    let weighted = graph.node(graph.value(graph.outputs[1]).producer.unwrap());
+    assert_eq!(weighted.op_type, "RMSNormalization");
+    assert_eq!(weighted.inputs[0], Some(graph.inputs[0]));
+}
+
 // Observe the actual reusable semantic stage; end-to-end projection tolerance
 // must not hide a misplaced half cast. Exact weighted half bytes are expected
 // before any transcendental gate or later reduction can smear the difference.
