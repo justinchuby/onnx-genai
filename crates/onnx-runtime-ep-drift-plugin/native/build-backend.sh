@@ -35,17 +35,20 @@ fi
 
 package_dir=$(mktemp -d "$drift_dir/nxrt_drift_backend.XXXXXX")
 backend_files=(BUILD backend_internal.h drift_backend.cc drift_backend.h
+             drift_ffi.cc drift_ffi_internal.h drift_ffi_builder.cc drift_ffi_resources.cc
              gl_backend.cc metal_backend.mm opencl_backend.cc webgpu_backend.cc)
 staged_library=
 header_dir=
 cleanup() {
   if [[ -n $staged_library ]]; then rm -f "$staged_library"; fi
+  rm -f "$package_dir/mldrift.h"
   for file in "${backend_files[@]}"; do rm -f "$package_dir/$file"; done
   if [[ -n $header_dir ]]; then rm -rf "$header_dir"; fi
   rmdir "$package_dir"
 }
 trap cleanup EXIT
 for file in "${backend_files[@]}"; do cp "$source_dir/$file" "$package_dir/"; done
+cp "$source_dir/../../onnx-runtime-mldrift-sys/include/mldrift.h" "$package_dir/"
 cd "$drift_dir"
 bazel_flags=(-c opt)
 platform=$(uname -s)

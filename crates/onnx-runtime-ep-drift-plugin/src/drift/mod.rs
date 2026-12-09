@@ -1,0 +1,408 @@
+//! Safe ownership and graph assembly for the primitive Drift ABI.
+//! The v8 loader remains the production entry point until a backend exports v1.
+
+use std::{
+    ops::Range,
+    path::Path,
+    ptr::{self, NonNull},
+    rc::Rc,
+};
+
+use mldrift_sys::v1 as ffi;
+use onnx_runtime_ep_api::{EpError, Result};
+
+pub(crate) mod builder;
+use builder::{Executable, Tensor};
+
+fn invalid(message: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift v1: {message}"))
+}
+
+fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
+    function.ok_or_else(|| invalid(format!("backend omits {name}; rebuild the v1 backend")))
+}
+
+fn call(
+    operation: &str,
+    invoke: impl FnOnce(ffi::NxrtDriftError) -> ffi::NxrtDriftStatus,
+) -> Result<()> {
+    let mut message = [0u8; 1024];
+    let status = invoke(ffi::NxrtDriftError {
+        data: message.as_mut_ptr().cast(),
+        capacity: message.len(),
+    });
+    if status == ffi::NXRT_DRIFT_FFI_OK as i32 {
+        return Ok(());
+    }
+    let end = message
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(message.len());
+    let detail = String::from_utf8_lossy(&message[..end]);
+    Err(invalid(format!(
+        "{operation} failed (status {status}): {}",
+        if detail.is_empty() {
+            "no backend diagnostic; inspect the device and backend logs"
+        } else {
+            detail.as_ref()
+        },
+    )))
+}
+
+struct Owned<T> {
+    raw: NonNull<T>,
+    release: unsafe extern "C" fn(*mut T),
+}
+
+impl<T> Owned<T> {
+    fn new(
+        operation: &str,
+        release: unsafe extern "C" fn(*mut T),
+        create: impl FnOnce(*mut *mut T, ffi::NxrtDriftError) -> ffi::NxrtDriftStatus,
+    ) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        call(operation, |error| create(&mut raw, error))?;
+        let raw = NonNull::new(raw)
+            .ok_or_else(|| invalid(format!("{operation} returned a null handle after success")))?;
+        Ok(Self { raw, release })
+    }
+
+    fn ptr(&self) -> *mut T {
+        self.raw.as_ptr()
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // SAFETY: this handle was returned by a successful creation and is released once.
+        unsafe { (self.release)(self.ptr()) };
+    }
+}
+
+struct Api {
+    table: ffi::NxrtDriftApiV1,
+    _library: libloading::Library,
+}
+
+struct DeviceInner {
+    handle: Owned<ffi::NxrtDriftDevice>,
+    api: Api,
+}
+
+/// Intrinsically single-threaded. All resources retain the device and its library.
+#[derive(Clone)]
+pub(crate) struct Device(Rc<DeviceInner>);
+
+impl Device {
+    /// # Safety
+    /// The library at `path` must be trusted native code implementing mldrift.h.
+    pub(crate) unsafe fn open(path: &Path, ordinal: u32) -> Result<Self> {
+        let load_error = |reason| EpError::EpLoadFailed {
+            path: path.to_owned(),
+            reason,
+        };
+        // SAFETY: the caller vouches for the native library and its ABI.
+        let library = unsafe { libloading::Library::new(path) }
+            .map_err(|error| load_error(format!("load ML Drift v1: {error}")))?;
+        // SAFETY: the versioned query has the signature defined by the v1 header.
+        let table = unsafe {
+            let query = library
+                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV1>(b"nxrt_drift_api_v1")
+                .map_err(|error| load_error(format!("resolve nxrt_drift_api_v1: {error}")))?;
+            query().as_ref().copied()
+        }
+        .ok_or_else(|| load_error("ML Drift v1 returned a null API table".into()))?;
+        Self::open_device(
+            Api {
+                table,
+                _library: library,
+            },
+            ordinal,
+        )
+    }
+
+    fn open_device(api: Api, ordinal: u32) -> Result<Self> {
+        let open = entry(api.table.open_device, "open_device")?;
+        let release = entry(api.table.release_device, "release_device")?;
+        let handle = Owned::new(&format!("open device {ordinal}"), release, |out, error| {
+            // SAFETY: the library is live and both output pointers are writable.
+            unsafe { open(ordinal, out, error) }
+        })?;
+        Ok(Self(Rc::new(DeviceInner { handle, api })))
+    }
+
+    fn table(&self) -> &ffi::NxrtDriftApiV1 {
+        &self.0.api.table
+    }
+
+    pub(crate) fn info(&self) -> Result<ffi::NxrtDriftDeviceInfo> {
+        let function = entry(self.table().device_info, "device_info")?;
+        let mut info = std::mem::MaybeUninit::uninit();
+        call("query device capabilities", |error| {
+            // SAFETY: the device is live and info is writable.
+            unsafe { function(self.0.handle.ptr(), info.as_mut_ptr(), error) }
+        })?;
+        // SAFETY: the v1 contract initializes the descriptor on success.
+        Ok(unsafe { info.assume_init() })
+    }
+
+    pub(crate) fn allocate(&self, bytes: usize, host_visible: bool) -> Result<Buffer<'static>> {
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err(invalid(
+                "buffer byte extent must be positive and fit in isize",
+            ));
+        }
+        let allocate = entry(self.table().allocate_buffer, "allocate_buffer")?;
+        let release = entry(self.table().release_buffer, "release_buffer")?;
+        let handle = Owned::new("allocate buffer", release, |out, error| {
+            // SAFETY: the device is live and the result pointer is writable.
+            unsafe {
+                allocate(
+                    self.0.handle.ptr(),
+                    bytes,
+                    u32::from(host_visible),
+                    out,
+                    error,
+                )
+            }
+        })?;
+        Ok(Buffer {
+            handle,
+            device: self.clone(),
+            bytes,
+            imported: None,
+        })
+    }
+
+    pub(crate) fn import<'a>(&self, data: &'a [u8]) -> Result<Buffer<'a>> {
+        if data.is_empty() {
+            return Err(invalid("imported buffer byte extent must be positive"));
+        }
+        let import = entry(self.table().import_host_buffer, "import_host_buffer")?;
+        let release = entry(self.table().release_buffer, "release_buffer")?;
+        let handle = Owned::new("import immutable host buffer", release, |out, error| {
+            // SAFETY: the borrow outlives the returned handle and data stays read-only.
+            unsafe {
+                import(
+                    self.0.handle.ptr(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    out,
+                    error,
+                )
+            }
+        })?;
+        Ok(Buffer {
+            handle,
+            device: self.clone(),
+            bytes: data.len(),
+            imported: Some(data),
+        })
+    }
+
+    pub(crate) fn execute(&self, commands: &[Dispatch<'_>]) -> Result<()> {
+        let mut ports = Vec::with_capacity(commands.len());
+        for command in commands {
+            ports.push(command.validate(self)?);
+        }
+        let commands: Vec<_> = commands
+            .iter()
+            .zip(&ports)
+            .map(|(command, (inputs, outputs))| ffi::NxrtDriftDispatch {
+                executable: command.executable.handle.ptr(),
+                inputs: inputs.as_ptr(),
+                input_count: inputs.len(),
+                outputs: outputs.as_ptr(),
+                output_count: outputs.len(),
+            })
+            .collect();
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let execute = entry(self.table().execute, "execute")?;
+        call("execute graph batch", |error| {
+            // SAFETY: the checked spans, arrays and handles stay live until execution returns.
+            unsafe {
+                execute(
+                    self.0.handle.ptr(),
+                    commands.as_ptr(),
+                    commands.len(),
+                    error,
+                )
+            }
+        })
+    }
+}
+
+pub(crate) struct Buffer<'a> {
+    handle: Owned<ffi::NxrtDriftBuffer>,
+    device: Device,
+    bytes: usize,
+    imported: Option<&'a [u8]>,
+}
+
+impl Buffer<'_> {
+    pub(crate) fn host_bytes(&mut self) -> Result<&mut [u8]> {
+        if self.imported.is_some() {
+            return Err(invalid("imported host buffers are immutable"));
+        }
+        let address = entry(
+            self.device.table().buffer_host_address,
+            "buffer_host_address",
+        )?;
+        let mut pointer = ptr::null_mut();
+        call("map host-visible buffer", |error| {
+            // SAFETY: the buffer is exclusively borrowed and the result slot is writable.
+            unsafe { address(self.handle.ptr(), &mut pointer, error) }
+        })?;
+        let pointer = NonNull::new(pointer.cast::<u8>())
+            .ok_or_else(|| invalid("buffer_host_address returned null after success"))?;
+        // SAFETY: the ABI supplies the initialized allocation extent, and the
+        // exclusive borrow prevents spans and further operations on this buffer.
+        Ok(unsafe { std::slice::from_raw_parts_mut(pointer.as_ptr(), self.bytes) })
+    }
+
+    pub(crate) fn span(&self, range: Range<usize>) -> Result<Span<'_>> {
+        if range.start >= range.end || range.end > self.bytes {
+            return Err(invalid(format!(
+                "buffer range {range:?} must be nonempty and inside 0..{}",
+                self.bytes
+            )));
+        }
+        Ok(Span {
+            buffer: self,
+            offset: range.start,
+            bytes: range.end - range.start,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Span<'a> {
+    buffer: &'a Buffer<'a>,
+    offset: usize,
+    bytes: usize,
+}
+
+impl Span<'_> {
+    fn raw(self) -> ffi::NxrtDriftBufferSpan {
+        ffi::NxrtDriftBufferSpan {
+            buffer: self.buffer.handle.ptr(),
+            offset: self.offset,
+            bytes: self.bytes,
+        }
+    }
+
+    fn check_length(self, bytes: usize) -> Result<()> {
+        if self.bytes != bytes {
+            return Err(invalid(format!(
+                "buffer span has {} bytes, expected {bytes}",
+                self.bytes
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(self, destination: &mut [u8]) -> Result<()> {
+        self.check_length(destination.len())?;
+        let read = entry(self.buffer.device.table().read_buffer, "read_buffer")?;
+        call("read buffer", |error| {
+            // SAFETY: the destination is writable and has the checked span extent.
+            unsafe { read(self.raw(), destination.as_mut_ptr().cast(), error) }
+        })
+    }
+
+    pub(crate) fn write(self, source: &[u8]) -> Result<()> {
+        self.check_length(source.len())?;
+        self.check_writable()?;
+        let write = entry(self.buffer.device.table().write_buffer, "write_buffer")?;
+        call("write buffer", |error| {
+            // SAFETY: the source is readable, disjoint from owned storage, and has the checked extent.
+            unsafe { write(self.raw(), source.as_ptr().cast(), error) }
+        })
+    }
+
+    fn check_writable(self) -> Result<()> {
+        if self.buffer.imported.is_some() {
+            return Err(invalid(
+                "imported host buffers are immutable; bind owned storage for writes",
+            ));
+        }
+        Ok(())
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.buffer.handle.ptr() == other.buffer.handle.ptr()
+            && self.offset < other.offset + other.bytes
+            && other.offset < self.offset + self.bytes
+    }
+}
+
+pub(crate) struct Dispatch<'a> {
+    pub(crate) executable: &'a Executable,
+    pub(crate) inputs: &'a [Span<'a>],
+    pub(crate) outputs: &'a [Span<'a>],
+}
+
+type NativePorts = (Vec<ffi::NxrtDriftBufferSpan>, Vec<ffi::NxrtDriftBufferSpan>);
+
+impl Dispatch<'_> {
+    fn validate(&self, device: &Device) -> Result<NativePorts> {
+        if !Rc::ptr_eq(&self.executable.device.0, &device.0) {
+            return Err(invalid("executable belongs to another device"));
+        }
+        let bind = |spans: &[Span<'_>], expected: &[Tensor], role: &str| -> Result<Vec<_>> {
+            if spans.len() != expected.len() {
+                return Err(invalid(format!(
+                    "{role} count is {}, expected {}",
+                    spans.len(),
+                    expected.len()
+                )));
+            }
+            spans
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .map(|(index, (&span, &tensor))| {
+                    let bytes = tensor.bytes;
+                    if !Rc::ptr_eq(&span.buffer.device.0, &device.0) {
+                        return Err(invalid(format!("{role} {index} belongs to another device")));
+                    }
+                    if span.bytes != bytes {
+                        return Err(invalid(format!(
+                            "{role} {index} has {} bytes, expected {bytes}",
+                            span.bytes
+                        )));
+                    }
+                    let alignment = tensor.element_bytes();
+                    if !span.offset.is_multiple_of(alignment) {
+                        return Err(invalid(format!(
+                            "{role} {index} offset {} must be aligned to {alignment} bytes",
+                            span.offset
+                        )));
+                    }
+                    Ok(span.raw())
+                })
+                .collect()
+        };
+        let inputs = bind(self.inputs, &self.executable.inputs, "input")?;
+        let outputs = bind(self.outputs, &self.executable.outputs, "output")?;
+        for (index, &output) in self.outputs.iter().enumerate() {
+            output.check_writable()?;
+            if self
+                .inputs
+                .iter()
+                .chain(&self.outputs[..index])
+                .any(|&other| output.overlaps(other))
+            {
+                return Err(invalid(format!(
+                    "output {index} overlaps another bound span in the same dispatch"
+                )));
+            }
+        }
+        Ok((inputs, outputs))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

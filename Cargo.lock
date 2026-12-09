@@ -3278,6 +3278,7 @@ dependencies = [
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-mldrift-sys",
  "onnx-runtime-optimizer",
  "onnx-runtime-session",
  "prost",
@@ -3441,6 +3442,10 @@ version = "0.1.0-dev.6"
 dependencies = [
  "onnx-runtime-memory-abi",
 ]
+
+[[package]]
+name = "onnx-runtime-mldrift-sys"
+version = "0.1.0-dev.6"
 
 [[package]]
 name = "onnx-runtime-operator-selection"

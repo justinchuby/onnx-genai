@@ -1,0 +1,349 @@
+use std::cell::Cell;
+
+use super::{builder::Scalar, *};
+
+thread_local! {
+    static RELEASED: Cell<usize> = const { Cell::new(0) };
+    static SUBMITTED: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe extern "C" fn release<T>(handle: *mut T) {
+    RELEASED.with(|count| count.set(count.get() + 1));
+    // SAFETY: fixture handles are uniquely allocated Box<u8> values.
+    unsafe { drop(Box::from_raw(handle.cast::<u8>())) };
+}
+
+unsafe extern "C" fn open(
+    _: u32,
+    out: *mut *mut ffi::NxrtDriftDevice,
+    _: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: Owned::new supplies a writable handle slot.
+    unsafe { out.write(Box::into_raw(Box::new(0_u8)).cast()) };
+    0
+}
+
+unsafe extern "C" fn allocate(
+    _: *mut ffi::NxrtDriftDevice,
+    _: usize,
+    _: u32,
+    out: *mut *mut ffi::NxrtDriftBuffer,
+    _: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: Owned::new supplies a writable handle slot.
+    unsafe { out.write(Box::into_raw(Box::new(0_u8)).cast()) };
+    0
+}
+
+unsafe extern "C" fn import(
+    device: *mut ffi::NxrtDriftDevice,
+    _: *const std::ffi::c_void,
+    bytes: usize,
+    out: *mut *mut ffi::NxrtDriftBuffer,
+    error: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: the mock allocation has the same output slot contract.
+    unsafe { allocate(device, bytes, 0, out, error) }
+}
+
+unsafe extern "C" fn builder(
+    _: *mut ffi::NxrtDriftDevice,
+    out: *mut *mut ffi::NxrtDriftBuilder,
+    _: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: Owned::new supplies a writable handle slot.
+    unsafe { out.write(Box::into_raw(Box::new(0_u8)).cast()) };
+    0
+}
+
+unsafe extern "C" fn input(
+    _: *mut ffi::NxrtDriftBuilder,
+    tensor: *const ffi::NxrtDriftTensorDesc,
+    out: *mut u32,
+    error: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: the fixtures receive descriptors and diagnostic storage from the wrapper.
+    unsafe {
+        if (*tensor).bhwc[3] == 3 {
+            let message = b"fixture rejects three channels\0";
+            ptr::copy_nonoverlapping(message.as_ptr(), error.data.cast(), message.len());
+            return ffi::NXRT_DRIFT_FFI_UNSUPPORTED as i32;
+        }
+        out.write(7);
+    }
+    0
+}
+
+unsafe extern "C" fn compile(
+    _: *mut ffi::NxrtDriftBuilder,
+    _: *const u32,
+    _: usize,
+    out: *mut *mut ffi::NxrtDriftExecutable,
+    _: ffi::NxrtDriftError,
+) -> i32 {
+    // SAFETY: Owned::new supplies a writable handle slot.
+    unsafe { out.write(Box::into_raw(Box::new(0_u8)).cast()) };
+    0
+}
+
+unsafe extern "C" fn execute(
+    _: *mut ffi::NxrtDriftDevice,
+    _: *const ffi::NxrtDriftDispatch,
+    count: usize,
+    _: ffi::NxrtDriftError,
+) -> i32 {
+    SUBMITTED.with(|submitted| submitted.set(submitted.get() + count));
+    0
+}
+
+fn device() -> Device {
+    // SAFETY: the generated table consists exclusively of optional function pointers.
+    let mut table: ffi::NxrtDriftApiV1 = unsafe { std::mem::zeroed() };
+    table.open_device = Some(open);
+    table.release_device = Some(release);
+    table.allocate_buffer = Some(allocate);
+    table.import_host_buffer = Some(import);
+    table.release_buffer = Some(release);
+    table.create_builder = Some(builder);
+    table.release_builder = Some(release);
+    table.input = Some(input);
+    table.compile = Some(compile);
+    table.release_executable = Some(release);
+    table.execute = Some(execute);
+    Device::open_device(
+        Api {
+            table,
+            _library: libloading::os::unix::Library::this().into(),
+        },
+        0,
+    )
+    .unwrap()
+}
+
+#[test]
+fn keeps_device_alive_and_releases_every_handle_once() {
+    RELEASED.with(|count| count.set(0));
+    let device = device();
+    let buffer = device.allocate(4, true).unwrap();
+    let mut builder = device.builder().unwrap();
+    let value = builder
+        .input(Tensor::new([1; 4], Scalar::F32).unwrap())
+        .unwrap();
+    let executable = builder.compile(&[value]).unwrap();
+    drop(device);
+    RELEASED.with(|count| assert_eq!(count.get(), 1));
+    drop(buffer);
+    RELEASED.with(|count| assert_eq!(count.get(), 2));
+    drop(executable);
+    RELEASED.with(|count| assert_eq!(count.get(), 4));
+}
+
+#[test]
+fn rejects_foreign_values_and_preserves_mutation_diagnostics() {
+    let device = device();
+    let mut first = device.builder().unwrap();
+    let mut second = device.builder().unwrap();
+    let scalar = Tensor::new([1; 4], Scalar::I32).unwrap();
+    let value = first.input(scalar).unwrap();
+    let error = second.check_value(&value).unwrap_err().to_string();
+    assert!(error.contains("another builder"));
+
+    let invalid = Tensor::new([1, 1, 1, 3], Scalar::F16).unwrap();
+    let error = second.input(invalid).err().unwrap().to_string();
+    assert!(error.contains("status 2") && error.contains("fixture rejects three channels"));
+    let error = second.input(scalar).err().unwrap().to_string();
+    assert!(error.contains("failed mutation"));
+}
+
+#[test]
+fn validates_whole_batch_before_dispatching() {
+    SUBMITTED.with(|count| count.set(0));
+    let target = device();
+    let foreign = device();
+    let mut builder = target.builder().unwrap();
+    let value = builder
+        .input(Tensor::new([1; 4], Scalar::F32).unwrap())
+        .unwrap();
+    let executable = builder.compile(&[value]).unwrap();
+    let buffer = target.allocate(12, true).unwrap();
+    let foreign_buffer = foreign.allocate(4, true).unwrap();
+    let host = [0; 4];
+    let imported = target.import(&host).unwrap();
+    let input = buffer.span(0..4).unwrap();
+    let output = buffer.span(4..8).unwrap();
+    let inputs = [input];
+    let outputs = [output];
+    let command = || Dispatch {
+        executable: &executable,
+        inputs: &inputs,
+        outputs: &outputs,
+    };
+    assert!(buffer.span(8..13).is_err());
+    for (span, reason) in [
+        (input, "overlaps"),
+        (foreign_buffer.span(0..4).unwrap(), "another device"),
+        (imported.span(0..4).unwrap(), "immutable"),
+        (buffer.span(8..11).unwrap(), "expected 4"),
+        (buffer.span(5..9).unwrap(), "aligned"),
+    ] {
+        let error = target
+            .execute(&[
+                command(),
+                Dispatch {
+                    executable: &executable,
+                    inputs: &inputs,
+                    outputs: &[span],
+                },
+            ])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    SUBMITTED.with(|count| assert_eq!(count.get(), 0));
+    target.execute(&[command(), command()]).unwrap();
+    SUBMITTED.with(|count| assert_eq!(count.get(), 2));
+}
+
+#[cfg(target_os = "macos")]
+fn metal_device() -> anyhow::Result<Device> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "set {} to the built Drift v1 Metal backend",
+                crate::BACKEND_PATH
+            )
+        })?;
+    // SAFETY: this test loads the trusted backend supplied by the local Metal build.
+    Ok(unsafe { Device::open(&path, 0)? })
+}
+
+#[cfg(target_os = "macos")]
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
+fn metal_v1_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> {
+    use super::builder::{Binary, Reduction, Unary};
+
+    let device = metal_device()?;
+    let info = device.info()?;
+    assert_ne!(
+        info.capabilities & ffi::NXRT_DRIFT_FFI_HOST_VISIBLE as u64,
+        0
+    );
+
+    let mut builder = device.builder()?;
+    let input = builder.input(Tensor::new([1, 1, 2, 2], Scalar::F32)?)?;
+    let bias = builder.constant(
+        Tensor::new([1, 1, 1, 2], Scalar::F32)?,
+        &f32_bytes(&[2., 1.]),
+    )?;
+    let biased = builder.binary(Binary::Add, &input, &bias)?;
+    let squared = builder.unary(Unary::Square, &biased)?;
+    let sum = builder.reduce(Reduction::Sum, &squared, 1 << 3)?;
+    let executable = builder.compile(&[sum])?;
+
+    let mut input = device.allocate(32, true)?;
+    let mut output = device.allocate(32, true)?;
+    input.host_bytes()?[16..32].copy_from_slice(&f32_bytes(&[1., -2., 3., -4.]));
+    output.host_bytes()?.fill(0xA5);
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[input.span(16..32)?],
+        outputs: &[output.span(16..24)?],
+    }])?;
+    let actual = output.host_bytes()?;
+    assert_eq!(&actual[..16], &[0xA5; 16]);
+    assert_eq!(&actual[16..24], f32_bytes(&[10., 34.]).as_slice());
+    assert_eq!(&actual[24..], &[0xA5; 8]);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v1 Metal backend and a Metal device"]
+fn metal_v1_orders_multi_output_shader_and_consumer() -> anyhow::Result<()> {
+    use super::builder::Binary;
+
+    const SOURCE: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= args.negated.Slices()) return;
+  float4 x = args.src.Read(0, 0, slice);
+  args.negated.Write(-x, 0, 0, slice);
+  args.doubled.Write(x + x, 0, 0, slice);
+}
+"#;
+    let device = metal_device()?;
+    let info = device.info()?;
+    assert_ne!(
+        info.capabilities & ffi::NXRT_DRIFT_FFI_IMPORT_HOST as u64,
+        0
+    );
+
+    let tensor = Tensor::new([1, 1, 1, 8], Scalar::F32)?;
+    let mut builder = device.builder()?;
+    let input = builder.input(tensor)?;
+    // SAFETY: the guarded source reads only src and writes both corresponding
+    // output slices. Every declared port covers eight FP32 values.
+    let outputs = unsafe {
+        builder.shader(
+            SOURCE,
+            &[(c"src", &input)],
+            &[(c"negated", tensor), (c"doubled", tensor)],
+            Some([2, 1, 1]),
+            Some([2, 1, 1]),
+        )?
+    };
+    let [negated, doubled] = outputs
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected two values from the Drift shader"))?;
+    let producer = builder.compile(&[doubled, negated])?;
+
+    let mut builder = device.builder()?;
+    let doubled = builder.input(tensor)?;
+    let negated = builder.input(tensor)?;
+    let sum = builder.binary(Binary::Sub, &doubled, &negated)?;
+    let consumer = builder.compile(&[sum])?;
+
+    let values = [1., -2., 3., -4., 5., -6., 7., -8.];
+    let host = f32_bytes(&values);
+    let source = device.import(&host)?;
+    let doubled = device.allocate(host.len(), true)?;
+    let negated = device.allocate(host.len(), true)?;
+    let destination = device.allocate(host.len(), true)?;
+    let doubled = doubled.span(0..host.len())?;
+    let negated = negated.span(0..host.len())?;
+    let destination = destination.span(0..host.len())?;
+    // A nonzero input catches a consumer running before its producer.
+    doubled.write(&[0; 32])?;
+    negated.write(&[0; 32])?;
+    device.execute(&[
+        Dispatch {
+            executable: &producer,
+            inputs: &[source.span(0..host.len())?],
+            outputs: &[doubled, negated],
+        },
+        Dispatch {
+            executable: &consumer,
+            inputs: &[doubled, negated],
+            outputs: &[destination],
+        },
+    ])?;
+
+    let mut actual = [0; 32];
+    doubled.read(&mut actual)?;
+    assert_eq!(actual.as_slice(), f32_bytes(&values.map(|x| x * 2.)));
+    negated.read(&mut actual)?;
+    assert_eq!(actual.as_slice(), f32_bytes(&values.map(|x| -x)));
+    destination.read(&mut actual)?;
+    assert_eq!(actual.as_slice(), f32_bytes(&values.map(|x| x * 3.)));
+    Ok(())
+}

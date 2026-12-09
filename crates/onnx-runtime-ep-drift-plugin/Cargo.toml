@@ -15,6 +15,7 @@ half.workspace = true
 hayro-jpeg2000 = { version = "0.4.1", default-features = false, features = ["image"] }
 image = { workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }
 libloading.workspace = true
+mldrift-sys = { package = "onnx-runtime-mldrift-sys", path = "../onnx-runtime-mldrift-sys" }
 rustfft.workspace = true
 onnx-runtime-ep-api.workspace = true
 onnx-runtime-ep-cpu.workspace = true

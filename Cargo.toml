@@ -80,6 +80,7 @@ members = [
     # the shared-EP (CUDA-shaped) ownership path on GPU-less hosts.
     "crates/onnx-runtime-ep-shared-mock-plugin",
     "crates/onnx-runtime-ep-drift-plugin",
+    "crates/onnx-runtime-mldrift-sys",
     # Test-only helper crate (publish = false): real-ORT + cdylib discovery.
     "crates/onnx-runtime-ort-testkit",
 

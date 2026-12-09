@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+#ifndef NXRT_ML_DRIFT_FFI_INTERNAL_H_
+#define NXRT_ML_DRIFT_FFI_INTERNAL_H_
+
+#include "mldrift.h"
+#include "backend_internal.h"
+
+#include <algorithm>
+#include <mutex>
+#include <new>
+#include <utility>
+
+namespace nxrt_drift_ffi {
+
+// The mutex serializes buffer transfers and execution on a device. Backend
+// contexts can have thread affinity, so callers keep the device and its children
+// on one thread. Serialization alone does not grant cross-thread use.
+struct DeviceState {
+  std::unique_ptr<nxrt_drift::Backend> backend;
+  std::mutex mutex;
+};
+
+class Unavailable : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] inline void Unsupported(const char *message) {
+  throw Unavailable(message);
+}
+
+inline NxrtDriftStatus Error(NxrtDriftError error, NxrtDriftStatus code,
+                            const char *message) noexcept {
+  if (error.data && error.capacity) {
+    const size_t bytes = std::min(std::strlen(message), error.capacity - 1);
+    std::memcpy(error.data, message, bytes);
+    error.data[bytes] = '\0';
+  }
+  return code;
+}
+
+template <class Work>
+NxrtDriftStatus Guard(NxrtDriftError error, Work &&work) noexcept {
+  try {
+    std::forward<Work>(work)();
+    return NXRT_DRIFT_FFI_OK;
+  } catch (const Unavailable &failure) {
+    return Error(error, NXRT_DRIFT_FFI_UNSUPPORTED, failure.what());
+  } catch (const std::invalid_argument &failure) {
+    return Error(error, NXRT_DRIFT_FFI_INVALID_ARGUMENT, failure.what());
+  } catch (const std::bad_alloc &) {
+    return Error(error, NXRT_DRIFT_FFI_OUT_OF_MEMORY,
+                 "ML Drift could not allocate memory; reduce the requested extent");
+  } catch (const std::exception &failure) {
+    return Error(error, NXRT_DRIFT_FFI_DEVICE_ERROR, failure.what());
+  } catch (...) {
+    return Error(error, NXRT_DRIFT_FFI_DEVICE_ERROR,
+                 "ML Drift backend raised an unknown error; recreate the device");
+  }
+}
+
+NxrtDriftStatus OpenDevice(uint32_t, NxrtDriftDevice **, NxrtDriftError);
+void ReleaseDevice(NxrtDriftDevice *);
+NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *, NxrtDriftDeviceInfo *,
+                          NxrtDriftError);
+NxrtDriftStatus AllocateBuffer(NxrtDriftDevice *, size_t, uint32_t,
+                              NxrtDriftBuffer **, NxrtDriftError);
+NxrtDriftStatus ImportHostBuffer(NxrtDriftDevice *, const void *, size_t,
+                                NxrtDriftBuffer **, NxrtDriftError);
+void ReleaseBuffer(NxrtDriftBuffer *);
+NxrtDriftStatus BufferHostAddress(NxrtDriftBuffer *, void **, NxrtDriftError);
+NxrtDriftStatus WriteBuffer(NxrtDriftBufferSpan, const void *, NxrtDriftError);
+NxrtDriftStatus ReadBuffer(NxrtDriftBufferSpan, void *, NxrtDriftError);
+
+NxrtDriftStatus CreateBuilder(NxrtDriftDevice *, NxrtDriftBuilder **,
+                              NxrtDriftError);
+void ReleaseBuilder(NxrtDriftBuilder *);
+NxrtDriftStatus Input(NxrtDriftBuilder *, const NxrtDriftTensorDesc *,
+                      NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Constant(NxrtDriftBuilder *, const NxrtDriftTensorDesc *,
+                         const void *, size_t, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Reshape(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
+                        NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Transpose(NxrtDriftBuilder *, NxrtDriftValue, const uint32_t *,
+                          NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Tile(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
+                     NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Concat(NxrtDriftBuilder *, const NxrtDriftValue *, size_t,
+                       uint32_t, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Slice(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
+                      const int32_t *, const int32_t *, NxrtDriftValue *,
+                      NxrtDriftError);
+NxrtDriftStatus Pad(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
+                    const int32_t *, uint32_t, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Unary(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
+                      NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Binary(NxrtDriftBuilder *, NxrtDriftBinary, NxrtDriftValue,
+                       NxrtDriftValue, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Reduce(NxrtDriftBuilder *, NxrtDriftReduction, NxrtDriftValue,
+                       uint32_t, NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Softmax(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftValue *,
+                        NxrtDriftError);
+NxrtDriftStatus Matmul(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftValue,
+                       NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Shader(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
+                       NxrtDriftValue *, NxrtDriftError);
+NxrtDriftStatus Compile(NxrtDriftBuilder *, const NxrtDriftValue *, size_t,
+                        NxrtDriftExecutable **, NxrtDriftError);
+void ReleaseExecutable(NxrtDriftExecutable *);
+NxrtDriftStatus Execute(NxrtDriftDevice *, const NxrtDriftDispatch *, size_t,
+                       NxrtDriftError);
+
+}  // namespace nxrt_drift_ffi
+
+struct NxrtDriftDevice {
+  std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
+};
+
+struct NxrtDriftExecutable {
+  std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
+  std::unique_ptr<nxrt_drift::Backend> backend;
+  std::vector<nxrt_drift::TensorPort> input_ports, output_ports;
+  std::vector<ml_drift::ValueId> inputs, outputs;
+};
+
+#endif  // NXRT_ML_DRIFT_FFI_INTERNAL_H_

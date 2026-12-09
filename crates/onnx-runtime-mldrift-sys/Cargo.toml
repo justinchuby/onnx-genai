@@ -1,0 +1,14 @@
+[package]
+name = "onnx-runtime-mldrift-sys"
+description = "Raw C ABI bindings for the nxrt ML Drift bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "mldrift_sys"
+
+[lints]
+workspace = true

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+#ifndef NXRT_DRIFT_FFI_H_
+#define NXRT_DRIFT_FFI_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// One table per ABI version. Handles and values are local to the table that
+// created them. The table stays valid while its shared library is loaded.
+// Every table entry is non-null. An unavailable capability returns UNSUPPORTED.
+// On failure, output handles and values are unspecified and ownership stays
+// with the callee. Release functions accept null.
+typedef struct NxrtDriftDevice NxrtDriftDevice;
+typedef struct NxrtDriftBuffer NxrtDriftBuffer;
+typedef struct NxrtDriftBuilder NxrtDriftBuilder;
+typedef struct NxrtDriftExecutable NxrtDriftExecutable;
+
+typedef uint32_t NxrtDriftValue;
+typedef int32_t NxrtDriftStatus;
+enum {
+  NXRT_DRIFT_FFI_OK = 0,
+  NXRT_DRIFT_FFI_INVALID_ARGUMENT = 1,
+  NXRT_DRIFT_FFI_UNSUPPORTED = 2,
+  NXRT_DRIFT_FFI_OUT_OF_MEMORY = 3,
+  NXRT_DRIFT_FFI_DEVICE_ERROR = 4,
+};
+
+// Optional caller-owned storage. A failure writes a NUL-terminated diagnostic
+// when capacity is nonzero. Successful calls leave the diagnostic unspecified.
+typedef struct NxrtDriftError {
+  char *data;
+  size_t capacity;
+} NxrtDriftError;
+
+typedef uint32_t NxrtDriftScalar;
+enum {
+  NXRT_DRIFT_FFI_F32 = 0,
+  NXRT_DRIFT_FFI_I32 = 1,
+  NXRT_DRIFT_FFI_F16 = 2,
+};
+
+typedef struct NxrtDriftTensorDesc {
+  int32_t bhwc[4];
+  NxrtDriftScalar scalar;
+} NxrtDriftTensorDesc;
+
+typedef uint64_t NxrtDriftCapabilities;
+enum {
+  NXRT_DRIFT_FFI_HOST_VISIBLE = 1u << 0,
+  NXRT_DRIFT_FFI_IMPORT_HOST = 1u << 1,
+  NXRT_DRIFT_FFI_ORDERED_BATCH = 1u << 2,
+  NXRT_DRIFT_FFI_TYPED_F16 = 1u << 3,
+};
+
+// A zero limit means the backend did not report it.
+typedef struct NxrtDriftDeviceInfo {
+  NxrtDriftCapabilities capabilities;
+  uint32_t subgroup_width;
+  uint32_t max_threads_per_group;
+  uint32_t max_group_size[3];
+  uint32_t max_buffer_arguments;
+  uint32_t max_workgroup_bytes;
+} NxrtDriftDeviceInfo;
+
+// The same representation binds resident, host-visible, and imported buffers.
+// A bound span must cover the exact dense byte extent of its graph port.
+typedef struct NxrtDriftBufferSpan {
+  NxrtDriftBuffer *buffer;
+  size_t offset;
+  size_t bytes;
+} NxrtDriftBufferSpan;
+
+typedef struct NxrtDriftShaderInputV1 {
+  const char *name;
+  NxrtDriftValue value;
+} NxrtDriftShaderInputV1;
+
+typedef struct NxrtDriftShaderOutputV1 {
+  const char *name;
+  NxrtDriftTensorDesc tensor;
+} NxrtDriftShaderOutputV1;
+
+typedef struct NxrtDriftShaderV1 {
+  const char *source;
+  size_t source_bytes;
+  const NxrtDriftShaderInputV1 *inputs;
+  size_t input_count;
+  const NxrtDriftShaderOutputV1 *outputs;
+  size_t output_count;
+  // All zeros derive the grid from the first output. All nonzero specifies it.
+  uint32_t grid[3];
+  // All zeros delegate workgroup selection to Drift.
+  uint32_t group[3];
+} NxrtDriftShaderV1;
+
+typedef struct NxrtDriftDispatch {
+  NxrtDriftExecutable *executable;
+  const NxrtDriftBufferSpan *inputs;
+  size_t input_count;
+  const NxrtDriftBufferSpan *outputs;
+  size_t output_count;
+} NxrtDriftDispatch;
+
+typedef uint32_t NxrtDriftUnary;
+enum {
+  NXRT_DRIFT_FFI_COS, NXRT_DRIFT_FFI_SIN, NXRT_DRIFT_FFI_NEG, NXRT_DRIFT_FFI_SIGMOID,
+  NXRT_DRIFT_FFI_SQRT, NXRT_DRIFT_FFI_ABS, NXRT_DRIFT_FFI_EXP, NXRT_DRIFT_FFI_LOG,
+  NXRT_DRIFT_FFI_TANH, NXRT_DRIFT_FFI_CEIL, NXRT_DRIFT_FFI_FLOOR, NXRT_DRIFT_FFI_HARD_SWISH,
+  NXRT_DRIFT_FFI_SIGN, NXRT_DRIFT_FFI_MISH, NXRT_DRIFT_FFI_GELU, NXRT_DRIFT_FFI_GELU_TANH,
+  NXRT_DRIFT_FFI_SQUARE,
+};
+
+typedef uint32_t NxrtDriftBinary;
+enum {
+  NXRT_DRIFT_FFI_ADD, NXRT_DRIFT_FFI_SUB, NXRT_DRIFT_FFI_MUL, NXRT_DRIFT_FFI_DIV,
+  NXRT_DRIFT_FFI_MIN, NXRT_DRIFT_FFI_MAX, NXRT_DRIFT_FFI_POW,
+};
+
+typedef uint32_t NxrtDriftReduction;
+enum {
+  NXRT_DRIFT_FFI_REDUCE_SUM_V1, NXRT_DRIFT_FFI_REDUCE_PRODUCT_V1,
+  NXRT_DRIFT_FFI_REDUCE_MAX_V1, NXRT_DRIFT_FFI_REDUCE_MIN_V1, NXRT_DRIFT_FFI_REDUCE_MEAN_V1,
+};
+
+// A device and its children stay on the caller thread. A builder owns its graph
+// until compilation. A failed
+// mutation poisons the builder. Release each successfully created handle once.
+// Child handles retain their device. No function retains caller-owned arrays,
+// names, or shader text after returning. Execution is synchronous at this ABI.
+typedef struct NxrtDriftApiV1 {
+  const char *(*backend_name)(void);
+  NxrtDriftStatus (*open_device)(uint32_t ordinal, NxrtDriftDevice **out, NxrtDriftError);
+  void (*release_device)(NxrtDriftDevice *);
+  NxrtDriftStatus (*device_info)(const NxrtDriftDevice *, NxrtDriftDeviceInfo *out, NxrtDriftError);
+
+  NxrtDriftStatus (*allocate_buffer)(NxrtDriftDevice *, size_t bytes, uint32_t host_visible,
+                                    NxrtDriftBuffer **out, NxrtDriftError);
+  // The caller keeps immutable storage alive until buffer release.
+  NxrtDriftStatus (*import_host_buffer)(NxrtDriftDevice *, const void *data, size_t bytes,
+                                       NxrtDriftBuffer **out, NxrtDriftError);
+  void (*release_buffer)(NxrtDriftBuffer *);
+  // An owned host-visible buffer yields its full initialized byte extent.
+  // The address stays valid until release. Host and device access must not overlap.
+  NxrtDriftStatus (*buffer_host_address)(NxrtDriftBuffer *, void **out, NxrtDriftError);
+  NxrtDriftStatus (*write_buffer)(NxrtDriftBufferSpan, const void *src, NxrtDriftError);
+  NxrtDriftStatus (*read_buffer)(NxrtDriftBufferSpan, void *dst, NxrtDriftError);
+
+  NxrtDriftStatus (*create_builder)(NxrtDriftDevice *, NxrtDriftBuilder **out, NxrtDriftError);
+  void (*release_builder)(NxrtDriftBuilder *);
+  NxrtDriftStatus (*input)(NxrtDriftBuilder *, const NxrtDriftTensorDesc *,
+                           NxrtDriftValue *out, NxrtDriftError);
+  // Constant data is copied during the call.
+  NxrtDriftStatus (*constant)(NxrtDriftBuilder *, const NxrtDriftTensorDesc *,
+                              const void *data, size_t bytes, NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*reshape)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t bhwc[4],
+                             NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*transpose)(NxrtDriftBuilder *, NxrtDriftValue, const uint32_t axes[4],
+                               NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*tile)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t bhwc[4],
+                          NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*concat)(NxrtDriftBuilder *, const NxrtDriftValue *, size_t count,
+                            uint32_t axis, NxrtDriftValue *out, NxrtDriftError);
+  // Normalized, nonempty half-open ranges. Reverse ranges may end at -1.
+  NxrtDriftStatus (*slice)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t starts[4],
+                           const int32_t ends[4], const int32_t steps[4],
+                           NxrtDriftValue *out, NxrtDriftError);
+  // Nonnegative extents. The low scalar-width bits specify the fill value.
+  NxrtDriftStatus (*pad)(NxrtDriftBuilder *, NxrtDriftValue, const int32_t before[4],
+                          const int32_t after[4], uint32_t fill_bits,
+                          NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*unary)(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
+                           NxrtDriftValue *out, NxrtDriftError);
+  // The right operand broadcasts to the left; input and output storage match.
+  NxrtDriftStatus (*binary)(NxrtDriftBuilder *, NxrtDriftBinary, NxrtDriftValue left,
+                            NxrtDriftValue right, NxrtDriftValue *out, NxrtDriftError);
+  // Bit n selects BHWC axis n. Reduced axes retain extent one.
+  NxrtDriftStatus (*reduce)(NxrtDriftBuilder *, NxrtDriftReduction, NxrtDriftValue,
+                            uint32_t axes, NxrtDriftValue *out, NxrtDriftError);
+  // Softmax reduces the channels axis.
+  NxrtDriftStatus (*softmax)(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftValue *out,
+                             NxrtDriftError);
+  // [1,batch,rows,K] × [1,batch-or-one,K,cols] -> [1,batch,rows,cols].
+  NxrtDriftStatus (*matmul)(NxrtDriftBuilder *, NxrtDriftValue left, NxrtDriftValue right,
+                            NxrtDriftValue *out, NxrtDriftError);
+  NxrtDriftStatus (*shader)(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
+                            NxrtDriftValue *out_values, NxrtDriftError);
+
+  // Compilation preserves caller output order and consumes the builder graph.
+  // The builder handle still requires release.
+  NxrtDriftStatus (*compile)(NxrtDriftBuilder *, const NxrtDriftValue *outputs,
+                             size_t output_count, NxrtDriftExecutable **out, NxrtDriftError);
+  void (*release_executable)(NxrtDriftExecutable *);
+  // Executes the commands in order and waits for their results. Input spans are
+  // read-only, and pairs of spans must not overlap if either span is written
+  // by the same dispatch. Distinct dispatches may reuse spans in order.
+  // A device may submit several commands together when ORDERED_BATCH is set.
+  // A failed batch may already have executed some commands.
+  NxrtDriftStatus (*execute)(NxrtDriftDevice *, const NxrtDriftDispatch *, size_t count,
+                             NxrtDriftError);
+} NxrtDriftApiV1;
+
+#if defined(_WIN32)
+#if defined(NXRT_DRIFT_BUILD_BACKEND)
+#define NXRT_DRIFT_FFI_EXPORT __declspec(dllexport)
+#else
+#define NXRT_DRIFT_FFI_EXPORT
+#endif
+#else
+#define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
+#endif
+NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV1 *nxrt_drift_api_v1(void);
+#undef NXRT_DRIFT_FFI_EXPORT
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
