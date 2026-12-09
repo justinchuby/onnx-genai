@@ -115,8 +115,15 @@ type CompileTrilu =
     unsafe extern "C" fn(i32, i32, i32, u32, u32, *mut c_char, usize) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
-type CompileBroadcast =
-    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileBroadcast = unsafe extern "C" fn(
+    u32,
+    *const i32,
+    *const i32,
+    *const i32,
+    lowering_binary::LowerRegionBinary,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
 type CompileLayout =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileSelect =
@@ -274,7 +281,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region_v3")
+                    .get(b"nxrt_drift_compile_typed_region_v4")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
@@ -1108,6 +1115,7 @@ fn layout_shape(
 struct BroadcastShape {
     left: [i32; 4],
     right: [i32; 4],
+    output_bhwc: [i32; 4],
     output: Vec<usize>,
 }
 
@@ -1119,8 +1127,8 @@ fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
     }
     let left = bhwc(lhs)?;
     let right = bhwc(rhs)?;
-    let output = lowering_binary::broadcast_output(left, right)
-        .ok()?
+    let output_bhwc = lowering_binary::broadcast_output(left, right).ok()?;
+    let output = output_bhwc
         .into_iter()
         .skip(4 - rank)
         .map(|dim| dim as usize)
@@ -1129,6 +1137,7 @@ fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
     Some(BroadcastShape {
         left,
         right,
+        output_bhwc,
         output,
     })
 }
@@ -2807,12 +2816,15 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             let mut error = [0; 1024];
-            // SAFETY: the backend borrows two positive four-element shapes.
+            // SAFETY: the v4 backend borrows the three shapes and calls the
+            // Rust lowering synchronously during compilation.
             let handle = unsafe {
                 (self.backend.compile_broadcast)(
                     code,
                     shape.left.as_ptr(),
                     shape.right.as_ptr(),
+                    shape.output_bhwc.as_ptr(),
+                    lowering_binary::lower_region_binary,
                     error.as_mut_ptr(),
                     error.len(),
                 )

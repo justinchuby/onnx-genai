@@ -8,8 +8,10 @@
 extern "C" EMSCRIPTEN_KEEPALIVE int nxrt_browser_backend_smoke() {
   const int32_t dims[] = {1, 1, 1, 4};
   char error[1024]{};
-  auto *graph = nxrt_drift_compile_broadcast(NXRT_DRIFT_ADD, dims, dims,
-                                             error, sizeof(error));
+  const NxrtDriftNode add{NXRT_DRIFT_ADD, 0, 1};
+  const uint32_t output = 2;
+  auto *graph = nxrt_drift_compile(dims, 4, 2, &add, 1, &output,
+                                    1, error, sizeof(error));
   if (!graph) {
     std::fprintf(stderr, "compile Drift WebGPU Add: %s\n", error);
     return 1;

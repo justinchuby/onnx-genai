@@ -171,16 +171,18 @@ typedef int32_t (*NxrtDriftLowerRegionBinary)(
     const NxrtDriftLoweringValue **result, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v3(
+nxrt_drift_compile_typed_region_v4(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
     size_t node_count, const uint32_t *outputs, size_t output_count,
     NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size);
 
-// Shapes are four positive BHWC dimensions. Singleton dimensions broadcast.
+// The v4 region symbol above identifies the backend ABI for both compile entry
+// points. The Rust callback verifies the output shape and lowers broadcasting.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
-                            const int32_t right[4], char *error,
+                            const int32_t right[4], const int32_t output[4],
+                            NxrtDriftLowerRegionBinary lower_binary, char *error,
                             size_t error_size);
 
 enum NxrtDriftLayoutOp {

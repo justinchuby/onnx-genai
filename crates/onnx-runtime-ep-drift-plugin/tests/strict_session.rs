@@ -17222,8 +17222,9 @@ fn strict_session() -> anyhow::Result<()> {
     let actual =
         build(broadcast)?.run(&[("numerator", &numerator), ("denominator", &denominator)])?;
     anyhow::ensure!(
-        actual[0].to_vec_f32() == [2., 4., 6., 1., 2., 3.],
-        "incorrect ML Drift non-commutative broadcast output: {:?}",
+        actual[0].shape == [2, 3] && actual[0].to_vec_f32() == [2., 4., 6., 1., 2., 3.],
+        "incorrect ML Drift non-commutative broadcast output with shape {:?}: {:?}",
+        actual[0].shape,
         actual[0].to_vec_f32()
     );
     println!("PASS: strict Div with two-sided broadcasting");
