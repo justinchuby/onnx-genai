@@ -284,7 +284,16 @@ fn plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas() -> a
         Err(error) => error,
     };
     assert!(format!("{error:#}").contains("Host arena"), "{error:#}");
-    let mut recovered = decoder(&path, &small, capacities(4 << 20))?;
+    let mut preferred = capacities(4 << 20);
+    preferred.weights = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 16 << 20)?;
+    preferred.session_workspace = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
+    preferred.step_workspace = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
+    let mut recovered = decoder(&path, &small, preferred)?;
+    assert_eq!(
+        arena_grants(&small.process_memory_manager(), 4 << 20).len(),
+        3,
+        "oversized group preferences must leave three live minimum-fit arenas"
+    );
     assert_eq!(recovered.decode(&[1], 0)?.last().unwrap(), &[0., 2.]);
     drop(recovered);
 
