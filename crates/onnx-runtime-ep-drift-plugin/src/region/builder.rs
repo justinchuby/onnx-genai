@@ -192,6 +192,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    pub(crate) fn float_constant(&mut self, shape: Shape, data: &[f32]) -> Result<Value> {
+        if elements(shape).map(|count| count as usize) != Some(data.len()) {
+            return Err(invalid(format!(
+                "FP32 constant shape {shape:?} does not match {} values",
+                data.len()
+            )));
+        }
+        let data = NonNull::from(data).cast::<f32>();
+        // SAFETY: the checked slice covers the entire shape and the call copies it.
+        unsafe { self.input(shape, Some(data)) }
+    }
+
     fn runtime_input(&mut self, descriptor: ffi::NxrtDriftTensorDesc) -> Result<Value> {
         let input = entry(self.api.table().input, "input")?;
         self.typed_value(

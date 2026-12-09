@@ -1,17 +1,11 @@
 //! Prepare mel-band edges on the host and generate their dense filterbank on GPU.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, region::builder::Builder};
 
 pub(super) fn matches(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> bool {
     node.is_default_domain()
@@ -149,21 +143,46 @@ impl Kernel for MelKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == geometry => graph,
             _ => {
-                // SAFETY: checked dimensions and live diagnostic buffer satisfy the C ABI.
-                let handle = unsafe {
-                    (self.backend.compile_mel_weight_matrix)(
-                        geometry[0],
-                        geometry[1],
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let [_, bins] = geometry;
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let edges = builder.word_input([1, 1, 1, bins + 2])?;
+                let source = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.output.Channels()) {
+      int bin = index % BIN_COUNT;
+      int row = index / BIN_COUNT;
+      int lower = args.edges.Read(0, 0, bin / 4)[bin % 4];
+      int center = args.edges.Read(0, 0, (bin + 1) / 4)[(bin + 1) % 4];
+      int upper = args.edges.Read(0, 0, (bin + 2) / 4)[(bin + 2) % 4];
+      if (row == center) {
+        result[lane] = 1.0f;
+      } else if (row >= lower && row < center) {
+        result[lane] = ucl::Convert<float>(row - lower) / ucl::Convert<float>(center - lower);
+      } else if (row > center && row < upper) {
+        result[lane] = ucl::Convert<float>(upper - row) / ucl::Convert<float>(upper - center);
+      }
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#
+                .replace("BIN_COUNT", &bins.to_string());
+                let result = builder.named_shader(
+                    [(c"edges", edges)],
+                    [1, 1, 1, elements as i32],
+                    &source,
+                )?;
+                let handle = builder.finish(&[result])?;
                 &cache
                     .insert((
                         geometry,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile MelWeightMatrix", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))

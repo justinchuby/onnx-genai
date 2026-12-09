@@ -1,19 +1,12 @@
 //! FP32 signal windows generated on the selected GPU.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder::Builder};
 
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
-
-#[repr(i32)]
 #[derive(Clone, Copy)]
 enum Kind {
     Hann,
@@ -127,21 +120,21 @@ impl Kernel for WindowKernel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == count => graph,
             _ => {
-                // SAFETY: the count and window kind are checked and the error buffer is live.
-                let handle = unsafe {
-                    (self.backend.compile_window)(
-                        count,
-                        self.spec.kind as i32,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let parameter = builder.float_input([1, 1, 1, 1])?;
+                let source = window_source(self.spec.kind);
+                let result = builder.named_word_shader(
+                    [(c"parameter", parameter)],
+                    [1, 1, 1, count],
+                    None,
+                    &source,
+                )?;
+                let handle = builder.finish(&[result])?;
                 &cache
                     .insert((
                         count,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile window", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -181,4 +174,68 @@ impl Kernel for WindowKernel {
         }
         Ok(())
     }
+}
+
+fn window_source(kind: Kind) -> String {
+    use super::unary_shader::append_portable_trig;
+    use std::fmt::Write;
+
+    let mut source = String::from(
+        r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  float denominator = args.parameter.Read(0, 0, 0).x;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index < args.output.Channels()) {
+      if (denominator == 0.0f) {
+        result[lane] = 2143289344;
+      } else {
+        float n = ucl::Convert<float>(index);
+        float pi = 3.14159265358979323846f;
+"#,
+    );
+    let mut append_wave = |name: &str, angle: &str, sine: bool| {
+        writeln!(source, "float {name}; {{ float value = {angle};").unwrap();
+        append_portable_trig(&mut source, sine);
+        writeln!(source, "{name} = value; }}").unwrap();
+    };
+    match kind {
+        Kind::Hann => {
+            append_wave("wave", "n * pi / denominator", true);
+            source.push_str("result[lane] = ucl::Reinterpret<float, int>(wave * wave);\n");
+        }
+        Kind::Hamming => {
+            append_wave("wave", "n * pi * 2.0f / denominator", false);
+            source.push_str(
+                r#"
+        float alpha = 25.0f / 46.0f;
+        result[lane] = ucl::Reinterpret<float, int>(alpha - wave * (1.0f - alpha));
+"#,
+            );
+        }
+        Kind::Blackman => {
+            append_wave("first", "n * (pi * 2.0f) / denominator", false);
+            append_wave("second", "n * (pi * 4.0f) / denominator", false);
+            source.push_str(
+                r#"
+        float a = first * -0.5f;
+        float b = second * 0.08f;
+        result[lane] = ucl::Reinterpret<float, int>((a + b) + 0.42f);
+"#,
+            );
+        }
+    }
+    source.push_str(
+        r#"
+      }
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#,
+    );
+    source
 }

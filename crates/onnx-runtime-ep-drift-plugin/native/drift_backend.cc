@@ -86,6 +86,11 @@ static ml_drift::TensorHandle AddBufferConstant(
   return builder.AddConstantTensor(std::move(descriptor));
 }
 
+ml_drift::TensorHandle AddFloatBufferConstant(ml_drift::GpuModelBuilder &builder,
+    const ml_drift::GpuInfo &info, const ml_drift::BHWC &shape, const float *source) {
+  return AddBufferConstant(builder, info, shape, source);
+}
+
 ml_drift::TensorInt32 IndexTensor(const ml_drift::BHWC &shape,
                                  const void *input) {
   ml_drift::TensorInt32 tensor;
@@ -2761,50 +2766,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
     }
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift layout graph",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
-                              const float *immutable_data, char *error,
-                              size_t error_size) {
-  try {
-    using namespace ml_drift;
-    const int32_t data_dims[] = {rows, columns};
-    const int32_t output_dims[] = {count, columns};
-    Channels(data_dims, 2);
-    Channels(output_dims, 2);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const BHWC data_shape(1, 1, rows, columns);
-    const BHWC index_shape(1, 1, 1, count);
-    const auto data =
-        immutable_data
-            ? nxrt_drift::AddBufferConstant(builder, graph->backend->Info(),
-                                             data_shape, immutable_data)
-            : builder.AddTensor(data_shape, DataType::kFloat32);
-    const auto indices = builder.AddTensor(index_shape, DataType::kInt32);
-    const auto output = builder.Gather(data, indices, Axis::kWidth);
-    if (!immutable_data) {
-      graph->inputs.push_back(data.id);
-      graph->input_ports.push_back({data_shape});
-    }
-    graph->inputs.push_back(indices.id);
-    graph->input_ports.push_back({index_shape, DataType::kInt32});
-    graph->outputs = {output.id};
-    graph->output_ports = {{BHWC(1, 1, count, columns)}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Gather",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -12360,155 +12321,6 @@ MAIN_FUNCTION($0) {
     graph->output_ports = {{grid_shape}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift AffineGrid",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
-                                     size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (bins <= 0 || bins > INT32_MAX - 5) {
-      throw std::invalid_argument("ML Drift MelWeightMatrix has an invalid bin count");
-    }
-    const int32_t factors[] = {rows, bins};
-    const BHWC edge_shape(1, 1, 1, bins + 2);
-    const BHWC result_shape(1, 1, 1, Channels(factors, 2));
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto edges = builder.AddTensor(edge_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(result_shape, DataType::kFloat32);
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("edges", edges.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->args_.AddInt("bins", bins);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.dst.Slices()) return;
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {
-    int index = slice * 4 + lane;
-    if (index < args.dst.Channels()) {
-      int bin = index % args.bins;
-      int row = index / args.bins;
-      int lower = args.edges.Read(0, 0, bin / 4)[bin % 4];
-      int center = args.edges.Read(0, 0, (bin + 1) / 4)[(bin + 1) % 4];
-      int upper = args.edges.Read(0, 0, (bin + 2) / 4)[(bin + 2) % 4];
-      if (row == center) {
-        result[lane] = 1.0f;
-      } else if (row >= lower && row < center) {
-        result[lane] = ucl::Convert<float>(row - lower) / ucl::Convert<float>(center - lower);
-      } else if (row > center && row < upper) {
-        result[lane] = ucl::Convert<float>(upper - row) / ucl::Convert<float>(upper - center);
-      }
-    }
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-    builder.AddGpuOperation({edges}, output, std::move(op), "onnx_mel_weight_matrix");
-    graph->inputs = {edges.id};
-    graph->input_ports = {{edge_shape, DataType::kInt32}};
-    graph->outputs = {output.id};
-    graph->output_ports = {{result_shape}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift MelWeightMatrix",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
-                          size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (count <= 0 || count > INT32_MAX - 3 || kind < 0 || kind > 2) {
-      throw std::invalid_argument("ML Drift window has an invalid extent or kind");
-    }
-    const BHWC scalar(1, 1, 1, 1), shape(1, 1, 1, count);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto input = builder.AddTensor(scalar, DataType::kFloat32);
-    const auto output = builder.AddTensor(shape, DataType::kInt32);
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("parameter", input.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.dst.Slices()) return;
-  float denominator = args.parameter.Read(0, 0, 0).x;
-  int4 result = ucl::Init<int4>(0);
-  for (int lane = 0; lane < 4; ++lane) {
-    int index = slice * 4 + lane;
-    if (index < args.dst.Channels()) {
-      if (denominator == 0.0f) {
-        result[lane] = 2143289344;
-      } else {
-        float n = ucl::Convert<float>(index);
-        float pi = 3.14159265358979323846f;
-)";
-    const auto append_wave = [&](const char *name, const char *angle, bool sine) {
-      op->code_ += std::string("float ") + name + "; { float value = " + angle + ";\n";
-      AppendPortableTrig(op->code_, sine);
-      op->code_ += std::string(name) + " = value; }\n";
-    };
-    if (kind == 0) {
-      append_wave("wave", "n * pi / denominator", true);
-      op->code_ += "result[lane] = ucl::Reinterpret<float, int>(wave * wave);\n";
-    } else if (kind == 1) {
-      append_wave("wave", "n * pi * 2.0f / denominator", false);
-      op->code_ += R"(
-        float alpha = 25.0f / 46.0f;
-        result[lane] = ucl::Reinterpret<float, int>(alpha - wave * (1.0f - alpha));
-)";
-    } else {
-      append_wave("first", "n * (pi * 2.0f) / denominator", false);
-      append_wave("second", "n * (pi * 4.0f) / denominator", false);
-      op->code_ += R"(
-        float a = first * -0.5f;
-        float b = second * 0.08f;
-        result[lane] = ucl::Reinterpret<float, int>((a + b) + 0.42f);
-)";
-    }
-    op->code_ += R"(
-      }
-    }
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-    builder.AddGpuOperation({input}, output, std::move(op), "onnx_signal_window");
-    graph->inputs = {input.id};
-    graph->input_ports = {{scalar}};
-    graph->outputs = {output.id};
-    // The degenerate symmetric singleton carries NaN bits. WGSL rejects
-    // nonfinite float constants, so the output travels as raw FP32 words.
-    graph->output_ports = {{shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift window",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

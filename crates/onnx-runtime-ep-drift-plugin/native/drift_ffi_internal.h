@@ -11,6 +11,11 @@
 #include <new>
 #include <utility>
 
+namespace nxrt_drift {
+ml_drift::TensorHandle AddFloatBufferConstant(ml_drift::GpuModelBuilder &builder,
+    const ml_drift::GpuInfo &info, const ml_drift::BHWC &shape, const float *source);
+}
+
 namespace nxrt_drift_ffi {
 
 // The mutex serializes buffer transfers and execution on a device. Backend
