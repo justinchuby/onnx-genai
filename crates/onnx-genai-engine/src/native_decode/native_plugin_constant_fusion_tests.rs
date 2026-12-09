@@ -104,9 +104,9 @@ fn native_session(
         cpu.as_ref(),
         &library,
         Some(crate::NativePluginHostArenaCapacities {
-            weights: 8 << 20,
-            session_workspace: 8 << 20,
-            step_workspace: 8 << 20,
+            weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
         }),
     )?
     .context("explicit MLX arenas must publish a resource envelope")?;

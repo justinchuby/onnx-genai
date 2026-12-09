@@ -834,7 +834,13 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
             ResourceClass::StepWorkspace,
         ]
         .into_iter()
-        .map(|class| factory.prepare_scope(&funding, class, c.arena_bytes as u64))
+        .map(|class| {
+            factory.prepare_scope(
+                &funding,
+                class,
+                onnx_runtime_ep_api::CapacityRange::exact(c.arena_bytes as u64),
+            )
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
         let resources = Arc::new(ExecutionResources::new(domain, scopes)?);
         let plugin = Arc::new(PluginExecutionProvider::new(

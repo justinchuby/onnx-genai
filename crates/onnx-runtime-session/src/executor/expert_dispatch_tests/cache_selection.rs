@@ -701,7 +701,15 @@ fn hardware_session(
         ResourceClass::StepWorkspace,
     ]
     .into_iter()
-    .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+    .map(|class| {
+        factory
+            .prepare_scope(
+                &funding,
+                class,
+                onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+            )
+            .unwrap()
+    })
     .collect();
     let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let device = std::env::var("NXRT_HYBRID_MOE_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
