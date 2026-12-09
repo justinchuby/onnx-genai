@@ -1863,7 +1863,8 @@ ml_drift::TensorHandle AddNamedShader(
     ml_drift::GpuModelBuilder &builder, std::span<const NamedShaderOperand> operands,
     const ml_drift::BHWC &shape, const char *code, size_t code_len,
     const char *label, std::optional<ml_drift::int3> grid = std::nullopt,
-    ml_drift::DataType dtype = ml_drift::DataType::kFloat32) {
+    ml_drift::DataType dtype = ml_drift::DataType::kFloat32,
+    bool subgroup = false) {
   using namespace ml_drift;
   if (!code || code_len == 0) {
     throw std::invalid_argument(
@@ -1872,7 +1873,7 @@ ml_drift::TensorHandle AddNamedShader(
   const auto output = builder.AddTensor(shape, dtype);
   std::unique_ptr<GPUOperation> operation;
   if (grid) {
-    operation = std::make_unique<FixedGridOperation>(*grid, int3(32, 1, 1));
+    operation = std::make_unique<FixedGridOperation>(*grid, subgroup ? std::optional(int3(32, 1, 1)) : std::nullopt);
   } else {
     operation = std::make_unique<GPUOperation>();
   }
@@ -2361,15 +2362,15 @@ uint32_t AddBuilderShader(void *opaque, const NxrtDriftShaderInput *inputs,
                                size_t input_count, const int32_t output[4],
                                const char *code, size_t code_len, char *error,
                                size_t error_size, const int32_t grid[3],
-                               ml_drift::DataType dtype) {
+                               ml_drift::DataType dtype, bool subgroup) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
     if (input_count && !inputs) {
       throw std::invalid_argument("ML Drift named shader requires its input array");
     }
     const auto shape = BuilderShape(output);
-    if (grid && (grid[0] <= 0 || grid[0] % 32 != 0 || grid[1] <= 0 || grid[2] <= 0)) {
+    if (grid && (grid[0] <= 0 || (subgroup && grid[0] % 32 != 0) || grid[1] <= 0 || grid[2] <= 0)) {
       throw std::invalid_argument(
-          "ML Drift subgroup shader requires a positive grid and X divisible by 32");
+          "ML Drift shader requires a positive grid, with X divisible by 32 for a subgroup");
     }
     std::vector<NamedShaderOperand> operands;
     operands.reserve(input_count);
@@ -2387,22 +2388,23 @@ uint32_t AddBuilderShader(void *opaque, const NxrtDriftShaderInput *inputs,
     return AddNamedShader(*context.builder, operands, shape, code, code_len,
                            "rust_drift_shader",
                            grid ? std::optional(ml_drift::int3(grid[0], grid[1], grid[2]))
-                                : std::nullopt, dtype);
+                                : std::nullopt, dtype, subgroup);
   });
 }
 
 uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
                                size_t input_count, const int32_t output[4],
-                               uint32_t output_storage, const char *code, size_t code_len, char *error,
+                               uint32_t output_storage, const int32_t grid[3],
+                               const char *code, size_t code_len, char *error,
                                size_t error_size) {
   if (output_storage > 1) {
     SetError(error, error_size, "ML Drift shader output storage must be 0 (FP32) or 1 (INT32)");
     return UINT32_MAX;
   }
   return AddBuilderShader(opaque, inputs, input_count, output, code, code_len,
-                          error, error_size, nullptr,
+                          error, error_size, grid,
                           output_storage == 0 ? ml_drift::DataType::kFloat32
-                                              : ml_drift::DataType::kInt32);
+                                              : ml_drift::DataType::kInt32, false);
 }
 
 uint32_t DriftBuilderAddSubgroupShader(
@@ -2414,7 +2416,7 @@ uint32_t DriftBuilderAddSubgroupShader(
     return UINT32_MAX;
   }
   return AddBuilderShader(opaque, inputs, input_count, output, code, code_len,
-                          error, error_size, grid, ml_drift::DataType::kFloat32);
+                          error, error_size, grid, ml_drift::DataType::kFloat32, true);
 }
 
 uint32_t DriftBuilderAddMultiOutputShader(
@@ -2583,8 +2585,8 @@ extern "C" NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1() {
   return nullptr;
 }
 
-extern "C" const NxrtDriftBuilderApiV5 *nxrt_drift_builder_api_v5() {
-  static constexpr NxrtDriftBuilderApiV5 api{
+extern "C" const NxrtDriftBuilderApiV6 *nxrt_drift_builder_api_v6() {
+  static constexpr NxrtDriftBuilderApiV6 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,
@@ -7677,123 +7679,6 @@ nxrt_drift_compile_concat(const int32_t *shapes, size_t input_count,
     graph->output_ports = {{output.tensor_desc.GetBHWCShape()}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift Concat",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
-                                   size_t rank, int32_t elements, int32_t element_bytes,
-                                   char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    Channels(&elements, 1);
-    if (rank > 30 || (rank != 0 && (!extents || !steps)) ||
-        (element_bytes != 1 && element_bytes != 2 &&
-         element_bytes != 4 && element_bytes != 8)) {
-      throw std::invalid_argument("ML Drift word permutation has invalid axes or element storage width");
-    }
-    std::vector<std::pair<int32_t, int32_t>> layout;
-    for (size_t axis = 0; axis < rank; ++axis) {
-      layout.emplace_back(steps[axis], extents[axis]);
-    }
-    std::sort(layout.begin(), layout.end());
-    int64_t span = 1;
-    for (const auto &[step, extent] : layout) {
-      if (step != span || extent <= 1 || span * extent > elements) {
-        throw std::invalid_argument("ML Drift word permutation axes must describe a dense permutation");
-      }
-      span *= extent;
-    }
-    if (span != elements) {
-      throw std::invalid_argument("ML Drift word permutation axes disagree with the element count");
-    }
-    const int64_t word_count = (int64_t{elements} * element_bytes + 3) / 4;
-    if (word_count > INT32_MAX - 3) {
-      throw std::invalid_argument("ML Drift word permutation exceeds GPU word index capacity");
-    }
-    const BHWC shape(1, 1, 1, static_cast<int32_t>(word_count));
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(shape, DataType::kInt32);
-    const auto output = builder.AddTensor(shape, DataType::kInt32);
-    const int slices = (shape.c + 3) / 4;
-    const int grid_x = std::min(slices, 1024);
-    const int rows = (slices + grid_x - 1) / grid_x;
-    const int grid_y = std::min(rows, 1024);
-    auto op = std::make_unique<FixedGridOperation>(
-        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
-    op->AddSrcTensor("src", source.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->args_.AddInt("grid_x", grid_x);
-    op->args_.AddInt("grid_y", grid_y);
-    op->args_.AddInt("elements", elements);
-    op->args_.AddInt("parts", std::max(1, 4 / element_bytes));
-    op->args_.AddInt("words_per_element", std::max(1, element_bytes / 4));
-    op->args_.AddInt("element_bits", element_bytes * 8);
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int gx = ucl::GetGlobalId<0>();
-  int gy = ucl::GetGlobalId<1>();
-  if (gx >= args.grid_x || gy >= args.grid_y) return;
-  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
-  if (slice >= args.dst.Slices()) return;
-  int4 words = ucl::Init<int4>(0);
-  for (int lane = 0; lane < 4; ++lane) {
-    int word = 4 * slice + lane;
-    if (word >= args.dst.Channels()) continue;
-    uint bits = 0u;
-    for (int part = 0; part < args.parts; ++part) {
-      int remaining = word / args.words_per_element * args.parts + part;
-      if (remaining >= args.elements) continue;
-      int source_index = 0;
-)";
-    for (size_t axis = rank; axis-- > 0;) {
-      const std::string extent = std::to_string(extents[axis]);
-      const std::string step = std::to_string(steps[axis]);
-      op->code_ += "      source_index += (remaining % " + extent + ") * " + step + ";\n";
-      if (axis != 0) op->code_ += "      remaining /= " + extent + ";\n";
-    }
-    if (element_bytes < 4) {
-      op->code_ += R"(
-      int source_word = source_index / args.parts;
-      int source_bits = args.src.Read(0, 0, source_word / 4)[source_word % 4];
-      uint width = ucl::Convert<uint>(args.element_bits);
-      uint shift = ucl::Convert<uint>(source_index % args.parts) * width;
-      uint mask = (1u << width) - 1u;
-      uint value = (ucl::Reinterpret<int, uint>(source_bits) >> shift) & mask;
-      bits |= value << (ucl::Convert<uint>(part) * width);
-)";
-    } else {
-      op->code_ += R"(
-      int source_word = source_index * args.words_per_element + word % args.words_per_element;
-      int source_bits = args.src.Read(0, 0, source_word / 4)[source_word % 4];
-      bits = ucl::Reinterpret<int, uint>(source_bits);
-)";
-    }
-    op->code_ += R"(
-    }
-    words[lane] = ucl::Reinterpret<uint, int>(bits);
-  }
-  args.dst.Write(words, 0, 0, slice);
-}
-)";
-    builder.AddGpuOperation({source}, output, std::move(op), "onnx_word_permutation");
-    graph->inputs = {source.id};
-    graph->outputs = {output.id};
-    graph->input_ports = {{shape, DataType::kInt32}};
-    graph->output_ports = {{shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift word permutation",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;
@@ -13340,120 +13225,6 @@ MAIN_FUNCTION($0) {
     graph->output_ports = {{output_shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift NonZero",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_word_gather(const int32_t shape[3], int32_t selected_rows,
-                               int32_t bytes_per_element, char *error,
-                               size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!shape || shape[1] < 0 ||
-        (bytes_per_element != 1 && bytes_per_element != 2 &&
-         bytes_per_element != 4 && bytes_per_element != 8)) {
-      throw std::invalid_argument("ML Drift word gather has invalid geometry");
-    }
-    const int32_t out_extents[] = {shape[0], selected_rows, shape[2]};
-    const int elements = Channels(out_extents, 3);
-    const int input_elements = shape[1] == 0 ? 0 : Channels(shape, 3);
-    const auto words = [&](int elements) {
-      const int64_t count = (int64_t{elements} * bytes_per_element + 3) / 4;
-      if (count > INT32_MAX - 3) {
-        throw std::invalid_argument("ML Drift word gather exceeds GPU word index limits");
-      }
-      return static_cast<int>(count);
-    };
-    const int output_words = words(elements);
-    const BHWC input_shape(1, 1, 1, std::max(1, words(input_elements)));
-    const BHWC output_shape(1, 1, 1, output_words);
-    const BHWC lookup_shape(1, 1, 1, selected_rows);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto input = builder.AddTensor(input_shape, DataType::kInt32);
-    const auto lookup = builder.AddTensor(lookup_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(output_shape, DataType::kInt32);
-    const int slices = (output_words + 3) / 4;
-    const int grid_x = std::min(slices, 1024);
-    const int rows = (slices + grid_x - 1) / grid_x;
-    const int grid_y = std::min(rows, 1024);
-    auto op = std::make_unique<FixedGridOperation>(
-        int3(grid_x, grid_y, (rows + grid_y - 1) / grid_y));
-    op->AddSrcTensor("input", input.tensor_desc);
-    op->AddSrcTensor("lookup", lookup.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->args_.AddInt("bytes_per_element", bytes_per_element);
-    op->args_.AddInt("elements", elements);
-    op->args_.AddInt("rows", shape[1]);
-    op->args_.AddInt("inner", shape[2]);
-    op->args_.AddInt("grid_x", grid_x);
-    op->args_.AddInt("grid_y", grid_y);
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int gx = ucl::GetGlobalId<0>();
-  int gy = ucl::GetGlobalId<1>();
-  if (gx >= args.grid_x || gy >= args.grid_y) return;
-  int slice = (ucl::GetGlobalId<2>() * args.grid_y + gy) * args.grid_x + gx;
-  if (slice >= args.dst.Slices()) return;
-  int4 result = ucl::Init<int4>(0);
-  for (int lane = 0; lane < 4; ++lane) {
-    int word = slice * 4 + lane;
-    if (word >= args.dst.Channels()) continue;
-    int width = args.bytes_per_element;
-    if (width < 4) {
-      uint packed_bits = 0u;
-      int per_word = 4 / width;
-      uint bits_per_element = ucl::Convert<uint>(8 * width);
-      uint mask = (1u << bits_per_element) - 1u;
-      for (int part = 0; part < per_word; ++part) {
-        int element = word * per_word + part;
-        if (element >= args.elements) continue;
-        int flat_row = element / args.inner;
-        int row = flat_row % args.lookup.Channels();
-        int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
-        if (selected < 0) continue;
-        int batch = flat_row / args.lookup.Channels();
-        int source = (batch * args.rows + selected) * args.inner + element % args.inner;
-        int source_word = source / per_word;
-        int bits = args.input.Read(0, 0, source_word / 4)[source_word % 4];
-        uint shift = ucl::Convert<uint>(source % per_word) * bits_per_element;
-        uint value = (ucl::Reinterpret<int, uint>(bits) >> shift) & mask;
-        packed_bits |= value << (ucl::Convert<uint>(part) * bits_per_element);
-      }
-      result[lane] = ucl::Reinterpret<uint, int>(packed_bits);
-    } else {
-      int words_per_element = width / 4;
-      int element = word / words_per_element;
-      int flat_row = element / args.inner;
-      int row = flat_row % args.lookup.Channels();
-      int selected = args.lookup.Read(0, 0, row / 4)[row % 4];
-      if (selected < 0) continue;
-      int batch = flat_row / args.lookup.Channels();
-      int source = (batch * args.rows + selected) * args.inner + element % args.inner;
-      int source_word = source * words_per_element + word % words_per_element;
-      result[lane] = args.input.Read(0, 0, source_word / 4)[source_word % 4];
-    }
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-    builder.AddGpuOperation({input, lookup}, output, std::move(op), "onnx_word_gather");
-    graph->inputs = {input.id, lookup.id};
-    graph->input_ports = {{input_shape, DataType::kInt32}, {lookup_shape, DataType::kInt32}};
-    graph->outputs = {output.id};
-    graph->output_ports = {{output_shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift word gather",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

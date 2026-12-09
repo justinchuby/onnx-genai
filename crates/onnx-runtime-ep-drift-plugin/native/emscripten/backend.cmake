@@ -21,7 +21,7 @@ set_target_properties(nxrt_drift_browser_backend PROPERTIES SUFFIX ".wasm")
 set(nxrt_drift_header "${nxrt_drift_native}/drift_backend.h")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${nxrt_drift_header}")
 file(READ "${nxrt_drift_header}" nxrt_drift_declarations)
-string(REGEX MATCHALL "nxrt_drift_(backend_name|builder_api_v5|compile[a-z_0-9]*|run|release)\\("
+string(REGEX MATCHALL "nxrt_drift_(backend_name|builder_api_v6|compile[a-z_0-9]*|run|release)\\("
   nxrt_drift_exports "${nxrt_drift_declarations}")
 set(nxrt_drift_quoted_exports "")
 foreach(nxrt_drift_symbol IN LISTS nxrt_drift_exports)

@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -10,17 +10,7 @@ use onnx_runtime_ir::{
     space_depth::{Direction, Order, SpaceDepth},
 };
 
-use super::{Backend, DeviceGraph, diagnostic, word_buffer::with_word_buffers};
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    usize,
-    i32,
-    i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
+use super::{Backend, DeviceGraph, diagnostic, region::builder, word_buffer::with_word_buffers};
 
 pub(super) struct FlatTranspose {
     input: Vec<usize>,
@@ -171,20 +161,72 @@ impl FlatTranspose {
     }
 
     fn compile_handle(&self, backend: &Backend, width: i32) -> Result<NonNull<c_void>> {
-        let mut error = [0; 1024];
-        // SAFETY: both descriptors hold the same number of positive axes, with checked strides.
-        let handle = unsafe {
-            (backend.compile_word_permutation)(
-                self.extents.as_ptr(),
-                self.steps.as_ptr(),
-                self.extents.len(),
-                self.elements,
-                width,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        NonNull::new(handle).ok_or_else(|| diagnostic("compile GPU permutation", &error))
+        use std::fmt::Write;
+
+        let invalid =
+            |detail: &str| EpError::KernelFailed(format!("ML Drift word permutation: {detail}"));
+        if self.extents.len() != self.steps.len()
+            || self.extents.len() > 30
+            || !matches!(width, 1 | 2 | 4 | 8)
+        {
+            return Err(invalid(
+                "expected at most 30 axes and an element width of 1, 2, 4 or 8 bytes",
+            ));
+        }
+        let mut layout: Vec<_> = self
+            .steps
+            .iter()
+            .copied()
+            .zip(self.extents.iter().copied())
+            .collect();
+        layout.sort_unstable();
+        let mut span = 1i64;
+        for (step, extent) in layout {
+            if i64::from(step) != span
+                || extent <= 1
+                || span * i64::from(extent) > i64::from(self.elements)
+            {
+                return Err(invalid("axes must describe a dense permutation"));
+            }
+            span *= i64::from(extent);
+        }
+        if span != i64::from(self.elements) {
+            return Err(invalid("axes disagree with the element count"));
+        }
+        let words = (self.elements as usize * width as usize).div_ceil(4);
+        let grid = builder::word_grid(words);
+        let [x, y, _] = grid;
+        let mut shader = PERMUTATION_HEAD.to_owned();
+        for (axis, (&extent, &step)) in self.extents.iter().zip(&self.steps).enumerate().rev() {
+            let _ = writeln!(
+                shader,
+                "      source_index += (remaining % {extent}) * {step};"
+            );
+            if axis != 0 {
+                let _ = writeln!(shader, "      remaining /= {extent};");
+            }
+        }
+        shader.push_str(if width < 4 {
+            PERMUTATION_PACKED
+        } else {
+            PERMUTATION_WIDE
+        });
+        shader.push_str(PERMUTATION_END);
+        let shader = shader
+            .replace("GRID_X", &x.to_string())
+            .replace("GRID_Y", &y.to_string())
+            .replace("ELEMENT_COUNT", &self.elements.to_string())
+            .replace("WORDS_PER_ELEMENT", &(width / 4).max(1).to_string())
+            .replace("PARTS", &(4 / width).max(1).to_string())
+            .replace("ELEMENT_BITS", &(8 * width).to_string());
+        let shape = [1, 1, 1, words as i32];
+        builder::word_shader_grid(
+            &backend.builder_api,
+            [(c"src", shape)],
+            shape,
+            Some(grid),
+            &shader,
+        )
     }
 }
 
@@ -276,3 +318,45 @@ impl Kernel for WordPermutation {
         }
     }
 }
+
+const PERMUTATION_HEAD: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  int4 words = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int word = 4 * slice + lane;
+    if (word >= args.output.Channels()) continue;
+    uint bits = 0u;
+    for (int part = 0; part < PARTS; ++part) {
+      int remaining = word / WORDS_PER_ELEMENT * PARTS + part;
+      if (remaining >= ELEMENT_COUNT) continue;
+      int source_index = 0;
+"#;
+
+const PERMUTATION_PACKED: &str = r#"
+      int source_word = source_index / PARTS;
+      int source_bits = args.src.Read(0, 0, source_word / 4)[source_word % 4];
+      uint width = ucl::Convert<uint>(ELEMENT_BITS);
+      uint shift = ucl::Convert<uint>(source_index % PARTS) * width;
+      uint mask = (1u << width) - 1u;
+      uint value = (ucl::Reinterpret<int, uint>(source_bits) >> shift) & mask;
+      bits |= value << (ucl::Convert<uint>(part) * width);
+"#;
+
+const PERMUTATION_WIDE: &str = r#"
+      int source_word = source_index * WORDS_PER_ELEMENT + word % WORDS_PER_ELEMENT;
+      int source_bits = args.src.Read(0, 0, source_word / 4)[source_word % 4];
+      bits = ucl::Reinterpret<int, uint>(source_bits);
+"#;
+
+const PERMUTATION_END: &str = r#"
+    }
+    words[lane] = ucl::Reinterpret<uint, int>(bits);
+  }
+  args.output.Write(words, 0, 0, slice);
+}
+"#;

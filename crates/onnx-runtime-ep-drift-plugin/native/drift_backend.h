@@ -248,7 +248,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV5 {
+typedef struct NxrtDriftBuilderApiV6 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -295,9 +295,10 @@ typedef struct NxrtDriftBuilderApiV5 {
                                        char *, size_t);
   // Copies the shader and source names. Sources retain their tensor types.
   // The destination is named output. Storage: 0 = FP32, 1 = INT32.
+  // A null grid derives dispatch dimensions from the output.
   uint32_t (*add_shader)(void *builder, const NxrtDriftShaderInput *inputs,
                          size_t input_count, const int32_t output[4], uint32_t output_storage,
-                         const char *code, size_t code_len, char *, size_t);
+                         const int32_t grid[3], const char *code, size_t code_len, char *, size_t);
   uint32_t (*unary)(void *builder, uint32_t primitive, uint32_t value,
                      char *, size_t);
   // Starts, ends and steps use Drift's native slice coordinates.
@@ -308,10 +309,10 @@ typedef struct NxrtDriftBuilderApiV5 {
   uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
                         const int32_t after[4], uint32_t reflect, float constant,
                         char *, size_t);
-} NxrtDriftBuilderApiV5;
+} NxrtDriftBuilderApiV6;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV5 *nxrt_drift_builder_api_v5(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV6 *nxrt_drift_builder_api_v6(void);
 
 // Optional 32-wide subgroup shader primitive with an explicit global grid.
 typedef uint32_t (*NxrtDriftAddSubgroupShader)(
@@ -583,11 +584,6 @@ nxrt_drift_compile_dropout(int32_t words, int32_t mask_elements,
 // Permute flat 1-, 2-, 4-, or 8-byte elements through raw INT32 word buffers.
 // Describe output extents and input strides in output axis order, omitting
 // singleton axes. The final port word may contain zero padding.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_word_permutation(const int32_t *extents, const int32_t *steps,
-                                   size_t rank, int32_t elements, int32_t element_bytes,
-                                   char *error, size_t error_size);
-
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_fourier(const int32_t geometry[8], const int32_t framing[3],
@@ -770,11 +766,6 @@ nxrt_drift_compile_nms(int32_t count, int32_t rows, char *error,
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_nonzero(int32_t rank, int32_t count, char *error,
                            size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_word_gather(const int32_t shape[3], int32_t selected_rows,
-                               int32_t bytes_per_element, char *error,
-                               size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_roi_pool(const int32_t shape[5], int32_t output_height,

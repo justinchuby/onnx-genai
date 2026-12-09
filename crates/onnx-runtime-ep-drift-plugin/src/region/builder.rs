@@ -66,7 +66,7 @@ builder_functions! {
     batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, projection::FillWeights, *mut c_char, usize) -> u32,
     add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
-    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, u32, *const c_char, usize, *mut c_char, usize) -> u32,
+    add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
     unary: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     strided_slice: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, *const i32, *const i32, *mut c_char, usize) -> u32,
     padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
@@ -431,7 +431,7 @@ impl<'a> Builder<'a> {
         output: Shape,
         source: &str,
     ) -> Result<Value> {
-        self.typed_shader(inputs, output, ShaderStorage::Float32, source)
+        self.typed_shader(inputs, output, ShaderStorage::Float32, None, source)
     }
 
     fn typed_shader<const N: usize>(
@@ -439,6 +439,7 @@ impl<'a> Builder<'a> {
         inputs: [(&CStr, Value); N],
         output: Shape,
         storage: ShaderStorage,
+        grid: Option<[i32; 3]>,
         source: &str,
     ) -> Result<Value> {
         let inputs = inputs.map(|(name, value)| ShaderInput {
@@ -456,6 +457,7 @@ impl<'a> Builder<'a> {
                     inputs.len(),
                     output.as_ptr(),
                     storage as u32,
+                    grid.as_ref().map_or(std::ptr::null(), |grid| grid.as_ptr()),
                     source.as_ptr().cast(),
                     source.len(),
                     error,
@@ -581,6 +583,25 @@ pub(crate) fn word_shader<const N: usize>(
     output: Shape,
     source: &str,
 ) -> Result<NonNull<c_void>> {
+    word_shader_grid(api, inputs, output, None, source)
+}
+
+/// Keep the first two dispatch axes bounded for large flat word buffers.
+pub(crate) fn word_grid(output_words: usize) -> [i32; 3] {
+    let slices = output_words.div_ceil(4);
+    let x = slices.clamp(1, 1024);
+    let rows = slices.div_ceil(x);
+    let y = rows.clamp(1, 1024);
+    [x as i32, y as i32, rows.div_ceil(y) as i32]
+}
+
+pub(crate) fn word_shader_grid<const N: usize>(
+    api: &Api,
+    inputs: [(&CStr, Shape); N],
+    output: Shape,
+    grid: Option<[i32; 3]>,
+    source: &str,
+) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let mut values = Vec::with_capacity(N);
     for (name, shape) in inputs {
@@ -589,7 +610,7 @@ pub(crate) fn word_shader<const N: usize>(
     let values: [(&CStr, Value); N] = values
         .try_into()
         .map_err(|_| invalid("word shader input count changed"))?;
-    let output = builder.typed_shader(values, output, ShaderStorage::Int32, source)?;
+    let output = builder.typed_shader(values, output, ShaderStorage::Int32, grid, source)?;
     builder.finish(&[output])
 }
 
@@ -2001,6 +2022,7 @@ MAIN_FUNCTION($0) {
         count: usize,
         output: *const i32,
         _: u32,
+        _: *const i32,
         _: *const c_char,
         _: usize,
         _: *mut c_char,
