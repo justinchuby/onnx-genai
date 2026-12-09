@@ -3221,11 +3221,11 @@ fn check_reductions(
                     .all(|(a, b)| (a - b).abs() < 1e-4),
             "strict {op} expected {expected:?}, got {values:?}"
         );
-        if matches!(op, "ReduceMax" | "ReduceMin") {
+        if matches!(op, "ReduceMax" | "ReduceMin" | "ReduceLogSumExp") {
             let actual = session.run(&[("data", &with_nan), ("axes", &axes)])?;
             let values = actual[0].to_vec_f32();
             anyhow::ensure!(
-                values[0].is_nan() && values[1] == expected[1],
+                values[0].is_nan() && (values[1] - expected[1]).abs() < 1e-4,
                 "strict {op} did not propagate NaN within the affected group"
             );
         }
@@ -3264,6 +3264,31 @@ fn check_reductions(
         }
         println!("PASS: strict FP32 {op} over runtime batch and channel axes");
     }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let input = graph.create_named_value("data", DataType::Float32, static_shape([3]));
+    let axes = graph.create_named_value("axes", DataType::Int64, static_shape([0]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
+    graph.add_input(input);
+    graph.add_input(axes);
+    graph.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "ReduceL2",
+        vec![Some(input), Some(axes)],
+        vec![output],
+    );
+    node.attributes
+        .insert("noop_with_empty_axes".into(), Attribute::Int(1));
+    graph.insert_node(node);
+    let data = Tensor::from_f32(&[3], &[-3., -0., f32::from_bits(0x7fc0_1234)])?;
+    let axes = Tensor::from_i64(&[0], &[])?;
+    let actual = build(graph)?.run(&[("data", &data), ("axes", &axes)])?;
+    anyhow::ensure!(
+        actual[0].shape == [3] && actual[0].as_bytes() == data.as_bytes(),
+        "strict ReduceL2 changed input bits despite noop_with_empty_axes=1"
+    );
+    println!("PASS: strict ReduceL2 preserves input bits for empty axes with noop enabled");
     Ok(())
 }
 
@@ -17425,6 +17450,38 @@ fn check_gather_elements(
         );
         println!("PASS: strict INT64 GatherElements preserves two-word elements along axis {axis}");
     }
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let shape = [2, 1, 2, 2];
+    let dtype = DataType::Complex128;
+    let data = graph.create_named_value("x", dtype, static_shape(shape));
+    let indices = graph.create_named_value("ids", DataType::Int64, static_shape(shape));
+    let output = graph.create_named_value("y", dtype, static_shape(shape));
+    graph.add_input(data);
+    graph.add_input(indices);
+    graph.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "GatherElements",
+        vec![Some(data), Some(indices)],
+        vec![output],
+    );
+    node.attributes.insert("axis".into(), Attribute::Int(0));
+    graph.insert_node(node);
+    let bytes: Vec<_> = (0..128).map(|i| (i * 73 + 123) as u8).collect();
+    let data = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
+    let indices = Tensor::from_i64(&shape, &[-1, 0, 1, 0, 0, -1, 0, 1])?;
+    let result = build(graph)?.run(&[("x", &data), ("ids", &indices)])?;
+    let expected: Vec<_> = [4, 1, 6, 3, 0, 5, 2, 7]
+        .into_iter()
+        .flat_map(|i| bytes[16 * i..16 * (i + 1)].iter().copied())
+        .collect();
+    anyhow::ensure!(
+        result[0].shape == shape && result[0].dtype == dtype && result[0].as_bytes() == expected,
+        "strict rank-four GatherElements changed four-word Complex128 payloads"
+    );
+    println!("PASS: strict rank-four GatherElements preserves Complex128 payloads");
 
     Ok(())
 }

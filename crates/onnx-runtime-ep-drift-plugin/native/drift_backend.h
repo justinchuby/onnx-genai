@@ -237,6 +237,15 @@ enum NxrtDriftUnaryPrimitive {
   NXRT_DRIFT_UNARY_MISH = 13,
   NXRT_DRIFT_UNARY_GELU = 14,
   NXRT_DRIFT_UNARY_GELU_TANH = 15,
+  NXRT_DRIFT_UNARY_SQUARE = 16,
+};
+
+enum NxrtDriftReductionPrimitive {
+  NXRT_DRIFT_REDUCTION_SUM = 0,
+  NXRT_DRIFT_REDUCTION_PRODUCT = 1,
+  NXRT_DRIFT_REDUCTION_MAXIMUM = 2,
+  NXRT_DRIFT_REDUCTION_MINIMUM = 3,
+  NXRT_DRIFT_REDUCTION_MEAN = 4,
 };
 
 // Fill the temporary dense FP32 OHWI weight storage synchronously. Return zero
@@ -248,7 +257,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV7 {
+typedef struct NxrtDriftBuilderApiV8 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -276,8 +285,9 @@ typedef struct NxrtDriftBuilderApiV7 {
   uint32_t (*concat)(void *builder, const uint32_t *values, size_t count,
                       uint32_t axis, char *, size_t);
   uint32_t (*softmax)(void *builder, uint32_t value, char *, size_t);
-  uint32_t (*reduce_mean)(void *builder, uint32_t value, uint32_t axis,
-                           char *, size_t);
+  // Each set bit selects a BHWC axis. Reduced dimensions are kept at size one.
+  uint32_t (*reduce)(void *builder, uint32_t value, uint32_t primitive,
+                     uint32_t axes_mask, char *, size_t);
   uint32_t (*rms_normalization)(void *builder, uint32_t value, float epsilon,
                                  char *, size_t);
   uint32_t (*input_i32)(void *builder, const int32_t shape[4], char *, size_t);
@@ -309,10 +319,10 @@ typedef struct NxrtDriftBuilderApiV7 {
   uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
                         const int32_t after[4], uint32_t reflect, float constant,
                         char *, size_t);
-} NxrtDriftBuilderApiV7;
+} NxrtDriftBuilderApiV8;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV7 *nxrt_drift_builder_api_v7(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV8 *nxrt_drift_builder_api_v8(void);
 
 // Optional 32-wide subgroup shader primitive with an explicit global grid.
 typedef uint32_t (*NxrtDriftAddSubgroupShader)(
@@ -340,16 +350,6 @@ NXRT_DRIFT_EXPORT uint32_t nxrt_drift_builder_cast_float16_words_v1(
     uint32_t unpack, char *error, size_t error_size);
 
 enum NxrtDriftLayoutOp {
-  NXRT_DRIFT_REDUCE_SUM = 3,
-  NXRT_DRIFT_REDUCE_PRODUCT = 4,
-  NXRT_DRIFT_REDUCE_MAX = 5,
-  NXRT_DRIFT_REDUCE_MIN = 6,
-  NXRT_DRIFT_REDUCE_MEAN = 7,
-  NXRT_DRIFT_REDUCE_L1 = 8,
-  NXRT_DRIFT_REDUCE_L2 = 9,
-  NXRT_DRIFT_REDUCE_SUM_SQUARE = 10,
-  NXRT_DRIFT_REDUCE_LOG_SUM = 11,
-  NXRT_DRIFT_REDUCE_LOG_SUM_EXP = 12,
   NXRT_DRIFT_CUMSUM = 13,
   NXRT_DRIFT_LOG_SOFTMAX = 16,
   NXRT_DRIFT_HARDMAX = 17,
@@ -362,7 +362,6 @@ enum NxrtDriftLayoutOp {
   NXRT_DRIFT_LRN_CHANNELS = 24,
   NXRT_DRIFT_DYNAMIC_QUANTIZE = 25,
   NXRT_DRIFT_MEAN_VARIANCE_NORMALIZATION = 26,
-  NXRT_DRIFT_SHRINK = 27,
 };
 
 // TopK parameters are axis, K, largest and storage:
@@ -383,12 +382,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_gather_rows(int32_t rows, int32_t columns, int32_t count,
                               const float *immutable_data, char *error,
                               size_t error_size);
-
-// GatherElements indices are normalized INT32 values in the given BHWC shape.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_gather_elements(int32_t axis, int32_t words, const int32_t *data,
-                                  const int32_t *indices, char *error,
-                                  size_t error_size);
 
 // Comparisons take two FP32 inputs. Logical operators take INT32 predicate
 // lanes. Both write INT32 lanes. Where takes one predicate and two FP32 inputs.
