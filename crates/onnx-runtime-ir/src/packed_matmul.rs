@@ -8,8 +8,36 @@ pub const OP: &str = "PackedMatMul";
 pub const HALF_OP: &str = "TransposedHalfMatMul";
 pub const PARALLEL_OP: &str = "ParallelPackedMatMul";
 
+/// Parallel projection bank layout and an optional dependent SwiGLU down projection.
+pub struct ParallelMetadata {
+    pub depth: usize,
+    pub banks: Vec<(usize, DataType)>,
+    pub swiglu: Option<SwiGlu>,
+}
+
+pub struct SwiGlu {
+    pub gate: usize,
+    pub up: usize,
+    pub down_width: usize,
+}
+
+impl ParallelMetadata {
+    pub fn output_widths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.banks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                self.swiglu
+                    .as_ref()
+                    .is_none_or(|stage| *index != stage.gate && *index != stage.up)
+            })
+            .map(|(_, (width, _))| *width)
+            .chain(self.swiglu.iter().map(|stage| stage.down_width))
+    }
+}
+
 /// Depth and output widths for projections sharing one activation.
-pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<(usize, DataType)>), &'static str> {
+pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> {
     let positive = |value: i64| usize::try_from(value).ok().filter(|&value| value != 0);
     let depth = node
         .attr("depth")
@@ -27,14 +55,33 @@ pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<(usize, DataType)>),
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or("parallel projection requires positive output widths")?;
+    let swiglu = match node.attr("swiglu") {
+        None => None,
+        Some(Attribute::Ints(values)) => {
+            let [gate, up, down_width] = values.as_slice() else {
+                return Err("expected SwiGLU gate index, up index and down width");
+            };
+            let gate = usize::try_from(*gate).map_err(|_| "invalid SwiGLU gate index")?;
+            let up = usize::try_from(*up).map_err(|_| "invalid SwiGLU up index")?;
+            let down_width = positive(*down_width).ok_or("invalid SwiGLU down width")?;
+            if gate == up || gate >= widths.len() || widths.get(gate) != widths.get(up) {
+                return Err("SwiGLU requires distinct input banks with matching widths");
+            }
+            Some(SwiGlu {
+                gate,
+                up,
+                down_width,
+            })
+        }
+        Some(_) => return Err("expected integer SwiGLU projection metadata"),
+    };
+    let chained = usize::from(swiglu.is_some());
     if widths.len() < 2
-        || widths.len() != node.outputs.len()
-        || node.inputs.len() != widths.len() + 1
+        || widths.len() - chained != node.outputs.len()
+        || node.inputs.len() != widths.len() + 1 + chained
         || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
     {
-        return Err(
-            "parallel projection requires one activation, a bank per output, and at least two outputs",
-        );
+        return Err("parallel projection ports do not match its banks and optional SwiGLU stage");
     }
     let dtypes = node
         .attr("weight_dtypes")
@@ -61,7 +108,11 @@ pub fn parallel_metadata(node: &Node) -> Result<(usize, Vec<(usize, DataType)>),
             Ok((width, dtype))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((depth, banks))
+    Ok(ParallelMetadata {
+        depth,
+        banks,
+        swiglu,
+    })
 }
 
 pub struct PackedMatMul {

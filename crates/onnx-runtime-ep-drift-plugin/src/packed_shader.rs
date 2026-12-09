@@ -29,3 +29,10 @@ pub(super) fn widen_half(name: &str, bits: &str) -> String {
 "#
     )
 }
+
+pub(super) const SWIGLU_LANE: &str = r#"
+    float e = exp(-abs(gate));
+    float activated = gate >= 0.0f ? gate / (1.0f + e) : (gate * e) / (1.0f + e);
+    if (ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
+    result[lane] = activated * up;
+"#;

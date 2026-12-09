@@ -567,6 +567,27 @@ pub(crate) fn packed_matrix(
     // SAFETY: this binds a runtime input without reading data.
     let activation = unsafe { builder.input(activation, None)? };
     let weights = builder.word_input(weights)?;
+    let result = append_projection(&mut builder, activation, weights, output, partials, shader)?;
+    builder.finish(&[result])
+}
+
+fn append_projection(
+    builder: &mut Builder<'_>,
+    activation: Value,
+    weights: Value,
+    output: Shape,
+    partials: i32,
+    shader: &str,
+) -> Result<Value> {
+    if partials == 0 {
+        let grid = [32, output[2], (output[3] - 1) / 4 + 1];
+        return builder.subgroup_shader(
+            [(c"x", activation), (c"weights", weights)],
+            output,
+            grid,
+            shader,
+        );
+    }
     let mut partial_shape = output;
     partial_shape[1] = partials;
     let partial = builder.named_shader(
@@ -594,7 +615,61 @@ MAIN_FUNCTION($0) {
 "#,
         )?
     };
-    builder.finish(&[result])
+    Ok(result)
+}
+
+pub(crate) struct SwiGluStage<'a> {
+    pub bank_output: Shape,
+    pub gate_output: Shape,
+    pub down_output: Shape,
+    pub joined_output: Shape,
+    pub gate_shader: &'a str,
+    pub down: (i32, &'a str),
+    pub join_shader: &'a str,
+}
+
+pub(crate) fn packed_swiglu(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    projection: (i32, &str),
+    stage: SwiGluStage<'_>,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: the activation is an unbound runtime input.
+    let activation = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let projected = append_projection(
+        &mut builder,
+        activation,
+        weights,
+        stage.bank_output,
+        projection.0,
+        projection.1,
+    )?;
+    let gate = builder.named_shader(
+        [(c"projected", projected)],
+        stage.gate_output,
+        stage.gate_shader,
+    )?;
+    let down = append_projection(
+        &mut builder,
+        gate,
+        weights,
+        stage.down_output,
+        stage.down.0,
+        stage.down.1,
+    )?;
+    let joined = if stage.join_shader.is_empty() {
+        down
+    } else {
+        builder.named_shader(
+            [(c"projected", projected), (c"down", down)],
+            stage.joined_output,
+            stage.join_shader,
+        )?
+    };
+    builder.finish(&[joined])
 }
 
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.

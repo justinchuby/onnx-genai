@@ -650,6 +650,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     }
     for (dtype, k, n, source) in [
         (DataType::Uint8, 352, 5, Source::Runtime),
+        (DataType::Uint8, 352, 32, Source::Runtime),
         // Cover the second subgroup iteration with one remaining packed block.
         (DataType::Uint8, 1056, 5, Source::Runtime),
         (DataType::Float16, 9, 5, Source::Runtime),
@@ -767,8 +768,16 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             vec![Some(input), Some(rhs)],
             vec![output],
         ));
+        let swiglu = n == 32;
+        let mut down_input = None;
         let second = if dtype == DataType::Uint8 {
-            let width = if k == 384 { 1 } else { n - 2 };
+            let width = if swiglu {
+                n
+            } else if k == 384 {
+                1
+            } else {
+                n - 2
+            };
             let dtype = if n != 133 {
                 DataType::Uint8
             } else if k == 384 {
@@ -875,6 +884,63 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 vec![Some(input), Some(rhs)],
                 vec![result],
             ));
+            if swiglu {
+                let activated = graph.create_value(DataType::Float32, vec![rows, Dim::Static(n)]);
+                let product = graph.create_value(DataType::Float32, vec![rows, Dim::Static(n)]);
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Swish",
+                    vec![Some(output)],
+                    vec![activated],
+                ));
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(activated), Some(result)],
+                    vec![product],
+                ));
+
+                let down_width = 5;
+                let len = down_width * n / 32 * 34;
+                let down = graph.create_named_value("down", DataType::Uint8, static_shape([len]));
+                graph.add_input(down);
+                down_input = Some(Tensor::from_raw(DataType::Uint8, vec![len], &bytes[..len])?);
+                let decoded_down =
+                    graph.create_value(DataType::Float32, static_shape([down_width, n]));
+                let mut decode = Node::new(
+                    NodeId(0),
+                    "DequantizePacked",
+                    vec![Some(down)],
+                    vec![decoded_down],
+                );
+                decode
+                    .attributes
+                    .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![down_width as i64, n as i64]),
+                );
+                graph.insert_node(decode);
+                let rhs = graph.create_value(DataType::Float32, static_shape([n, down_width]));
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Transpose",
+                    vec![Some(decoded_down)],
+                    vec![rhs],
+                ));
+                let y = graph.create_named_value(
+                    "projected",
+                    DataType::Float32,
+                    vec![rows, Dim::Static(down_width)],
+                );
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "MatMul",
+                    vec![Some(product), Some(rhs)],
+                    vec![y],
+                ));
+                graph.set_outputs(vec![y]);
+            }
             Some(Tensor::from_raw(dtype, shape, &bank)?)
         } else {
             None
@@ -924,7 +990,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .context("missing plugin node")?;
             let source = onnx_runtime_session::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
-            assert_eq!(source.nodes.len(), 6);
+            assert_eq!(source.nodes.len(), if swiglu { 11 } else { 6 });
         }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
         for rows in [1, 1, 19, 2, 2] {
@@ -937,6 +1003,9 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 inputs.push(("weights", &weights));
                 if let Some(second) = &second {
                     inputs.push(("second", second));
+                }
+                if let Some(down) = &down_input {
+                    inputs.push(("down", down));
                 }
             }
             let expected = reference.run(&inputs)?;

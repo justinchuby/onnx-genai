@@ -708,7 +708,7 @@ MAIN_FUNCTION($0) {{
 }
 pub(super) mod parallel {
     use super::*;
-    use onnx_runtime_ir::packed_matmul::{PARALLEL_OP, parallel_metadata};
+    use onnx_runtime_ir::packed_matmul::{PARALLEL_OP, SwiGlu, parallel_metadata};
 
     pub(crate) fn matches(node: &Node) -> bool {
         node.domain == RUNTIME_DOMAIN && node.op_type == PARALLEL_OP && node.version == Some(1)
@@ -717,16 +717,29 @@ pub(super) mod parallel {
     struct Geometry {
         depth: usize,
         banks: Vec<Matrix>,
+        output_widths: Vec<usize>,
+        swiglu: Option<SwiGlu>,
         bytes: usize,
     }
 
     impl Geometry {
         fn parse(node: &Node) -> Result<Self> {
-            let (depth, banks) = parallel_metadata(node).map_err(invalid)?;
-            let banks = banks
-                .into_iter()
+            let metadata = parallel_metadata(node).map_err(invalid)?;
+            let depth = metadata.depth;
+            let output_widths = metadata.output_widths().collect();
+            let mut banks = metadata
+                .banks
+                .iter()
+                .copied()
                 .map(|(width, dtype)| Matrix::new(width, depth, dtype))
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(stage) = &metadata.swiglu {
+                banks.push(Matrix::new(
+                    stage.down_width,
+                    banks[stage.gate].n,
+                    DataType::Uint8,
+                )?);
+            }
             let combined = banks
                 .iter()
                 .try_fold(0usize, |bytes, bank| {
@@ -749,6 +762,8 @@ pub(super) mod parallel {
             Ok(Self {
                 depth,
                 banks,
+                output_widths,
+                swiglu: metadata.swiglu,
                 bytes: combined,
             })
         }
@@ -764,16 +779,14 @@ pub(super) mod parallel {
             let partials = blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
             let api = &backend.builder_api;
             let subgroup = rows == 1 && partials > 1 && api.add_subgroup_shader.is_some();
-            let source = if self
-                .banks
-                .iter()
-                .all(|bank| bank.weights == DataType::Uint8)
-            {
+            let banks = &self.banks[..self.banks.len() - usize::from(self.swiglu.is_some())];
+            let parallel_columns: usize = banks.iter().map(|bank| bank.n).sum();
+            let source = if banks.iter().all(|bank| bank.weights == DataType::Uint8) {
                 shader(
-                    columns,
+                    parallel_columns,
                     blocks,
                     bytes,
-                    self.banks[0].row_bytes,
+                    banks[0].row_bytes,
                     partials,
                     subgroup,
                 )
@@ -781,7 +794,7 @@ pub(super) mod parallel {
                 let mut offset = 0;
                 let mut start = 0;
                 let mut source = String::new();
-                for bank in &self.banks {
+                for bank in banks {
                     let end = start + bank.n;
                     let column = format!("(column - {start})");
                     let dot = if bank.weights == DataType::Uint8 {
@@ -796,12 +809,55 @@ pub(super) mod parallel {
                     offset += bank.n * bank.row_bytes;
                 }
                 source.push_str("{}");
-                projection_shader(columns, blocks, partials, subgroup, &source)
+                projection_shader(parallel_columns, blocks, partials, subgroup, &source)
             };
             let activation = [1, 1, rows as i32, self.depth as i32];
             let weights = [1, 1, 1, self.bytes.div_ceil(4) as i32];
             let output = [1, 1, rows as i32, columns as i32];
-            let handle = if subgroup {
+            let handle = if let Some(stage) = &self.swiglu {
+                let offsets: Vec<_> = banks
+                    .iter()
+                    .scan(0, |offset, bank| {
+                        let start = *offset;
+                        *offset += bank.n;
+                        Some(start)
+                    })
+                    .collect();
+                let middle = banks[stage.gate].n;
+                let down = &self.banks[banks.len()];
+                let down_blocks = middle / block;
+                let down_partials = down_blocks.div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
+                let down_subgroup =
+                    rows == 1 && down_partials > 1 && api.add_subgroup_shader.is_some();
+                let bank_offset = self.bytes - down.n * down.row_bytes;
+                let dot = q8_bank(bytes, down.row_bytes, bank_offset, "column");
+                let down_shader =
+                    projection_shader(down.n, down_blocks, down_partials, down_subgroup, &dot);
+                let gate_shader = swiglu_shader(middle, offsets[stage.gate], offsets[stage.up]);
+                let join = join_swiglu_outputs(banks, &offsets, stage);
+                builder::packed_swiglu(
+                    api,
+                    activation,
+                    weights,
+                    (if subgroup { 0 } else { partials as i32 }, &source),
+                    builder::SwiGluStage {
+                        bank_output: [1, 1, rows as i32, parallel_columns as i32],
+                        gate_output: [1, 1, rows as i32, middle as i32],
+                        down_output: [1, 1, rows as i32, down.n as i32],
+                        joined_output: output,
+                        gate_shader: &gate_shader,
+                        down: (
+                            if down_subgroup {
+                                0
+                            } else {
+                                down_partials as i32
+                            },
+                            &down_shader,
+                        ),
+                        join_shader: &join,
+                    },
+                )?
+            } else if subgroup {
                 builder::subgroup_matrix(api, activation, weights, output, &source)?
             } else {
                 builder::packed_matrix(api, activation, weights, output, partials as i32, &source)?
@@ -815,6 +871,64 @@ pub(super) mod parallel {
                 resident_weights: None,
             })
         }
+    }
+
+    fn swiglu_shader(width: usize, gate_start: usize, up_start: usize) -> String {
+        let lane_math = packed_shader::SWIGLU_LANE;
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= {width}) continue;
+    int gate_index = {gate_start} + column;
+    int up_index = {up_start} + column;
+    float gate = args.projected.Read(row, 0, gate_index / 4)[gate_index % 4];
+    float up = args.projected.Read(row, 0, up_index / 4)[up_index % 4];
+    {lane_math}
+  }}
+  args.output.Write(result, row, 0, slice);
+}}
+"#
+        )
+    }
+
+    fn join_swiglu_outputs(banks: &[Matrix], offsets: &[usize], stage: &SwiGlu) -> String {
+        if banks.len() == 2 {
+            return String::new();
+        }
+        let mut start = 0;
+        let mut select = String::new();
+        for (index, (bank, offset)) in banks.iter().zip(offsets).enumerate() {
+            if index == stage.gate || index == stage.up {
+                continue;
+            }
+            let end = start + bank.n;
+            select.push_str(&format!(
+                "if (column < {end}) {{ int source = {offset} + column - {start}; result[lane] = args.projected.Read(row, 0, source / 4)[source % 4]; }} else "
+            ));
+            start = end;
+        }
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= args.output.Channels()) continue;
+    {select} {{ int source = column - {start}; result[lane] = args.down.Read(row, 0, source / 4)[source % 4]; }}
+  }}
+  args.output.Write(result, row, 0, slice);
+}}
+"#
+        )
     }
 
     pub(crate) fn accepts(node: &Node) -> bool {
@@ -877,7 +991,7 @@ pub(super) mod parallel {
             };
             if depth != geometry.depth
                 || banks.len() != geometry.banks.len()
-                || outputs.len() != banks.len()
+                || outputs.len() != geometry.output_widths.len()
                 || activation.dtype != DataType::Float32
                 || inputs.iter().any(|input| {
                     input.is_absent()
@@ -888,13 +1002,16 @@ pub(super) mod parallel {
                     input.dtype != bank.weights
                         || !bank.weight_shape_matches(input.shape, |&dim| Some(dim))
                 })
-                || outputs.iter().zip(&geometry.banks).any(|(output, bank)| {
-                    output.dtype != DataType::Float32
-                        || output.is_absent()
-                        || !output.is_contiguous()
-                        || !output.device.is_host_accessible()
-                        || output.shape.split_last() != Some((&bank.n, leading))
-                })
+                || outputs
+                    .iter()
+                    .zip(&geometry.output_widths)
+                    .any(|(output, &width)| {
+                        output.dtype != DataType::Float32
+                            || output.is_absent()
+                            || !output.is_contiguous()
+                            || !output.device.is_host_accessible()
+                            || output.shape.split_last() != Some((&width, leading))
+                    })
             {
                 return Err(invalid(
                     "parallel projection tensors do not match the compiled dense host geometry",
@@ -927,7 +1044,7 @@ pub(super) mod parallel {
                     std::slice::from_raw_parts(bank.data_ptr::<u8>(), bank.byte_size())
                 })
                 .collect();
-            let columns: usize = geometry.banks.iter().map(|bank| bank.n).sum();
+            let columns: usize = geometry.output_widths.iter().sum();
             let mut joined_output = vec![0.0f32; rows.min(ROW_TILE) * columns];
             let mut staged_bank = None;
             let mut compiled = self
@@ -1020,8 +1137,7 @@ pub(super) mod parallel {
                     .enumerate()
                 {
                     let mut offset = 0;
-                    for (output, bank) in outputs.iter_mut().zip(&geometry.banks) {
-                        let width = bank.n;
+                    for (output, &width) in outputs.iter_mut().zip(&geometry.output_widths) {
                         let source = &joined[offset..offset + width];
                         let start = (row + local_row) * width * 4;
                         // SAFETY: the staging row is disjoint from every validated dense output.
