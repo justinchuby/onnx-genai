@@ -9,14 +9,14 @@
 extern "C" EMSCRIPTEN_KEEPALIVE int nxrt_browser_backend_smoke() {
   const auto *api = nxrt_drift_api_v3();
   if (!api) {
-    std::fputs("load Drift WebGPU v2: no primitive API table\n", stderr);
+    std::fputs("load Drift WebGPU v3: no primitive API table\n", stderr);
     return 1;
   }
   char message[1024]{};
   const NxrtDriftError error{message, sizeof(message)};
   const auto check = [&](const char *step, NxrtDriftStatus status) {
     if (status == NXRT_DRIFT_FFI_OK) return true;
-    std::fprintf(stderr, "Drift WebGPU v2 %s (status %d): %s\n", step, status,
+    std::fprintf(stderr, "Drift WebGPU v3 %s (status %d): %s\n", step, status,
                  message);
     return false;
   };
@@ -75,6 +75,6 @@ extern "C" EMSCRIPTEN_KEEPALIVE int nxrt_browser_backend_smoke() {
                  found[0], found[1], found[2], found[3]);
     return 3;
   }
-  std::puts("PASS production ML Drift WebGPU v2 Add dispatch and asynchronous GPU readback");
+  std::puts("PASS production ML Drift WebGPU v3 Add dispatch and asynchronous GPU readback");
   return 0;
 }
