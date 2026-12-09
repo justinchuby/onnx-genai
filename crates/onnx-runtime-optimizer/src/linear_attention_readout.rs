@@ -146,6 +146,127 @@ fn recognize(
     })
 }
 
+// Exchange the two axes of a factored head dimension while preserving each
+// head's channels and the batch/token axes.
+fn extend_head_transpose(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()> {
+    let next = |value| {
+        let consumers = graph.consumers(value);
+        let [id] = consumers.as_slice() else {
+            return None;
+        };
+        Some(graph.node(*id))
+    };
+    let primary = proposal.replacement.outputs[0]?;
+    let gate = proposal.replacement.inputs[7]?;
+    let shape = graph.value(gate).tensor_shape()?;
+    let [_, _, Dim::Static(heads), Dim::Static(width)] = shape.as_slice() else {
+        return None;
+    };
+    let split = next(primary)?;
+    let (input, target) = reshape(graph, split)?;
+    let [0, 0, outer, inner, channels] = target.as_slice() else {
+        return None;
+    };
+    if input != primary
+        || *outer <= 1
+        || *inner <= 1
+        || usize::try_from(outer.checked_mul(*inner)?).ok()? != *heads
+        || usize::try_from(*channels).ok()? != *width
+    {
+        return None;
+    }
+    let [Some(split_value)] = split.outputs.as_slice() else {
+        return None;
+    };
+    let transpose = next(*split_value)?;
+    if !standard(graph, transpose, "Transpose", 1)
+        || transpose.inputs.as_slice() != [Some(*split_value)]
+        || transpose.attributes.len() != 1
+        || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 1, 3, 2, 4])
+    {
+        return None;
+    }
+    let [Some(transposed)] = transpose.outputs.as_slice() else {
+        return None;
+    };
+    let flatten = next(*transposed)?;
+    let (input, target) = reshape(graph, flatten)?;
+    let [Some(output)] = flatten.outputs.as_slice() else {
+        return None;
+    };
+    if input != *transposed
+        || target != [0, 0, i64::try_from(heads.checked_mul(*width)?).ok()?]
+        || graph.value(*output).dtype != DataType::Float32
+    {
+        return None;
+    }
+    proposal
+        .source_nodes
+        .extend([split.id, transpose.id, flatten.id]);
+    proposal.replacement.id = flatten.id;
+    proposal.replacement.outputs[0] = Some(*output);
+    proposal
+        .replacement
+        .attributes
+        .insert("readout_head_group".into(), Attribute::Int(*inner));
+    Some(())
+}
+
+fn extend_projection(
+    graph: &Graph,
+    captured: &std::collections::HashSet<ValueId>,
+    proposal: &mut ClosedReplacement,
+) -> Option<()> {
+    use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
+
+    let primary = proposal.replacement.outputs[0]?;
+    let users = graph.consumers(primary);
+    let [id] = users.as_slice() else { return None };
+    let matmul = graph.node(*id);
+    let (removed, packed) = if matmul.domain == RUNTIME_DOMAIN
+        && matmul.op_type == onnx_runtime_ir::packed_matmul::OP
+        && matmul.version == Some(1)
+        && matmul.overload.is_empty()
+        && !matmul.has_runtime_artifact()
+    {
+        (Vec::new(), matmul.clone())
+    } else {
+        crate::packed_matmul::projection(graph, matmul, captured)?
+    };
+    let [Some(activation), Some(weight)] = packed.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = packed.outputs.as_slice() else {
+        return None;
+    };
+    let metadata = Metadata::from_node(&packed).ok()?;
+    let &[columns, depth] = metadata.shape() else {
+        return None;
+    };
+    if *activation != primary
+        || metadata.format() != Format::Q8_0
+        || metadata.dtype() != DataType::Float32
+        || !depth.is_multiple_of(Format::Q8_0.block().0)
+        || metadata.packed_bytes() > 32 * 1024 * 1024
+        || graph.value(primary).tensor_shape()?.last()?.as_static() != Some(depth)
+    {
+        return None;
+    }
+    proposal.source_nodes.extend(removed);
+    proposal.source_nodes.push(matmul.id);
+    proposal.replacement.id = matmul.id;
+    proposal.replacement.outputs[0] = Some(*output);
+    proposal.replacement.inputs.push(Some(*weight));
+    proposal.replacement.attributes.insert(
+        "readout_projection".into(),
+        Attribute::Ints(vec![
+            i64::try_from(columns).ok()?,
+            i64::try_from(depth).ok()?,
+        ]),
+    );
+    Some(())
+}
+
 impl OptimizationPass for LinearAttentionReadoutFusion {
     fn name(&self) -> &str {
         "LinearAttentionReadoutFusion"
@@ -153,6 +274,11 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
 
     fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
         let matcher = MatchSession::new(graph)?;
+        let captured = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
         let mut proposals = Vec::new();
         let mut taken = std::collections::HashSet::new();
         for root in graph
@@ -180,12 +306,35 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             else {
                 continue;
             };
-            let visible: Vec<_> = proposal.replacement.output_values().collect();
-            if proposal.source_nodes.iter().all(|id| !taken.contains(id))
-                && matcher
-                    .first_escaping_use(&proposal.source_nodes, &visible)
-                    .is_none()
+            let closed = |candidate: &ClosedReplacement| {
+                let visible: Vec<_> = candidate.replacement.output_values().collect();
+                candidate.source_nodes.iter().all(|id| !taken.contains(id))
+                    && matcher
+                        .first_escaping_use(&candidate.source_nodes, &visible)
+                        .is_none()
+            };
+            let mut extended = ClosedReplacement {
+                source_nodes: proposal.source_nodes.clone(),
+                replacement: proposal.replacement.clone(),
+            };
+            let proposal =
+                if extend_head_transpose(graph, &mut extended).is_some() && closed(&extended) {
+                    extended
+                } else {
+                    proposal
+                };
+            let mut projected = ClosedReplacement {
+                source_nodes: proposal.source_nodes.clone(),
+                replacement: proposal.replacement.clone(),
+            };
+            let proposal = if extend_projection(graph, &captured, &mut projected).is_some()
+                && closed(&projected)
             {
+                projected
+            } else {
+                proposal
+            };
+            if closed(&proposal) {
                 taken.extend(proposal.source_nodes.iter().copied());
                 proposals.push(proposal);
             }
@@ -228,13 +377,13 @@ mod tests {
             graph.add_input(id);
             id
         };
-        let q = arg(&[1, 2, 8]);
-        let k = arg(&[1, 2, 8]);
-        let v = arg(&[1, 2, 8]);
-        let gate = arg(&[1, 2, 2, 4]);
-        let scale = arg(&[4]);
-        let output = graph.create_value(DataType::Float32, static_shape([1, 2, 8]));
-        let state = graph.create_value(DataType::Float32, static_shape([1, 2, 4, 4]));
+        let q = arg(&[1, 2, 32]);
+        let k = arg(&[1, 2, 32]);
+        let v = arg(&[1, 2, 32]);
+        let gate = arg(&[1, 2, 4, 8]);
+        let scale = arg(&[8]);
+        let output = graph.create_value(DataType::Float32, static_shape([1, 2, 32]));
+        let state = graph.create_value(DataType::Float32, static_shape([1, 4, 8, 8]));
         let mut attention = Node::new(
             NodeId(0),
             "LinearAttention",
@@ -243,10 +392,10 @@ mod tests {
         );
         attention
             .attributes
-            .insert("q_num_heads".into(), Attribute::Int(2));
+            .insert("q_num_heads".into(), Attribute::Int(4));
         attention
             .attributes
-            .insert("kv_num_heads".into(), Attribute::Int(2));
+            .insert("kv_num_heads".into(), Attribute::Int(4));
         attention
             .attributes
             .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
@@ -265,9 +414,9 @@ mod tests {
             id
         };
         let tensor =
-            |graph: &mut Graph| graph.create_value(DataType::Float32, static_shape([1, 2, 2, 4]));
+            |graph: &mut Graph| graph.create_value(DataType::Float32, static_shape([1, 2, 4, 8]));
         let split = tensor(&mut graph);
-        let split_shape = shape(&mut graph, &[0, 0, 2, 4]);
+        let split_shape = shape(&mut graph, &[0, 0, 4, 8]);
         graph.insert_node(Node::new(
             NodeId(0),
             "Reshape",
@@ -295,8 +444,8 @@ mod tests {
             vec![Some(activated), Some(rms)],
             vec![product],
         ));
-        let flatten_shape = shape(&mut graph, &[0, 0, 8]);
-        let readout = graph.create_value(DataType::Float32, static_shape([1, 2, 8]));
+        let flatten_shape = shape(&mut graph, &[0, 0, 32]);
+        let readout = graph.create_value(DataType::Float32, static_shape([1, 2, 32]));
         graph.insert_node(Node::new(
             NodeId(0),
             "Reshape",
@@ -315,6 +464,87 @@ mod tests {
             matched[0].replacement.inputs[6..],
             [Some(scale), Some(gate)]
         );
+        let factored = graph.create_value(DataType::Float32, static_shape([1, 2, 2, 2, 8]));
+        let factored_shape = shape(&mut graph, &[0, 0, 2, 2, 8]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(readout), Some(factored_shape)],
+            vec![factored],
+        ));
+        let transposed = graph.create_value(DataType::Float32, static_shape([1, 2, 2, 2, 8]));
+        let mut transpose = Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(factored)],
+            vec![transposed],
+        );
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+        graph.insert_node(transpose);
+        let reordered = graph.create_value(DataType::Float32, static_shape([1, 2, 32]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(transposed), Some(flatten_shape)],
+            vec![reordered],
+        ));
+        graph.set_outputs(vec![reordered, state]);
+        let matched = LinearAttentionReadoutFusion
+            .closed_replacements(&graph)
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].source_nodes.len(), 9);
+        assert_eq!(
+            matched[0].replacement.outputs,
+            [Some(reordered), Some(state)]
+        );
+        assert_eq!(
+            matched[0]
+                .replacement
+                .attr("readout_head_group")
+                .and_then(Attribute::as_int),
+            Some(2)
+        );
+
+        let weights = graph.create_value(DataType::Uint8, static_shape([3 * 34]));
+        graph.add_input(weights);
+        let projected = graph.create_value(DataType::Float32, static_shape([1, 2, 3]));
+        let mut projection = Node::new(
+            NodeId(0),
+            onnx_runtime_ir::packed_matmul::OP,
+            vec![Some(reordered), Some(weights)],
+            vec![projected],
+        );
+        projection.domain = RUNTIME_DOMAIN.into();
+        projection.version = Some(1);
+        projection
+            .attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        projection
+            .attributes
+            .insert("shape".into(), Attribute::Ints(vec![3, 32]));
+        graph.insert_node(projection);
+        graph.set_outputs(vec![projected, state]);
+        let matched = LinearAttentionReadoutFusion
+            .closed_replacements(&graph)
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].source_nodes.len(), 10);
+        assert_eq!(matched[0].replacement.inputs[8], Some(weights));
+        assert_eq!(
+            matched[0].replacement.outputs,
+            [Some(projected), Some(state)]
+        );
+
+        graph.add_output(readout);
+        let fallback = LinearAttentionReadoutFusion
+            .closed_replacements(&graph)
+            .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].source_nodes.len(), 6);
+
         graph.add_output(output);
         assert!(
             LinearAttentionReadoutFusion

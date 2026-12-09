@@ -838,7 +838,21 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         )));
     }
     if let Some(dtype) = ctx.input_dtype(0) {
-        let output_width = if hs == ho {
+        let output_width = if ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && let Some(projection) = ctx.node.attr("readout_projection")
+        {
+            let Some([columns, depth]) = projection.as_ints() else {
+                return Err(invalid(
+                    "readout_projection requires [columns, depth]".into(),
+                ));
+            };
+            if *columns <= 0 || *depth <= 0 {
+                return Err(invalid(
+                    "readout projection dimensions must be positive".into(),
+                ));
+            }
+            c(*columns)
+        } else if hs == ho {
             dim(2, 2).unwrap_or_else(|| dv.mul(&c(ho)))
         } else {
             dv.mul(&c(ho))
