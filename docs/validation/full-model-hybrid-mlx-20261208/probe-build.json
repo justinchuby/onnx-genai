@@ -1,0 +1,39 @@
+{
+  "reason": "compiler-artifact",
+  "package_id": "path+file:///private/tmp/nxrt-ci-cold-loader-20261208/crates/onnx-genai-engine#0.1.0-dev.6",
+  "manifest_path": "/private/tmp/nxrt-ci-cold-loader-20261208/crates/onnx-genai-engine/Cargo.toml",
+  "target": {
+    "kind": [
+      "example"
+    ],
+    "crate_types": [
+      "bin"
+    ],
+    "name": "native_checkpoint_probe",
+    "src_path": "/private/tmp/nxrt-ci-cold-loader-20261208/crates/onnx-genai-engine/examples/native_checkpoint_probe.rs",
+    "edition": "2024",
+    "required-features": [
+      "native-backend"
+    ],
+    "doc": false,
+    "doctest": false,
+    "test": false
+  },
+  "profile": {
+    "opt_level": "3",
+    "debuginfo": 0,
+    "debug_assertions": false,
+    "overflow_checks": false,
+    "test": false
+  },
+  "features": [
+    "cuda-13000",
+    "default",
+    "native-backend"
+  ],
+  "filenames": [
+    "/tmp/nxrt-architecture-followup-target/release/examples/native_checkpoint_probe"
+  ],
+  "executable": "/tmp/nxrt-architecture-followup-target/release/examples/native_checkpoint_probe",
+  "fresh": false
+}
