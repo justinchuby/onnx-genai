@@ -427,6 +427,33 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void
     builder.finish(&[result])
 }
 
+pub(crate) fn transposed_half_matrix(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: the runtime inputs are descriptors without borrowed constants.
+    let x = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let rhs = builder.named_shader(
+        [(c"weights", weights)],
+        [1, 1, activation[3], output[3]],
+        shader,
+    )?;
+    let result = builder.value(
+        "batched MatMul with widened weights",
+        output,
+        |handle, error, capacity| {
+            // SAFETY: both inputs belong to the live builder.
+            unsafe { (api.batched_matmul)(handle, x.id, rhs.id, error, capacity) }
+        },
+    )?;
+    builder.finish(&[result])
+}
+
 pub(crate) fn packed_matrix(
     api: &Api,
     activation: Shape,

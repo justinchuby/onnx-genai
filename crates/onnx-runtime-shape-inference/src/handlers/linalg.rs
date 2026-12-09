@@ -121,18 +121,26 @@ fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
 }
 
 fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    let metadata =
-        onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node).map_err(|detail| {
-            ShapeInferError::Invalid {
-                op: ctx.node.op_type.clone(),
-                detail,
-            }
-        })?;
-    let [n, k] = *metadata.shape() else {
-        return Err(ShapeInferError::Invalid {
-            op: ctx.node.op_type.clone(),
-            detail: "packed weight must have shape [N,K]".into(),
-        });
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let ([n, k], output_dtype) = if ctx.node.op_type == onnx_runtime_ir::packed_matmul::HALF_OP {
+        let (shape, weights) = onnx_runtime_ir::packed_matmul::half_metadata(ctx.node)
+            .map_err(|err| invalid(err.into()))?;
+        if ctx.input_dtype(1).is_some_and(|actual| actual != weights) {
+            return Err(invalid(
+                "half weight dtype disagrees with projection metadata".into(),
+            ));
+        }
+        (shape, DataType::Float32)
+    } else {
+        let metadata =
+            onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node).map_err(invalid)?;
+        let [n, k] = *metadata.shape() else {
+            return Err(invalid("packed weight must have shape [N,K]".into()));
+        };
+        ([n, k], metadata.dtype())
     };
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
@@ -153,7 +161,7 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     }
     if ctx
         .input_dtype(0)
-        .is_some_and(|dtype| dtype != metadata.dtype())
+        .is_some_and(|dtype| dtype != output_dtype)
     {
         return Err(ShapeInferError::Invalid {
             op: ctx.node.op_type.clone(),
@@ -161,7 +169,7 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         });
     }
     *last = DimExpr::constant(n as i64);
-    ctx.set_output(0, metadata.dtype(), shape);
+    ctx.set_output(0, output_dtype, shape);
     Ok(())
 }
 
@@ -917,6 +925,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(
         "pkg.nxrt._private",
         onnx_runtime_ir::packed_matmul::OP,
+        1,
+        packed_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        onnx_runtime_ir::packed_matmul::HALF_OP,
         1,
         packed_matmul,
     );
