@@ -167,37 +167,29 @@ MAIN_FUNCTION($0) {{
     });
     if decay == 1 {
         source.push_str(&format!(
-            r#"
-    float factor = exp(args.decay.Read({decay_head}, token_row, 0).x);
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
-      state[key_dim] = state[key_dim] * factor;
-    }}
-"#,
-        ));
-    }
-    if decay == 2 {
-        source.push_str(&format!(
-            r#"
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
-      float g = args.decay.Read({decay_head}, token_row, key_dim / 4)[key_dim % 4];
-      state[key_dim] = state[key_dim] * exp(g);
-    }}
-"#,
+            "    float factor = exp(args.decay.Read({decay_head}, token_row, 0).x);\n"
         ));
     }
     source.push_str(&format!(
         "    float4 delta = args.v.Read({value_head}, token_row, slice);\n"
     ));
+    let decay_state = match decay {
+        1 => "      state[key_dim] = state[key_dim] * factor;\n".into(),
+        2 => format!(
+            "      float g = args.decay.Read({decay_head}, token_row, key_dim / 4)[key_dim % 4];\n      state[key_dim] = state[key_dim] * exp(g);\n"
+        ),
+        _ => String::new(),
+    };
     if beta != 0 {
-        source.push_str(
+        source.push_str(&format!(
             r#"
     float4 retrieved = ucl::Init<float4>(0.0f);
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
+{decay_state}      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
       retrieved += state[key_dim] * key;
-    }
+    }}
 "#,
-        );
+        ));
         let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
         source.push_str(&format!(
             "    float rate = args.beta.Read({beta_head}, token_row, 0).x;\n"
@@ -209,12 +201,41 @@ MAIN_FUNCTION($0) {{
         }
         source.push_str("    delta = (delta - retrieved) * rate;\n");
     }
+    let write_each_step = window == 0 && present && query_group == 1;
+    if query_group == 1 {
+        source.push_str(
+            "    int query_head = head / query_repeat;\n    float4 readout = ucl::Init<float4>(0.0f);\n",
+        );
+    }
+    source.push_str("    for (int key_dim = 0; key_dim < key_width; ++key_dim) {\n");
+    if beta == 0 {
+        source.push_str(&decay_state);
+    }
     source.push_str(
         r#"
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
       float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
       state[key_dim] += delta * key;
+"#,
+    );
+    if query_group == 1 {
+        source.push_str(
+            r#"
+      float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+      readout += state[key_dim] * query;
+"#,
+        );
     }
+    if write_each_step {
+        source.push_str(
+            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n",
+        );
+    }
+    source.push_str("    }\n");
+    if query_group == 1 {
+        source.push_str("    args.dst.Write(readout * scale, head, token_row, slice);\n");
+    } else {
+        source.push_str(
+            r#"
     for (int group = 0; group < query_group; ++group) {
       int output_head = head * query_group + group;
       int query_head = output_head / query_repeat;
@@ -226,7 +247,8 @@ MAIN_FUNCTION($0) {{
       args.dst.Write(readout * scale, output_head, token_row, slice);
     }
 "#,
-    );
+        );
+    }
     if trajectory {
         source.push_str(
             r#"
@@ -249,7 +271,7 @@ MAIN_FUNCTION($0) {{
         );
     }
     source.push_str("  }\n");
-    if present && window == 0 {
+    if present && window == 0 && !write_each_step {
         source.push_str(
             r#"
   for (int key_dim = 0; key_dim < key_width; ++key_dim) {
