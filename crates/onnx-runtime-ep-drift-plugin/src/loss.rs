@@ -287,7 +287,7 @@ fn compile(
     reduction: Reduction,
     flags: u32,
 ) -> Result<crate::drift::HostExecutable> {
-    use mldrift_sys::v4 as ffi;
+    use mldrift_sys::v5 as ffi;
 
     let weighted = flags & 1 != 0;
     let softmax = flags & 2 != 0;

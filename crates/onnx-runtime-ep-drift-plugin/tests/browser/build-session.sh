@@ -34,7 +34,7 @@ import {readFileSync} from 'node:fs';
 const module = new WebAssembly.Module(readFileSync(process.argv[2]));
 const exports = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
 const driftExports = [...exports].filter(symbol => symbol.startsWith('nxrt_drift_'));
-if (driftExports.length !== 1 || driftExports[0] !== 'nxrt_drift_api_v4') {
+if (driftExports.length !== 1 || driftExports[0] !== 'nxrt_drift_api_v5') {
   throw new Error(`Unexpected Drift Wasm backend exports: ${driftExports.join(', ')}`);
 }
 JS

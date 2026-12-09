@@ -197,7 +197,7 @@ pub type NxrtDriftRunHostFilled = ::std::option::Option<
 >;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct NxrtDriftApiV4 {
+pub struct NxrtDriftApiV5 {
     pub backend_name:
         ::std::option::Option<unsafe extern "C" fn() -> *const ::std::os::raw::c_char>,
     pub open_device: ::std::option::Option<
@@ -336,7 +336,6 @@ pub struct NxrtDriftApiV4 {
             before: *const i32,
             after: *const i32,
             reflect: u32,
-            fill_bits: u32,
             out: *mut NxrtDriftValue,
             arg3: NxrtDriftError,
         ) -> NxrtDriftStatus,
@@ -464,5 +463,5 @@ pub struct NxrtDriftApiV4 {
     >,
 }
 unsafe extern "C" {
-    pub fn nxrt_drift_api_v4() -> *const NxrtDriftApiV4;
+    pub fn nxrt_drift_api_v5() -> *const NxrtDriftApiV5;
 }

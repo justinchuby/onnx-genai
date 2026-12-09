@@ -133,7 +133,7 @@ jobs:
         run: |
           nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
           nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
-          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt)" = _nxrt_drift_api_v4
+          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt)" = _nxrt_drift_api_v5
           grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
           grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
@@ -146,8 +146,8 @@ jobs:
           $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_drift_opencl.dll'
           $backendExports = @($symbols -match 'Name: nxrt_drift_')
           if ($LASTEXITCODE -ne 0 -or $backendExports.Count -ne 1 -or
-              !($backendExports -match 'Name: nxrt_drift_api_v4$')) {
-            throw 'The Drift OpenCL DLL must expose only nxrt_drift_api_v4 as its Drift ABI.'
+              !($backendExports -match 'Name: nxrt_drift_api_v5$')) {
+            throw 'The Drift OpenCL DLL must expose only nxrt_drift_api_v5 as its Drift ABI.'
           }
           $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
           if ($LASTEXITCODE -ne 0) {
@@ -337,7 +337,7 @@ jobs:
           }
           const backend = wasmExports('nxrt_drift_browser_backend.wasm');
           const driftExports = [...backend].filter(symbol => symbol.startsWith('nxrt_drift_'));
-          if (driftExports.length !== 1 || driftExports[0] !== 'nxrt_drift_api_v4') {
+          if (driftExports.length !== 1 || driftExports[0] !== 'nxrt_drift_api_v5') {
             throw Error(`Unexpected Drift Wasm backend exports: ${driftExports.join(', ')}`);
           }
           JS

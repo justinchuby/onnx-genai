@@ -126,7 +126,7 @@ NxrtDriftStatus Slice(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
                       const int32_t *, const int32_t *, NxrtDriftValue *,
                       NxrtDriftError);
 NxrtDriftStatus Pad(NxrtDriftBuilder *, NxrtDriftValue, const int32_t *,
-                    const int32_t *, uint32_t, uint32_t, NxrtDriftValue *, NxrtDriftError);
+                    const int32_t *, uint32_t, NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Unary(NxrtDriftBuilder *, NxrtDriftUnary, NxrtDriftValue,
                       NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Binary(NxrtDriftBuilder *, NxrtDriftBinary, NxrtDriftValue,

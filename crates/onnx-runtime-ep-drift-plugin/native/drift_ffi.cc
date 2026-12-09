@@ -1,8 +1,8 @@
 #include "drift_ffi_internal.h"
 
-extern "C" const NxrtDriftApiV4 *nxrt_drift_api_v4() {
+extern "C" const NxrtDriftApiV5 *nxrt_drift_api_v5() {
   using namespace nxrt_drift_ffi;
-  static constexpr NxrtDriftApiV4 api{
+  static constexpr NxrtDriftApiV5 api{
       .backend_name = BackendName,
       .open_device = OpenDevice,
       .release_device = ReleaseDevice,

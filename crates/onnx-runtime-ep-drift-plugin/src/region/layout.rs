@@ -4,7 +4,12 @@ use onnx_runtime_ep_api::{EpError, Result};
 
 type Shape = [i32; 4];
 
-pub(super) const SWAP_WIDTH_CHANNELS: Shape = [0, 1, 3, 2];
+pub(crate) const SWAP_WIDTH_CHANNELS: [u32; 4] = [0, 1, 3, 2];
+
+pub(crate) fn needs_spatial_slice(channel_step: i32, channels: i32) -> bool {
+    // Reversed partial channel vectors can read padding lanes before index zero.
+    channel_step < 0 && channels > 1 && channels % 4 != 0
+}
 
 pub(super) struct Slice {
     pub(super) starts: Shape,
@@ -51,7 +56,7 @@ impl Slice {
         }
         // Reverse channel slices with a partial vector would let padding lanes
         // read before zero. Run the slice on a spatial axis in that case.
-        slice.swap = slice.steps[3] < 0 && output[3] % 4 != 0;
+        slice.swap = needs_spatial_slice(slice.steps[3], output[3]);
         if slice.swap {
             for dims in [
                 &mut slice.starts,

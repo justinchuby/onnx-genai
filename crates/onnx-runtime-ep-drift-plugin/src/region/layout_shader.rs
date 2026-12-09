@@ -125,3 +125,38 @@ MAIN_FUNCTION($0) {{
 "#
     )
 }
+
+/// Keep nonzero constant fills bit-exact across backends that format Pad scalars.
+pub(crate) fn constant_pad(before: [i32; 4], bits: u32) -> String {
+    let [pad_b, pad_h, pad_w, pad_c] = before;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      s >= args.output.Slices()) return;
+  int src_b = b - {pad_b};
+  int src_y = y - {pad_h};
+  int src_x = x - {pad_w};
+  float4 result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{bits:08x}u));
+  if (src_b >= 0 && src_b < args.src.Batch() &&
+      src_y >= 0 && src_y < args.src.Height() &&
+      src_x >= 0 && src_x < args.src.Width()) {{
+    for (int lane = 0; lane < 4; ++lane) {{
+      int channel = s * 4 + lane;
+      int src_c = channel - {pad_c};
+      if (channel < args.output.Channels() && src_c >= 0 && src_c < args.src.Channels()) {{
+        float4 source = args.src.Read(src_x, src_y, src_c / 4, src_b);
+        result[lane] = source[src_c % 4];
+      }}
+    }}
+  }}
+  args.output.Write(result, x, y, s, b);
+}}
+"#
+    )
+}
