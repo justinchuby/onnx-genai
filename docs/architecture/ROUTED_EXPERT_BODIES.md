@@ -42,12 +42,15 @@ qualifies immutable encoded initializers with the existing coarse resource
 scopes. Its runtime bank-wrap reduction does not establish physical residency,
 whole-layer capacity or elimination of internal host reads.
 
-A [shared TopK reflection proof](../validation/topk-reflection-capture-20261208/README.md)
-now qualifies both packed projections inside internal captures in a local MLX
-candidate. Its score shape and immutable reflection constant must establish the
-live expert range within the actual compiled scope. The consumer patch is
-archived pending upstream repository recovery; existing released plugin binaries
-do not acquire this behavior from the shared IR update alone.
+The [shared TopK reflection proof](../validation/topk-reflection-capture-20261208/README.md)
+and its consumer are integrated in [MLX EP #188](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/188).
+The live score shape and immutable reflection constant establish the expert
+range in the owning EP compile scope. On M1 Max, the integrated plugin captures
+both packed projections with fixed and mutable banks; 316 plugin tests and
+strict Clippy pass. Existing released plugin binaries require rebuilding or a
+new plugin release to acquire this behavior. This does not establish whole-layer
+capture, physical residency or speedup. The plugin currently pins the public IR
+Git revision; Rust crate publication needs the corresponding registry release.
 
 ## Configuration
 

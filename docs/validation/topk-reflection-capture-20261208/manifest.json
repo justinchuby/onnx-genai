@@ -3,7 +3,7 @@
   "base_commit": "6fce8074ead2383e0a8d3b374cc283103f836d15",
   "mlx_snapshot_base": "268df04cb09084aa458b0a8bb177e9485302f458",
   "mlx_snapshot_state": "dirty retained snapshot, preserved in full source archive; not asserted to reproduce the previous published plugin",
-  "mlx_upstream_status": "repository unresolved via authenticated GitHub API; consumer not merged upstream",
+  "mlx_upstream_status": "consumer integrated in MLX #188; initial unresolved lookup used an account without repository access",
   "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "host": "Apple M1 Max; macOS 27.0.1 (26A434)",
   "lock_inode": 366497966,
@@ -41,5 +41,11 @@
     "onnxruntime_c_api.h": "43d584f596ef66820421317df32a79a95fc1d39ee46cb3971a870c08d8ba4baa",
     "onnxruntime_ep_c_api.h": "b64036772115dbc6f06a900487ce22d34e862100db03e2ad62210758e27a19b2",
     "onnxruntime_error_code.h": "5ce3b054e798eced8d14f5b86e98692fd33470463f96194ce0700a2d53dd8721"
+  },
+  "upstream_integration": {
+    "pull_request": "https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/188",
+    "merge_commit": "7494ea70089216ac56c60346ba4526b3752f1fc9",
+    "validated_plugin_sha256": "78dfc61c257627f316d155546581b5b80d89d4da58536a4c3a765eca2760d19b",
+    "registry_publication": "requires publishing the shared IR API and selecting that registry version"
   }
 }
