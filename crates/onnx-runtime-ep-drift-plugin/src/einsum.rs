@@ -1,8 +1,8 @@
 //! ONNX Einsum addressing is derived from the shared IR plan.
 
 use std::{
-    ffi::{c_char, c_void},
-    ptr::{NonNull, null},
+    ffi::{CStr, CString, c_void},
+    ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
@@ -12,43 +12,13 @@ use onnx_runtime_ir::{
     EinsumPlanningClassification, Node, Shape,
 };
 
-use super::{Backend, DeviceGraph, as_static_shape, diagnostic};
+use super::{
+    Backend, DeviceGraph, as_static_shape, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, word_grid},
+};
 
 const LIMIT: usize = (i32::MAX - 3) as usize;
-
-#[repr(C)]
-pub(super) struct Map {
-    dimensions: *const i32,
-    strides: *const i32,
-    rank: usize,
-}
-
-#[repr(C)]
-struct Gemm {
-    batch: i32,
-    rows: i32,
-    inner: i32,
-    columns: i32,
-    left: Map,
-    right: Map,
-    output: Map,
-}
-
-#[repr(C)]
-pub(super) struct Descriptor {
-    elements: *const i32,
-    operand_count: usize,
-    dimensions: *const i32,
-    rank: usize,
-    output_rank: usize,
-    strides: *const i32,
-    output_elements: i32,
-    reduction_elements: i32,
-    gemm: *const Gemm,
-}
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const Descriptor, *mut c_char, usize) -> *mut c_void;
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift Einsum: {reason}"))
@@ -121,11 +91,20 @@ pub(super) struct Mapping {
 impl Mapping {
     pub(super) fn remap(
         &self,
-        builder: &mut super::region::builder::Builder<'_>,
-        input: super::region::builder::Value,
+        builder: &mut Builder<'_>,
+        input: Value,
         target: [i32; 4],
-    ) -> Result<super::region::builder::Value> {
-        use super::{packed_codecs::flat_program, region::builder::word_grid};
+    ) -> Result<Value> {
+        self.remap_typed(builder, input, target, false)
+    }
+
+    fn remap_typed(
+        &self,
+        builder: &mut Builder<'_>,
+        input: Value,
+        target: [i32; 4],
+        words: bool,
+    ) -> Result<Value> {
         use std::fmt::Write;
 
         let count = target.iter().product::<i32>();
@@ -136,14 +115,14 @@ impl Mapping {
             identity &= extent == 1 || stride == dense_stride;
             dense_stride *= extent;
         }
-        if identity {
+        if identity && !words {
             return builder.reshape(input, target);
         }
         let grid = word_grid(count as usize);
         let mut code = flat_program(
             grid,
             &[r#"
-  float4 values = ucl::Init<float4>(0.0f);
+  VECTOR values = ucl::Init<VECTOR>(0);
   for (int lane = 0; lane < 4; ++lane) {
     int index = 4 * slice + lane;
     if (index >= args.output.Channels()) continue;
@@ -164,17 +143,24 @@ impl Mapping {
 }
 "#,
         );
-        let flat =
-            builder.named_shader_grid([(c"input", input)], [1, 1, 1, count], Some(grid), &code)?;
+        let shape = [1, 1, 1, count];
+        let operands = [(c"input", input)];
+        let flat = if words {
+            builder.named_word_shader(
+                operands,
+                shape,
+                Some(grid),
+                &code.replace("VECTOR", "int4"),
+            )?
+        } else {
+            builder.named_shader_grid(
+                operands,
+                shape,
+                Some(grid),
+                &code.replace("VECTOR", "float4"),
+            )?
+        };
         builder.reshape(flat, target)
-    }
-
-    pub(super) fn descriptor(&self) -> Map {
-        Map {
-            dimensions: self.dimensions.as_ptr(),
-            strides: self.strides.as_ptr(),
-            rank: self.dimensions.len(),
-        }
     }
 }
 
@@ -186,17 +172,17 @@ struct MatMul {
 }
 
 impl MatMul {
-    fn descriptor(&self) -> Gemm {
+    fn compile(&self, builder: &mut Builder<'_>, inputs: &[Value], output: i32) -> Result<Value> {
         let [batch, rows, inner, columns] = self.geometry;
-        Gemm {
-            batch,
-            rows,
-            inner,
-            columns,
-            left: self.left.descriptor(),
-            right: self.right.descriptor(),
-            output: self.output.descriptor(),
-        }
+        let left = self
+            .left
+            .remap(builder, inputs[0], [1, batch, rows, inner])?;
+        let right = self
+            .right
+            .remap(builder, inputs[1], [1, batch, inner, columns])?;
+        let product = builder.batched_matmul(left, right, [1, batch, rows, columns])?;
+        let product = builder.reshape(product, [1, 1, 1, output])?;
+        self.output.remap(builder, product, [1, 1, 1, output])
     }
 }
 
@@ -477,25 +463,9 @@ impl Kernel for EinsumKernel {
         let graph = match specialization.graph.as_ref() {
             Some(graph) => graph,
             None => {
-                let gemm = geometry.gemm.as_ref().map(MatMul::descriptor);
-                let descriptor = Descriptor {
-                    elements: geometry.elements.as_ptr(),
-                    operand_count: geometry.elements.len(),
-                    dimensions: geometry.dimensions.as_ptr(),
-                    rank: geometry.dimensions.len(),
-                    output_rank: geometry.output_shape.len(),
-                    strides: geometry.strides.as_ptr(),
-                    output_elements: geometry.output_elements,
-                    reduction_elements: geometry.reduction_elements,
-                    gemm: gemm.as_ref().map_or(null(), std::ptr::from_ref),
-                };
-                // SAFETY: the descriptor and its checked arrays stay live through compilation.
-                let handle = unsafe {
-                    (self.backend.compile_einsum)(&descriptor, error.as_mut_ptr(), error.len())
-                };
+                let handle = geometry.compile(&self.backend.builder_api)?;
                 specialization.graph.insert(DeviceGraph {
-                    handle: NonNull::new(handle)
-                        .ok_or_else(|| diagnostic("compile Einsum", &error))?,
+                    handle,
                     backend: Arc::clone(&self.backend),
                 })
             }
@@ -514,5 +484,152 @@ impl Kernel for EinsumKernel {
             return Err(diagnostic("execute Einsum", &error));
         }
         Ok(())
+    }
+}
+
+impl Geometry {
+    fn compile(&self, api: &Api) -> Result<NonNull<c_void>> {
+        let mut builder = Builder::new(api)?;
+        let shape = [1, 1, 1, self.output_elements];
+        let output = if self.reduction_elements == 0 {
+            let dummy = builder.word_input([1, 1, 1, 1])?;
+            let grid = word_grid(self.output_elements as usize);
+            let source = flat_program(
+                grid,
+                &[r#"
+  args.output.Write(args.dummy.Read(0, 0, 0), 0, 0, slice);
+}
+"#],
+            );
+            builder.named_word_shader([(c"dummy", dummy)], shape, Some(grid), &source)?
+        } else if self.gemm.is_none() && self.elements.len() == 1 && self.reduction_elements == 1 {
+            let input = builder.word_input([1, 1, 1, self.elements[0]])?;
+            let rank = self.output_shape.len();
+            let map = Mapping {
+                dimensions: self.dimensions[..rank].to_vec(),
+                strides: self.strides[..rank].to_vec(),
+            };
+            map.remap_typed(&mut builder, input, shape, true)?
+        } else {
+            let inputs = self
+                .elements
+                .iter()
+                .map(|&elements| builder.float_input([1, 1, 1, elements]))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(gemm) = &self.gemm {
+                gemm.compile(&mut builder, &inputs, self.output_elements)?
+            } else {
+                self.contraction(&mut builder, inputs, shape)?
+            }
+        };
+        builder.finish(&[output])
+    }
+
+    fn contraction(
+        &self,
+        builder: &mut Builder<'_>,
+        mut inputs: Vec<Value>,
+        shape: [i32; 4],
+    ) -> Result<Value> {
+        use std::fmt::Write;
+        let packed = inputs.len() > 2;
+        if packed {
+            // A balanced concatenation bounds the number of shader arguments
+            // without copying the complete prefix for each operand.
+            while inputs.len() > 1 {
+                let mut next = Vec::with_capacity(inputs.len().div_ceil(2));
+                for pair in inputs.chunks(2) {
+                    let value = if let [left, right] = pair {
+                        let elements = left.shape()[3]
+                            .checked_add(right.shape()[3])
+                            .filter(|&count| count as usize <= LIMIT)
+                            .ok_or_else(|| failure("packed operands exceed GPU index limits"))?;
+                        builder.concat(pair, [1, 1, 1, elements], 3)?
+                    } else {
+                        pair[0]
+                    };
+                    next.push(value);
+                }
+                inputs = next;
+            }
+        }
+        let grid = word_grid(self.output_elements as usize);
+        let mut source = flat_program(
+            grid,
+            &[r#"
+  float4 values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int dst_index = 4 * slice + lane;
+    if (dst_index >= args.output.Channels()) continue;
+"#],
+        );
+        let rank = self.dimensions.len();
+        let output_rank = self.output_shape.len();
+        self.coordinates(&mut source, "dst_index", 0, output_rank);
+        writeln!(
+            source,
+            "    float sum = 0.0f;\n    for (int term = 0; term < {}; ++term) {{",
+            self.reduction_elements
+        )
+        .unwrap();
+        self.coordinates(&mut source, "term", output_rank, rank);
+
+        let mut offset = 0;
+        let mut reads = Vec::with_capacity(self.elements.len());
+        for (index, &elements) in self.elements.iter().enumerate() {
+            let mut address = offset.to_string();
+            for (axis, &stride) in self.strides[index * rank..][..rank].iter().enumerate() {
+                if stride != 0 {
+                    write!(address, " + coordinate{axis} * {stride}").unwrap();
+                }
+            }
+            writeln!(source, "      int index{index} = {address};").unwrap();
+            let port = if packed { 0 } else { index };
+            reads.push(format!(
+                "args.src{port}.Read(0, 0, index{index} / 4)[index{index} % 4]"
+            ));
+            if packed {
+                offset += elements;
+            }
+        }
+        let assign = if self.reduction_elements == 1 {
+            "="
+        } else {
+            "+="
+        };
+        writeln!(source, "      sum {assign} {};", reads.join(" * ")).unwrap();
+        source.push_str(
+            r#"
+    }
+    values[lane] = sum;
+  }
+  args.output.Write(values, 0, 0, slice);
+}
+"#,
+        );
+        let names: Vec<_> = (0..inputs.len())
+            .map(|index| CString::new(format!("src{index}")).expect("numeric shader identifier"))
+            .collect();
+        let operands: Vec<(&CStr, Value)> = names
+            .iter()
+            .map(|name| name.as_c_str())
+            .zip(inputs)
+            .collect();
+        builder.named_shader_grid(&operands, shape, Some(grid), &source)
+    }
+
+    fn coordinates(&self, source: &mut String, index: &str, start: usize, end: usize) {
+        use std::fmt::Write;
+        if start == end {
+            return;
+        }
+        writeln!(source, "    int remaining = {index};").unwrap();
+        for axis in (start..end).rev() {
+            let extent = self.dimensions[axis];
+            writeln!(source, "    int coordinate{axis} = remaining % {extent};").unwrap();
+            if axis != start {
+                writeln!(source, "    remaining /= {extent};").unwrap();
+            }
+        }
     }
 }
