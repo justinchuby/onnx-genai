@@ -440,7 +440,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift Metal plugin and backend"]
-fn packed_q8_projection() -> anyhow::Result<()> {
+fn packed_matrix_projection() -> anyhow::Result<()> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
@@ -461,80 +461,135 @@ fn packed_q8_projection() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
-    let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
-    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
-    let (k, n) = (352, 5);
-    let mut bytes = Vec::new();
-    for block in 0..n * k / 32 {
-        bytes.extend_from_slice(
-            &half::f16::from_f32((block + 1) as f32 / 128.0)
-                .to_bits()
-                .to_le_bytes(),
-        );
-        bytes.extend((0..32).map(|position| (block * 13 + position * 7) as u8));
-    }
-    let input = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(k)]);
-    let weights = graph.create_named_value("weights", DataType::Uint8, static_shape([bytes.len()]));
-    let decoded = graph.create_value(DataType::Float32, static_shape([n, k]));
-    let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
-    let output = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(n)]);
-    graph.add_input(input);
-    graph.add_input(weights);
-    graph.add_output(output);
-    let mut decode = Node::new(
-        NodeId(0),
-        "DequantizePacked",
-        vec![Some(weights)],
-        vec![decoded],
-    );
-    decode
-        .attributes
-        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-    decode
-        .attributes
-        .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
-    graph.insert_node(decode);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Transpose",
-        vec![Some(decoded)],
-        vec![rhs],
-    ));
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "MatMul",
-        vec![Some(input), Some(rhs)],
-        vec![output],
-    ));
-    let mut reference = InferenceSession::builder()
-        .model_graph(graph.clone(), Arc::new(Default::default()))
-        .execution_provider(cpu)
-        .build()?;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(Default::default()))
-        .execution_provider(provider)
-        .build()?;
-    let weights = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
-    for rows in [1, 19, 2] {
-        let values = (0..rows * k)
-            .map(|index| (index % 23) as f32 / 16.0 - 0.5)
-            .collect::<Vec<_>>();
-        let x = Tensor::from_f32(&[rows, k], &values)?;
-        let bindings = [("x", &x), ("weights", &weights)];
-        let expected = reference.run(&bindings)?[0].to_vec_f32();
-        let before = unsafe { runs() };
-        let actual = session.run(&bindings)?[0].to_vec_f32();
-        anyhow::ensure!(
-            unsafe { runs() } == before + 1,
-            "packed rewrite did not execute"
-        );
-        assert_eq!(actual.len(), rows * n);
-        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-            anyhow::ensure!(
-                (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                "Q8_0 rows={rows} output[{index}], expected {expected}, got {actual}"
+    for dtype in [DataType::Uint8, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let (k, n) = if dtype == DataType::Uint8 {
+            (352, 5)
+        } else {
+            (9, 5)
+        };
+        let mut bytes = Vec::new();
+        if dtype == DataType::Uint8 {
+            for block in 0..n * k / 32 {
+                bytes.extend_from_slice(
+                    &half::f16::from_f32((block + 1) as f32 / 128.0)
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+                bytes.extend((0..32).map(|position| (block * 13 + position * 7) as u8));
+            }
+        } else {
+            for index in 0..n * k {
+                let value = (index as f32 - 20.0) / 32.0;
+                let bits = if dtype == DataType::Float16 {
+                    if index == 0 {
+                        0x8001
+                    } else {
+                        half::f16::from_f32(value).to_bits()
+                    }
+                } else {
+                    half::bf16::from_f32(value).to_bits()
+                };
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let weight_shape = if dtype == DataType::Uint8 {
+            vec![bytes.len()]
+        } else {
+            vec![n, k]
+        };
+        let input = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(k)]);
+        let weights =
+            graph.create_named_value("weights", dtype, static_shape(weight_shape.iter().copied()));
+        let decoded = graph.create_value(DataType::Float32, static_shape([n, k]));
+        let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
+        let output = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(n)]);
+        graph.add_input(input);
+        graph.add_input(weights);
+        graph.add_output(output);
+        let op = if dtype == DataType::Uint8 {
+            "DequantizePacked"
+        } else {
+            "Cast"
+        };
+        let mut decode = Node::new(NodeId(0), op, vec![Some(weights)], vec![decoded]);
+        if dtype == DataType::Uint8 {
+            decode
+                .attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            decode
+                .attributes
+                .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+        } else {
+            decode
+                .attributes
+                .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        }
+        graph.insert_node(decode);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![rhs],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(input), Some(rhs)],
+            vec![output],
+        ));
+        if dtype != DataType::Uint8 {
+            let matmul = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == "MatMul")
+                .unwrap();
+            assert!(
+                onnx_runtime_ir::packed_matmul::recognize_half(&graph, matmul, &Default::default())
+                    .is_ok()
             );
+            let mut escaping = graph.clone();
+            escaping.add_output(decoded);
+            assert!(
+                onnx_runtime_ir::packed_matmul::recognize_half(
+                    &escaping,
+                    matmul,
+                    &Default::default()
+                )
+                .is_err()
+            );
+        }
+        let mut reference = InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .execution_provider(cpu.clone())
+            .build()?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
+        for rows in [1, 19, 2] {
+            let values = (0..rows * k)
+                .map(|index| (index % 23) as f32 / 16.0 - 0.5)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_f32(&[rows, k], &values)?;
+            let bindings = [("x", &x), ("weights", &weights)];
+            let expected = reference.run(&bindings)?[0].to_vec_f32();
+            let before = unsafe { runs() };
+            let actual = session.run(&bindings)?[0].to_vec_f32();
+            anyhow::ensure!(
+                unsafe { runs() } == before + 1,
+                "packed rewrite did not execute"
+            );
+            assert_eq!(actual.len(), rows * n);
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                anyhow::ensure!(
+                    (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
+                    "{dtype:?} rows={rows} output[{index}], expected {expected}, got {actual}"
+                );
+            }
         }
     }
     Ok(())

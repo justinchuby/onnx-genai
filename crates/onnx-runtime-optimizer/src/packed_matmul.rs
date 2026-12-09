@@ -1,4 +1,4 @@
-//! Provider-selected dense projections over packed GGUF weights.
+//! Provider-selected dense projections over packed and half-precision weights.
 
 use onnx_runtime_ir::{
     Graph, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format, packed_matmul,
@@ -35,34 +35,37 @@ impl OptimizationPass for PackedMatMulFusion {
             })
             .collect();
         for id in anchors {
-            let Ok(pattern) = packed_matmul::PackedMatMul::recognize_dynamic(
-                graph,
-                graph.node(id),
-                &captured,
-                |name| Format::parse(name).map(Format::block),
-            ) else {
+            let source = graph.node(id);
+            let (removed, replacement) = if let Ok(pattern) =
+                packed_matmul::PackedMatMul::recognize_dynamic(graph, source, &captured, |name| {
+                    Format::parse(name).map(Format::block)
+                }) {
+                let decode =
+                    graph.node(*pattern.removed.last().expect("recognizer includes decode"));
+                let mut replacement = source.clone();
+                replacement.domain = RUNTIME_DOMAIN.into();
+                replacement.op_type = packed_matmul::OP.into();
+                replacement.version = Some(1);
+                replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
+                replacement.attributes = decode.attributes.clone();
+                (pattern.removed, replacement)
+            } else if let Ok(half) = packed_matmul::recognize_half(graph, source, &captured) {
+                half
+            } else {
                 continue;
             };
-            if graph.node(id).has_runtime_artifact()
-                || pattern
-                    .removed
+            if source.has_runtime_artifact()
+                || removed
                     .iter()
                     .any(|&node| graph.node(node).has_runtime_artifact())
             {
                 continue;
             }
-            let decode = graph.node(*pattern.removed.last().expect("recognizer includes decode"));
-            let mut replacement = graph.node(id).clone();
-            replacement.domain = RUNTIME_DOMAIN.into();
-            replacement.op_type = packed_matmul::OP.into();
-            replacement.version = Some(1);
-            replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
-            replacement.attributes = decode.attributes.clone();
             if !(self.accepts)(&replacement) {
                 continue;
             }
             graph.replace_node(id, replacement);
-            graph.remove_nodes(&pattern.removed);
+            graph.remove_nodes(&removed);
             graph
                 .opset_imports
                 .entry(RUNTIME_DOMAIN.into())

@@ -1,10 +1,11 @@
-//! A row-major packed RHS can be consumed without the decoded transpose.
+//! Recognize low-precision row-major weights feeding a transposed MatMul.
 
 use std::collections::HashSet;
 
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_shape};
 
 pub const OP: &str = "PackedMatMul";
+pub const HALF_OP: &str = "TransposedHalfMatMul";
 
 pub struct PackedMatMul {
     pub activation: ValueId,
@@ -58,29 +59,8 @@ impl PackedMatMul {
         {
             return Err("expected standard MatMul without attributes");
         }
-        let private = |value: ValueId, consumer: NodeId, input| {
-            let value_info = graph.value(value);
-            if value_info.is_graph_output
-                || captured.contains(&value)
-                || graph.uses(value) != [(consumer, input)]
-            {
-                return Err("decoded weight escapes the MatMul chain");
-            }
-            if !graph.value_type_is_known(value) || value_info.dtype != DataType::Float32 {
-                return Err("GGUF MatMul requires a Float32 weight path");
-            }
-            let producer = value_info
-                .producer
-                .map(|id| graph.node(id))
-                .ok_or("missing producer")?;
-            if !producer.is_default_domain()
-                || !producer.overload.is_empty()
-                || producer.outputs.as_slice() != [Some(value)]
-            {
-                return Err("expected a standard single-output producer");
-            }
-            Ok(producer)
-        };
+        let private =
+            |value, consumer, input| private_fp32_producer(graph, value, consumer, input, captured);
         let strip_cast = |producer: &Node, removed: &mut Vec<NodeId>| {
             if producer.op_type != "Cast" {
                 return Ok(producer.id);
@@ -181,4 +161,134 @@ impl PackedMatMul {
             packed_shape: [n, k / width, bytes],
         })
     }
+}
+
+fn private_fp32_producer<'a>(
+    graph: &'a Graph,
+    value: ValueId,
+    consumer: NodeId,
+    input: u32,
+    captured: &HashSet<ValueId>,
+) -> Result<&'a Node, &'static str> {
+    let value_info = graph.value(value);
+    if value_info.is_graph_output
+        || captured.contains(&value)
+        || graph.uses(value) != [(consumer, input)]
+    {
+        return Err("decoded weight escapes the MatMul chain");
+    }
+    if !graph.value_type_is_known(value) || value_info.dtype != DataType::Float32 {
+        return Err("fused MatMul requires a Float32 intermediate weight path");
+    }
+    let producer = value_info
+        .producer
+        .map(|id| graph.node(id))
+        .ok_or("missing producer")?;
+    if !producer.is_default_domain()
+        || !producer.overload.is_empty()
+        || producer.outputs.as_slice() != [Some(value)]
+    {
+        return Err("expected a standard single-output producer");
+    }
+    Ok(producer)
+}
+
+/// Recognize a private matrix transpose over a Float16 or BFloat16 widening cast.
+pub fn recognize_half(
+    graph: &Graph,
+    matmul: &Node,
+    captured: &HashSet<ValueId>,
+) -> Result<(Vec<NodeId>, Node), &'static str> {
+    let [Some(activation), Some(rhs)] = matmul.inputs.as_slice() else {
+        return Err("MatMul requires two inputs");
+    };
+    let [Some(output)] = matmul.outputs.as_slice() else {
+        return Err("MatMul requires one output");
+    };
+    if !matmul.is_default_domain()
+        || matmul.op_type != "MatMul"
+        || !matmul.overload.is_empty()
+        || !matmul.attributes.is_empty()
+    {
+        return Err("expected standard MatMul");
+    }
+    let transpose = private_fp32_producer(graph, *rhs, matmul.id, 1, captured)?;
+    if transpose.op_type != "Transpose"
+        || !transpose
+            .attributes
+            .iter()
+            .all(|(key, attr)| key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0]))
+    {
+        return Err("expected a matrix transpose");
+    }
+    let [Some(cast_output)] = transpose.inputs.as_slice() else {
+        return Err("Transpose requires one input");
+    };
+    let cast = private_fp32_producer(graph, *cast_output, transpose.id, 0, captured)?;
+    if cast.op_type != "Cast"
+        || cast.attributes.len() != 1
+        || cast.attr("to").and_then(Attribute::as_int) != Some(1)
+    {
+        return Err("expected a widening FP32 cast");
+    }
+    let [Some(weights)] = cast.inputs.as_slice() else {
+        return Err("Cast requires one input");
+    };
+    let weights_value = graph.value(*weights);
+    let Some([Dim::Static(n), Dim::Static(k)]) = weights_value.tensor_shape().map(Vec::as_slice)
+    else {
+        return Err("expected static [N,K] half weights");
+    };
+    let dtype = weights_value.tensor_dtype().ok_or("unknown weight dtype")?;
+    if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        || *n == 0
+        || *k == 0
+        || as_static_shape(&graph.value(*cast_output).shape).as_deref() != Some(&[*n, *k])
+        || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&[*k, *n])
+        || graph.value(*activation).tensor_dtype() != Some(DataType::Float32)
+        || graph.value(*output).tensor_dtype() != Some(DataType::Float32)
+        || graph
+            .value(*activation)
+            .tensor_shape()
+            .and_then(|s| s.last())
+            != Some(&Dim::Static(*k))
+    {
+        return Err("incompatible shape or dtype for transposed half projection");
+    }
+    let mut replacement = matmul.clone();
+    replacement.domain = crate::RUNTIME_DOMAIN.into();
+    replacement.op_type = HALF_OP.into();
+    replacement.version = Some(1);
+    replacement.inputs = vec![Some(*activation), Some(*weights)];
+    replacement.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![
+            i64::try_from(*n).map_err(|_| "invalid N")?,
+            i64::try_from(*k).map_err(|_| "invalid K")?,
+        ]),
+    );
+    replacement
+        .attributes
+        .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+    Ok((vec![transpose.id, cast.id], replacement))
+}
+
+/// The private half projection carries its original [N,K] geometry and dtype.
+pub fn half_metadata(node: &Node) -> Result<([usize; 2], DataType), &'static str> {
+    let Some([n, k]) = node.attr("shape").and_then(Attribute::as_ints) else {
+        return Err("expected half projection shape [N,K]");
+    };
+    let shape = [
+        usize::try_from(*n).map_err(|_| "invalid N")?,
+        usize::try_from(*k).map_err(|_| "invalid K")?,
+    ];
+    let dtype = match node.attr("weight_dtype").and_then(Attribute::as_int) {
+        Some(value) if value == DataType::Float16 as i64 => DataType::Float16,
+        Some(value) if value == DataType::BFloat16 as i64 => DataType::BFloat16,
+        _ => return Err("expected FLOAT16 or BFLOAT16 weights"),
+    };
+    if shape.contains(&0) {
+        return Err("half projection shape must be nonempty");
+    }
+    Ok((shape, dtype))
 }

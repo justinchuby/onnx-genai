@@ -1,4 +1,4 @@
-//! Dense Q8_0 projections with bounded GPU tile imports and FP32 accumulation.
+//! Dense Q8_0 and half-weight projections with bounded GPU tile imports.
 
 use std::sync::{
     Arc, Mutex,
@@ -9,7 +9,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
     dequantize_packed::{Format, Metadata},
-    packed_matmul::OP,
+    packed_matmul::{HALF_OP, OP, half_metadata},
 };
 
 use super::{
@@ -25,7 +25,7 @@ const MAX_PARTIALS: usize = 32;
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
 
-/// Number of completed Q8_0 packed projections.
+/// Number of completed packed or half-weight projections.
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_drift_packed_matmul_runs() -> usize {
     EXECUTIONS.load(Ordering::Relaxed)
@@ -36,48 +36,84 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain == RUNTIME_DOMAIN && node.op_type == OP && node.version == Some(1)
+    node.domain == RUNTIME_DOMAIN
+        && matches!(node.op_type.as_str(), OP | HALF_OP)
+        && node.version == Some(1)
 }
 
-fn metadata(node: &Node) -> Result<Metadata> {
-    let metadata = Metadata::from_node(node).map_err(invalid)?;
-    let [n, k] = *metadata.shape() else {
-        return Err(invalid("packed weights require shape [N,K]"));
-    };
-    let (block, bytes) = Format::Q8_0.block();
-    if !cfg!(target_endian = "little")
-        || metadata.format() != Format::Q8_0
-        || metadata.dtype() != DataType::Float32
-        || n == 0
-        || k == 0
-        || !k.is_multiple_of(block)
-        || (k / block)
-            .checked_mul(bytes)
-            .is_none_or(|size| size > WEIGHT_TILE_BYTES)
-        || checked_dims(&[k, ROW_TILE]).is_none()
-    {
-        return Err(invalid(
-            "use Q8_0 with FP32 output and nonempty block-aligned rows under the 32 MiB tile limit",
-        ));
+struct Matrix {
+    n: usize,
+    k: usize,
+    row_bytes: usize,
+    weights: DataType,
+}
+
+impl Matrix {
+    fn from_node(node: &Node) -> Result<Self> {
+        let (n, k, row_bytes, weights) = if node.op_type == HALF_OP {
+            let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
+            (n, k, k.checked_mul(2), dtype)
+        } else {
+            let metadata = Metadata::from_node(node).map_err(invalid)?;
+            let [n, k] = *metadata.shape() else {
+                return Err(invalid("packed weights require shape [N,K]"));
+            };
+            let (block, bytes) = Format::Q8_0.block();
+            if metadata.format() != Format::Q8_0
+                || metadata.dtype() != DataType::Float32
+                || !k.is_multiple_of(block)
+            {
+                return Err(invalid(
+                    "expected FP32 Q8_0 projection with block-aligned weights",
+                ));
+            }
+            (n, k, (k / block).checked_mul(bytes), DataType::Uint8)
+        };
+        let row_bytes = row_bytes
+            .filter(|&bytes| bytes != 0 && bytes <= WEIGHT_TILE_BYTES)
+            .ok_or_else(|| invalid("a nonempty weight row must fit the 32 MiB tile limit"))?;
+        if !cfg!(target_endian = "little")
+            || n == 0
+            || k == 0
+            || row_bytes.checked_mul(n).is_none()
+            || checked_dims(&[k, ROW_TILE]).is_none()
+        {
+            return Err(invalid("unsupported matrix dimensions or byte order"));
+        }
+        Ok(Self {
+            n,
+            k,
+            row_bytes,
+            weights,
+        })
     }
-    Ok(metadata)
+
+    fn weight_shape_matches<T>(&self, shape: &[T], extent: impl Fn(&T) -> Option<usize>) -> bool {
+        match (self.weights, shape) {
+            (DataType::Uint8, [bytes]) => extent(bytes) == Some(self.n * self.row_bytes),
+            (DataType::Float16 | DataType::BFloat16, [n, k]) => {
+                extent(n) == Some(self.n) && extent(k) == Some(self.k)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn accepts(node: &Node) -> bool {
-    matches(node) && metadata(node).is_ok()
+    matches(node) && Matrix::from_node(node).is_ok()
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    let metadata = metadata(node)?;
+    let matrix = Matrix::from_node(node)?;
     if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
         || !matches!(node.outputs.as_slice(), [Some(_)])
-        || dtypes != [DataType::Float32, DataType::Uint8]
+        || dtypes != [DataType::Float32, matrix.weights]
         || !matches!(shapes, [activation, weights]
-            if activation.last().and_then(|dim| dim.as_static()) == metadata.shape().last().copied()
-                && matches!(weights.as_slice(), [bytes] if bytes.as_static() == Some(metadata.packed_bytes())))
+            if activation.last().and_then(|dim| dim.as_static()) == Some(matrix.k)
+                && matrix.weight_shape_matches(weights, |dim| dim.as_static()))
     {
         return Err(invalid(
-            "bind FP32 activation [...,K], the packed UINT8 weights, and one FP32 output",
+            "bind FP32 activation [...,K], the declared weight matrix, and one FP32 output",
         ));
     }
     Ok(())
@@ -85,14 +121,14 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     Ok(Box::new(PackedMatMul {
-        metadata: metadata(node)?,
+        matrix: Matrix::from_node(node)?,
         backend,
         compiled: Mutex::new([None, None]),
     }))
 }
 
 struct PackedMatMul {
-    metadata: Metadata,
+    matrix: Matrix,
     backend: Arc<Backend>,
     compiled: Mutex<[Option<CompiledTile>; 2]>,
 }
@@ -107,9 +143,12 @@ impl Kernel for PackedMatMul {
         let ([x, packed], [y]) = (inputs, outputs) else {
             return Err(invalid("expected two inputs and one output"));
         };
-        let [n, k] = *self.metadata.shape() else {
-            unreachable!("validated packed matrix");
-        };
+        let Matrix {
+            n,
+            k,
+            row_bytes,
+            weights,
+        } = self.matrix;
         let Some((&depth, batch)) = x.shape.split_last() else {
             return Err(invalid("activation requires a final K dimension"));
         };
@@ -127,9 +166,12 @@ impl Kernel for PackedMatMul {
                 "require matching dense Host activation, packed weights and output",
             ));
         }
-        self.metadata
-            .validate_input(packed.dtype, packed.shape)
-            .map_err(invalid)?;
+        if packed.dtype != weights || !self.matrix.weight_shape_matches(packed.shape, |&d| Some(d))
+        {
+            return Err(invalid(
+                "weight dtype or extent differs from projection metadata",
+            ));
+        }
         x.validate()?;
         packed.validate()?;
         y.validate()?;
@@ -144,8 +186,7 @@ impl Kernel for PackedMatMul {
         {
             return Err(invalid("tensor exceeds the addressable Host span"));
         }
-        let (block, bytes) = self.metadata.format().block();
-        let row_bytes = k / block * bytes;
+        let (block, bytes) = Format::Q8_0.block();
         let column_tile = WEIGHT_TILE_BYTES / row_bytes;
         let partials = (k / block).div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
         let mut compiled = self
@@ -174,14 +215,27 @@ impl Kernel for PackedMatMul {
                 let graph = match slot.as_ref() {
                     Some(tile) if tile.dimensions == key => &tile.graph,
                     _ => {
-                        let handle = builder::packed_matrix(
-                            &self.backend.builder_api,
-                            [1, 1, row_count as i32, k as i32],
-                            [1, 1, 1, weights.len().div_ceil(4) as i32],
-                            [1, 1, row_count as i32, columns as i32],
-                            partials as i32,
-                            &shader(columns, k / block, bytes, row_bytes, partials),
-                        )?;
+                        let activation = [1, 1, row_count as i32, k as i32];
+                        let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
+                        let output = [1, 1, row_count as i32, columns as i32];
+                        let handle = if self.matrix.weights == DataType::Uint8 {
+                            builder::packed_matrix(
+                                &self.backend.builder_api,
+                                activation,
+                                words,
+                                output,
+                                partials as i32,
+                                &shader(columns, k / block, bytes, row_bytes, partials),
+                            )?
+                        } else {
+                            builder::transposed_half_matrix(
+                                &self.backend.builder_api,
+                                activation,
+                                words,
+                                output,
+                                &half_transpose(self.matrix.weights, k),
+                            )?
+                        };
                         &slot
                             .insert(CompiledTile {
                                 dimensions: key,
@@ -209,7 +263,7 @@ impl Kernel for PackedMatMul {
                     if status == 0 {
                         Ok(())
                     } else {
-                        Err(diagnostic("execute Q8_0 tiled MatMul", &error))
+                        Err(diagnostic("execute packed tiled MatMul", &error))
                     }
                 };
                 if columns == n || row_count == 1 {
@@ -296,6 +350,35 @@ MAIN_FUNCTION($0) {{
     result[lane] = total;
   }}
   args.output.Write(result, row, part, slice);
+}}
+"#
+    )
+}
+
+fn half_transpose(dtype: DataType, k: usize) -> String {
+    let decode = if dtype == DataType::BFloat16 {
+        "float value = ucl::Reinterpret<uint, float>(((word >> shift) & 65535u) << 16u);".to_owned()
+    } else {
+        packed_shader::widen_half("value", "(word >> shift) & 65535u")
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int depth = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (depth >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int column = slice * 4 + lane;
+    if (column >= args.output.Channels()) continue;
+    int index = column * {k} + depth;
+    int i = index / 2;
+    uint word = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, i / 4)[i % 4]);
+    uint shift = ucl::Convert<uint>(16 * (index % 2));
+    {decode}
+    result[lane] = value;
+  }}
+  args.output.Write(result, depth, 0, slice);
 }}
 "#
     )
