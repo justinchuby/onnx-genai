@@ -24,8 +24,8 @@ const RESIDENT_Q8_TILE_BYTES: usize = 512 << 20;
 // Bound retained copies for one tiled projection, including the final tile.
 const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
-const BLOCKS_PER_PARTIAL: usize = 8;
-const MAX_PARTIALS: usize = 32;
+pub(super) const BLOCKS_PER_PARTIAL: usize = 8;
+pub(super) const MAX_PARTIALS: usize = 32;
 const HALF_VALUES_PER_PARTIAL: usize = 128;
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -534,7 +534,7 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn short_subgroup_projection(columns: usize, blocks: usize, dot: &str) -> String {
+pub(crate) fn short_subgroup_projection(columns: usize, blocks: usize, dot: &str) -> String {
     // One SIMD group writes a vec4. Give each of its four columns eight
     // adjacent lanes so independent columns execute in parallel.
     format!(
@@ -566,7 +566,12 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn subgroup_projection_mean(columns: usize, blocks: usize, groups: usize, dot: &str) -> String {
+pub(crate) fn subgroup_projection_mean(
+    columns: usize,
+    blocks: usize,
+    groups: usize,
+    dot: &str,
+) -> String {
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -1036,7 +1041,7 @@ MAIN_FUNCTION($0) {{
         )
     }
 
-    fn slice_swish_shader(stage: &SliceSwish) -> String {
+    pub(crate) fn slice_swish_shader(stage: &SliceSwish) -> String {
         let SliceSwish {
             start,
             width,
@@ -1066,7 +1071,7 @@ MAIN_FUNCTION($0) {{
         )
     }
 
-    fn sigmoid_mean_shader(width: usize, groups: usize) -> String {
+    pub(crate) fn sigmoid_mean_shader(width: usize, groups: usize) -> String {
         format!(
             r#"
 MAIN_FUNCTION($0) {{

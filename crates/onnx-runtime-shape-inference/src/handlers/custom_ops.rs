@@ -733,7 +733,14 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     };
     let convolution = ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && ctx.node.attr("qkv_convolution").is_some();
-    if !(2..=if convolution { 4 } else { 3 }).contains(&ctx.num_outputs())
+    let stream = ctx
+        .node
+        .attr("stream_mix_projection")
+        .and_then(Attribute::as_ints);
+    let attention_outputs = ctx
+        .num_outputs()
+        .saturating_sub(usize::from(stream.is_some()));
+    if !(2..=if convolution { 4 } else { 3 }).contains(&attention_outputs)
         || ctx.node.outputs[..2].iter().any(Option::is_none)
     {
         return Err(invalid(
@@ -819,7 +826,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     if convolution {
         let history = rank_shape(ctx, 12, 3)?
             .ok_or_else(|| invalid("fused convolution requires history shape".into()))?;
-        ctx.set_output(ctx.num_outputs() - 1, DataType::Float32, history);
+        ctx.set_output(attention_outputs - 1, DataType::Float32, history);
     }
     let dim = |i: usize, axis: usize| shapes[i].as_ref().map(|s| s[axis].clone());
     let merge = |name, dims: [Option<DimExpr>; 3]| {
@@ -921,9 +928,21 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         };
         ctx.set_output(0, dtype, vec![batch.clone(), seq.clone(), output_width]);
     }
+    if let Some(stream) = stream {
+        let [_, width, ..] = stream else {
+            return Err(invalid(
+                "stream projection is missing its injection width".into(),
+            ));
+        };
+        ctx.set_output(
+            attention_outputs,
+            DataType::Float32,
+            vec![batch.clone(), seq.clone(), c(*width)],
+        );
+    }
     if let Some(dtype) = ctx.input_dtype(if ctx.has_input(3) { 3 } else { 0 }) {
         ctx.set_output(1, dtype, vec![batch.clone(), c(hs), dk.clone(), dv.clone()]);
-        if (!convolution || ctx.num_outputs() == 4)
+        if (!convolution || attention_outputs == 4)
             && ctx.node.outputs.get(2).is_some_and(Option::is_some)
         {
             ctx.set_output(2, dtype, vec![batch, seq, c(hs), dk, dv]);
