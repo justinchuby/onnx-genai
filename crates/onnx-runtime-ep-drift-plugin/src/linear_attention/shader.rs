@@ -95,6 +95,10 @@ pub(super) fn compile(
             activation,
         ));
     }
+    if gates.decay_softplus {
+        inputs.push(port(c"dt_bias", [1, 1, state_heads, 1], None));
+        inputs.push(port(c"decay_multiplier", [1, 1, state_heads, 1], None));
+    }
     let mut outputs = vec![port(
         c"dst",
         [1, tokens, query_heads.max(state_heads), value_width],
@@ -165,7 +169,18 @@ MAIN_FUNCTION($0) {{
             format!("((head % {group}) * ({state_heads} / {group}) + head / {group})")
         }
     });
-    if decay == 1 {
+    if gates.decay_softplus {
+        source.push_str(&format!(
+            r#"
+    int decay_index = {decay_head};
+    float alpha = args.decay.Read(decay_index, token_row, 0).x + args.dt_bias.Read(decay_index, 0, 0).x;
+    float tail = exp(-abs(alpha));
+    float correction = tail < 0.0001f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail);
+    float log_decay = (max(alpha, 0.0f) + correction) * args.decay_multiplier.Read(decay_index, 0, 0).x;
+    float factor = exp(log_decay);
+"#,
+        ));
+    } else if decay == 1 {
         source.push_str(&format!(
             "    float factor = exp(args.decay.Read({decay_head}, token_row, 0).x);\n"
         ));

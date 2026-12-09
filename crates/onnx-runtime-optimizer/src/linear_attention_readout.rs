@@ -326,6 +326,54 @@ fn input_beta_sigmoid(
     Some((sigmoid.id, *input))
 }
 
+// Recognize a per-head log decay without moving the bias or multiplier
+// across the nonlinear Softplus.
+fn input_decay(
+    graph: &Graph,
+    output: ValueId,
+    heads: usize,
+) -> Option<([onnx_runtime_ir::NodeId; 3], ValueId, ValueId, ValueId)> {
+    let producer = |value: ValueId, op, since| {
+        let node = graph.node(graph.value(value).producer?);
+        (standard(graph, node, op, since)
+            && node.outputs.as_slice() == [Some(value)]
+            && node.attributes.is_empty()
+            && graph.value(value).dtype == DataType::Float32)
+            .then_some(node)
+    };
+    let output_shape = graph.value(output).tensor_shape()?;
+    if output_shape.len() != 3 || output_shape[2] != Dim::Static(heads) {
+        return None;
+    }
+    let vector = |value| {
+        graph.value(value).dtype == DataType::Float32
+            && graph
+                .value(value)
+                .tensor_shape()
+                .is_some_and(|shape| shape.as_slice() == [Dim::Static(heads)])
+    };
+    let mul = producer(output, "Mul", 13)?;
+    let [Some(step), Some(multiplier)] = mul.inputs.as_slice() else {
+        return None;
+    };
+    let softplus = producer(*step, "Softplus", 1)?;
+    let [Some(shifted)] = softplus.inputs.as_slice() else {
+        return None;
+    };
+    let add = producer(*shifted, "Add", 13)?;
+    let [Some(input), Some(bias)] = add.inputs.as_slice() else {
+        return None;
+    };
+    if !vector(*bias)
+        || !vector(*multiplier)
+        || graph.value(*input).dtype != DataType::Float32
+        || graph.value(*input).tensor_shape()? != output_shape
+    {
+        return None;
+    }
+    Some(([add.id, softplus.id, mul.id], *input, *bias, *multiplier))
+}
+
 // Match X / sqrt(sum(X², axis=-1, keepdims=1) + epsilon) on individual heads.
 fn head_l2(
     graph: &Graph,
@@ -533,6 +581,29 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                             .replacement
                             .attributes
                             .insert("beta_sigmoid".into(), Attribute::Int(1));
+                    }
+                }
+                if let Some(output) = proposal.replacement.inputs[4]
+                    && let Some((nodes, input, bias, multiplier)) =
+                        input_decay(graph, output, heads.state)
+                {
+                    let mut fused_decay = ClosedReplacement {
+                        source_nodes: proposal.source_nodes.clone(),
+                        replacement: proposal.replacement.clone(),
+                    };
+                    fused_decay.source_nodes.extend(nodes);
+                    fused_decay.replacement.inputs[4] = Some(input);
+                    fused_decay.replacement.inputs.resize(9, None);
+                    fused_decay
+                        .replacement
+                        .inputs
+                        .extend([Some(bias), Some(multiplier)]);
+                    fused_decay
+                        .replacement
+                        .attributes
+                        .insert("decay_softplus".into(), Attribute::Int(1));
+                    if closed(&fused_decay) {
+                        proposal = fused_decay;
                     }
                 }
                 for (slot, count, attr) in [
