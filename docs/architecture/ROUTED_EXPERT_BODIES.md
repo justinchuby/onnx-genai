@@ -52,6 +52,25 @@ new plugin release to acquire this behavior. This does not establish whole-layer
 capture, physical residency or speedup. The plugin currently pins the public IR
 Git revision; Rust crate publication needs the corresponding registry release.
 
+The [MLX #189 numeric-constant follow-up](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/189)
+removes the remaining scalar/list Constant boundaries by declaring their
+immutable semantics. A cold aggregate numeric-list limit keeps large literals
+out of template copies. Both whole-layer fixture variants now enter one
+30-node internal region, including both packed projections, with one miss and
+two hits per fresh process; 318 plugin tests and strict Clippy pass. The frozen
+#188 plugin instead yields four internal regions in the same tests. This
+establishes complete capture for these fixtures, while the outer dispatcher
+still reports eager. It establishes neither a single GPU kernel nor full-model
+performance, physical residency, or whole-layer capacity guarantees.
+
+The [dynamic-token recovery qualification](../validation/whole-moe-dynamic-capture-20261208/README.md)
+keeps one session alive across `3, 3, 5, 3, 5, 3` rows with changing router and
+encoded-bank data. All six outputs match the unfused reference. Larger rows
+use typed Host-data deferral on MLX; the small signature retraces after native
+family retirement and subsequently hits its cache again. The dynamic source
+retains a runtime Shape tail outside its 30-node packed region, so this is not
+complete capture of all 31 dynamic-source nodes.
+
 ## Configuration
 
 Configure and initialize the Host CPU provider with the session's resources and
