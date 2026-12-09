@@ -193,7 +193,7 @@ pub(super) unsafe extern "C" fn fill_weights(
     0
 }
 
-fn copy_banks(banks: &[&[u8]], mut destination: &mut [u8]) {
+pub(super) fn copy_banks(banks: &[&[u8]], mut destination: &mut [u8]) {
     for bank in banks {
         let (target, rest) = destination.split_at_mut(bank.len());
         target.copy_from_slice(bank);
@@ -534,7 +534,7 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
+pub(super) fn q8_bank(block_bytes: usize, row_bytes: usize, bank: usize, column: &str) -> String {
     let delta = packed_shader::widen_half(
         "delta",
         "(ucl::Reinterpret<int, uint>(head[word_offset]) >> shift) & 65535u",

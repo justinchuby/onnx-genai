@@ -784,6 +784,7 @@ pub(crate) struct ShaderProjection<'a> {
 }
 
 pub(crate) struct AttentionPrelude<'a> {
+    pub shared_weights: Option<Shape>,
     pub qkv: ShaderProjection<'a>,
     pub rates: ShaderProjection<'a>,
     pub gate: (Shape, &'a str),
@@ -818,11 +819,20 @@ pub(crate) fn fixed_shader_graph(
     };
     let mut inputs = Vec::with_capacity(ports.len());
     let mut derived = None;
+    let mut shared_weights = None;
     let projected = if let Some(prelude) = &prelude {
         // SAFETY: activation is an unbound FP32 runtime operand.
         let activation = unsafe { builder.input(prelude.qkv.activation, None)? };
-        let qkv_weights = builder.word_input(prelude.qkv.weights)?;
-        let gate_weights = builder.word_input(prelude.rates.weights)?;
+        let (qkv_weights, gate_weights) = if let Some(shape) = prelude.shared_weights {
+            let weights = builder.word_input(shape)?;
+            shared_weights = Some(weights);
+            (weights, weights)
+        } else {
+            (
+                builder.word_input(prelude.qkv.weights)?,
+                builder.word_input(prelude.rates.weights)?,
+            )
+        };
         let qkv = append_projection(
             &mut builder,
             activation,
@@ -934,7 +944,11 @@ pub(crate) fn fixed_shader_graph(
             .first_mut()
             .ok_or_else(|| invalid("projection requires a primary output"))?;
         let activation = builder.reshape(*output, projection.activation)?;
-        let weights = builder.word_input(projection.weights)?;
+        let weights = if let Some(weights) = shared_weights {
+            weights
+        } else {
+            builder.word_input(projection.weights)?
+        };
         *output = append_projection(
             &mut builder,
             activation,
