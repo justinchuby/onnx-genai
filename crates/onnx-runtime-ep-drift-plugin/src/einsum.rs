@@ -119,6 +119,56 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
+    pub(super) fn remap(
+        &self,
+        builder: &mut super::region::builder::Builder<'_>,
+        input: super::region::builder::Value,
+        target: [i32; 4],
+    ) -> Result<super::region::builder::Value> {
+        use super::{packed_codecs::flat_program, region::builder::word_grid};
+        use std::fmt::Write;
+
+        let count = target.iter().product::<i32>();
+        let source_count = input.shape().iter().product::<i32>();
+        let mut dense_stride = 1;
+        let mut identity = source_count == count;
+        for (&extent, &stride) in self.dimensions.iter().zip(&self.strides).rev() {
+            identity &= extent == 1 || stride == dense_stride;
+            dense_stride *= extent;
+        }
+        if identity {
+            return builder.reshape(input, target);
+        }
+        let grid = word_grid(count as usize);
+        let mut code = flat_program(
+            grid,
+            &[r#"
+  float4 values = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = 4 * slice + lane;
+    if (index >= args.output.Channels()) continue;
+    int offset = 0;
+"#],
+        );
+        for (&extent, &stride) in self.dimensions.iter().zip(&self.strides).rev() {
+            if stride != 0 {
+                writeln!(code, "    offset += (index % {extent}) * {stride};").unwrap();
+            }
+            writeln!(code, "    index /= {extent};").unwrap();
+        }
+        code.push_str(
+            r#"
+    values[lane] = args.input.Read(0, 0, offset / 4)[offset % 4];
+  }
+  args.output.Write(values, 0, 0, slice);
+}
+"#,
+        );
+        let flat =
+            builder.named_shader_grid([(c"input", input)], [1, 1, 1, count], Some(grid), &code)?;
+        builder.reshape(flat, target)
+    }
+
     pub(super) fn descriptor(&self) -> Map {
         Map {
             dimensions: self.dimensions.as_ptr(),

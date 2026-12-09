@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -12,28 +12,14 @@ use onnx_runtime_ir::{
 
 use super::{
     Backend, DeviceGraph, as_static_shape, diagnostic,
-    einsum::{Map, Mapping},
+    einsum::Mapping,
+    lowering_binary::ElementwiseOperation,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
 
 const MAX_ELEMENTS: usize = (i32::MAX - 3) as usize;
-
-#[repr(C)]
-pub(super) struct Descriptor {
-    input_elements: [i32; 2],
-    output_elements: i32,
-    batch: i32,
-    rows: i32,
-    inner: i32,
-    columns: i32,
-    storage: i32,
-    alpha: f32,
-    left: Map,
-    right: Map,
-}
-
-pub(super) type Compile =
-    unsafe extern "C" fn(*const Descriptor, *mut c_char, usize) -> *mut c_void;
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift FusedMatMul: {detail}"))
@@ -250,20 +236,49 @@ impl Plan {
         }
     }
 
-    fn descriptor(&self) -> Descriptor {
+    fn compile(&self, api: &Api) -> Result<NonNull<c_void>> {
+        let mut builder = Builder::new(api)?;
+        let format = match self.storage {
+            1 => Some(WordFormat::Float16),
+            2 => Some(WordFormat::BFloat16),
+            _ => None,
+        };
         let [batch, rows, inner, columns] = self.matrix;
-        Descriptor {
-            input_elements: self.input_elements,
-            output_elements: self.output_elements,
-            batch,
-            rows,
-            inner,
-            columns,
-            storage: self.storage,
-            alpha: self.alpha,
-            left: self.left.descriptor(),
-            right: self.right.descriptor(),
+        let flat = [1, 1, 1, self.output_elements];
+        if inner == 0 {
+            // WordInput supplies a single zero word for an empty operand.
+            let packed = format.is_some();
+            let dummy_shape = [1, 1, 1, 1];
+            let mut output_shape = flat;
+            if packed {
+                output_shape[3] = (self.output_elements + 1) / 2;
+            }
+            let grid = word_grid(output_shape[3] as usize);
+            let source = flat_program(grid, &[FILL]);
+            let output = if packed {
+                let dummy = builder.word_input(dummy_shape)?;
+                builder.named_word_shader([(c"dummy", dummy)], output_shape, Some(grid), &source)?
+            } else {
+                let dummy = builder.float_input(dummy_shape)?;
+                builder.named_shader_grid([(c"dummy", dummy)], output_shape, Some(grid), &source)?
+            };
+            return builder.finish(&[output]);
         }
+        let left = builder.flat_float_input(self.input_elements[0], format)?;
+        let left = self
+            .left
+            .remap(&mut builder, left, [1, batch, rows, inner])?;
+        let right = builder.flat_float_input(self.input_elements[1], format)?;
+        let right = self
+            .right
+            .remap(&mut builder, right, [1, batch, inner, columns])?;
+        let product = builder.batched_matmul(left, right, [1, batch, rows, columns])?;
+        let mut result = builder.reshape(product, flat)?;
+        if self.alpha != 1.0 {
+            let alpha = builder.float_constant([1, 1, 1, 1], &[self.alpha])?;
+            result = builder.elementwise(ElementwiseOperation::Mul, result, alpha, flat)?;
+        }
+        builder.finish_flat_float(result, self.output_elements, format)
     }
 }
 
@@ -339,15 +354,7 @@ impl Kernel for FusedMatMul {
                         api, batch, rhs_batch, inner, columns,
                     )?
                 } else {
-                    // SAFETY: the descriptor and both maps live through synchronous compilation.
-                    let raw = unsafe {
-                        (self.backend.compile_fused_matmul)(
-                            &plan.descriptor(),
-                            error.as_mut_ptr(),
-                            error.len(),
-                        )
-                    };
-                    NonNull::new(raw).ok_or_else(|| diagnostic("compile FusedMatMul", &error))?
+                    plan.compile(api)?
                 };
                 Some(DeviceGraph {
                     handle,
@@ -401,3 +408,8 @@ impl Kernel for FusedMatMul {
         }
     }
 }
+
+const FILL: &str = r#"
+  args.output.Write(args.dummy.Read(0, 0, 0), 0, 0, slice);
+}
+"#;
