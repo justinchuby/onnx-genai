@@ -1,15 +1,9 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::Arc,
-};
+use std::{ffi::c_void, sync::Arc};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, checked_dims, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+use super::{Backend, DeviceGraph, checked_dims, diagnostic, region::builder::Builder};
 
 pub(super) struct MatMulNBits<'a> {
     shapes: &'a [Vec<usize>],
@@ -125,17 +119,53 @@ impl<'a> MatMulNBits<'a> {
     }
 
     pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        let mut error = [0; 1024];
-        // SAFETY: geometry contains exactly six live descriptor entries.
-        let handle = unsafe {
-            (backend.compile_matmul_nbits)(self.geometry.as_ptr(), error.as_mut_ptr(), error.len())
-        };
+        let [rows, k, n, block, bits, _] = self.geometry;
+        let groups = self.groups as i32;
+        let per_word = 32 / bits;
+        let words =
+            i32::try_from(i64::from(groups) * i64::from(block / per_word)).map_err(|_| {
+                EpError::KernelFailed(
+                    "ML Drift MatMulNBits packed row exceeds GPU index limits".into(),
+                )
+            })?;
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let mut inputs = vec![
+            (c"x", builder.float_input([1, 1, rows, k])?),
+            (c"weights", builder.word_input([1, 1, n, words])?),
+            (c"scale", builder.float_input([1, 1, n, groups])?),
+        ];
+        let [zero, group_index, bias] = self.optional;
+        if zero {
+            inputs.push((
+                c"zero",
+                builder.word_input([1, 1, n, 1 + (groups - 1) / per_word])?,
+            ));
+        }
+        if group_index {
+            inputs.push((c"groups", builder.word_input([1, 1, 1, k])?));
+        }
+        if bias {
+            inputs.push((c"bias", builder.float_input([1, 1, 1, n])?));
+        }
+        let source = [
+            START,
+            if group_index { GROUP_INDEX } else { "" },
+            WEIGHTS,
+            if zero { ZERO_POINT } else { "" },
+            ACCUMULATE,
+            if bias { BIAS } else { "" },
+            END,
+        ]
+        .concat()
+        .replace("args.block", &block.to_string())
+        .replace("args.bits", &bits.to_string())
+        .replace("args.values_per_word", &per_word.to_string())
+        .replace("args.default_zero", &(1 << (bits - 1)).to_string())
+        .replace("args.mask", &((1 << bits) - 1).to_string());
+        let output = builder.named_shader(&inputs, [1, 1, rows, n], &source)?;
+        let handle = builder.finish(&[output])?;
         Ok(Box::new(NBitsKernel {
-            graph: DeviceGraph {
-                handle: NonNull::new(handle)
-                    .ok_or_else(|| diagnostic("compile MatMulNBits", &error))?,
-                backend,
-            },
+            graph: DeviceGraph { handle, backend },
             shapes: self.shapes.to_vec(),
             output: self.output,
             optional: self.optional,
@@ -276,3 +306,58 @@ impl Kernel for NBitsKernel {
         Ok(())
     }
 }
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<1>() != 0 || row >= args.output.Width() ||
+      slice >= args.output.Slices()) return;
+  float4 sums = args.output::zero_value;
+  for (int depth = 0; depth < args.x.Channels(); ++depth) {
+    int group = depth / args.block;
+"#;
+
+const GROUP_INDEX: &str = r#"
+    args.groups::type packed_groups = args.groups.Read(0, 0, depth / 4, 0);
+    group = packed_groups[depth % 4];
+"#;
+
+const WEIGHTS: &str = r#"
+    float4 activation = args.x.Read(row, 0, depth / 4, 0);
+    int word = depth / args.values_per_word;
+    int shift = (depth % args.values_per_word) * args.bits;
+    for (int lane = 0; lane < 4; ++lane) {
+      int feature = slice * 4 + lane;
+      if (feature < args.output.Channels()) {
+        args.weights::type words = args.weights.Read(feature, 0, word / 4, 0);
+        uint packed_bits = ucl::Reinterpret<int, uint>(words[word % 4]);
+        int code = ucl::Convert<int>((packed_bits >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+        float4 scales = args.scale.Read(feature, 0, group / 4, 0);
+        int zero = args.default_zero;
+"#;
+
+const ZERO_POINT: &str = r#"
+        int zero_word = group / args.values_per_word;
+        int zero_shift = (group % args.values_per_word) * args.bits;
+        args.zero::type packed_zeros = args.zero.Read(feature, 0, zero_word / 4, 0);
+        uint zero_bits = ucl::Reinterpret<int, uint>(packed_zeros[zero_word % 4]);
+        zero = ucl::Convert<int>((zero_bits >> ucl::Convert<uint>(zero_shift)) & ucl::Convert<uint>(args.mask));
+"#;
+
+const ACCUMULATE: &str = r#"
+        float coefficient = ucl::Convert<float>(code - zero) * scales[group % 4];
+        sums[lane] += activation[depth % 4] * coefficient;
+      }
+    }
+  }
+"#;
+
+const BIAS: &str = r#"
+  sums += args.bias.Read(0, 0, slice, 0);
+"#;
+
+const END: &str = r#"
+  args.output.Write(sums, row, 0, slice, 0);
+}
+"#;

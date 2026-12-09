@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -9,12 +9,13 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph, checked_dims, diagnostic,
+    lowering_binary::ElementwiseOperation,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, Value, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
 
 pub(super) const OP: &str = "MatMulBlockQuantizedFp8Weight";
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) struct Spec {
     geometry: [i32; 5],
@@ -171,16 +172,7 @@ impl Kernel for BlockFp8MatMul {
         if graphs[storage].is_none() {
             let mut geometry = self.spec.geometry;
             geometry[4] |= storage as i32;
-            // SAFETY: the geometry supplies five initialized integers for compilation.
-            let handle = unsafe {
-                (self.backend.compile_block_fp8_matmul)(
-                    geometry.as_ptr(),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            let handle = NonNull::new(handle)
-                .ok_or_else(|| diagnostic("compile MatMulBlockQuantizedFp8Weight", &error))?;
+            let handle = compile_fp8(&self.backend.builder_api, geometry)?;
             graphs[storage] = Some(DeviceGraph {
                 handle,
                 backend: Arc::clone(&self.backend),
@@ -207,3 +199,252 @@ impl Kernel for BlockFp8MatMul {
         }
     }
 }
+
+fn count(a: i32, b: i32) -> Result<i32> {
+    a.checked_mul(b)
+        .filter(|&count| (1..=i32::MAX - 3).contains(&count))
+        .ok_or_else(|| {
+            EpError::KernelFailed("ML Drift block FP MatMul exceeds GPU index limits".into())
+        })
+}
+
+fn format(flags: i32) -> WordFormat {
+    if flags & 1 != 0 {
+        WordFormat::BFloat16
+    } else {
+        WordFormat::Float16
+    }
+}
+
+fn round_storage(
+    builder: &mut Builder<'_>,
+    input: Value,
+    count: i32,
+    format: WordFormat,
+) -> Result<Value> {
+    let packed = builder.cast_float16_words(input, count, format, false)?;
+    builder.cast_float16_words(packed, count, format, true)
+}
+
+fn project(
+    builder: &mut Builder<'_>,
+    input: Value,
+    weights: Value,
+    [rows, k, n]: [i32; 3],
+    format: WordFormat,
+) -> Result<Value> {
+    let weights = round_storage(builder, weights, count(k, n)?, format)?;
+    let weights = builder.reshape(weights, [1, 1, n, k])?;
+    let weights = builder.transpose(weights, [0, 1, 3, 2], [1, 1, k, n])?;
+    let input = builder.reshape(input, [1, 1, rows, k])?;
+    let product = builder.batched_matmul(input, weights, [1, 1, rows, n])?;
+    builder.reshape(product, [1, 1, 1, count(rows, n)?])
+}
+
+fn finish(
+    mut builder: Builder<'_>,
+    mut output: Value,
+    rows: i32,
+    n: i32,
+    format: WordFormat,
+    bias: bool,
+) -> Result<NonNull<c_void>> {
+    let elements = count(rows, n)?;
+    if bias {
+        let bias = builder.flat_float_input(n, Some(format))?;
+        let product = round_storage(&mut builder, output, elements, format)?;
+        let shape = [1, 1, rows, n];
+        let product = builder.reshape(product, shape)?;
+        let sum = builder.elementwise(ElementwiseOperation::Add, product, bias, shape)?;
+        output = builder.reshape(sum, [1, 1, 1, elements])?;
+    }
+    builder.finish_flat_float(output, elements, Some(format))
+}
+
+fn compile_fp8(api: &Api, [rows, k, n, block, flags]: [i32; 5]) -> Result<NonNull<c_void>> {
+    let x_count = count(rows, k)?;
+    let w_count = count(n, k)?;
+    let groups = 1 + (k - 1) / block;
+    let format = format(flags);
+    let mut builder = Builder::new(api)?;
+    let mut input = builder.flat_float_input(x_count, Some(format))?;
+    let weights = builder.word_input([1, 1, 1, 1 + (w_count - 1) / 4])?;
+    let scales = builder.float_input([1, 1, 1, count(n, groups)?])?;
+    if flags & 2 != 0 {
+        let scale = builder.float_input([1, 1, 1, 1])?;
+        let grid = word_grid(x_count as usize);
+        let source = flat_program(grid, &[FP8_ACTIVATION]);
+        input = builder.named_shader_grid(
+            [(c"src", input), (c"scale", scale)],
+            [1, 1, 1, x_count],
+            Some(grid),
+            &source,
+        )?;
+        input = round_storage(&mut builder, input, x_count, format)?;
+    }
+    let grid = word_grid(w_count as usize);
+    let source = flat_program(grid, &[FP8_WEIGHT])
+        .replace("args.k", &k.to_string())
+        .replace("args.block", &block.to_string())
+        .replace("args.groups", &groups.to_string());
+    let weights = builder.named_shader_grid(
+        [(c"packed_weights", weights), (c"scales", scales)],
+        [1, 1, 1, w_count],
+        Some(grid),
+        &source,
+    )?;
+    let output = project(&mut builder, input, weights, [rows, k, n], format)?;
+    finish(builder, output, rows, n, format, flags & 4 != 0)
+}
+
+pub(super) fn compile_fp4(
+    api: &Api,
+    [rows, k, n, block, flags]: [i32; 5],
+) -> Result<NonNull<c_void>> {
+    let format = format(flags);
+    let mut builder = Builder::new(api)?;
+    let output = if k == 0 {
+        // Keep a runtime source for the empty product on GLES.
+        let global_scale = builder.float_input([1, 1, 1, 1])?;
+        let y_count = count(rows, n)?;
+        let grid = word_grid(y_count as usize);
+        let source = flat_program(grid, &[FP4_EMPTY]);
+        builder.named_shader_grid(
+            [(c"global_scale", global_scale)],
+            [1, 1, 1, y_count],
+            Some(grid),
+            &source,
+        )?
+    } else {
+        let input = builder.flat_float_input(count(rows, k)?, Some(format))?;
+        let w_count = count(n, k)?;
+        let groups = 1 + (k - 1) / block;
+        let weights = builder.word_input([1, 1, 1, 1 + (w_count - 1) / 8])?;
+        let scales = builder.word_input([1, 1, 1, 1 + (count(n, groups)? - 1) / 4])?;
+        let global_scale = builder.float_input([1, 1, 1, 1])?;
+        let grid = word_grid(w_count as usize);
+        let source = flat_program(grid, &[FP4_WEIGHT])
+            .replace("args.k", &k.to_string())
+            .replace("args.block", &block.to_string())
+            .replace("args.groups", &groups.to_string());
+        let weights = builder.named_shader_grid(
+            [
+                (c"weights", weights),
+                (c"scales", scales),
+                (c"global_scale", global_scale),
+            ],
+            [1, 1, 1, w_count],
+            Some(grid),
+            &source,
+        )?;
+        project(&mut builder, input, weights, [rows, k, n], format)?
+    };
+    finish(builder, output, rows, n, format, flags & 2 != 0)
+}
+
+const FP8_ACTIVATION: &str = r#"
+  float factor = args.scale.Read(0, 0, 0).x;
+  float4 data = args.src.Read(0, 0, slice);
+  float4 values = ucl::Init<float4>(0.0f);
+  if (factor != 0.0f) {
+    for (int lane = 0; lane < 4; ++lane) {
+      float value = data[lane] / factor;
+      uint bits = ucl::Reinterpret<float, uint>(value);
+      if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        values[lane] = value;
+        continue;
+      }
+      float magnitude = min(fabs(value), 448.0f);
+      float step = 0.001953125f;
+      if (magnitude >= 0.015625f) {
+        uint exponent = (ucl::Reinterpret<float, uint>(magnitude) >> 23u) & 255u;
+        step = ucl::Reinterpret<uint, float>((exponent - 3u) << 23u);
+      }
+      float scaled = magnitude / step;
+      float base = floor(scaled);
+      float fraction = scaled - base;
+      if (fraction > 0.5f || (fraction == 0.5f && (ucl::Convert<int>(base) & 1) != 0)) {
+        base += 1.0f;
+      }
+      float rounded = min(base * step, 448.0f);
+      uint signed_bits = ucl::Reinterpret<float, uint>(rounded) | (bits & 0x80000000u);
+      values[lane] = ucl::Reinterpret<uint, float>(signed_bits) * factor;
+    }
+  }
+  args.output.Write(values, 0, 0, slice);
+}
+"#;
+
+const FP8_WEIGHT: &str = r#"
+  float4 values = ucl::Init<float4>(0.0f);
+  int4 words = args.packed_weights.Read(0, 0, slice / 4);
+  uint raw = ucl::Reinterpret<int, uint>(words[slice % 4]);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    uint code = (raw >> ucl::Convert<uint>(lane * 8)) & 255u;
+    uint sign = (code & 128u) << 24u;
+    uint exponent = (code >> 3u) & 15u;
+    uint mantissa = code & 7u;
+    float magnitude = ucl::Convert<float>(mantissa) * 0.001953125f;
+    if (exponent != 0u) {
+      magnitude = ucl::Reinterpret<uint, float>(((exponent + 120u) << 23u) | (mantissa << 20u));
+    }
+    if (exponent == 15u && mantissa == 7u) {
+      magnitude = ucl::Reinterpret<uint, float>(0x7f800000u | ((mantissa + 1u) << 19u));
+    }
+    float signed_value = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(magnitude) | sign);
+    int scale_index = (index / args.k) * args.groups + (index % args.k) / args.block;
+    values[lane] = signed_value * args.scales.Read(0, 0, scale_index / 4)[scale_index % 4];
+  }
+  args.output.Write(values, 0, 0, slice);
+}
+"#;
+
+const FP4_WEIGHT: &str = r#"
+  int word = slice / 2;
+  uint weight_word = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
+  float global_scale = args.global_scale.Read(0, 0, 0).x;
+  float4 result = args.output::zero_value;
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    uint shift = ucl::Convert<uint>(4 * (index % 8));
+    uint nibble = (weight_word >> shift) & 15u;
+    uint exponent = (nibble >> 1u) & 3u;
+    uint fraction = nibble & 1u;
+    uint sign = (nibble & 8u) << 28u;
+    uint magnitude = fraction == 0u ? 0u : 0x3f000000u;
+    if (exponent != 0u) {
+      magnitude = ((exponent + 126u) << 23u) | (fraction << 22u);
+    }
+    float decoded = ucl::Reinterpret<uint, float>(sign | magnitude);
+
+    // Each logical K element chooses its own block; a nibble pair may
+    // straddle a block boundary when the block size is odd.
+    int scale_index = (index / args.k) * args.groups + (index % args.k) / args.block;
+    int scale_word = scale_index / 4;
+    uint raw = ucl::Reinterpret<int, uint>(args.scales.Read(0, 0, scale_word / 4)[scale_word % 4]);
+    uint code = (raw >> ucl::Convert<uint>(8 * (scale_index % 4))) & 255u;
+    uint exp8 = (code >> 3u) & 15u;
+    uint mantissa = code & 7u;
+    float scale = ucl::Convert<float>(mantissa) * 0.001953125f;
+    if (exp8 != 0u) {
+      scale = ucl::Reinterpret<uint, float>(((exp8 + 120u) << 23u) | (mantissa << 20u));
+    }
+    if (exp8 == 15u && mantissa == 7u) {
+      scale = ucl::Reinterpret<uint, float>(0x7f800000u | ((mantissa + 1u) << 19u));
+    }
+    scale = ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(scale) | ((code & 128u) << 24u));
+    result[lane] = decoded * (scale * global_scale);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const FP4_EMPTY: &str = r#"
+  uint raw = ucl::Reinterpret<float, uint>(args.global_scale.Read(0, 0, 0).x);
+  float zero = ucl::Reinterpret<uint, float>(raw & 0u);
+  args.output.Write(ucl::Init<float4>(zero), 0, 0, slice);
+}
+"#;

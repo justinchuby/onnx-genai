@@ -179,11 +179,8 @@ struct Backend {
     name: String,
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
-    compile_block_fp4_matmul: block_fp4_matmul::Compile,
     compile_grouped_matmul: grouped_matmul::Compile,
     compile_qmoe: qmoe::Compile,
-    compile_block_fp8_matmul: block_fp_matmul::Compile,
-    compile_matmul_nbits: matmul_nbits::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
     compile_mrotary_packed: rotary::Compile,
@@ -297,20 +294,11 @@ impl Backend {
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
                     .map_err(symbol_error)?,
-                compile_block_fp4_matmul: *library
-                    .get(b"nxrt_drift_compile_block_fp4_matmul")
-                    .map_err(symbol_error)?,
                 compile_grouped_matmul: *library
                     .get(b"nxrt_drift_compile_grouped_matmul")
                     .map_err(symbol_error)?,
                 compile_qmoe: *library
                     .get(b"nxrt_drift_compile_qmoe")
-                    .map_err(symbol_error)?,
-                compile_block_fp8_matmul: *library
-                    .get(b"nxrt_drift_compile_block_fp8_matmul")
-                    .map_err(symbol_error)?,
-                compile_matmul_nbits: *library
-                    .get(b"nxrt_drift_compile_matmul_nbits")
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")

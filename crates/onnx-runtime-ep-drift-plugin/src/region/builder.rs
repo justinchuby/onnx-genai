@@ -312,7 +312,7 @@ impl<'a> Builder<'a> {
         self.elementwise(ElementwiseOperation::Add, left, right, left.shape)
     }
 
-    fn elementwise(
+    pub(crate) fn elementwise(
         &mut self,
         operation: ElementwiseOperation,
         left: Value,
@@ -332,7 +332,12 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn transpose(&mut self, input: Value, permutation: Shape, output: Shape) -> Result<Value> {
+    pub(crate) fn transpose(
+        &mut self,
+        input: Value,
+        permutation: Shape,
+        output: Shape,
+    ) -> Result<Value> {
         let transpose = entry(self.api.table().transpose, "transpose")?;
         let axes = permutation.map(|axis| axis as u32);
         self.typed_value("transpose", output, input.scalar, |handle, out, error| {
@@ -454,7 +459,12 @@ impl<'a> Builder<'a> {
         self.reshape(result, output)
     }
 
-    fn batched_matmul(&mut self, left: Value, right: Value, output: Shape) -> Result<Value> {
+    pub(crate) fn batched_matmul(
+        &mut self,
+        left: Value,
+        right: Value,
+        output: Shape,
+    ) -> Result<Value> {
         let matmul = entry(self.api.table().matmul, "matmul")?;
         self.value("batched MatMul", output, |handle, out, error| {
             // SAFETY: both canonical operands belong to the live builder.
@@ -1133,7 +1143,7 @@ impl Builder<'_> {
         self.finish(&[result])
     }
 
-    fn cast_float16_words(
+    pub(crate) fn cast_float16_words(
         &mut self,
         input: Value,
         elements: i32,

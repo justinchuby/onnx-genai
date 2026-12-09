@@ -569,7 +569,7 @@ const Q6K: &str = r#"
     result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
 "#;
 
-fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
+pub(super) fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
     let mut code = FLAT_START
         .to_owned()
         .replace("args.grid_x", &x.to_string())
