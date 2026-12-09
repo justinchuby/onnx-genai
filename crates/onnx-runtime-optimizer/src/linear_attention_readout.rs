@@ -307,6 +307,35 @@ fn input_head_transpose(
     Some(([split.id, transpose.id, flatten.id], input, *outer))
 }
 
+fn flatten_readout_gate(
+    graph: &Graph,
+    output: ValueId,
+    heads: usize,
+) -> Option<(Vec<onnx_runtime_ir::NodeId>, ValueId, i64)> {
+    let reshape_node = graph.node(graph.value(output).producer?);
+    let (mut input, target) = reshape(graph, reshape_node)?;
+    let [0, 0, count, channels] = target.as_slice() else {
+        return None;
+    };
+    let depth = count.checked_mul(*channels)?;
+    if usize::try_from(*count).ok()? != heads
+        || *channels <= 0
+        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).tensor_shape()?.len() != 3
+        || graph.value(input).tensor_shape()?.last()?.as_static()? != usize::try_from(depth).ok()?
+    {
+        return None;
+    }
+    let mut nodes = vec![reshape_node.id];
+    let mut group = 1;
+    if let Some((shuffle, original, outer)) = input_head_transpose(graph, input, heads) {
+        nodes.extend(shuffle);
+        input = original;
+        group = outer;
+    }
+    Some((nodes, input, group))
+}
+
 fn input_beta_sigmoid(
     graph: &Graph,
     output: ValueId,
@@ -721,6 +750,24 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             if let Ok(heads) =
                 onnx_runtime_ir::linear_attention::Heads::from_node(&proposal.replacement, Some(29))
             {
+                if let Some(output) = proposal.replacement.inputs[7]
+                    && let Some((nodes, input, group)) =
+                        flatten_readout_gate(graph, output, heads.output)
+                {
+                    let mut flattened = ClosedReplacement {
+                        source_nodes: proposal.source_nodes.clone(),
+                        replacement: proposal.replacement.clone(),
+                    };
+                    flattened.source_nodes.extend(nodes);
+                    flattened.replacement.inputs[7] = Some(input);
+                    flattened
+                        .replacement
+                        .attributes
+                        .insert("readout_gate_input_group".into(), Attribute::Int(group));
+                    if closed(&flattened) {
+                        proposal = flattened;
+                    }
+                }
                 let mut groups = [1; 3];
                 for (group, slot) in groups.iter_mut().zip([2, 4, 5]) {
                     let Some(output) = proposal.replacement.inputs[slot] else {
