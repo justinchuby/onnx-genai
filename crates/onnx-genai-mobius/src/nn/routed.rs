@@ -18,6 +18,11 @@ pub struct Routing {
     pub normalization: SelectedNormalization,
     pub output_scale: f32,
 }
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RouterScore {
+    Softmax,
+    Sigmoid,
+}
 /// One original expert-major projection bank, with no gate/up concatenation.
 #[derive(Clone)]
 pub struct ExpertLinear {
@@ -182,6 +187,8 @@ pub struct RoutedMlp {
     down: ExpertLinear,
     activation: Activation,
     routing: Routing,
+    score: RouterScore,
+    selection_bias: Option<Parameter>,
 }
 impl RoutedMlp {
     /// Actual hidden width shared by router input and routed output.
@@ -194,6 +201,26 @@ impl RoutedMlp {
         down: ExpertLinear,
         activation: Activation,
         routing: Routing,
+    ) -> Result<Self> {
+        Self::with_selection(
+            router,
+            gate_up,
+            down,
+            activation,
+            routing,
+            RouterScore::Softmax,
+            None,
+        )
+    }
+
+    pub(crate) fn with_selection(
+        router: Linear,
+        gate_up: ExpertGateUp,
+        down: ExpertLinear,
+        activation: Activation,
+        routing: Routing,
+        score: RouterScore,
+        selection_bias: Option<Parameter>,
     ) -> Result<Self> {
         let experts = gate_up.experts();
         if router.dtype != DataType::Float32
@@ -217,12 +244,24 @@ impl RoutedMlp {
                 "routed MLP output scale and selected normalization floor must be finite positive values",
             ));
         }
+        if let Some(bias) = &selection_bias {
+            bias.validate_geometry()?;
+            if bias.binding().logical_shape != [experts] {
+                return Err(invalid(format!(
+                    "router selection bias {:?} must have one value per expert [{experts}], got {:?}; retain the original expert ordering",
+                    bias.binding().name,
+                    bias.binding().logical_shape,
+                )));
+            }
+        }
         Ok(Self {
             router,
             gate_up,
             down,
             activation,
             routing,
+            score,
+            selection_bias,
         })
     }
 }
@@ -244,17 +283,26 @@ impl Module for RoutedMlp {
             &[("axis", Attribute::Int(-1))],
         )?;
         let logits = self.router.forward(op, flat.clone())?;
-        let probabilities = op.onnx(
-            "Softmax",
-            &[(&logits).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
+        let probabilities = match self.score {
+            RouterScore::Softmax => op.onnx(
+                "Softmax",
+                &[(&logits).into()],
+                &[("axis", Attribute::Int(-1))],
+            )?,
+            RouterScore::Sigmoid => op.unary("Sigmoid", &logits)?,
+        };
+        let scores = if let Some(bias) = &self.selection_bias {
+            let bias = read_parameter(op, bias, DataType::Float32)?;
+            op.add(&probabilities, &bias)?
+        } else {
+            probabilities.clone()
+        };
         let selected = i64::try_from(self.routing.selected)
             .map_err(|_| invalid("selected expert count exceeds INT64"))?;
         let top = op.onnx_multi(
             "TopK",
             2,
-            &[(&probabilities).into(), Input::Ints(&[selected])],
+            &[(&scores).into(), Input::Ints(&[selected])],
             &[
                 ("axis", Attribute::Int(-1)),
                 ("largest", Attribute::Int(1)),
@@ -264,6 +312,16 @@ impl Module for RoutedMlp {
         let [weights, ids]: [Value; 2] = top.try_into().map_err(|_| {
             invalid("canonical TopK must return values and IDs; correct its output-arity contract")
         })?;
+        // Correction bias selects IDs but must not change the mixture weights.
+        let weights = if self.selection_bias.is_some() {
+            op.onnx(
+                "GatherElements",
+                &[(&probabilities).into(), (&ids).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            weights
+        };
         let weights = match self.routing.normalization {
             SelectedNormalization::None => weights,
             SelectedNormalization::Sum { floor } => {

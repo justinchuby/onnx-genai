@@ -1,0 +1,16 @@
+{
+  "host": "Apple M1 Max; macOS 27.0.1 (26A434)",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "base_commit": "e96df1de5b8f3f2bddcd28bcc12283718af1cca0",
+  "plugin_sha256": "db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a",
+  "test_source_sha256": "6b7a96d22b8947856bf718a703b0fa65b8fb4b53b57b5b60471532aac805a15a",
+  "test_executable_sha256": "fa36b4af088157ee28ffd6eb44c5c6e7cd370ad693a1edc5e83ec62fc408388c",
+  "lock_inode": 366497966,
+  "sha256": {
+    "fixed.log.gz": "6459e33194c30f5d7234d63145ece3a4deac734038a155cf1ab4848335f5a6cf",
+    "fixed.trace.json.gz": "32e21ed06682f4a3375ab4efab90dfaf78451ef5d801d725183475bcee50f8b3",
+    "mutable.log.gz": "b3940c94c562c15dafa632ee53afbbb168f68db6e1af83cb143e0228484601e4",
+    "mutable.trace.json.gz": "5417d8efc24386c157ada6e17f87c56b595820507fce742bc6c1ad4466cafa67",
+    "clippy.log.gz": "29408597583b97cfead81502f7bbc96c7bce455bbd82514702c3eddd051a9247"
+  }
+}

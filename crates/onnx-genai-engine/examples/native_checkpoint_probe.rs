@@ -7,14 +7,75 @@ use onnx_genai_engine::{
 };
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
+/// A byte count is exact; MIN:PREFERRED explicitly permits a smaller arena.
+fn parse_arena_capacity(value: &str) -> anyhow::Result<onnx_runtime_ep_api::CapacityRange> {
+    use onnx_runtime_ep_api::CapacityRange;
+    let parse = |text: &str| -> anyhow::Result<u64> {
+        ensure!(
+            !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+            "arena capacity {value:?} must be positive decimal BYTES or MIN:PREFERRED"
+        );
+        text.parse()
+            .with_context(|| format!("arena capacity {value:?} exceeds u64 bytes"))
+    };
+    let capacity = if let Some((minimum, preferred)) = value.split_once(':') {
+        CapacityRange::new(parse(minimum)?, parse(preferred)?)?
+    } else {
+        CapacityRange::exact(parse(value)?)
+    };
+    ensure!(
+        capacity.minimum() > 0,
+        "arena capacity {value:?} requires a positive minimum; omit host_arenas to request unscoped execution"
+    );
+    Ok(capacity)
+}
+
+#[cfg(test)]
+mod arena_capacity_tests {
+    use super::*;
+    #[test]
+    fn explicit_arena_bounds_are_validated_before_model_load() {
+        assert_eq!(
+            parse_arena_capacity("1024").unwrap(),
+            onnx_runtime_ep_api::CapacityRange::exact(1024)
+        );
+        assert_eq!(
+            parse_arena_capacity("512:1024").unwrap(),
+            onnx_runtime_ep_api::CapacityRange::new(512, 1024).unwrap()
+        );
+        for value in [
+            "0",
+            "0:1024",
+            "1024:512",
+            "1:2:3",
+            "-1",
+            " 32",
+            "+32",
+            "1:",
+            "18446744073709551616",
+        ] {
+            assert!(parse_arena_capacity(value).is_err(), "{value}");
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
     let mut benchmark = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut offload_graph = false;
+    let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--plugin-option") => {
+                ensure!(
+                    args.len() >= 3,
+                    "--plugin-option requires KEY VALUE; supply one explicit plugin session entry"
+                );
+                plugin_entries.push((args[1].clone(), args[2].clone()));
+                args.drain(..3);
+            }
             Some("--plan-only") => {
                 plan_only = true;
                 args.remove(0);
@@ -51,19 +112,17 @@ fn main() -> anyhow::Result<()> {
                 device = NativeDecodeDevice::Plugin {
                     library: args[1].clone().into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: args[2].clone(),
                     require_full_graph: false,
                     dimension_overrides: vec![],
                     host_arenas: Some(NativePluginHostArenaCapacities {
-                        weights: args[3]
-                            .parse()
-                            .context("parse plugin Host weights arena bytes")?,
-                        session_workspace: args[4]
-                            .parse()
-                            .context("parse plugin Host session arena bytes")?,
-                        step_workspace: args[5]
-                            .parse()
-                            .context("parse plugin Host step arena bytes")?,
+                        weights: parse_arena_capacity(&args[3])
+                            .context("parse plugin Host weights arena capacity")?,
+                        session_workspace: parse_arena_capacity(&args[4])
+                            .context("parse plugin Host session arena capacity")?,
+                        step_workspace: parse_arena_capacity(&args[5])
+                            .context("parse plugin Host step arena capacity")?,
                     }),
                 };
                 args.drain(..6);
@@ -80,6 +139,7 @@ fn main() -> anyhow::Result<()> {
                 device = NativeDecodeDevice::HybridExperts {
                     library: args[1].clone().into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: args[2].clone(),
                     device_label: args[3].clone(),
                     offload_graph: false,
@@ -93,15 +153,12 @@ fn main() -> anyhow::Result<()> {
                             .context("parse cached expert maximum batch rows")?,
                     )?,
                     host_arenas: NativePluginHostArenaCapacities {
-                        weights: args[7]
-                            .parse()
-                            .context("parse plugin Host weights arena bytes")?,
-                        session_workspace: args[8]
-                            .parse()
-                            .context("parse plugin Host session arena bytes")?,
-                        step_workspace: args[9]
-                            .parse()
-                            .context("parse plugin Host step arena bytes")?,
+                        weights: parse_arena_capacity(&args[7])
+                            .context("parse plugin Host weights arena capacity")?,
+                        session_workspace: parse_arena_capacity(&args[8])
+                            .context("parse plugin Host session arena capacity")?,
+                        step_workspace: parse_arena_capacity(&args[9])
+                            .context("parse plugin Host step arena capacity")?,
                     },
                 };
                 args.drain(..10);
@@ -109,9 +166,25 @@ fn main() -> anyhow::Result<()> {
             _ => break,
         }
     }
+    let has_plugin_options = !plugin_entries.is_empty();
+    let session_options = onnx_runtime_ep_api::abi::PluginSessionOptions::new(plugin_entries)?;
+    match &mut device {
+        NativeDecodeDevice::Plugin {
+            session_options: selected,
+            ..
+        }
+        | NativeDecodeDevice::HybridExperts {
+            session_options: selected,
+            ..
+        } => *selected = session_options,
+        _ => ensure!(
+            !has_plugin_options,
+            "--plugin-option requires --plugin or --hybrid-experts; choose the intended provider before configuring it"
+        ),
+    }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),

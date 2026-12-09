@@ -1,0 +1,23 @@
+{
+  "source_commit": "05250090e8a2c23a7fc41f70e11c6b4bbb7a85ae",
+  "mlx_pull_request": "https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/190",
+  "mlx_merge_commit": "ff7e21955df5f86dbd7098d49f7e4996798ee656",
+  "explicit_cache_limit_bytes": 536870912,
+  "environment_value": "invalid-environment-value",
+  "source_GroupedMatMul_nodes": 120,
+  "outside_plugin": {
+    "::Mod": 2,
+    "pkg.nxrt._private::DequantizePackedGather": 2
+  },
+  "region_cache_events": {
+    "MISS": 762,
+    "RETRACE": 702,
+    "HIT": 1584
+  },
+  "packed_hit_events": 446,
+  "minimum_observed_free_percent": 13,
+  "pressure_level_samples": {
+    "1": 83
+  },
+  "scope": "cold configuration, numerical correctness and capture control; not a performance or active-memory-cap qualification"
+}

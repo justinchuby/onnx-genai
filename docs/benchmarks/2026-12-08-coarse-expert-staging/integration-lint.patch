@@ -1,0 +1,45 @@
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/moe.rs b/crates/onnx-runtime-ep-cpu/src/kernels/moe.rs
+index 5539ad5..acc6b4f 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/moe.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/moe.rs
+@@ -4014,2 +4014,2 @@ mod tests {
+-            for slot in group.start..group.start + group.len {
+-                assert_eq!(plan.slot_expert[slot] as usize, group.expert);
++            for &expert in &plan.slot_expert[group.start..group.start + group.len] {
++                assert_eq!(expert as usize, group.expert);
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
+index 8ac72b3..cdcf39a 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/dispatch.rs
+@@ -746 +746 @@ fn actual_tile_launches(group: ExpertGroup<'_>, tile_rows: NonZeroUsize) -> usiz
+-        let tile = task.row / tile_rows.get();
++        let tile = task.row / tile_rows;
+diff --git a/crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs b/crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs
+index a021d3c..0d14b19 100644
+--- a/crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs
++++ b/crates/onnx-runtime-ep-cpu/src/kernels/softmax.rs
+@@ -473 +473 @@ pub(crate) fn checked_row_width(
+-            elements % width.get()
++            elements % width
+diff --git a/crates/onnx-runtime-ep-plugin/src/host_pool.rs b/crates/onnx-runtime-ep-plugin/src/host_pool.rs
+index 117a3cd..4a62b0c 100644
+--- a/crates/onnx-runtime-ep-plugin/src/host_pool.rs
++++ b/crates/onnx-runtime-ep-plugin/src/host_pool.rs
+@@ -404 +404 @@ impl HostPool {
+-/// which it is shared: [`Box::into_raw`] on the way in, [`Box::from_raw`] in
++/// which it is shared: [`Box::into_non_null`] on the way in, [`Box::from_raw`] in
+@@ -415,2 +415 @@ impl PoolSlot {
+-        // SAFETY: `Box::into_raw` never returns null.
+-        Self(unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(pool))) })
++        Self(Box::into_non_null(Box::new(pool)))
+diff --git a/crates/onnx-runtime-session/src/executor/kernel_cache.rs b/crates/onnx-runtime-session/src/executor/kernel_cache.rs
+index 95c2a37..d166505 100644
+--- a/crates/onnx-runtime-session/src/executor/kernel_cache.rs
++++ b/crates/onnx-runtime-session/src/executor/kernel_cache.rs
+@@ -406,3 +406,3 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
+-            for axis in 0..value.shape.len() {
+-                if let Dim::Symbolic(sym) = value.shape[axis] {
+-                    symbols.insert(sym);
++            for dim in &value.shape {
++                if let Dim::Symbolic(sym) = dim {
++                    symbols.insert(*sym);

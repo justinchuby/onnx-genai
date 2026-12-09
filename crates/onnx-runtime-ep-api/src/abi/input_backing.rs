@@ -213,7 +213,7 @@ unsafe fn prepare_info(out: *mut NxrtInputBackingInfo) -> Result<(), String> {
 unsafe fn context_input<'a>(
     context: *const ort::OrtKernelContext,
     index: usize,
-) -> Result<(&'a HostKernelContext<'a>, &'a TensorView<'a>), String> {
+) -> Result<(&'a HostKernelContext<'a>, TensorView<'a>), String> {
     if context.is_null() {
         return Err("context is null; query an input during its live Compute callback".into());
     }
@@ -231,7 +231,7 @@ unsafe extern "C" fn context_input_info(
             prepare_info(out)?;
         }
         let (_, input) = unsafe { context_input(context, index)? };
-        if let Some(input) = checked_input(input)? {
+        if let Some(input) = checked_input(&input)? {
             unsafe {
                 *out = input.info;
             }
@@ -259,7 +259,7 @@ unsafe extern "C" fn retain_context_input(
             *out = ptr::null_mut();
         }
         let (context, input) = unsafe { context_input(context, index)? };
-        let input = checked_input(input)?.ok_or("input has no registered stable backing owner; explicitly register its owning DeviceIoBinding before persistent native wrapping")?;
+        let input = checked_input(&input)?.ok_or("input has no registered stable backing owner; explicitly register its owning DeviceIoBinding before persistent native wrapping")?;
         let code = context.native_code.ok_or("Compute has no caller code owner; retain inputs through the configured plugin bridge")?.retain_for_callback().map_err(|error| error.to_string())?;
         let owner = OwnedInput {
             backing: input.backing.retain(),
@@ -309,7 +309,7 @@ unsafe extern "C" fn same_context_input(
         }
         let (_, input) = unsafe { context_input(context, index)? };
         let owner = unsafe { &*value.cast::<OwnedInput>() };
-        let same = checked_input(input)?.is_some_and(|input| {
+        let same = checked_input(&input)?.is_some_and(|input| {
             input.backing.identity() == owner.backing.identity()
                 && input.backing.device() == owner.backing.device()
         });

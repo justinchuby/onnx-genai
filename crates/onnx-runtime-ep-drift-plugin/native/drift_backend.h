@@ -346,6 +346,10 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
                              size_t error_size);
 
+NXRT_DRIFT_EXPORT NxrtDriftGraph *
+nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
+                                char *error, size_t error_size);
+
 // Compile concatenation of positive-size FP32 BHWC inputs.
 // Shape-preserving preprocessing over a flattened feature matrix. Storage is
 // FP32, INT32, or little-endian INT64; only Binarizer preserves integer output.

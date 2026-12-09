@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.16)
+project(gguf_llama_conformance LANGUAGES C CXX)
+
+set(LLAMA_CPP_SOURCE "" CACHE PATH "Path to a llama.cpp source checkout")
+if(NOT EXISTS "${LLAMA_CPP_SOURCE}/include/llama.h")
+    message(FATAL_ERROR "Set LLAMA_CPP_SOURCE to the llama.cpp checkout described in README.md")
+endif()
+
+set(BUILD_SHARED_LIBS OFF)
+set(LLAMA_BUILD_COMMON OFF)
+set(LLAMA_BUILD_TOOLS OFF)
+set(LLAMA_BUILD_TESTS OFF)
+set(LLAMA_BUILD_EXAMPLES OFF)
+set(LLAMA_BUILD_SERVER OFF)
+set(GGML_METAL OFF)
+set(GGML_BLAS OFF)
+set(GGML_ACCELERATE OFF)
+set(GGML_OPENMP OFF)
+add_subdirectory("${LLAMA_CPP_SOURCE}" llama.cpp EXCLUDE_FROM_ALL)
+
+add_executable(llama_checkpoint_probe llama_checkpoint_probe.cpp)
+target_compile_features(llama_checkpoint_probe PRIVATE cxx_std_17)
+target_link_libraries(llama_checkpoint_probe PRIVATE llama)

@@ -40,7 +40,7 @@ pub struct ReasoningControl(Arc<AtomicU64>);
 impl ReasoningControl {
     pub fn request_end(&self) -> anyhow::Result<()> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
                 revision.checked_add(1)
             })
             .map(|_| ())

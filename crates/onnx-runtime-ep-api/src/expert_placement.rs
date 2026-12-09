@@ -41,9 +41,11 @@ impl ExpertCostEstimate {
 }
 
 /// Bounded complete-expert retention and miss placement per compiled routed
-/// operator specialization. Different input shapes may retain separate caches.
+/// operator specialization. Explicit shape-rebinding kernels keep their cache
+/// across supported token/selection changes in the same compilation context.
+/// Other shapes or contexts may retain separate caches.
 /// The byte limit
-/// counts original encoded expert operands, not total process/device memory;
+/// counts original expert operands (dense or encoded), not total process/device memory;
 /// backend allocations remain governed by their existing resource scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertCachePolicy {

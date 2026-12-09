@@ -234,6 +234,7 @@ struct Backend {
     compile_word_permutation: transpose::Compile,
     compile_expand: unsafe extern "C" fn(*const i32, *const i32, *mut c_char, usize) -> *mut c_void,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
+    cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     release: Release,
@@ -522,6 +523,9 @@ impl Backend {
                     .map_err(symbol_error)?,
                 cast_i64: *library
                     .get(b"nxrt_drift_compile_i64_to_f32")
+                    .map_err(symbol_error)?,
+                cast_numeric: *library
+                    .get(b"nxrt_drift_compile_numeric_cast")
                     .map_err(symbol_error)?,
                 copy_words: *library
                     .get(b"nxrt_drift_compile_copy_words")
@@ -2032,9 +2036,9 @@ impl ExecutionProvider for DriftProvider {
                     _ => false,
                 };
             }
-            if is_f32_cast(node, opset) {
-                return matches!(dtypes, [DataType::Int64 | DataType::Bool])
-                    && cast_elements(shapes).is_some();
+            if let Some(target) = cast_target(node, opset) {
+                return matches!(dtypes, [source] if cast_supported(*source, target))
+                    && cast_elements_or_empty(shapes).is_some();
             }
             if let Some(layout) = WordLayout::for_node(node, opset) {
                 return match dtypes {
@@ -2544,13 +2548,18 @@ impl ExecutionProvider for DriftProvider {
                 convert: Mutex::new(None),
             }));
         }
-        if is_f32_cast(node, opset) {
+        if let Some(target) = cast_target(node, opset) {
             let [input_shape] = shapes else {
                 return Err(EpError::KernelFailed(
                     "ML Drift Cast requires one input shape".into(),
                 ));
             };
-            return CastF32Kernel::compile(&self.backend, shapes, input_shape.clone());
+            return Ok(Box::new(CastKernel {
+                backend: Arc::clone(&self.backend),
+                shape: input_shape.clone(),
+                target,
+                compiled: Mutex::new(None),
+            }));
         }
         if let Some(layout) = WordLayout::for_node(node, opset) {
             let elements = layout.elements(shapes).ok_or_else(|| {
@@ -3679,18 +3688,40 @@ impl Kernel for CastLikeKernel {
     }
 }
 
-fn is_f32_cast(node: &Node, opset: u64) -> bool {
-    cfg!(target_endian = "little")
-        && node.is_default_domain()
-        && node.op_type == "Cast"
-        && opset >= 6
-        && matches!(node.inputs.as_slice(), [Some(_)])
-        && node.outputs.len() == 1
-        && node.attr("to").and_then(|a| a.as_int()) == Some(1)
-        && node.attributes.iter().all(|(name, attr)| {
+fn cast_target(node: &Node, opset: u64) -> Option<DataType> {
+    if !cfg!(target_endian = "little")
+        || !node.is_default_domain()
+        || node.op_type != "Cast"
+        || opset < 6
+        || !matches!(node.inputs.as_slice(), [Some(_)])
+        || node.outputs.len() != 1
+        || !node.attributes.iter().all(|(name, attr)| {
             name == "to"
                 || (opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1)))
         })
+    {
+        return None;
+    }
+    let target = i32::try_from(node.attr("to")?.as_int()?).ok()?;
+    DataType::from_onnx(target)
+}
+
+fn is_f32_cast(node: &Node, opset: u64) -> bool {
+    cast_target(node, opset) == Some(DataType::Float32)
+}
+
+fn cast_supported(source: DataType, target: DataType) -> bool {
+    matches!(
+        (source, target),
+        (
+            DataType::Int64
+                | DataType::Int32
+                | DataType::Bool
+                | DataType::Float16
+                | DataType::BFloat16,
+            DataType::Float32
+        ) | (DataType::Float32, DataType::Float16 | DataType::BFloat16)
+    )
 }
 
 fn cast_elements(shapes: &[Vec<usize>]) -> Option<i32> {
@@ -3699,6 +3730,98 @@ fn cast_elements(shapes: &[Vec<usize>]) -> Option<i32> {
         .iter()
         .try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
     (size > 0 && size <= ((i32::MAX - 3) / 4) as usize).then_some(size as i32)
+}
+
+fn cast_elements_or_empty(shapes: &[Vec<usize>]) -> Option<i32> {
+    let [shape] = shapes else { return None };
+    if shape.contains(&0) {
+        Some(0)
+    } else {
+        cast_elements(shapes)
+    }
+}
+
+struct CastKernel {
+    backend: Arc<Backend>,
+    shape: Vec<usize>,
+    target: DataType,
+    compiled: Mutex<Option<(DataType, Box<dyn Kernel>)>>,
+}
+
+impl Kernel for CastKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([input], [output]) = (inputs, &*outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires one input and one output".into(),
+            ));
+        };
+        if !cast_supported(input.dtype, self.target)
+            || output.dtype != self.target
+            || input.shape != self.shape
+            || output.shape != self.shape
+            || !input.device.device_type.is_host_accessible()
+            || !output.device.device_type.is_host_accessible()
+            || !input.is_contiguous()
+            || !output.is_contiguous()
+            || input.is_absent()
+            || output.is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Cast requires dense host input {:?} and output {:?} with shape {:?}; \
+                 select a supported conversion or enable CPU fallback",
+                input.dtype, self.target, self.shape
+            )));
+        }
+        input.validate()?;
+        output.validate()?;
+        let count = cast_elements_or_empty(std::slice::from_ref(&self.shape)).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift Cast shape {:?} exceeds GPU limits; reduce the tensor size or enable CPU fallback",
+                self.shape
+            ))
+        })?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift Cast cache lock is poisoned; rebuild the Session and retry".into(),
+            )
+        })?;
+        if compiled
+            .as_ref()
+            .is_none_or(|(dtype, _)| *dtype != input.dtype)
+        {
+            let kernel = if matches!(input.dtype, DataType::Int64 | DataType::Bool) {
+                CastF32Kernel::compile(
+                    &self.backend,
+                    std::slice::from_ref(&self.shape),
+                    self.shape.clone(),
+                )?
+            } else {
+                NumericCastKernel::compile(
+                    &self.backend,
+                    count,
+                    self.shape.clone(),
+                    input.dtype,
+                    self.target,
+                )?
+            };
+            *compiled = Some((input.dtype, kernel));
+        }
+        compiled
+            .as_ref()
+            .expect("Cast was compiled")
+            .1
+            .execute(inputs, outputs)
+    }
+}
+
+struct NumericCastKernel {
+    graph: DeviceGraph,
+    shape: Vec<usize>,
+    source: DataType,
+    target: DataType,
 }
 
 fn validate_disjoint_buffers(
@@ -3724,6 +3847,80 @@ fn validate_disjoint_buffers(
         _ => Err(EpError::KernelFailed(format!(
             "ML Drift {op} input and output buffers overlap or overflow; use separate valid buffers"
         ))),
+    }
+}
+
+impl NumericCastKernel {
+    fn compile(
+        backend: &Arc<Backend>,
+        count: i32,
+        shape: Vec<usize>,
+        source: DataType,
+        target: DataType,
+    ) -> Result<Box<dyn Kernel>> {
+        let mut error = [0; 1024];
+        // SAFETY: count and the type pair were validated before compilation.
+        let handle = unsafe {
+            (backend.cast_numeric)(
+                count,
+                source as i32,
+                target as i32,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        Ok(Box::new(Self {
+            graph: DeviceGraph {
+                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                backend: Arc::clone(backend),
+            },
+            shape,
+            source,
+            target,
+        }))
+    }
+}
+
+impl Kernel for NumericCastKernel {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([input], [output]) = (inputs, outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast requires one input and one output".into(),
+            ));
+        };
+        if input.dtype != self.source
+            || output.dtype != self.target
+            || input.shape != self.shape
+            || output.shape != self.shape
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift Cast input or output differs from the compiled conversion".into(),
+            ));
+        }
+        let source_ptr = input.data_ptr::<u8>();
+        let source_bytes = input.byte_size();
+        let output_bytes = output.byte_size();
+        let output_ptr = output.data_ptr_mut::<u8>();
+        validate_disjoint_buffers("Cast", source_ptr, source_bytes, output_ptr, output_bytes)?;
+        // SAFETY: the enclosing Cast validated the nonempty dense host input.
+        let source = unsafe { std::slice::from_raw_parts(source_ptr, source_bytes) };
+        let mut error = [0; 1024];
+        // SAFETY: the output is writable, disjoint and lives through the synchronous run.
+        unsafe {
+            word_buffer::with_word_buffers(source, output_ptr, output_bytes, |src, dst| {
+                let status = (self.graph.backend.run)(
+                    self.graph.handle.as_ptr(),
+                    [src.cast::<c_void>()].as_ptr(),
+                    [dst.cast::<c_void>()].as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                );
+                if status != 0 {
+                    return Err(diagnostic("execute Cast", &error));
+                }
+                Ok(())
+            })
+        }
     }
 }
 
@@ -4930,6 +5127,23 @@ mod tests {
             trilu
                 .storage_bytes([1, i32::MAX - 3, 1], DataType::Int64)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn numeric_cast_rejects_overlapping_or_overflowing_buffers() {
+        let mut bytes = [0_u8; 16];
+        let start = bytes.as_mut_ptr();
+        assert!(validate_disjoint_buffers("Cast", start, 8, start.wrapping_add(8), 8).is_ok());
+        let error = validate_disjoint_buffers("Cast", start, 8, start.wrapping_add(6), 4)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("buffers overlap") && error.contains("separate valid buffers"));
+        assert!(
+            validate_disjoint_buffers("Cast", usize::MAX as *const u8, 2, start, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
         );
     }
 

@@ -1,0 +1,201 @@
+{
+  "status": "preregistered before timing",
+  "host": "Apple M1 Max; macOS 27.0.1",
+  "seed": 20261209,
+  "blocks_per_workload": 6,
+  "warmups": 16,
+  "measured_calls_per_process": 64,
+  "workload": "T=3,E=3,K=2,H=64,I=64; Q4_0 encoded GroupedMatMul pair and complete routing/activation/reduction",
+  "target": "completed Session::run plus CPU-readable output copy; inputs, oracle and assertions excluded",
+  "correctness": "all 80 calls per process match complete output shape and nonzero unfused reference within 2e-5*max(1,abs(expected)); no CPU fallback",
+  "cold": "report first-call median/range separately; do not include it in steady-state effect",
+  "tracing": "off for all timed processes; separate untimed structural evidence from #3191",
+  "baseline_plugin_sha256": "78dfc61c257627f316d155546581b5b80d89d4da58536a4c3a765eca2760d19b",
+  "candidate_plugin_sha256": "b247a621aab7b78a6d07920a57016bed604f1402c45d1f1c3f0ac1531102406a",
+  "null": "same frozen baseline plugin under a separate label",
+  "lock": "/tmp/onnx-genai-hostlock-darwin.flock, inode 366497966, held for whole sweep",
+  "foreign_load": "capture process CPU observations before each child; abort cohort if a non-ancestor process reports >=90% CPU; this coarse observation cannot prove absence of other GPU activity",
+  "analysis": "one median of 64 samples per process; summarize six process medians per arm and all raw samples. baseline and null are pooled for baseline effect. A/A discrepancy = abs(median(baseline)/median(null)-1). noise = (max(pooled baseline process medians)-min(...))/median(...). qualify improvement only if A/A discrepancy <=0.05, improvement fraction > max(0.05, noise, A/A discrepancy), and candidate beats both baseline labels in every block. Otherwise label unqualified; retain all observations, no favorable reruns or outlier removal. No full-model or residency claim.",
+  "order": [
+    {
+      "workload": "fixed",
+      "block": 0,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 0,
+      "arm": "candidate"
+    },
+    {
+      "workload": "fixed",
+      "block": 0,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 1,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 1,
+      "arm": "candidate"
+    },
+    {
+      "workload": "fixed",
+      "block": 1,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 2,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 2,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 2,
+      "arm": "candidate"
+    },
+    {
+      "workload": "fixed",
+      "block": 3,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 3,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 3,
+      "arm": "candidate"
+    },
+    {
+      "workload": "fixed",
+      "block": 4,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 4,
+      "arm": "candidate"
+    },
+    {
+      "workload": "fixed",
+      "block": 4,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 5,
+      "arm": "null"
+    },
+    {
+      "workload": "fixed",
+      "block": 5,
+      "arm": "baseline"
+    },
+    {
+      "workload": "fixed",
+      "block": 5,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 0,
+      "arm": "null"
+    },
+    {
+      "workload": "mutable",
+      "block": 0,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 0,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 1,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 1,
+      "arm": "null"
+    },
+    {
+      "workload": "mutable",
+      "block": 1,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 2,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 2,
+      "arm": "null"
+    },
+    {
+      "workload": "mutable",
+      "block": 2,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 3,
+      "arm": "null"
+    },
+    {
+      "workload": "mutable",
+      "block": 3,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 3,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 4,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 4,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 4,
+      "arm": "null"
+    },
+    {
+      "workload": "mutable",
+      "block": 5,
+      "arm": "baseline"
+    },
+    {
+      "workload": "mutable",
+      "block": 5,
+      "arm": "candidate"
+    },
+    {
+      "workload": "mutable",
+      "block": 5,
+      "arm": "null"
+    }
+  ]
+}

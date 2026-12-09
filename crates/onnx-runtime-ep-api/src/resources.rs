@@ -199,6 +199,31 @@ impl ResourceFunding {
         self.source.authority.device()
     }
 
+    /// Cold optional capacity only: never invokes pressure or backing creation.
+    pub fn try_reserve(&self, class: ResourceClass, bytes: u64) -> Result<Option<ResourceGrant>> {
+        self.domain
+            .0
+            .manager
+            .try_reserve_external_capacity(
+                &self.source.authority,
+                &self.source.holder,
+                self.source.authority.device().tier,
+                class.memory_role(),
+                bytes,
+            )
+            .map(|capacity| {
+                capacity.map(|capacity| ResourceGrant {
+                    capacity,
+                    funding: self.clone(),
+                    class,
+                })
+            })
+            .map_err(|source| EpError::Backend {
+                operation: "try optional native resource capacity",
+                source: Box::new(source),
+            })
+    }
+
     pub fn reserve(&self, class: ResourceClass, bytes: u64) -> Result<ResourceGrant> {
         let capacity = self
             .domain
@@ -283,7 +308,7 @@ pub struct ResourceScope(Arc<ScopeInner>);
 impl ResourceScope {
     pub fn new(lease: Box<dyn NativeResourceLease>) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| EpError::KernelFailed("native resource scope identities exhausted; recreate the runtime process before preparing more scopes".into()))?;
         Ok(Self(Arc::new(ScopeInner {
             id: ResourceScopeId(NonZeroU64::new(id).expect("scope identities start at one")),
@@ -420,6 +445,63 @@ impl<'a> KernelExecutionContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_native_capacity_declines_each_book_and_allows_healthy_retry() {
+        struct ObservePressure(Arc<std::sync::atomic::AtomicUsize>);
+        impl onnx_runtime_memory_governor::PressureResponder for ObservePressure {
+            fn on_pressure(
+                &self,
+                _: Tier,
+                _: u64,
+            ) -> std::result::Result<u64, onnx_runtime_memory_api::MemoryError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            }
+        }
+        use onnx_runtime_memory_governor::ProcessMemoryLimits;
+        for (process_limit, authority_limit) in [(1024, 2048), (2048, 1024)] {
+            let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+                host_bytes: process_limit,
+                ..ProcessMemoryLimits::UNLIMITED
+            })
+            .unwrap();
+            let books = books(authority_limit);
+            let pressure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let responder: Arc<dyn onnx_runtime_memory_governor::PressureResponder> =
+                Arc::new(ObservePressure(pressure_calls.clone()));
+            let _registration = books
+                .pressure_registry(Tier::Host)
+                .unwrap()
+                .register(&responder)
+                .unwrap();
+            let domain = domain(&manager, books.clone());
+            let funding = domain.funding(DeviceKey::HOST).unwrap();
+            assert!(
+                funding
+                    .try_reserve(ResourceClass::Weights, 1536)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            assert_eq!(books.used(Tier::Host), 0);
+            assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+            assert_eq!(
+                pressure_calls.load(Ordering::Relaxed),
+                0,
+                "optional capacity must not reclaim existing owners"
+            );
+            let healthy = funding
+                .try_reserve(ResourceClass::Weights, 512)
+                .unwrap()
+                .unwrap();
+            assert_eq!(healthy.bytes(), 512);
+            assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
+            drop(healthy);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            assert_eq!(books.used(Tier::Host), 0);
+        }
+    }
+
     #[test]
     fn cold_funding_matches_physical_books_and_process_across_model_domains() {
         let manager = ProcessMemoryManager::new().unwrap();

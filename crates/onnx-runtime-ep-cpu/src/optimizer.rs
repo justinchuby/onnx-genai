@@ -92,9 +92,10 @@ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
 /// device provider claims the remaining standard compute. In particular, a
 /// rejected device decode must not materialize an entire sparse table on CPU.
 pub(crate) fn cpu_routed_preparation_passes() -> Vec<Box<dyn OptimizationPass>> {
-    vec![Box::new(
-        onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion,
-    )]
+    vec![
+        Box::new(onnx_runtime_optimizer::grouped_matmul::GroupedMatMulTransposeFusion),
+        Box::new(onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion),
+    ]
 }
 
 /// Fusing a unique decoded-table consumer preserves sparse reads without

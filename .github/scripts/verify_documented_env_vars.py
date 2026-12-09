@@ -54,6 +54,8 @@ from pathlib import Path
 # listing them here is that dropping the caveat and leaving the name is exactly
 # the mistake this script exists to catch, so the two must be changed together.
 KNOWN_UNIMPLEMENTED: dict[str, str] = {
+    "NXRT_RESOURCE_INCLUDE_DIR": "external MLX plugin build's resource SDK include path; "
+    "topk-reflection-capture reproduction explicitly says this workspace does not consume it",
     "NXRT_EP_CPU_RESEARCH_MLAS": "removed MLAS research-wheel opt-in; retained only in "
     "dated CPU migration history, explicitly documented as removed and not implemented",
     "NXRT_SQNBIT_DECODE_MIN": "removed MLAS SQNBit route threshold; original parameters "

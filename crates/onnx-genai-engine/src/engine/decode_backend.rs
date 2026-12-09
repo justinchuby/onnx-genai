@@ -662,13 +662,14 @@ mod hybrid_expert_backend_tests {
         crate::NativeDecodeDevice::HybridExperts {
             library: "missing-hybrid-target.dylib".into(),
             registration_name: None,
+            session_options: Default::default(),
             provider_name: "test_target".into(),
             device_label: "test_device".into(),
             offload_graph: false,
             host_arenas: crate::NativePluginHostArenaCapacities {
-                weights: 1 << 20,
-                session_workspace: 1 << 20,
-                step_workspace: 1 << 20,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
             },
             cache: onnx_runtime_ep_api::ExpertCachePolicy::new(1 << 20, 0.5, 8).unwrap(),
         }

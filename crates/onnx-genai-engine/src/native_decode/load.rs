@@ -353,6 +353,7 @@ impl NativeDecodeSession {
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
+            session_options,
             provider_name,
             require_full_graph,
             dimension_overrides,
@@ -372,6 +373,7 @@ impl NativeDecodeSession {
                 provider_name,
                 require_full_graph,
                 Arc::clone(&cpu),
+                session_options.clone(),
             )
             .context("initialize native plugin execution provider")?;
             for (port, axis, extent) in dimension_overrides {
@@ -672,6 +674,7 @@ impl NativeDecodeSession {
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
+            session_options,
             provider_name,
             require_full_graph,
             dimension_overrides,
@@ -691,6 +694,7 @@ impl NativeDecodeSession {
                 provider_name,
                 require_full_graph,
                 Arc::clone(&cpu),
+                session_options.clone(),
             )
             .context("initialize native plugin execution provider")?;
             for (port, axis, extent) in dimension_overrides {

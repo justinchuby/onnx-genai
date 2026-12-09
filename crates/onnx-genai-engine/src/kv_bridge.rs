@@ -2367,7 +2367,7 @@ mod tests {
         assert_eq!(payload.head_dim, HEAD_DIM);
         assert!(payload.is_well_formed());
 
-        for l in 0..NUM_LAYERS {
+        for (l, layer) in payload.layers[..NUM_LAYERS].iter().enumerate() {
             for h in 0..NUM_KV_HEADS {
                 for t in 0..NUM_TOKENS {
                     let abs_t = CHUNK_START + t; // absolute token index
@@ -2375,16 +2375,16 @@ mod tests {
                         let idx = (h * NUM_TOKENS + t) * HEAD_DIM + d;
                         let expected = (1000 * l + 100 * h + 10 * abs_t + d) as f32;
                         assert_eq!(
-                            payload.layers[l].key[idx], expected,
+                            layer.key[idx], expected,
                             "layer={l} head={h} token={t}(abs={abs_t}) dim={d}: key mismatch \
                              (got {}, expected {expected})",
-                            payload.layers[l].key[idx]
+                            layer.key[idx]
                         );
                         assert_eq!(
-                            payload.layers[l].value[idx], -expected,
+                            layer.value[idx], -expected,
                             "layer={l} head={h} token={t}(abs={abs_t}) dim={d}: value mismatch \
                              (got {}, expected {expected})",
-                            payload.layers[l].value[idx]
+                            layer.value[idx]
                         );
                     }
                 }
