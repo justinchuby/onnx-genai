@@ -1,5 +1,6 @@
 //! Dense Q8_0 and half-weight projections with bounded GPU tile imports.
 
+use std::ffi::c_void;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -125,6 +126,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         matrix: Matrix::from_node(node)?,
         backend,
         compiled: Mutex::new([None, None]),
+        immutable_weights: false,
     }))
 }
 
@@ -132,14 +134,51 @@ struct PackedMatMul {
     matrix: Matrix,
     backend: Arc<Backend>,
     compiled: Mutex<[Option<CompiledTile>; 2]>,
+    immutable_weights: bool,
 }
 
 struct CompiledTile {
     dimensions: [usize; 2],
     graph: DeviceGraph,
+    resident_weights: Option<usize>,
+}
+
+struct FillWeights<'a> {
+    weights: &'a [u8],
+    resident: &'a mut Option<usize>,
+}
+
+unsafe extern "C" fn fill_immutable_weights(
+    context: *mut c_void,
+    destination: *mut c_void,
+    bytes: usize,
+) -> i32 {
+    // SAFETY: RunFilled borrows the context and provides exclusive writable storage
+    // for this graph port throughout the callback.
+    let fill = unsafe { &mut *context.cast::<FillWeights<'_>>() };
+    let len = fill.weights.len();
+    if destination.is_null() || bytes < len || bytes - len >= 4 {
+        return 1;
+    }
+    let address = destination as usize;
+    if *fill.resident != Some(address) {
+        // SAFETY: the complete source and destination are disjoint, and the
+        // excess bytes are only the padding for the final word.
+        unsafe {
+            let dst = destination.cast::<u8>();
+            std::ptr::copy_nonoverlapping(fill.weights.as_ptr(), dst, len);
+            std::ptr::write_bytes(dst.add(len), 0, bytes - len);
+        }
+        *fill.resident = Some(address);
+    }
+    0
 }
 
 impl Kernel for PackedMatMul {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.immutable_weights = constants.get(1) == Some(&true);
+    }
+
     fn mapped_input_slots(&self) -> &[usize] {
         if self.backend.run_mapped.is_some() {
             &[1]
@@ -218,66 +257,94 @@ impl Kernel for PackedMatMul {
             for start_col in (0..n).step_by(column_tile) {
                 let columns = column_tile.min(n - start_col);
                 let weights = &bank[start_col * row_bytes..(start_col + columns) * row_bytes];
-                let weight_words = WordInput::new(weights);
                 let key = [row_count, columns];
                 let slot = &mut compiled[usize::from(columns != column_tile)];
-                let graph = match slot.as_ref() {
-                    Some(tile) if tile.dimensions == key => &tile.graph,
-                    _ => {
-                        let activation = [1, 1, row_count as i32, k as i32];
-                        let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
-                        let output = [1, 1, row_count as i32, columns as i32];
-                        let handle = if self.matrix.weights == DataType::Uint8 {
-                            builder::packed_matrix(
-                                &self.backend.builder_api,
-                                activation,
-                                words,
-                                output,
-                                partials as i32,
-                                &shader(columns, k / block, bytes, row_bytes, partials),
-                            )?
-                        } else if row_count == 1
-                            && k >= HALF_VALUES_PER_PARTIAL
-                            && k.is_multiple_of(4)
-                        {
-                            let half_partials =
-                                k.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
-                            builder::packed_matrix(
-                                &self.backend.builder_api,
-                                activation,
-                                words,
-                                output,
-                                half_partials as i32,
-                                &half_dot(self.matrix.weights, columns, k, half_partials),
-                            )?
-                        } else {
-                            builder::transposed_half_matrix(
-                                &self.backend.builder_api,
-                                activation,
-                                words,
-                                output,
-                                &half_transpose(self.matrix.weights, k),
-                            )?
-                        };
-                        &slot
-                            .insert(CompiledTile {
-                                dimensions: key,
-                                graph: DeviceGraph {
-                                    handle,
-                                    backend: Arc::clone(&self.backend),
-                                },
-                            })
-                            .graph
-                    }
-                };
-                let pointers = [activation.as_ptr().cast(), weight_words.as_ptr().cast()];
-                let run = |destination: *mut u32| {
+                if slot.as_ref().is_none_or(|tile| tile.dimensions != key) {
+                    let activation = [1, 1, row_count as i32, k as i32];
+                    let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
+                    let output = [1, 1, row_count as i32, columns as i32];
+                    let handle = if self.matrix.weights == DataType::Uint8 {
+                        builder::packed_matrix(
+                            &self.backend.builder_api,
+                            activation,
+                            words,
+                            output,
+                            partials as i32,
+                            &shader(columns, k / block, bytes, row_bytes, partials),
+                        )?
+                    } else if row_count == 1 && k >= HALF_VALUES_PER_PARTIAL && k.is_multiple_of(4)
+                    {
+                        let half_partials = k.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
+                        builder::packed_matrix(
+                            &self.backend.builder_api,
+                            activation,
+                            words,
+                            output,
+                            half_partials as i32,
+                            &half_dot(self.matrix.weights, columns, k, half_partials),
+                        )?
+                    } else {
+                        builder::transposed_half_matrix(
+                            &self.backend.builder_api,
+                            activation,
+                            words,
+                            output,
+                            &half_transpose(self.matrix.weights, k),
+                        )?
+                    };
+                    *slot = Some(CompiledTile {
+                        dimensions: key,
+                        graph: DeviceGraph {
+                            handle,
+                            backend: Arc::clone(&self.backend),
+                        },
+                        resident_weights: None,
+                    });
+                }
+                let tile = slot.as_mut().expect("tile was compiled");
+                let graph = &tile.graph;
+                let mut run = |destination: *mut u32| {
                     let mut error = [0; 1024];
                     let outputs = [destination.cast()];
+                    let mapping = packed.mapped_source();
+                    // Use the graph's existing owned weight buffer for a single
+                    // immutable bank. Each cached graph has its own stable port.
+                    if self.immutable_weights
+                        && columns == n
+                        && mapping.is_none()
+                        && let Some(run_filled) = graph.backend.run_filled
+                    {
+                        let mut fill = FillWeights {
+                            weights,
+                            resident: &mut tile.resident_weights,
+                        };
+                        // SAFETY: the callback context and activation are valid
+                        // through the synchronous run and the port is never rebound
+                        // by another launch while holding this cache lock.
+                        let status = unsafe {
+                            run_filled(
+                                graph.handle.as_ptr(),
+                                [activation.as_ptr().cast(), std::ptr::null()].as_ptr(),
+                                outputs.as_ptr(),
+                                1,
+                                fill_immutable_weights,
+                                (&mut fill as *mut FillWeights<'_>).cast(),
+                                error.as_mut_ptr(),
+                                error.len(),
+                            )
+                        };
+                        match status {
+                            0 => return Ok(()),
+                            2 => {}
+                            _ => return Err(diagnostic("execute resident packed MatMul", &error)),
+                        }
+                    }
+                    let weight_words = WordInput::new(weights);
+                    let pointers = [activation.as_ptr().cast(), weight_words.as_ptr().cast()];
                     // SAFETY: the two source tiles and destination have compiled extents.
                     // The optional immutable mapping lives through synchronous Run.
                     let status = unsafe {
-                        match (graph.backend.run_mapped, packed.mapped_source()) {
+                        match (graph.backend.run_mapped, mapping) {
                             (Some(run_mapped), Some(backing))
                                 if weights.as_ptr().cast() == pointers[1] =>
                             {

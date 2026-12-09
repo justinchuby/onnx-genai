@@ -635,15 +635,22 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
-    for (dtype, k, n, external) in [
-        (DataType::Uint8, 352, 5, false),
-        (DataType::Float16, 9, 5, false),
-        (DataType::BFloat16, 9, 5, false),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Source {
+        Runtime,
+        Inline,
+        Mapped,
+    }
+    for (dtype, k, n, source) in [
+        (DataType::Uint8, 352, 5, Source::Runtime),
+        (DataType::Float16, 9, 5, Source::Runtime),
+        (DataType::BFloat16, 9, 5, Source::Runtime),
         // Exercise a partial final K segment and a tail output slice.
-        (DataType::BFloat16, 132, 5, false),
+        (DataType::BFloat16, 132, 5, Source::Runtime),
         // Cover the large, densely packed Metal input upload path.
-        (DataType::Float16, 512, 64, false),
-        (DataType::Float16, 512, 64, true),
+        (DataType::Float16, 512, 64, Source::Runtime),
+        (DataType::Float16, 512, 64, Source::Mapped),
+        (DataType::Uint8, 512, 133, Source::Inline),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 29);
@@ -652,7 +659,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         if dtype == DataType::Uint8 {
             for block in 0..n * k / 32 {
                 bytes.extend_from_slice(
-                    &half::f16::from_f32((block + 1) as f32 / 128.0)
+                    &half::f16::from_f32((block % 17 + 1) as f32 / 128.0)
                         .to_bits()
                         .to_le_bytes(),
                 );
@@ -687,7 +694,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         graph.add_input(input);
         let mut store = onnx_runtime_loader::WeightStore::with_mapping_admission(mapping.clone());
         let directory = tempfile::tempdir()?;
-        if external {
+        if source == Source::Mapped {
             let path = directory.path().join("weights.bin");
             let offset = 32;
             let mut backing = vec![0; bytes.len() + (64 << 10)];
@@ -703,6 +710,15 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                     dtype,
                     dims: weight_shape.clone(),
                 },
+            );
+        } else if source == Source::Inline {
+            graph.initializers.insert(
+                weights,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    dtype,
+                    weight_shape.clone(),
+                    bytes.clone(),
+                ))),
             );
         } else {
             graph.add_input(weights);
@@ -771,13 +787,13 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
             .build()?;
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
-        for rows in [1, 19, 2] {
+        for rows in [1, 1, 19, 2, 2] {
             let values = (0..rows * k)
                 .map(|index| (index % 23) as f32 / 16.0 - 0.5)
                 .collect::<Vec<_>>();
             let x = Tensor::from_f32(&[rows, k], &values)?;
             let inputs = [("x", &x), ("weights", &weights)];
-            let bindings = &inputs[..if external { 1 } else { 2 }];
+            let bindings = &inputs[..if source == Source::Runtime { 2 } else { 1 }];
             let expected = reference.run(bindings)?[0].to_vec_f32();
             let before = unsafe { runs() };
             let actual = session.run(bindings)?[0].to_vec_f32();
