@@ -132,6 +132,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                 "mlx_affine",
                 "mlx",
                 host.clone(),
+                Default::default(),
             )
             .unwrap(),
         )

@@ -422,6 +422,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
                 "mlx_runtime_quant",
                 "mlx",
                 cpu.clone(),
+                Default::default(),
             )
             .unwrap(),
         );
@@ -620,6 +621,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = quantized_projection_graph(4, None);
@@ -814,6 +816,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = quantized_projection_graph(4, None);
@@ -1058,6 +1061,7 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = Graph::new();
@@ -1264,6 +1268,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
         "mlx_shared_a",
         "mlx",
         cpu_a.clone(),
+        Default::default(),
     )
     .unwrap();
     let plugin_b = crate::PluginExecutionProvider::new(
@@ -1272,6 +1277,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
         "mlx_shared_b",
         "mlx",
         cpu_b.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = Graph::new();
@@ -1470,6 +1476,7 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
         "mlx_fixed_source_owner",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let source_path = std::env::temp_dir().join(format!(

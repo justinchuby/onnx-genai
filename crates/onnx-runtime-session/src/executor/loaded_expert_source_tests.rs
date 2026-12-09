@@ -326,6 +326,7 @@ fn check_loaded_sources(q4: bool) {
             "mlx_loaded_experts",
             "mlx",
             host.clone(),
+            Default::default(),
         )
         .unwrap(),
     );

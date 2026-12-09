@@ -213,6 +213,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
             "mlx_source_reuse",
             "mlx",
             host.clone(),
+            Default::default(),
         )
         .unwrap(),
     );

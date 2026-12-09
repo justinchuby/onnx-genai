@@ -662,6 +662,7 @@ mod hybrid_expert_backend_tests {
         crate::NativeDecodeDevice::HybridExperts {
             library: "missing-hybrid-target.dylib".into(),
             registration_name: None,
+            session_options: Default::default(),
             provider_name: "test_target".into(),
             device_label: "test_device".into(),
             offload_graph: false,

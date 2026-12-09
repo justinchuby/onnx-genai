@@ -5,10 +5,9 @@
 //! plugin loaded via `dlopen` — implements the same [`ExecutionProvider`]
 //! trait; only the loading mechanism differs.
 //!
-//! This is a **Phase 1 skeleton**: trait and type *signatures* are real and
-//! reference the [`onnx_runtime_ir`] contract, but method bodies live in the
-//! concrete EP crates (e.g. `onnx-runtime-ep-cpu`). Zero-copy tensor views and
-//! the ORT ABI bridge require `unsafe` FFI and are stubbed here.
+//! Traits and types share the [`onnx_runtime_ir`] contract across concrete
+//! backends. The native ORT plugin bridge implements graph claim/compile,
+//! owned callback lifetimes, Host tensor staging and cold session options.
 //!
 //! ## Modules
 //! * [`provider`] — [`ExecutionProvider`], [`EpConfig`], device buffers/fences.
@@ -17,7 +16,7 @@
 //! * [`epcontext`] — [`EpContext`] runtime form + `source`-keyed [`EpContextRegistry`] (§55).
 //! * [`tensor`] — [`TensorView`] / [`TensorMut`] zero-copy device views.
 //! * [`weight`] — capability-negotiated lazy [`WeightHandle`] delivery.
-//! * [`abi`] — ORT graph ABI bridge for legacy plugin EPs (Phase 2).
+//! * [`abi`] — native Host for ORT plugin graph/compile/compute and configuration APIs.
 //! * [`host_parallel`] — the host runtime's own thread pool, borrowed per compute call.
 
 // This crate hands raw pointers across an FFI boundary, so keeping a Rust

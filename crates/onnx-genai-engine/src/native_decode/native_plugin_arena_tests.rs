@@ -23,6 +23,7 @@ fn plugin(host_arenas: Option<NativePluginHostArenaCapacities>) -> NativeDecodeD
     NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),

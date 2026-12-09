@@ -88,6 +88,41 @@ free-running generation, bounded GPU residency or selective paging.
 
 ## Configuration
 
+Plugin construction takes an explicit `PluginSessionOptions` owner in addition
+to its library, registration, names and CPU Host. Native Engine `Plugin` and
+`HybridExperts` devices carry the same `session_options` value through decoder,
+external-KV, workflow and expert-body creation. Empty options preserve backend
+settings; keys and values must be UTF-8 without NUL and keys must be unique.
+
+```rust
+use onnx_runtime_ep_api::abi::PluginSessionOptions;
+let options = PluginSessionOptions::new([
+    ("ep.mlx.cache_limit_bytes".into(), "536870912".into()),
+])?;
+```
+
+The generic bridge copies neither vendor policy nor quota logic into dispatch.
+It supplies ORT's `HasSessionConfigEntry`/`GetSessionConfigEntry` during the cold
+`CreateEp` call; the plugin must copy its settings before returning. Capability
+queries and compiled plans use the same factory construction and RAII teardown
+against a pinned configured image, including when creation or discovery fails. Debug formatting lists keys
+without printing potentially sensitive values.
+
+For the checkpoint probe, use `--plugin-option KEY VALUE` for each entry. Native
+options belong to the explicitly configured provider, rather than the Session
+builder's runtime optimization options. MLX cache and wired settings affect its
+shared process allocator and persist after session teardown; choose consistent
+settings before starting work. A cache limit controls reusable free buffers,
+not total active memory, physical residency or expert placement. No limit is
+selected automatically, and no new per-inference option query, reservation or
+quota return is added.
+
+The standalone Host advertises its actual CPU Host-device identity to the
+explicit backend; it does not infer or synthesize a GPU inventory from a provider
+name. A backend must accept that Host binding or manage its own accelerator
+context. This bridge is not a replacement for ORT's full hardware enumeration.
+
+
 Configure and initialize the Host CPU provider with the session's resources and
 weight store first. The placement fork shares that context and its existing
 workspace pool; it does not replace the Host provider used by the plugin.
@@ -103,7 +138,7 @@ fn place_expert_one(
     mlx_library: PathBuf,
 ) -> Result<Arc<CpuExecutionProvider>> {
     let target = Arc::new(PluginExecutionProvider::new(
-        mlx_library, None, "mlx", "mlx", host.clone(),
+        mlx_library, None, "mlx", "mlx", host.clone(), Default::default(),
     )?);
     host.fork_with_expert_body_provider(
         target, vec![1], ExpertPlacementPolicy::StaticEligible,
@@ -560,6 +595,7 @@ let config = EngineConfig {
     native_device: Some(NativeDecodeDevice::HybridExperts {
         library: plugin_library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: plugin_provider,
         device_label: plugin_device,
         host_arenas: NativePluginHostArenaCapacities {

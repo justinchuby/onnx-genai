@@ -1468,6 +1468,7 @@ fn whole_graph_control_flow_executes_through_native_plugin_session() {
             )
             .expect("initialize configured plugin CPU fallback"),
         ),
+        Default::default(),
     )
     .unwrap();
     let bytes =

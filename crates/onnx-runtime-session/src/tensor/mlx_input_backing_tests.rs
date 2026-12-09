@@ -195,6 +195,7 @@ fn check(compiled: bool) {
             "registered_input_fixture",
             "mlx",
             cpu.clone(),
+            Default::default(),
         )
         .unwrap(),
     );
@@ -479,6 +480,7 @@ fn completion_gate(mode: u32, scoped: bool) {
                 "completion_gate_fixture",
                 "mlx",
                 cpu.clone(),
+                Default::default(),
             )
             .unwrap(),
         );
