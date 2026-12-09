@@ -1852,16 +1852,16 @@ const NxrtDriftLoweringValue *LoweringElementwise(
   return nullptr;
 }
 
-ml_drift::TensorHandle AddBinaryShader(
+ml_drift::TensorHandle AddShapedBinaryShader(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &left,
-    const ml_drift::TensorHandle &right, const char *code, size_t code_len) {
+    const ml_drift::TensorHandle &right, const ml_drift::BHWC &shape,
+    const char *code, size_t code_len) {
   using namespace ml_drift;
   if (!code || code_len == 0) {
     throw std::invalid_argument(
         "ML Drift custom operation requires nonempty shader code");
   }
-  const auto output =
-      builder.AddTensor(left.tensor_desc.GetBHWCShape(), DataType::kFloat32);
+  const auto output = builder.AddTensor(shape, DataType::kFloat32);
   auto operation = std::make_unique<GPUOperation>();
   operation->AddSrcTensor("left", left.tensor_desc);
   operation->AddSrcTensor("right", right.tensor_desc);
@@ -1871,6 +1871,13 @@ ml_drift::TensorHandle AddBinaryShader(
   builder.AddGpuOperation({left, right}, output, std::move(operation),
                           "onnx_float_binary");
   return output;
+}
+
+ml_drift::TensorHandle AddBinaryShader(
+    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &left,
+    const ml_drift::TensorHandle &right, const char *code, size_t code_len) {
+  return AddShapedBinaryShader(builder, left, right,
+                               left.tensor_desc.GetBHWCShape(), code, code_len);
 }
 
 const NxrtDriftLoweringValue *LoweringAddGpuOperation(
@@ -1934,13 +1941,21 @@ struct PersistentDriftBuilder {
                 ml_drift::CalculationsPrecision::kF32,
                 ml_drift::TensorStorageType::kBuffer) {}
 
-  const ml_drift::TensorHandle &value(uint32_t id) const {
+  const ml_drift::TensorHandle &value(
+      uint32_t id, ml_drift::DataType type = ml_drift::DataType::kFloat32) const {
     if (id >= values.size()) {
       throw std::invalid_argument(
           "ML Drift builder value " + std::to_string(id) +
           " is out of range; use an initialized value from this builder");
     }
-    return values[id];
+    const auto &value = values[id];
+    if (value.tensor_desc.GetDataType() != type) {
+      throw std::invalid_argument(
+          "ML Drift builder value " + std::to_string(id) + " must be " +
+          (type == ml_drift::DataType::kInt32 ? "INT32" : "FP32") +
+          "; use an operand with matching storage");
+    }
+    return value;
   }
 };
 
@@ -2032,16 +2047,23 @@ void ReleaseDriftBuilder(void *opaque) {
   delete static_cast<PersistentDriftBuilder *>(opaque);
 }
 
-uint32_t DriftBuilderInput(void *opaque, const int32_t shape[4], char *error,
-                           size_t error_size) {
+uint32_t DriftBuilderTypedInput(void *opaque, const int32_t shape[4],
+                                ml_drift::DataType type, char *error,
+                                size_t error_size) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
     const auto dimensions = BuilderShape(shape);
-    auto value = context.builder->AddTensor(dimensions, ml_drift::DataType::kFloat32);
+    auto value = context.builder->AddTensor(dimensions, type);
     context.imported.insert(value.id);
     context.graph->inputs.push_back(value.id);
-    context.graph->input_ports.push_back({dimensions});
+    context.graph->input_ports.push_back({dimensions, type});
     return value;
   });
+}
+
+uint32_t DriftBuilderInput(void *opaque, const int32_t shape[4], char *error,
+                           size_t error_size) {
+  return DriftBuilderTypedInput(opaque, shape, ml_drift::DataType::kFloat32,
+                                error, error_size);
 }
 
 uint32_t DriftBuilderConstant(void *opaque, const int32_t shape[4],
@@ -2216,15 +2238,96 @@ uint32_t DriftBuilderRmsNormalization(void *opaque, uint32_t value,
     return context.builder->RMSNormalization(context.value(value), epsilon);
   });
 }
+
+uint32_t DriftBuilderInputI32(void *opaque, const int32_t shape[4], char *error,
+                              size_t error_size) {
+  return DriftBuilderTypedInput(opaque, shape, ml_drift::DataType::kInt32,
+                                error, error_size);
+}
+
+uint32_t DriftBuilderCastI64WordsToF32(void *opaque, uint32_t value, char *error,
+                                     size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    const auto &source = context.value(value, ml_drift::DataType::kInt32);
+    const auto shape = source.tensor_desc.GetBHWCShape();
+    if (shape.b != 1 || shape.h != 1 || shape.c != 2 ||
+        shape.w > (std::numeric_limits<int32_t>::max() - 3) / 4) {
+      throw std::invalid_argument(
+          "ML Drift builder INT64 cast requires INT32 input shape [1,1,N,2] within the GPU indexing limit");
+    }
+    return LowerI64ToF32(*context.builder, source);
+  });
+}
+
+uint32_t DriftBuilderBatchedMatMul(void *opaque, uint32_t left, uint32_t right,
+                                   char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    const auto &a = context.value(left);
+    const auto &b = context.value(right);
+    const auto lhs = a.tensor_desc.GetBHWCShape();
+    const auto rhs = b.tensor_desc.GetBHWCShape();
+    if (lhs.b != 1 || rhs.b != 1 || lhs.c != rhs.w ||
+        (rhs.h != 1 && lhs.h != rhs.h)) {
+      throw std::invalid_argument(
+          "ML Drift builder BatchedMatMul requires [1,batch,rows,K] and "
+          "[1,batch-or-one,K,columns] operands with matching K");
+    }
+    const int32_t output[] = {1, lhs.h, lhs.w, rhs.c};
+    Channels(output, 4);
+    const auto result = context.builder->BatchedMatMul(a, b);
+    nxrt_drift::Check("Lower ML Drift builder BatchedMatMul", result.status());
+    return *result;
+  });
+}
+
+uint32_t DriftBuilderFullyConnected(void *opaque, uint32_t input,
+                                     uint32_t output_channels,
+                                     void *weights_context, NxrtDriftFillWeights fill,
+                                     char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    if (!fill || output_channels == 0 || output_channels > INT32_MAX) {
+      throw std::invalid_argument(
+          "ML Drift builder FullyConnected requires a weight initializer and a positive output channel count");
+    }
+    const auto &source = context.value(input);
+    const auto shape = source.tensor_desc.GetBHWCShape();
+    const auto channels = static_cast<int32_t>(output_channels);
+    const int32_t output[] = {shape.b, shape.h, shape.w, channels};
+    Channels(output, 4);
+    const int32_t weights[] = {channels, 1, 1, shape.c};
+    const auto weight_count = static_cast<size_t>(Channels(weights, 4));
+    ml_drift::FullyConnectedAttributes projection;
+    projection.weights.shape = ml_drift::OHWI(channels, 1, 1, shape.c);
+    projection.weights.data.resize(weight_count);
+    if (fill(weights_context, projection.weights.data.data(), weight_count) != 0) {
+      throw std::invalid_argument(
+          "ML Drift builder FullyConnected weight initialization failed; check the OHWI weight shape and extent");
+    }
+    return context.builder->FullyConnected(source, projection);
+  });
+}
+
+uint32_t DriftBuilderAddShapedGpuOperation(void *opaque, uint32_t left,
+                                           uint32_t right, const int32_t output[4],
+                                           const char *code, size_t code_len,
+                                           char *error, size_t error_size) {
+  return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
+    return AddShapedBinaryShader(*context.builder, context.value(left),
+                                 context.value(right), BuilderShape(output),
+                                 code, code_len);
+  });
+}
 }  // namespace
 
-extern "C" const NxrtDriftBuilderApi *nxrt_drift_builder_api_v1() {
-  static constexpr NxrtDriftBuilderApi api{
+extern "C" const NxrtDriftBuilderApiV2 *nxrt_drift_builder_api_v2() {
+  static constexpr NxrtDriftBuilderApiV2 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,
       FinalizeDriftBuilder, DriftBuilderConcat, DriftBuilderSoftmax,
-      DriftBuilderReduceMean, DriftBuilderRmsNormalization};
+      DriftBuilderReduceMean, DriftBuilderRmsNormalization, DriftBuilderInputI32,
+      DriftBuilderCastI64WordsToF32, DriftBuilderBatchedMatMul,
+      DriftBuilderFullyConnected, DriftBuilderAddShapedGpuOperation};
   return &api;
 }
 

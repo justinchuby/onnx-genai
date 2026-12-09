@@ -289,16 +289,16 @@ impl Backend {
                     .map_err(symbol_error)?,
                 builder_api: {
                     let get: libloading::Symbol<region::builder::GetApi> = library
-                        .get(b"nxrt_drift_builder_api_v1")
+                        .get(b"nxrt_drift_builder_api_v2")
                         .map_err(symbol_error)?;
                     let raw = get().as_ref().ok_or_else(|| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: "Drift backend returned no v1 builder table; rebuild the matching plugin and backend".into(),
+                        reason: "Drift backend returned no v2 builder table; rebuild the matching plugin and backend".into(),
                     })?;
                     region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
                         reason: format!(
-                            "Drift v1 builder omits {name}; rebuild the matching plugin and backend"
+                            "Drift v2 builder omits {name}; rebuild the matching plugin and backend"
                         ),
                     })?
                 },

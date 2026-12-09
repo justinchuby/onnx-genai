@@ -214,11 +214,16 @@ typedef struct NxrtDriftBuilderOutput {
   int32_t shape[4];
 } NxrtDriftBuilderOutput;
 
+// Fill the temporary dense FP32 OHWI weight storage synchronously. Return zero
+// on success. The callback must not retain the storage or unwind.
+typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
+                                        size_t weight_count);
+
 // The builder is an owned, single-threaded handle. Release it exactly once,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApi {
+typedef struct NxrtDriftBuilderApiV2 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -250,10 +255,23 @@ typedef struct NxrtDriftBuilderApi {
                            char *, size_t);
   uint32_t (*rms_normalization)(void *builder, uint32_t value, float epsilon,
                                  char *, size_t);
-} NxrtDriftBuilderApi;
+  uint32_t (*input_i32)(void *builder, const int32_t shape[4], char *, size_t);
+  // A pair of INT32 words stores the low and high bits of each INT64 operand.
+  uint32_t (*cast_i64_words_to_f32)(void *builder, uint32_t value, char *, size_t);
+  uint32_t (*batched_matmul)(void *builder, uint32_t left, uint32_t right,
+                             char *, size_t);
+  uint32_t (*fully_connected)(void *builder, uint32_t input,
+                               uint32_t output_channels, void *weights_context,
+                               NxrtDriftFillWeights fill, char *, size_t);
+  // Like add_gpu_operation with an independently declared FP32 output shape.
+  uint32_t (*add_shaped_gpu_operation)(void *builder, uint32_t left,
+                                       uint32_t right, const int32_t output[4],
+                                       const char *code, size_t code_len,
+                                       char *, size_t);
+} NxrtDriftBuilderApiV2;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApi *nxrt_drift_builder_api_v1(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV2 *nxrt_drift_builder_api_v2(void);
 
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,

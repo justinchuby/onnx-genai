@@ -1,7 +1,9 @@
 //! Compile static FP32 regions into one ML Drift graph.
 
 pub(super) mod builder;
+mod matmul_shader;
 mod plan;
+mod projection;
 mod rewrites;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
