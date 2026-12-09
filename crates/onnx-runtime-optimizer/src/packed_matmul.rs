@@ -247,25 +247,21 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
         }
         let mut proposals = Vec::new();
         for ((activation, depth), siblings) in by_activation {
-            // Bound the group to keep staging allocations proportional to one projection.
-            for siblings in siblings.chunks(4) {
+            // Try one submission for two adjacent groups when the provider can
+            // still stage the combined banks. Keep the smaller groups when it cannot.
+            let propose = |siblings: &[(Vec<NodeId>, ValueId, ValueId, usize, DataType)]| {
                 if siblings.len() < 2
                     || siblings
                         .iter()
                         .all(|(_, _, _, _, dtype)| *dtype == DataType::Float32)
                 {
-                    continue;
+                    return None;
                 }
-                let Some(depth) = i64::try_from(depth).ok() else {
-                    continue;
-                };
-                let Some(widths) = siblings
+                let depth = i64::try_from(depth).ok()?;
+                let widths = siblings
                     .iter()
                     .map(|(_, _, _, width, _)| i64::try_from(*width).ok())
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    continue;
-                };
+                    .collect::<Option<Vec<_>>>()?;
                 let mut members: Vec<_> = siblings
                     .iter()
                     .flat_map(|(members, _, _, _, _)| members.iter().copied())
@@ -302,13 +298,19 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                             .collect(),
                     ),
                 );
-                if matcher.first_escaping_use(&members, &outputs).is_none()
-                    && (self.accepts)(&fused)
-                {
-                    proposals.push(ClosedReplacement {
+                (matcher.first_escaping_use(&members, &outputs).is_none() && (self.accepts)(&fused))
+                    .then_some(ClosedReplacement {
                         source_nodes: members,
                         replacement: fused,
-                    });
+                    })
+            };
+            for candidates in siblings.chunks(8) {
+                if candidates.len() > 4
+                    && let Some(replacement) = propose(candidates)
+                {
+                    proposals.push(replacement);
+                } else {
+                    proposals.extend(candidates.chunks(4).filter_map(propose));
                 }
             }
         }
@@ -397,6 +399,47 @@ mod tests {
             vec![output],
         ));
         graph
+    }
+
+    #[test]
+    fn parallel_projection_combines_the_tail_only_when_admitted() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        use onnx_runtime_ir::static_shape as shape;
+        let activation = graph.create_value(DataType::Float32, shape([1, 32]));
+        graph.add_input(activation);
+        for _ in 0..5 {
+            let weight = graph.create_value(DataType::Uint8, shape([68]));
+            graph.add_input(weight);
+            let output = graph.create_value(DataType::Float32, shape([1, 2]));
+            graph.add_output(output);
+            let mut op = Node::new(
+                NodeId(0),
+                packed_matmul::OP,
+                vec![Some(activation), Some(weight)],
+                vec![output],
+            );
+            op.domain = RUNTIME_DOMAIN.into();
+            op.version = Some(1);
+            op.attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            op.attributes
+                .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+            graph.insert_node(op);
+        }
+        let full = ParallelPackedMatMulFusion::selecting(|_| true)
+            .closed_replacements(&graph)
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].source_nodes.len(), 5);
+        assert_eq!(full[0].replacement.outputs.len(), 5);
+
+        let limited = ParallelPackedMatMulFusion::selecting(|op| op.outputs.len() <= 4)
+            .closed_replacements(&graph)
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].source_nodes.len(), 4);
+        assert_eq!(limited[0].replacement.outputs.len(), 4);
     }
 
     #[test]
