@@ -1,0 +1,44 @@
+{
+  "runtime_base_commit": "e2abaeb8a23c5dea0f85fec792350a677ad82e94",
+  "protocol_commit": "b471994fc0dc608d718a4e684f4a365547f62e4d",
+  "probe_sha256": "578dfe991fff29e1fc9e00bb67d8cf63eb86f6d020fb44ff999c9b214a495055",
+  "plugin_sha256": "cff161515f78b66dd3a1873315de6a9bec3cf0ac0537f7ab0238ec4e5c873bb4",
+  "plugin_source_commit": "fc6af84946c37aa0a751866c7245e400e6de3119",
+  "device": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+  "rust": "1.100.1 (20ddd0171 2026-11-25)",
+  "sha256": {
+    "summary.json": "cf0c30b7fe278e8e83f6abe1db729c5740deed16b68a8802ad8702dae07ad6b7",
+    "probe-build.json": "28310cb0be29105ff823952f44fde2089aebf805ff9cf03158dbaa6ceda839db",
+    "cohort.tar.gz": "31b56275fc8643f901cbda47a64eab255295ba7adb4e7971a08b89d90298e2b7",
+    "run_model.py": "361464f0ad72e0554eeff33feeaa5251dc0dc2d21d84bc242a02007188a4f6ea",
+    "summarize.py": "01efc68edfe134b1aa530f7372767505fd0df85162c8331f006aec76752e358a",
+    "logits-index.json": "3f1fb2b3dc84d8dfc2ce8f1206a90d842ca5eb6d798b96de313820e0e55dba48",
+    "README.md": "77d5e028f361e23b2ad0098a3ea2a7b79978104701d17aae817d6bc45cd2512a",
+    "darwin_usage.py": "a9f533c0c500e5aea6e14c4a5a7ff8eaa41ac6160698fcfc5ccff337e68dbce2",
+    "probe-build.jsonl.gz": "0f197492306d27cba4072248bcf5ab584b8165aa442faf1987a922decca9f961",
+    "verify.py": "657f4b347ab9eefbf1da973f0af404e38af1907cc8a24c6bd6d1a06853390745",
+    "logits/bc5a2718e0698ad7de52cafcd7648ecf73517e7fd79662e9447b36d9cebdc44b.f32.gz": "28734c4411118a29be930a93b5eb766340769c48b812a12d22b9a01fc165acb8",
+    "logits/eb28c06fcf073d99cf50525edbbc6e87882b2a042b89656597497a467ac375bb.f32.gz": "49b5d1e2040431634b7a56d98ec9b22bfb1ac9f72e9db757486be0617afc8c37",
+    "logits/6bd09f8cd53c04a5187cb2815905becb4d82158ea19314156c0e73d05955e076.f32.gz": "a92b80623216d53fc42e7522fad228ddad5c9895b6a6067dbd79daaff71fda41",
+    "logits/bbfb5b1ec7adcce62211fa789e9155123eaf25024f3b993750167a2bd7ff4c43.f32.gz": "381d3fc88d19838b6767d21b0177f9eae12057e45ebef14bdf8cb4622a84b574"
+  },
+  "model_members": [
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "bytes": 10948032,
+      "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "bytes": 27989660224,
+      "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+    },
+    {
+      "name": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "bytes": 4897230240,
+      "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+    }
+  ],
+  "model_repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+  "model_revision": "06c1bf24df22f0045948928730f4ac8169a81f30"
+}

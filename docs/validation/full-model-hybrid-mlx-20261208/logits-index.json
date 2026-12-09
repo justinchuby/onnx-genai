@@ -1,0 +1,42 @@
+[
+  {
+    "path": "cpu/checkpoint.run0.step0.f32",
+    "sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa",
+    "blob": "../current-mlx-full-model-20261208/logits/38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa.f32.gz"
+  },
+  {
+    "path": "cpu/checkpoint.run0.step1.f32",
+    "sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae",
+    "blob": "../current-mlx-full-model-20261208/logits/809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae.f32.gz"
+  },
+  {
+    "path": "cpu/checkpoint.run1.step0.f32",
+    "sha256": "38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa",
+    "blob": "../current-mlx-full-model-20261208/logits/38fab83e3eaee4ca93151359f0d40aeddee60b30588d532b930b4f7a1f619eaa.f32.gz"
+  },
+  {
+    "path": "cpu/checkpoint.run1.step1.f32",
+    "sha256": "809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae",
+    "blob": "../current-mlx-full-model-20261208/logits/809bd8c8c01c5dc2efd3c49a7c3bb9a736556ee690b006c48e120c8a6cde0cae.f32.gz"
+  },
+  {
+    "path": "hybrid/checkpoint.run0.step0.f32",
+    "sha256": "bc5a2718e0698ad7de52cafcd7648ecf73517e7fd79662e9447b36d9cebdc44b",
+    "blob": "logits/bc5a2718e0698ad7de52cafcd7648ecf73517e7fd79662e9447b36d9cebdc44b.f32.gz"
+  },
+  {
+    "path": "hybrid/checkpoint.run0.step1.f32",
+    "sha256": "bbfb5b1ec7adcce62211fa789e9155123eaf25024f3b993750167a2bd7ff4c43",
+    "blob": "logits/bbfb5b1ec7adcce62211fa789e9155123eaf25024f3b993750167a2bd7ff4c43.f32.gz"
+  },
+  {
+    "path": "hybrid/checkpoint.run1.step0.f32",
+    "sha256": "6bd09f8cd53c04a5187cb2815905becb4d82158ea19314156c0e73d05955e076",
+    "blob": "logits/6bd09f8cd53c04a5187cb2815905becb4d82158ea19314156c0e73d05955e076.f32.gz"
+  },
+  {
+    "path": "hybrid/checkpoint.run1.step1.f32",
+    "sha256": "eb28c06fcf073d99cf50525edbbc6e87882b2a042b89656597497a467ac375bb",
+    "blob": "logits/eb28c06fcf073d99cf50525edbbc6e87882b2a042b89656597497a467ac375bb.f32.gz"
+  }
+]
