@@ -93,6 +93,7 @@ mod tfidf;
 mod top_k;
 mod transpose;
 mod trilu_shader;
+mod unary_shader;
 mod unique;
 mod window;
 mod word_buffer;
@@ -110,18 +111,6 @@ struct DriftNode {
     left: u32,
     right: u32,
 }
-
-type Compile = unsafe extern "C" fn(
-    *const i32,
-    usize,
-    u32,
-    *const DriftNode,
-    usize,
-    *const u32,
-    usize,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 type CompileBroadcast = unsafe extern "C" fn(
     u32,
@@ -189,7 +178,6 @@ type CompileRegion = unsafe extern "C" fn(
 struct Backend {
     primitive_api: drift::Api,
     name: String,
-    compile: Compile,
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
     compile_matmul_integer: matmul_integer::Compile,
@@ -310,7 +298,6 @@ impl Backend {
                     .get(b"nxrt_drift_compile_typed_region_v6")
                     .map_err(symbol_error)?,
                 builder_api,
-                compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
                     .get(b"nxrt_drift_compile_attention")
                     .map_err(symbol_error)?,
@@ -3016,29 +3003,10 @@ impl ExecutionProvider for DriftProvider {
                 node.op_type
             ))
         })?;
-        let program = DriftNode {
-            op: code,
-            left: 0,
-            right: 1,
-        };
-        let output = inputs as u32;
-        let mut error = [0; 1024];
-        // SAFETY: this call borrows the descriptors only during compilation.
-        let handle = unsafe {
-            (self.backend.compile)(
-                shape.as_ptr(),
-                shape.len(),
-                inputs as u32,
-                &program,
-                1,
-                &output,
-                1,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
+        let channels = shape.iter().product();
+        let handle = unary_shader::compile(&self.backend.builder_api, channels, code)?;
         Ok(Box::new(DriftKernel {
-            handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile", &error))?,
+            handle,
             output_shapes: vec![Some(shapes[0].clone())],
             input_shapes: shapes.to_vec(),
             backend: Arc::clone(&self.backend),
