@@ -1,10 +1,6 @@
 //! Stable host ordering and tiled GPU overlap masks for ONNX NMS.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelSizedOutput, Result, TensorMut, TensorView,
@@ -13,9 +9,10 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ep_cpu::kernels::{to_dense_f32, to_dense_i64};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, word_grid},
+};
 
 pub(super) fn parse(node: &Node, opset: u64) -> Option<bool> {
     if !node.is_default_domain()
@@ -128,16 +125,26 @@ impl NonMaxSuppression {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                // SAFETY: counts satisfy the corresponding native storage limits.
-                let handle = unsafe {
-                    (self.backend.compile_nms)(key[0], key[1], error.as_mut_ptr(), error.len())
-                };
+                let output_words = rows * words;
+                let grid = word_grid(output_words);
+                let source = SHADER
+                    .replace("GRID_X", &grid[0].to_string())
+                    .replace("GRID_Y", &grid[1].to_string());
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let boxes = builder.float_input([1, 1, key[0], 4])?;
+                let controls = builder.word_input([1, 1, 1, 2])?;
+                let masks = builder.named_word_shader(
+                    [(c"boxes", boxes), (c"controls", controls)],
+                    [1, 1, 1, output_words as i32],
+                    Some(grid),
+                    &source,
+                )?;
+                let handle = builder.finish(&[masks])?;
                 &cache
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile NonMaxSuppression", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -307,3 +314,42 @@ impl Kernel for NonMaxSuppression {
         })])
     }
 }
+
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  int4 control = args.controls.Read(0, 0, 0);
+  float threshold = ucl::Reinterpret<int, float>(control.y);
+  int words = (args.boxes.Width() + 31) / 32;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int left = control.x + index / words;
+    int first = (index % words) * 32;
+    if (left >= args.boxes.Width() || first + 31 <= left) continue;
+    float4 a = args.boxes.Read(left, 0, 0);
+    float area_a = max(0.0f, a.z - a.x) * max(0.0f, a.w - a.y);
+    uint mask = 0u;
+    for (int bit = 0; bit < 32; ++bit) {
+      int right = first + bit;
+      if (right <= left || right >= args.boxes.Width()) continue;
+      float4 b = args.boxes.Read(right, 0, 0);
+      float height = max(0.0f, min(a.z, b.z) - max(a.x, b.x));
+      float width = max(0.0f, min(a.w, b.w) - max(a.y, b.y));
+      float area_b = max(0.0f, b.z - b.x) * max(0.0f, b.w - b.y);
+      float intersection = height * width;
+      float union_area = area_a + area_b - intersection;
+      float overlap = 0.0f;
+      if (union_area > 0.0f) overlap = intersection / union_area;
+      if (!(overlap <= threshold)) mask |= 1u << ucl::Convert<uint>(bit);
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(mask);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

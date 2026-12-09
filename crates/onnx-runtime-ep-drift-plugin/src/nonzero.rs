@@ -1,10 +1,6 @@
 //! Compact nonzero positions, then generate ONNX axis-major indices on the GPU.
 
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
     EpError, HostOutputBytes, Kernel, KernelSizedOutput, Result, TensorMut, TensorView,
@@ -12,9 +8,10 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{DataType, Graph, Node, checked_numel};
 
-use super::{Backend, DeviceGraph, diagnostic};
-
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{word_grid, word_shader_grid},
+};
 
 pub(super) fn claims(node: &Node, graph: &Graph, opset: u64) -> bool {
     if !node.is_default_domain()
@@ -200,16 +197,25 @@ impl Kernel for NonZero {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                // SAFETY: geometry meets GPU index limits and the diagnostic buffer is live.
-                let handle = unsafe {
-                    (self.backend.compile_nonzero)(key[0], key[1], error.as_mut_ptr(), error.len())
-                };
+                let grid = word_grid(words);
+                let source = SHADER
+                    .replace("GRID_X", &grid[0].to_string())
+                    .replace("GRID_Y", &grid[1].to_string());
+                let handle = word_shader_grid(
+                    &self.backend.builder_api,
+                    [
+                        (c"positions", [1, 1, 1, key[1]]),
+                        (c"geometry", [1, 1, 1, 2 * key[0]]),
+                    ],
+                    [1, 1, 1, words as i32],
+                    Some(grid),
+                    &source,
+                )?;
                 &cache
                     .insert((
                         key,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile NonZero", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -236,3 +242,27 @@ impl Kernel for NonZero {
         })])
     }
 }
+
+const SHADER: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  int count = args.positions.Channels();
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; lane += 2) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) continue;
+    int index = word / 2;
+    int column = index % count;
+    int axis = index / count;
+    int linear = args.positions.Read(0, 0, column / 4)[column % 4];
+    int4 dimensions = args.geometry.Read(0, 0, axis / 2);
+    int pair = (axis % 2) * 2;
+    result[lane] = (linear / dimensions[pair]) % dimensions[pair + 1];
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
