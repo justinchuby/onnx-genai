@@ -12,13 +12,14 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{
-    EpError, Kernel, Result, TensorMut, TensorView, packed_routed::packed_group_layout,
+    EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
+    packed_routed::packed_group_metadata_layout,
 };
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
     dequantize_packed::{Format, Metadata},
     packed_routed::Op,
-    quantized_grouped::{PACKED_OP, PACKED_SWIGLU_OP},
+    quantized_grouped::{PACKED_EXPERT_MLP_OP, PACKED_OP, PACKED_SWIGLU_OP},
 };
 
 use super::{
@@ -46,7 +47,10 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
 
 pub(super) fn matches(node: &Node) -> bool {
     node.domain == RUNTIME_DOMAIN
-        && matches!(node.op_type.as_str(), PACKED_OP | PACKED_SWIGLU_OP)
+        && matches!(
+            node.op_type.as_str(),
+            PACKED_OP | PACKED_SWIGLU_OP | PACKED_EXPERT_MLP_OP
+        )
         && node.version == Some(1)
 }
 
@@ -80,23 +84,57 @@ fn expert_bytes(metadata: &Metadata) -> usize {
     metadata.packed_bytes() / metadata.shape()[0]
 }
 
-fn projection_metadata(node: &Node) -> Result<(Metadata, Option<Metadata>)> {
-    let gate = metadata(node)?;
-    if node.op_type != PACKED_SWIGLU_OP {
-        return Ok((gate, None));
+struct ProjectionMetadata {
+    gate: Metadata,
+    up: Option<Metadata>,
+    down: Option<Metadata>,
+}
+
+impl ProjectionMetadata {
+    fn input_count(&self) -> usize {
+        3 + usize::from(self.up.is_some()) + usize::from(self.down.is_some())
     }
-    let format = node
-        .attr("up_format")
-        .ok_or_else(|| invalid("missing up weight format"))?;
-    let mut up_node = node.clone();
-    up_node.attributes.insert("format".into(), format.clone());
-    let up = metadata(&up_node)?;
-    if expert_bytes(&gate) + expert_bytes(&up) > MAX_BATCH_BYTES {
+}
+
+fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
+    let gate = metadata(node)?;
+    let bank = |format: &str, shape: Option<&str>| {
+        let mut bank_node = node.clone();
+        let format = node
+            .attr(format)
+            .ok_or_else(|| invalid(format_args!("missing {format}")))?;
+        bank_node.attributes.insert("format".into(), format.clone());
+        if let Some(shape) = shape {
+            let shape = node
+                .attr(shape)
+                .ok_or_else(|| invalid(format_args!("missing {shape}")))?;
+            bank_node.attributes.insert("shape".into(), shape.clone());
+        }
+        metadata(&bank_node)
+    };
+    let up = (node.op_type != PACKED_OP)
+        .then(|| bank("up_format", None))
+        .transpose()?;
+    let down = (node.op_type == PACKED_EXPERT_MLP_OP)
+        .then(|| bank("down_format", Some("down_shape")))
+        .transpose()?;
+    if let Some(down) = &down
+        && (down.shape()[0] != gate.shape()[0] || down.shape()[2] != gate.shape()[1])
+    {
         return Err(invalid(
-            "gate and up experts together exceed the 64 MiB staging limit",
+            "down expert count and input width must match gate/output geometry",
         ));
     }
-    Ok((gate, Some(up)))
+    if expert_bytes(&gate)
+        + up.as_ref().map_or(0, expert_bytes)
+        + down.as_ref().map_or(0, expert_bytes)
+        > MAX_BATCH_BYTES
+    {
+        return Err(invalid(
+            "combined expert weights exceed the 64 MiB staging limit",
+        ));
+    }
+    Ok(ProjectionMetadata { gate, up, down })
 }
 
 pub(super) fn accepts(node: &Node) -> bool {
@@ -104,8 +142,7 @@ pub(super) fn accepts(node: &Node) -> bool {
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    let (_, up) = projection_metadata(node)?;
-    let input_count = if up.is_some() { 4 } else { 3 };
+    let input_count = projection_metadata(node)?.input_count();
     if node.inputs.len() != input_count
         || node.inputs.iter().any(Option::is_none)
         || !matches!(node.outputs.as_slice(), [Some(_)])
@@ -125,25 +162,42 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    let (metadata, up) = projection_metadata(node)?;
-    let &[_, n, k] = metadata.shape() else {
+    let ProjectionMetadata { gate, up, down } = projection_metadata(node)?;
+    let &[_, n, k] = gate.shape() else {
         unreachable!("metadata validates rank");
     };
-    let gate_bytes = expert_bytes(&metadata);
-    let expert_bytes = gate_bytes + up.as_ref().map_or(0, expert_bytes);
+    let gate_bytes = expert_bytes(&gate);
+    let up_bytes = up.as_ref().map_or(0, expert_bytes);
+    let expert_bytes = gate_bytes + up_bytes + down.as_ref().map_or(0, expert_bytes);
+    let shader = shader::projection(
+        gate.format(),
+        up.as_ref().map(Metadata::format),
+        n,
+        k,
+        gate_bytes,
+        expert_bytes,
+        None,
+    );
+    let down_shader = down.as_ref().map(|down| {
+        shader::projection(
+            down.format(),
+            None,
+            down.shape()[1],
+            n,
+            0,
+            expert_bytes,
+            Some(gate_bytes + up_bytes),
+        )
+    });
     Ok(Box::new(PackedGrouped {
         backend,
-        shader: shader::projection(
-            metadata.format(),
-            up.as_ref().map(Metadata::format),
-            n,
-            k,
-            gate_bytes,
-            expert_bytes,
-        ),
-        metadata,
+        shader,
+        down_shader,
+        metadata: gate,
         up,
+        down,
         gate_bytes,
+        up_bytes,
         expert_bytes,
         compiled: Mutex::new(None),
     }))
@@ -153,15 +207,20 @@ struct PackedGrouped {
     backend: Arc<Backend>,
     metadata: Metadata,
     up: Option<Metadata>,
+    down: Option<Metadata>,
     gate_bytes: usize,
+    up_bytes: usize,
     expert_bytes: usize,
     shader: String,
+    down_shader: Option<String>,
     compiled: Mutex<Option<([usize; 3], DeviceGraph)>>,
 }
 
 struct SelectedExperts<'a> {
     gate: &'a [u8],
     up: Option<&'a [u8]>,
+    down: Option<&'a [u8]>,
+    up_bytes: usize,
     experts: &'a [i32],
     expert_bytes: usize,
     gate_bytes: usize,
@@ -176,11 +235,15 @@ impl SelectedExperts<'_> {
             .chunks_exact_mut(self.expert_bytes)
             .zip(self.experts)
         {
-            let (gate, up) = chunk.split_at_mut(self.gate_bytes);
+            let (gate, remaining) = chunk.split_at_mut(self.gate_bytes);
+            let (up, down) = remaining.split_at_mut(self.up_bytes);
             if !copy_expert(self.gate, expert as usize, gate)
                 || self
                     .up
                     .is_some_and(|bank| !copy_expert(bank, expert as usize, up))
+                || self
+                    .down
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, down))
             {
                 return false;
             }
@@ -209,6 +272,7 @@ fn borrow_bank<'a>(tensor: &TensorView<'a>) -> Result<&'a [u8]> {
     if !tensor.is_contiguous() || !tensor.device.is_host_accessible() {
         return Err(invalid("packed weights must be dense and Host-accessible"));
     }
+    tensor.validate()?;
     let bytes = tensor.byte_size();
     if bytes > isize::MAX as usize {
         return Err(invalid(
@@ -242,15 +306,60 @@ impl Kernel for PackedGrouped {
         let [x, gate, indices, rest @ ..] = inputs else {
             return Err(invalid("expected activation, gate weights and routing"));
         };
-        let layout = packed_group_layout(&self.metadata, &[*x, *gate, *indices], outputs)?;
-        let up = match (&self.up, rest) {
-            (None, []) => None,
-            (Some(metadata), [up]) => {
-                packed_group_layout(metadata, &[*x, *up, *indices], outputs)?;
-                Some(borrow_bank(up)?)
+        let Some(output) = outputs.first() else {
+            return Err(invalid("expected a packed expert output"));
+        };
+        fn facts<'a>(v: &TensorView<'a>) -> TensorMetadata<'a> {
+            TensorMetadata::new(v.dtype, v.shape, !v.is_absent())
+        }
+        let projection_output = if self.down.is_some() {
+            OutputMetadata::Unresolved {
+                dtype: DataType::Float32,
+            }
+        } else {
+            OutputMetadata::tensor(output.dtype, output.shape)
+        };
+        let layout = packed_group_metadata_layout(
+            &self.metadata,
+            &[facts(x), facts(gate), facts(indices)],
+            std::slice::from_ref(&projection_output),
+        )?;
+        let (up, down) = match (&self.up, &self.down, rest) {
+            (None, None, []) => (None, None),
+            (Some(metadata), down, [up, remaining @ ..]) => {
+                packed_group_metadata_layout(
+                    metadata,
+                    &[facts(x), facts(up), facts(indices)],
+                    std::slice::from_ref(&projection_output),
+                )?;
+                let down = match (down, remaining) {
+                    (None, []) => None,
+                    (Some(metadata), [bank]) => {
+                        metadata
+                            .validate_input(bank.dtype, bank.shape)
+                            .map_err(invalid)?;
+                        if output.dtype != DataType::Float32
+                            || output.shape != [layout.routes, 1, metadata.shape()[1]]
+                        {
+                            return Err(invalid("down output must be FLOAT [routes,1,width]"));
+                        }
+                        Some(borrow_bank(bank)?)
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "down weight input differs from compiled projection",
+                        ));
+                    }
+                };
+                (Some(borrow_bank(up)?), down)
             }
             _ => return Err(invalid("up weight input differs from compiled projection")),
         };
+        output.validate()?;
+        let output_width = self
+            .down
+            .as_ref()
+            .map_or(layout.n, |metadata| metadata.shape()[1]);
         let routes = grouped_matmul::routes(OP, indices, layout)?;
         if layout.lanes == 0 {
             return Ok(());
@@ -302,6 +411,9 @@ impl Kernel for PackedGrouped {
                         [1, 1, 1, (selected_bytes / 4) as i32],
                         [1, 1, rows, layout.n as i32],
                         &self.shader,
+                        self.down_shader
+                            .as_deref()
+                            .map(|source| ([1, 1, rows, output_width as i32], source)),
                     )?;
                     &compiled
                         .insert((
@@ -318,6 +430,8 @@ impl Kernel for PackedGrouped {
             let mut experts = SelectedExperts {
                 gate: weights,
                 up,
+                down,
+                up_bytes: self.up_bytes,
                 gate_bytes: self.gate_bytes,
                 experts: &selected,
                 expert_bytes: self.expert_bytes,
@@ -331,8 +445,8 @@ impl Kernel for PackedGrouped {
             // SAFETY: the buffers match the compiled tensors and the output subspan
             // covers exactly this batch's rows. The graph run completes synchronously.
             unsafe {
-                let destination = output.data_ptr_mut::<u8>().add(first * layout.n * 4);
-                with_word_output(destination, chunk.len() * layout.n * 4, |destination| {
+                let destination = output.data_ptr_mut::<u8>().add(first * output_width * 4);
+                with_word_output(destination, chunk.len() * output_width * 4, |destination| {
                     let outputs = [destination.cast()];
                     if let Some(run_filled) = graph.backend.run_filled {
                         let status = run_filled(

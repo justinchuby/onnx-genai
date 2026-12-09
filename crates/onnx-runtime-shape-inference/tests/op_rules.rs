@@ -891,11 +891,31 @@ fn packed_grouped_swiglu_preserves_token_and_route_axes() {
 }
 
 #[test]
+fn packed_expert_mlp_flattens_token_and_route_axes() {
+    let mut op = with_domain(node("PackedExpertMlp", 5, 1), "pkg.nxrt._private");
+    op.attributes
+        .insert("down_shape".into(), Attribute::Ints(vec![4, 128, 256]));
+    let output = run(
+        &op,
+        vec![
+            tin(DataType::Float32, vec![c(3), c(256)]),
+            tin(DataType::Uint8, vec![c(4 * 256 * 84)]),
+            tin(DataType::Int64, vec![c(3), c(2)]),
+            tin(DataType::Uint8, vec![c(4 * 256 * 84)]),
+            tin(DataType::Uint8, vec![c(4 * 128 * 144)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&output), vec![c(6), c(1), c(128)]);
+    assert_eq!(out_dtype(&output), DataType::Float32);
+}
+
+#[test]
 fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        277,
+        278,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -904,7 +924,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        342,
+        343,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8783,6 +8803,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "DequantizePackedGather", 1),
     ("pkg.nxrt._private", "IndexShare", 1),
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
+    ("pkg.nxrt._private", "PackedExpertMlp", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
     ("pkg.nxrt._private", "PackedGroupedSwiGLU", 1),
     ("pkg.nxrt._private", "PackedMatMul", 1),

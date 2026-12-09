@@ -504,13 +504,14 @@ pub(crate) fn packed_projection(
     weights: Shape,
     output: Shape,
     shader: &str,
+    down: Option<(Shape, &str)>,
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input and does not read any data.
     let activation = unsafe { builder.input(activation, None)? };
     let indices = builder.word_input(indices)?;
     let weights = builder.word_input(weights)?;
-    let output = builder.named_shader(
+    let result = builder.named_shader(
         [
             (c"x", activation),
             (c"routes", indices),
@@ -519,6 +520,15 @@ pub(crate) fn packed_projection(
         output,
         shader,
     )?;
+    let output = if let Some((shape, source)) = down {
+        builder.named_shader(
+            [(c"x", result), (c"routes", indices), (c"weights", weights)],
+            shape,
+            source,
+        )?
+    } else {
+        result
+    };
     builder.finish(&[output])
 }
 

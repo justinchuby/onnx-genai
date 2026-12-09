@@ -8,15 +8,19 @@ pub(super) fn projection(
     k: usize,
     gate_bytes: usize,
     expert_bytes: usize,
+    down_offset: Option<usize>,
 ) -> String {
-    let projections = match up {
-        Some(up) if format == up => dot(format, k, expert_bytes, 0, gate_bytes, &["gate", "up"]),
-        Some(up) => {
+    let projections = match (up, down_offset) {
+        (_, Some(offset)) => dot(format, k, expert_bytes, offset, 0, &["gate"]),
+        (Some(up), None) if format == up => {
+            dot(format, k, expert_bytes, 0, gate_bytes, &["gate", "up"])
+        }
+        (Some(up), None) => {
             let gate = dot(format, k, expert_bytes, 0, 0, &["gate"]);
             let up = dot(up, k, expert_bytes, gate_bytes, 0, &["up"]);
             format!("{gate}\n{up}")
         }
-        None => dot(format, k, expert_bytes, 0, 0, &["gate"]),
+        (None, None) => dot(format, k, expert_bytes, 0, 0, &["gate"]),
     };
     let combine = if up.is_some() {
         r#"
@@ -28,6 +32,11 @@ pub(super) fn projection(
     } else {
         "result[lane] = gate;"
     };
+    let token = if down_offset.is_some() {
+        "row"
+    } else {
+        "route[slot + 1]"
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -37,7 +46,7 @@ MAIN_FUNCTION($0) {{
   int4 route = args.routes.Read(0, 0, row / 2);
   int slot = 2 * (row % 2);
   int expert = route[slot];
-  int token = route[slot + 1];
+  int token = {token};
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
