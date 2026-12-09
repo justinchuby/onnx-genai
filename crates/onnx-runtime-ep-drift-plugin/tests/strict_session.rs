@@ -282,19 +282,27 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 29);
             let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
+            let (route_rows, output_rows) = if format == Format::Q4K {
+                (
+                    Dim::Symbolic(graph.intern_symbol("route_rows")),
+                    Dim::Symbolic(graph.intern_symbol("output_rows")),
+                )
+            } else {
+                (row_dim, row_dim)
+            };
             let x = graph.create_named_value("x", DataType::Float32, vec![row_dim, Dim::Static(k)]);
             let weights =
                 graph.create_named_value("weights", DataType::Uint8, static_shape([packed.len()]));
             let indices = graph.create_named_value(
                 "indices",
                 route_dtype,
-                vec![row_dim, Dim::Static(selections)],
+                vec![route_rows, Dim::Static(selections)],
             );
             let decoded = graph.create_value(DataType::Float32, static_shape([groups, columns, k]));
             let output = graph.create_named_value(
                 "output",
                 DataType::Float32,
-                vec![row_dim, Dim::Static(selections), Dim::Static(columns)],
+                vec![output_rows, Dim::Static(selections), Dim::Static(columns)],
             );
             for input in [x, weights, indices] {
                 graph.add_input(input);
@@ -326,7 +334,18 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             graph.insert_node(projection);
             if rows == 1 {
                 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+                use onnx_runtime_ir::quantized_grouped::recognize_packed;
                 use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
+
+                let mut mismatch = graph.clone();
+                mismatch.value_mut(x).shape[0] = Dim::Static(1);
+                mismatch.value_mut(indices).shape[0] = Dim::Static(2);
+                let group = mismatch
+                    .nodes
+                    .values()
+                    .find(|node| node.op_type == "GroupedMatMul")
+                    .unwrap();
+                assert!(recognize_packed(&mismatch, group).is_err());
 
                 let mut shared = graph.clone();
                 shared.add_output(decoded);

@@ -77,8 +77,8 @@ pub fn recognize_packed(
             .tensor_shape()
             .and_then(|dims| as_static_shape(dims))
     };
-    // Only the row count may vary. Shared IR dimensions prove that the
-    // activation, routing and output describe the same live row batch.
+    // The packed kernel checks that the bound row counts agree, just like
+    // GroupedMatMul. Separate reshape paths can name that count differently.
     let activation_shape = g.value(*a).tensor_shape();
     let Some([m, Dim::Static(depth)]) = activation_shape.map(Vec::as_slice) else {
         return Err("expected grouped activation shape [M, static K]");
@@ -87,19 +87,35 @@ pub fn recognize_packed(
     let Some([route_rows, Dim::Static(lanes)]) = route_shape.map(Vec::as_slice) else {
         return Err("expected grouped route shape [M, static lanes]");
     };
+    let Some(
+        [
+            output_rows,
+            Dim::Static(output_lanes),
+            Dim::Static(output_width),
+        ],
+    ) = g.value(*y).tensor_shape().map(Vec::as_slice)
+    else {
+        return Err("expected grouped projection output [M, static lanes, static N]");
+    };
+    let mut known_rows = [*m, *route_rows, *output_rows]
+        .into_iter()
+        .filter_map(Dim::as_static);
+    let rows_disagree = known_rows
+        .next()
+        .is_some_and(|first| known_rows.any(|rows| rows != first));
     if groups == 0
         || n == 0
         || k == 0
         || !k.is_multiple_of(metadata.format().block().0)
         || *depth != k
-        || route_rows != m
+        || rows_disagree
+        || output_lanes != lanes
+        || *output_width != n
         || metadata.dtype() != DataType::Float32
         || g.value(*w).dtype != DataType::Float32
         || shape(*w).as_deref() != Some(metadata.shape())
         || g.value(*packed).dtype != DataType::Uint8
         || shape(*packed).as_deref() != Some(&[metadata.packed_bytes()])
-        || g.value(*y).tensor_shape().map(Vec::as_slice)
-            != Some(&[*m, Dim::Static(*lanes), Dim::Static(n)])
     {
         return Err("packed expert bank or grouped projection shapes are incompatible");
     }
