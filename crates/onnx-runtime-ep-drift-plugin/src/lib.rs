@@ -250,7 +250,6 @@ struct Backend {
     compile_gated_delta: packed_ssm::Compile,
     compile_cdist: matrix_ops::Compile,
     compile_inverse: matrix_ops::Compile,
-    compile_causal_conv: causal_conv::Compile,
     compile_elementary_contrib: elementary_contrib::Compile,
     compile_deform_conv: deform_conv::Compile,
     compile_random: random::Compile,
@@ -494,9 +493,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_gated_delta: *library
                     .get(b"nxrt_drift_compile_gated_delta")
-                    .map_err(symbol_error)?,
-                compile_causal_conv: *library
-                    .get(b"nxrt_drift_compile_causal_conv")
                     .map_err(symbol_error)?,
                 compile_elementary_contrib: *library
                     .get(b"nxrt_drift_compile_elementary_contrib")

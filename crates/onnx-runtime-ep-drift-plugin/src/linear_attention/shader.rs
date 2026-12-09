@@ -61,7 +61,7 @@ pub(super) fn compile(
         name,
         shape,
         packed,
-        preprocess: None,
+        transform: None,
     };
     let mut inputs = vec![
         port(c"q", [1, tokens, query_heads, key_width], activation),
@@ -70,7 +70,7 @@ pub(super) fn compile(
     ];
     let preprocess = input_l2.map(|epsilon| epsilon.map(l2_shader));
     for (port, shader) in inputs.iter_mut().zip(&preprocess) {
-        port.preprocess = shader.as_deref();
+        port.transform = shader.as_deref();
     }
     let state = [1, window_rows, key_width, value_width];
     if past {

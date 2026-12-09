@@ -789,17 +789,11 @@ typedef struct NxrtDriftDeformConv {
 // Flat row-major ONNX ports: X, W, offsets, then any present B and mask.
 // Storage 0 is FP32. Storage 1 (FP16) and 2 (BF16) pack pairs into INT32
 // words. Empty inputs bind a single dummy word in place of their data.
-// B, C, L, kernel width, history, dilation, bias/past/present flags,
-// storage (F32/F16/BF16), and activation (none/fused/round-before-SiLU).
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_varlen_conv(const int32_t *geometry, float scale, char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_gated_delta(const int32_t *geometry, float scale, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_causal_conv(const int32_t geometry[11], char *error,
-                              size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_deform_convolution(const NxrtDriftDeformConv *descriptor,

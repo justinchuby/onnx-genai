@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -14,7 +14,7 @@ use super::{
 
 const OP: &str = "CausalConvWithState";
 
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
+mod shader;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.op_type == OP
@@ -237,7 +237,7 @@ impl Spec {
 struct CausalConv {
     backend: Arc<Backend>,
     spec: Spec,
-    cache: Mutex<Option<([i32; 11], DeviceGraph)>>,
+    cache: Mutex<Option<([i32; 10], DeviceGraph)>>,
 }
 
 impl Kernel for CausalConv {
@@ -321,7 +321,6 @@ impl Kernel for CausalConv {
             return Ok(());
         }
         let has_past = self.spec.past && history != 0;
-        let has_present = self.spec.present && history != 0;
         let descriptor = [
             dims[0] as i32,
             dims[1] as i32,
@@ -331,7 +330,6 @@ impl Kernel for CausalConv {
             dims[5] as i32,
             i32::from(self.spec.bias),
             i32::from(has_past),
-            i32::from(has_present),
             storage,
             if self.spec.silu {
                 if self.spec.standard && storage != 0 {
@@ -365,19 +363,12 @@ impl Kernel for CausalConv {
         let graph = match compiled.as_ref() {
             Some((key, graph)) if *key == descriptor => graph,
             _ => {
-                // SAFETY: descriptor and diagnostic buffer match the native ABI.
-                let handle = unsafe {
-                    (self.backend.compile_causal_conv)(
-                        descriptor.as_ptr(),
-                        message.as_mut_ptr(),
-                        message.len(),
-                    )
-                };
+                let handle = shader::compile(&self.backend.builder_api, descriptor)?;
                 &compiled
                     .insert((
                         descriptor,
                         DeviceGraph {
-                            handle: NonNull::new(handle).ok_or_else(|| diagnostic(OP, &message))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -402,17 +393,43 @@ impl Kernel for CausalConv {
             }
         };
         let y_bytes = y.byte_size();
-        // SAFETY: validated writable, distinct output surfaces span these exact byte sizes.
-        unsafe {
-            with_word_output(y.data_ptr_mut::<u8>(), y_bytes, |y_dst| {
-                if let Some(present) = present.filter(|_| has_present) {
-                    let present_bytes = present.byte_size();
-                    with_word_output(present.data_ptr_mut::<u8>(), present_bytes, |state_dst| {
-                        run(&[y_dst.cast(), state_dst.cast()])
-                    })
-                } else {
-                    run(&[y_dst.cast()])
+        if let Some(present) = present.filter(|_| history != 0) {
+            let element = if dtype == DataType::Float32 { 4 } else { 2 };
+            let history_bytes = history * element;
+            let current_bytes = length * element;
+            let from_current = current_bytes.min(history_bytes);
+            let from_past = history_bytes - from_current;
+            let destination = present.data_ptr_mut::<u8>();
+            let prior = past.map(|view| view.data_ptr::<u8>());
+            let current = x.data_ptr::<u8>();
+            // State is the trailing raw samples of past_state concatenated with x.
+            // SAFETY: validated dense bindings cover each row, and the outputs
+            // are distinct from the read-only operands.
+            unsafe {
+                for row in 0..batch * channels {
+                    let dst = destination.add(row * history_bytes);
+                    if let Some(prior) = prior {
+                        std::ptr::copy(
+                            prior.add((row + 1) * history_bytes - from_past),
+                            dst,
+                            from_past,
+                        );
+                    } else {
+                        std::ptr::write_bytes(dst, 0, from_past);
+                    }
+                    std::ptr::copy(
+                        current.add((row + 1) * current_bytes - from_current),
+                        dst.add(from_past),
+                        from_current,
+                    );
                 }
+            }
+        }
+        // SAFETY: y is writable for its validated byte size; the GPU call
+        // completes before the aligned destination is released.
+        unsafe {
+            with_word_output(y.data_ptr_mut::<u8>(), y_bytes, |destination| {
+                run(&[destination.cast()])
             })
         }
     }
