@@ -41,6 +41,7 @@ mod dead_node;
 pub mod dequantize_packed_gather;
 mod fusion;
 pub mod grouped_matmul;
+pub mod linear_attention_readout;
 pub mod packed_matmul;
 mod pass;
 pub mod quantized_grouped;

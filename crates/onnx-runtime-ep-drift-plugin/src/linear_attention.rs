@@ -7,8 +7,8 @@ use std::{
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
-    DataType, Node, Shape, as_static_shape, checked_numel,
-    linear_attention::{Heads, gate_error, has_trajectory},
+    DataType, Node, RUNTIME_DOMAIN, Shape, as_static_shape, checked_numel,
+    linear_attention::{Heads, READOUT_OP, gate_error, has_trajectory},
 };
 
 use super::{
@@ -19,9 +19,20 @@ use super::{
 const OP: &str = "LinearAttention";
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.op_type == OP
-        && ((node.domain == "com.microsoft" && opset >= 1)
-            || (node.is_default_domain() && opset >= 27))
+    is_readout(node, opset)
+        || node.op_type == OP
+            && ((node.domain == "com.microsoft" && opset >= 1)
+                || (node.is_default_domain() && opset >= 27))
+}
+
+fn is_readout(node: &Node, opset: u64) -> bool {
+    node.domain == RUNTIME_DOMAIN && node.op_type == READOUT_OP && opset == 1
+}
+
+#[derive(Clone, Copy)]
+struct Readout {
+    epsilon: f32,
+    sigmoid: bool,
 }
 
 fn error(detail: impl std::fmt::Display) -> EpError {
@@ -48,6 +59,7 @@ pub(super) struct Spec {
     present: bool,
     trajectory: bool,
     window: usize,
+    readout: Option<Readout>,
 }
 
 struct Geometry {
@@ -77,13 +89,19 @@ impl Geometry {
 
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
-        let standard = node.is_default_domain();
+        let fused = is_readout(node, opset);
+        let opset = if fused { 29 } else { opset };
+        let standard = fused || node.is_default_domain();
         let slot = |index| node.inputs.get(index).is_some_and(Option::is_some);
         let output = |index| node.outputs.get(index).is_some_and(Option::is_some);
         let present = output(1);
         let trajectory = output(2);
-        if !matches(node, opset)
-            || node.inputs.len() > 6
+        if !(fused || matches(node, opset))
+            || if fused {
+                node.inputs.len() != 8 || !slot(6) || !slot(7)
+            } else {
+                node.inputs.len() > 6
+            }
             || !(slot(0) && slot(1) && slot(2) && output(0))
             || node.outputs.len()
                 > if standard && has_trajectory(opset) {
@@ -101,6 +119,7 @@ impl Spec {
             match name.as_str() {
                 "q_num_heads" | "kv_num_heads" | "update_rule" | "scale" => {}
                 "state_window" if !standard => {}
+                "readout_epsilon" | "readout_gate" if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
             }
@@ -144,6 +163,21 @@ impl Spec {
                 (value != 0.0).then_some(value)
             }
         };
+        let readout = if fused {
+            let epsilon = node
+                .attr("readout_epsilon")
+                .and_then(|v| v.as_float())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| error("readout epsilon must be finite and nonnegative"))?;
+            let sigmoid = match node.attr("readout_gate").and_then(|v| v.as_int()) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err(error("readout gate must select Swish or Sigmoid")),
+            };
+            Some(Readout { epsilon, sigmoid })
+        } else {
+            None
+        };
         Ok(Self {
             standard,
             heads: Heads::from_node(node, standard.then_some(opset)).map_err(error)?,
@@ -154,6 +188,7 @@ impl Spec {
             present,
             trajectory,
             window,
+            readout,
         })
     }
 
@@ -178,6 +213,16 @@ impl Spec {
                     "input {slot} must have rank {rank} and a compatible float dtype"
                 )));
             }
+        }
+        if self.readout.is_some()
+            && (actuator != DataType::Float32
+                || shapes.get(6).is_none_or(|shape| shape.len() != 1)
+                || shapes.get(7).is_none_or(|shape| shape.len() != 4)
+                || dtypes.get(6..8) != Some(&[DataType::Float32; 2]))
+        {
+            return Err(error(
+                "readout requires FP32 attention, vector scale and rank-four gate",
+            ));
         }
         let ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
         let used: Vec<_> = (0..6)
@@ -410,10 +455,37 @@ impl Kernel for LinearAttention {
             q.dtype,
             state_type,
         )?;
-        let mut sources = Vec::with_capacity(6);
-        for view in [Some(q), Some(k), Some(v), past, decay, beta]
-            .into_iter()
-            .flatten()
+        let readout_inputs = if self.spec.readout.is_some() {
+            let [Some(scale), Some(gate)] = [input(6), input(7)] else {
+                return Err(error("readout is missing scale or gate"));
+            };
+            let [batch, seq, _] = geom.output;
+            let width = geom.state[3];
+            if q.dtype != DataType::Float32
+                || scale.shape != [width]
+                || gate.shape != [batch, seq, self.spec.heads.output, width]
+            {
+                return Err(error(
+                    "readout scale and gate do not match the computed output heads",
+                ));
+            }
+            [Some(scale), Some(gate)]
+        } else {
+            [None, None]
+        };
+        let mut sources = Vec::with_capacity(8);
+        for view in [
+            Some(q),
+            Some(k),
+            Some(v),
+            past,
+            decay,
+            beta,
+            readout_inputs[0],
+            readout_inputs[1],
+        ]
+        .into_iter()
+        .flatten()
         {
             let expected = if past.is_some_and(|p| std::ptr::eq(p, view)) {
                 state_type
@@ -486,7 +558,12 @@ impl Kernel for LinearAttention {
                     .spec
                     .scale
                     .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
-                let handle = shader::compile(&self.backend.builder_api, geom.descriptor, scale)?;
+                let handle = shader::compile(
+                    &self.backend.builder_api,
+                    geom.descriptor,
+                    scale,
+                    self.spec.readout,
+                )?;
                 &compiled
                     .insert((
                         geom.descriptor,

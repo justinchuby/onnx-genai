@@ -4,10 +4,15 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use onnx_runtime_ep_api::Result;
 
-use super::error;
+use super::{Readout, error};
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
-pub(super) fn compile(api: &Api, geometry: [i32; 15], scale: f32) -> Result<NonNull<c_void>> {
+pub(super) fn compile(
+    api: &Api,
+    geometry: [i32; 15],
+    scale: f32,
+    readout: Option<Readout>,
+) -> Result<NonNull<c_void>> {
     let [
         batch_count,
         sequence,
@@ -233,5 +238,47 @@ MAIN_FUNCTION($0) {{
         );
     }
     source.push_str("}\n");
-    builder::fixed_shader_graph(api, &inputs, &outputs, [rows, slices, 1], &source)
+    let readout_source = readout.map(readout_shader);
+    let readout = readout_source
+        .as_deref()
+        .map(|source| builder::ShaderReadout {
+            scale: [1, 1, 1, value_width],
+            gate: outputs[0].shape,
+            source,
+        });
+    builder::fixed_shader_graph(api, &inputs, &outputs, [rows, slices, 1], &source, readout)
+}
+
+fn readout_shader(Readout { epsilon, sigmoid }: Readout) -> String {
+    let apply = if sigmoid { "sigmoid" } else { "sigmoid * gate" };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int head = ucl::GetGlobalId<0>();
+  int token = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (head >= args.output.Width() || token >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  float squares = 0.0f;
+  for (int channel = 0; channel < args.output.Channels(); ++channel) {{
+    float value = args.readout.Read(head, token, channel / 4)[channel % 4];
+    squares += value * value;
+  }}
+  float rms = sqrt(squares / ucl::Convert<float>(args.output.Channels()) + {epsilon:e}f);
+  float4 y = args.readout.Read(head, token, slice) / rms;
+  float4 scale = args.scale.Read(0, 0, slice);
+  float4 g = args.gate.Read(head, token, slice);
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    float gate = g[lane];
+    float e = exp(-abs(gate));
+    float sigmoid = gate >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
+    float activated = {apply};
+    if (!{sigmoid} && ucl::Reinterpret<float, uint>(gate) == 0xff800000u) activated = 0.0f;
+    result[lane] = y[lane] * scale[lane] * activated;
+  }}
+  args.output.Write(result, head, token, slice);
+}}
+"#
+    )
 }

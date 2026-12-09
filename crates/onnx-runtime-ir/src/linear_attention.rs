@@ -2,6 +2,8 @@
 
 use crate::Node;
 
+pub const READOUT_OP: &str = "LinearAttentionReadout";
+
 #[derive(Clone, Copy, Debug)]
 pub struct Heads {
     pub query: usize,

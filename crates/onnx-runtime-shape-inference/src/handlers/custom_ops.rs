@@ -1010,6 +1010,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "LinearAttention", 1, linear_attention);
     reg.register_through("", "LinearAttention", 27, 28, linear_attention_v27);
     reg.register("", "LinearAttention", 29, linear_attention_v29);
+    reg.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::linear_attention::READOUT_OP,
+        1,
+        linear_attention_v29,
+    );
     reg.register_through(
         "",
         "CausalConvWithState",
