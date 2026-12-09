@@ -250,7 +250,7 @@ typedef int32_t (*NxrtDriftFillWeights)(void *context, float *ohwi,
 // including after a failed call or successful finalize. Values belong to one
 // builder. UINT32_MAX signals an error and invalidates further builder calls
 // except release. Shapes and axes are in BHWC order.
-typedef struct NxrtDriftBuilderApiV3 {
+typedef struct NxrtDriftBuilderApiV4 {
   void *(*create)(char *error, size_t error_size);
   void (*release)(void *builder);
   uint32_t (*input)(void *builder, const int32_t shape[4], char *, size_t);
@@ -295,7 +295,8 @@ typedef struct NxrtDriftBuilderApiV3 {
                                        uint32_t right, const int32_t output[4],
                                        const char *code, size_t code_len,
                                        char *, size_t);
-  // Copies the shader and source names. The destination is named output.
+  // Copies the shader and source names. Sources retain their tensor types.
+  // The FP32 destination is named output.
   uint32_t (*add_shader)(void *builder, const NxrtDriftShaderInput *inputs,
                          size_t input_count, const int32_t output[4],
                          const char *code, size_t code_len, char *, size_t);
@@ -309,10 +310,10 @@ typedef struct NxrtDriftBuilderApiV3 {
   uint32_t (*padding)(void *builder, uint32_t input, const int32_t before[4],
                         const int32_t after[4], uint32_t reflect, float constant,
                         char *, size_t);
-} NxrtDriftBuilderApiV3;
+} NxrtDriftBuilderApiV4;
 
 // The function table remains valid while the backend library is loaded.
-NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV3 *nxrt_drift_builder_api_v3(void);
+NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4(void);
 
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,

@@ -167,6 +167,14 @@ impl<'a> Builder<'a> {
         self.geometry("reshape", input, output, output, self.api.reshape)
     }
 
+    fn word_input(&mut self, shape: Shape) -> Result<Value> {
+        let api = self.api;
+        self.value("bind INT32 words", shape, |handle, error, capacity| {
+            // SAFETY: the word shape is borrowed for this call.
+            unsafe { (api.input_i32)(handle, shape.as_ptr(), error, capacity) }
+        })
+    }
+
     fn i64_import(&mut self, output: Shape) -> Result<Value> {
         let count = elements(output)
             .filter(|&count| count <= (i32::MAX - 3) / 4)
@@ -174,11 +182,8 @@ impl<'a> Builder<'a> {
                 invalid("INT64 input exceeds word cast capacity; use a smaller tensor")
             })?;
         let wire = [1, 1, count, 2];
+        let input = self.word_input(wire)?;
         let api = self.api;
-        let input = self.value("bind INT64 word input", wire, |handle, error, capacity| {
-            // SAFETY: wire is the validated shape of the borrowed INT64 words.
-            unsafe { (api.input_i32)(handle, wire.as_ptr(), error, capacity) }
-        })?;
         let result = self.value(
             "cast INT64 words to FP32",
             [1, 1, count, 1],
@@ -402,6 +407,32 @@ impl<'a> Builder<'a> {
         };
         NonNull::new(graph).ok_or_else(|| diagnostic("finalize Rust region", &error))
     }
+}
+
+/// Compile a shader with FP32 activation rows and two word-buffer inputs.
+pub(crate) fn packed_projection(
+    api: &Api,
+    activation: Shape,
+    indices: Shape,
+    weights: Shape,
+    output: Shape,
+    shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this binds a runtime input and does not read any data.
+    let activation = unsafe { builder.input(activation, None)? };
+    let indices = builder.word_input(indices)?;
+    let weights = builder.word_input(weights)?;
+    let output = builder.named_shader(
+        [
+            (c"x", activation),
+            (c"routes", indices),
+            (c"weights", weights),
+        ],
+        output,
+        shader,
+    )?;
+    builder.finish(&[output])
 }
 
 fn invalid(detail: impl std::fmt::Display) -> EpError {

@@ -1960,14 +1960,18 @@ struct PersistentDriftBuilder {
                 ml_drift::CalculationsPrecision::kF32,
                 ml_drift::TensorStorageType::kBuffer) {}
 
-  const ml_drift::TensorHandle &value(
-      uint32_t id, ml_drift::DataType type = ml_drift::DataType::kFloat32) const {
+  const ml_drift::TensorHandle &tensor(uint32_t id) const {
     if (id >= values.size()) {
       throw std::invalid_argument(
           "ML Drift builder value " + std::to_string(id) +
           " is out of range; use an initialized value from this builder");
     }
-    const auto &value = values[id];
+    return values[id];
+  }
+
+  const ml_drift::TensorHandle &value(
+      uint32_t id, ml_drift::DataType type = ml_drift::DataType::kFloat32) const {
+    const auto &value = tensor(id);
     if (value.tensor_desc.GetDataType() != type) {
       throw std::invalid_argument(
           "ML Drift builder value " + std::to_string(id) + " must be " +
@@ -2366,7 +2370,7 @@ uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
             "ML Drift shader input " + std::to_string(i) +
             " requires a unique identifier distinct from output");
       }
-      operands.push_back({name, &context.value(input.id)});
+      operands.push_back({name, &context.tensor(input.id)});
     }
     return AddNamedShader(*context.builder, operands, shape, code, code_len,
                            "rust_drift_shader");
@@ -2473,8 +2477,8 @@ uint32_t DriftBuilderPadding(void *opaque, uint32_t input,
 }
 }  // namespace
 
-extern "C" const NxrtDriftBuilderApiV3 *nxrt_drift_builder_api_v3() {
-  static constexpr NxrtDriftBuilderApiV3 api{
+extern "C" const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4() {
+  static constexpr NxrtDriftBuilderApiV4 api{
       CreateDriftBuilder, ReleaseDriftBuilder, DriftBuilderInput,
       DriftBuilderConstant, DriftBuilderTile, DriftBuilderReshape,
       DriftBuilderTranspose, DriftBuilderElementwise, DriftBuilderAddGpuOperation,

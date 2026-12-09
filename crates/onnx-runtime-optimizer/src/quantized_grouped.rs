@@ -104,6 +104,15 @@ fn candidate(
                 Err(_) => return Ok(Err(reason)),
             },
         };
+    if root.has_runtime_artifact()
+        || region
+            .iter()
+            .any(|&node| g.node(node).has_runtime_artifact())
+    {
+        return Ok(Err(
+            "runtime-authored nodes cannot be removed by grouped fusion".into(),
+        ));
+    }
     for v in replacement.inputs.iter().flatten().copied() {
         if g.value(v)
             .producer
@@ -191,72 +200,97 @@ fn is_anchor(node: &Node) -> bool {
 
 pub struct QuantizedGroupedFusion;
 
+/// Run the shared grouped recognizer only for replacements executable by an EP.
+pub struct SelectedQuantizedGroupedFusion {
+    accepts: fn(&Node) -> bool,
+}
+
+impl QuantizedGroupedFusion {
+    pub fn selecting(accepts: fn(&Node) -> bool) -> SelectedQuantizedGroupedFusion {
+        SelectedQuantizedGroupedFusion { accepts }
+    }
+}
+
 impl OptimizationPass for QuantizedGroupedFusion {
     fn name(&self) -> &str {
         "QuantizedGroupedFusion"
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
-        let order = graph.topological_order().map_err(|error| vec![error])?;
-        let mut anchors = order
-            .iter()
-            .copied()
-            .filter(|&id| is_anchor(graph.node(id)))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
-        if anchors.peek().is_none() {
-            return Ok(());
-        }
-        let positions: HashMap<_, _> = order
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, id)| (id, i))
-            .collect();
-        while anchors.peek().is_some() {
-            let plans = {
-                let session = MatchSession::new(graph)?;
-                let mut plans = Vec::new();
-                let mut erased = HashSet::new();
-                while let Some(&id) = anchors.peek() {
-                    match candidate(graph, ctx, &session, id)? {
-                        Ok((dead, node)) => {
-                            erased.extend(dead.iter().copied());
-                            plans.push((id, dead, node));
-                        }
-                        // Except for the dequantized bank (whose producer is
-                        // erased), the rewritten root preserves its inputs.
-                        // Only an erased consumer/owner can clear this escape.
-                        Err(Rejection::Escapes {
-                            use_:
-                                EscapingUse::Consumer { node, .. }
-                                | EscapingUse::LexicalCapture { owner: node },
-                            ..
-                        }) if erased.contains(&node) => break,
-                        Err(_) => {}
-                    }
-                    anchors.next();
-                }
-                plans
-            };
-            // These closed regions are disjoint: every erased node has a
-            // path to its own projection, and a different GroupedMatMul
-            // anchor is never erased. Earlier rewrites cannot manufacture a
-            // decode topology or change the preserved values' metadata.
-            for (id, mut dead, replacement) in plans {
-                graph.replace_node(id, replacement);
-                dead.sort_unstable_by_key(|id| Reverse(positions[id]));
-                dead.dedup();
-                graph.remove_nodes(&dead);
-                graph
-                    .opset_imports
-                    .entry(RUNTIME_DOMAIN.into())
-                    .or_insert(1);
-            }
-        }
-        Ok(())
+        run_selected(graph, ctx, |_| true)
     }
+}
+
+impl OptimizationPass for SelectedQuantizedGroupedFusion {
+    fn name(&self) -> &str {
+        "QuantizedGroupedFusion"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        run_selected(graph, ctx, self.accepts)
+    }
+}
+
+fn run_selected(graph: &mut Graph, ctx: &PassContext, accepts: fn(&Node) -> bool) -> Result<()> {
+    let order = graph.topological_order().map_err(|error| vec![error])?;
+    let mut anchors = order
+        .iter()
+        .copied()
+        .filter(|&id| is_anchor(graph.node(id)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    if anchors.peek().is_none() {
+        return Ok(());
+    }
+    let positions: HashMap<_, _> = order
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
+    while anchors.peek().is_some() {
+        let plans = {
+            let session = MatchSession::new(graph)?;
+            let mut plans = Vec::new();
+            let mut erased = HashSet::new();
+            while let Some(&id) = anchors.peek() {
+                match candidate(graph, ctx, &session, id)? {
+                    Ok((dead, node)) if accepts(&node) => {
+                        erased.extend(dead.iter().copied());
+                        plans.push((id, dead, node));
+                    }
+                    // Except for the dequantized bank (whose producer is
+                    // erased), the rewritten root preserves its inputs.
+                    // Only an erased consumer/owner can clear this escape.
+                    Err(Rejection::Escapes {
+                        use_:
+                            EscapingUse::Consumer { node, .. }
+                            | EscapingUse::LexicalCapture { owner: node },
+                        ..
+                    }) if erased.contains(&node) => break,
+                    Ok(_) | Err(_) => {}
+                }
+                anchors.next();
+            }
+            plans
+        };
+        // These closed regions are disjoint: every erased node has a
+        // path to its own projection, and a different GroupedMatMul
+        // anchor is never erased. Earlier rewrites cannot manufacture a
+        // decode topology or change the preserved values' metadata.
+        for (id, mut dead, replacement) in plans {
+            graph.replace_node(id, replacement);
+            dead.sort_unstable_by_key(|id| Reverse(positions[id]));
+            dead.dedup();
+            graph.remove_nodes(&dead);
+            graph
+                .opset_imports
+                .entry(RUNTIME_DOMAIN.into())
+                .or_insert(1);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn literal(graph: &Graph, ctx: &PassContext, id: ValueId) -> Option<Vec<i64>> {
