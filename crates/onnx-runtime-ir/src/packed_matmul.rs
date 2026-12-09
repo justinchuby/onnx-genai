@@ -31,6 +31,7 @@ pub struct SliceSwish {
     pub width: usize,
     pub divisor: f32,
     pub down_width: usize,
+    pub down_dtype: DataType,
 }
 
 impl ProjectionStage {
@@ -38,6 +39,13 @@ impl ProjectionStage {
         match self {
             Self::SwiGlu(stage) => stage.down_width,
             Self::SliceSwish(stage) => stage.down_width,
+        }
+    }
+
+    pub fn down_dtype(&self) -> DataType {
+        match self {
+            Self::SwiGlu(_) => DataType::Uint8,
+            Self::SliceSwish(stage) => stage.down_dtype,
         }
     }
 
@@ -99,12 +107,20 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
             }))
         }
         (None, Some(Attribute::Ints(values))) => {
-            let [start, width, down_width] = values.as_slice() else {
-                return Err("expected Slice-Swish start, width and second projection width");
+            let [start, width, down_width, down_dtype] = values.as_slice() else {
+                return Err(
+                    "expected Slice-Swish start, width, second projection width and weight dtype",
+                );
             };
             let start = usize::try_from(*start).map_err(|_| "invalid Slice-Swish start")?;
             let width = positive(*width).ok_or("invalid Slice-Swish width")?;
             let down_width = positive(*down_width).ok_or("invalid Slice-Swish down width")?;
+            let down_dtype = match *down_dtype {
+                value if value == DataType::Uint8 as i64 => DataType::Uint8,
+                value if value == DataType::Float16 as i64 => DataType::Float16,
+                value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
+                _ => return Err("Slice-Swish requires Q8, FLOAT16 or BFLOAT16 down weights"),
+            };
             let Some(Attribute::Float(divisor)) = node.attr("divisor") else {
                 return Err("Slice-Swish requires a floating-point divisor");
             };
@@ -121,6 +137,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 width,
                 divisor: *divisor,
                 down_width,
+                down_dtype,
             }))
         }
         _ => return Err("expected one supported projection stage and integer geometry"),
