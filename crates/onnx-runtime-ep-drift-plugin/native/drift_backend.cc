@@ -2779,60 +2779,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
 }
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_affine_quantization(const int32_t input[4], const int32_t scale[4],
-                             int32_t axis, int32_t block, int32_t zero,
-                                      int32_t lower, int32_t upper,
-                             char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!input || !scale || axis < 0 || axis >= 4 || block <= 0 ||
-        (zero != 0 && zero != 1) || lower < -32768 || upper > 65535 ||
-        (lower >= upper && (lower != 0 || upper != 0))) {
-      throw std::invalid_argument("ML Drift affine quantization requires valid input and scale descriptors");
-    }
-    Channels(input, 4);
-    Channels(scale, 4);
-    for (int d = 0; d < 4; ++d) {
-      const int32_t extent = d == axis ? 1 + (input[d] - 1) / block : input[d];
-      if (scale[d] != 1 && scale[d] != extent) {
-        throw std::invalid_argument("ML Drift affine quantization scale dimensions cannot map to the data");
-      }
-    }
-    const BHWC shape(input[0], input[1], input[2], input[3]);
-    const BHWC scale_shape(scale[0], scale[1], scale[2], scale[3]);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const bool quantize = lower < upper;
-    const auto input_type = quantize ? DataType::kFloat32 : DataType::kInt32;
-    const auto output_type = quantize ? DataType::kInt32 : DataType::kFloat32;
-    const auto code = builder.AddTensor(shape, input_type);
-    const auto scale_tensor = builder.AddTensor(scale_shape, DataType::kFloat32);
-    graph->input_ports = {{shape, input_type}, {scale_shape, DataType::kFloat32}};
-    std::vector<TensorHandle> sources{code, scale_tensor};
-    if (zero) {
-      sources.push_back(builder.AddTensor(scale_shape, DataType::kInt32));
-      graph->input_ports.push_back({scale_shape, DataType::kInt32});
-    }
-    const auto result = AffineTransform(builder, sources, axis, block, lower, upper);
-    for (const auto &source : sources) graph->inputs.push_back(source.id);
-    graph->outputs = {result.id};
-    graph->output_ports = {{shape, output_type}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift affine quantization",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
 nxrt_drift_compile_matmul_integer(const int32_t dimensions[8],
                                  const int32_t *batch_map, int32_t lower, int32_t upper,
                                  char *error, size_t error_size) {
@@ -5189,47 +5135,6 @@ MAIN_FUNCTION($0) {
 }
 
 } // namespace
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
-                                char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    constexpr int kFloat = 1, kInt32 = 6, kFloat16 = 10, kBFloat16 = 16;
-    const bool unpack = (from == kFloat16 || from == kBFloat16) && to == kFloat;
-    const bool pack = from == kFloat && (to == kFloat16 || to == kBFloat16);
-    const bool int_to_float = from == kInt32 && to == kFloat;
-    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4 ||
-        (!unpack && !pack && !int_to_float)) {
-      throw std::invalid_argument("ML Drift Cast received unsupported types or element count");
-    }
-    const BHWC input_shape(1, 1, 1, unpack ? (elements + 1) / 2 : elements);
-    const DataType input_type = from == kFloat ? DataType::kFloat32 : DataType::kInt32;
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(input_shape, input_type);
-    const auto output = unpack
-        ? UnpackFloat16Words(builder, source, elements, from == kBFloat16)
-        : pack ? PackFloat16Words(builder, source, elements, to == kBFloat16)
-               : builder.Cast(source, DataType::kFloat32);
-    graph->inputs = {source.id};
-    graph->outputs = {output.id};
-    graph->input_ports = {{input_shape, input_type}};
-    graph->output_ports = {{output.tensor_desc.GetBHWCShape(), output.tensor_desc.GetDataType()}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift numeric Cast",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_ml_preprocess(const int32_t geometry[9], const float *offset,
