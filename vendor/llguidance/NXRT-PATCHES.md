@@ -26,7 +26,8 @@ The audited compiler changes:
 
 Two single-range token vectors use `std::iter::once(...).collect()` rather than
 ambiguous single-range `vec!` syntax, preserving their exact values while passing
-the current toolchain's strict Clippy gate.
+the current toolchain's strict Clippy gate. The keyword admission predicate
+returns its original conditions directly for the same gate.
 
 The managed manifest preserves upstream Rust 2021 edition, minimum Rust version,
 features, runtime dependency requirements and build/header behavior. The archive's
