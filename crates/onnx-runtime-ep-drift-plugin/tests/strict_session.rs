@@ -2177,17 +2177,18 @@ fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
 }
 
 fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
-    for (opset, dtype, mask) in [
-        (13, DataType::Float16, true),
-        (22, DataType::Float8E4M3FN, false),
+    for (opset, dtype, mask, count) in [
+        (13, DataType::Float16, true, 5),
+        (13, DataType::Float16, true, 16_389),
+        (22, DataType::Float8E4M3FN, false, 5),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), opset);
-        let x = graph.create_named_value("x", dtype, static_shape([5]));
+        let x = graph.create_named_value("x", dtype, static_shape([count]));
         let ratio = graph.create_named_value("ratio", DataType::Float32, vec![]);
         let training = graph.create_named_value("train", DataType::Bool, vec![]);
-        let y = graph.create_named_value("y", dtype, static_shape([5]));
-        let all_true = graph.create_named_value("mask", DataType::Bool, static_shape([5]));
+        let y = graph.create_named_value("y", dtype, static_shape([count]));
+        let all_true = graph.create_named_value("mask", DataType::Bool, static_shape([count]));
         for input in [x, ratio, training] {
             graph.add_input(input);
         }
@@ -2206,8 +2207,12 @@ fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
             outputs,
         ));
         let mut session = build(graph)?;
-        let raw = &([0, 0x80, 0x11, 0x7e, 0xfc, 0x7c, 0x55, 0xaa, 1, 0])[..5 * dtype.byte_size()];
-        let data = Tensor::from_raw(dtype, vec![5], raw)?;
+        let raw: Vec<_> = [0, 0x80, 0x11, 0x7e, 0xfc, 0x7c, 0x55, 0xaa, 1, 0]
+            .into_iter()
+            .cycle()
+            .take(count * dtype.byte_size())
+            .collect();
+        let data = Tensor::from_raw(dtype, vec![count], &raw)?;
         for (training, ratio) in [(0, f32::NAN), (1, -0.0)] {
             let train = Tensor::from_raw(DataType::Bool, vec![], &[training])?;
             let ratio = Tensor::from_f32(&[], &[ratio])?;
@@ -2219,8 +2224,8 @@ fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
             if mask {
                 anyhow::ensure!(
                     actual[1].dtype == DataType::Bool
-                        && actual[1].shape == [5]
-                        && actual[1].as_bytes() == [1; 5],
+                        && actual[1].shape == [count]
+                        && actual[1].as_bytes().iter().all(|&byte| byte == 1),
                     "Dropout mask is not all true"
                 );
             }
@@ -2235,7 +2240,7 @@ fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
             "unexpected Dropout error: {error:#}"
         );
         println!(
-            "PASS: strict Dropout-{opset} with {dtype:?}, evaluation and zero training ratio, mask={mask}"
+            "PASS: strict Dropout-{opset} with {dtype:?}, evaluation and zero training ratio, mask={mask}, elements={count}"
         );
     }
     Ok(())

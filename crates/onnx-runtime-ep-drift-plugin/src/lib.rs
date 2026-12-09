@@ -248,14 +248,12 @@ struct Backend {
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
-    compile_dropout: dropout::Compile,
     compile_scatter_elements: scatter::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
     cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
-    copy_words: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     run_mapped: Option<RunMapped>,
     run_filled: Option<RunFilled>,
@@ -389,9 +387,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_scatter_elements: *library
                     .get(b"nxrt_drift_compile_scatter_elements")
-                    .map_err(symbol_error)?,
-                compile_dropout: *library
-                    .get(b"nxrt_drift_compile_dropout")
                     .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
@@ -533,9 +528,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 cast_numeric: *library
                     .get(b"nxrt_drift_compile_numeric_cast")
-                    .map_err(symbol_error)?,
-                copy_words: *library
-                    .get(b"nxrt_drift_compile_copy_words")
                     .map_err(symbol_error)?,
                 run: *library.get(b"nxrt_drift_run").map_err(symbol_error)?,
                 run_mapped: library
@@ -4534,15 +4526,12 @@ impl Kernel for WordLayoutKernel {
         let graph = match cache.as_ref() {
             Some((count, graph)) if *count == words => graph,
             _ => {
-                // SAFETY: the count is positive and within the backend's index range.
-                let handle =
-                    unsafe { (self.backend.copy_words)(words, error.as_mut_ptr(), error.len()) };
+                let handle = region::builder::copy_words(&self.backend.builder_api, words)?;
                 &cache
                     .insert((
                         words,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile layout copy", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -5338,13 +5327,8 @@ mod tests {
         let words = 16_384;
         let bytes = words * size_of::<u32>();
         let mut error = [0; 1024];
-        // SAFETY: the compiled graph copies exactly this positive word count.
-        let handle = unsafe { (backend.copy_words)(words as i32, error.as_mut_ptr(), error.len()) };
-        let graph = DeviceGraph {
-            backend,
-            handle: NonNull::new(handle)
-                .unwrap_or_else(|| panic!("{}", diagnostic("compile word copy", &error))),
-        };
+        let handle = region::builder::copy_words(&backend.builder_api, words as i32).unwrap();
+        let graph = DeviceGraph { backend, handle };
         let directory = tempfile::tempdir().unwrap();
         let mut output = vec![0_u32; words];
         let ordinary = vec![0x1234_abcd_u32; words];

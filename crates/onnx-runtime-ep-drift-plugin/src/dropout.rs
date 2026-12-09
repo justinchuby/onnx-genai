@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -7,9 +7,48 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, checked_numel, dropout::*, static_shape};
 
-use super::{Backend, DeviceGraph, diagnostic};
+use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, *mut c_char, usize) -> *mut c_void;
+fn compile(api: &builder::Api, words: i32, mask_elements: Option<i32>) -> Result<NonNull<c_void>> {
+    let Some(elements) = mask_elements else {
+        return builder::copy_words(api, words);
+    };
+    let mut graph = builder::Builder::new(api)?;
+    let source = graph.word_input([1, 1, 1, words])?;
+    let mask_words = (elements + 3) / 4;
+    let [x, y, z] = builder::word_grid(mask_words as usize);
+    let live_bytes = 1 + (elements - 1) % 4;
+    let last_word = 0x01010101_u32 & (u32::MAX >> (32 - 8 * live_bytes));
+    let code = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= {x} || gy >= {y}) return;
+  int s = gx + {x} * (gy + {y} * ucl::GetGlobalId<2>());
+  if (s >= args.output.Slices() || args.src.Channels() <= 0) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int word = s * 4 + lane;
+    if (word < args.output.Channels() - 1) {{
+      result[lane] = 0x01010101;
+    }} else if (word == args.output.Channels() - 1) {{
+      result[lane] = {last_word};
+    }}
+  }}
+  args.output.Write(result, 0, 0, s);
+}}
+"#
+    );
+    // The runtime input anchors the mask shader on backends that require a source.
+    let mask = graph.named_word_shader(
+        [(c"src", source)],
+        [1, 1, 1, mask_words],
+        Some([x, y, z]),
+        &code,
+    )?;
+    graph.finish(&[source, mask])
+}
 
 pub(super) struct Dropout {
     node: Node,
@@ -185,26 +224,16 @@ impl Kernel for DropoutKernel {
         let graph = match cache.as_ref() {
             Some((count, graph)) if *count == words => graph,
             _ => {
-                let mask_count = if self.spec.mask {
-                    self.spec.elements
-                } else {
-                    0
-                };
-                // SAFETY: both counts fit the backend's signed range.
-                let handle = unsafe {
-                    (self.backend.compile_dropout)(
-                        words,
-                        mask_count,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(
+                    &self.backend.builder_api,
+                    words,
+                    self.spec.mask.then_some(self.spec.elements),
+                )?;
                 &cache
                     .insert((
                         words,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile Dropout", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
