@@ -111,6 +111,11 @@ jobs:
               | tee "$log"
             grep -F '1 passed; 0 failed' "$log"
           done
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            --test trilu_dtypes -- trilu_preserves_fixed_width_bits_and_runtime_diagonals \
+            --exact --ignored --nocapture | tee drift-artifacts/trilu-dtypes.log
+          grep -F 'test trilu_preserves_fixed_width_bits_and_runtime_diagonals ... ok' drift-artifacts/trilu-dtypes.log
+          grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/trilu-dtypes.log
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
         run: cargo test --locked --release -p onnx-runtime-ir --lib
