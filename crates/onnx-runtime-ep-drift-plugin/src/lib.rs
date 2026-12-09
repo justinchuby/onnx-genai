@@ -30,6 +30,9 @@ mod compress;
 mod deform_conv;
 mod det;
 mod dft;
+// The primitive ABI is compiled independently of the deployed v8 loader.
+#[allow(dead_code)]
+mod drift;
 mod dropout;
 mod einsum;
 mod elementary_contrib;

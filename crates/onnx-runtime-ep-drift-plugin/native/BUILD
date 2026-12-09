@@ -14,8 +14,13 @@ require_defined_symbols = select({
 
 cc_library(
     name = "drift_backend",
-    srcs = ["drift_backend.cc"],
-    hdrs = ["backend_internal.h", "drift_backend.h"],
+    srcs = [
+        "drift_backend.cc",
+        "drift_ffi.cc",
+        "drift_ffi_builder.cc",
+        "drift_ffi_resources.cc",
+    ],
+    hdrs = ["backend_internal.h", "drift_backend.h", "drift_ffi_internal.h", "mldrift.h"],
     copts = exceptions,
     local_defines = ["NXRT_DRIFT_BUILD_BACKEND"],
     alwayslink = True,

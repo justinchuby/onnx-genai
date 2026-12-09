@@ -61,8 +61,6 @@ pub(super) struct Weights<'a> {
     pub(super) output_channels: usize,
 }
 
-pub(super) type FillWeights = unsafe extern "C" fn(*mut c_void, *mut f32, usize) -> i32;
-
 /// # Safety
 /// The opaque context refers to a live `Weights`, and `destination` is a
 /// newly allocated, writable slice of `count` floats, disjoint from its source.

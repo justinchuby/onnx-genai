@@ -3,6 +3,11 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
+use mldrift_sys::builder_v8::{
+    NxrtDriftAddMultiOutputShader, NxrtDriftAddSubgroupShader, NxrtDriftBuilderApiV8,
+    NxrtDriftBuilderOutput, NxrtDriftFillWeights, NxrtDriftGraph,
+    NxrtDriftShaderInput as ShaderInput, NxrtDriftShaderOutput as ShaderOutput,
+};
 use onnx_runtime_ep_api::{EpError, Result};
 
 use super::super::diagnostic;
@@ -22,20 +27,15 @@ type Unary = unsafe extern "C" fn(Handle, u32, *mut c_char, usize) -> u32;
 
 macro_rules! builder_functions {
     ($($name:ident: $ty:ty),+ $(,)?) => {
-        #[repr(C)]
-        pub(crate) struct RawApi {
-            $($name: Option<$ty>,)+
-        }
-
         pub(crate) struct Api {
             $($name: $ty,)+
-            pub(crate) add_subgroup_shader: Option<AddSubgroupShader>,
-            pub(crate) add_multi_output_shader: Option<AddMultiOutputShader>,
+            pub(crate) add_subgroup_shader: NxrtDriftAddSubgroupShader,
+            pub(crate) add_multi_output_shader: NxrtDriftAddMultiOutputShader,
             pub(crate) cast_float16_words: Option<CastFloat16Words>,
         }
 
         impl Api {
-            pub(crate) fn resolve(raw: &RawApi) -> std::result::Result<Self, &'static str> {
+            pub(crate) fn resolve(raw: &NxrtDriftBuilderApiV8) -> std::result::Result<Self, &'static str> {
                 Ok(Self {
                     $($name: raw.$name.ok_or(stringify!($name))?,)+
                     add_subgroup_shader: None,
@@ -57,7 +57,7 @@ builder_functions! {
     transpose: GeometryOp,
     elementwise: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
     add_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const c_char, usize, *mut c_char, usize) -> u32,
-    finalize: unsafe extern "C" fn(Handle, *const Value, usize, *mut c_char, usize) -> Handle,
+    finalize: unsafe extern "C" fn(Handle, *const NxrtDriftBuilderOutput, usize, *mut c_char, usize) -> *mut NxrtDriftGraph,
     concat: unsafe extern "C" fn(Handle, *const u32, usize, u32, *mut c_char, usize) -> u32,
     softmax: Unary,
     reduce: unsafe extern "C" fn(Handle, u32, u32, u32, *mut c_char, usize) -> u32,
@@ -65,7 +65,7 @@ builder_functions! {
     input_i32: unsafe extern "C" fn(Handle, *const i32, *mut c_char, usize) -> u32,
     cast_i64_words_to_f32: Unary,
     batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
-    fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, projection::FillWeights, *mut c_char, usize) -> u32,
+    fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, NxrtDriftFillWeights, *mut c_char, usize) -> u32,
     add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
     add_shader: unsafe extern "C" fn(Handle, *const ShaderInput, usize, *const i32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
     unary: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
@@ -73,48 +73,12 @@ builder_functions! {
     padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
 }
 
-type AddSubgroupShader = unsafe extern "C" fn(
-    Handle,
-    *const ShaderInput,
-    usize,
-    *const i32,
-    *const i32,
-    *const c_char,
-    usize,
-    *mut c_char,
-    usize,
-) -> u32;
-pub(crate) type GetSubgroupShader = unsafe extern "C" fn() -> Option<AddSubgroupShader>;
-
-type AddMultiOutputShader = unsafe extern "C" fn(
-    Handle,
-    *const ShaderInput,
-    usize,
-    *const ShaderOutput,
-    usize,
-    *const i32,
-    *const c_char,
-    usize,
-    *mut c_char,
-    usize,
-) -> u32;
+pub(crate) type GetSubgroupShader = unsafe extern "C" fn() -> NxrtDriftAddSubgroupShader;
 pub(crate) type CastFloat16Words =
     unsafe extern "C" fn(Handle, u32, i32, u32, u32, *mut c_char, usize) -> u32;
-pub(crate) type GetMultiOutputShader = unsafe extern "C" fn() -> Option<AddMultiOutputShader>;
+pub(crate) type GetMultiOutputShader = unsafe extern "C" fn() -> NxrtDriftAddMultiOutputShader;
 
-#[repr(C)]
-pub(crate) struct ShaderOutput {
-    name: *const c_char,
-    shape: Shape,
-}
-
-pub(crate) type GetApi = unsafe extern "C" fn() -> *const RawApi;
-
-#[repr(C)]
-pub(crate) struct ShaderInput {
-    id: u32,
-    name: *const c_char,
-}
+pub(crate) type GetApi = unsafe extern "C" fn() -> *const NxrtDriftBuilderApiV8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -388,7 +352,7 @@ impl<'a> Builder<'a> {
                                 flat.id,
                                 columns as u32,
                                 std::ptr::from_ref(&weights).cast_mut().cast(),
-                                projection::fill_ohwi,
+                                Some(projection::fill_ohwi),
                                 error,
                                 capacity,
                             )
@@ -680,6 +644,10 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
+        let outputs: Vec<_> = outputs
+            .iter()
+            .map(|&Value { id, shape }| NxrtDriftBuilderOutput { id, shape })
+            .collect();
         let mut error = [0; 1024];
         // SAFETY: output IDs, expected shapes and the diagnostic buffer remain live through
         // synchronous compilation. The returned graph owns its native backend.
@@ -692,7 +660,7 @@ impl<'a> Builder<'a> {
                 error.len(),
             )
         };
-        NonNull::new(graph).ok_or_else(|| diagnostic("finalize Rust region", &error))
+        NonNull::new(graph.cast()).ok_or_else(|| diagnostic("finalize Rust region", &error))
     }
 }
 
@@ -2115,16 +2083,21 @@ MAIN_FUNCTION($0) {
 
     unsafe extern "C" fn finalize(
         h: Handle,
-        outputs: *const Value,
+        outputs: *const NxrtDriftBuilderOutput,
         count: usize,
         _: *mut c_char,
         _: usize,
-    ) -> Handle {
+    ) -> *mut NxrtDriftGraph {
         // SAFETY: the Rust builder borrows exactly count output descriptors.
         unsafe {
             record(
                 h,
-                Event::Outputs(std::slice::from_raw_parts(outputs, count).to_vec()),
+                Event::Outputs(
+                    std::slice::from_raw_parts(outputs, count)
+                        .iter()
+                        .map(|&NxrtDriftBuilderOutput { id, shape }| Value { id, shape })
+                        .collect(),
+                ),
             )
         };
         NonNull::<u8>::dangling().as_ptr().cast()
@@ -2173,11 +2146,12 @@ MAIN_FUNCTION($0) {
         value: u32,
         columns: u32,
         context: *mut c_void,
-        fill: projection::FillWeights,
+        fill: NxrtDriftFillWeights,
         _: *mut c_char,
         _: usize,
     ) -> u32 {
         let mut weights = vec![0.0; 2 * columns as usize];
+        let fill = fill.expect("the builder supplies a weight callback");
         // SAFETY: this fixture's dense input width is two, and the temporary
         // writable span is disjoint from the caller's borrowed weights.
         if unsafe { fill(context, weights.as_mut_ptr(), weights.len()) } != 0 {
