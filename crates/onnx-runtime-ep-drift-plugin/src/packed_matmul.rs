@@ -286,14 +286,23 @@ impl Kernel for PackedMatMul {
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
                     let output = [1, 1, row_count as i32, columns as i32];
                     let handle = if self.matrix.weights == DataType::Uint8 {
-                        builder::packed_matrix(
-                            &self.backend.builder_api,
-                            activation,
-                            words,
-                            output,
-                            partials as i32,
-                            &shader(columns, k / block, bytes, row_bytes, partials),
-                        )?
+                        let api = &self.backend.builder_api;
+                        let subgroup =
+                            row_count == 1 && partials > 1 && api.add_subgroup_shader.is_some();
+                        let source =
+                            shader(columns, k / block, bytes, row_bytes, partials, subgroup);
+                        if subgroup {
+                            builder::subgroup_matrix(api, activation, words, output, &source)?
+                        } else {
+                            builder::packed_matrix(
+                                api,
+                                activation,
+                                words,
+                                output,
+                                partials as i32,
+                                &source,
+                            )?
+                        }
                     } else if row_count == 1 && k >= HALF_VALUES_PER_PARTIAL && k.is_multiple_of(4)
                     {
                         let half_partials = k.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
@@ -432,25 +441,51 @@ fn shader(
     block_bytes: usize,
     row_bytes: usize,
     partials: usize,
+    subgroup: bool,
 ) -> String {
     let delta = packed_shader::read_half("delta", 0);
     let blocks_per_partial = blocks.div_ceil(partials);
+    let (row, part, range, step, reduce, write) = if subgroup {
+        (
+            "ucl::GetGlobalId<1>()",
+            "ucl::GetGlobalId<0>()",
+            format!("int first_block = part; int last_block = {blocks};"),
+            32,
+            "ucl::SubGroupReduceAdd(total)",
+            "if (part == 0) args.output.Write(result, row, 0, slice);",
+        )
+    } else {
+        (
+            "ucl::GetGlobalId<0>()",
+            "ucl::GetGlobalId<1>()",
+            format!(
+                "int first_block = part * {blocks_per_partial}; int last_block = min(first_block + {blocks_per_partial}, {blocks});"
+            ),
+            1,
+            "total",
+            "args.output.Write(result, row, part, slice);",
+        )
+    };
+    let check = if subgroup {
+        ""
+    } else {
+        "part >= args.output.Height() ||"
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int row = ucl::GetGlobalId<0>();
-  int part = ucl::GetGlobalId<1>();
+  int row = {row};
+  int part = {part};
   int slice = ucl::GetGlobalId<2>();
-  if (row >= args.output.Width() || part >= args.output.Height() ||
+  if (row >= args.output.Width() || {check}
       slice >= args.output.Slices()) return;
-  int first_block = part * {blocks_per_partial};
-  int last_block = min(first_block + {blocks_per_partial}, {blocks});
+  {range}
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
     if (column >= {columns}) continue;
     float total = 0.0f;
-    for (int block = first_block; block < last_block; ++block) {{
+    for (int block = first_block; block < last_block; block += {step}) {{
       int base = column * {row_bytes} + block * {block_bytes};
       {delta}
       float dot = 0.0f;
@@ -476,9 +511,9 @@ MAIN_FUNCTION($0) {{
       }}
       total += delta * dot;
     }}
-    result[lane] = total;
+    result[lane] = {reduce};
   }}
-  args.output.Write(result, row, part, slice);
+  {write}
 }}
 "#
     )

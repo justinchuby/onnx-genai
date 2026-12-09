@@ -315,6 +315,13 @@ typedef struct NxrtDriftBuilderApiV4 {
 // The function table remains valid while the backend library is loaded.
 NXRT_DRIFT_EXPORT const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4(void);
 
+// Optional 32-wide subgroup shader primitive with an explicit global grid.
+typedef uint32_t (*NxrtDriftAddSubgroupShader)(
+    void *builder, const NxrtDriftShaderInput *inputs, size_t input_count,
+    const int32_t output[4], const int32_t grid[3], const char *code,
+    size_t code_len, char *error, size_t error_size);
+NXRT_DRIFT_EXPORT NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1(void);
+
 enum NxrtDriftLayoutOp {
   NXRT_DRIFT_TRANSPOSE = 0,
   NXRT_DRIFT_SOFTMAX_LAST = 1,
