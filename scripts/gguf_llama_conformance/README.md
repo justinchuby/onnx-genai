@@ -112,17 +112,21 @@ python3 scripts/benchmark_gguf_llama.py \
   --host-bytes "$HOST_ALLOWANCE_BYTES" --context 128 --threads 4 --gpu-layers 999 \
   --atol "$LOGIT_ATOL" --rtol "$LOGIT_RTOL" \
   --native-env="NXRT_ML_DRIFT_BACKEND_LIBRARY=$DRIFT_METAL_BACKEND" \
-  --native-arg=--plugin --native-arg="$DRIFT_PLUGIN" --native-arg=metal \
-  --native-arg="$WEIGHTS_ARENA_BYTES" --native-arg="$SESSION_ARENA_BYTES" \
-  --native-arg="$STEP_ARENA_BYTES" \
+  --native-arg=--plugin --native-arg="$DRIFT_PLUGIN" --native-arg=metal --native-arg=none \
   100 200 300
 ```
 
-Set the backing and arena capacities for the measured device, and choose the
-logit tolerances before the run. Use `--gpu-layers 0` and omit the Native plugin
-options for a CPU control. The reference records requested offload and retains
-its stderr for inspecting actual placement. The Native probe writes the
-compiled graph and plugin partitions. Check both before attributing a result
+Set the Host backing allowance and choose logit tolerances before the run.
+Drift uses `none` for its optional plugin arenas. The original GGUF mappings
+and Host payloads still use the Engine’s governed Host authority. Supply three
+explicit arena capacities in place of `none` for a plugin that provides them.
+Use `--gpu-layers 0` and omit the Native plugin options for a CPU control. The
+reference records requested offload and retains stderr for inspecting actual
+placement. On virtual Metal devices, a full
+layer-offload count can still coexist with CPU matrix multiplications. Run a
+separate placement check with `GGML_SCHED_DEBUG=2` when the device lacks
+expected capabilities. The Native probe writes the compiled graph and plugin
+partitions. Check both before attributing a result
 to GPU execution. Record the source revisions and build settings of the loaded
 Drift libraries alongside the result directory.
 

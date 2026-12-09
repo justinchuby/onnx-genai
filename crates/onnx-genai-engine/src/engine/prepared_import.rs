@@ -527,12 +527,9 @@ impl PreparedImport {
                 device,
                 crate::NativeDecodeDevice::Cpu
                     | crate::NativeDecodeDevice::HybridExperts { .. }
-                    | crate::NativeDecodeDevice::Plugin {
-                        host_arenas: Some(_),
-                        ..
-                    }
+                    | crate::NativeDecodeDevice::Plugin { .. }
             ),
-            "bare GGUF graph import requires actual Host resources for its original keyed sources, but the requested or automatically resolved device is {device:?}; select Native CPU, HybridExperts, or Plugin with explicit host_arenas, or use a package supporting that device; no CPU fallback was performed"
+            "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),
