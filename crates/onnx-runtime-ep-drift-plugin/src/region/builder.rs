@@ -1089,8 +1089,20 @@ pub(crate) fn packed_projection_chain(
     // SAFETY: the activation is an unbound runtime input.
     let activation = unsafe { builder.input(activation, None)? };
     let weights = builder.word_input(weights)?;
+    let outputs =
+        append_packed_projection_chain(&mut builder, activation, weights, projection, stage)?;
+    builder.finish(&outputs)
+}
+
+fn append_packed_projection_chain(
+    builder: &mut Builder<'_>,
+    activation: Value,
+    weights: Value,
+    projection: (i32, &str),
+    stage: PackedProjectionStage<'_>,
+) -> Result<Vec<Value>> {
     let projected = append_projection(
-        &mut builder,
+        builder,
         activation,
         weights,
         stage.bank_output,
@@ -1113,24 +1125,24 @@ pub(crate) fn packed_projection_chain(
             [32, shape[2], (shape[3] - 1) / 4 + 1],
             shader,
         )?;
-        return builder.finish(&[projected, result]);
+        return Ok(vec![projected, result]);
     }
     let down = append_projection(
-        &mut builder,
+        builder,
         gate,
         weights,
         stage.down_output,
         stage.down.0,
         stage.down.1,
     )?;
-    match stage.outputs {
-        ProjectionOutputs::Separate => builder.finish(&[projected, down]),
+    Ok(match stage.outputs {
+        ProjectionOutputs::Separate => vec![projected, down],
         ProjectionOutputs::SeparateWithTail { shape, shader } => {
             let result =
                 builder.named_shader([(c"down", down), (c"x", activation)], shape, shader)?;
-            builder.finish(&[projected, result])
+            vec![projected, result]
         }
-        ProjectionOutputs::DownOnly => builder.finish(&[down]),
+        ProjectionOutputs::DownOnly => vec![down],
         ProjectionOutputs::SeparateWithSubgroupTail { .. } => unreachable!(),
         ProjectionOutputs::Joined { shape, shader } => {
             let joined = builder.named_shader(
@@ -1138,9 +1150,9 @@ pub(crate) fn packed_projection_chain(
                 shape,
                 shader,
             )?;
-            builder.finish(&[joined])
+            vec![joined]
         }
-    }
+    })
 }
 
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.
@@ -1638,6 +1650,80 @@ mod tests {
     }
 
     thread_local! { static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) }; }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a built Drift Metal backend and a Metal device"]
+    fn projection_chains_share_builder_values_and_finalize_once() {
+        use crate::{BACKEND_PATH, Backend, DeviceGraph};
+        use std::{path::PathBuf, sync::Arc};
+
+        let library =
+            PathBuf::from(std::env::var_os(BACKEND_PATH).expect("select the Metal backend"));
+        let backend = Arc::new(Backend::load(&library).unwrap());
+        let shape = [1, 1, 1, 4];
+        let mut builder = Builder::new(&backend.builder_api).unwrap();
+        // SAFETY: the activation is an unbound runtime port.
+        let activation = unsafe { builder.input(shape, None) }.unwrap();
+        let weights = builder.word_input(shape).unwrap();
+        let add = r#"
+MAIN_FUNCTION($0) {
+  if (ucl::GetGlobalId<2>() != 0) return;
+  float amount = ucl::Convert<float>(args.weights.Read(0, 0, 0).x);
+  args.output.Write(args.x.Read(0, 0, 0) + ucl::Init<float4>(amount), 0, 0, 0);
+}
+"#;
+        let stage = || PackedProjectionStage {
+            bank_output: shape,
+            gate_output: shape,
+            down_output: shape,
+            gate_shader: r#"
+MAIN_FUNCTION($0) {
+  if (ucl::GetGlobalId<2>() != 0) return;
+  args.output.Write(args.projected.Read(0, 0, 0) * 2.0f, 0, 0, 0);
+}
+"#,
+            down: (1, add),
+            outputs: ProjectionOutputs::Separate,
+        };
+        let first =
+            append_packed_projection_chain(&mut builder, activation, weights, (1, add), stage())
+                .unwrap();
+        let second =
+            append_packed_projection_chain(&mut builder, first[1], weights, (1, add), stage())
+                .unwrap();
+        let graph = DeviceGraph {
+            handle: builder.finish(&[first[0], second[1]]).unwrap(),
+            backend,
+        };
+
+        let activation = [1.0_f32, -2.0, 3.0, 0.5];
+        let weights = [1_i32, 0, 0, 0];
+        let mut projected = [0.0_f32; 4];
+        let mut result = [0.0_f32; 4];
+        let inputs = [activation.as_ptr().cast(), weights.as_ptr().cast()];
+        let outputs = [projected.as_mut_ptr().cast(), result.as_mut_ptr().cast()];
+        let mut error = [0; 1024];
+        // SAFETY: both input and output arrays match the graph's flat ports
+        // and remain live until the synchronous run returns.
+        let status = unsafe {
+            (graph.backend.run)(
+                graph.handle.as_ptr(),
+                inputs.as_ptr(),
+                outputs.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        assert_eq!(
+            status,
+            0,
+            "{}",
+            diagnostic("run composed projection chains", &error)
+        );
+        assert_eq!(projected, [2., -1., 4., 1.5]);
+        assert_eq!(result, [13., 1., 21., 11.]);
+    }
 
     unsafe extern "C" fn create(_: *mut c_char, _: usize) -> Handle {
         Box::into_raw(Box::new(Vec::<Event>::new())).cast()
