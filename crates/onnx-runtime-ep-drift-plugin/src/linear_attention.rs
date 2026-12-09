@@ -113,6 +113,7 @@ pub(super) struct Spec {
     gates: GateInputs,
     convolution_qkv: Option<[usize; 3]>,
     qkv_convolution: Option<QkvConvolution>,
+    input_projections: Option<InputProjections>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,52 @@ impl QkvConvolution {
             history: int(history)?,
             silu: *silu == 1,
             token_major: *token_major == 1,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InputProjections {
+    qkv: Projection,
+    gate_columns: usize,
+    gate_dtype: DataType,
+}
+
+impl InputProjections {
+    fn parse(attr: &onnx_runtime_ir::Attribute) -> Result<Self> {
+        let Some([depth, qkv_columns, gate_columns, dtype]) = attr.as_ints() else {
+            return Err(error(
+                "attention input projections require depth, QKV width, gate width and gate dtype",
+            ));
+        };
+        let qkv = Projection::parse(&onnx_runtime_ir::Attribute::Ints(vec![
+            *qkv_columns,
+            *depth,
+        ]))?;
+        let gate_columns = usize::try_from(*gate_columns)
+            .ok()
+            .filter(|&n| n > 0 && n.is_multiple_of(2) && n <= i32::MAX as usize)
+            .ok_or_else(|| error("gate projection must have two nonempty, equal column groups"))?;
+        let gate_dtype = match *dtype {
+            value if value == DataType::Float16 as i64 => DataType::Float16,
+            value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
+            _ => {
+                return Err(error(
+                    "gate projection requires FP16 or BF16 weight storage",
+                ));
+            }
+        };
+        if gate_columns
+            .checked_mul(qkv.depth)
+            .and_then(|n| n.checked_mul(2))
+            .is_none_or(|n| n > 32 * 1024 * 1024)
+        {
+            return Err(error("gate projection exceeds the packed tile limit"));
+        }
+        Ok(Self {
+            qkv,
+            gate_columns,
+            gate_dtype,
         })
     }
 }
@@ -213,6 +260,15 @@ impl Spec {
             .attr("qkv_convolution")
             .map(QkvConvolution::parse)
             .transpose()?;
+        let input_projections = node
+            .attr("attention_input_projections")
+            .map(InputProjections::parse)
+            .transpose()?;
+        if input_projections.is_some() && !qkv_convolution.is_some_and(|conv| conv.token_major) {
+            return Err(error(
+                "input projections require token-major QKV convolution",
+            ));
+        }
         let trajectory = output(2) && (qkv_convolution.is_none() || output(3));
         let projected = node.attr("readout_projection").is_some();
         let decay_softplus = match node.attr("decay_softplus") {
@@ -226,7 +282,9 @@ impl Spec {
         };
         if !(fused || matches(node, opset))
             || if fused {
-                let arity = if qkv_convolution.is_some() {
+                let arity = if input_projections.is_some() {
+                    15
+                } else if qkv_convolution.is_some() {
                     13
                 } else if decay_softplus {
                     11
@@ -238,6 +296,7 @@ impl Spec {
                     || !slot(7)
                     || slot(8) != projected
                     || (decay_softplus && !(slot(9) && slot(10)))
+                    || (input_projections.is_some() && !(slot(13) && slot(14)))
                     || (qkv_convolution.is_some()
                         && (convolution_qkv.is_none() || !(slot(11) && slot(12) && output(2))))
             } else {
@@ -276,6 +335,7 @@ impl Spec {
                 | "decay_softplus"
                 | "convolution_qkv_widths"
                 | "qkv_convolution"
+                | "attention_input_projections"
                     if fused => {}
                 "v_num_heads" if standard && has_trajectory(opset) => {}
                 _ => return Err(error(format_args!("unsupported attribute {name}"))),
@@ -407,6 +467,7 @@ impl Spec {
             readout,
             input_l2: [query_l2?, key_l2?],
             convolution_qkv,
+            input_projections,
             qkv_convolution,
             gates: GateInputs {
                 groups,
@@ -471,15 +532,18 @@ impl Spec {
             && (dtypes.get(9..11) != Some(&[DataType::Float32; 2])
                 || !matches!(shapes.get(9..11), Some([bias, multiplier])
                     if [bias, multiplier].iter().all(|shape| **shape == [onnx_runtime_ir::Dim::Static(self.heads.state)]))
-                || !matches!(shapes.get(4).and_then(|shape| shape.last()), Some(dim)
-                    if dim.as_static() == Some(self.heads.state)))
+                || (self.input_projections.is_none()
+                    && !matches!(shapes.get(4).and_then(|shape| shape.last()), Some(dim)
+                    if dim.as_static() == Some(self.heads.state))))
         {
             return Err(error(
                 "Softplus decay requires FP32 bias and multiplier vectors matching the state heads",
             ));
         }
         if let Some(conv) = self.qkv_convolution {
-            let channels = shapes[0][1 + usize::from(conv.token_major)].as_static();
+            let channels = self
+                .convolution_qkv
+                .and_then(|widths| widths.into_iter().try_fold(0usize, usize::checked_add));
             if dtypes.get(11..13) != Some(&[DataType::Float32; 2])
                 || !matches!(shapes.get(11).map(|shape| shape.as_slice()), Some([c, group @ .., taps])
                     if c.as_static() == channels
@@ -493,12 +557,29 @@ impl Spec {
                 ));
             }
         }
+        if let Some(p) = self.input_projections {
+            let dims = |slot| shapes.get(slot).map(|shape: &Shape| shape.as_slice());
+            if shapes[0][2].as_static() != Some(p.qkv.depth)
+                || dtypes.get(13..15) != Some(&[DataType::Uint8, p.gate_dtype])
+                || !matches!(dims(13), Some([bytes]) if bytes.as_static() == Some(p.qkv.bytes))
+                || !matches!(dims(14), Some([n, k]) if n.as_static() == Some(p.gate_columns) && k.as_static() == Some(p.qkv.depth))
+                || p.gate_columns / 2 != self.heads.state
+            {
+                return Err(error(
+                    "attention input projection weights or head count disagree with metadata",
+                ));
+            }
+        }
         let mut ranks: Vec<_> = shapes.iter().map(|shape| as_static_shape(shape)).collect();
         if let Some(widths) = self.convolution_qkv
             && let Some(raw) = ranks[0].take()
         {
             for (slot, shape) in qkv_shapes(
-                &raw,
+                &if self.input_projections.is_some() {
+                    vec![raw[0], raw[1], widths.into_iter().sum()]
+                } else {
+                    raw
+                },
                 widths,
                 self.qkv_convolution.is_some_and(|conv| conv.token_major),
             )?
@@ -507,6 +588,13 @@ impl Spec {
             {
                 ranks[slot] = Some(shape.to_vec());
             }
+        }
+        if self.input_projections.is_some()
+            && let Some(q) = ranks[0].as_ref()
+        {
+            let gate_shape = vec![q[0], q[1], self.heads.state];
+            ranks[4] = Some(gate_shape.clone());
+            ranks[5] = Some(gate_shape);
         }
         let used: Vec<_> = (0..6)
             .map(|i| i < 3 || [self.past, self.decay, self.beta][i - 3])
@@ -744,7 +832,17 @@ impl Kernel for LinearAttention {
         let (k, v) = (input(1), input(2));
         let [q_shape, k_shape, v_shape] = if let Some(widths) = self.spec.convolution_qkv {
             unpacked_shapes = qkv_shapes(
-                q.shape,
+                &if self.spec.input_projections.is_some() {
+                    if !matches!(q.shape, [_, _, depth] if *depth == self.spec.input_projections.unwrap().qkv.depth)
+                    {
+                        return Err(error(
+                            "input projection activation requires matching [B,T,K]",
+                        ));
+                    }
+                    vec![q.shape[0], q.shape[1], widths.into_iter().sum()]
+                } else {
+                    q.shape.to_vec()
+                },
                 widths,
                 self.spec
                     .qkv_convolution
@@ -777,13 +875,18 @@ impl Kernel for LinearAttention {
                 "runtime bindings disagree with recurrent state operands",
             ));
         }
+        let projected_gate = [q_shape[0], q_shape[1], self.spec.heads.state];
+        let gates_shape = self
+            .spec
+            .input_projections
+            .map(|_| projected_gate.as_slice());
         let geom = self.spec.geometry(
             q_shape,
             k_shape,
             v_shape,
             past.map(|v| v.shape),
-            decay.map(|v| v.shape),
-            beta.map(|v| v.shape),
+            gates_shape.or_else(|| decay.map(|v| v.shape)),
+            gates_shape.or_else(|| beta.map(|v| v.shape)),
             q.dtype,
             state_type,
         )?;
@@ -795,11 +898,12 @@ impl Kernel for LinearAttention {
             let width = geom.state[3];
             if q.dtype != DataType::Float32
                 || scale.shape != [width]
-                || if readout.gate_input_group.is_some() {
-                    gate.shape != [batch, seq, hidden]
-                } else {
-                    gate.shape != [batch, seq, self.spec.heads.output, width]
-                }
+                || self.spec.input_projections.is_none()
+                    && if readout.gate_input_group.is_some() {
+                        gate.shape != [batch, seq, hidden]
+                    } else {
+                        gate.shape != [batch, seq, self.spec.heads.output, width]
+                    }
             {
                 return Err(error(
                     "readout scale and gate do not match the computed output heads",
@@ -831,7 +935,11 @@ impl Kernel for LinearAttention {
             };
             let [batch, channels, tokens] = [
                 q.shape[0],
-                q.shape[1 + usize::from(spec.token_major)],
+                self.spec
+                    .convolution_qkv
+                    .expect("convolution requires QKV widths")
+                    .into_iter()
+                    .sum(),
                 q_shape[1],
             ];
             let history_shape = [batch, channels, spec.history as usize];
@@ -857,25 +965,52 @@ impl Kernel for LinearAttention {
         } else {
             None
         };
+        let input_banks = if let Some(p) = self.spec.input_projections {
+            let [Some(qkv), Some(gates)] = [input(13), input(14)] else {
+                return Err(error("bind QKV and beta/alpha projection weights"));
+            };
+            if qkv.dtype != DataType::Uint8
+                || qkv.shape != [p.qkv.bytes]
+                || gates.dtype != p.gate_dtype
+                || gates.shape != [p.gate_columns, p.qkv.depth]
+            {
+                return Err(error(
+                    "attention input projection weights differ from metadata",
+                ));
+            }
+            [Some(qkv), Some(gates)]
+        } else {
+            [None, None]
+        };
+        let external_gates = self.spec.input_projections.is_none();
         let mut sources = Vec::with_capacity(10);
         for view in [
             Some(q),
+            input_banks[0],
+            input_banks[1],
             convolution.map(|(weight, _, _)| weight),
             convolution.map(|(_, history, _)| history),
             k,
             v,
             past,
-            decay,
-            beta,
+            decay.filter(|_| external_gates),
+            beta.filter(|_| external_gates),
             decay_inputs[0],
             decay_inputs[1],
             readout_inputs[0],
-            readout_inputs[1],
+            readout_inputs[1].filter(|_| external_gates),
         ]
         .into_iter()
         .flatten()
         {
-            let expected = if past.is_some_and(|p| std::ptr::eq(p, view)) {
+            let expected = if input_banks[0].is_some_and(|bank| std::ptr::eq(bank, view)) {
+                DataType::Uint8
+            } else if input_banks[1].is_some_and(|bank| std::ptr::eq(bank, view)) {
+                self.spec
+                    .input_projections
+                    .expect("gate projection is configured")
+                    .gate_dtype
+            } else if past.is_some_and(|p| std::ptr::eq(p, view)) {
                 state_type
             } else {
                 q.dtype
@@ -946,15 +1081,17 @@ impl Kernel for LinearAttention {
                 .get_mut(1 + usize::from(self.spec.trajectory))
                 .ok_or_else(|| error("bind present convolution history"))?;
             validate_output(present, DataType::Float32, &shape)?;
-            super::causal_conv::copy_history(
-                q,
-                Some(history),
-                present,
-                [shape[0], shape[1], q_shape[1], shape[2]],
-                self.spec
-                    .qkv_convolution
-                    .is_some_and(|conv| conv.token_major),
-            );
+            if self.spec.input_projections.is_none() || geom.output[1] == 0 {
+                super::causal_conv::copy_history(
+                    q,
+                    Some(history),
+                    present,
+                    [shape[0], shape[1], q_shape[1], shape[2]],
+                    self.spec
+                        .qkv_convolution
+                        .is_some_and(|conv| conv.token_major),
+                );
+            }
         }
         let [batch, seq, hidden] = geom.output;
         if batch == 0 || hidden == 0 {
@@ -997,6 +1134,7 @@ impl Kernel for LinearAttention {
                 self.spec.gates,
                 self.spec.convolution_qkv,
                 self.spec.qkv_convolution,
+                self.spec.input_projections,
             )?;
             *compiled = Some(CompiledAttention {
                 dimensions: geom.descriptor,
@@ -1022,7 +1160,10 @@ impl Kernel for LinearAttention {
         destinations.extend(
             state_outputs
                 .iter_mut()
-                .take(1 + usize::from(self.spec.trajectory))
+                .take(
+                    1 + usize::from(self.spec.trajectory)
+                        + usize::from(self.spec.input_projections.is_some()),
+                )
                 .filter(|s| !s.is_absent())
                 .map(|s| (s.data_ptr_mut::<u8>(), s.byte_size())),
         );
