@@ -247,11 +247,9 @@ struct Backend {
     compile_fused_matmul: fused_matmul::Compile,
     compile_recurrent: recurrent::Compile,
     compile_mel_weight_matrix: mel_weight_matrix::Compile,
-    compile_scatter_elements: scatter::Compile,
     compile_affine_quantization: affine_quantization::Compile,
     compile_broadcast: CompileBroadcast,
     compile_layout: CompileLayout,
-    cast_i64: unsafe extern "C" fn(i32, *mut c_char, usize) -> *mut c_void,
     cast_numeric: unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void,
     run: Run,
     run_mapped: Option<RunMapped>,
@@ -384,9 +382,6 @@ impl Backend {
                 compile_affine_quantization: *library
                     .get(b"nxrt_drift_compile_affine_quantization")
                     .map_err(symbol_error)?,
-                compile_scatter_elements: *library
-                    .get(b"nxrt_drift_compile_scatter_elements")
-                    .map_err(symbol_error)?,
                 compile_loss: *library
                     .get(b"nxrt_drift_compile_loss")
                     .map_err(symbol_error)?,
@@ -518,9 +513,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layout: *library
                     .get(b"nxrt_drift_compile_layout")
-                    .map_err(symbol_error)?,
-                cast_i64: *library
-                    .get(b"nxrt_drift_compile_i64_to_f32")
                     .map_err(symbol_error)?,
                 cast_numeric: *library
                     .get(b"nxrt_drift_compile_numeric_cast")
@@ -4165,12 +4157,10 @@ impl CastF32Kernel {
                 "ML Drift cast output {output_shape:?} does not match the input element count"
             )));
         }
-        let mut error = [0; 1024];
-        // SAFETY: count is positive and was checked against the backend's bound.
-        let handle = unsafe { (backend.cast_i64)(count, error.as_mut_ptr(), error.len()) };
+        let handle = region::builder::cast_i64_to_f32(&backend.builder_api, count)?;
         Ok(Box::new(Self {
             graph: DeviceGraph {
-                handle: NonNull::new(handle).ok_or_else(|| diagnostic("compile Cast", &error))?,
+                handle,
                 backend: Arc::clone(backend),
             },
             shape: shapes[0].clone(),

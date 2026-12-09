@@ -1971,6 +1971,41 @@ fn check_scatter_elements(
             "PASS: strict FP32 ScatterElements reduction={reduction} with ordered repeated updates"
         );
     }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let shape = [4101];
+    let updates_shape = [4];
+    let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+    let idx = graph.create_named_value("index", DataType::Int64, static_shape(updates_shape));
+    let src = graph.create_named_value("updates", DataType::Float32, static_shape(updates_shape));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+    for input in [x, idx, src] {
+        graph.add_input(input);
+    }
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "ScatterElements",
+        vec![Some(x), Some(idx), Some(src)],
+        vec![y],
+    );
+    node.attributes
+        .insert("reduction".into(), Attribute::String("add".into()));
+    graph.insert_node(node);
+    let initial = vec![-0.0_f32; shape[0]];
+    let data = Tensor::from_f32(&shape, &initial)?;
+    let indices = Tensor::from_i64(&updates_shape, &[-1, -1, -1, 0])?;
+    let updates = Tensor::from_f32(&updates_shape, &[1e20, -1e20, 3., 11.])?;
+    let result = build(graph)?.run(&[("x", &data), ("index", &indices), ("updates", &updates)])?;
+    let mut expected = initial;
+    expected[0] = 11.;
+    expected[shape[0] - 1] = 3.;
+    let expected = Tensor::from_f32(&shape, &expected)?;
+    anyhow::ensure!(
+        result[0].shape == shape && result[0].as_bytes() == expected.as_bytes(),
+        "strict ScatterElements changed update order or untouched bits across grid rows"
+    );
+    println!("PASS: strict ScatterElements preserves ordered updates across grid rows");
     Ok(())
 }
 

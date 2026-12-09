@@ -702,6 +702,12 @@ enum ShaderStorage {
     Int32 = 1,
 }
 
+pub(crate) fn cast_i64_to_f32(api: &Api, count: i32) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let cast = builder.i64_import([1, 1, count, 1])?;
+    builder.finish(&[cast])
+}
+
 pub(crate) fn copy_words(api: &Api, words: i32) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let source = builder.word_input([1, 1, 1, words])?;

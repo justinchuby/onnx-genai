@@ -489,11 +489,6 @@ nxrt_drift_compile_paged_attention_stage(const int32_t geometry[19],
                                         const int32_t *prior_lengths,
                                         char *error, size_t error_size);
 
-// Positive BHWC input and output sizes with resolved first indices and strides.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
-                             size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_numeric_cast(int32_t elements, int32_t from, int32_t to,
                                 char *error, size_t error_size);
@@ -766,11 +761,6 @@ nxrt_drift_compile_mel_weight_matrix(int32_t rows, int32_t bins, char *error,
 NxrtDriftGraph *
 nxrt_drift_compile_window(int32_t count, int32_t kind, char *error,
                           size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
-                                   int32_t reduction, char *error,
-                                   size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_elementary_contrib(
     const int32_t config[5], const int32_t *sizes, size_t arity,

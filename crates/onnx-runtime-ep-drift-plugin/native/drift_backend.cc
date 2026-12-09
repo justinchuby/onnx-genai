@@ -6299,39 +6299,6 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_i64_to_f32(int32_t elements, char *error,
-                             size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (elements <= 0 || elements > (std::numeric_limits<int32_t>::max() - 3) / 4) {
-      throw std::invalid_argument("ML Drift Cast input count is out of range");
-    }
-    const BHWC input_shape(1, 1, elements, 2);
-    const BHWC output_shape(1, 1, elements, 1);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto source = builder.AddTensor(input_shape, DataType::kInt32);
-    const auto output = LowerI64ToF32(builder, source);
-    graph->inputs = {source.id};
-    graph->outputs = {output.id};
-    graph->input_ports = {{input_shape, DataType::kInt32}};
-    graph->output_ports = {{output_shape}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift Cast",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
 namespace {
 
 ml_drift::TensorHandle Binarize(ml_drift::GpuModelBuilder &builder,
@@ -13815,99 +13782,6 @@ MAIN_FUNCTION($0) {
     graph->output_ports = {{shape, DataType::kInt32}};
     GpuModel model;
     nxrt_drift::Check("Finalize ML Drift window",
-                      builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_scatter_elements(int32_t count, int32_t updates,
-                                   int32_t reduction, char *error,
-                                   size_t error_size) {
-  try {
-    using namespace ml_drift;
-    Channels(&count, 1);
-    Channels(&updates, 1);
-    if (reduction < 0 || reduction > 4) {
-      throw std::invalid_argument("ML Drift ScatterElements has an unsupported reduction");
-    }
-    const BHWC shape(1, 1, 1, count), update_shape(1, 1, 1, updates);
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto data = builder.AddTensor(shape, DataType::kInt32);
-    const auto value = builder.AddTensor(update_shape, DataType::kInt32);
-    const auto heads = builder.AddTensor(shape, DataType::kInt32);
-    const auto next = builder.AddTensor(update_shape, DataType::kInt32);
-    const auto output = builder.AddTensor(shape, DataType::kInt32);
-    auto op = std::make_unique<GPUOperation>();
-    op->AddSrcTensor("data", data.tensor_desc);
-    op->AddSrcTensor("values", value.tensor_desc);
-    op->AddSrcTensor("heads", heads.tensor_desc);
-    op->AddSrcTensor("next", next.tensor_desc);
-    op->AddDstTensor("dst", output.tensor_desc);
-    op->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
-    op->code_ = R"(
-MAIN_FUNCTION($0) {
-  int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.dst.Slices()) return;
-  int4 result = args.data.Read(0, 0, slice);
-  int4 starts = args.heads.Read(0, 0, slice);
-  for (int lane = 0; lane < 4; ++lane) {
-    if (slice * 4 + lane < args.dst.Channels()) {
-      int index = starts[lane];
-      int bits = result[lane];
-      while (index >= 0) {
-        int4 packed_lanes = args.values.Read(0, 0, index / 4);
-        int update = packed_lanes[index % 4];
-)";
-    if (reduction == 0) {
-      op->code_ += "        bits = update;\n";
-    } else if (reduction <= 2) {
-      const char *arithmetic = reduction == 1 ? " + " : " * ";
-      op->code_ += std::string("        float value = ucl::Reinterpret<int, float>(bits)") +
-          arithmetic + "ucl::Reinterpret<int, float>(update);\n"
-          "        bits = ucl::Reinterpret<float, int>(value);\n";
-    } else {
-      op->code_ += R"(
-        uint a = ucl::Reinterpret<int, uint>(bits);
-        uint b = ucl::Reinterpret<int, uint>(update);
-        if ((a & 0x7fffffffu) > 0x7f800000u || (b & 0x7fffffffu) > 0x7f800000u) {
-          bits = 2143289344;
-        } else {
-          float left = ucl::Reinterpret<int, float>(bits);
-          float right = ucl::Reinterpret<int, float>(update);
-)";
-      op->code_ += reduction == 3 ? "          if (right > left) { bits = update; }\n"
-                                  : "          if (right < left) { bits = update; }\n";
-      op->code_ += "        }\n";
-    }
-    op->code_ += R"(
-        int4 links = args.next.Read(0, 0, index / 4);
-        index = links[index % 4];
-      }
-      result[lane] = bits;
-    }
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-    builder.AddGpuOperation({data, value, heads, next}, output, std::move(op),
-                            "onnx_scatter_elements");
-    graph->inputs = {data.id, value.id, heads.id, next.id};
-    graph->outputs = {output.id};
-    graph->input_ports = {{shape, DataType::kInt32}, {update_shape, DataType::kInt32},
-                          {shape, DataType::kInt32}, {update_shape, DataType::kInt32}};
-    graph->output_ports = {{shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift ScatterElements",
                       builder.GetGpuModel(graph->inputs, graph->outputs, &model));
     CreateGpuModelInfo options{};
     options.precision = CalculationsPrecision::kF32;

@@ -1,8 +1,4 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -12,7 +8,7 @@ use onnx_runtime_ir::{
 
 use super::{Backend, DeviceGraph, diagnostic, normalize_indices, words_per_element};
 
-pub(super) type Compile = unsafe extern "C" fn(i32, i32, i32, *mut c_char, usize) -> *mut c_void;
+mod lowering;
 
 enum Indexing {
     Cache {
@@ -424,23 +420,17 @@ impl Kernel for ScatterKernel {
         let graph = match graph.as_ref() {
             Some((cached_count, graph)) if *cached_count == count => graph,
             _ => {
-                // SAFETY: element counts and reduction were validated at compilation time.
-                let handle = unsafe {
-                    (self.backend.compile_scatter_elements)(
-                        count,
-                        update_count.max(1),
-                        self.spec.reduction as i32,
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = lowering::compile(
+                    &self.backend.builder_api,
+                    count,
+                    update_count.max(1),
+                    self.spec.reduction,
+                )?;
                 &graph
                     .insert((
                         count,
                         DeviceGraph {
-                            handle: NonNull::new(handle).ok_or_else(|| {
-                                diagnostic(&format!("compile {}", self.spec.name), &error)
-                            })?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
