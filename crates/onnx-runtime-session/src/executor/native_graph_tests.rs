@@ -1315,22 +1315,38 @@ fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_matches_unfused_reference() {
-    check_whole_packed_moe(false, false);
+    check_whole_packed_moe(false, false, None);
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_reuses_fixed_encoded_banks() {
-    check_whole_packed_moe(true, false);
+    check_whole_packed_moe(true, false, None);
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and an actual Apple GPU"]
 fn mlx_whole_packed_moe_recovers_capture_after_prefill() {
-    check_whole_packed_moe(false, true);
+    check_whole_packed_moe(false, true, None);
 }
 
-fn check_whole_packed_moe(fixed_banks: bool, dynamic_tokens: bool) {
+#[test]
+#[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
+fn mlx_whole_packed_moe_fixed_bank_latency_sample() {
+    check_whole_packed_moe(true, false, Some(64));
+}
+
+#[test]
+#[ignore = "benchmark: requires an exclusive host lock and actual Apple GPU"]
+fn mlx_whole_packed_moe_mutable_bank_latency_sample() {
+    check_whole_packed_moe(false, false, Some(64));
+}
+
+fn check_whole_packed_moe(
+    fixed_banks: bool,
+    dynamic_tokens: bool,
+    measured_samples: Option<usize>,
+) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     let fixture = fixture_banks(
         3,
@@ -1498,7 +1514,11 @@ fn check_whole_packed_moe(fixed_banks: bool, dynamic_tokens: bool) {
     } else {
         &[3, 3, 3]
     };
-    for (step, &rows) in rows.iter().enumerate() {
+    const WARMUPS: usize = 16;
+    let steps = measured_samples.map_or(rows.len(), |samples| WARMUPS + samples);
+    let mut latencies_ns = Vec::new();
+    for step in 0..steps {
+        let rows = rows[step % rows.len()];
         let generation = step % 3;
         let concrete = fixture_banks(
             rows,
@@ -1518,10 +1538,20 @@ fn check_whole_packed_moe(fixed_banks: bool, dynamic_tokens: bool) {
             .copied()
             .filter(|(name, _)| !fixed_banks || *name == "x" || *name == "router")
             .collect();
+        let expected_values = expected[0].to_vec_f32();
+        // Include Session::run and the complete CPU-readable output copy. The
+        // plugin's host boundary evaluates Metal work before exposing these
+        // bytes; this is completed-call latency, not asynchronous enqueue time.
+        // Fixture/input construction, CPU oracle and assertions stay outside.
+        let started = measured_samples.map(|_| std::time::Instant::now());
         let actual = target.run(&runtime).unwrap();
+        let actual_values = actual[0].to_vec_f32();
+        if let Some(started) = started {
+            latencies_ns.push(started.elapsed().as_nanos() as u64);
+        }
         assert_eq!(actual[0].shape, expected[0].shape);
-        let expected = expected[0].to_vec_f32();
-        let actual = actual[0].to_vec_f32();
+        let expected = expected_values;
+        let actual = actual_values;
         assert_eq!(actual.len(), expected.len());
         assert!(expected.iter().any(|v| v.abs() > 1e-3));
         for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
@@ -1530,6 +1560,20 @@ fn check_whole_packed_moe(fixed_banks: bool, dynamic_tokens: bool) {
                 "generation={generation} output[{i}] actual={a} expected={e}"
             );
         }
+    }
+    if let Some(samples) = measured_samples {
+        assert_eq!(latencies_ns.len(), WARMUPS + samples);
+        println!(
+            "NXRT_WHOLE_MOE_LATENCY {}",
+            serde_json::json!({
+                "fixed_banks": fixed_banks,
+                "token_rows": 3,
+                "hidden": 64,
+                "intermediate": 64,
+                "warmups_ns": &latencies_ns[..WARMUPS],
+                "samples_ns": &latencies_ns[WARMUPS..],
+            })
+        );
     }
 }
 

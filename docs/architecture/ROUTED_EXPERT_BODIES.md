@@ -71,6 +71,12 @@ family retirement and subsequently hits its cache again. The dynamic source
 retains a runtime Shape tail outside its 30-node packed region, so this is not
 complete capture of all 31 dynamic-source nodes.
 
+The [paired M1 Max latency cohort](../validation/whole-moe-capture-latency-20261208/README.md)
+does not qualify a performance improvement for this small fixture. Its apparent
+steady-state median reduction is smaller than within-baseline variation, with
+A/A controls and all 2,880 numerical checks retained. Full capture is a validated
+capability here, not evidence to change placement policy or a full-model speedup.
+
 ## Configuration
 
 Configure and initialize the Host CPU provider with the session's resources and
