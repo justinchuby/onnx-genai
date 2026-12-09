@@ -183,14 +183,25 @@ typedef int32_t (*NxrtDriftLowerRegionBinary)(
     const int32_t left[4], const int32_t right[4], const int32_t output[4],
     const NxrtDriftLoweringValue **result, char *error, size_t error_size);
 
+// The Rust planner supplies one value-plan byte per input and instruction.
+// An unused input may be omitted only when it is constant. A packed projection
+// flag belongs to a MatMul instruction with shared immutable right weights.
+// All arrays are borrowed only for compilation.
+enum NxrtDriftRegionValuePlan {
+  NXRT_DRIFT_VALUE_UNUSED = 0,
+  NXRT_DRIFT_VALUE_LIVE = 1,
+  NXRT_DRIFT_VALUE_PACKED_PROJECTION = 2,
+};
+
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v5(
+nxrt_drift_compile_typed_region_v6(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
-    size_t node_count, const uint32_t *outputs, size_t output_count,
+    size_t node_count, const uint8_t *value_plan, const uint32_t *outputs,
+    size_t output_count,
     NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size);
 
-// The v5 region symbol above identifies the backend ABI for both compile entry
+// The v6 region symbol above identifies the backend ABI for both compile entry
 // points. The Rust callback verifies the output shape and lowers broadcasting.
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],

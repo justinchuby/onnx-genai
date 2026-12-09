@@ -1,5 +1,8 @@
 //! Compile static FP32 regions into one ML Drift graph.
 
+mod plan;
+mod rewrites;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -59,6 +62,8 @@ const MEAN: u32 = 13;
 const EXPAND: u32 = 14;
 const CONCAT: u32 = 15;
 const SLICE: u32 = 16;
+const RMS: u32 = 17;
+const SMALL_ATTENTION: u32 = 18;
 const RECORD_WORDS: usize = 15;
 
 const FP32_REGION_INPUT: u32 = 0;
@@ -87,6 +92,7 @@ impl RegionInput {
     }
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct RegionNode {
     node: DriftNode,
@@ -932,28 +938,20 @@ impl Kernel for RegionKernel {
             .compiled
             .lock()
             .map_err(|_| EpError::KernelFailed("ML Drift region cache lock was poisoned".into()))?;
-        let mut error = [0; 1024];
         let graph = match guard.as_ref() {
             Some(graph) => graph,
             None => {
-                // SAFETY: the validated live constants and descriptors match the native ABI.
-                // The native compiler copies initializer contents before returning.
+                // SAFETY: the validated constants remain live during compilation.
                 let handle = unsafe {
-                    (self.backend.compile_region)(
-                        self.dimensions.as_ptr(),
-                        self.dimensions.len(),
-                        constant_data.as_ptr(),
-                        self.instructions.as_ptr(),
-                        self.instructions.len(),
-                        self.output_slots.as_ptr(),
-                        self.output_slots.len(),
-                        super::lowering_binary::lower_region_binary,
-                        error.as_mut_ptr(),
-                        error.len(),
+                    plan::compile(
+                        &self.backend,
+                        &self.dimensions,
+                        &constant_data,
+                        &self.instructions,
+                        &self.output_slots,
+                        "compile region",
                     )
-                };
-                let handle =
-                    NonNull::new(handle).ok_or_else(|| diagnostic("compile region", &error))?;
+                }?;
                 COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
                 COMPILED_OPERATIONS.fetch_add(self.instructions.len(), Ordering::Relaxed);
                 record_resident_initializers(
@@ -965,6 +963,7 @@ impl Kernel for RegionKernel {
                 })
             }
         };
+        let mut error = [0; 1024];
         // SAFETY: all live pointers span the validated shapes and the call is synchronous.
         let status = unsafe {
             (self.backend.run)(
@@ -1289,24 +1288,8 @@ impl RegionProgram {
             .copied()
             .map(RegionInput::float)
             .collect();
-        let mut error = [0; 1024];
-        // SAFETY: the validated program descriptors and scalar constants remain live until
-        // native compilation finishes copying them into a new owned graph.
-        let handle = unsafe {
-            (backend.compile_region)(
-                inputs.as_ptr(),
-                inputs.len(),
-                constants.as_ptr(),
-                self.nodes.as_ptr(),
-                self.nodes.len(),
-                results.as_ptr(),
-                results.len(),
-                super::lowering_binary::lower_region_binary,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        NonNull::new(handle).ok_or_else(|| diagnostic(action, &error))
+        // SAFETY: owned scalar constants stay live until compilation returns.
+        unsafe { plan::compile(backend, &inputs, &constants, &self.nodes, results, action) }
     }
 }
 

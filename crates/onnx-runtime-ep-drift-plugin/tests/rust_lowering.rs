@@ -50,7 +50,7 @@ fn rejects_stale_region_backend() -> anyhow::Result<()> {
     };
     anyhow::ensure!(
         error.contains(&backend.display().to_string())
-            && error.contains("nxrt_drift_compile_typed_region_v5")
+            && error.contains("nxrt_drift_compile_typed_region_v6")
             && error.contains("rebuild"),
         "stale backend error must name the library and explain how to rebuild it: {error}"
     );
