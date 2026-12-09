@@ -1,7 +1,7 @@
 //! Routed GPU projections over the original group weight bank.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -14,10 +14,10 @@ use onnx_runtime_ir::{DataType, Node, Shape, packed_routed::Op};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    packed_codecs::flat_program,
+    region::builder::{Api, Builder, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type Compile = unsafe extern "C" fn(*const i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "GroupedMatMul"
@@ -213,20 +213,12 @@ impl Kernel for GroupedMatMul {
         let graph = match cache.as_ref() {
             Some((key, graph)) if *key == descriptor => graph,
             _ => {
-                // SAFETY: descriptor and diagnostics remain valid through native compilation.
-                let handle = unsafe {
-                    (self.backend.compile_grouped_matmul)(
-                        descriptor.as_ptr(),
-                        error.as_mut_ptr(),
-                        error.len(),
-                    )
-                };
+                let handle = compile(&self.backend.builder_api, descriptor)?;
                 &cache
                     .insert((
                         descriptor,
                         DeviceGraph {
-                            handle: NonNull::new(handle)
-                                .ok_or_else(|| diagnostic("compile GroupedMatMul", &error))?,
+                            handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
@@ -255,3 +247,122 @@ impl Kernel for GroupedMatMul {
         }
     }
 }
+
+fn compile(
+    api: &Api,
+    [
+        reduction,
+        width,
+        groups,
+        selections,
+        routes,
+        transposed,
+        bias,
+        storage,
+    ]: [i32; 8],
+) -> Result<NonNull<c_void>> {
+    let count = |dims: &[i32]| {
+        dims.iter()
+            .try_fold(1i32, |n, &d| n.checked_mul(d))
+            .filter(|&n| (1..=i32::MAX - 3).contains(&n))
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "ML Drift GroupedMatMul tensor exceeds GPU indexing limits".into(),
+                )
+            })
+    };
+    let format = match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    };
+    let mut builder = Builder::new(api)?;
+    let indices = builder.word_input([1, 1, 1, routes])?;
+    let lanes = count(&[routes, width])?;
+    let shape = [1, 1, 1, lanes];
+    let grid = word_grid(lanes as usize);
+    let mut inputs = vec![(c"indices", indices)];
+    let mut code = flat_program(grid, &[START]);
+    if reduction != 0 {
+        inputs.push((
+            c"x",
+            builder.flat_float_input(count(&[routes / selections, reduction])?, format)?,
+        ));
+        inputs.push((
+            c"weights",
+            builder.flat_float_input(count(&[groups, reduction, width])?, format)?,
+        ));
+        code.push_str(DOT_START);
+        code.push_str(if transposed != 0 {
+            "      int w_index = weight_base + column * args.reduction + k;\n"
+        } else {
+            "      int w_index = weight_base + k * args.width + column;\n"
+        });
+        code.push_str(DOT_END);
+    }
+    code.push_str("  args.output.Write(value, 0, 0, slice);\n}\n");
+    let code = code
+        .replace("args.width", &width.to_string())
+        .replace("args.selections", &selections.to_string())
+        .replace("args.reduction", &reduction.to_string());
+    let mut output = builder.named_shader_grid(&inputs, shape, Some(grid), &code)?;
+    if bias != 0 {
+        let bias = builder.flat_float_input(count(&[groups, width])?, format)?;
+        if let Some(format) = format
+            && reduction != 0
+        {
+            // Preserve the MatMul rounding point before the optional ONNX Add.
+            let packed = builder.cast_float16_words(output, lanes, format, false)?;
+            output = builder.cast_float16_words(packed, lanes, format, true)?;
+        }
+        let code = flat_program(grid, &[BIAS]).replace("args.width", &width.to_string());
+        output = builder.named_shader_grid(
+            [(c"x", output), (c"indices", indices), (c"bias", bias)],
+            shape,
+            Some(grid),
+            &code,
+        )?;
+    }
+    builder.finish_flat_float(output, lanes, format)
+}
+
+const START: &str = r#"
+  float4 value = ucl::Init<float4>(0.0f);
+"#;
+
+const DOT_START: &str = r#"
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int route = index / args.width;
+    int column = index % args.width;
+    int token = route / args.selections;
+    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int weight_base = group * args.width * args.reduction;
+    float sum = 0.0f;
+    for (int k = 0; k < args.reduction; ++k) {
+      int x_index = token * args.reduction + k;
+"#;
+
+const DOT_END: &str = r#"
+      float x = args.x.Read(0, 0, x_index / 4)[x_index % 4];
+      float w = args.weights.Read(0, 0, w_index / 4)[w_index % 4];
+      sum += x * w;
+    }
+    value[lane] = sum;
+  }
+"#;
+
+const BIAS: &str = r#"
+  float4 result = args.x.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int route = index / args.width;
+    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int b = group * args.width + index % args.width;
+    result[lane] += args.bias.Read(0, 0, b / 4)[b % 4];
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;

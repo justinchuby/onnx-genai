@@ -449,8 +449,8 @@ MAIN_FUNCTION($0) {
   return output;
 }
 
-enum class FloatBinaryAction { kApplyMask, kNormalizeUnlessZero,
-  kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
+enum class FloatBinaryAction { kNormalizeUnlessZero,
+  kShiftedExpNonzero, kNormalizeNaNOnZero,
   kNormalize, kPow
 };
 
@@ -511,16 +511,7 @@ MAIN_FUNCTION($0) {
     const std::string a = std::string("left.") + lane;
     const std::string b = std::string("right.") + lane;
     const std::string result_lane = std::string("result.") + lane;
-    const auto magnitude = [](const std::string &value) {
-      return "(ucl::Reinterpret<float, uint>(" + value + ") & 0x7fffffffu)";
-    };
-    if (action == FloatBinaryAction::kApplyMask) {
-      // A runtime NaN is valid in WGSL, but a nonfinite constant is rejected.
-      op->code_ += "  " + result_lane + " = " + a + ";\n";
-      op->code_ += "  if (" + b + " > 0.0f) {\n    " + result_lane +
-                   " = ucl::Reinterpret<uint, float>(0x7f800000u | "
-                   "(ucl::Convert<uint>(" + b + ") << 22u));\n  }\n";
-    } else if (action == FloatBinaryAction::kPow) {
+    if (action == FloatBinaryAction::kPow) {
       // WGSL pow has an undefined result for negative bases. Handle the
       // sign and exceptional values before evaluating the positive magnitude.
       op->code_ += "  { float base = " + a + "; float exponent = " + b + ";\n";
@@ -570,25 +561,6 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kShiftedExpNonzero) {
       op->code_ += "  " + result_lane + " = fabs(" + a + ") > 1.0e-7f ? exp(" + a +
                    " - " + b + ") : 0.0f;\n";
-    } else if (action == FloatBinaryAction::kLogWithSmallTail) {
-      op->code_ += "  { float sum = " + a + "; float tail = " + b + ";\n";
-      op->code_ += R"(
-    float normalizer = log(sum);
-    if (sum < 1.5f) {
-      // Only one maximum contributes 1. Recover the small remaining sum.
-      if (tail <= 0.0625f) {
-        // Keep the leading tail term even under backend fast-math reassociation.
-        normalizer = tail * (1.0f + tail * (-0.5f + tail * (0.333333333333f +
-            tail * (-0.25f + tail * (0.2f + tail * (-0.166666666667f + tail * 0.142857142857f))))));
-      } else {
-        normalizer = log(1.0f + tail);
-      }
-    }
-)";
-      op->code_ += "    " + result_lane + " = normalizer;\n  }\n";
-    } else if (action == FloatBinaryAction::kNormalizeToZero) {
-      op->code_ += "  " + result_lane + " = " + magnitude(b) +
-                   " == 0u ? 0.0f : " + a + " / " + b + ";\n";
     } else if (action == FloatBinaryAction::kNormalizeNaNOnZero) {
       op->code_ += "  " + result_lane + " = " + b +
                    " == 0.0f ? ucl::Reinterpret<int, float>(args.quiet_nan) : " +
@@ -1594,36 +1566,9 @@ static ml_drift::TensorHandle Shrink(
   return builder.Elementwise(source, std::move(descriptor), "onnx_shrink");
 }
 
-static ml_drift::TensorHandle MaskInvalidSoftmaxRows(
-    ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
-    const ml_drift::TensorHandle &output, ml_drift::Axis axis) {
-  using namespace ml_drift;
-  ElementwiseDescriptor classify;
-  ElementwiseDescriptor invalid;
-  for (const char lane : {'x', 'y', 'z', 'w'}) {
-    const std::string field(1, lane);
-    const std::string destination = "out_value." + field;
-    classify.code += "{ uint bits = ucl::Reinterpret<float, uint>(in_value." + field +
-        "); float code = 1.0f;\n"
-        "  if (bits == 0xff800000u) { code = 0.0f; }\n"
-        "  if (bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u) { code = 2.0f; }\n"
-        "  " + destination + " = code; }\n";
-    invalid.code += destination + " = 1.0f;\n"
-                    "if (in_value." + field + " == 1.0f) { " + destination + " = 0.0f; }\n";
-  }
-  // A NaN or positive infinity invalidates the entire group. A group of
-  // exclusively negative infinities is invalid too.
-  const auto classes = builder.Elementwise(
-      source, std::move(classify), "onnx_softmax_classify_logits");
-  const auto groups = builder.Reduce(classes, Reduce::Type::kMaximum, {axis});
-  const auto flags = builder.Elementwise(
-      groups, std::move(invalid), "onnx_softmax_invalid_groups");
-  return FloatBinary(builder, output, flags, FloatBinaryAction::kApplyMask);
-}
-
 static ml_drift::TensorHandle AxisSoftmax(
     ml_drift::GpuModelBuilder &builder, const ml_drift::TensorHandle &source,
-    ml_drift::Axis axis, bool logarithmic, bool packed_input = false) {
+    ml_drift::Axis axis, bool logarithmic) {
   using namespace ml_drift;
   const auto shape = source.tensor_desc.GetBHWCShape();
   const auto maximum = builder.Reduce(source, Reduce::Type::kMaximum, {axis});
@@ -1632,31 +1577,10 @@ static ml_drift::TensorHandle AxisSoftmax(
   const auto exponent = builder.Elementwise(centered, OperationType::kExp);
   const auto sum = builder.Reduce(exponent, Reduce::Type::kSum, {axis});
   if (!logarithmic) {
-    const auto probabilities =
-        FloatBinary(builder, exponent, sum, FloatBinaryAction::kNormalizeNaNOnZero);
-    return packed_input ? MaskInvalidSoftmaxRows(builder, source, probabilities, axis)
-                        : probabilities;
+    return FloatBinary(builder, exponent, sum, FloatBinaryAction::kNormalizeNaNOnZero);
   }
-  TensorHandle log_sum;
-  if (packed_input) {
-    // Summing with the maximum's unit weight can round away tiny probabilities.
-    ElementwiseDescriptor exclude_maxima;
-    for (const char lane : {'x', 'y', 'z', 'w'}) {
-      const std::string shifted = std::string("in_value.") + lane;
-      exclude_maxima.code += std::string("out_value.") + lane + " = " + shifted +
-                            " == 0.0f ? 0.0f : exp(" + shifted + ");\n";
-    }
-    const auto tails = builder.Elementwise(
-        centered, std::move(exclude_maxima), "onnx_log_softmax_exclude_maxima");
-    const auto tail_sum = builder.Reduce(tails, Reduce::Type::kSum, {axis});
-    log_sum = FloatBinary(builder, sum, tail_sum, FloatBinaryAction::kLogWithSmallTail);
-  } else {
-    log_sum = builder.Elementwise(sum, OperationType::kLog);
-  }
-  const auto probabilities =
-      builder.Elementwise(centered, builder.Tile(log_sum, shape), OperationType::kSub);
-  return packed_input ? MaskInvalidSoftmaxRows(builder, source, probabilities, axis)
-                      : probabilities;
+  const auto log_sum = builder.Elementwise(sum, OperationType::kLog);
+  return builder.Elementwise(centered, builder.Tile(log_sum, shape), OperationType::kSub);
 }
 
 static ml_drift::TensorHandle LogSoftmax(
@@ -6130,139 +6054,6 @@ MAIN_FUNCTION($0) {
   }
 }
 
-extern "C" NxrtDriftGraph *
-nxrt_drift_compile_grouped_matmul(const int32_t g[8], char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    if (!g || g[0] < 0 || g[1] <= 0 || g[2] <= 0 || g[3] <= 0 || g[4] <= 0 ||
-        g[4] % g[3] != 0 || g[5] < 0 || g[5] > 1 || g[6] < 0 || g[6] > 1 ||
-        g[7] < 0 || g[7] > 2) {
-      throw std::invalid_argument("ML Drift GroupedMatMul requires valid routed geometry");
-    }
-    const int reduction = g[0], width = g[1], groups = g[2], selections = g[3],
-              routes = g[4], storage = g[7];
-    const bool transposed = g[5] != 0, bias = g[6] != 0, packed = storage != 0;
-    const bool bfloat = storage == 2;
-    const int32_t output_dims[] = {routes, width};
-    const int lanes = Channels(output_dims, 2);
-    const auto dtype = packed ? DataType::kInt32 : DataType::kFloat32;
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(),
-                            CalculationsPrecision::kF32, TensorStorageType::kBuffer);
-    const auto bind_words = [&](int count, DataType type) {
-      const BHWC shape(1, 1, 1, count);
-      const auto input = builder.AddTensor(shape, type);
-      graph->inputs.push_back(input.id);
-      graph->input_ports.push_back({shape, type});
-      return input;
-    };
-    const auto bind = [&](int count) {
-      auto input = bind_words(packed ? (count + 1) / 2 : count, dtype);
-      return packed ? UnpackFloat16Words(builder, input, count, bfloat) : input;
-    };
-    const auto indices = bind_words(routes, DataType::kInt32);
-    const BHWC output_shape(1, 1, 1, lanes);
-    auto result = builder.AddTensor(output_shape, DataType::kFloat32);
-    auto dot = FlatOutputProgram(result);
-    std::vector<TensorHandle> inputs{indices};
-    if (reduction != 0) {
-      const int32_t input_dims[] = {routes / selections, reduction};
-      const int32_t weight_dims[] = {groups, reduction, width};
-      auto x = bind(Channels(input_dims, 2));
-      auto w = bind(Channels(weight_dims, 3));
-      dot->AddSrcTensor("indices", indices.tensor_desc);
-      dot->AddSrcTensor("x", x.tensor_desc);
-      dot->AddSrcTensor("weights", w.tensor_desc);
-      dot->args_.AddInt("selections", selections);
-      dot->args_.AddInt("width", width);
-      dot->args_.AddInt("reduction", reduction);
-      inputs.insert(inputs.end(), {x, w});
-    }
-    dot->code_ += R"(
-  float4 value = ucl::Init<float4>(0.0f);
-)";
-    if (reduction != 0) {
-      dot->code_ += R"(
-  for (int lane = 0; lane < 4; ++lane) {
-    int index = slice * 4 + lane;
-    if (index >= args.dst.Channels()) continue;
-    int route = index / args.width;
-    int column = index % args.width;
-    int token = route / args.selections;
-    int group = args.indices.Read(0, 0, route / 4)[route % 4];
-    int weight_base = group * args.width * args.reduction;
-    float sum = 0.0f;
-    for (int k = 0; k < args.reduction; ++k) {
-      int x_index = token * args.reduction + k;
-)";
-      if (transposed) {
-        dot->code_ += "      int w_index = weight_base + column * args.reduction + k;\n";
-      } else {
-        dot->code_ += "      int w_index = weight_base + k * args.width + column;\n";
-      }
-      dot->code_ += R"(
-      float x = args.x.Read(0, 0, x_index / 4)[x_index % 4];
-      float w = args.weights.Read(0, 0, w_index / 4)[w_index % 4];
-      sum += x * w;
-    }
-    value[lane] = sum;
-  }
-)";
-    }
-    dot->code_ += "  args.dst.Write(value, 0, 0, slice);\n}\n";
-    if (reduction == 0) {
-      // Declare the runtime routing port even when only the optional bias uses it.
-      dot->AddSrcTensor("indices", indices.tensor_desc);
-    }
-    builder.AddGpuOperation(inputs, result, std::move(dot), "onnx_grouped_matmul");
-    if (bias) {
-      const int32_t bias_dims[] = {groups, width};
-      auto bank = bind(Channels(bias_dims, 2));
-      if (packed && reduction != 0) {
-        // The MatMul result is stored in T before the optional ONNX Add.
-        result = UnpackFloat16Words(
-            builder, PackFloat16Words(builder, result, lanes, bfloat), lanes, bfloat);
-      }
-      auto added = builder.AddTensor(output_shape, DataType::kFloat32);
-      auto add = FlatOutputProgram(added);
-      add->AddSrcTensor("x", result.tensor_desc);
-      add->AddSrcTensor("indices", indices.tensor_desc);
-      add->AddSrcTensor("bias", bank.tensor_desc);
-      add->args_.AddInt("width", width);
-      add->code_ += R"(
-  float4 result = args.x.Read(0, 0, slice);
-  for (int lane = 0; lane < 4; ++lane) {
-    int index = slice * 4 + lane;
-    if (index >= args.dst.Channels()) continue;
-    int route = index / args.width;
-    int group = args.indices.Read(0, 0, route / 4)[route % 4];
-    int b = group * args.width + index % args.width;
-    result[lane] += args.bias.Read(0, 0, b / 4)[b % 4];
-  }
-  args.dst.Write(result, 0, 0, slice);
-}
-)";
-      builder.AddGpuOperation({result, indices, bank}, added, std::move(add),
-                              "onnx_grouped_matmul_bias");
-      result = added;
-    }
-    if (packed) result = PackFloat16Words(builder, result, lanes, bfloat);
-    graph->outputs = {result.id};
-    graph->output_ports = {{result.tensor_desc.GetBHWCShape(), dtype}};
-    GpuModel model;
-    nxrt_drift::Check("Finalize ML Drift GroupedMatMul",
-                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
 enum class NormalizationKind { Layer, Instance, Group, Rms, SimplifiedRms };
 
 static NxrtDriftGraph *CompileNormalization(const NxrtDriftNormalization *g,
@@ -6449,77 +6240,6 @@ extern "C" NxrtDriftGraph *nxrt_drift_compile_rms_normalization(
 extern "C" NxrtDriftGraph *nxrt_drift_compile_simplified_rms_normalization(
     const NxrtDriftNormalization *g, char *error, size_t error_size) {
   return CompileNormalization(g, NormalizationKind::SimplifiedRms, error, error_size);
-}
-
-enum class PackedNormalization { Lp, Softmax, LogSoftmax };
-
-static NxrtDriftGraph *CompilePackedNormalization(
-    int32_t count, int32_t length, int32_t inner, int32_t storage,
-    PackedNormalization operation, int32_t power, char *error, size_t error_size) {
-  try {
-    using namespace ml_drift;
-    const char *name = operation == PackedNormalization::Lp ? "LpNormalization"
-                       : operation == PackedNormalization::Softmax ? "Softmax" : "LogSoftmax";
-    const std::string context = std::string("ML Drift packed ") + name;
-    const int64_t stride = int64_t(length) * inner;
-    if (count <= 0 || count > std::numeric_limits<int32_t>::max() - 3 ||
-        length <= 0 || inner <= 0 || stride > count || count % stride != 0 ||
-        (storage != 1 && storage != 2)) {
-      throw std::invalid_argument(context + " has invalid axis geometry or storage");
-    }
-    auto graph = std::make_unique<NxrtDriftGraph>(nxrt_drift::CreateBackend());
-    GpuModelBuilder builder(graph->backend->Info(), ModelHints(), CalculationsPrecision::kF32,
-                            TensorStorageType::kBuffer);
-    const BHWC packed_shape(1, 1, 1, (count + 1) / 2);
-    const bool bfloat = storage == 2;
-    const auto input = builder.AddTensor(packed_shape, DataType::kInt32);
-    const auto values = UnpackFloat16Words(builder, input, count, bfloat);
-    const BHWC axis_shape(1, static_cast<int>(count / stride), length, inner);
-    const auto shaped = builder.Reshape(values, axis_shape);
-    TensorHandle normalized;
-    if (operation == PackedNormalization::Lp) {
-      const int32_t parameters[] = {2, power};
-      normalized = LpNormalization(builder, shaped, parameters,
-                                    FloatBinaryAction::kNormalizeToZero);
-    } else {
-      normalized = AxisSoftmax(builder, shaped, Axis::kWidth,
-                               operation == PackedNormalization::LogSoftmax, true);
-    }
-    const auto output = PackFloat16Words(
-        builder, builder.Reshape(normalized, BHWC(1, 1, 1, count)), count, bfloat);
-    graph->inputs = {input.id};
-    graph->outputs = {output.id};
-    graph->input_ports = graph->output_ports = {{packed_shape, DataType::kInt32}};
-    GpuModel model;
-    nxrt_drift::Check(("Finalize " + context).c_str(),
-                     builder.GetGpuModel(graph->inputs, graph->outputs, &model));
-    CreateGpuModelInfo options{};
-    options.precision = CalculationsPrecision::kF32;
-    options.storage_type = TensorStorageType::kBuffer;
-    graph->backend->Compile(options, model);
-    return graph.release();
-  } catch (const std::exception &failure) {
-    SetError(error, error_size, failure.what());
-    return nullptr;
-  }
-}
-
-extern "C" NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
-    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
-    char *error, size_t error_size) {
-  return CompilePackedNormalization(count, length, inner, storage,
-                                    PackedNormalization::Lp, power, error, error_size);
-}
-
-extern "C" NxrtDriftGraph *nxrt_drift_compile_softmax(
-    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t logarithmic,
-    char *error, size_t error_size) {
-  if (logarithmic != 0 && logarithmic != 1) {
-    SetError(error, error_size, "ML Drift packed Softmax logarithmic flag must be 0 or 1");
-    return nullptr;
-  }
-  const auto op = logarithmic ? PackedNormalization::LogSoftmax : PackedNormalization::Softmax;
-  return CompilePackedNormalization(count, length, inner, storage, op, 0, error, error_size);
 }
 
 extern "C" NxrtDriftGraph *

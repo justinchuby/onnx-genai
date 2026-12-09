@@ -1,7 +1,7 @@
 //! Axis reductions and scans with FP32 accumulation for packed floats.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
@@ -11,12 +11,10 @@ use onnx_runtime_ir::{DataType, Graph, Node, checked_numel, standard_math::Math}
 
 use super::{
     Backend, DeviceGraph, diagnostic,
-    region::builder,
+    lowering_binary::ElementwiseOperation,
+    region::builder::{self, Api, Builder, ReductionPrimitive, UnaryPrimitive, Value, WordFormat},
     word_buffer::{WordInput, with_word_output},
 };
-
-pub(super) type CompilePackedNormalization =
-    unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
 
 pub(super) fn matches_scan(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "LogCumSumExp"
@@ -287,35 +285,7 @@ impl Kernel for AxisMath {
                         SCAN_FINISH,
                     )?
                 } else {
-                    // SAFETY: all geometry fits signed GPU indexing and diagnostics are writable.
-                    let raw = unsafe {
-                        match self.op {
-                            Operation::Scan(_) => unreachable!(),
-                            Operation::Lp { power, .. } => (self.backend.compile_lp_normalization)(
-                                geometry.elements,
-                                geometry.axis_length,
-                                geometry.inner,
-                                geometry.storage,
-                                power,
-                                diagnostics.as_mut_ptr(),
-                                diagnostics.len(),
-                            ),
-                            Operation::Softmax { logarithmic, .. } => {
-                                (self.backend.compile_softmax)(
-                                    geometry.elements,
-                                    geometry.axis_length,
-                                    geometry.inner,
-                                    geometry.storage,
-                                    i32::from(logarithmic),
-                                    diagnostics.as_mut_ptr(),
-                                    diagnostics.len(),
-                                )
-                            }
-                        }
-                    };
-                    NonNull::new(raw).ok_or_else(|| {
-                        diagnostic(&format!("compile {}", self.op.name()), &diagnostics)
-                    })?
+                    compile_normalization(&self.backend.builder_api, &geometry, self.op)?
                 };
                 &cache
                     .insert((
@@ -447,4 +417,149 @@ MAIN_FUNCTION($0) {
   args.output.Write(result, 0, 0, slice);
 }
 
+"#;
+
+fn compile_normalization(
+    api: &Api,
+    geometry: &Geometry,
+    operation: Operation,
+) -> Result<NonNull<c_void>> {
+    let Geometry {
+        elements,
+        axis_length,
+        inner,
+        storage,
+    } = *geometry;
+    let format = match storage {
+        1 => Some(WordFormat::Float16),
+        2 => Some(WordFormat::BFloat16),
+        _ => None,
+    };
+    let mut builder = Builder::new(api)?;
+    let input = builder.flat_float_input(elements, format)?;
+    let input = builder.reshape(
+        input,
+        [1, elements / axis_length / inner, axis_length, inner],
+    )?;
+    let result = match operation {
+        Operation::Lp { power, .. } => {
+            let magnitude = builder.unary(
+                input,
+                if power == 2 {
+                    UnaryPrimitive::Square
+                } else {
+                    UnaryPrimitive::Abs
+                },
+            )?;
+            let mut norm = builder.reduce(magnitude, ReductionPrimitive::Sum, 1 << 2)?;
+            if power == 2 {
+                norm = builder.unary(norm, UnaryPrimitive::Sqrt)?;
+            }
+            axis_shader(&mut builder, input, norm, DIVIDE_ZERO)?
+        }
+        Operation::Softmax { logarithmic, .. } => softmax(&mut builder, input, logarithmic)?,
+        Operation::Scan(_) => {
+            return Err(failure(operation.name(), "scan requires its prefix graph"));
+        }
+    };
+    let result = builder.reshape(result, [1, 1, 1, elements])?;
+    builder.finish_flat_float(result, elements, format)
+}
+
+fn softmax(builder: &mut Builder<'_>, input: Value, logarithmic: bool) -> Result<Value> {
+    let shape = input.shape();
+    let maximum = builder.reduce(input, ReductionPrimitive::Maximum, 1 << 2)?;
+    let maximum = builder.tile(maximum, shape)?;
+    let centered = builder.elementwise(ElementwiseOperation::Sub, input, maximum, shape)?;
+    let exponent = builder.unary(centered, UnaryPrimitive::Exp)?;
+    let sum = builder.reduce(exponent, ReductionPrimitive::Sum, 1 << 2)?;
+    let output = if logarithmic {
+        let tails = axis_shader(builder, centered, centered, EXCLUDE_MAXIMUM)?;
+        let tail_sum = builder.reduce(tails, ReductionPrimitive::Sum, 1 << 2)?;
+        let normalizer = axis_shader(builder, sum, tail_sum, LOG_WITH_TAIL)?;
+        let normalizer = builder.tile(normalizer, shape)?;
+        builder.elementwise(ElementwiseOperation::Sub, centered, normalizer, shape)?
+    } else {
+        axis_shader(builder, exponent, sum, DIVIDE_NAN)?
+    };
+    // Classify before reduction so NaN, positive infinity, and all-negative
+    // infinity groups have the same result across GPU drivers.
+    let classes = axis_shader(builder, input, input, CLASSIFY)?;
+    let classes = builder.reduce(classes, ReductionPrimitive::Maximum, 1 << 2)?;
+    axis_shader(builder, output, classes, MASK_INVALID)
+}
+
+fn axis_shader(
+    builder: &mut Builder<'_>,
+    left: Value,
+    right: Value,
+    expression: &str,
+) -> Result<Value> {
+    let source = [AXIS_START, expression, AXIS_END].concat();
+    builder.named_shader([(c"left", left), (c"right", right)], left.shape(), &source)
+}
+
+const AXIS_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() || slice >= args.output.Slices()) return;
+  float4 a = args.left.Read(x, y, slice);
+  int width = args.right.Width();
+  float4 b = args.right.Read(width == 1 ? 0 : x, y, slice);
+  float4 result;
+  for (int lane = 0; lane < 4; ++lane) {
+"#;
+
+const AXIS_END: &str = r#"
+  }
+  args.output.Write(result, x, y, slice);
+}
+"#;
+
+const DIVIDE_ZERO: &str = r#"
+    uint magnitude = ucl::Reinterpret<float, uint>(b[lane]) & 0x7fffffffu;
+    result[lane] = magnitude == 0u ? 0.0f : a[lane] / b[lane];
+"#;
+
+const DIVIDE_NAN: &str = r#"
+    uint bits = ucl::Reinterpret<float, uint>(b[lane]);
+    result[lane] = b[lane] == 0.0f
+        ? ucl::Reinterpret<uint, float>(0x7fc00000u | (bits & 0x80000000u))
+        : a[lane] / b[lane];
+"#;
+
+const EXCLUDE_MAXIMUM: &str = r#"
+    result[lane] = a[lane] == 0.0f ? 0.0f : exp(a[lane]);
+"#;
+
+const CLASSIFY: &str = r#"
+    uint bits = ucl::Reinterpret<float, uint>(a[lane]);
+    float code = bits == 0xff800000u ? 0.0f : 1.0f;
+    if (bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u) code = 2.0f;
+    result[lane] = code;
+"#;
+
+const MASK_INVALID: &str = r#"
+    result[lane] = a[lane];
+    if (b[lane] != 1.0f) {
+      uint invalid = b[lane] == 0.0f ? 1u : ucl::Convert<uint>(b[lane] - 1.0f);
+      result[lane] = ucl::Reinterpret<uint, float>(0x7f800000u | (invalid << 22u));
+    }
+"#;
+
+const LOG_WITH_TAIL: &str = r#"
+    float sum = a[lane];
+    float tail = b[lane];
+    float normalizer = log(sum);
+    if (sum < 1.5f) {
+      if (tail <= 0.0625f) {
+        normalizer = tail * (1.0f + tail * (-0.5f + tail * (0.333333333333f +
+            tail * (-0.25f + tail * (0.2f + tail * (-0.166666666667f + tail * 0.142857142857f))))));
+      } else {
+        normalizer = log(1.0f + tail);
+      }
+    }
+    result[lane] = normalizer;
 "#;

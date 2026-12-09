@@ -223,9 +223,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_grouped_matmul(const int32_t geometry[8], char *error, size_t error_size);
-
 // QMoE routes tokens and projects selected symmetric packed integer experts.
 // Non-null entries bake FC1 packed weights, FC1 scales, FC2 packed weights, and
 // FC2 scales into the graph, in that order. Null entries remain runtime ports.
@@ -365,14 +362,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_instance_normalization(
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_group_normalization(
     const NxrtDriftNormalization *geometry, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_lp_normalization(
-    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t power,
-    char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_softmax(
-    int32_t count, int32_t length, int32_t inner, int32_t storage, int32_t logarithmic,
-    char *error, size_t error_size);
 
 // AttentionVJP geometry[8] uses bit 0 for causality and bit 1 for verified
 // exporter dV arithmetic.
