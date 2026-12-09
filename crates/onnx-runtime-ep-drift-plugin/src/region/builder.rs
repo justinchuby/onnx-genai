@@ -28,11 +28,15 @@ macro_rules! builder_functions {
 
         pub(crate) struct Api {
             $($name: $ty,)+
+            pub(crate) add_subgroup_shader: Option<AddSubgroupShader>,
         }
 
         impl Api {
             pub(crate) fn resolve(raw: &RawApi) -> std::result::Result<Self, &'static str> {
-                Ok(Self { $($name: raw.$name.ok_or(stringify!($name))?,)+ })
+                Ok(Self {
+                    $($name: raw.$name.ok_or(stringify!($name))?,)+
+                    add_subgroup_shader: None,
+                })
             }
         }
     };
@@ -64,10 +68,23 @@ builder_functions! {
     padding: unsafe extern "C" fn(Handle, u32, *const i32, *const i32, u32, f32, *mut c_char, usize) -> u32,
 }
 
+type AddSubgroupShader = unsafe extern "C" fn(
+    Handle,
+    *const ShaderInput,
+    usize,
+    *const i32,
+    *const i32,
+    *const c_char,
+    usize,
+    *mut c_char,
+    usize,
+) -> u32;
+pub(crate) type GetSubgroupShader = unsafe extern "C" fn() -> Option<AddSubgroupShader>;
+
 pub(crate) type GetApi = unsafe extern "C" fn() -> *const RawApi;
 
 #[repr(C)]
-struct ShaderInput {
+pub(crate) struct ShaderInput {
     id: u32,
     name: *const c_char,
 }
@@ -451,6 +468,51 @@ pub(crate) fn transposed_half_matrix(
             unsafe { (api.batched_matmul)(handle, x.id, rhs.id, error, capacity) }
         },
     )?;
+    builder.finish(&[result])
+}
+
+/// Compile a shader whose 32-wide subgroup produces four output channels.
+pub(crate) fn subgroup_matrix(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    source: &str,
+) -> Result<NonNull<c_void>> {
+    let add_shader = api
+        .add_subgroup_shader
+        .ok_or_else(|| invalid("subgroup shader is unavailable"))?;
+    let mut builder = Builder::new(api)?;
+    // SAFETY: the activation is a runtime input and has no borrowed constant.
+    let activation = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let inputs = [
+        ShaderInput {
+            id: activation.id,
+            name: c"x".as_ptr(),
+        },
+        ShaderInput {
+            id: weights.id,
+            name: c"weights".as_ptr(),
+        },
+    ];
+    let grid = [32, output[2], (output[3] - 1) / 4 + 1];
+    let result = builder.value("add subgroup shader", output, |handle, error, capacity| {
+        // SAFETY: tensors belong to the builder, and grid/source are live through the call.
+        unsafe {
+            add_shader(
+                handle,
+                inputs.as_ptr(),
+                inputs.len(),
+                output.as_ptr(),
+                grid.as_ptr(),
+                source.as_ptr().cast(),
+                source.len(),
+                error,
+                capacity,
+            )
+        }
+    })?;
     builder.finish(&[result])
 }
 
@@ -1195,6 +1257,7 @@ mod tests {
 
     fn mock_api() -> Api {
         Api {
+            add_subgroup_shader: None,
             create,
             release,
             input,

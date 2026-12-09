@@ -323,12 +323,19 @@ impl Backend {
                         path: path.to_path_buf(),
                         reason: "Drift backend returned no v3 builder table; rebuild the matching plugin and backend".into(),
                     })?;
-                    region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
+                    let mut api = region::builder::Api::resolve(raw).map_err(|name| EpError::EpLoadFailed {
                         path: path.to_path_buf(),
                         reason: format!(
                             "Drift v3 builder omits {name}; rebuild the matching plugin and backend"
                         ),
-                    })?
+                    })?;
+                    api.add_subgroup_shader = library
+                        .get::<region::builder::GetSubgroupShader>(
+                            b"nxrt_drift_builder_subgroup_shader_v1",
+                        )
+                        .ok()
+                        .and_then(|get| get());
+                    api
                 },
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library

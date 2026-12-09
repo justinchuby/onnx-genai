@@ -1862,14 +1862,19 @@ struct NamedShaderOperand {
 ml_drift::TensorHandle AddNamedShader(
     ml_drift::GpuModelBuilder &builder, std::span<const NamedShaderOperand> operands,
     const ml_drift::BHWC &shape, const char *code, size_t code_len,
-    const char *label) {
+    const char *label, std::optional<ml_drift::int3> grid = std::nullopt) {
   using namespace ml_drift;
   if (!code || code_len == 0) {
     throw std::invalid_argument(
         "ML Drift custom operation requires nonempty shader code");
   }
   const auto output = builder.AddTensor(shape, DataType::kFloat32);
-  auto operation = std::make_unique<GPUOperation>();
+  std::unique_ptr<GPUOperation> operation;
+  if (grid) {
+    operation = std::make_unique<FixedGridOperation>(*grid, int3(32, 1, 1));
+  } else {
+    operation = std::make_unique<GPUOperation>();
+  }
   std::vector<TensorHandle> sources;
   sources.reserve(operands.size());
   for (const auto &operand : operands) {
@@ -2350,15 +2355,19 @@ bool ValidShaderInputName(std::string_view name) {
                      [&](char c) { return initial(c) || (c >= '0' && c <= '9'); });
 }
 
-uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
+uint32_t AddBuilderShader(void *opaque, const NxrtDriftShaderInput *inputs,
                                size_t input_count, const int32_t output[4],
                                const char *code, size_t code_len, char *error,
-                               size_t error_size) {
+                               size_t error_size, const int32_t grid[3]) {
   return AppendDriftValue(opaque, error, error_size, [&](PersistentDriftBuilder &context) {
     if (input_count && !inputs) {
       throw std::invalid_argument("ML Drift named shader requires its input array");
     }
     const auto shape = BuilderShape(output);
+    if (grid && (grid[0] <= 0 || grid[0] % 32 != 0 || grid[1] <= 0 || grid[2] <= 0)) {
+      throw std::invalid_argument(
+          "ML Drift subgroup shader requires a positive grid and X divisible by 32");
+    }
     std::vector<NamedShaderOperand> operands;
     operands.reserve(input_count);
     std::unordered_set<std::string_view> names;
@@ -2373,8 +2382,30 @@ uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
       operands.push_back({name, &context.tensor(input.id)});
     }
     return AddNamedShader(*context.builder, operands, shape, code, code_len,
-                           "rust_drift_shader");
+                           "rust_drift_shader",
+                           grid ? std::optional(ml_drift::int3(grid[0], grid[1], grid[2]))
+                                : std::nullopt);
   });
+}
+
+uint32_t DriftBuilderAddShader(void *opaque, const NxrtDriftShaderInput *inputs,
+                               size_t input_count, const int32_t output[4],
+                               const char *code, size_t code_len, char *error,
+                               size_t error_size) {
+  return AddBuilderShader(opaque, inputs, input_count, output, code, code_len,
+                          error, error_size, nullptr);
+}
+
+uint32_t DriftBuilderAddSubgroupShader(
+    void *opaque, const NxrtDriftShaderInput *inputs, size_t input_count,
+    const int32_t output[4], const int32_t grid[3], const char *code,
+    size_t code_len, char *error, size_t error_size) {
+  if (!grid) {
+    SetError(error, error_size, "ML Drift subgroup shader requires a grid");
+    return UINT32_MAX;
+  }
+  return AddBuilderShader(opaque, inputs, input_count, output, code, code_len,
+                          error, error_size, grid);
 }
 
 ml_drift::OperationType DriftUnaryPrimitive(uint32_t primitive) {
@@ -2476,6 +2507,20 @@ uint32_t DriftBuilderPadding(void *opaque, uint32_t input,
   });
 }
 }  // namespace
+
+extern "C" NxrtDriftAddSubgroupShader nxrt_drift_builder_subgroup_shader_v1() {
+  try {
+    const auto backend = nxrt_drift::CreateBackend();
+    const auto &gpu = backend->Info();
+    if (gpu.IsApiMetal() && gpu.IsWaveSizeEqualTo32() &&
+        gpu.metal_info.IsMslVersionEqualOrHigher(2)) {
+      return DriftBuilderAddSubgroupShader;
+    }
+  } catch (...) {
+    // Optional capability. The regular shader builder remains available.
+  }
+  return nullptr;
+}
 
 extern "C" const NxrtDriftBuilderApiV4 *nxrt_drift_builder_api_v4() {
   static constexpr NxrtDriftBuilderApiV4 api{

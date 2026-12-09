@@ -592,9 +592,15 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The packed matrix fixtures share the plugin's process-wide execution counter.
+static PACKED_MATRIX_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 #[ignore = "requires a built Drift Metal plugin and backend"]
 fn packed_matrix_projection() -> anyhow::Result<()> {
+    let _fixture = PACKED_MATRIX_FIXTURES
+        .lock()
+        .map_err(|_| anyhow::anyhow!("packed matrix fixture lock poisoned"))?;
     use onnx_runtime_ep_api::{
         ExecutionProvider as _, resources::ExecutionResources, sources::ResourceMappingAdmission,
     };
@@ -644,6 +650,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     }
     for (dtype, k, n, source) in [
         (DataType::Uint8, 352, 5, Source::Runtime),
+        // Cover the second subgroup iteration with one remaining packed block.
+        (DataType::Uint8, 1056, 5, Source::Runtime),
         (DataType::Float16, 9, 5, Source::Runtime),
         (DataType::BFloat16, 9, 5, Source::Runtime),
         // Exercise a partial final K segment and a tail output slice.
@@ -817,6 +825,9 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift Metal plugin and backend"]
 fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
+    let _fixture = PACKED_MATRIX_FIXTURES
+        .lock()
+        .map_err(|_| anyhow::anyhow!("packed matrix fixture lock poisoned"))?;
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
