@@ -163,6 +163,7 @@ fn provider(cpu: Arc<Fallback>) -> PluginExecutionProvider {
         "test",
         "test",
         cpu,
+        Default::default(),
     )
     .unwrap()
 }

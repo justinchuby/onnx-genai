@@ -350,6 +350,7 @@ pub(super) fn validate_extensions(request: &ChatCompletionRequest) -> Result<(),
                 true
             }
             "cache_prompt" | "ignore_eos" => value.is_boolean(),
+            "n_predict" => request.prediction_budget().is_some(),
             "logit_bias" => value.is_object() || value.is_array(),
             "dry_penalty_last_n" => value
                 .as_i64()

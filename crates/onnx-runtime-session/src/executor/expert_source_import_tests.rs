@@ -181,7 +181,15 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         ResourceClass::StepWorkspace,
     ]
     .into_iter()
-    .map(|class| factory.prepare_scope(&funding, class, 16 << 20).unwrap())
+    .map(|class| {
+        factory
+            .prepare_scope(
+                &funding,
+                class,
+                onnx_runtime_ep_api::CapacityRange::exact(16 << 20),
+            )
+            .unwrap()
+    })
     .collect();
     let map = |source_path: &std::path::Path| {
         let admission = Arc::new(
@@ -213,6 +221,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
             "mlx_source_reuse",
             "mlx",
             host.clone(),
+            Default::default(),
         )
         .unwrap(),
     );

@@ -9,7 +9,128 @@ the enclosing graph's separate gate/up/down and activation operations. Source al
 interleaved gate/up rows, threshold masking and multiplication order remain part
 of the proved source contract.
 
+## Whole-layer device execution is a separate placement contract
+
+The expert-body configuration below keeps routing and final reduction on the
+Host. Even when every expert is eligible, it invokes complete expert programs
+separately; eligibility alone does not fuse the whole layer into a device plan.
+
+An explicitly selected primary plugin can instead claim the original standard
+ONNX graph, including routing, both GroupedMatMul projections, activation,
+weighting and reduction. Validate its actual compiled region and outputs with
+CPU fallback disabled. A single plugin region does not prove a single GPU
+kernel, absence of internal host reads, device graph capture, or persistent
+encoded-weight residency.
+
+Do not select this strategy automatically from a Cached expert policy: claiming
+the whole graph may bind all banks and bypass the intended encoded-byte cache
+and CPU-miss behavior. Whole-layer admission must establish its own coarse
+capacity boundary, backing ownership and completion semantics before replacing
+that policy. Index validation must also stay in place unless a region-local
+proof establishes the live index range; having observed valid indices on a
+previous run is insufficient.
+
+The [Q4_0 whole-layer correctness qualification](../validation/whole-layer-mlx-moe-20261208/README.md)
+exercises this separate primary-plugin route on an actual Apple GPU. Its eager
+execution result is not evidence of whole-layer capture or bounded residency.
+The trace includes internal general-region cache hits despite the outer eager
+path. Inspect regional events separately from whole-Compute path counters;
+those internal regions do not report captured packed projections.
+
+A [fixed-bank follow-up](../validation/whole-layer-fixed-banks-20261208/README.md)
+qualifies immutable encoded initializers with the existing coarse resource
+scopes. Its runtime bank-wrap reduction does not establish physical residency,
+whole-layer capacity or elimination of internal host reads.
+
+The [shared TopK reflection proof](../validation/topk-reflection-capture-20261208/README.md)
+and its consumer are integrated in [MLX EP #188](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/188).
+The live score shape and immutable reflection constant establish the expert
+range in the owning EP compile scope. On M1 Max, the integrated plugin captures
+both packed projections with fixed and mutable banks; 316 plugin tests and
+strict Clippy pass. Existing released plugin binaries require rebuilding or a
+new plugin release to acquire this behavior. This does not establish whole-layer
+capture, physical residency or speedup. The plugin currently pins the public IR
+Git revision; Rust crate publication needs the corresponding registry release.
+
+The [MLX #189 numeric-constant follow-up](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/189)
+removes the remaining scalar/list Constant boundaries by declaring their
+immutable semantics. A cold aggregate numeric-list limit keeps large literals
+out of template copies. Both whole-layer fixture variants now enter one
+30-node internal region, including both packed projections, with one miss and
+two hits per fresh process; 318 plugin tests and strict Clippy pass. The frozen
+#188 plugin instead yields four internal regions in the same tests. This
+establishes complete capture for these fixtures, while the outer dispatcher
+still reports eager. It establishes neither a single GPU kernel nor full-model
+performance, physical residency, or whole-layer capacity guarantees.
+
+The [dynamic-token recovery qualification](../validation/whole-moe-dynamic-capture-20261208/README.md)
+keeps one session alive across `3, 3, 5, 3, 5, 3` rows with changing router and
+encoded-bank data. All six outputs match the unfused reference. Larger rows
+use typed Host-data deferral on MLX; the small signature retraces after native
+family retirement and subsequently hits its cache again. The dynamic source
+retains a runtime Shape tail outside its 30-node packed region, so this is not
+complete capture of all 31 dynamic-source nodes.
+
+The [paired M1 Max latency cohort](../validation/whole-moe-capture-latency-20261208/README.md)
+does not qualify a performance improvement for this small fixture. Its apparent
+steady-state median reduction is smaller than within-baseline variation, with
+A/A controls and all 2,880 numerical checks retained. Full capture is a validated
+capability here, not evidence to change placement policy or a full-model speedup.
+
+The [current-code original-model qualification](../validation/current-mlx-full-model-20261208/README.md)
+uses the merged upstream plugin on the original Qwen4 checkpoint, with a fresh
+current CPU reference. All four complete vocabulary rows match within tolerance,
+with identical argmax IDs, and the trace records 446 packed-region cache hits.
+The three device partitions admit 11,664 source nodes including all 120
+GroupedMatMul nodes; four source nodes remain on CPU. This short teacher-forced
+run validates actual full-model execution and internal capture, not throughput,
+free-running generation, bounded GPU residency or selective paging.
+
 ## Configuration
+
+Plugin construction takes an explicit `PluginSessionOptions` owner in addition
+to its library, registration, names and CPU Host. Native Engine `Plugin` and
+`HybridExperts` devices carry the same `session_options` value through decoder,
+external-KV, workflow and expert-body creation. Empty options preserve backend
+settings; keys and values must be UTF-8 without NUL and keys must be unique.
+
+```rust
+use onnx_runtime_ep_api::abi::PluginSessionOptions;
+let options = PluginSessionOptions::new([
+    ("ep.mlx.cache_limit_bytes".into(), "536870912".into()),
+])?;
+```
+
+The generic bridge copies neither vendor policy nor quota logic into dispatch.
+It supplies ORT's `HasSessionConfigEntry`/`GetSessionConfigEntry` during the cold
+`CreateEp` call; the plugin must copy its settings before returning. Capability
+queries and compiled plans use the same factory construction and RAII teardown
+against a pinned configured image, including when creation or discovery fails. Debug formatting lists keys
+without printing potentially sensitive values.
+
+For the checkpoint probe, use `--plugin-option KEY VALUE` for each entry. Native
+options belong to the explicitly configured provider, rather than the Session
+builder's runtime optimization options. MLX cache and wired settings affect its
+shared process allocator and persist after session teardown; choose consistent
+settings before starting work. A cache limit controls reusable free buffers,
+not total active memory, physical residency or expert placement. No limit is
+selected automatically. Cached kernel dispatch never queries options; a lazy
+cold compile can create another configured EP instance. No resource reservation
+or quota return is added.
+
+The [cold-configuration qualification](../validation/plugin-cold-config-20261208/README.md)
+checks standard getters, creation-failure cleanup, actual MLX option precedence,
+compile-off behavior and default capture. A configured 512 MiB MLX free-cache
+short run of the original model preserves all complete vocabulary outputs.
+MLX [#190](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/190) fixes the
+session compile-off switch to remove regional capture as well as whole-plan
+capture; it leaves enabled families' independent guards intact.
+
+The standalone Host advertises its actual CPU Host-device identity to the
+explicit backend; it does not infer or synthesize a GPU inventory from a provider
+name. A backend must accept that Host binding or manage its own accelerator
+context. This bridge is not a replacement for ORT's full hardware enumeration.
+
 
 Configure and initialize the Host CPU provider with the session's resources and
 weight store first. The placement fork shares that context and its existing
@@ -26,7 +147,7 @@ fn place_expert_one(
     mlx_library: PathBuf,
 ) -> Result<Arc<CpuExecutionProvider>> {
     let target = Arc::new(PluginExecutionProvider::new(
-        mlx_library, None, "mlx", "mlx", host.clone(),
+        mlx_library, None, "mlx", "mlx", host.clone(), Default::default(),
     )?);
     host.fork_with_expert_body_provider(
         target, vec![1], ExpertPlacementPolicy::StaticEligible,
@@ -62,6 +183,40 @@ explicit placement refusal with the actual source encodings in the diagnostic.
 A complete plugin body claim does not imply general compilation or a single GPU
 kernel: the MLX packed path may execute eagerly or decode then call GEMM.
 
+## Independently routed dense projections
+
+Standard GroupedMatMul-29 with FLOAT activations, weights and outputs supports
+`Cached` expert placement through the same driver as encoded projections.
+Each expert program retains its original physical weight slice: [K,N] for
+transB=0, or [N,K] followed by standard Transpose for transB=1. MatMul produces
+its result before a separate standard Add applies the optional original [N]
+bias. Neither bias initialization nor Gemm replaces that arithmetic boundary.
+Routing and output occurrence order stay with the original grouped operation.
+
+Every weight and bias operand must have concrete expert-major geometry.
+Dynamic M and S may use independent symbolic names: the original runtime
+protocol still derives and validates [M,K], [M,S] and [M,S,N] before body
+execution. The same cold boundary validator checks all three projection kinds,
+rejecting conflicting known static extents and invalid route/output ranks. Live source dtype, exact shape, Host span and contiguity are
+checked before any target call. A remaining graph-produced strided bank is explicitly
+refused rather than silently copying the entire bank through Session's view
+materializer. Strided activations and routes retain their ordinary row/snapshot
+support. Bind a contiguous bank or omit expert placement for such source views.
+
+CPU misses share Native's original ascending-K contraction order, then apply
+bias. Dense, affine and packed programs reuse the existing certified source
+owners, byte-limited cache, bounded operation workspace, scratch checks and
+successful-only publication. Larger batches bind actual current weights/bias
+without retaining them; uncertified mutable small-batch operands remain on CPU.
+No new per-expert admission/return or execution protocol is introduced.
+
+FLOAT16, BFLOAT16 and DOUBLE grouped operations keep their existing native
+capabilities and precision; this FLOAT placement boundary does not cast them.
+Empty expert/width/depth axes also retain native execution, including zero-K
+bias and invalid-route behavior. Empty M/S batches execute no target body and
+retain the source kernel's validation rules. Independent projection placement
+currently uses Cached policy and declines device graph capture.
+
 ## Independently routed packed projections
 
 `PackedGroupedMatMul` supports `Cached` placement over the source operation's
@@ -90,6 +245,31 @@ shares the context-keyed scratch prefix cache; target live requirements must fit
 the operation's admitted lane. Zero expert/row/depth geometry keeps the native
 kernel's existing validation and read-free behavior rather than compiling a
 zero-work target body. Cached placement declines device graph capture.
+
+## Independently routed affine projections
+
+`AffineQuantizedGroupedMatMul` uses the same `Cached` placement driver as packed
+projections. Its complete expert program is MatMulNBits over the original
+UINT4 codes, FLOAT scales and optional packed zero points. Every original
+expert-major operand participates in the cache identity and capacity; scales
+and zero points are retained with their matching codes, never inferred from a
+packed format or decoded into a whole bank.
+
+Export requires a power-of-two block size of at least 16 dividing the original
+depth. When zero points are omitted, the source's implicit zero must equal the
+target MatMulNBits default 8. Explicit zero points preserve row boundaries,
+including odd block counts. Other source geometries retain ordinary CPU support
+but explicitly refuse configured placement. Empty banks remain native; empty
+row or selection batches retain native affine scale validation and execute no
+target body. The same route snapshot, bounded staging, successful-only output
+publication and operation workspace apply to both encoded projection kinds.
+
+On Apple M1 Max, the loaded affine projection cache test also passes with a
+strict real MLX target for both omitted and explicit packed zero points. Across
+four changing route snapshots per case, the test verifies twelve actual target
+body calls, retained-program reuse, full-cache CPU misses and nonzero outputs
+against an independent scalar source decoder. This establishes numerical
+execution on that device; it does not measure latency or GPU allocation bounds.
 
 ## Explicit cost-based selection
 
@@ -134,7 +314,7 @@ cannot fit. Eviction never exceeds the configured entry capacity. Large batches
 use the existing uncached target path. A budget smaller than one complete expert
 selects CPU. No measured latency improvement is implied by this policy.
 
-Capacity is computed from original encoded operands, including scales and zero
+Capacity is computed from original dense or encoded operands, including scales and zero
 points. It bounds retained programs by encoded weight size, rather than claiming
 a hard VRAM or process RSS ceiling. Target-derived allocations remain governed
 by the provider allocator and existing execution resource context. There is no
@@ -192,12 +372,31 @@ MoE operator or provider names. The target must honor the
 Executor currently supports `KernelOwned` only and rejects this requirement
 before creating an execution plan.
 
+Each immutable expert operand carries canonical contiguous body strides proved
+when its source program is exported. The same constructor checks addressable
+storage and an exact expert-byte partition of the original source. Complete
+MoE bodies and independent projections borrow that layout; uncached projection
+tiles do not reconstruct stride vectors or allocate operand-view containers for
+the supported signatures. Cached complete bodies bind only activations rather
+than constructing and immediately discarding original source views. Live source
+offsets/backing, retained owners and target scratch checks remain in their
+existing execution boundary. This removes redundant metadata work, not a
+measured whole-inference latency result or a new resource-accounting guarantee.
+
 One admitted Host workspace contains the operator's immutable routing decisions,
 explicit activity mask, grouping metadata, output staging and bounded token-tile
-buffers. The tile preference budgets 256 KiB for gathered activations, target
-outputs and contributions, with a checked one-row minimum. Global routing and Y
+buffers. Foreign dispatch shares a coarse 1 MiB staging preference for gathered
+activations, target outputs and contributions, with a checked one-row minimum.
+Execution still chooses the largest tile fitting the actual operation loan; a
+larger preference is not mandatory admission or a physical memory ceiling. Global routing and Y
 staging are separate parts of the same workspace. Capacity refusal remains an
 ordinary operation-level admission failure.
+The stock CPU-only tile preference remains separate and unchanged. Prefix
+metadata preparation may cover more row counts at cold/context growth; steady
+lookup still reuses its bounded stable-context table. See the
+[scoped M1 Max A/B study](../benchmarks/2026-12-08-coarse-expert-staging/README.md)
+for the observed fewer synchronous fragments, larger retained Host extent and
+latency result; these do not establish a full-model or CUDA result.
 
 The source computes routing once. Grouping uses the source's explicit activity
 mask, without inferring activity from weights. Tiles borrow stable bucket ranges
@@ -340,6 +539,49 @@ therefore does not by itself add residency guards, selective bank paging,
 device placement or overlap. Those steps must preserve the same probability,
 activation and reduction contracts without a second routing authority.
 
+## Softmax-first standard projection placement
+
+When Cached expert placement is configured, CPU preparation retains a fully
+matched standard softmax-first region if both original grouped projections can
+export complete expert programs. The existing logical-geometry, target-admission
+and closed-region checks still run before this choice. If either source
+projection cannot export exactly, ordinary whole-region native fusion remains
+available. Ordinary CPU and CUDA fusion configuration is unchanged.
+
+The original full-axis Softmax and one TopK stay in the source graph. Both
+projections consume that TopK's indices (the down projection uses the original
+flattening reshape), while the selected probability values reach the original
+weighted reduction. Split, Neg, complete occurrence-shaped Exp, Add, Div, Mul
+and ordered ReduceSum retain their original graph positions. Activation is
+never evaluated separately for each expert; zero and non-finite weights are
+not masked or renormalized. Each target receives the complete exported
+projection graph through the existing strict tensor-body claim/compiler path.
+
+First and down projections use independent existing encoded-operand caches,
+route grouping, bounded staging and workspace lifetimes. This is one TopK
+routing authority, not one shared ExpertRoutes object or a single whole-layer
+workspace loan. Standard intermediate tensors remain live according to normal
+Session liveness, so this path is not a claim of lower peak memory or faster
+inference. Cache limits remain per compiled projection specialization. It adds
+no per-expert quota API, asynchronous overlap or selective paging.
+
+With Cached placement, shared preparation also expands a proved authored private
+SoftmaxFirstRoutedMoE into this occurrence-preserving topology. Its router input
+already contains probabilities, so expansion adds one TopK and no Softmax. Both
+original encoded banks are reused by private grouped projections; no whole-bank
+decode is introduced. The complete Exp boundary and slot-ordered weighted
+reduction remain outside the independently placed projection programs.
+
+Expansion requires both projection exporters to prove their source geometry.
+Unsupported metadata retains the original Native private kernel. Original
+output identity is preserved, including downstream and lexical uses. Generated
+nodes carry explicit operator versions without changing unrelated graph imports.
+The source standard-domain import must already be opset 29, preserving ONNX
+serialization consistency without upgrading unrelated operations.
+StaticEligible and EstimatedCosts retain their existing native fusion behavior.
+This does not add a complete per-expert SoftmaxFirst body exporter: such a body
+would move activation across the source occurrence boundary.
+
 ## Engine hybrid expert placement
 
 `NativeDecodeDevice::HybridExperts` retains a CPU primary executor and selects a
@@ -355,19 +597,20 @@ The explicit choice requires Native support and rejects an ORT backend selection
 ```rust
 use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
     NativePluginHostArenaCapacities};
-use onnx_runtime_ep_api::ExpertCachePolicy;
+use onnx_runtime_ep_api::{CapacityRange, ExpertCachePolicy};
 
 let config = EngineConfig {
     decode_backend: EngineDecodeBackend::Native,
     native_device: Some(NativeDecodeDevice::HybridExperts {
         library: plugin_library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: plugin_provider,
         device_label: plugin_device,
         host_arenas: NativePluginHostArenaCapacities {
-            weights: 16 << 20,
-            session_workspace: 32 << 20,
-            step_workspace: 64 << 20,
+            weights: CapacityRange::exact(16 << 20),
+            session_workspace: CapacityRange::exact(32 << 20),
+            step_workspace: CapacityRange::new(32 << 20, 64 << 20)?,
         },
         cache: ExpertCachePolicy::new(2 << 20, 0.5, 8)?,
         offload_graph: false,
@@ -378,9 +621,11 @@ let config = EngineConfig {
 
 These numbers are explicit example capacities, not portable performance defaults.
 The cache allowance is **per compiled exporting operation specialization**: 120 independent projections
-configured with 2 MiB can retain up to 240 MiB of encoded operands, plus target
-programs and provider-derived storage. Different input-shape specializations can
-retain separate caches; they do not share a whole-model GPU memory allowance.
+configured with 2 MiB can retain up to 240 MiB of original operands, plus target
+programs and provider-derived storage. Token/selection changes accepted by an explicit kernel rebind capability retain
+the same cache within one node and compilation context. Different bank geometry,
+shape facts or contexts can still retain separate specializations; these do not
+share a whole-model GPU memory allowance.
 An expert larger than its operation's cache allowance executes on CPU; choose a
 capacity appropriate to the original source geometry and measured device tier.
 
@@ -402,7 +647,7 @@ native_checkpoint_probe --hybrid-experts \
   model.gguf /tmp/fresh-hybrid-output 42949672960 32 100 200 300
 ```
 
-The three final option values are Host weights/session/step arena bytes. Add
+The three final option values are Host weights/session/step arena capacities: decimal `BYTES` requires that size; `MIN:PREFERRED` explicitly permits a smaller arena. The minimum must be positive. Add
 `--plan-only` to compile without a forward. The plan records the exact placement;
 normal execution writes two complete logits rows with fixed teacher-forced
 inputs for an independent comparison. `--benchmark WARMUPS RUNS DECODE_STEPS`
@@ -436,3 +681,147 @@ plugin partition (node IDs, edges, boundaries and packed metadata, without weigh
 payloads). This permits a pre-forward audit that packed decoders and their
 consumers share a claim, and that a decoded bank has not become an external
 partition output. `--plan-only` exports this evidence without executing decode.
+
+
+## Normalize matrix transposes before grouped preparation
+
+The shared `GroupedMatMulTransposeFusion` folds standard rank-three bank
+`Transpose(perm=[0,2,1])` chains into GroupedMatMul-29 by binding the original
+bank and toggling `transB` for each transpose. Routes, bias, outputs and scalar
+arithmetic remain unchanged. CPU provider preparation runs this before
+quantized grouped fusion and Softmax-first region matching, including when
+frontend optimization is disabled. Dense placement can therefore slice the
+original physical bank; affine, packed and mixed projections can still enter
+the existing decoder and routed-MoE fusions.
+
+Removing a transpose requires matching dtypes and exact declared permuted
+rank-three dimensions, including symbolic identity. Unknown or independently
+named dimensions decline this rewrite: removing an operation must not remove
+an unproved validation boundary. Standard explicit Transpose versions 1–29
+and the canonical zero/nonzero integer `transB` semantics are supported.
+Only bypassed transposes that lose every positional, graph-output and lexical
+capture use are pruned. Shared or observed transposes remain live; unrelated
+dead nodes are untouched. Expert-axis permutations remain subject to the
+original contiguous-bank placement rejection.
+
+This is a cold graph rewrite with no bank copy, resource grant or execution
+API. It establishes neither a latency gain nor device residency, selective
+paging or asynchronous overlap. See
+[validation](../validation/grouped-bank-transpose-20261208.md).
+
+
+## Expert program recency index
+
+The cache indexes compiled programs directly by the already validated dense
+source expert ID. Resident entries carry previous/next IDs; a warm program hit
+updates fixed links, without scanning or shifting a queue of kernels. Selected
+resident membership is also a direct lookup. Mask preparation still scales with
+the bank expert count, and cold eviction still walks recency until it finds an
+unselected victim. All current-snapshot hits and selected misses remain pinned.
+The fractional CPU-share sequence, including capacity-exhausted misses, is
+unchanged. Eviction still precedes compilation so a failed replacement cannot
+briefly retain more compiled programs than the configured count.
+
+This uses O(E) cold metadata slots for a nonzero-capacity cache, trading a small
+per-expert index for constant-time hot lookup and promotion. A zero-capacity
+cache allocates no program slots. The encoded-payload cache byte setting does
+not account for this metadata or certify total RSS/device residency. No new
+per-expert quota, runtime lock or dependency is introduced. This establishes a
+complexity change, not a measured end-to-end latency gain.
+
+
+## Fixed mapped initializers keep original source ownership
+
+Cached expert slices retain their original SourceLease and expose exact mapped
+byte-range metadata through TensorBytes. ExternalMmapRegion has one canonical
+IR definition; EP views use that same type. The metadata is a lookup hint,
+not proof of ownership, pointer validity, access rights or funding. Transformed
+ordinary bytes provide no mapped provenance by default.
+
+For complete tensor bodies, the plugin bridge separates the public caller
+boundary from the plugin's fixed input slots. A mapped numeric initializer stays
+in the Compile/fused boundary, while the host binds its retained read-only
+OrtValue internally during Compute. Callers still supply only the declared
+runtime inputs. Original absolute mapping offsets are used once, with a zero
+view byte_offset. The existing same-domain source catalogue must validate the
+actual pointer, span and original admission before a plugin can retain/import it.
+The host keeps source owners through state/info release and rejects mutable
+access to fixed storage. Overridable and runtime-rebound weights remain caller
+inputs. Strict whole-body claim requirements remain unchanged.
+
+Inline constants, shape literals and strings keep Compile-only handling, which
+also preserves existing same-scope initializer sharing. Plugins without an
+applicable immutable import still use their existing copy behavior. No C ABI
+extension or new source allocation/grant is introduced. This enables the
+existing MLX source-import path; it does not guarantee physical GPU residency,
+absence of every device copy, selective paging or asynchronous overlap.
+
+
+## Retain expert programs across row shapes
+
+The selected routed dispatcher and independently placed dense/affine/packed
+projections explicitly support token-axis rebinding. Grouped projections also
+support varying selection axes. Hidden widths, banks, bias, positional signatures
+and ranks stay fixed; actual source geometry, routing and workspace checks remain
+mandatory. Other kernels retain exact-shape specialization by default, and a
+rebind rejection explains the unsupported boundary rather than guessing.
+
+On a shape miss, Session may move the same kernel Box from its old complete
+shape key to the new complete key. It does not alias two cache entries, introduce
+a wildcard lookup, or share mutable caches through locks. Node, shape facts,
+input dtypes, graph/input identities, constant mask/data descriptions, provider,
+opset, executor artifact configuration, scope and resource Arc identity must all
+match within the same Session graph/WeightStore lifetime. These cold identity
+checks are not ownership or funding proofs; existing owners remain authoritative.
+
+All owned capture tokens reset before any cache/memo/readiness mutation. A reset
+failure keeps the old entry and workspace evidence; an earlier successful native
+reset is not rolled back. Success revokes old workspace collection subscriptions,
+moves the same compiled kernel and node state, and replans workspace from actual
+metadata. Steady exact-shape prebinding remains unchanged. Changing T therefore
+does not duplicate a proved expert cache or recompile its retained target bodies.
+This removes a per-shape source of retained programs, not the distinction between
+per-operation encoded cache limits and the actual shared backend Weights arena.
+
+
+## Publish cold programs after successful execution
+
+A cold cached expert remains a local compiled owner while actual workspace
+preparation, bounded binding and its first complete body execution run. Only a
+successful return inserts it into the resident LRU. Preparation/execute errors
+and unwinds never publish that cold program. The previous unselected victim is
+still evicted before compilation, so entries plus the local program never exceed
+the configured program count. Selected hits stay protected. A warm hit retains
+its existing touch/execute behavior, including keeping its entry after a failed
+call.
+
+Both selected MoE and independent grouped projections use the same cache
+transaction. The execution closure contains preparation guards, so they settle
+before a failed local kernel wrapper drops. Backend owners, deferred releases
+and quarantine remain responsible for actual device completion and backing;
+dropping the wrapper does not certify completion or immediate physical release.
+Errors still propagate. This does not add an automatic CPU fallback for opaque
+plugin failures, per-expert resource grants, a readiness flag or a mutable pool.
+
+### Cold native arena capacity selection
+
+`NativeArenaFactory::prepare_scope` and Engine Host arena fields use the existing
+`CapacityRange`. The backend certifies rounded minimum and preferred sizes before
+funding. A preference gets one exact non-reclaiming admission attempt; an
+unsupported or capacity-declined optional admission uses the required minimum.
+Only the minimum may invoke the existing pressure policy. No native backing is
+created for a declined preference, and no intermediate unverified byte count is
+passed to the backend.
+
+Engine prepares its three arenas as a group with `prepare_scopes`. If an earlier
+preference crowds out a later required minimum, a typed admission refusal drops
+the incomplete group and permits one all-minimum retry. Native create errors,
+configuration errors and ownership failures abort without replay. This is cold
+preparation before graph compilation or inference; it adds no per-expert or
+per-token admission. Chosen sizes remain inspectable through each scope's
+capacity. A caller must supply a minimum adequate for its actual workload; this
+is not automatic workload sizing, selective paging, a device OOM recovery rule,
+or a total process/device memory ceiling.
+
+The scoped CPU and actual Metal evidence is in
+[`native-arena-capacity-20261208`](../validation/native-arena-capacity-20261208/README.md).

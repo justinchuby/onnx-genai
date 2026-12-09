@@ -220,12 +220,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    /// Deprecated by OpenAI in favour of `max_completion_tokens`, and absent
-    /// from requests aimed at reasoning models. See [`Self::output_budget`].
+    /// Deprecated OpenAI output budget; superseded by `max_completion_tokens`.
     #[serde(default, deserialize_with = "deserialize_token_budget")]
     pub max_tokens: Option<usize>,
-    /// The budget covering reasoning *and* answer tokens, which is the only
-    /// output limit OpenAI accepts for a reasoning model.
+    /// Output budget covering both reasoning and answer tokens.
     #[serde(default)]
     pub max_completion_tokens: Option<usize>,
     /// Absent when the caller left sampling to the model. See
@@ -388,6 +386,82 @@ fn deserialize_token_budget<'de, D: Deserializer<'de>>(d: D) -> Result<Option<us
     }
 }
 
+pub(crate) struct WireChatCompletionRequest(ChatCompletionRequest);
+
+impl WireChatCompletionRequest {
+    pub(crate) fn into_request(self) -> ChatCompletionRequest {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for WireChatCompletionRequest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut body = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        let budget = WireOutputBudget::take::<D::Error>(&mut body)?;
+        let mut request: ChatCompletionRequest =
+            serde_path_to_error::deserialize(serde_json::Value::Object(body))
+                .map_err(D::Error::custom)?;
+        match budget {
+            WireOutputBudget::Inherit => {}
+            WireOutputBudget::MaxCompletionTokens(count) => {
+                request.max_completion_tokens = Some(count);
+            }
+            WireOutputBudget::MaxTokens(count) => request.max_tokens = Some(count),
+            WireOutputBudget::Predict(count) => {
+                request.extensions.insert("n_predict".into(), count.into());
+            }
+        }
+        Ok(Self(request))
+    }
+}
+
+enum WireOutputBudget {
+    Inherit,
+    MaxCompletionTokens(usize),
+    MaxTokens(usize),
+    Predict(usize),
+}
+
+impl WireOutputBudget {
+    fn take<E: serde::de::Error>(
+        body: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, E> {
+        let mut take = |key| body.remove(key).filter(|value| !value.is_null());
+        let max_completion_tokens = take("max_completion_tokens");
+        let n_predict = take("n_predict");
+        let max_tokens = take("max_tokens");
+        if let Some(value) = max_completion_tokens {
+            let count = usize::deserialize(value).map_err(|_| {
+                E::custom(
+                    "max_completion_tokens must be a non-negative integer; send null to use a legacy budget field",
+                )
+            })?;
+            return Ok(Self::MaxCompletionTokens(count));
+        }
+        if let Some(value) = n_predict {
+            const MAX: i64 = i32::MAX as i64;
+            let invalid = || {
+                E::custom(format_args!(
+                    "n_predict must be numeric and truncate toward zero to an integer from -1 through {MAX}; use -1 for the server limit or send a non-negative token count"
+                ))
+            };
+            let count = parse_llama_integer(&value, "n_predict", MAX).map_err(|_| invalid())?;
+            return match count {
+                Some(-1) | None => Ok(Self::Inherit),
+                Some(count) => usize::try_from(count)
+                    .map(Self::Predict)
+                    .map_err(|_| invalid()),
+            };
+        }
+        if let Some(value) = max_tokens {
+            return deserialize_token_budget(value)
+                .map_err(E::custom)
+                .map(|count| count.map_or(Self::Inherit, Self::MaxTokens));
+        }
+        Ok(Self::Inherit)
+    }
+}
+
 fn deserialize_seed<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let value = Option::<serde_json::Number>::deserialize(d)?;
     match value {
@@ -457,9 +531,11 @@ impl<'de> Deserialize<'de> for CompletionRequest {
         if let Some(count) = logprobs {
             body.insert("top_logprobs".into(), serde_json::json!(count));
         }
-        let sampling: ChatCompletionRequest =
-            serde_path_to_error::deserialize(serde_json::Value::Object(body))
-                .map_err(D::Error::custom)?;
+        let sampling = serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(
+            serde_json::Value::Object(body),
+        )
+        .map_err(D::Error::custom)?
+        .into_request();
         if sampling.has_tool_context() || sampling.reasoning_effort.is_some() {
             return Err(D::Error::custom(
                 "tools and reasoning_effort require /v1/chat/completions; raw completions do not render a chat template",
@@ -701,9 +777,8 @@ impl ChatCompletionRequest {
 
     /// How many tokens this turn may decode, given the server's cap.
     ///
-    /// `max_completion_tokens` supersedes `max_tokens`, which OpenAI deprecated
-    /// for chat completions and rejects outright for reasoning models. A client
-    /// that sends neither has asked for no limit of its own — OpenAI decodes
+    /// `max_completion_tokens` supersedes the legacy budget fields. A client
+    /// that sends no explicit limit has asked for no limit of its own — OpenAI decodes
     /// until the model stops or the context runs out — so the budget falls back
     /// to the server's cap rather than to a small fixed default. That
     /// distinction matters most for a reasoning model, whose private thinking
@@ -716,11 +791,21 @@ impl ChatCompletionRequest {
     }
 
     /// The output budget the client asked for and the field it used, or `None`
-    /// when it named neither and left the limit to the server.
+    /// when the budget is left to the server.
     pub(crate) fn requested_output_budget(&self) -> Option<(&'static str, usize)> {
         self.max_completion_tokens
-            .map(|budget| ("max_completion_tokens", budget))
-            .or_else(|| self.max_tokens.map(|budget| ("max_tokens", budget)))
+            .map(|count| ("max_completion_tokens", count))
+            .or_else(|| self.prediction_budget().map(|count| ("n_predict", count)))
+            .or_else(|| self.max_tokens.map(|count| ("max_tokens", count)))
+    }
+
+    pub(crate) fn prediction_budget(&self) -> Option<usize> {
+        // The HTTP adapter stores only the checked, effective llama.cpp alias.
+        let count = self.extensions.get("n_predict")?.as_u64()?;
+        if count > i32::MAX as u64 {
+            return None;
+        }
+        usize::try_from(count).ok()
     }
 
     pub(crate) fn response_schema(&self) -> Option<std::borrow::Cow<'_, JsonSchemaDocument>> {

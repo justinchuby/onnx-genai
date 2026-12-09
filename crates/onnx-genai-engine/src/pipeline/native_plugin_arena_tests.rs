@@ -43,13 +43,14 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
     let device = NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
+        session_options: Default::default(),
         provider_name: "mlx".into(),
         require_full_graph: false,
         dimension_overrides: Vec::new(),
         host_arenas: Some(NativePluginHostArenaCapacities {
-            weights: 8 << 20,
-            session_workspace: 8 << 20,
-            step_workspace: 8 << 20,
+            weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
         }),
     };
     let mut components = NativeComponentSet::load(
@@ -146,6 +147,7 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         "shared_semantic_plugin",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )?);
     let build = |path: &Path| {
         InferenceSession::builder()

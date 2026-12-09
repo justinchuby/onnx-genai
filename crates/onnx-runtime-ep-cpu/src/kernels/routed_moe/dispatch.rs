@@ -73,19 +73,6 @@ impl ExpertProgramBuilder for Builder {
         for &id in eligible_experts {
             eligible[id] = true;
         }
-        let mut strides = Vec::new();
-        for operand in self.source.operands() {
-            let mut stride = 1usize;
-            let mut current = vec![0; operand.body_shape().len()];
-            for (axis, &dim) in operand.body_shape().iter().enumerate().rev() {
-                current[axis] = i64::try_from(stride)
-                    .map_err(|_| error("expert operand stride exceeds INT64"))?;
-                stride = stride
-                    .checked_mul(dim)
-                    .ok_or_else(|| error("expert operand stride overflows"))?;
-            }
-            strides.push(current);
-        }
         let cache = match placement {
             ExpertPlacementPolicy::Cached(policy) => Some(RefCell::new(
                 super::cache::ExpertCache::new(policy, self.source.program(), self.cold_sources)?,
@@ -98,7 +85,6 @@ impl ExpertProgramBuilder for Builder {
             body,
             eligible,
             placement,
-            strides,
             scratch: RefCell::new(ScratchPlans::default()),
             context: target.workspace_preparation_context(),
             cache,
@@ -115,7 +101,6 @@ struct Dispatched {
     placement: ExpertPlacementPolicy,
     cache: Option<RefCell<super::cache::ExpertCache>>,
     compile_context: onnx_runtime_ep_api::ExpertProgramContext,
-    strides: Vec<Vec<i64>>,
     scratch: RefCell<ScratchPlans>,
     context: WorkspaceContextReader,
     _target: Arc<dyn ExecutionProvider>,
@@ -546,44 +531,29 @@ impl Dispatched {
             &strides,
             DeviceId::cpu()
         )];
-        for (operand, stride) in self.source.operands().iter().zip(&self.strides) {
-            let source = &inputs[operand.source().get()];
-            // Whole source extent and contiguous expert-major layout were
-            // validated before reads. No pointer arithmetic or weight copy.
-            let offset = source.byte_offset + group.expert() * operand.expert_bytes();
-            views.push(
-                TensorView::new(
-                    source.data,
-                    operand.dtype(),
-                    operand.body_shape(),
-                    stride,
-                    source.device,
-                )
-                .with_byte_offset(offset)
-                // Preserve the original bank range; byte_offset already
-                // includes the expert slice. A source catalog must validate
-                // this provenance before granting an owned immutable import.
-                .with_backing(source.backing)
-                .with_retained_backing(source.retained_backing()),
-            );
+        if !use_cache {
+            for operand in self.source.operands() {
+                let source = &inputs[operand.source().get()];
+                // Whole source extent and contiguous expert-major layout were
+                // validated before reads. No pointer arithmetic or weight copy.
+                let offset = source.byte_offset + group.expert() * operand.expert_bytes();
+                views.push(
+                    TensorView::new(
+                        source.data,
+                        operand.dtype(),
+                        operand.body_shape(),
+                        operand.body_strides(),
+                        source.device,
+                    )
+                    .with_byte_offset(offset)
+                    // Preserve the original bank range; byte_offset already
+                    // includes the expert slice. A source catalog must validate
+                    // this provenance before granting an owned immutable import.
+                    .with_backing(source.backing)
+                    .with_retained_backing(source.retained_backing()),
+                );
+            }
         }
-        let mut cache = self
-            .cache
-            .as_ref()
-            .filter(|_| use_cache)
-            .map(|cache| cache.borrow_mut());
-        let body: &dyn Kernel = if let Some(cache) = cache.as_mut() {
-            let body = cache.program(
-                self.source.program(),
-                group.expert(),
-                self._target.as_ref(),
-                &self.compile_context,
-            )?;
-            views.truncate(1);
-            body
-        } else {
-            self.body.as_ref()
-        };
         let destination = TensorMut::new(
             DevicePtrMut(output.as_mut_ptr().cast()),
             DataType::Float32,
@@ -596,17 +566,18 @@ impl Dispatched {
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();
-        let preparation = body.workspace_requirement_for_execution(
-            &views,
-            &destinations,
-            &metadata,
-            &[OutputMetadata::tensor(DataType::Float32, &shape)],
-            if use_cache { None } else { Some(cached) },
-        )?;
-        // Resolve actual-view and optional Bind preparation inside the existing
-        // lane. HostAdmission is explicitly unsupported: no expert-level loans.
-        let bound = cached.require_ready()?;
-        let resolved = preparation.resolve_execution::<EpError>(
+        let mut run = |body: &dyn Kernel| -> Result<()> {
+            let preparation = body.workspace_requirement_for_execution(
+                &views,
+                &destinations,
+                &metadata,
+                &[OutputMetadata::tensor(DataType::Float32, &shape)],
+                if use_cache { None } else { Some(cached) },
+            )?;
+            // Resolve actual-view and optional Bind preparation inside the existing
+            // lane. HostAdmission is explicitly unsupported: no expert-level loans.
+            let bound = cached.require_ready()?;
+            let resolved = preparation.resolve_execution::<EpError>(
             body, &views, None, WorkspaceTightFloor::Unresolved,
             |request| {
                 let WorkspaceAdmissionRequest::Fit(requirement) = request else {
@@ -617,18 +588,38 @@ impl Dispatched {
                 Ok(Some(scratch))
             },
         )?;
-        // Keep the preparation guard through synchronous execution, including
-        // failures. Even zero demand gets an explicit lane, never hidden grants.
-        let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
-        let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-        body.execute_in_context(
-            &views,
-            &mut destinations,
-            kernel_execution_context.for_workspace(Some(used)),
-        )
+            // Keep the preparation guard through synchronous execution, including
+            // failures. Even zero demand gets an explicit lane, never hidden grants.
+            let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
+            let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
+            body.execute_in_context(
+                &views,
+                &mut destinations,
+                kernel_execution_context.for_workspace(Some(used)),
+            )
+        };
+        if let Some(cache) = self.cache.as_ref().filter(|_| use_cache) {
+            cache.borrow_mut().with_program(
+                self.source.program(),
+                group.expert(),
+                self._target.as_ref(),
+                &self.compile_context,
+                run,
+            )
+        } else {
+            run(self.body.as_ref())
+        }
     }
 }
 impl Kernel for Dispatched {
+    fn check_input_shape_rebind(
+        &self,
+        previous: &[Vec<usize>],
+        next: &[Vec<usize>],
+    ) -> std::result::Result<(), &'static str> {
+        crate::kernels::expert_shapes::selected_routed(previous, next)
+    }
+
     fn resolve_output_shapes(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -752,7 +743,7 @@ fn actual_tile_launches(group: ExpertGroup<'_>, tile_rows: NonZeroUsize) -> usiz
     let mut previous = None;
     let mut launches = 0;
     for task in group.iter() {
-        let tile = task.row / tile_rows.get();
+        let tile = task.row / tile_rows;
         if previous != Some(tile) {
             launches += 1;
             previous = Some(tile);
@@ -804,6 +795,14 @@ fn scratch_error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("expert body workspace: {message}"))
 }
 impl ScratchPlans {
+    /// Cross-provider calls pay a synchronous boundary per fragment. Prefer a
+    /// coarse but bounded Host staging batch; the one-row floor and actual-loan
+    /// fit remain authoritative. Target scratch and operation-wide outputs are
+    /// accounted separately by the complete caller layout.
+    pub(crate) fn preferred_tile_rows(rows: usize, bytes_per_row: usize) -> usize {
+        const STAGING_BYTES: usize = 1024 * 1024;
+        rows.min((STAGING_BYTES / bytes_per_row.max(1)).max(1))
+    }
     /// Prepare only missing group sizes under one stable target context. Failed
     /// growth or a changing context leaves the previous prefix cache intact.
     pub(crate) fn prepare<'a>(
@@ -911,7 +910,7 @@ impl Plan {
             .ok_or_else(|| {
                 error("expert tile row byte count overflows; reduce hidden width or k")
             })?;
-        Ok(g.tokens.min((256 * 1024 / per_row).max(1)))
+        Ok(ScratchPlans::preferred_tile_rows(g.tokens, per_row))
     }
     fn new(g: &Geometry, k: usize, rows: usize, scratch: Layout, dynamic: bool) -> Result<Self> {
         let rows = NonZeroUsize::new(rows).filter(|rows| rows.get() <= g.tokens)

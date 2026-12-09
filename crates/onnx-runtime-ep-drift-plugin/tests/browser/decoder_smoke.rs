@@ -140,6 +140,8 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             "webgpu",
             "webgpu",
             Arc::new(CpuExecutionProvider::new()?),
+
+            Default::default(),
         )?
         .without_cpu_fallback();
         let mut builder = InferenceSession::builder()

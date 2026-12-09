@@ -8,6 +8,7 @@ use onnx_runtime_ir::routed_moe::softmax_first::{DispatchGeometry, OP};
 
 pub struct Fusion {
     admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool,
+    preserve_placeable_projections: bool,
 }
 impl Fusion {
     /// Targets declare physical resource/launch admission; the shared matcher
@@ -15,7 +16,19 @@ impl Fusion {
     /// Symbolic tokens require an explicit backend capability; accepting them
     /// qualifies the topology, never a whole-batch workspace capacity.
     pub fn new(admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool) -> Self {
-        Self { admit }
+        Self {
+            admit,
+            preserve_placeable_projections: false,
+        }
+    }
+
+    /// Keep a fully matched standard region when both original projections
+    /// export exact no-routing expert programs. This preserves the full-axis
+    /// activation and ordered combine for independently configured placement;
+    /// it does not certify target support or reserve execution resources.
+    pub fn preserve_placeable_projections(mut self) -> Self {
+        self.preserve_placeable_projections = true;
+        self
     }
 }
 
@@ -37,7 +50,13 @@ impl OptimizationPass for Fusion {
             let Some(root) = g.try_node(id).filter(|n| n.op_type == "ReduceSum") else {
                 continue;
             };
-            let Ok((region, replacement, out)) = candidate(g, ctx, root, self.admit) else {
+            let Ok(Candidate {
+                region,
+                replacement,
+                out,
+                projections,
+            }) = candidate(g, ctx, root, self.admit)
+            else {
                 continue;
             };
             let mut closed: Vec<_> = order
@@ -51,6 +70,28 @@ impl OptimizationPass for Fusion {
                 .is_some()
             {
                 continue;
+            }
+            if self.preserve_placeable_projections {
+                use onnx_runtime_ir::routed_moe::expert_body::ExpertTensorProgram;
+                let placeable = |id| {
+                    let projection = g.node(id);
+                    match projection.op_type.as_str() {
+                        onnx_runtime_ir::quantized_grouped::OP => {
+                            ExpertTensorProgram::from_affine_projection(g, projection).is_ok()
+                        }
+                        onnx_runtime_ir::quantized_grouped::PACKED_OP => {
+                            ExpertTensorProgram::from_packed_projection(g, projection).is_ok()
+                        }
+                        _ => false,
+                    }
+                };
+                // Rejection keeps the existing native fusion; no weaker
+                // approximation of source geometry is used for placement.
+                let first_placeable = placeable(projections[0]);
+                let down_placeable = placeable(projections[1]);
+                if first_placeable && down_placeable {
+                    continue;
+                }
             }
             closed.retain(|&n| n != id);
             g.replace_node(id, replacement);
@@ -84,12 +125,19 @@ fn axis(n: &Node, rank: i64, target: i64, default: Option<i64>) -> bool {
     matches!(value, Some(a) if a == target || a == target - rank)
 }
 
+struct Candidate {
+    region: HashSet<NodeId>,
+    replacement: Node,
+    out: ValueId,
+    projections: [NodeId; 2],
+}
+
 fn candidate(
     g: &Graph,
     ctx: &PassContext,
     root: &Node,
     admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool,
-) -> std::result::Result<(HashSet<NodeId>, Node, ValueId), &'static str> {
+) -> std::result::Result<Candidate, &'static str> {
     require(root, "ReduceSum", &[("keepdims", 0)])?;
     let [Some(out)] = root.outputs.as_slice() else {
         return Err("expected one combined output");
@@ -381,5 +429,10 @@ fn candidate(
     {
         return Err("fused input is produced by a removed node");
     }
-    Ok((region, node, *out))
+    Ok(Candidate {
+        region,
+        replacement: node,
+        out: *out,
+        projections: [p1.node.id, p2.node.id],
+    })
 }

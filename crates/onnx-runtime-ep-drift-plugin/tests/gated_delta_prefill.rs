@@ -70,6 +70,7 @@ fn benchmark() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Arc::new(CpuExecutionProvider::new()?),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );

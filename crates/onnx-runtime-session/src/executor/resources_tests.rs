@@ -412,7 +412,15 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
             ResourceClass::StepWorkspace,
         ]
         .into_iter()
-        .map(|class| factory.prepare_scope(&funding, class, 8 << 20).unwrap())
+        .map(|class| {
+            factory
+                .prepare_scope(
+                    &funding,
+                    class,
+                    onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                )
+                .unwrap()
+        })
         .collect();
         let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
         let plugin = Arc::new(
@@ -422,6 +430,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
                 "mlx_runtime_quant",
                 "mlx",
                 cpu.clone(),
+                Default::default(),
             )
             .unwrap(),
         );
@@ -611,7 +620,11 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -620,6 +633,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = quantized_projection_graph(4, None);
@@ -652,7 +666,11 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         // Fixture-only fresh grants exercise scope retirement. Production
         // Session uses one retained coarse envelope, not per-token admission.
         let step = factory
-            .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
             .unwrap();
         assert_ne!(previous_identity, Some(step.identity()));
         previous_identity = Some(step.identity());
@@ -805,7 +823,11 @@ fn check_mlx_immutable_source_import(compiled: bool) {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -814,6 +836,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = quantized_projection_graph(4, None);
@@ -862,7 +885,11 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         // Fixture-only fresh grants exercise scope retirement. Production
         // Session uses one retained coarse envelope, not per-token admission.
         let step = factory
-            .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
             .unwrap();
         assert_ne!(previous_identity, Some(step.identity()));
         previous_identity = Some(step.identity());
@@ -1049,7 +1076,11 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let persistent = factory
-        .prepare_scope(&funding, ResourceClass::SessionWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let _persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
@@ -1058,6 +1089,7 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
         "mlx_retirement",
         "mlx",
         cpu.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = Graph::new();
@@ -1099,7 +1131,11 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     let base = mapping.bytes().as_ptr();
     drop(mapping);
     let step = factory
-        .prepare_scope(&funding, ResourceClass::StepWorkspace, 8 << 20)
+        .prepare_scope(
+            &funding,
+            ResourceClass::StepWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
         .unwrap();
     let resources = ExecutionResources::new(domain, vec![persistent, step])
         .unwrap()
@@ -1230,10 +1266,18 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
     let width = 128;
     let payload_bytes = (width * width * size_of::<f32>()) as u64;
     let weights_a = factory
-        .prepare_scope(&funding_a, ResourceClass::Weights, payload_bytes)
+        .prepare_scope(
+            &funding_a,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(payload_bytes),
+        )
         .unwrap();
     let weights_b = factory
-        .prepare_scope(&funding_b, ResourceClass::Weights, payload_bytes)
+        .prepare_scope(
+            &funding_b,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(payload_bytes),
+        )
         .unwrap();
     assert!(weights_a.capacity() >= payload_bytes && weights_a.capacity() < 2 * payload_bytes);
     assert!(weights_b.capacity() >= payload_bytes && weights_b.capacity() < 2 * payload_bytes);
@@ -1243,10 +1287,18 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
             vec![
                 weights,
                 factory
-                    .prepare_scope(funding, ResourceClass::SessionWorkspace, 8 << 20)
+                    .prepare_scope(
+                        funding,
+                        ResourceClass::SessionWorkspace,
+                        onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                    )
                     .unwrap(),
                 factory
-                    .prepare_scope(funding, ResourceClass::StepWorkspace, 8 << 20)
+                    .prepare_scope(
+                        funding,
+                        ResourceClass::StepWorkspace,
+                        onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                    )
                     .unwrap(),
             ],
         )
@@ -1264,6 +1316,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
         "mlx_shared_a",
         "mlx",
         cpu_a.clone(),
+        Default::default(),
     )
     .unwrap();
     let plugin_b = crate::PluginExecutionProvider::new(
@@ -1272,6 +1325,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
         "mlx_shared_b",
         "mlx",
         cpu_b.clone(),
+        Default::default(),
     )
     .unwrap();
     let mut graph = Graph::new();
@@ -1399,4 +1453,298 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
     assert_eq!(books_b.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+}
+
+#[test]
+#[ignore = "requires resource-enabled NXRT_MLX_PLUGIN_PATH, fresh ONNXRUNTIME_EP_MLX_TRACE and actual Metal device"]
+fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() {
+    use onnx_runtime_ep_api::{
+        GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest,
+        abi::native_arena::NativeArenaFactory, sources::SourceLease,
+    };
+    use onnx_runtime_ir::{
+        ExternalMmapRegion, TensorByteStorage, TensorBytes, TensorData, WeightRef,
+    };
+    struct FixedBytes(Arc<SourceLease>);
+    impl std::fmt::Debug for FixedBytes {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FixedMappedInitializer")
+                .field("mapping", &self.0.identity())
+                .field("offset", &self.0.offset())
+                .finish()
+        }
+    }
+    impl TensorByteStorage for FixedBytes {
+        fn as_bytes(&self) -> &[u8] {
+            self.0.bytes()
+        }
+        fn external_mmap_region(&self) -> Option<ExternalMmapRegion> {
+            Some(ExternalMmapRegion {
+                mapping_id: self.0.identity(),
+                offset: self.0.offset(),
+                len: self.0.bytes().len(),
+            })
+        }
+    }
+    let trace_path = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
+        .expect("supply a fresh MLX trace file for fixed initializer import evidence");
+    let path =
+        std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply a resource-enabled MLX plugin");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+    let cpu = Arc::new(
+        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(memory)
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let domain = cpu.resource_domain().unwrap().clone();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let factory = NativeArenaFactory::load(&path).unwrap();
+    let persistent = factory
+        .prepare_scope(
+            &funding,
+            ResourceClass::SessionWorkspace,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
+        .unwrap();
+    let weights = factory
+        .prepare_scope(
+            &funding,
+            ResourceClass::Weights,
+            onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+        )
+        .unwrap();
+    let arena_bytes = persistent.capacity() + weights.capacity();
+    let base =
+        ExecutionResources::new(domain.clone(), vec![persistent.clone(), weights.clone()]).unwrap();
+    let plugin = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx_fixed_source_owner",
+        "mlx",
+        cpu.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let source_path = std::env::temp_dir().join(format!(
+        "nxrt-fixed-immutable-mlx-{}.bin",
+        std::process::id()
+    ));
+    let weight: Vec<f32> = (0..32).map(|i| (i as f32 - 13.0) * 0.0625).collect();
+    let payload: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut file = vec![0u8; 65536];
+    file[32..160].copy_from_slice(&payload);
+    std::fs::write(&source_path, file).unwrap();
+    let mut store = WeightStore::with_mapping_admission(Arc::new(
+        onnx_runtime_ep_api::sources::ResourceMappingAdmission::new(funding.clone()).unwrap(),
+    ));
+    store.map_external(&source_path).unwrap();
+    let mapping = store.retained_external_mappings().next().unwrap();
+    let mapping_id = mapping.identity();
+    let mapped = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(mapping.bytes().as_ptr().wrapping_add(32).cast()),
+        DataType::Float32,
+        &[32],
+        &[1],
+        DeviceId::cpu(),
+    )
+    .with_backing(onnx_runtime_ep_api::TensorBacking::ExternalMmap(
+        ExternalMmapRegion {
+            mapping_id,
+            offset: 32,
+            len: 128,
+        },
+    ));
+    assert_eq!(mapped.byte_offset, 0);
+    let catalog = base
+        .with_initializer_sources(store.retained_external_mappings())
+        .unwrap();
+    let lease = Arc::new(catalog.input_source(&mapped).unwrap().unwrap().retain());
+    assert_eq!(lease.offset(), 32);
+    assert_eq!(lease.bytes().len(), 128);
+    let weak = Arc::downgrade(&lease);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let rows = graph.intern_symbol("fixed_initializer_rows");
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        vec![
+            onnx_runtime_ir::Dim::Symbolic(rows),
+            onnx_runtime_ir::Dim::Static(32),
+        ],
+    );
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([32]));
+    let y = graph.create_named_value("y", DataType::Float32, graph.value(x).shape.clone());
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(TensorData {
+            name: None,
+            dtype: DataType::Float32,
+            dims: vec![32],
+            data: TensorBytes::from_storage(FixedBytes(lease.clone())),
+            strings: vec![].into(),
+        })),
+    );
+    graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
+    let ids = graph.topological_order().unwrap();
+    let kernel = plugin
+        .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &ids,
+            inputs: &graph.inputs,
+            outputs: &graph.outputs,
+        })
+        .unwrap();
+    // Compile must retain the actual immutable source, not merely borrowed
+    // initializer metadata or a replacement copy with the same values.
+    drop(graph);
+    drop(lease);
+    drop(mapping);
+    let mut first_catalog = Some(catalog);
+    let mut original_store = Some(store);
+    let mut previous = None;
+    for (iteration, rows) in [1usize, 3, 2, 1].into_iter().enumerate() {
+        let step = factory
+            .prepare_scope(
+                &funding,
+                ResourceClass::StepWorkspace,
+                onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+            )
+            .unwrap();
+        assert_ne!(previous, Some(step.identity()));
+        previous = Some(step.identity());
+        let mut resources = ExecutionResources::new(
+            domain.clone(),
+            vec![persistent.clone(), weights.clone(), step],
+        )
+        .unwrap();
+        if iteration == 0 {
+            resources = resources
+                .with_initializer_sources(
+                    original_store
+                        .as_ref()
+                        .unwrap()
+                        .retained_external_mappings(),
+                )
+                .unwrap();
+        }
+        let input: Vec<f32> = (0..rows * 32)
+            .map(|i| (i as f32 + iteration as f32) * 0.03125)
+            .collect();
+        let mut actual = vec![f32::NAN; rows * 32];
+        let shape = [rows, 32];
+        let strides = [32, 1];
+        let inputs = [TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(input.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        let mut outputs = [TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        kernel
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                KernelExecutionContext::new(None, Some(&resources)),
+            )
+            .unwrap();
+        for (i, &got) in actual.iter().enumerate() {
+            assert_eq!(
+                got,
+                input[i] + weight[i % 32],
+                "run {iteration}, element {i}"
+            );
+        }
+        drop(resources);
+        drop(first_catalog.take());
+        drop(original_store.take());
+        assert!(
+            weak.upgrade().is_some(),
+            "the live compiled body must retain the original mapped lease after graph/store/catalog drop"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manager.process_used(Tier::Host) != arena_bytes + 65536
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            arena_bytes + 65536,
+            "fixed initializer must not retain a previous Step arena"
+        );
+        assert_eq!(books.used(Tier::Host), arena_bytes + 65536);
+        assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 3);
+    }
+    drop(kernel);
+    assert!(
+        weak.upgrade().is_none(),
+        "last compiled body release must drop the fixed initializer lease"
+    );
+    assert_eq!(manager.process_used(Tier::Host), arena_bytes);
+    std::fs::remove_file(source_path).unwrap();
+    drop(plugin);
+    drop(base);
+    drop(persistent);
+    drop(weights);
+    drop(funding);
+    drop(cpu);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+    let events = trace
+        .as_array()
+        .or_else(|| {
+            trace
+                .get("traceEvents")
+                .and_then(serde_json::Value::as_array)
+        })
+        .unwrap();
+    let imports = events
+        .iter()
+        .filter(|e| e["name"] == "mlx.immutable_import")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        imports.len(),
+        1,
+        "one fixed original source must import once across warm and retraced runs"
+    );
+    assert_eq!(
+        imports[0]["args"]["source_identity"],
+        mapping_id.to_string()
+    );
+    assert_eq!(imports[0]["args"]["view_offset"], 32);
+    assert_eq!(imports[0]["args"]["bytes"], 128);
+    for state in ["HIT", "RETRACE"] {
+        assert!(
+            events.iter().any(|e| e["cat"] == "ep.path"
+                && e["args"]["path"] == "general"
+                && e["args"]["cache"] == state),
+            "expected actual general {state}"
+        );
+    }
 }

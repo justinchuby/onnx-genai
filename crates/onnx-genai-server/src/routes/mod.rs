@@ -43,6 +43,7 @@ use crate::{
         CompletionChoice, CompletionLogprobs, CompletionRequest, CompletionResponse, EmbeddingData,
         EmbeddingInput, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector,
         InputAudio, ReasoningEffort, StopInput, ToolChoice, ToolChoiceMode, Usage,
+        WireChatCompletionRequest,
     },
 };
 

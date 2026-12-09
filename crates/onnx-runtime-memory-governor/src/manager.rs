@@ -460,7 +460,7 @@ impl ManagerInner {
 
     fn next(&self) -> Result<u64, AllocationTransactionError> {
         self.next_identity
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| AllocationTransactionError::IdentityExhausted)
@@ -533,7 +533,7 @@ impl ProcessMemoryManager {
 
     pub fn with_limits(limits: ProcessMemoryLimits) -> Result<Self, BindingError> {
         let id = NEXT_MANAGER_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| BindingError::IdentityExhausted)?;
@@ -592,6 +592,35 @@ impl ProcessMemoryManager {
         role: MemoryRole,
         bytes: u64,
     ) -> Result<ExternalCapacityReservation, AllocationTransactionError> {
+        self.reserve_external_capacity_inner(authority, holder, tier, role, bytes, false)?
+            .ok_or(AllocationTransactionError::InvalidPublication(
+                "required external admission returned no owner",
+            ))
+    }
+
+    /// Try one exact optional external capacity without invoking pressure or
+    /// reclaim. Unsupported non-reclaiming governors decline with `None`.
+    /// Configuration, registration and ownership errors remain errors.
+    pub fn try_reserve_external_capacity(
+        &self,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        tier: Tier,
+        role: MemoryRole,
+        bytes: u64,
+    ) -> Result<Option<ExternalCapacityReservation>, AllocationTransactionError> {
+        self.reserve_external_capacity_inner(authority, holder, tier, role, bytes, true)
+    }
+
+    fn reserve_external_capacity_inner(
+        &self,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        tier: Tier,
+        role: MemoryRole,
+        bytes: u64,
+        optional: bool,
+    ) -> Result<Option<ExternalCapacityReservation>, AllocationTransactionError> {
         self.ensure_manager(authority.manager, "authority")?;
         self.ensure_manager(holder.manager, "holder")?;
         if holder.record.authority != authority.record.id {
@@ -616,7 +645,16 @@ impl ProcessMemoryManager {
             request.process_reserve_bytes = 0;
         }
         validate_capacity_request(&self.inner, &authority.record, &request)?;
-        let (process, grant) = reserve_capacity(&self.inner, &authority.record, &request)?;
+        let (process, grant) = if optional {
+            let Some(reserved) =
+                try_reserve_external_exact(&self.inner, &authority.record, &request)?
+            else {
+                return Ok(None);
+            };
+            (reserved.process, reserved.authority)
+        } else {
+            reserve_capacity(&self.inner, &authority.record, &request)?
+        };
         let record = ExternalCapacitySnapshot {
             id,
             authority: authority.identity(),
@@ -661,7 +699,7 @@ impl ProcessMemoryManager {
         // is released, including for reentrant governor settlement callbacks.
         drop(registration);
         published?;
-        Ok(ExternalCapacityReservation {
+        Ok(Some(ExternalCapacityReservation {
             id,
             bytes,
             _grant: grant,
@@ -669,7 +707,7 @@ impl ProcessMemoryManager {
             _authority: authority.clone(),
             _holder: holder.clone(),
             manager: self.clone(),
-        })
+        }))
     }
 
     pub fn process_used(&self, tier: Tier) -> u64 {
@@ -2576,6 +2614,70 @@ fn reserve_capacity(
         };
         return Ok((process_lease, authority_lease));
     }
+}
+
+/// Optional native arenas admit one backend-rounded size. Do not negotiate
+/// intermediate byte counts that the backend has not certified as allocatable.
+fn try_reserve_external_exact(
+    manager: &ManagerInner,
+    authority: &AuthorityRecord,
+    request: &AllocationRequest,
+) -> Result<Option<ReservedCapacity>, AllocationTransactionError> {
+    let process = if request.process_reserve_bytes == 0 {
+        None
+    } else {
+        match manager.book.quota.reserve_range(
+            request.tier,
+            CapacityRange::exact(request.process_reserve_bytes),
+            request.role,
+        ) {
+            Ok(lease) => Some(lease),
+            Err(error) if is_capacity_error(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let governor = authority
+        .governor
+        .as_ref()
+        .ok_or(AllocationTransactionError::MissingGovernor(authority.id))?;
+    let grant = match governor.try_reserve_range(
+        request.tier,
+        CapacityRange::exact(request.authority_reserve_bytes),
+        request.role,
+        request.holder.id(),
+    ) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => return Ok(None),
+        Err(error) if is_capacity_error(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if grant.bytes() != request.authority_reserve_bytes
+        || grant.tier() != request.tier
+        || grant.role() != request.role
+        || grant.holder() != request.holder.id()
+        || grant.authority_id() != Some(governor.authority_id(request.tier))
+    {
+        return Err(AllocationTransactionError::Step {
+            stage: "optional external capacity admission",
+            reason: Arc::from(format!(
+                "governor returned {} bytes on {:?} for {:?}, holder {:?}, authority {:?}; expected {} bytes on {:?} for {:?}, holder {:?}, authority {:?}; fix its exact non-reclaiming range admission",
+                grant.bytes(),
+                grant.tier(),
+                grant.role(),
+                grant.holder(),
+                grant.authority_id(),
+                request.authority_reserve_bytes,
+                request.tier,
+                request.role,
+                request.holder.id(),
+                governor.authority_id(request.tier),
+            )),
+        });
+    }
+    Ok(Some(ReservedCapacity {
+        process,
+        authority: Some(grant),
+    }))
 }
 
 fn is_capacity_error(error: &MemoryError) -> bool {

@@ -4011,8 +4011,8 @@ mod tests {
         for group in &plan.groups {
             assert_eq!(group.start, expected_start);
             assert!(previous_expert.is_none_or(|e| e < group.expert));
-            for slot in group.start..group.start + group.len {
-                assert_eq!(plan.slot_expert[slot] as usize, group.expert);
+            for &expert in &plan.slot_expert[group.start..group.start + group.len] {
+                assert_eq!(expert as usize, group.expert);
             }
             previous_expert = Some(group.expert);
             expected_start += group.len;

@@ -16262,6 +16262,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
                 "test-plugin",
                 "cpu",
                 cpu.clone(),
+                Default::default(),
             )
             .unwrap(),
         ) as Arc<dyn ExecutionProvider>

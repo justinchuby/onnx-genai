@@ -303,7 +303,7 @@ impl KvTelemetry {
 /// as a catastrophic-looking number from a trivial accounting slip, which is a
 /// worse failure than being one off.
 fn decrement(counter: &AtomicUsize) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(1))
     });
 }

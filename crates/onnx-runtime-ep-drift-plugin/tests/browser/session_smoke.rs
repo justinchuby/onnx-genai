@@ -502,6 +502,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "webgpu",
         "webgpu",
         Arc::new(CpuExecutionProvider::new()?),
+
+        Default::default(),
     )?
     .without_cpu_fallback();
     let provider = Arc::new(provider);

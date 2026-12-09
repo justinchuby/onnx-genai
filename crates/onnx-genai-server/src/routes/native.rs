@@ -206,39 +206,25 @@ fn parse(
         } else {
             None
         };
-        if let Some(budget) = body.remove("n_predict")
-            && body.insert("max_tokens".into(), budget).is_some()
-        {
-            return Err(ApiError::invalid_request(
-                "send n_predict or max_tokens, not both",
-            ));
-        }
-        let prefill_only = body.get("max_tokens").and_then(Value::as_u64) == Some(0);
-        if prefill_only {
-            // Sampling validation still runs through the shared positive-output
-            // schema; the operation below never submits that placeholder budget.
-            body.insert("max_tokens".into(), json!(1));
-            if body.contains_key("max_completion_tokens") {
-                return Err(ApiError::invalid_request(
-                    "send n_predict=0 or max_tokens=0 without max_completion_tokens",
-                ));
-            }
-        }
         let return_tokens = match body.remove("return_tokens") {
             None => false,
             Some(Value::Bool(value)) => value,
             Some(_) => return Err(ApiError::invalid_request("return_tokens must be a boolean")),
         };
         body.insert("messages".into(), json!([{"role":"user","content":""}]));
-        let mut sampling: ChatCompletionRequest = serde_path_to_error::deserialize(Value::Object(
-            body,
-        ))
+        let mut sampling = serde_path_to_error::deserialize::<_, WireChatCompletionRequest>(
+            Value::Object(body),
+        )
         .map_err(|err| {
             ApiError::invalid_request(format!(
                 "invalid native generation parameters: {err}; use the fields advertised by /props"
             ))
-        })?;
+        })?
+        .into_request();
         sampling.startup_constraint = selected_default.clone();
+        let prefill_only = sampling
+            .requested_output_budget()
+            .is_some_and(|(field, budget)| field != "max_completion_tokens" && budget == 0);
         if sampling.has_tool_context() {
             return Err(ApiError::invalid_request(
                 "native completions do not render tools; use /v1/chat/completions for tool calling",
@@ -584,7 +570,11 @@ pub(super) async fn infill_single(
         .response(ping))
 }
 fn validate_native_request(request: &NativeRequest, config: &ServerConfig) -> Result<(), ApiError> {
-    super::completions::validate_request(&request.sampling, config)?;
+    super::completions::validate_request_with_prefill(
+        &request.sampling,
+        config,
+        request.prefill_only,
+    )?;
     super::llama::validate_extensions(&request.sampling)
 }
 fn prepare(

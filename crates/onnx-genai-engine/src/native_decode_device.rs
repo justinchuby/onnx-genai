@@ -13,14 +13,16 @@
 
 /// Explicit retained Host capacities for one native plugin session.
 ///
-/// The selected plugin rounds and admits each actual arena at cold load time.
+/// Minimum capacity is required; preferred capacity is a single non-reclaiming
+/// cold admission attempt. The selected plugin rounds both bounds before
+/// admitting one actual arena; no backing is created for a declined preference.
 /// Cloning this configuration prepares independent arenas for each new session;
 /// it does not share backing or create another memory budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativePluginHostArenaCapacities {
-    pub weights: u64,
-    pub session_workspace: u64,
-    pub step_workspace: u64,
+    pub weights: onnx_runtime_ep_api::CapacityRange,
+    pub session_workspace: onnx_runtime_ep_api::CapacityRange,
+    pub step_workspace: onnx_runtime_ep_api::CapacityRange,
 }
 
 /// Device requested for a native decode session.
@@ -38,6 +40,8 @@ pub enum NativeDecodeDevice {
     HybridExperts {
         library: std::path::PathBuf,
         registration_name: Option<String>,
+        /// Immutable options copied by the plugin factory before graph compilation.
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// The device label understood by the selected plugin.
         device_label: String,
@@ -52,6 +56,8 @@ pub enum NativeDecodeDevice {
     Plugin {
         library: std::path::PathBuf,
         registration_name: Option<String>,
+        /// Immutable options copied by the plugin factory before graph compilation.
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// Require every executable node to be admitted by the selected plugin.
         require_full_graph: bool,
@@ -103,6 +109,7 @@ pub(crate) fn hybrid_expert_execution_provider(
         host_arenas,
         cache,
         offload_graph,
+        session_options,
     } = device
     else {
         anyhow::bail!(
@@ -113,7 +120,12 @@ pub(crate) fn hybrid_expert_execution_provider(
     let resources = prepare_plugin_host_arenas(cpu.as_ref(), library, Some(*host_arenas))?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
-        library.clone(), registration_name.clone(), provider_name.clone(), device_label.clone(), cpu.clone(),
+        library.clone(),
+        registration_name.clone(),
+        provider_name.clone(),
+        device_label.clone(),
+        cpu.clone(),
+        session_options.clone(),
     ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?
         .without_cpu_fallback();
     let provider = cpu
@@ -125,8 +137,12 @@ pub(crate) fn hybrid_expert_execution_provider(
     let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
         std::sync::Arc::new(
             onnx_runtime_session::PluginExecutionProvider::new(
-                library.clone(), registration_name.clone(), provider_name.clone(),
-                device_label.clone(), provider,
+                library.clone(),
+                registration_name.clone(),
+                provider_name.clone(),
+                device_label.clone(),
+                provider,
+                session_options.clone(),
             ).with_context(|| format!(
                 "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
                 library.display()
@@ -172,6 +188,7 @@ pub(crate) fn plugin_execution_provider(
     provider_name: String,
     require_full_graph: bool,
     cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
     let provider = onnx_runtime_session::PluginExecutionProvider::new(
         library,
@@ -179,6 +196,7 @@ pub(crate) fn plugin_execution_provider(
         provider_name.clone(),
         provider_name,
         cpu,
+        session_options,
     )?;
     Ok(if require_full_graph {
         provider.without_cpu_fallback()
@@ -226,17 +244,11 @@ pub(crate) fn prepare_plugin_host_arenas(
     };
     let (domain, funding) = plugin_host_funding(cpu)?;
     let factory = NativeArenaFactory::load(library).with_context(||format!("load native arena factory from plugin '{}'; select a resource-enabled plugin exporting nxrt_get_native_arena_factory", library.display()))?;
-    let mut scopes = Vec::with_capacity(3);
-    for (class, requested) in [
+    let scopes = factory.prepare_scopes(&funding, &[
         (ResourceClass::Weights, capacities.weights),
-        (
-            ResourceClass::SessionWorkspace,
-            capacities.session_workspace,
-        ),
+        (ResourceClass::SessionWorkspace, capacities.session_workspace),
         (ResourceClass::StepWorkspace, capacities.step_workspace),
-    ] {
-        scopes.push(factory.prepare_scope(&funding, class, requested).with_context(||format!("prepare plugin {class:?} Host arena ({requested} requested bytes) from '{}'; check the selected native factory and available actual Host capacity before loading the model", library.display()))?);
-    }
+    ]).with_context(|| format!("prepare plugin Host arena group from '{}'; reduce the required minima or make actual Host capacity available", library.display()))?;
     Ok(Some(ExecutionResources::new(domain.clone(), scopes)?))
 }
 
@@ -258,6 +270,7 @@ mod tests {
                 "metal".into(),
                 require_full_graph,
                 Arc::clone(&cpu),
+                Default::default(),
             )
             .unwrap();
             assert_eq!(
@@ -289,6 +302,7 @@ mod tests {
                 "ml_drift".into(),
                 true,
                 cpu.clone(),
+                Default::default(),
             )
         };
         let allocator = selected_provider("ml_drift:metal")?
@@ -359,6 +373,7 @@ mod tests {
                 NativeDecodeDevice::Plugin {
                     library: plugin.clone().into(),
                     registration_name: Some("ml_drift:metal".into()),
+                    session_options: Default::default(),
                     provider_name: "metal".into(),
                     require_full_graph: true,
                     dimension_overrides: dimensions,
@@ -535,6 +550,7 @@ mod tests {
                 NativeDecodeDevice::Plugin {
                     library: mlx.into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: "mlx".into(),
                     require_full_graph: true,
                     dimension_overrides: Vec::new(),
@@ -693,6 +709,7 @@ mod tests {
         let template = NativeDecodeDevice::Plugin {
             library: plugin.into(),
             registration_name: Some(format!("ml_drift:{backend}")),
+            session_options: Default::default(),
             provider_name: backend.clone(),
             require_full_graph: true,
             dimension_overrides: ports
@@ -911,9 +928,9 @@ mod tests {
             &cpu,
             missing,
             Some(NativePluginHostArenaCapacities {
-                weights: 64,
-                session_workspace: 64,
-                step_workspace: 64,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
             }),
         );
         let Err(error) = result else {
@@ -947,9 +964,9 @@ mod tests {
             &cpu,
             std::path::Path::new("/nonexistent/nxrt-arena-plugin.dylib"),
             Some(NativePluginHostArenaCapacities {
-                weights: 64,
-                session_workspace: 64,
-                step_workspace: 64,
+                weights: onnx_runtime_ep_api::CapacityRange::exact(64),
+                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
             }),
         );
         let Err(error) = result else {

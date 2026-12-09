@@ -1,0 +1,273 @@
+//! Immutable session entries exposed only during the plugin's cold CreateEp call.
+
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::ptr;
+use std::sync::Arc;
+
+use onnx_genai_ort_sys as ort;
+
+use crate::error::{EpError, Result};
+
+/// Validated UTF-8 session entries for an ORT plugin factory.
+///
+/// The plugin copies settings during CreateEp, as required by the ORT ABI.
+/// Cached kernel execution does not consult this owner. A lazy cold compile
+/// may create another configured EP instance. Options are not a resource ledger.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PluginSessionOptions {
+    entries: Arc<BTreeMap<CString, CString>>,
+}
+
+impl std::fmt::Debug for PluginSessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Generic provider options may contain credentials; never print values.
+        f.debug_struct("PluginSessionOptions")
+            .field("keys", &self.entries.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl PluginSessionOptions {
+    /// Validate configuration before loading or invoking native plugin code.
+    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
+        let mut options = BTreeMap::new();
+        for (key, value) in entries {
+            if key.is_empty() {
+                return Err(EpError::KernelFailed("plugin session configuration has an empty key; provide a nonempty UTF-8 configuration key".into()));
+            }
+            let key = CString::new(key).map_err(|_| {
+                EpError::KernelFailed(
+                    "plugin session configuration key contains NUL; use a NUL-free UTF-8 key"
+                        .into(),
+                )
+            })?;
+            let value = CString::new(value).map_err(|_| EpError::KernelFailed(format!("plugin session configuration value for {key:?} contains NUL; use a NUL-free UTF-8 value")))?;
+            if options.insert(key.clone(), value).is_some() {
+                return Err(EpError::KernelFailed(format!(
+                    "plugin session configuration repeats key {key:?}; provide each key once"
+                )));
+            }
+        }
+        Ok(Self {
+            entries: Arc::new(options),
+        })
+    }
+
+    pub(super) fn as_ort(&self) -> *const ort::OrtSessionOptions {
+        (self as *const Self).cast()
+    }
+}
+
+fn invalid(message: &str) -> *mut ort::OrtStatus {
+    let text = CString::new(message).expect("static diagnostic is NUL-free");
+    // SAFETY: the host API is process-lived and CreateStatus copies the text.
+    unsafe {
+        ((*super::host::ort_api()).CreateStatus.unwrap())(ort::ORT_INVALID_ARGUMENT, text.as_ptr())
+    }
+}
+
+unsafe fn entry<'a>(
+    options: *const ort::OrtSessionOptions,
+    key: *const c_char,
+) -> std::result::Result<Option<&'a CStr>, *mut ort::OrtStatus> {
+    if options.is_null() || key.is_null() {
+        return Err(invalid(
+            "plugin session options/key is null; use the live options and a NUL-terminated UTF-8 key during CreateEp",
+        ));
+    }
+    // SAFETY: CreateEp receives this host's live PluginSessionOptions owner;
+    // the ABI caller supplies a readable NUL-terminated key for this call.
+    let options = unsafe { &*options.cast::<PluginSessionOptions>() };
+    let key = unsafe { CStr::from_ptr(key) };
+    if key.to_str().is_err() {
+        return Err(invalid(
+            "plugin session configuration key is not UTF-8; use a UTF-8 key",
+        ));
+    }
+    Ok(options.entries.get(key).map(CString::as_c_str))
+}
+
+pub(super) unsafe extern "C" fn has_entry(
+    options: *const ort::OrtSessionOptions,
+    key: *const c_char,
+    out: *mut c_int,
+) -> *mut ort::OrtStatus {
+    if out.is_null() {
+        return invalid("HasSessionConfigEntry output is null; provide a writable int output");
+    }
+    unsafe { *out = 0 };
+    match unsafe { entry(options, key) } {
+        Ok(value) => {
+            unsafe { *out = i32::from(value.is_some()) };
+            ptr::null_mut()
+        }
+        Err(status) => status,
+    }
+}
+
+pub(super) unsafe extern "C" fn get_entry(
+    options: *const ort::OrtSessionOptions,
+    key: *const c_char,
+    value: *mut c_char,
+    size: *mut usize,
+) -> *mut ort::OrtStatus {
+    if size.is_null() {
+        return invalid("GetSessionConfigEntry size is null; provide writable buffer-size storage");
+    }
+    let entry = match unsafe { entry(options, key) } {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
+            return invalid(
+                "GetSessionConfigEntry key does not exist; check HasSessionConfigEntry before requesting the value",
+            );
+        }
+        Err(status) => return status,
+    };
+    let bytes = entry.to_bytes_with_nul();
+    // A null-buffer query only writes size; the caller need not initialize it.
+    let available = if value.is_null() { 0 } else { unsafe { *size } };
+    unsafe { *size = bytes.len() };
+    if value.is_null() {
+        return ptr::null_mut();
+    }
+    if available < bytes.len() {
+        return invalid(
+            "GetSessionConfigEntry buffer is too small; allocate the returned size including the NUL terminator and retry",
+        );
+    }
+    // SAFETY: the caller promises available writable bytes; the checked size
+    // includes the terminator and source options are immutable for this call.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast(), bytes.len()) };
+    ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> PluginSessionOptions {
+        PluginSessionOptions::new([
+            ("ep.test.cache".into(), "512".into()),
+            ("ep.test.empty".into(), "".into()),
+            ("ep.test.unicode".into(), "内存".into()),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn option_keys_and_values_are_validated_without_disclosing_values() {
+        for entries in [
+            vec![("".into(), "secret".into())],
+            vec![("a\0b".into(), "secret".into())],
+            vec![("key".into(), "secret\0value".into())],
+            vec![("key".into(), "x".into()), ("key".into(), "y".into())],
+        ] {
+            let error = PluginSessionOptions::new(entries).unwrap_err().to_string();
+            assert!(!error.contains("secret"));
+        }
+        let value = PluginSessionOptions::new([("token".into(), "secret".into())]).unwrap();
+        assert!(!format!("{value:?}").contains("secret"));
+    }
+
+    #[test]
+    fn session_values_obey_ort_size_query_copy_and_missing_contract() {
+        let options = options();
+        let api = unsafe { &*super::super::host::ort_api() };
+        let has = api.HasSessionConfigEntry.unwrap();
+        let get = api.GetSessionConfigEntry.unwrap();
+        for (key, expected) in [
+            (c"ep.test.cache", c"512"),
+            (c"ep.test.empty", c""),
+            (c"ep.test.unicode", c"内存"),
+        ] {
+            let mut present = 0;
+            assert!(unsafe { has(options.as_ort(), key.as_ptr(), &mut present) }.is_null());
+            assert_eq!(present, 1);
+            let mut size = 0;
+            assert!(
+                unsafe { get(options.as_ort(), key.as_ptr(), ptr::null_mut(), &mut size) }
+                    .is_null()
+            );
+            assert_eq!(size, expected.to_bytes_with_nul().len());
+            let mut bytes = vec![0x55u8; size];
+            let mut short = size - 1;
+            let status = unsafe {
+                get(
+                    options.as_ort(),
+                    key.as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    &mut short,
+                )
+            };
+            assert!(!status.is_null());
+            assert_eq!(bytes, vec![0x55; size]);
+            assert_eq!(short, size);
+            unsafe { api.ReleaseStatus.unwrap()(status) };
+            assert!(
+                unsafe {
+                    get(
+                        options.as_ort(),
+                        key.as_ptr(),
+                        bytes.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                }
+                .is_null()
+            );
+            assert_eq!(bytes, expected.to_bytes_with_nul());
+        }
+        let mut present = 9;
+        assert!(unsafe { has(options.as_ort(), c"absent".as_ptr(), &mut present) }.is_null());
+        assert_eq!(present, 0);
+        let mut size = 0;
+        let status = unsafe {
+            get(
+                options.as_ort(),
+                c"absent".as_ptr(),
+                ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert!(!status.is_null());
+        unsafe { api.ReleaseStatus.unwrap()(status) };
+    }
+
+    #[test]
+    fn invalid_ffi_arguments_fail_before_writing_any_value_buffer() {
+        let options = options();
+        let api = unsafe { &*super::super::host::ort_api() };
+        let mut present = 1;
+        let mut size = 0;
+        let statuses = [
+            unsafe { has_entry(ptr::null(), c"x".as_ptr(), &mut present) },
+            unsafe { has_entry(options.as_ort(), ptr::null(), &mut present) },
+            unsafe { has_entry(options.as_ort(), c"x".as_ptr(), ptr::null_mut()) },
+            unsafe {
+                get_entry(
+                    options.as_ort(),
+                    c"x".as_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            unsafe {
+                get_entry(
+                    options.as_ort(),
+                    c"\xff".as_ptr(),
+                    ptr::null_mut(),
+                    &mut size,
+                )
+            },
+        ];
+        for status in statuses {
+            assert!(!status.is_null());
+            assert_eq!(
+                unsafe { api.GetErrorCode.unwrap()(status) },
+                ort::ORT_INVALID_ARGUMENT
+            );
+            unsafe { api.ReleaseStatus.unwrap()(status) };
+        }
+        assert_eq!(present, 0);
+    }
+}

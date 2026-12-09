@@ -376,10 +376,9 @@ fn packed_hybrid_cache_q4k_resolves_dynamic_source_rows_and_selection_axes() {
             assert_eq!(observation.calls.load(Ordering::Relaxed) - before, 2);
         }
         if rows * lanes != 0 {
-            // Session defaults to a bounded LRU of four shape variants per node.
-            // This sequence deliberately visits five variants; an old wrapper
-            // may be evicted. Verify reuse within the current live shape,
-            // rather than incorrectly requiring cross-eviction persistence.
+            // The source dispatcher supports row/selection rebinding: retain
+            // one prototype and its two resident programs across all shapes.
+            assert_eq!(observation.compiles.load(Ordering::Relaxed), 3);
             let compiled = observation.compiles.load(Ordering::Relaxed);
             let calls = observation.calls.load(Ordering::Relaxed);
             compare(&mut session, &mut reference, rows, lanes, &ids, false, None);

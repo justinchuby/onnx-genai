@@ -24,7 +24,7 @@ Estimates may be approximate; actual buffer lengths, strides, alignment, device/
 
 Preserve the owner that keeps real storage, executable state or asynchronous device work alive. Return pooled storage only after its actual use completes. An accounting lease is not necessarily a storage owner: inspect its responsibility rather than preserving or deleting it by name. Retain checks preventing state restoration into the wrong decoder/provider; remove checks serving only to prove budget identity.
 
-Remove pure accounting output epochs and read leases. If a wrapper also prevents output storage reuse while a reader is alive, express that responsibility through actual ownership, borrowing, copy-on-write or synchronization. Preserve cancellation controls, committed output and atomic publication independently of quota precision. Resource exhaustion remains an error, not a masked candidate, successful EOF or fabricated empty output.
+Remove pure accounting output epochs and read leases. If a wrapper also prevents output storage reuse while a reader is alive, express that responsibility through actual ownership, borrowing, copy-on-write or synchronization. Preserve cancellation controls, committed output and atomic publication independently of quota precision. Resource exhaustion remains an error, not a masked candidate, successful EOF or fabricated empty output. Native arena preparation retains the typed admission cause in its error chain along with the selected image, resource class and requested bytes. Opening an image and preparing its backing are distinct failures. An admission refusal does not establish that an arbitrary backend failure is safe to replay; never infer capacity or fallback safety from diagnostic text.
 
 ## Simplification and validation
 

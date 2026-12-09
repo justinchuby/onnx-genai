@@ -1,0 +1,118 @@
+[
+  {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-api#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-api/Cargo.toml",
+    "target": {
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "name": "onnx_runtime_ep_api",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-api/src/lib.rs",
+      "edition": "2024",
+      "doc": true,
+      "doctest": true,
+      "test": true
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": false
+    },
+    "features": [
+      "default"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_ep_api-79a657cadb3ea829.rlib",
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_ep_api-79a657cadb3ea829.rmeta"
+    ],
+    "executable": null,
+    "fresh": true
+  },
+  {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-cpu#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-cpu/Cargo.toml",
+    "target": {
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "name": "onnx_runtime_ep_cpu",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-ep-cpu/src/lib.rs",
+      "edition": "2024",
+      "doc": true,
+      "doctest": true,
+      "test": true
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": false
+    },
+    "features": [
+      "default",
+      "full",
+      "ops-cnn",
+      "ops-core",
+      "ops-elementwise",
+      "ops-quantized",
+      "ops-reduction",
+      "ops-sequence",
+      "ops-transformer",
+      "tracing"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_ep_cpu-58b688b67ca33449.rlib",
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_ep_cpu-58b688b67ca33449.rmeta"
+    ],
+    "executable": null,
+    "fresh": true
+  },
+  {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/Cargo.toml",
+    "target": {
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "name": "onnx_runtime_session",
+      "src_path": "/private/tmp/nxrt-architecture-followup-20261208/crates/onnx-runtime-session/src/lib.rs",
+      "edition": "2024",
+      "doc": true,
+      "doctest": true,
+      "test": true
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": false
+    },
+    "features": [
+      "cuda-13000",
+      "default",
+      "expert-cost-calibration"
+    ],
+    "filenames": [
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_session-28c2e964d3a25a41.rlib",
+      "/tmp/nxrt-architecture-followup-target/release/deps/libonnx_runtime_session-28c2e964d3a25a41.rmeta"
+    ],
+    "executable": null,
+    "fresh": true
+  }
+]

@@ -1,0 +1,2449 @@
+{
+  "qualification": {
+    "q-baseline-r8-cpu-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-baseline-r8-cpu-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-baseline-r8-mlx-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    },
+    "q-baseline-r8-mlx-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    },
+    "q-baseline-r64-cpu-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-baseline-r64-cpu-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-baseline-r64-mlx-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 5,
+      "native_compute_calls": 115
+    },
+    "q-baseline-r64-mlx-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 5,
+      "native_compute_calls": 115
+    },
+    "q-candidate-r8-cpu-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-candidate-r8-cpu-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-candidate-r8-mlx-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    },
+    "q-candidate-r8-mlx-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    },
+    "q-candidate-r64-cpu-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-candidate-r64-cpu-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 0,
+      "native_compute_calls": 0
+    },
+    "q-candidate-r64-mlx-cost": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    },
+    "q-candidate-r64-mlx-cached": {
+      "runs": 23,
+      "target_fragments_per_run": 3,
+      "native_compute_calls": 69
+    }
+  },
+  "processes": {
+    "p0-baseline-r8-cpu-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11599646.0,
+          "range": [
+            11592917,
+            11661542
+          ],
+          "repeat_ratio": 1.0000844461779117,
+          "repeat_delta": 979.5
+        },
+        "process_cpu_ns": {
+          "median": 11600000.0,
+          "range": [
+            11592000,
+            11661000
+          ],
+          "repeat_ratio": 1.0000431053062633,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278362791,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r8-cpu-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11608271.0,
+          "range": [
+            11602958,
+            11631375
+          ],
+          "repeat_ratio": 1.000019728021229,
+          "repeat_delta": 229.0
+        },
+        "process_cpu_ns": {
+          "median": 11608000.0,
+          "range": [
+            11603000,
+            11632000
+          ],
+          "repeat_ratio": 1.0,
+          "repeat_delta": 0.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278598043,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r8-mlx-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1703250.0,
+          "range": [
+            1622125,
+            1774083
+          ],
+          "repeat_ratio": 1.0052592865023906,
+          "repeat_delta": 8937.5
+        },
+        "process_cpu_ns": {
+          "median": 793000.0,
+          "range": [
+            785000,
+            815000
+          ],
+          "repeat_ratio": 1.0006309148264985,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 514151377,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r8-mlx-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1687396.0,
+          "range": [
+            1640084,
+            1773209
+          ],
+          "repeat_ratio": 1.0047816262821465,
+          "repeat_delta": 8041.5
+        },
+        "process_cpu_ns": {
+          "median": 787000.0,
+          "range": [
+            770000,
+            877000
+          ],
+          "repeat_ratio": 1.0006357279084552,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 513481961,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r64-cpu-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91073750.0,
+          "range": [
+            91001166,
+            94883958
+          ],
+          "repeat_ratio": 1.000030656298257,
+          "repeat_delta": 2792.0
+        },
+        "process_cpu_ns": {
+          "median": 91075000.0,
+          "range": [
+            91001000,
+            94768000
+          ],
+          "repeat_ratio": 1.0000384300764757,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2191525912,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r64-cpu-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91074521.0,
+          "range": [
+            90997667,
+            94760083
+          ],
+          "repeat_ratio": 1.000006406886717,
+          "repeat_delta": 583.5
+        },
+        "process_cpu_ns": {
+          "median": 91074500.0,
+          "range": [
+            90997000,
+            94536000
+          ],
+          "repeat_ratio": 1.0000054900410655,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2186036624,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r64-mlx-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 2703229.0,
+          "range": [
+            2626250,
+            2828625
+          ],
+          "repeat_ratio": 1.005383205327517,
+          "repeat_delta": 14500.0
+        },
+        "process_cpu_ns": {
+          "median": 1194000.0,
+          "range": [
+            1166000,
+            1225000
+          ],
+          "repeat_ratio": 1.0008375209380234,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 810963378,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p0-baseline-r64-mlx-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 2697667.0,
+          "range": [
+            2638459,
+            2830875
+          ],
+          "repeat_ratio": 1.0057075317039659,
+          "repeat_delta": 15353.5
+        },
+        "process_cpu_ns": {
+          "median": 1161000.0,
+          "range": [
+            1145000,
+            1188000
+          ],
+          "repeat_ratio": 1.0012908777969018,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 802896333,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r8-cpu-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11596375.0,
+          "range": [
+            11591917,
+            11821875
+          ],
+          "repeat_ratio": 1.0001042188452596,
+          "repeat_delta": 1208.5
+        },
+        "process_cpu_ns": {
+          "median": 11597000.0,
+          "range": [
+            11592000,
+            11822000
+          ],
+          "repeat_ratio": 1.0000862366333219,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278356127,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r8-cpu-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11609021.0,
+          "range": [
+            11602125,
+            11851250
+          ],
+          "repeat_ratio": 1.0002548219651193,
+          "repeat_delta": 2958.0
+        },
+        "process_cpu_ns": {
+          "median": 11610000.0,
+          "range": [
+            11603000,
+            11852000
+          ],
+          "repeat_ratio": 1.0003015032088556,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 283623916,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r8-mlx-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1691687.5,
+          "range": [
+            1591750,
+            1826041
+          ],
+          "repeat_ratio": 1.006185406340249,
+          "repeat_delta": 10438.0
+        },
+        "process_cpu_ns": {
+          "median": 784000.0,
+          "range": [
+            765000,
+            802000
+          ],
+          "repeat_ratio": 1.0031948881789137,
+          "repeat_delta": 2500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 513703090,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r8-mlx-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1691604.0,
+          "range": [
+            1631542,
+            1762208
+          ],
+          "repeat_ratio": 1.0011576807952405,
+          "repeat_delta": 1958.0
+        },
+        "process_cpu_ns": {
+          "median": 787000.0,
+          "range": [
+            776000,
+            860000
+          ],
+          "repeat_ratio": 1.0051150895140666,
+          "repeat_delta": 4000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 506363763,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r64-cpu-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91071021.0,
+          "range": [
+            90999750,
+            94952125
+          ],
+          "repeat_ratio": 1.0000587902106746,
+          "repeat_delta": 5354.0
+        },
+        "process_cpu_ns": {
+          "median": 91071000.0,
+          "range": [
+            90999000,
+            94832000
+          ],
+          "repeat_ratio": 1.0000549028220052,
+          "repeat_delta": 5000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185181709,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r64-cpu-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91062750.0,
+          "range": [
+            90992875,
+            94094083
+          ],
+          "repeat_ratio": 1.0000224136032057,
+          "repeat_delta": 2041.0
+        },
+        "process_cpu_ns": {
+          "median": 91063500.0,
+          "range": [
+            90993000,
+            93975000
+          ],
+          "repeat_ratio": 1.0000274541241585,
+          "repeat_delta": 2500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185299873,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r64-mlx-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1782833.0,
+          "range": [
+            1703000,
+            1871500
+          ],
+          "repeat_ratio": 1.0057673371782248,
+          "repeat_delta": 10250.0
+        },
+        "process_cpu_ns": {
+          "median": 856500.0,
+          "range": [
+            825000,
+            886000
+          ],
+          "repeat_ratio": 1.0023391812865496,
+          "repeat_delta": 2000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 536323372,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p1-candidate-r64-mlx-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1749500.0,
+          "range": [
+            1686750,
+            1853292
+          ],
+          "repeat_ratio": 1.0065082219754236,
+          "repeat_delta": 11354.0
+        },
+        "process_cpu_ns": {
+          "median": 836500.0,
+          "range": [
+            815000,
+            872000
+          ],
+          "repeat_ratio": 1.0065986802639473,
+          "repeat_delta": 5500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 531311288,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r8-cpu-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11606687.5,
+          "range": [
+            11593666,
+            11725583
+          ],
+          "repeat_ratio": 1.0000772459164031,
+          "repeat_delta": 896.5
+        },
+        "process_cpu_ns": {
+          "median": 11607000.0,
+          "range": [
+            11594000,
+            11726000
+          ],
+          "repeat_ratio": 1.0000430793090078,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278318166,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r8-mlx-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1706145.5,
+          "range": [
+            1622916,
+            1750791
+          ],
+          "repeat_ratio": 1.0058707965887668,
+          "repeat_delta": 9979.5
+        },
+        "process_cpu_ns": {
+          "median": 795000.0,
+          "range": [
+            785000,
+            861000
+          ],
+          "repeat_ratio": 1.0056746532156369,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 512605216,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r8-mlx-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1691208.5,
+          "range": [
+            1620209,
+            1799583
+          ],
+          "repeat_ratio": 1.007651709560187,
+          "repeat_delta": 12896.0
+        },
+        "process_cpu_ns": {
+          "median": 794000.0,
+          "range": [
+            775000,
+            810000
+          ],
+          "repeat_ratio": 1.0056782334384857,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 508468363,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r8-cpu-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11611937.5,
+          "range": [
+            11600667,
+            12367791
+          ],
+          "repeat_ratio": 1.0000089125212785,
+          "repeat_delta": 103.5
+        },
+        "process_cpu_ns": {
+          "median": 11612500.0,
+          "range": [
+            11601000,
+            12344000
+          ],
+          "repeat_ratio": 1.0000430533430922,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 279457458,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r64-cpu-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91013166.5,
+          "range": [
+            90991833,
+            93510917
+          ],
+          "repeat_ratio": 1.0000322755499338,
+          "repeat_delta": 2937.5
+        },
+        "process_cpu_ns": {
+          "median": 91014000.0,
+          "range": [
+            90992000,
+            93430000
+          ],
+          "repeat_ratio": 1.0000219745205434,
+          "repeat_delta": 2000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2184265954,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r64-mlx-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1778458.0,
+          "range": [
+            1654625,
+            1874167
+          ],
+          "repeat_ratio": 1.004484485612651,
+          "repeat_delta": 7958.0
+        },
+        "process_cpu_ns": {
+          "median": 859000.0,
+          "range": [
+            828000,
+            923000
+          ],
+          "repeat_ratio": 1.0211764705882354,
+          "repeat_delta": 18000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 532936365,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r64-mlx-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1755020.5,
+          "range": [
+            1690708,
+            1813916
+          ],
+          "repeat_ratio": 1.0040122872008896,
+          "repeat_delta": 7020.0
+        },
+        "process_cpu_ns": {
+          "median": 840500.0,
+          "range": [
+            821000,
+            896000
+          ],
+          "repeat_ratio": 1.0029691211401426,
+          "repeat_delta": 2500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 529219379,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p2-candidate-r64-cpu-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91059292.0,
+          "range": [
+            90991250,
+            95238750
+          ],
+          "repeat_ratio": 1.0000910671940093,
+          "repeat_delta": 8292.0
+        },
+        "process_cpu_ns": {
+          "median": 91059500.0,
+          "range": [
+            90992000,
+            95136000
+          ],
+          "repeat_ratio": 1.00009335119819,
+          "repeat_delta": 8500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185149707,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r8-cpu-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11615729.0,
+          "range": [
+            11604000,
+            11644166
+          ],
+          "repeat_ratio": 1.0000377074912818,
+          "repeat_delta": 438.0
+        },
+        "process_cpu_ns": {
+          "median": 11616000.0,
+          "range": [
+            11603000,
+            11645000
+          ],
+          "repeat_ratio": 1.0,
+          "repeat_delta": 0.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278791959,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r8-mlx-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1708354.5,
+          "range": [
+            1647875,
+            1815125
+          ],
+          "repeat_ratio": 1.0013312660565836,
+          "repeat_delta": 2271.5
+        },
+        "process_cpu_ns": {
+          "median": 799000.0,
+          "range": [
+            776000,
+            834000
+          ],
+          "repeat_ratio": 1.0043832185347528,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 513190800,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r8-mlx-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1679916.5,
+          "range": [
+            1626125,
+            1782334
+          ],
+          "repeat_ratio": 1.0028550573514077,
+          "repeat_delta": 4791.5
+        },
+        "process_cpu_ns": {
+          "median": 784500.0,
+          "range": [
+            762000,
+            803000
+          ],
+          "repeat_ratio": 1.0057507987220446,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 503900616,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r8-cpu-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11617583.5,
+          "range": [
+            11608291,
+            11739375
+          ],
+          "repeat_ratio": 1.0001076424272648,
+          "repeat_delta": 1250.5
+        },
+        "process_cpu_ns": {
+          "median": 11618000.0,
+          "range": [
+            11609000,
+            11741000
+          ],
+          "repeat_ratio": 1.0001291211156065,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278853377,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r64-cpu-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91070375.0,
+          "range": [
+            91044792,
+            91216125
+          ],
+          "repeat_ratio": 1.0000860174318853,
+          "repeat_delta": 7833.5
+        },
+        "process_cpu_ns": {
+          "median": 91070000.0,
+          "range": [
+            91045000,
+            91214000
+          ],
+          "repeat_ratio": 1.000093336334737,
+          "repeat_delta": 8500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2199417501,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r64-mlx-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 2700666.5,
+          "range": [
+            2638959,
+            2836875
+          ],
+          "repeat_ratio": 1.0037448394252069,
+          "repeat_delta": 10103.5
+        },
+        "process_cpu_ns": {
+          "median": 1189000.0,
+          "range": [
+            1164000,
+            1215000
+          ],
+          "repeat_ratio": 1.0029486099410279,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 809530990,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r64-mlx-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 2618854.5,
+          "range": [
+            2427625,
+            2937667
+          ],
+          "repeat_ratio": 1.0148655080562483,
+          "repeat_delta": 38541.0
+        },
+        "process_cpu_ns": {
+          "median": 1246500.0,
+          "range": [
+            1149000,
+            1970000
+          ],
+          "repeat_ratio": 1.0307567786321328,
+          "repeat_delta": 38000.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 794493369,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p3-baseline-r64-cpu-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91002312.0,
+          "range": [
+            90989500,
+            91225083
+          ],
+          "repeat_ratio": 1.0000318180037,
+          "repeat_delta": 2895.5
+        },
+        "process_cpu_ns": {
+          "median": 91003000.0,
+          "range": [
+            90990000,
+            91220000
+          ],
+          "repeat_ratio": 1.0000329661273042,
+          "repeat_delta": 3000.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2184413790,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r8-cpu-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11615000.5,
+          "range": [
+            11604500,
+            12341167
+          ],
+          "repeat_ratio": 1.0001290986785702,
+          "repeat_delta": 1499.5
+        },
+        "process_cpu_ns": {
+          "median": 11615000.0,
+          "range": [
+            11605000,
+            12312000
+          ],
+          "repeat_ratio": 1.000215238915196,
+          "repeat_delta": 2500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278684876,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r8-cpu-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11597458.0,
+          "range": [
+            11591666,
+            11638833
+          ],
+          "repeat_ratio": 1.0001239482345612,
+          "repeat_delta": 1437.5
+        },
+        "process_cpu_ns": {
+          "median": 11598000.0,
+          "range": [
+            11592000,
+            11639000
+          ],
+          "repeat_ratio": 1.0001293326435592,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278382042,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r8-mlx-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1717542.0,
+          "range": [
+            1655500,
+            1793459
+          ],
+          "repeat_ratio": 1.008948322313743,
+          "repeat_delta": 15313.0
+        },
+        "process_cpu_ns": {
+          "median": 791000.0,
+          "range": [
+            783000,
+            801000
+          ],
+          "repeat_ratio": 1.0018987341772152,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 517802505,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r8-mlx-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1683938.0,
+          "range": [
+            1629875,
+            1754959
+          ],
+          "repeat_ratio": 1.0123180087372512,
+          "repeat_delta": 20645.5
+        },
+        "process_cpu_ns": {
+          "median": 789000.0,
+          "range": [
+            773000,
+            802000
+          ],
+          "repeat_ratio": 1.0019035532994924,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 506338660,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r64-cpu-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91016646.0,
+          "range": [
+            90994000,
+            95007500
+          ],
+          "repeat_ratio": 1.000051960228461,
+          "repeat_delta": 4729.0
+        },
+        "process_cpu_ns": {
+          "median": 91018000.0,
+          "range": [
+            90993000,
+            94839000
+          ],
+          "repeat_ratio": 1.0000659253724784,
+          "repeat_delta": 6000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2184220664,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r64-cpu-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91076000.0,
+          "range": [
+            91001084,
+            94807041
+          ],
+          "repeat_ratio": 1.0000107548969794,
+          "repeat_delta": 979.5
+        },
+        "process_cpu_ns": {
+          "median": 91076000.0,
+          "range": [
+            91001000,
+            94718000
+          ],
+          "repeat_ratio": 1.0000109799615702,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185870958,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r64-mlx-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1787874.5,
+          "range": [
+            1754708,
+            1825584
+          ],
+          "repeat_ratio": 1.0028018071656217,
+          "repeat_delta": 5000.0
+        },
+        "process_cpu_ns": {
+          "median": 836500.0,
+          "range": [
+            822000,
+            878000
+          ],
+          "repeat_ratio": 1.0053827751196172,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 536051951,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p4-candidate-r64-mlx-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1763291.5,
+          "range": [
+            1688000,
+            1839167
+          ],
+          "repeat_ratio": 1.0068498448146694,
+          "repeat_delta": 12000.5
+        },
+        "process_cpu_ns": {
+          "median": 826000.0,
+          "range": [
+            815000,
+            872000
+          ],
+          "repeat_ratio": 1.0042347247428918,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 524640254,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r8-cpu-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11614021.5,
+          "range": [
+            11591375,
+            12142875
+          ],
+          "repeat_ratio": 1.000134534213708,
+          "repeat_delta": 1562.5
+        },
+        "process_cpu_ns": {
+          "median": 11614500.0,
+          "range": [
+            11591000,
+            12143000
+          ],
+          "repeat_ratio": 1.0001721985449223,
+          "repeat_delta": 2000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278373418,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r8-cpu-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11596854.0,
+          "range": [
+            11592667,
+            11634958
+          ],
+          "repeat_ratio": 1.0000825690521966,
+          "repeat_delta": 957.5
+        },
+        "process_cpu_ns": {
+          "median": 11597000.0,
+          "range": [
+            11593000,
+            11635000
+          ],
+          "repeat_ratio": 1.0001293549499828,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278354500,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r8-mlx-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1691687.5,
+          "range": [
+            1604458,
+            1746250
+          ],
+          "repeat_ratio": 1.004686110785543,
+          "repeat_delta": 7916.5
+        },
+        "process_cpu_ns": {
+          "median": 799000.0,
+          "range": [
+            782000,
+            824000
+          ],
+          "repeat_ratio": 1.0012531328320802,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 514379038,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r8-mlx-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1678354.5,
+          "range": [
+            1615084,
+            1774083
+          ],
+          "repeat_ratio": 1.0008814803862416,
+          "repeat_delta": 1478.5
+        },
+        "process_cpu_ns": {
+          "median": 785500.0,
+          "range": [
+            769000,
+            803000
+          ],
+          "repeat_ratio": 1.0019108280254778,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 509498051,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r64-cpu-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91067604.0,
+          "range": [
+            91035958,
+            94442042
+          ],
+          "repeat_ratio": 1.0000208141549782,
+          "repeat_delta": 1895.5
+        },
+        "process_cpu_ns": {
+          "median": 91068000.0,
+          "range": [
+            91037000,
+            94285000
+          ],
+          "repeat_ratio": 1.0000109807452633,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2186367502,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r64-cpu-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91066437.5,
+          "range": [
+            91037625,
+            94895459
+          ],
+          "repeat_ratio": 1.0000482684827974,
+          "repeat_delta": 4395.5
+        },
+        "process_cpu_ns": {
+          "median": 91066000.0,
+          "range": [
+            91040000,
+            94772000
+          ],
+          "repeat_ratio": 1.0000494160668105,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185575792,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r64-mlx-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 2696478.5,
+          "range": [
+            2610042,
+            2797167
+          ],
+          "repeat_ratio": 1.000007791667146,
+          "repeat_delta": 21.0
+        },
+        "process_cpu_ns": {
+          "median": 1210500.0,
+          "range": [
+            1181000,
+            1236000
+          ],
+          "repeat_ratio": 1.0116375727348297,
+          "repeat_delta": 14000.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 807970121,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p5-baseline-r64-mlx-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 2685500.0,
+          "range": [
+            2582708,
+            2721958
+          ],
+          "repeat_ratio": 1.0017644972628652,
+          "repeat_delta": 4729.0
+        },
+        "process_cpu_ns": {
+          "median": 1169000.0,
+          "range": [
+            1152000,
+            1205000
+          ],
+          "repeat_ratio": 1.0004278990158322,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 807679922,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r8-cpu-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11616000.0,
+          "range": [
+            11603000,
+            11780667
+          ],
+          "repeat_ratio": 1.0002762831572614,
+          "repeat_delta": 3209.0
+        },
+        "process_cpu_ns": {
+          "median": 11616000.0,
+          "range": [
+            11603000,
+            11778000
+          ],
+          "repeat_ratio": 1.0003013344812741,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278708460,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r8-mlx-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1708250.0,
+          "range": [
+            1640458,
+            1793583
+          ],
+          "repeat_ratio": 1.0095816052048459,
+          "repeat_delta": 16250.0
+        },
+        "process_cpu_ns": {
+          "median": 792500.0,
+          "range": [
+            778000,
+            817000
+          ],
+          "repeat_ratio": 1.0056890012642226,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 514385368,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r8-mlx-cached": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1683520.5,
+          "range": [
+            1623375,
+            1748584
+          ],
+          "repeat_ratio": 1.0020328746746001,
+          "repeat_delta": 3416.5
+        },
+        "process_cpu_ns": {
+          "median": 786500.0,
+          "range": [
+            771000,
+            803000
+          ],
+          "repeat_ratio": 1.0019071837253655,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 507701254,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r8-cpu-cost": {
+      "build": "baseline",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11606354.5,
+          "range": [
+            11593000,
+            12001417
+          ],
+          "repeat_ratio": 1.0003519083064925,
+          "repeat_delta": 4083.5
+        },
+        "process_cpu_ns": {
+          "median": 11606500.0,
+          "range": [
+            11593000,
+            12002000
+          ],
+          "repeat_ratio": 1.000387797311272,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278397207,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r64-cpu-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91057854.0,
+          "range": [
+            91031709,
+            91123958
+          ],
+          "repeat_ratio": 1.0000464421509885,
+          "repeat_delta": 4229.0
+        },
+        "process_cpu_ns": {
+          "median": 91057500.0,
+          "range": [
+            91031000,
+            91124000
+          ],
+          "repeat_ratio": 1.000049417966176,
+          "repeat_delta": 4500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185514959,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r64-mlx-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 2627708.5,
+          "range": [
+            2498291,
+            2944250
+          ],
+          "repeat_ratio": 1.0065405177310782,
+          "repeat_delta": 17104.0
+        },
+        "process_cpu_ns": {
+          "median": 1198500.0,
+          "range": [
+            1144000,
+            1827000
+          ],
+          "repeat_ratio": 1.0004171881518564,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 806408838,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r64-mlx-cached": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 2696354.5,
+          "range": [
+            2600625,
+            2808791
+          ],
+          "repeat_ratio": 1.0006251475322236,
+          "repeat_delta": 1687.0
+        },
+        "process_cpu_ns": {
+          "median": 1176000.0,
+          "range": [
+            1159000,
+            1199000
+          ],
+          "repeat_ratio": 1.0021340162185233,
+          "repeat_delta": 2500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 808540667,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p6-baseline-r64-cpu-cost": {
+      "build": "baseline",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91127500.0,
+          "range": [
+            91075250,
+            94317500
+          ],
+          "repeat_ratio": 1.0001316925719217,
+          "repeat_delta": 12000.0
+        },
+        "process_cpu_ns": {
+          "median": 91128000.0,
+          "range": [
+            91075000,
+            94236000
+          ],
+          "repeat_ratio": 1.0001262044292267,
+          "repeat_delta": 11500.0
+        }
+      },
+      "workspace_physical_bytes": 400678,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2187771625,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r8-cpu-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 11607125.0,
+          "range": [
+            11599667,
+            11639709
+          ],
+          "repeat_ratio": 1.0001381590579095,
+          "repeat_delta": 1603.5
+        },
+        "process_cpu_ns": {
+          "median": 11607000.0,
+          "range": [
+            11600000,
+            11639000
+          ],
+          "repeat_ratio": 1.0001723246596588,
+          "repeat_delta": 2000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278551041,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r8-mlx-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1711021.0,
+          "range": [
+            1670208,
+            1791875
+          ],
+          "repeat_ratio": 1.0003279038599886,
+          "repeat_delta": 562.0
+        },
+        "process_cpu_ns": {
+          "median": 790000.0,
+          "range": [
+            781000,
+            802000
+          ],
+          "repeat_ratio": 1.001268230818009,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 512154252,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r8-mlx-cached": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1697228.5,
+          "range": [
+            1633250,
+            1783042
+          ],
+          "repeat_ratio": 1.0068219935833609,
+          "repeat_delta": 11562.0
+        },
+        "process_cpu_ns": {
+          "median": 780000.0,
+          "range": [
+            770000,
+            842000
+          ],
+          "repeat_ratio": 1.0038560411311055,
+          "repeat_delta": 3000.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 507316247,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r8-cpu-cost": {
+      "build": "candidate",
+      "rows": 8,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 11610146.0,
+          "range": [
+            11603750,
+            11622209
+          ],
+          "repeat_ratio": 1.000174082508304,
+          "repeat_delta": 2021.0
+        },
+        "process_cpu_ns": {
+          "median": 11610000.0,
+          "range": [
+            11604000,
+            11623000
+          ],
+          "repeat_ratio": 1.0001291934025236,
+          "repeat_delta": 1500.0
+        }
+      },
+      "workspace_physical_bytes": 86582,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 278671207,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r64-cpu-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 91037708.5,
+          "range": [
+            90989667,
+            91337625
+          ],
+          "repeat_ratio": 1.0000050363918582,
+          "repeat_delta": 458.5
+        },
+        "process_cpu_ns": {
+          "median": 91038500.0,
+          "range": [
+            90989000,
+            91339000
+          ],
+          "repeat_ratio": 1.0000054922120434,
+          "repeat_delta": 500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2196565834,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r64-mlx-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 1786125.0,
+          "range": [
+            1749833,
+            1861000
+          ],
+          "repeat_ratio": 1.0028827225133823,
+          "repeat_delta": 5146.5
+        },
+        "process_cpu_ns": {
+          "median": 836000.0,
+          "range": [
+            821000,
+            885000
+          ],
+          "repeat_ratio": 1.0011968880909634,
+          "repeat_delta": 1000.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 536279207,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r64-mlx-cached": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "mlx",
+      "cached": true,
+      "metrics": {
+        "wall_ns": {
+          "median": 1764437.5,
+          "range": [
+            1705666,
+            1846417
+          ],
+          "repeat_ratio": 1.0060408543558867,
+          "repeat_delta": 10646.0
+        },
+        "process_cpu_ns": {
+          "median": 828500.0,
+          "range": [
+            819000,
+            859000
+          ],
+          "repeat_ratio": 1.0042194092827004,
+          "repeat_delta": 3500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 525725577,
+      "gpu_before": 0,
+      "foreign": false
+    },
+    "p7-candidate-r64-cpu-cost": {
+      "build": "candidate",
+      "rows": 64,
+      "arm": "cpu",
+      "cached": false,
+      "metrics": {
+        "wall_ns": {
+          "median": 91017145.5,
+          "range": [
+            90991667,
+            92757500
+          ],
+          "repeat_ratio": 1.0000496766217841,
+          "repeat_delta": 4521.0
+        },
+        "process_cpu_ns": {
+          "median": 91019000.0,
+          "range": [
+            90991000,
+            92758000
+          ],
+          "repeat_ratio": 1.0001263611291191,
+          "repeat_delta": 11500.0
+        }
+      },
+      "workspace_physical_bytes": 662822,
+      "workspace_issuer_calls": 3,
+      "warmup_wall_ns": 2185860917,
+      "gpu_before": 0,
+      "foreign": false
+    }
+  },
+  "summary": {
+    "8": {
+      "gates": {
+        "cpu_spread": true,
+        "repeat": true,
+        "warmup": true,
+        "foreign": true,
+        "gpu_before": true,
+        "unchanged_8row_gpu_control": true,
+        "eight_row_control_gates": true
+      },
+      "cpu_spread_max": 0.0016488115742335516,
+      "arms": {
+        "baseline-cpu-cached=False-wall_ns": {
+          "median": 11610188.0,
+          "range": [
+            11599646.0,
+            11617583.5
+          ]
+        },
+        "candidate-cpu-cached=False-wall_ns": {
+          "median": 11611041.75,
+          "range": [
+            11596375.0,
+            11615000.5
+          ]
+        },
+        "baseline-cpu-cached=False-process_cpu_ns": {
+          "median": 11610500.0,
+          "range": [
+            11600000.0,
+            11618000.0
+          ]
+        },
+        "candidate-cpu-cached=False-process_cpu_ns": {
+          "median": 11611250.0,
+          "range": [
+            11597000.0,
+            11615000.0
+          ]
+        },
+        "baseline-cpu-cached=True-wall_ns": {
+          "median": 11612000.0,
+          "range": [
+            11596854.0,
+            11616000.0
+          ]
+        },
+        "candidate-cpu-cached=True-wall_ns": {
+          "median": 11606906.25,
+          "range": [
+            11597458.0,
+            11609021.0
+          ]
+        },
+        "baseline-cpu-cached=True-process_cpu_ns": {
+          "median": 11612000.0,
+          "range": [
+            11597000.0,
+            11616000.0
+          ]
+        },
+        "candidate-cpu-cached=True-process_cpu_ns": {
+          "median": 11607000.0,
+          "range": [
+            11598000.0,
+            11610000.0
+          ]
+        },
+        "baseline-mlx-cached=False-wall_ns": {
+          "median": 1705750.0,
+          "range": [
+            1691687.5,
+            1708354.5
+          ]
+        },
+        "candidate-mlx-cached=False-wall_ns": {
+          "median": 1708583.25,
+          "range": [
+            1691687.5,
+            1717542.0
+          ]
+        },
+        "baseline-mlx-cached=False-process_cpu_ns": {
+          "median": 796000.0,
+          "range": [
+            792500.0,
+            799000.0
+          ]
+        },
+        "candidate-mlx-cached=False-process_cpu_ns": {
+          "median": 790500.0,
+          "range": [
+            784000.0,
+            795000.0
+          ]
+        },
+        "baseline-mlx-cached=True-wall_ns": {
+          "median": 1681718.5,
+          "range": [
+            1678354.5,
+            1687396.0
+          ]
+        },
+        "candidate-mlx-cached=True-wall_ns": {
+          "median": 1691406.25,
+          "range": [
+            1683938.0,
+            1697228.5
+          ]
+        },
+        "baseline-mlx-cached=True-process_cpu_ns": {
+          "median": 786000.0,
+          "range": [
+            784500.0,
+            787000.0
+          ]
+        },
+        "candidate-mlx-cached=True-process_cpu_ns": {
+          "median": 788000.0,
+          "range": [
+            780000.0,
+            794000.0
+          ]
+        }
+      },
+      "contrasts": {
+        "cached=False-wall_ns": {
+          "paired_baseline_minus_candidate": [
+            11562.5,
+            2209.0,
+            -25854.5,
+            -2771.0
+          ],
+          "median": -281.0,
+          "own_spread": [
+            16667.0,
+            25854.5
+          ],
+          "repeat_noise": 16250.0,
+          "verdict": "unresolved"
+        },
+        "cached=False-process_cpu_ns": {
+          "paired_baseline_minus_candidate": [
+            9000.0,
+            4000.0,
+            8000.0,
+            2500.0
+          ],
+          "median": 6000.0,
+          "own_spread": [
+            6500.0,
+            11000.0
+          ],
+          "repeat_noise": 4500.0,
+          "verdict": "unresolved"
+        },
+        "cached=True-wall_ns": {
+          "paired_baseline_minus_candidate": [
+            -4208.0,
+            -11292.0,
+            -5583.5,
+            -13708.0
+          ],
+          "median": -8437.75,
+          "own_spread": [
+            9041.5,
+            13290.5
+          ],
+          "repeat_noise": 20645.5,
+          "verdict": "unresolved"
+        },
+        "cached=True-process_cpu_ns": {
+          "paired_baseline_minus_candidate": [
+            0.0,
+            -9500.0,
+            -3500.0,
+            6500.0
+          ],
+          "median": -1750.0,
+          "own_spread": [
+            2500.0,
+            14000.0
+          ],
+          "repeat_noise": 4500.0,
+          "verdict": "unresolved"
+        }
+      }
+    },
+    "64": {
+      "gates": {
+        "cpu_spread": true,
+        "repeat": true,
+        "warmup": true,
+        "foreign": true,
+        "gpu_before": true,
+        "unchanged_8row_gpu_control": true,
+        "eight_row_control_gates": true
+      },
+      "cpu_spread_max": 0.001374624677490868,
+      "arms": {
+        "baseline-cpu-cached=False-wall_ns": {
+          "median": 91070677.0,
+          "range": [
+            91002312.0,
+            91127500.0
+          ]
+        },
+        "candidate-cpu-cached=False-wall_ns": {
+          "median": 91038218.75,
+          "range": [
+            91016646.0,
+            91071021.0
+          ]
+        },
+        "baseline-cpu-cached=False-process_cpu_ns": {
+          "median": 91071500.0,
+          "range": [
+            91003000.0,
+            91128000.0
+          ]
+        },
+        "candidate-cpu-cached=False-process_cpu_ns": {
+          "median": 91039250.0,
+          "range": [
+            91018000.0,
+            91071000.0
+          ]
+        },
+        "baseline-cpu-cached=True-wall_ns": {
+          "median": 91068406.25,
+          "range": [
+            91057854.0,
+            91074521.0
+          ]
+        },
+        "candidate-cpu-cached=True-wall_ns": {
+          "median": 91050229.25,
+          "range": [
+            91013166.5,
+            91076000.0
+          ]
+        },
+        "baseline-cpu-cached=True-process_cpu_ns": {
+          "median": 91068000.0,
+          "range": [
+            91057500.0,
+            91074500.0
+          ]
+        },
+        "candidate-cpu-cached=True-process_cpu_ns": {
+          "median": 91051000.0,
+          "range": [
+            91014000.0,
+            91076000.0
+          ]
+        },
+        "baseline-mlx-cached=False-wall_ns": {
+          "median": 2698572.5,
+          "range": [
+            2627708.5,
+            2703229.0
+          ]
+        },
+        "candidate-mlx-cached=False-wall_ns": {
+          "median": 1784479.0,
+          "range": [
+            1778458.0,
+            1787874.5
+          ]
+        },
+        "baseline-mlx-cached=False-process_cpu_ns": {
+          "median": 1196250.0,
+          "range": [
+            1189000.0,
+            1210500.0
+          ]
+        },
+        "candidate-mlx-cached=False-process_cpu_ns": {
+          "median": 846500.0,
+          "range": [
+            836000.0,
+            859000.0
+          ]
+        },
+        "baseline-mlx-cached=True-wall_ns": {
+          "median": 2690927.25,
+          "range": [
+            2618854.5,
+            2697667.0
+          ]
+        },
+        "candidate-mlx-cached=True-wall_ns": {
+          "median": 1759156.0,
+          "range": [
+            1749500.0,
+            1764437.5
+          ]
+        },
+        "baseline-mlx-cached=True-process_cpu_ns": {
+          "median": 1172500.0,
+          "range": [
+            1161000.0,
+            1246500.0
+          ]
+        },
+        "candidate-mlx-cached=True-process_cpu_ns": {
+          "median": 832500.0,
+          "range": [
+            826000.0,
+            840500.0
+          ]
+        }
+      },
+      "contrasts": {
+        "cached=False-wall_ns": {
+          "paired_baseline_minus_candidate": [
+            920396.0,
+            922208.5,
+            908604.0,
+            841583.5
+          ],
+          "median": 914500.0,
+          "own_spread": [
+            75520.5,
+            9416.5
+          ],
+          "repeat_noise": 17104.0,
+          "verdict": "attributable_for_fixture"
+        },
+        "cached=False-process_cpu_ns": {
+          "paired_baseline_minus_candidate": [
+            337500.0,
+            330000.0,
+            374000.0,
+            362500.0
+          ],
+          "median": 350000.0,
+          "own_spread": [
+            21500.0,
+            23000.0
+          ],
+          "repeat_noise": 18000.0,
+          "verdict": "attributable_for_fixture"
+        },
+        "cached=True-wall_ns": {
+          "paired_baseline_minus_candidate": [
+            948167.0,
+            863834.0,
+            922208.5,
+            931917.0
+          ],
+          "median": 927062.75,
+          "own_spread": [
+            78812.5,
+            14937.5
+          ],
+          "repeat_noise": 38541.0,
+          "verdict": "attributable_for_fixture"
+        },
+        "cached=True-process_cpu_ns": {
+          "paired_baseline_minus_candidate": [
+            324500.0,
+            406000.0,
+            343000.0,
+            347500.0
+          ],
+          "median": 345250.0,
+          "own_spread": [
+            85500.0,
+            14500.0
+          ],
+          "repeat_noise": 38000.0,
+          "verdict": "attributable_for_fixture"
+        }
+      }
+    }
+  },
+  "scope": "same-harness two-build synchronous fixture comparison; no model/residency/overlap/CUDA claim"
+}

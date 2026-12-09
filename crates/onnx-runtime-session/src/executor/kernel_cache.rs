@@ -403,9 +403,9 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
     let mut symbols = HashSet::new();
     let collect_shape = |symbols: &mut HashSet<SymbolId>, vid: ValueId| {
         if let Some(value) = graph.try_value(vid) {
-            for axis in 0..value.shape.len() {
-                if let Dim::Symbolic(sym) = value.shape[axis] {
-                    symbols.insert(sym);
+            for dim in &value.shape {
+                if let Dim::Symbolic(sym) = dim {
+                    symbols.insert(*sym);
                 }
             }
         }
@@ -843,11 +843,85 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
-/// Pure metadata preparation belongs to exactly one compiled kernel. No raw
-/// pointer, execution plan, workspace owner or admission proof enters this memo.
-/// Boxing the cold memo keeps entries without workspace metadata compact.
+// Identity metadata is valid only within this cache's fixed Session graph and
+// WeightStore lifetime, just like exact KernelKey hits. These addresses are not
+// owners, source certificates, or funding proofs. Resources retain their Arc.
+#[derive(PartialEq, Eq)]
+struct RebindConstant {
+    dtype: DataType,
+    shape: Vec<usize>,
+    address: usize,
+    bytes: usize,
+}
+struct GraphRebindContext {
+    graph: usize,
+    inputs: Vec<Option<ValueId>>,
+    input_dtypes: Vec<DataType>,
+    resolver_present: bool,
+    scope: onnx_runtime_ep_api::GraphKernelScope,
+    resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+    artifacts: ExecutorArtifactConfig,
+    provider: usize,
+    opset: u64,
+    constant_inputs: Vec<bool>,
+    constants: Vec<Option<RebindConstant>>,
+}
+impl GraphRebindContext {
+    fn new(
+        request: &onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        artifacts: ExecutorArtifactConfig,
+        provider: &dyn ExecutionProvider,
+        opset: u64,
+        input_dtypes: &[DataType],
+        constant_inputs: &[bool],
+        constants: &[Option<KernelConstantInput<'_>>],
+    ) -> Self {
+        Self {
+            graph: request.graph as *const Graph as usize,
+            inputs: request.inputs.to_vec(),
+            input_dtypes: input_dtypes.to_vec(),
+            resolver_present: request.initializer_resolver.is_some(),
+            scope: request.scope,
+            resources: request.execution_resources.cloned(),
+            artifacts,
+            provider: provider as *const dyn ExecutionProvider as *const () as usize,
+            opset,
+            constant_inputs: constant_inputs.to_vec(),
+            constants: constants
+                .iter()
+                .map(|value| {
+                    value.as_ref().map(|value| RebindConstant {
+                        dtype: value.dtype,
+                        shape: value.shape.to_vec(),
+                        address: value.bytes.as_ptr() as usize,
+                        bytes: value.bytes.len(),
+                    })
+                })
+                .collect(),
+        }
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.graph == other.graph
+            && self.inputs == other.inputs
+            && self.input_dtypes == other.input_dtypes
+            && self.resolver_present == other.resolver_present
+            && self.scope == other.scope
+            && self.artifacts == other.artifacts
+            && self.provider == other.provider
+            && self.opset == other.opset
+            && self.constant_inputs == other.constant_inputs
+            && self.constants == other.constants
+            && match (&self.resources, &other.resources) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+}
+
 pub(super) struct CachedKernel {
     kernel: Box<dyn Kernel>,
+    graph_rebind: Option<Box<GraphRebindContext>>,
     workspace: std::cell::RefCell<Option<Box<KernelWorkspaceMemo>>>,
 }
 
@@ -1041,6 +1115,9 @@ struct KernelWorkspaceInput {
     shape: Vec<usize>,
     present: bool,
 }
+/// Pure metadata preparation belongs to exactly one compiled kernel. No raw
+/// pointer, execution plan, workspace owner or admission proof enters this memo.
+/// Boxing the cold memo keeps entries without workspace metadata compact.
 struct KernelWorkspaceMemo {
     subscribers: WorkspaceKernelSubscribers,
     context: onnx_runtime_ep_api::WorkspaceContextKey,
@@ -1069,6 +1146,7 @@ impl CachedKernel {
     pub(super) fn new(kernel: Box<dyn Kernel>) -> Self {
         Self {
             kernel,
+            graph_rebind: None,
             workspace: std::cell::RefCell::new(None),
         }
     }
@@ -1470,8 +1548,9 @@ impl KernelCache {
             && self.entries.contains_key(binding)
     }
 
-    /// Return the cached kernel for `(node, resolved_input_shapes, shape_facts)`, verifying
-    /// EP support and compiling+inserting it on a miss. Also returns the
+    /// Return the cached kernel for `(node, resolved_input_shapes, shape_facts)`.
+    /// A miss may move a context-equivalent, explicitly rebindable instance;
+    /// otherwise it verifies EP support and compiles a new kernel. Also returns the
     /// [`KernelKey`] so the caller can store it as a pre-binding for future
     /// zero-alloc lookups.
     // Each argument is an independent part of the kernel-cache key or the EP
@@ -1510,132 +1589,197 @@ impl KernelCache {
                 )
             })?;
             let next_readiness = artifact_readiness.checked_next_epoch()?;
-            let shared_constant_state = self
-                .constant_states
-                .get(&node_id)
-                .and_then(|owners| owners.kernel.as_ref())
-                .filter(|state| state.constant_inputs == constant_inputs)
-                .map(|state| Arc::clone(&state.state));
-            // Verify the EP claims this op at these concrete shapes/layouts
-            // before compiling — same gate the static path used at build.
-            let shape_dims: Vec<Shape> = input_shapes
-                .iter()
-                .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
-                .collect();
-            let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
-            if graph_request.is_none()
-                && let KernelMatch::Unsupported { reason } =
-                    ep.supports_op(node, opset, &shape_dims, input_dtypes, &layouts)
-            {
-                return Err(SessionError::unsupported_op(
-                    node,
-                    node_id,
+            let graph_context = graph_request.as_ref().map(|request| {
+                GraphRebindContext::new(
+                    request,
+                    artifact_config,
+                    ep,
                     opset,
-                    ep.name(),
-                    reason,
-                ));
-            }
-            let compiled = match graph_request {
-                Some(request) => ep.get_graph_kernel(request, input_shapes, opset),
-                None => ep.get_kernel_for_executor(
-                    artifact_config.provider(),
-                    artifact_config.executor(),
-                    artifact_config.generation(),
-                    node,
-                    input_shapes,
-                    opset,
-                ),
-            };
-            let mut kernel = match compiled {
-                Ok(kernel) => kernel,
-                Err(source @ EpError::NoEpForOp { .. }) if ep.device_type() == DeviceType::Cuda => {
-                    // This is reached only after admission, so a missing CUDA
-                    // handler is a creation failure, not a capability decline.
-                    return Err(SessionError::CudaKernelCreationFailed {
-                        node: build::format_node_identity("graph", node_id, node),
-                        op_type: node.op_type.clone(),
-                        opset: opset.into(),
-                        source,
-                    });
+                    input_dtypes,
+                    constant_inputs,
+                    constant_values,
+                )
+            });
+            let rebind = graph_context.as_ref().and_then(|context| {
+                self.entries
+                    .iter()
+                    .filter(|(old, cached)| {
+                        old.node == key.node
+                            && old.shape_facts == key.shape_facts
+                            && cached
+                                .graph_rebind
+                                .as_ref()
+                                .is_some_and(|previous| previous.matches(context))
+                            && cached
+                                .kernel
+                                .check_input_shape_rebind(&old.shapes, input_shapes)
+                                .is_ok()
+                    })
+                    .max_by_key(|(old, _)| {
+                        self.last_used
+                            .get(*old)
+                            .map_or(0, |used| used.load(Ordering::Relaxed))
+                    })
+                    .map(|(old, _)| old.clone())
+            });
+            if let Some(previous) = rebind {
+                // Retire captures before changing any cache or readiness state.
+                // A reset failure preserves the old binding and workspace memo.
+                for token in graph_tokens.into_iter().flatten() {
+                    ep.reset_owned_device_graph(token)?;
                 }
-                Err(EpError::NoEpForOp {
-                    domain,
-                    op_type,
-                    opset,
-                }) => {
-                    // Opset-aware claims should make this unreachable. Preserve
-                    // the actionable diagnostic if an EP's claim drifts.
+                let mut cached = self
+                    .entries
+                    .remove(&previous)
+                    .expect("selected live rebind candidate");
+                // Dropping subscribers revokes every old workspace collection.
+                // The same kernel and its immutable/state owners remain intact.
+                *cached.workspace.get_mut() = None;
+                self.last_used.remove(&previous);
+                self.entries.insert(key.clone(), cached);
+                self.last_used
+                    .insert(key.clone(), AtomicU64::new(self.tick()));
+                self.misses = next_misses;
+                artifact_readiness.advance_to(next_readiness);
+            } else {
+                let shared_constant_state = self
+                    .constant_states
+                    .get(&node_id)
+                    .and_then(|owners| owners.kernel.as_ref())
+                    .filter(|state| state.constant_inputs == constant_inputs)
+                    .map(|state| Arc::clone(&state.state));
+                // Verify the EP claims this op at these concrete shapes/layouts
+                // before compiling — same gate the static path used at build.
+                let shape_dims: Vec<Shape> = input_shapes
+                    .iter()
+                    .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
+                    .collect();
+                let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
+                if graph_request.is_none()
+                    && let KernelMatch::Unsupported { reason } =
+                        ep.supports_op(node, opset, &shape_dims, input_dtypes, &layouts)
+                {
                     return Err(SessionError::unsupported_op(
                         node,
                         node_id,
                         opset,
                         ep.name(),
-                        format!(
-                            "no handler for {domain}::{op_type} at opset {opset} — add a claim+handler"
-                        ),
+                        reason,
                     ));
                 }
-                Err(error) => return Err(error.into()),
-            };
-            kernel.configure_shape_facts(shape_facts);
-            let mut binding_error = None;
-            kernel.bind_node_run_state(&mut |initial| match self
-                .node_run_states
-                .bind(node_id, Arc::clone(&initial))
-            {
-                Ok(state) => state,
-                Err(error) => {
-                    binding_error = Some(error);
-                    initial
+                let compiled = match graph_request {
+                    Some(request) => ep.get_graph_kernel(request, input_shapes, opset),
+                    None => ep.get_kernel_for_executor(
+                        artifact_config.provider(),
+                        artifact_config.executor(),
+                        artifact_config.generation(),
+                        node,
+                        input_shapes,
+                        opset,
+                    ),
+                };
+                let mut kernel = match compiled {
+                    Ok(kernel) => kernel,
+                    Err(source @ EpError::NoEpForOp { .. })
+                        if ep.device_type() == DeviceType::Cuda =>
+                    {
+                        // This is reached only after admission, so a missing CUDA
+                        // handler is a creation failure, not a capability decline.
+                        return Err(SessionError::CudaKernelCreationFailed {
+                            node: build::format_node_identity("graph", node_id, node),
+                            op_type: node.op_type.clone(),
+                            opset: opset.into(),
+                            source,
+                        });
+                    }
+                    Err(EpError::NoEpForOp {
+                        domain,
+                        op_type,
+                        opset,
+                    }) => {
+                        // Opset-aware claims should make this unreachable. Preserve
+                        // the actionable diagnostic if an EP's claim drifts.
+                        return Err(SessionError::unsupported_op(
+                            node,
+                            node_id,
+                            opset,
+                            ep.name(),
+                            format!(
+                                "no handler for {domain}::{op_type} at opset {opset} — add a claim+handler"
+                            ),
+                        ));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                kernel.configure_shape_facts(shape_facts);
+                let mut binding_error = None;
+                kernel.bind_node_run_state(&mut |initial| match self
+                    .node_run_states
+                    .bind(node_id, Arc::clone(&initial))
+                {
+                    Ok(state) => state,
+                    Err(error) => {
+                        binding_error = Some(error);
+                        initial
+                    }
+                })?;
+                if let Some(error) = binding_error {
+                    return Err(error.into());
                 }
-            })?;
-            if let Some(error) = binding_error {
-                return Err(error.into());
-            }
-            kernel.set_constant_inputs(constant_inputs);
-            let mut adopted = if let Some(state) = shared_constant_state {
-                kernel.adopt_shareable_constant_state(state)?
-            } else {
-                false
-            };
-            if !adopted
-                && let Some(prepared) = self
-                    .constant_states
-                    .get(&node_id)
-                    .and_then(|owners| owners.load_time.as_ref())
-                && prepared.constant_inputs == constant_inputs
-            {
-                adopted = kernel.adopt_shareable_constant_state(Arc::clone(&prepared.state))?;
-            }
-            if !adopted {
-                kernel.prepare_constant_inputs(constant_values, ep)?;
-            }
-            if !adopted && let Some(request_id) = self.block_quantized_moe_traffic_request {
-                kernel.arm_block_quantized_moe_traffic(request_id)?;
-            }
-            let shared = kernel
-                .shareable_constant_state()
-                .map(|state| ConstantState {
-                    constant_inputs: constant_inputs.to_vec(),
-                    state,
-                });
-            if shared.is_some() && !self.constant_states.contains_key(&node_id) {
-                self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
-            }
-            self.entries.insert(key.clone(), CachedKernel::new(kernel));
-            self.last_used
-                .insert(key.clone(), AtomicU64::new(self.tick()));
-            self.misses = next_misses;
-            // Kernel creation is the single publication chokepoint for
-            // executor-scoped provider artifacts. Invalidate permission here,
-            // not in selected callers, so build preflight, binding preparation,
-            // and runtime dispatch cannot disagree about readiness.
-            artifact_readiness.advance_to(next_readiness);
-            self.evict_surplus_variants(key.node, ep, graph_tokens)?;
-            if let Some(shared) = shared {
-                // Publishing this owner never replaces an unrecognized
-                // load-time provider owner. Both die before source buffers.
-                self.constant_states.entry(node_id).or_default().kernel = Some(shared);
+                kernel.set_constant_inputs(constant_inputs);
+                let mut adopted = if let Some(state) = shared_constant_state {
+                    kernel.adopt_shareable_constant_state(state)?
+                } else {
+                    false
+                };
+                if !adopted
+                    && let Some(prepared) = self
+                        .constant_states
+                        .get(&node_id)
+                        .and_then(|owners| owners.load_time.as_ref())
+                    && prepared.constant_inputs == constant_inputs
+                {
+                    adopted = kernel.adopt_shareable_constant_state(Arc::clone(&prepared.state))?;
+                }
+                if !adopted {
+                    kernel.prepare_constant_inputs(constant_values, ep)?;
+                }
+                if !adopted && let Some(request_id) = self.block_quantized_moe_traffic_request {
+                    kernel.arm_block_quantized_moe_traffic(request_id)?;
+                }
+                let shared = kernel
+                    .shareable_constant_state()
+                    .map(|state| ConstantState {
+                        constant_inputs: constant_inputs.to_vec(),
+                        state,
+                    });
+                if shared.is_some() && !self.constant_states.contains_key(&node_id) {
+                    self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
+                }
+                let graph_rebind = graph_context
+                    .filter(|_| {
+                        kernel
+                            .check_input_shape_rebind(input_shapes, input_shapes)
+                            .is_ok()
+                    })
+                    .map(Box::new);
+                let mut cached = CachedKernel::new(kernel);
+                cached.graph_rebind = graph_rebind;
+                self.entries.insert(key.clone(), cached);
+                self.last_used
+                    .insert(key.clone(), AtomicU64::new(self.tick()));
+                self.misses = next_misses;
+                // Kernel creation is the single publication chokepoint for
+                // executor-scoped provider artifacts. Invalidate permission here,
+                // not in selected callers, so build preflight, binding preparation,
+                // and runtime dispatch cannot disagree about readiness.
+                artifact_readiness.advance_to(next_readiness);
+                self.evict_surplus_variants(key.node, ep, graph_tokens)?;
+                if let Some(shared) = shared {
+                    // Publishing this owner never replaces an unrecognized
+                    // load-time provider owner. Both die before source buffers.
+                    self.constant_states.entry(node_id).or_default().kernel = Some(shared);
+                }
             }
         }
         self.touch(&key);
