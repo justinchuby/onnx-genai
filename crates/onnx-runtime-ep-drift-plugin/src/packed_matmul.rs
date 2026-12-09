@@ -20,6 +20,8 @@ use super::{
 };
 
 const WEIGHT_TILE_BYTES: usize = 32 << 20;
+// Bound retained copies for one tiled projection, including the final tile.
+const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
 const BLOCKS_PER_PARTIAL: usize = 8;
 const MAX_PARTIALS: usize = 32;
@@ -125,7 +127,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     Ok(Box::new(PackedMatMul {
         matrix: Matrix::from_node(node)?,
         backend,
-        compiled: Mutex::new([None, None]),
+        compiled: Mutex::new(CompiledTiles::default()),
         immutable_weights: false,
     }))
 }
@@ -133,8 +135,14 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 struct PackedMatMul {
     matrix: Matrix,
     backend: Arc<Backend>,
-    compiled: Mutex<[Option<CompiledTile>; 2]>,
+    compiled: Mutex<CompiledTiles>,
     immutable_weights: bool,
+}
+
+#[derive(Default)]
+struct CompiledTiles {
+    transient: [Option<CompiledTile>; 2],
+    decode: Vec<Option<CompiledTile>>,
 }
 
 struct CompiledTile {
@@ -241,6 +249,16 @@ impl Kernel for PackedMatMul {
             .compiled
             .lock()
             .map_err(|_| invalid("shader cache poisoned; recreate the session"))?;
+        let mapping = packed.mapped_source();
+        let tile_count = n.div_ceil(column_tile);
+        let fill = self.immutable_weights && mapping.is_none() && self.backend.run_filled.is_some();
+        // A single-row graph can preserve each immutable column tile while
+        // prefill continues to reuse its two transient graph slots.
+        let keep_decode_tiles =
+            fill && rows == 1 && (2..=MAX_RESIDENT_DECODE_TILES).contains(&tile_count);
+        if keep_decode_tiles {
+            compiled.decode.resize_with(tile_count, || None);
+        }
         // SAFETY: the checked dense Host tensor includes the complete packed bank.
         let bank =
             unsafe { std::slice::from_raw_parts(packed.data_ptr::<u8>(), packed.byte_size()) };
@@ -254,11 +272,15 @@ impl Kernel for PackedMatMul {
                 )
             };
             let activation = WordInput::new(activation);
-            for start_col in (0..n).step_by(column_tile) {
+            for (column_index, start_col) in (0..n).step_by(column_tile).enumerate() {
                 let columns = column_tile.min(n - start_col);
                 let weights = &bank[start_col * row_bytes..(start_col + columns) * row_bytes];
                 let key = [row_count, columns];
-                let slot = &mut compiled[usize::from(columns != column_tile)];
+                let slot = if keep_decode_tiles {
+                    &mut compiled.decode[column_index]
+                } else {
+                    &mut compiled.transient[usize::from(columns != column_tile)]
+                };
                 if slot.as_ref().is_none_or(|tile| tile.dimensions != key) {
                     let activation = [1, 1, row_count as i32, k as i32];
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
@@ -306,12 +328,9 @@ impl Kernel for PackedMatMul {
                 let mut run = |destination: *mut u32| {
                     let mut error = [0; 1024];
                     let outputs = [destination.cast()];
-                    let mapping = packed.mapped_source();
-                    // Use the graph's existing owned weight buffer for a single
-                    // immutable bank. Each cached graph has its own stable port.
-                    if self.immutable_weights
-                        && columns == n
-                        && mapping.is_none()
+                    // Each resident tile owns its graph and stable weight port.
+                    if fill
+                        && (columns == n || keep_decode_tiles)
                         && let Some(run_filled) = graph.backend.run_filled
                     {
                         let mut fill = FillWeights {
