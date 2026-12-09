@@ -724,10 +724,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_softmax(
     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_log_cum_sum_exp(int32_t count, int32_t length, int32_t inner,
-                                  int32_t storage, char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_stable_unary(int32_t count, uint32_t op, int32_t storage,
                                char *error, size_t error_size);
 
