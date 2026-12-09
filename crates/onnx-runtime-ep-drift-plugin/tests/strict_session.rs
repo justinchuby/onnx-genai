@@ -419,6 +419,108 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a built Drift Metal plugin and backend"]
+fn packed_q8_projection() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
+    );
+    // SAFETY: the loaded plugin exports a no-argument counter.
+    let diagnostics = unsafe { libloading::Library::new(&path)? };
+    let runs = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_matmul_runs")?
+    };
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            path,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            cpu.clone(),
+            Default::default(),
+        )?
+        .without_cpu_fallback(),
+    );
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let (k, n) = (96, 5);
+    let mut bytes = Vec::new();
+    for block in 0..n * k / 32 {
+        bytes.extend_from_slice(
+            &half::f16::from_f32((block + 1) as f32 / 128.0)
+                .to_bits()
+                .to_le_bytes(),
+        );
+        bytes.extend((0..32).map(|position| (block * 13 + position * 7) as u8));
+    }
+    let input = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(k)]);
+    let weights = graph.create_named_value("weights", DataType::Uint8, static_shape([bytes.len()]));
+    let decoded = graph.create_value(DataType::Float32, static_shape([n, k]));
+    let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
+    let output = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(n)]);
+    graph.add_input(input);
+    graph.add_input(weights);
+    graph.add_output(output);
+    let mut decode = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(weights)],
+        vec![decoded],
+    );
+    decode
+        .attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    decode
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+    graph.insert_node(decode);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Transpose",
+        vec![Some(decoded)],
+        vec![rhs],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(input), Some(rhs)],
+        vec![output],
+    ));
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), Arc::new(Default::default()))
+        .execution_provider(cpu)
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let weights = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
+    for rows in [1, 19, 2] {
+        let values = (0..rows * k)
+            .map(|index| (index % 23) as f32 / 16.0 - 0.5)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&[rows, k], &values)?;
+        let bindings = [("x", &x), ("weights", &weights)];
+        let expected = reference.run(&bindings)?[0].to_vec_f32();
+        let before = unsafe { runs() };
+        let actual = session.run(&bindings)?[0].to_vec_f32();
+        anyhow::ensure!(
+            unsafe { runs() } == before + 1,
+            "packed rewrite did not execute"
+        );
+        assert_eq!(actual.len(), rows * n);
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            anyhow::ensure!(
+                (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
+                "Q8_0 rows={rows} output[{index}], expected {expected}, got {actual}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_grouped_matmul(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {

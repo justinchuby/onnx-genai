@@ -1,3 +1,4 @@
+use crate::packed_shader::{read_byte, read_half};
 use onnx_runtime_ir::dequantize_packed::Format;
 
 // GGML stores sub-block affine parameters separately from the interleaved codes.
@@ -5,30 +6,6 @@ use onnx_runtime_ir::dequantize_packed::Format;
 // Compute scale * dot(x,q) - minimum * sum(x) within each sub-block.
 pub(super) fn projection(format: Format, n: usize, k: usize, expert_bytes: usize) -> String {
     let (_, block_bytes) = format.block();
-    let read_byte = |offset: &str| {
-        format!(
-            "((ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, ({offset}) / 16)[(({offset}) / 4) % 4]) >> ucl::Convert<uint>(8 * (({offset}) % 4))) & 255u)"
-        )
-    };
-    let read_half = |name: &str, offset: usize| {
-        let lo = read_byte(&format!("base + {offset}"));
-        let hi = read_byte(&format!("base + {}", offset + 1));
-        format!(
-            r#"
-      uint {name}_bits = {lo} | ({hi} << 8u);
-      uint {name}_exp = ({name}_bits >> 10u) & 31u;
-      uint {name}_frac = {name}_bits & 1023u;
-      uint {name}_sign = ({name}_bits & 32768u) << 16u;
-      float {name} = ucl::Reinterpret<uint, float>(
-          {name}_sign | ((({name}_exp == 31u ? 255u : {name}_exp + 112u)) << 23u)
-          | ({name}_frac << 13u));
-      if ({name}_exp == 0u) {{
-        {name} = ucl::Convert<float>({name}_frac) * 0.000000059604644775390625f;
-        if ({name}_sign != 0u) {name} = -{name};
-      }}
-"#
-        )
-    };
     let (subgroup, header, scales, codes) = match format {
         Format::Q2K => (
             16,

@@ -409,6 +409,40 @@ impl<'a> Builder<'a> {
     }
 }
 
+pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void>> {
+    let [batch, right_batch, rows, inner, columns] = dims;
+    let mut builder = Builder::new(api)?;
+    // SAFETY: these are runtime inputs without borrowed constant storage.
+    let (left, right) = unsafe {
+        (
+            builder.input([1, batch, rows, inner], None)?,
+            builder.input([1, right_batch, inner, columns], None)?,
+        )
+    };
+    let output = [1, batch, rows, columns];
+    let result = builder.value("batched MatMul", output, |handle, error, capacity| {
+        // SAFETY: both tensors belong to the live builder.
+        unsafe { (api.batched_matmul)(handle, left.id, right.id, error, capacity) }
+    })?;
+    builder.finish(&[result])
+}
+
+pub(crate) fn packed_matrix(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    // SAFETY: this binds a runtime input without reading data.
+    let activation = unsafe { builder.input(activation, None)? };
+    let weights = builder.word_input(weights)?;
+    let output =
+        builder.named_shader([(c"x", activation), (c"weights", weights)], output, shader)?;
+    builder.finish(&[output])
+}
+
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.
 pub(crate) fn packed_projection(
     api: &Api,
