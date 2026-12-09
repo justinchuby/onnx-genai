@@ -223,17 +223,6 @@ nxrt_drift_compile_layout(uint32_t op, const int32_t input[4],
                          const int32_t permutation[4], char *error,
                          size_t error_size);
 
-// Geometry is table rows, subrows per index, index count, logical width,
-// scale groups, block size, bit width, words per row, and optional zero words.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_resident_gather_block_quantized(
-    const int32_t geometry[9], const int32_t *immutable_data,
-    const float *immutable_scales, const int32_t *immutable_zeros,
-    char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_dequantize_packed(const int32_t *geometry, char *error, size_t error_size);
-
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_grouped_matmul(const int32_t geometry[8], char *error, size_t error_size);
 

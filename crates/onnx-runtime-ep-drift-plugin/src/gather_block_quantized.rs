@@ -1,24 +1,17 @@
 use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
+    ffi::c_void,
     sync::{Arc, Mutex},
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{Backend, DeviceGraph, checked_dims, diagnostic, matmul_nbits::packed_words};
+use super::{
+    Backend, DeviceGraph, checked_dims, diagnostic, matmul_nbits::packed_words,
+    region::builder::Builder,
+};
 
 const OP: &str = "GatherBlockQuantized";
-
-pub(super) type Compile = unsafe extern "C" fn(
-    *const i32,
-    *const i32,
-    *const f32,
-    *const i32,
-    *mut c_char,
-    usize,
-) -> *mut c_void;
 
 pub(super) struct Gather {
     dimensions: [i32; 9],
@@ -255,31 +248,23 @@ impl Kernel for GatherKernel {
         let graph = if let Some(graph) = compiled.as_ref() {
             graph
         } else {
-            let initializer = |constant, data| if constant { data } else { std::ptr::null() };
-            let data = packed
-                .as_ref()
-                .map_or(std::ptr::null(), |data| data.as_ptr());
-            let scale = scales.map_or(std::ptr::null(), |data| data.as_ptr());
-            let zero = zeros
-                .as_ref()
-                .map_or(std::ptr::null(), |data| data.as_ptr());
-            // SAFETY: the descriptor and each selected buffer match the native ports.
-            // The native compiler copies the immutable data before returning.
-            let handle = unsafe {
-                (self.backend.compile_resident_gather_block_quantized)(
-                    self.spec.dimensions.as_ptr(),
-                    initializer(constant_data, data),
-                    if constant_scales {
-                        scale
-                    } else {
-                        std::ptr::null()
-                    },
-                    initializer(constant_zeros, zero),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            let handle = NonNull::new(handle).ok_or_else(|| diagnostic(OP, &error))?;
+            let handle = self.compile_graph(
+                if constant_data {
+                    Some(packed.as_deref().ok_or_else(invalid)?)
+                } else {
+                    None
+                },
+                if constant_scales {
+                    Some(scales.ok_or_else(invalid)?)
+                } else {
+                    None
+                },
+                if constant_zeros && self.spec.zeros {
+                    Some(zeros.as_deref().ok_or_else(invalid)?)
+                } else {
+                    None
+                },
+            )?;
             super::region::record_resident_initializers(
                 self.constants.iter().filter(|&&value| value).count(),
             );
@@ -335,3 +320,104 @@ fn pack_rows(view: &TensorView) -> Option<Vec<i32>> {
             .collect(),
     )
 }
+
+impl GatherKernel {
+    fn compile_graph(
+        &self,
+        packed: Option<&[i32]>,
+        scales: Option<&[f32]>,
+        zeros: Option<&[i32]>,
+    ) -> Result<std::ptr::NonNull<c_void>> {
+        let [
+            rows,
+            inner,
+            count,
+            width,
+            groups,
+            block,
+            bits,
+            words,
+            zero_words,
+        ] = self.spec.dimensions;
+        let table_rows = rows * inner;
+        let mut builder = Builder::new(&self.backend.builder_api)?;
+        let data_shape = [1, table_rows, 1, words];
+        let words = match packed {
+            Some(data) => builder.word_constant(data_shape, data)?,
+            None => builder.word_input(data_shape)?,
+        };
+        let indices = builder.word_input([1, 1, 1, count])?;
+        let scale_shape = [1, table_rows, 1, groups];
+        let scales = match scales {
+            Some(data) => builder.float_constant(scale_shape, data)?,
+            None => builder.float_input(scale_shape)?,
+        };
+        let mut inputs = vec![
+            (c"words", words),
+            (c"indices", indices),
+            (c"scales", scales),
+        ];
+        let zero_source = if zero_words != 0 {
+            let shape = [1, table_rows, 1, zero_words];
+            let zeros = match zeros {
+                Some(data) => builder.word_constant(shape, data)?,
+                None => builder.word_input(shape)?,
+            };
+            inputs.push((c"zeros", zeros));
+            EXPLICIT_ZERO
+        } else {
+            "    int zero = args.zero_point;\n"
+        };
+        let source = [
+            ("args.inner", inner),
+            ("args.block", block),
+            ("args.bits", bits),
+            ("args.per_word", 32 / bits),
+            ("args.mask", (1 << bits) - 1),
+            ("args.zero_point", 1 << (bits - 1)),
+        ]
+        .into_iter()
+        .fold(
+            [START, zero_source, END].concat(),
+            |text, (token, value)| text.replace(token, &value.to_string()),
+        );
+        let result = builder.named_shader(&inputs, [1, count * inner, 1, width], &source)?;
+        builder.finish(&[result])
+    }
+}
+
+const START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<1>();
+  int slice_id = ucl::GetGlobalId<2>();
+  if (row >= args.output.Height() || slice_id >= args.output.Slices()) return;
+  int index = row / args.inner;
+  int4 indices = args.indices.Read(0, 0, index / 4, 0);
+  int source_row = indices[index % 4] * args.inner + row % args.inner;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int column = slice_id * 4 + lane;
+    if (column >= args.output.Channels()) continue;
+    int word = column / args.per_word;
+    int4 packed_codes = args.words.Read(0, source_row, word / 4, 0);
+    uint codes = ucl::Reinterpret<int, uint>(packed_codes[word % 4]);
+    int shift = (column % args.per_word) * args.bits;
+    int quant = ucl::Convert<int>((codes >> ucl::Convert<uint>(shift)) & ucl::Convert<uint>(args.mask));
+    int group_id = column / args.block;
+    float4 scales = args.scales.Read(0, source_row, group_id / 4, 0);
+"#;
+
+const EXPLICIT_ZERO: &str = r#"
+    int zero_word = group_id / args.per_word;
+    int4 packed_zero = args.zeros.Read(0, source_row, zero_word / 4, 0);
+    uint zeros = ucl::Reinterpret<int, uint>(packed_zero[zero_word % 4]);
+    int zero_shift = (group_id % args.per_word) * args.bits;
+    int zero = ucl::Convert<int>((zeros >> ucl::Convert<uint>(zero_shift)) & ucl::Convert<uint>(args.mask));
+"#;
+
+const END: &str = r#"
+    result[lane] = ucl::Convert<float>(quant - zero) * scales[group_id % 4];
+  }
+  args.output.Write(result, 0, row, slice_id, 0);
+}
+"#;
