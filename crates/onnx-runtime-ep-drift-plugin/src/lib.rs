@@ -19,6 +19,7 @@ mod array_feature_extractor;
 mod attention;
 mod attention_vjp;
 mod axis_math;
+mod binary_shader;
 mod bit_cast;
 mod bitwise;
 mod block_fp4_matmul;
@@ -45,7 +46,7 @@ mod label_encoder;
 mod layer_normalization;
 mod linear_attention;
 mod loss;
-mod lowering_add;
+mod lowering_binary;
 mod matmul_integer;
 mod matmul_nbits;
 mod matrix_ops;
@@ -115,8 +116,15 @@ type CompileTrilu =
     unsafe extern "C" fn(i32, i32, i32, u32, u32, *mut c_char, usize) -> *mut c_void;
 type CompileMatMul =
     unsafe extern "C" fn(i32, i32, i32, i32, i32, *mut c_char, usize) -> *mut c_void;
-type CompileBroadcast =
-    unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
+type CompileBroadcast = unsafe extern "C" fn(
+    u32,
+    *const i32,
+    *const i32,
+    *const i32,
+    lowering_binary::LowerRegionBinary,
+    *mut c_char,
+    usize,
+) -> *mut c_void;
 type CompileLayout =
     unsafe extern "C" fn(u32, *const i32, *const i32, *mut c_char, usize) -> *mut c_void;
 type CompileSelect =
@@ -144,7 +152,7 @@ type CompileRegion = unsafe extern "C" fn(
     usize,
     *const u32,
     usize,
-    lowering_add::LowerRegionAdd,
+    lowering_binary::LowerRegionBinary,
     *mut c_char,
     usize,
 ) -> *mut c_void;
@@ -274,7 +282,7 @@ impl Backend {
             Ok(Self {
                 name,
                 compile_region: *library
-                    .get(b"nxrt_drift_compile_typed_region_v2")
+                    .get(b"nxrt_drift_compile_typed_region_v5")
                     .map_err(symbol_error)?,
                 compile: *library.get(b"nxrt_drift_compile").map_err(symbol_error)?,
                 compile_attention: *library
@@ -540,10 +548,23 @@ impl Backend {
     }
 }
 
+fn native_detail(error: &[c_char]) -> std::borrow::Cow<'_, str> {
+    // SAFETY: c_char and u8 are one-byte types with identical valid bit patterns.
+    // Keep the byte view bounded by the supplied buffer, even without a terminator.
+    let bytes = unsafe { std::slice::from_raw_parts(error.as_ptr().cast(), error.len()) };
+    let length = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    if length == 0 {
+        "backend supplied no diagnostic".into()
+    } else {
+        String::from_utf8_lossy(&bytes[..length])
+    }
+}
+
 fn diagnostic(action: &str, error: &[c_char]) -> EpError {
-    // SAFETY: the buffer is initially zeroed and the backend writes with snprintf.
-    let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-    EpError::KernelFailed(format!("ML Drift {action}: {detail}"))
+    EpError::KernelFailed(format!("ML Drift {action}: {}", native_detail(error)))
 }
 
 #[derive(Clone, Copy)]
@@ -1095,27 +1116,41 @@ fn layout_shape(
 struct BroadcastShape {
     left: [i32; 4],
     right: [i32; 4],
+    output_bhwc: [i32; 4],
     output: Vec<usize>,
 }
 
 fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
     let [lhs, rhs] = shapes else { return None };
+    if lhs == rhs {
+        // Preserve the original flat layout for equal-shaped binaries, including
+        // ONNX ranks beyond the four-dimensional Drift broadcast geometry.
+        let dimensions = checked_dims(lhs)?;
+        let flat = [1, 1, 1, dimensions.into_iter().product()];
+        return Some(BroadcastShape {
+            left: flat,
+            right: flat,
+            output_bhwc: flat,
+            output: lhs.clone(),
+        });
+    }
     let rank = lhs.len().max(rhs.len());
     if rank > 4 {
         return None;
     }
     let left = bhwc(lhs)?;
     let right = bhwc(rhs)?;
-    let output = left
+    let output_bhwc = lowering_binary::broadcast_output(left, right).ok()?;
+    let output = output_bhwc
         .into_iter()
-        .zip(right)
         .skip(4 - rank)
-        .map(|(a, b)| (a == b || a == 1 || b == 1).then_some(a.max(b) as usize))
-        .collect::<Option<Vec<_>>>()?;
+        .map(|dim| dim as usize)
+        .collect::<Vec<_>>();
     checked_dims(&output)?;
     Some(BroadcastShape {
         left,
         right,
+        output_bhwc,
         output,
     })
 }
@@ -2193,11 +2228,10 @@ impl ExecutionProvider for DriftProvider {
                 Some(Lowering::Layout(op)) => {
                     float_inputs && layout_shape(op, node, opset, shapes).is_some()
                 }
-                Some(Lowering::Elementwise { inputs, .. }) => {
-                    float_inputs
-                        && (drift_shape(shapes).is_some()
-                            || (inputs == 2 && broadcast_shape(shapes).is_some()))
+                Some(Lowering::Elementwise { inputs: 2, .. }) => {
+                    float_inputs && broadcast_shape(shapes).is_some()
                 }
+                Some(Lowering::Elementwise { .. }) => float_inputs && drift_shape(shapes).is_some(),
                 None => false,
             }
         });
@@ -2786,7 +2820,7 @@ impl ExecutionProvider for DriftProvider {
                 backend: Arc::clone(&self.backend),
             }));
         };
-        if inputs == 2 && shapes.len() == 2 && shapes[0] != shapes[1] {
+        if inputs == 2 {
             let shape = broadcast_shape(shapes).ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "ML Drift cannot broadcast {} inputs {shapes:?}",
@@ -2794,12 +2828,15 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             let mut error = [0; 1024];
-            // SAFETY: the backend borrows two positive four-element shapes.
+            // SAFETY: the v5 backend borrows the three shapes and calls the
+            // Rust lowering synchronously during compilation.
             let handle = unsafe {
                 (self.backend.compile_broadcast)(
                     code,
                     shape.left.as_ptr(),
                     shape.right.as_ptr(),
+                    shape.output_bhwc.as_ptr(),
+                    lowering_binary::lower_region_binary,
                     error.as_mut_ptr(),
                     error.len(),
                 )

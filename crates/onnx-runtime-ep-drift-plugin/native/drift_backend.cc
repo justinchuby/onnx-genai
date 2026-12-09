@@ -466,9 +466,9 @@ ml_drift::TensorHandle NanMask(ml_drift::GpuModelBuilder &builder,
   return builder.Elementwise(source, std::move(descriptor), "onnx_nan_mask");
 }
 
-enum class FloatBinaryAction { kMax, kMin, kApplyMask, kShiftedExp, kNormalizeUnlessZero,
+enum class FloatBinaryAction { kApplyMask, kShiftedExp, kNormalizeUnlessZero,
   kShiftedExpNonzero, kNormalizeNaNOnZero, kNormalizeToZero, kLogWithSmallTail,
-  kLeakyRelu, kElu, kCelu, kThresholdRelu, kNormalize, kPow
+  kNormalize, kPow
 };
 
 ml_drift::TensorHandle FloatBinary(ml_drift::GpuModelBuilder &builder,
@@ -618,29 +618,6 @@ MAIN_FUNCTION($0) {
     } else if (action == FloatBinaryAction::kNormalizeUnlessZero) {
       op->code_ += "  " + result_lane + " = " + b + " == 0.0f ? " + a +
                    " : " + a + " / " + b + ";\n";
-    } else if (action == FloatBinaryAction::kThresholdRelu) {
-      op->code_ += "  " + result_lane + " = " + a + " > " + b +
-                   " ? " + a + " : 0.0f;\n";
-    } else if (action == FloatBinaryAction::kLeakyRelu ||
-               action == FloatBinaryAction::kElu || action == FloatBinaryAction::kCelu) {
-      op->code_ += "  " + result_lane + " = " + a + ";\n";
-      op->code_ += "  if (" + a + " < 0.0f) {\n";
-      if (action == FloatBinaryAction::kLeakyRelu) {
-        op->code_ += "    " + result_lane + " = " + b + " * " + a + ";\n";
-      } else {
-        const std::string exponent = action == FloatBinaryAction::kCelu
-            ? a + " / " + b : a;
-        op->code_ += "    float exponent = " + exponent + ";\n";
-        op->code_ += "    float delta = exponent > -0.0001f ? "
-                     "exponent * (1.0f + 0.5f * exponent) : exp(exponent) - 1.0f;\n";
-        op->code_ += "    " + result_lane + " = " + b + " * delta;\n";
-      }
-      op->code_ += "  }\n";
-    } else {
-      const auto kernel = action == FloatBinaryAction::kMax ? "max(" : "min(";
-      op->code_ += "  if (" + magnitude(a) + " > 0x7f800000u) {\n    " + result_lane + " = " + a +
-                   ";\n  } else if (" + magnitude(b) + " > 0x7f800000u) {\n    " + result_lane + " = " + b +
-                   ";\n  } else {\n    " + result_lane + " = " + kernel + a + ", " + b + ");\n  }\n";
     }
   }
   op->code_ += "  args.output.Write(result, x, y, s, b);\n}\n";
@@ -1796,11 +1773,24 @@ struct NxrtDriftLoweringValue {
 };
 
 struct NxrtDriftLoweringBuilder {
-  ml_drift::GpuModelBuilder *builder;
-  std::optional<ml_drift::TensorHandle> tiled;
-  std::optional<ml_drift::TensorHandle> result;
+  ml_drift::GpuModelBuilder &builder;
+  NxrtDriftLoweringValue left;
+  NxrtDriftLoweringValue right;
+  std::optional<ml_drift::TensorHandle> tiled{};
+  std::optional<ml_drift::TensorHandle> result{};
   NxrtDriftLoweringValue tiled_view{nullptr};
   NxrtDriftLoweringValue result_view{nullptr};
+
+  bool is_operand(const NxrtDriftLoweringValue *value) const {
+    return value == &left || value == &right ||
+           (value == &tiled_view && tiled.has_value());
+  }
+
+  const NxrtDriftLoweringValue *save_result(ml_drift::TensorHandle value) {
+    result.emplace(std::move(value));
+    result_view.tensor = &*result;
+    return &result_view;
+  }
 };
 
 namespace {
@@ -1808,13 +1798,13 @@ const NxrtDriftLoweringValue *LoweringTile(
     NxrtDriftLoweringBuilder *context, const NxrtDriftLoweringValue *value,
     const int32_t shape[4], char *error, size_t error_size) {
   try {
-    if (!context || !context->builder || !value || !value->tensor || !shape ||
+    if (!context || !context->is_operand(value) || !shape ||
         context->tiled) {
       throw std::invalid_argument(
-          "ML Drift Add tile requires a live builder, value and unused temporary");
+          "ML Drift region tile requires a live builder, its operand and an unused temporary");
     }
     Channels(shape, 4);
-    context->tiled.emplace(context->builder->Tile(
+    context->tiled.emplace(context->builder.Tile(
         *value->tensor, ml_drift::BHWC(shape[0], shape[1], shape[2], shape[3])));
     context->tiled_view.tensor = &*context->tiled;
     return &context->tiled_view;
@@ -1822,40 +1812,112 @@ const NxrtDriftLoweringValue *LoweringTile(
     SetError(error, error_size, failure.what());
   } catch (...) {
     SetError(error, error_size,
-             "ML Drift Add tile raised an unknown native exception");
+             "ML Drift region tile raised an unknown native exception; rebuild the matching plugin and backend");
   }
   return nullptr;
 }
 
-const NxrtDriftLoweringValue *LoweringAdd(
-    NxrtDriftLoweringBuilder *context, const NxrtDriftLoweringValue *left,
+ml_drift::OperationType ElementwisePrimitive(uint32_t primitive) {
+  using ml_drift::OperationType;
+  switch (primitive) {
+    case NXRT_DRIFT_ELEMENTWISE_ADD: return OperationType::kAdd;
+    case NXRT_DRIFT_ELEMENTWISE_MUL: return OperationType::kMul;
+    case NXRT_DRIFT_ELEMENTWISE_DIV: return OperationType::kDiv;
+    case NXRT_DRIFT_ELEMENTWISE_SUB: return OperationType::kSub;
+    default:
+      throw std::invalid_argument(
+          "Unknown ML Drift elementwise primitive " + std::to_string(primitive) +
+          "; load a matching plugin and backend");
+  }
+}
+
+const NxrtDriftLoweringValue *LoweringElementwise(
+    NxrtDriftLoweringBuilder *context, uint32_t primitive,
+    const NxrtDriftLoweringValue *left,
     const NxrtDriftLoweringValue *right, char *error, size_t error_size) {
   try {
-    if (!context || !context->builder || !left || !left->tensor || !right ||
-        !right->tensor || context->result) {
+    if (!context || !context->is_operand(left) || !context->is_operand(right) ||
+        context->result) {
       throw std::invalid_argument(
-          "ML Drift Add requires a live builder, two values and an unused result");
+          "ML Drift elementwise requires a live builder, its operands and an unused result");
     }
-    context->result.emplace(context->builder->Elementwise(
-        *left->tensor, *right->tensor, ml_drift::OperationType::kAdd));
-    context->result_view.tensor = &*context->result;
-    return &context->result_view;
+    return context->save_result(context->builder.Elementwise(
+        *left->tensor, *right->tensor, ElementwisePrimitive(primitive)));
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
   } catch (...) {
     SetError(error, error_size,
-             "ML Drift Add raised an unknown native exception");
+             "ML Drift elementwise raised an unknown native exception; rebuild the matching plugin and backend");
   }
   return nullptr;
+}
+
+const NxrtDriftLoweringValue *LoweringAddGpuOperation(
+    NxrtDriftLoweringBuilder *context, const NxrtDriftLoweringValue *left,
+    const NxrtDriftLoweringValue *right, const char *code, size_t code_len,
+    char *error, size_t error_size) {
+  try {
+    using namespace ml_drift;
+    if (!context || !context->is_operand(left) || !context->is_operand(right) ||
+        context->result || !code || code_len == 0) {
+      throw std::invalid_argument(
+          "ML Drift custom operation requires a live builder, its operands, nonempty shader code and an unused result");
+    }
+    auto &builder = context->builder;
+    const auto output =
+        builder.AddTensor(left->tensor->tensor_desc.GetBHWCShape(), DataType::kFloat32);
+    auto operation = std::make_unique<GPUOperation>();
+    operation->AddSrcTensor("left", left->tensor->tensor_desc);
+    operation->AddSrcTensor("right", right->tensor->tensor_desc);
+    operation->AddDstTensor("output", output.tensor_desc);
+    operation->tensor_to_grid_ = TensorToGrid::kWBToX_HDToY_SToZ;
+    operation->code_.assign(code, code_len);
+    builder.AddGpuOperation({*left->tensor, *right->tensor}, output,
+                            std::move(operation), "onnx_float_binary");
+    return context->save_result(output);
+  } catch (const std::exception &failure) {
+    SetError(error, error_size, failure.what());
+  } catch (...) {
+    SetError(error, error_size,
+             "ML Drift custom operation raised an unknown native exception; rebuild the matching plugin and backend");
+  }
+  return nullptr;
+}
+
+ml_drift::TensorHandle LowerBinaryThroughRust(
+    ml_drift::GpuModelBuilder &builder, uint32_t op,
+    const ml_drift::TensorHandle &left, const ml_drift::TensorHandle &right,
+    const int32_t output[4], NxrtDriftLowerRegionBinary lower_binary) {
+  const auto a = left.tensor_desc.GetBHWCShape();
+  const auto b = right.tensor_desc.GetBHWCShape();
+  const int32_t left_dims[] = {a.b, a.h, a.w, a.c};
+  const int32_t right_dims[] = {b.b, b.h, b.w, b.c};
+  NxrtDriftLoweringBuilder context{builder, {&left}, {&right}};
+  const NxrtDriftLoweringValue *result = nullptr;
+  constexpr NxrtDriftLoweringApi api{
+      LoweringTile, LoweringElementwise, LoweringAddGpuOperation};
+  char error[1024] = {};
+  if (lower_binary(&api, &context, op, &context.left, &context.right, left_dims,
+                   right_dims, output, &result, error, sizeof(error)) != 0) {
+    const std::string detail(error, std::find(error, error + sizeof(error), '\0'));
+    throw std::invalid_argument(
+        detail.empty() ? "Rust lowering returned no diagnostic; load a matching plugin and backend"
+                       : detail);
+  }
+  if (!context.result || result != &context.result_view) {
+    throw std::invalid_argument(
+        "Rust lowering returned a foreign builder value; load a matching plugin and backend");
+  }
+  return std::move(*context.result);
 }
 }  // namespace
 
 extern "C" NxrtDriftGraph *
-nxrt_drift_compile_typed_region_v2(
+nxrt_drift_compile_typed_region_v5(
     const NxrtDriftRegionInput *inputs, size_t input_count,
     const float *const *constant_data, const NxrtDriftRegionNode *nodes,
     size_t node_count, const uint32_t *outputs, size_t output_count,
-    NxrtDriftLowerRegionAdd lower_add, char *error, size_t error_size) {
+    NxrtDriftLowerRegionBinary lower_binary, char *error, size_t error_size) {
   try {
     using namespace ml_drift;
     if (!inputs || !input_count || !constant_data || !nodes || !node_count ||
@@ -1865,9 +1927,9 @@ nxrt_drift_compile_typed_region_v2(
       throw std::invalid_argument(
           "ML Drift region requires inputs and operations");
     }
-    if (!lower_add) {
+    if (!lower_binary) {
       throw std::invalid_argument(
-          "ML Drift region is missing the Rust Add lowering callback; load a matching plugin and backend");
+          "ML Drift region is missing the Rust binary lowering callback; load a matching plugin and backend");
     }
     for (size_t i = 0; i < input_count; ++i) {
       switch (inputs[i].storage) {
@@ -2495,55 +2557,15 @@ nxrt_drift_compile_typed_region_v2(
             values.push_back(reshape(*result, output_shape));
           }
         }
-      } else if (node.op == NXRT_DRIFT_ADD) {
-        const auto right = values[node.right];
-        const auto left_shape = left.tensor_desc.GetBHWCShape();
-        const auto right_shape = right.tensor_desc.GetBHWCShape();
-        const int32_t left_dims[] = {left_shape.b, left_shape.h, left_shape.w,
-                                     left_shape.c};
-        const int32_t right_dims[] = {right_shape.b, right_shape.h,
-                                      right_shape.w, right_shape.c};
-        NxrtDriftLoweringBuilder context{&builder};
-        const NxrtDriftLoweringValue left_value{&left};
-        const NxrtDriftLoweringValue right_value{&right};
-        const NxrtDriftLoweringValue *result = nullptr;
-        const NxrtDriftLoweringApi api{LoweringTile, LoweringAdd};
-        char lowering_error[1024] = {};
-        if (lower_add(&api, &context, &left_value, &right_value, left_dims,
-                      right_dims, instruction.output, &result, lowering_error,
-                      sizeof(lowering_error)) != 0) {
-          throw std::invalid_argument(
-              std::string("ML Drift region Add lowering failed: ") +
-              lowering_error);
-        }
-        if (!context.result || result != &context.result_view) {
-          throw std::invalid_argument(
-              "ML Drift region Add lowering returned a foreign builder value");
-        }
-        values.push_back(std::move(*context.result));
       } else if (binary) {
         const auto right = values[node.right];
-        if (!broadcasts(left) || !broadcasts(right)) {
+        try {
+          values.push_back(LowerBinaryThroughRust(
+              builder, node.op, left, right, instruction.output, lower_binary));
+        } catch (const std::exception &failure) {
           throw std::invalid_argument(
-              "ML Drift region inputs cannot broadcast to the output");
-        }
-        const auto expanded = left.tensor_desc.GetBHWCShape() == output_shape
-                                  ? left
-                                  : builder.Tile(left, output_shape);
-        if (node.op == NXRT_DRIFT_MAXIMUM || node.op == NXRT_DRIFT_MINIMUM) {
-          values.push_back(FloatBinary(builder, expanded, right,
-                                  node.op == NXRT_DRIFT_MAXIMUM
-                                      ? FloatBinaryAction::kMax : FloatBinaryAction::kMin));
-        } else if (node.op >= NXRT_DRIFT_REGION_LEAKY_RELU &&
-                   node.op <= NXRT_DRIFT_REGION_THRESHOLD_RELU) {
-          const FloatBinaryAction actions[] = {FloatBinaryAction::kLeakyRelu,
-              FloatBinaryAction::kElu, FloatBinaryAction::kCelu,
-              FloatBinaryAction::kThresholdRelu};
-          values.push_back(FloatBinary(builder, expanded, right,
-              actions[node.op - NXRT_DRIFT_REGION_LEAKY_RELU]));
-        } else {
-          values.push_back(
-              LowerBinary(builder, expanded, right, node.op));
+              "ML Drift region binary instruction " + std::to_string(i) +
+              " (opcode " + std::to_string(node.op) + "): " + failure.what());
         }
       } else {
         throw std::invalid_argument(
@@ -2601,25 +2623,26 @@ nxrt_drift_compile_typed_region_v2(
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
     return nullptr;
+  } catch (...) {
+    SetError(error, error_size,
+             "ML Drift region compilation raised an unknown native exception; rebuild the matching plugin and backend");
+    return nullptr;
   }
 }
 
 extern "C" NxrtDriftGraph *
 nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
-                            const int32_t right[4], char *error,
+                            const int32_t right[4], const int32_t output[4],
+                            NxrtDriftLowerRegionBinary lower_binary, char *error,
                             size_t error_size) {
   try {
     using namespace ml_drift;
-    if (!left || !right) throw std::invalid_argument("ML Drift broadcast shapes are required");
+    if (!left || !right || !output || !lower_binary) {
+      throw std::invalid_argument(
+          "ML Drift broadcast requires three BHWC shapes and a Rust lowering callback; load a matching plugin and backend");
+    }
     Channels(left, 4);
     Channels(right, 4);
-    int32_t output[4];
-    for (size_t i = 0; i < 4; ++i) {
-      if (left[i] != right[i] && left[i] != 1 && right[i] != 1) {
-        throw std::invalid_argument("ML Drift inputs have incompatible broadcast dimensions");
-      }
-      output[i] = std::max(left[i], right[i]);
-    }
     Channels(output, 4);
     const BHWC left_shape(left[0], left[1], left[2], left[3]);
     const BHWC right_shape(right[0], right[1], right[2], right[3]);
@@ -2629,8 +2652,11 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
                             CalculationsPrecision::kF32, TensorStorageType::kBuffer);
     const auto a = builder.AddTensor(left_shape, DataType::kFloat32);
     const auto b = builder.AddTensor(right_shape, DataType::kFloat32);
-    const auto expanded = left_shape == output_shape ? a : builder.Tile(a, output_shape);
-    const auto result = LowerBinary(builder, expanded, b, op);
+    const auto result = LowerBinaryThroughRust(builder, op, a, b, output, lower_binary);
+    if (result.tensor_desc.GetBHWCShape() != output_shape) {
+      throw std::invalid_argument(
+          "ML Drift broadcast produced a shape different from its Rust descriptor; load a matching plugin and backend");
+    }
     graph->inputs = {a.id, b.id};
     graph->outputs = {result.id};
     graph->input_ports = {{left_shape}, {right_shape}};
@@ -2645,6 +2671,10 @@ nxrt_drift_compile_broadcast(uint32_t op, const int32_t left[4],
     return graph.release();
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());
+    return nullptr;
+  } catch (...) {
+    SetError(error, error_size,
+             "ML Drift broadcast compilation raised an unknown exception; rebuild the matching plugin and backend");
     return nullptr;
   }
 }
