@@ -193,7 +193,6 @@ struct Backend {
     compile_linear_classifier: ml_linear::CompileClassifier,
     compile_svm_regressor: ml_linear::CompileSvm,
     compile_svm_classifier: ml_linear::CompileSvmClassifier,
-    compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
     compile_layer_normalization: layer_normalization::Compile,
     compile_rms_normalization: layer_normalization::Compile,
@@ -309,9 +308,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_linear_regressor: *library
                     .get(b"nxrt_drift_compile_linear_regressor")
-                    .map_err(symbol_error)?,
-                compile_feature_vectorizer: *library
-                    .get(b"nxrt_drift_compile_feature_vectorizer")
                     .map_err(symbol_error)?,
                 compile_tfidf: *library
                     .get(b"nxrt_drift_compile_tfidf")

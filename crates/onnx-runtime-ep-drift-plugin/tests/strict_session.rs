@@ -14512,7 +14512,8 @@ fn check_ml_features(
     );
 
     let a = Tensor::from_i64(&[2, 3], &[1, 2, 3, 4, 5, 6])?;
-    let b = Tensor::from_i64(&[2, 1], &[1i64 << 35, -20])?;
+    let halfway = (1i64 << 35) + (1 << 11);
+    let b = Tensor::from_i64(&[2, 1], &[halfway + 1, i64::MIN])?;
     let inputs = [("a", &a), ("b", &b)];
     let result = session(
         "FeatureVectorizer",
@@ -14523,7 +14524,10 @@ fn check_ml_features(
     )?
     .run(&inputs)?;
     anyhow::ensure!(
-        result[0].to_vec_f32() == [1., 2., (1i64 << 35) as f32, 0., 0., 4., 5., -20., 0., 0.],
+        result[0].to_vec_f32()
+            == [
+                1., 2., (halfway + 1) as f32, 0., 0., 4., 5., i64::MIN as f32, 0., 0.,
+            ],
         "FeatureVectorizer must truncate and zero-pad each block: {:?}",
         result[0].to_vec_f32()
     );
