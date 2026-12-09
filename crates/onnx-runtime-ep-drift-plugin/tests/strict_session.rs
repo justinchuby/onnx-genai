@@ -16701,6 +16701,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             cpu.clone(),
+            Default::default(),
         )?
         .without_cpu_fallback(),
     );
