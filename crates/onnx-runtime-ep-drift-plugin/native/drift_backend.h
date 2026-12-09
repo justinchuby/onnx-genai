@@ -73,8 +73,6 @@ enum NxrtDriftOp {
   NXRT_DRIFT_ACOSH = 66,
   NXRT_DRIFT_ATANH = 67,
   NXRT_DRIFT_ERF = 68,
-  NXRT_DRIFT_EXPM1 = 71,
-  NXRT_DRIFT_LOG1P = 72,
 };
 
 typedef struct NxrtDriftNode {
@@ -724,10 +722,6 @@ NXRT_DRIFT_EXPORT NxrtDriftGraph *nxrt_drift_compile_softmax(
     char *error, size_t error_size);
 
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_stable_unary(int32_t count, uint32_t op, int32_t storage,
-                               char *error, size_t error_size);
-
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_block_fp4_matmul(const int32_t geometry[5], char *error,
                                    size_t error_size);
 
@@ -742,8 +736,6 @@ nxrt_drift_compile_sum_to_shape(const int32_t geometry[3], const int32_t *stages
 
 // Packed row-major matrices, or one zero INT32 word for order zero.
 // Det storage: 0 = FP32, 1 = two FP16 values packed into each INT32 word.
-NXRT_DRIFT_EXPORT NxrtDriftGraph *
-nxrt_drift_compile_cdist(const int32_t geometry[4], char *error, size_t error_size);
 NXRT_DRIFT_EXPORT NxrtDriftGraph *
 nxrt_drift_compile_inverse(const int32_t geometry[4], char *error, size_t error_size);
 

@@ -736,6 +736,30 @@ pub(crate) struct ShaderPort<'a> {
 }
 
 impl Builder<'_> {
+    fn flat_float_input(&mut self, count: i32, packed: Option<WordFormat>) -> Result<Value> {
+        if let Some(format) = packed {
+            let words = self.word_input([1, 1, 1, (count + 1) / 2])?;
+            self.cast_float16_words(words, count, format, true)
+        } else {
+            // SAFETY: the flat FP32 port has no bound storage at compile time.
+            unsafe { self.input([1, 1, 1, count], None) }
+        }
+    }
+
+    fn finish_flat_float(
+        mut self,
+        result: Value,
+        count: i32,
+        packed: Option<WordFormat>,
+    ) -> Result<NonNull<c_void>> {
+        let result = if let Some(format) = packed {
+            self.cast_float16_words(result, count, format, false)?
+        } else {
+            result
+        };
+        self.finish(&[result])
+    }
+
     fn cast_float16_words(
         &mut self,
         input: Value,
@@ -770,6 +794,36 @@ impl Builder<'_> {
     }
 }
 
+pub(crate) fn flat_float_shader(
+    api: &Api,
+    count: i32,
+    packed: Option<WordFormat>,
+    shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let input = builder.flat_float_input(count, packed)?;
+    let output = builder.named_shader([(c"src", input)], input.shape, shader)?;
+    builder.finish_flat_float(output, count, packed)
+}
+
+pub(crate) fn pairwise_distance(
+    api: &Api,
+    left_rows: i32,
+    right_rows: i32,
+    features: i32,
+    shader: &str,
+) -> Result<NonNull<c_void>> {
+    let mut builder = Builder::new(api)?;
+    let left = builder.flat_float_input(left_rows * features, None)?;
+    let right = builder.flat_float_input(right_rows * features, None)?;
+    let output = builder.named_shader(
+        [(c"a", left), (c"b", right)],
+        [1, 1, 1, left_rows * right_rows],
+        shader,
+    )?;
+    builder.finish(&[output])
+}
+
 pub(crate) fn log_prefix(
     api: &Api,
     elements: i32,
@@ -780,13 +834,7 @@ pub(crate) fn log_prefix(
 ) -> Result<NonNull<c_void>> {
     let mut builder = Builder::new(api)?;
     let shape = [1, 1, 1, elements];
-    let mut maximum = if let Some(format) = packed {
-        let words = builder.word_input([1, 1, 1, (elements + 1) / 2])?;
-        builder.cast_float16_words(words, elements, format, true)?
-    } else {
-        // SAFETY: the flat FP32 input has no bound storage at compile time.
-        unsafe { builder.input(shape, None)? }
-    };
+    let mut maximum = builder.flat_float_input(elements, packed)?;
     let mut tail = None;
     let mut distance = 1_i64;
     while distance < i64::from(length) {
@@ -813,12 +861,7 @@ pub(crate) fn log_prefix(
         shape,
         finish_shader,
     )?;
-    let result = if let Some(format) = packed {
-        builder.cast_float16_words(result, elements, format, false)?
-    } else {
-        result
-    };
-    builder.finish(&[result])
+    builder.finish_flat_float(result, elements, packed)
 }
 
 pub(crate) struct ShaderReadout<'a> {

@@ -1,20 +1,21 @@
-use std::{
-    ffi::{c_char, c_void},
-    ptr::NonNull,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
+    region::builder,
     word_buffer::{WordInput, with_word_output},
 };
 
-pub(super) type Compile = unsafe extern "C" fn(i32, u32, i32, *mut c_char, usize) -> *mut c_void;
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Expm1,
+    Log1p,
+}
 
-pub(super) fn opcode(node: &Node, opset: u64) -> Option<u32> {
+pub(super) fn operation(node: &Node, opset: u64) -> Option<Operation> {
     if !node.is_default_domain()
         || opset < 29
         || !node.attributes.is_empty()
@@ -24,8 +25,8 @@ pub(super) fn opcode(node: &Node, opset: u64) -> Option<u32> {
         return None;
     }
     match node.op_type.as_str() {
-        "Expm1" => Some(71),
-        "Log1p" => Some(72),
+        "Expm1" => Some(Operation::Expm1),
+        "Log1p" => Some(Operation::Log1p),
         _ => None,
     }
 }
@@ -37,7 +38,7 @@ pub(super) fn supports(dtype: DataType) -> bool {
     )
 }
 
-pub(super) fn prepare(op: u32, backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare(op: Operation, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(StableUnary {
         op,
         backend,
@@ -46,9 +47,9 @@ pub(super) fn prepare(op: u32, backend: Arc<Backend>) -> Box<dyn Kernel> {
 }
 
 struct StableUnary {
-    op: u32,
+    op: Operation,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<((i32, i32), DeviceGraph)>>,
+    compiled: Mutex<Option<((i32, DataType), DeviceGraph)>>,
 }
 
 impl Kernel for StableUnary {
@@ -62,10 +63,10 @@ impl Kernel for StableUnary {
         let ([input], [output]) = (inputs, outputs) else {
             return Err(invalid());
         };
-        let storage = match input.dtype {
-            DataType::Float32 => 0,
-            DataType::Float16 => 1,
-            DataType::BFloat16 => 2,
+        let format = match input.dtype {
+            DataType::Float32 => None,
+            DataType::Float16 => Some(builder::WordFormat::Float16),
+            DataType::BFloat16 => Some(builder::WordFormat::BFloat16),
             _ => return Err(invalid()),
         };
         if input.is_absent()
@@ -97,21 +98,15 @@ impl Kernel for StableUnary {
                 "ML Drift Expm1/Log1p graph lock is poisoned; recreate the Session".into(),
             )
         })?;
-        let key = (elements, storage);
+        let key = (elements, input.dtype);
         let mut error = [0; 1024];
         if compiled.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            // SAFETY: the checked shape, opcode and storage describe the flat port.
-            let handle = unsafe {
-                (self.backend.compile_stable_unary)(
-                    elements,
-                    self.op,
-                    storage,
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
-            let handle =
-                NonNull::new(handle).ok_or_else(|| diagnostic("compile Expm1/Log1p", &error))?;
+            let handle = builder::flat_float_shader(
+                &self.backend.builder_api,
+                elements,
+                format,
+                &self.op.shader(),
+            )?;
             *compiled = Some((
                 key,
                 DeviceGraph {
@@ -141,5 +136,62 @@ impl Kernel for StableUnary {
                 Ok(())
             })
         }
+    }
+}
+
+impl Operation {
+    fn shader(self) -> String {
+        let body = match self {
+            Self::Expm1 => {
+                r#"
+    if (magnitude == 0x7f800000u) {
+      if ((bits & 0x80000000u) != 0u) items[lane] = -1.0f;
+    } else if (fabs(x) <= 0.5f) {
+      items[lane] = x * (1.0f + x * (0.5f + x * (0.166666666667f +
+          x * (0.041666666667f + x * (0.008333333333f + x * (0.001388888889f +
+          x * (0.000198412698f + x * (0.0000248015873f + x * 0.000002755732f))))))));
+    } else {
+      items[lane] = exp(x) - 1.0f;
+    }
+"#
+            }
+            Self::Log1p => {
+                r#"
+    if (x < -1.0f) {
+      items[lane] = ucl::Reinterpret<uint, float>(0x7fc00000u);
+    } else if (x == -1.0f) {
+      // Some GPU log intrinsics saturate at the minimum finite input.
+      items[lane] = ucl::Reinterpret<uint, float>(0xff800000u);
+    } else if (magnitude == 0x7f800000u) {
+      continue;
+    } else if (fabs(x) <= 0.0625f) {
+      items[lane] = x * (1.0f + x * (-0.5f + x * (0.333333333333f +
+          x * (-0.25f + x * (0.2f + x * (-0.166666666667f + x * 0.142857142857f))))));
+    } else {
+      float sum = 1.0f + x;
+      items[lane] = log(sum) + (x - (sum - 1.0f)) / sum;
+    }
+"#
+            }
+        };
+        let head = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+
+  float4 items = args.src.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {
+    float x = items[lane];
+    uint bits = ucl::Reinterpret<float, uint>(x);
+    uint magnitude = bits & 0x7fffffffu;
+    // Preserve signed zero, very small inputs, and NaN payloads.
+    if (magnitude < 0x33000000u || magnitude > 0x7f800000u) continue;
+"#;
+        let tail = r#"
+  }
+  args.output.Write(items, 0, 0, slice);
+}
+"#;
+        [head, body, tail].concat()
     }
 }
