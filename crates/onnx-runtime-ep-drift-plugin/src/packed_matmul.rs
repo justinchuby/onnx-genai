@@ -740,7 +740,7 @@ pub(super) mod parallel {
                     ProjectionStage::SwiGlu(stage) => banks[stage.gate].n,
                     ProjectionStage::SliceSwish(stage) => stage.width,
                 };
-                banks.push(Matrix::new(stage.down_width(), middle, DataType::Uint8)?);
+                banks.push(Matrix::new(stage.down_width(), middle, stage.down_dtype())?);
             }
             let combined = banks
                 .iter()
@@ -751,7 +751,7 @@ pub(super) mod parallel {
                 .ok_or_else(|| invalid("parallel banks must fit the shared 32 MiB tile"))?;
             let (block, _) = Format::Q8_0.block();
             let has_dense_bank = banks.iter().any(|bank| bank.weights != DataType::Uint8);
-            if !depth.is_multiple_of(block)
+            if banks.iter().any(|bank| !bank.k.is_multiple_of(block))
                 || has_dense_bank
                     && banks
                         .iter()
@@ -832,7 +832,11 @@ pub(super) mod parallel {
                 let down_subgroup =
                     rows == 1 && down_partials > 1 && api.add_subgroup_shader.is_some();
                 let bank_offset = self.bytes - down.n * down.row_bytes;
-                let dot = q8_bank(bytes, down.row_bytes, bank_offset, "column");
+                let dot = if down.weights == DataType::Uint8 {
+                    q8_bank(bytes, down.row_bytes, bank_offset, "column")
+                } else {
+                    half_bank(down.weights, down.k, bank_offset, "column")
+                };
                 let down_shader =
                     projection_shader(down.n, down_blocks, down_partials, down_subgroup, &dot);
                 let gate_shader = match stage {

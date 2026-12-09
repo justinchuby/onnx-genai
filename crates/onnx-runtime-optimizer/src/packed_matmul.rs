@@ -146,6 +146,18 @@ fn is_unit_swish(graph: &Graph, node: &Node) -> bool {
         })
 }
 
+fn projection_geometry(node: &Node) -> Option<([usize; 2], DataType)> {
+    if node.op_type == packed_matmul::HALF_OP {
+        return packed_matmul::half_metadata(node).ok();
+    }
+    let metadata = Metadata::from_node(node).ok()?;
+    let &[width, depth] = metadata.shape() else {
+        return None;
+    };
+    (metadata.format() == Format::Q8_0 && metadata.dtype() == DataType::Float32)
+        .then_some(([width, depth], DataType::Uint8))
+}
+
 fn slice_swish_chain(
     graph: &Graph,
     captured: &std::collections::HashSet<ValueId>,
@@ -240,14 +252,8 @@ fn slice_swish_chain(
     let [Some(activation), Some(first_bank)] = first_packed.inputs.as_slice() else {
         return None;
     };
-    let first_meta = Metadata::from_node(&first_packed).ok()?;
-    let second_meta = Metadata::from_node(&second_packed).ok()?;
-    let &[first_width, depth] = first_meta.shape() else {
-        return None;
-    };
-    let &[down_width, middle] = second_meta.shape() else {
-        return None;
-    };
+    let ([first_width, depth], first_dtype) = projection_geometry(&first_packed)?;
+    let ([down_width, middle], down_dtype) = projection_geometry(&second_packed)?;
     let (first_width, depth, middle, down_width) = (
         i64::try_from(first_width).ok()?,
         i64::try_from(depth).ok()?,
@@ -256,9 +262,6 @@ fn slice_swish_chain(
     );
     if end > first_width
         || end - start != middle
-        || [first_meta, second_meta]
-            .iter()
-            .any(|meta| meta.format() != Format::Q8_0 || meta.dtype() != DataType::Float32)
         || [*first_bank, *second_bank]
             .iter()
             .any(|&id| graph.value(id).producer.is_some())
@@ -284,11 +287,11 @@ fn slice_swish_chain(
         .insert("widths".into(), Attribute::Ints(vec![first_width]));
     fused.attributes.insert(
         "weight_dtypes".into(),
-        Attribute::Ints(vec![DataType::Uint8 as i64]),
+        Attribute::Ints(vec![first_dtype as i64]),
     );
     fused.attributes.insert(
         "slice_swish".into(),
-        Attribute::Ints(vec![start, middle, down_width]),
+        Attribute::Ints(vec![start, middle, down_width, down_dtype as i64]),
     );
     fused
         .attributes
@@ -752,24 +755,32 @@ mod tests {
         graph.opset_imports.insert(String::new(), 29);
         let input = graph.create_value(DataType::Float32, static_shape([1, 32]));
         graph.add_input(input);
-        let add_projection = |graph: &mut Graph, input, width: usize| {
-            let weight = graph.create_value(DataType::Uint8, static_shape([width * 34]));
+        let add_projection = |graph: &mut Graph, input, width: usize, dtype| {
+            let packed = dtype == DataType::Uint8;
+            let wire = if packed {
+                static_shape([width * 34])
+            } else {
+                static_shape([width, 32])
+            };
+            let weight = graph.create_value(dtype, wire);
             graph.add_input(weight);
             let decoded = graph.create_value(DataType::Float32, static_shape([width, 32]));
             let rhs = graph.create_value(DataType::Float32, static_shape([32, width]));
             let output = graph.create_value(DataType::Float32, static_shape([1, width]));
-            let mut decode = Node::new(
-                NodeId(0),
-                "DequantizePacked",
-                vec![Some(weight)],
-                vec![decoded],
-            );
-            decode
-                .attributes
-                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-            decode
-                .attributes
-                .insert("shape".into(), Attribute::Ints(vec![width as i64, 32]));
+            let op = if packed { "DequantizePacked" } else { "Cast" };
+            let mut decode = Node::new(NodeId(0), op, vec![Some(weight)], vec![decoded]);
+            if packed {
+                decode
+                    .attributes
+                    .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+                decode
+                    .attributes
+                    .insert("shape".into(), Attribute::Ints(vec![width as i64, 32]));
+            } else {
+                decode
+                    .attributes
+                    .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+            }
             graph.insert_node(decode);
             graph.insert_node(Node::new(
                 NodeId(0),
@@ -785,7 +796,7 @@ mod tests {
             ));
             output
         };
-        let first = add_projection(&mut graph, input, 64);
+        let first = add_projection(&mut graph, input, 64, DataType::Uint8);
         let axis = |graph: &mut Graph, value: i64| {
             let id = graph.create_value(DataType::Int64, static_shape([1]));
             graph.set_initializer(
@@ -831,7 +842,7 @@ mod tests {
             vec![Some(divided)],
             vec![activated],
         ));
-        let second = add_projection(&mut graph, activated, 7);
+        let second = add_projection(&mut graph, activated, 7, DataType::BFloat16);
         graph.set_outputs(vec![first, second]);
         let pass = ParallelPackedMatMulFusion::selecting(|_| true);
         let proposals = pass.closed_replacements(&graph).unwrap();
@@ -840,6 +851,7 @@ mod tests {
         let fused = &proposals[0].replacement;
         let metadata = packed_matmul::parallel_metadata(fused).unwrap();
         assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 7]);
+        assert_eq!(metadata.stage.unwrap().down_dtype(), DataType::BFloat16);
         assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, second]);
 
         graph.add_output(activated);
