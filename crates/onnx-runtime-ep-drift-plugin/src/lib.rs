@@ -179,7 +179,6 @@ struct Backend {
     name: String,
     compile_region: CompileRegion,
     builder_api: region::builder::Api,
-    compile_grouped_matmul: grouped_matmul::Compile,
     compile_qmoe: qmoe::Compile,
     compile_rotary: rotary::Compile,
     compile_mrotary: rotary::Compile,
@@ -196,8 +195,6 @@ struct Backend {
     compile_svm_classifier: ml_linear::CompileSvmClassifier,
     compile_feature_vectorizer: feature_vectorizer::Compile,
     compile_ml_preprocess: ml_preprocess::Compile,
-    compile_lp_normalization: axis_math::CompilePackedNormalization,
-    compile_softmax: axis_math::CompilePackedNormalization,
     compile_layer_normalization: layer_normalization::Compile,
     compile_rms_normalization: layer_normalization::Compile,
     compile_simplified_rms_normalization: layer_normalization::Compile,
@@ -292,9 +289,6 @@ impl Backend {
                 compile_rotary: *library
                     .get(b"nxrt_drift_compile_rotary")
                     .map_err(symbol_error)?,
-                compile_grouped_matmul: *library
-                    .get(b"nxrt_drift_compile_grouped_matmul")
-                    .map_err(symbol_error)?,
                 compile_qmoe: *library
                     .get(b"nxrt_drift_compile_qmoe")
                     .map_err(symbol_error)?,
@@ -336,12 +330,6 @@ impl Backend {
                     .map_err(symbol_error)?,
                 compile_layer_normalization: *library
                     .get(b"nxrt_drift_compile_layer_normalization")
-                    .map_err(symbol_error)?,
-                compile_softmax: *library
-                    .get(b"nxrt_drift_compile_softmax")
-                    .map_err(symbol_error)?,
-                compile_lp_normalization: *library
-                    .get(b"nxrt_drift_compile_lp_normalization")
                     .map_err(symbol_error)?,
                 compile_attention_vjp: *library
                     .get(b"nxrt_drift_compile_attention_vjp")
