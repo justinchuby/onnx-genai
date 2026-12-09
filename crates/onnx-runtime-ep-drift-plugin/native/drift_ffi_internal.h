@@ -141,13 +141,8 @@ NxrtDriftStatus RmsNormalization(NxrtDriftBuilder *, NxrtDriftValue, float,
                                  NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus FullyConnected(NxrtDriftBuilder *, NxrtDriftValue, uint32_t, void *,
                                NxrtDriftFillWeightsV1, NxrtDriftValue *, NxrtDriftError);
-NxrtDriftStatus CastWords(NxrtDriftBuilder *, NxrtDriftValue, int32_t, uint32_t, uint32_t,
-                          NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus ValueDesc(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftTensorDesc *,
                           NxrtDriftError);
-ml_drift::TensorHandle ImportI64Words(ml_drift::GpuModelBuilder &, const ml_drift::TensorHandle &);
-ml_drift::TensorHandle ConvertFloat16Words(ml_drift::GpuModelBuilder &,
-    const ml_drift::TensorHandle &, int32_t, bool, bool);
 NxrtDriftStatus Shader(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
                        NxrtDriftValue *, NxrtDriftError);
 NxrtDriftStatus Compile(NxrtDriftBuilder *, const NxrtDriftValue *, size_t,

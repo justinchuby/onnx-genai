@@ -115,7 +115,7 @@ struct DriftNode {
     right: u32,
 }
 
-use mldrift_sys::v3::{
+use mldrift_sys::v4::{
     NxrtDriftExecutable, NxrtDriftInputMapping as InputMapping, NxrtDriftRunHostFilled,
     NxrtDriftRunHostMapped,
 };
@@ -152,11 +152,11 @@ impl Backend {
             let primitive_api = drift::Api::query(Arc::clone(&library), path)?
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.to_path_buf(),
-                    reason: "backend does not export nxrt_drift_api_v3; rebuild the matching plugin and ML Drift backend".into(),
+                    reason: "backend does not export nxrt_drift_api_v4; rebuild the matching plugin and ML Drift backend".into(),
                 })?;
             let missing = |entry| EpError::EpLoadFailed {
                 path: path.to_path_buf(),
-                reason: format!("ML Drift v3 omits {entry}; rebuild the matching backend"),
+                reason: format!("ML Drift v4 omits {entry}; rebuild the matching backend"),
             };
             let table = primitive_api.table();
             let name = table.backend_name.ok_or_else(|| missing("backend_name"))?();
@@ -174,7 +174,7 @@ impl Backend {
                 region::builder::Api::new(primitive_api.clone(), &name).map_err(|error| {
                     EpError::EpLoadFailed {
                         path: path.to_path_buf(),
-                        reason: format!("query ML Drift v3 builder capabilities: {error}"),
+                        reason: format!("query ML Drift v4 builder capabilities: {error}"),
                     }
                 })?;
             Ok(Self {
@@ -1458,7 +1458,8 @@ impl ExecutionProvider for DriftProvider {
         }
         if axis_math::matches_scan(node) {
             if !self.backend.builder_api.supports_multi_output()
-                || dtypes != [DataType::Float32] && !self.backend.builder_api.supports_packed_cast()
+                || dtypes != [DataType::Float32]
+                    && !self.backend.builder_api.supports_multi_output()
             {
                 return KernelMatch::unsupported(
                     "ML Drift LogCumSumExp requires the multi-output shader and packed float conversion primitives",
@@ -1489,7 +1490,7 @@ impl ExecutionProvider for DriftProvider {
         }
         if stable_unary::operation(node, opset).is_some() {
             if matches!(dtypes, [DataType::Float16 | DataType::BFloat16])
-                && !self.backend.builder_api.supports_packed_cast()
+                && !self.backend.builder_api.supports_multi_output()
             {
                 return KernelMatch::unsupported(
                     "ML Drift Expm1/Log1p packed inputs require the float16 word conversion primitive",

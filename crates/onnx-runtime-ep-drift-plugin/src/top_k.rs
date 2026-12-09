@@ -6,7 +6,7 @@ use std::{
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
 
-use mldrift_sys::v3 as ffi;
+use mldrift_sys::v4 as ffi;
 
 use super::{
     Backend, DeviceGraph, bhwc, diagnostic,

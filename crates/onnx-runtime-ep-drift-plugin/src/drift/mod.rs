@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use mldrift_sys::v3 as ffi;
+use mldrift_sys::v4 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 pub(crate) mod builder;
@@ -16,11 +16,11 @@ pub(crate) mod session_graph;
 use builder::{Executable, Tensor};
 
 fn invalid(message: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("ML Drift v3: {message}"))
+    EpError::KernelFailed(format!("ML Drift v4: {message}"))
 }
 
 fn entry<F: Copy>(function: Option<F>, name: &str) -> Result<F> {
-    function.ok_or_else(|| invalid(format!("backend omits {name}; rebuild the v3 backend")))
+    function.ok_or_else(|| invalid(format!("backend omits {name}; rebuild the v4 backend")))
 }
 
 fn call(
@@ -82,17 +82,17 @@ impl<T> Drop for Owned<T> {
 
 #[derive(Clone)]
 pub(crate) struct Api {
-    table: ffi::NxrtDriftApiV3,
+    table: ffi::NxrtDriftApiV4,
     _library: Option<Arc<libloading::Library>>,
 }
 
 impl Api {
-    pub(crate) fn table(&self) -> &ffi::NxrtDriftApiV3 {
+    pub(crate) fn table(&self) -> &ffi::NxrtDriftApiV4 {
         &self.table
     }
 
     #[cfg(test)]
-    pub(crate) fn from_test_table(table: ffi::NxrtDriftApiV3) -> Self {
+    pub(crate) fn from_test_table(table: ffi::NxrtDriftApiV4) -> Self {
         Self {
             table,
             _library: None,
@@ -109,14 +109,14 @@ impl Api {
         // SAFETY: the caller vouches for the native library and its ABI.
         let Ok(query) = (unsafe {
             library
-                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV3>(b"nxrt_drift_api_v3")
+                .get::<unsafe extern "C" fn() -> *const ffi::NxrtDriftApiV4>(b"nxrt_drift_api_v4")
         }) else {
             return Ok(None);
         };
         // SAFETY: the versioned query returns the static table for this live library.
         let table = unsafe { query().as_ref().copied() }.ok_or_else(|| EpError::EpLoadFailed {
             path: path.to_owned(),
-            reason: "ML Drift v3 returned a null API table".into(),
+            reason: "ML Drift v4 returned a null API table".into(),
         })?;
         Ok(Some(Self {
             table,
@@ -145,10 +145,10 @@ impl Device {
         };
         // SAFETY: the caller vouches for the native library and its ABI.
         let library = unsafe { libloading::Library::new(path) }
-            .map_err(|error| failure(format!("load ML Drift v3: {error}")))?;
+            .map_err(|error| failure(format!("load ML Drift v4: {error}")))?;
         // SAFETY: same trust boundary as loading the backend.
         let api = unsafe { Api::query(Arc::new(library), path)? }
-            .ok_or_else(|| failure("backend does not export nxrt_drift_api_v3".into()))?;
+            .ok_or_else(|| failure("backend does not export nxrt_drift_api_v4".into()))?;
         Self::open_device(api, ordinal)
     }
 
@@ -166,7 +166,7 @@ impl Device {
         Ok(Self(Rc::new(DeviceInner { handle, api })))
     }
 
-    fn table(&self) -> &ffi::NxrtDriftApiV3 {
+    fn table(&self) -> &ffi::NxrtDriftApiV4 {
         &self.0.api.table
     }
 
@@ -177,7 +177,7 @@ impl Device {
             // SAFETY: the device is live and info is writable.
             unsafe { function(self.0.handle.ptr(), info.as_mut_ptr(), error) }
         })?;
-        // SAFETY: the v3 contract initializes the descriptor on success.
+        // SAFETY: the v4 contract initializes the descriptor on success.
         Ok(unsafe { info.assume_init() })
     }
 

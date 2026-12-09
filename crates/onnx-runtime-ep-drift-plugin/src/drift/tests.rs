@@ -98,7 +98,7 @@ unsafe extern "C" fn execute(
 
 fn device() -> Device {
     // SAFETY: the generated table consists exclusively of optional function pointers.
-    let mut table: ffi::NxrtDriftApiV3 = unsafe { std::mem::zeroed() };
+    let mut table: ffi::NxrtDriftApiV4 = unsafe { std::mem::zeroed() };
     table.open_device = Some(open);
     table.release_device = Some(release);
     table.allocate_buffer = Some(allocate);
@@ -203,7 +203,7 @@ fn metal_device() -> anyhow::Result<Device> {
         .map(std::path::PathBuf::from)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "set {} to the built Drift v3 Metal backend",
+                "set {} to the built Drift v4 Metal backend",
                 crate::BACKEND_PATH
             )
         })?;
@@ -221,8 +221,8 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v3 Metal backend and a Metal device"]
-fn metal_v3_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v4 Metal backend and a Metal device"]
+fn metal_v4_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> {
     use super::builder::{Binary, Reduction, Unary};
 
     let device = metal_device()?;
@@ -261,8 +261,8 @@ fn metal_v3_executes_primitives_from_host_visible_spans() -> anyhow::Result<()> 
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v3 Metal backend and a Metal device"]
-fn metal_v3_orders_multi_output_shader_and_consumer() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v4 Metal backend and a Metal device"]
+fn metal_v4_orders_multi_output_shader_and_consumer() -> anyhow::Result<()> {
     use super::builder::Binary;
 
     const SOURCE: &str = r#"
@@ -343,8 +343,8 @@ MAIN_FUNCTION($0) {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v3 Metal backend and a Metal device"]
-fn metal_v3_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v4 Metal backend and a Metal device"]
+fn metal_v4_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, WeightRef};
     use onnx_runtime_loader::WeightStore;
 
@@ -415,14 +415,14 @@ MAIN_FUNCTION($0) {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v3 Metal backend and a Metal device"]
-fn metal_v3_session_graph_moves_between_threads() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v4 Metal backend and a Metal device"]
+fn metal_v4_session_graph_moves_between_threads() -> anyhow::Result<()> {
     use super::{builder::Unary, session_graph::SessionGraph};
 
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     // SAFETY: the tests load the trusted Metal backend from the build.
     let api = unsafe { Api::query(Arc::new(libloading::Library::new(&path)?), &path)? }
-        .ok_or_else(|| anyhow::anyhow!("Metal backend lacks the v3 ABI"))?;
+        .ok_or_else(|| anyhow::anyhow!("Metal backend lacks the v4 ABI"))?;
     let tensor = Tensor::new([1, 1, 1, 2], Scalar::F32)?;
     let graph = SessionGraph::prepare(&api, 8, |builder| {
         let input = builder.input(tensor)?;
@@ -452,8 +452,8 @@ fn metal_v3_session_graph_moves_between_threads() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a built Drift v3 Metal backend with ordered batch support"]
-fn metal_v3_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
+#[ignore = "requires a built Drift v4 Metal backend with ordered batch support"]
+fn metal_v4_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
     use super::builder::{Binary, Unary};
 
     let device = metal_device()?;

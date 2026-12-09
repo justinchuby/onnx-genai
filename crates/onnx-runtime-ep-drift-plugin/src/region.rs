@@ -9,6 +9,7 @@ mod plan;
 mod projection;
 mod rewrites;
 mod spatial;
+mod word_cast_shader;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;

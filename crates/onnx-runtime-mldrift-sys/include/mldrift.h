@@ -168,7 +168,7 @@ typedef int (*NxrtDriftRunHostFilled)(
     size_t input_index, NxrtDriftFillInput fill, void *context, char *error,
     size_t error_size);
 
-typedef struct NxrtDriftApiV3 {
+typedef struct NxrtDriftApiV4 {
   const char *(*backend_name)(void);
   NxrtDriftStatus (*open_device)(uint32_t ordinal, NxrtDriftDevice **out, NxrtDriftError);
   void (*release_device)(NxrtDriftDevice *);
@@ -230,10 +230,6 @@ typedef struct NxrtDriftApiV3 {
                                      uint32_t output_channels, void *context,
                                      NxrtDriftFillWeightsV1 fill, NxrtDriftValue *out,
                                      NxrtDriftError);
-  // Formats 1 and 2 are FP16 and BF16. Format 3 imports two I32 words per I64.
-  NxrtDriftStatus (*cast_words)(NxrtDriftBuilder *, NxrtDriftValue, int32_t elements,
-                                uint32_t format, uint32_t unpack,
-                                NxrtDriftValue *out, NxrtDriftError);
   NxrtDriftStatus (*value_desc)(NxrtDriftBuilder *, NxrtDriftValue, NxrtDriftTensorDesc *out,
                                 NxrtDriftError);
   NxrtDriftStatus (*shader)(NxrtDriftBuilder *, const NxrtDriftShaderV1 *,
@@ -265,7 +261,7 @@ typedef struct NxrtDriftApiV3 {
 (*shared_tensor_transfers)(const NxrtDriftSharedTensor *tensor,
                                    uint64_t *device_reads,
                                    uint64_t *device_writes);
-} NxrtDriftApiV3;
+} NxrtDriftApiV4;
 
 #if defined(_WIN32)
 #if defined(NXRT_DRIFT_BUILD_BACKEND)
@@ -276,7 +272,7 @@ typedef struct NxrtDriftApiV3 {
 #else
 #define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
 #endif
-NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV3 *nxrt_drift_api_v3(void);
+NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV4 *nxrt_drift_api_v4(void);
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

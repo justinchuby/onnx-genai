@@ -285,7 +285,7 @@ fn compile(
     reduction: Reduction,
     flags: u32,
 ) -> Result<NonNull<crate::NxrtDriftExecutable>> {
-    use mldrift_sys::v3 as ffi;
+    use mldrift_sys::v4 as ffi;
 
     let weighted = flags & 1 != 0;
     let softmax = flags & 2 != 0;
