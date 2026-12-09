@@ -9,9 +9,10 @@ use super::super::diagnostic;
 use super::super::lowering_binary::{Operation, expand_left};
 use super::plan::{ValuePlan, elements};
 use super::{
-    CONCAT, EXPAND, FP32_REGION_INPUT, MEAN, RESHAPE, RMS, RegionInput, RegionNode, SOFTMAX,
-    TRANSPOSE,
+    CONCAT, EXPAND, I64_CAST_REGION_INPUT, MATMUL, MEAN, RESHAPE, RMS, RegionInput, RegionNode,
+    SOFTMAX, TRANSPOSE,
 };
+use super::{matmul_shader, projection};
 
 type Shape = [i32; 4];
 type Handle = *mut c_void;
@@ -52,6 +53,11 @@ builder_functions! {
     softmax: Unary,
     reduce_mean: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
     rms_normalization: unsafe extern "C" fn(Handle, u32, f32, *mut c_char, usize) -> u32,
+    input_i32: unsafe extern "C" fn(Handle, *const i32, *mut c_char, usize) -> u32,
+    cast_i64_words_to_f32: Unary,
+    batched_matmul: unsafe extern "C" fn(Handle, u32, u32, *mut c_char, usize) -> u32,
+    fully_connected: unsafe extern "C" fn(Handle, u32, u32, *mut c_void, projection::FillWeights, *mut c_char, usize) -> u32,
+    add_shaped_gpu_operation: unsafe extern "C" fn(Handle, u32, u32, *const i32, *const c_char, usize, *mut c_char, usize) -> u32,
 }
 
 pub(crate) type GetApi = unsafe extern "C" fn() -> *const RawApi;
@@ -151,6 +157,114 @@ impl<'a> Builder<'a> {
         self.geometry("reshape", input, output, output, self.api.reshape)
     }
 
+    fn i64_import(&mut self, output: Shape) -> Result<Value> {
+        let count = elements(output)
+            .filter(|&count| count <= (i32::MAX - 3) / 4)
+            .ok_or_else(|| {
+                invalid("INT64 input exceeds word cast capacity; use a smaller tensor")
+            })?;
+        let wire = [1, 1, count, 2];
+        let api = self.api;
+        let input = self.value("bind INT64 word input", wire, |handle, error, capacity| {
+            // SAFETY: wire is the validated shape of the borrowed INT64 words.
+            unsafe { (api.input_i32)(handle, wire.as_ptr(), error, capacity) }
+        })?;
+        let result = self.value(
+            "cast INT64 words to FP32",
+            [1, 1, count, 1],
+            |handle, error, capacity| {
+                // SAFETY: input is the word tensor just created in this builder.
+                unsafe { (api.cast_i64_words_to_f32)(handle, input.id, error, capacity) }
+            },
+        )?;
+        self.reshape(result, output)
+    }
+
+    fn matmul(
+        &mut self,
+        left: Value,
+        right: MatrixRight<'_>,
+        geometry: [i32; 8],
+        output: Shape,
+    ) -> Result<Value> {
+        let right_shape = match right {
+            MatrixRight::Value(value) => value.shape,
+            MatrixRight::Packed { shape, .. } => shape,
+        };
+        let geometry = projection::Geometry::new(geometry, left.shape, right_shape, output)?;
+        let api = self.api;
+        let result = match right {
+            MatrixRight::Packed { data, .. } => {
+                let [_, batch, rows, inner] = geometry.left;
+                let columns = geometry.output[3];
+                let weights = projection::Weights {
+                    source: data,
+                    input_channels: inner as usize,
+                    output_channels: columns as usize,
+                };
+                let flat = self.reshape(left, [1, 1, batch * rows, inner])?;
+                self.value(
+                    "fully connected",
+                    [1, 1, batch * rows, columns],
+                    |handle, error, capacity| {
+                        // SAFETY: the primitive initializes its newly owned weights
+                        // by invoking fill_ohwi synchronously with the live context.
+                        unsafe {
+                            (api.fully_connected)(
+                                handle,
+                                flat.id,
+                                columns as u32,
+                                std::ptr::from_ref(&weights).cast_mut().cast(),
+                                projection::fill_ohwi,
+                                error,
+                                capacity,
+                            )
+                        }
+                    },
+                )?
+            }
+            MatrixRight::Value(right) => {
+                let left = self.reshape(left, geometry.left)?;
+                let right = self.reshape(right, geometry.right)?;
+                if geometry.uses_direct_shader() {
+                    let source = matmul_shader::source(geometry.left, geometry.right);
+                    self.value(
+                        "add small MatMul shader",
+                        geometry.output,
+                        |handle, error, capacity| {
+                            // SAFETY: both operands are local. The primitive copies
+                            // the shape and shader source before returning.
+                            unsafe {
+                                (api.add_shaped_gpu_operation)(
+                                    handle,
+                                    left.id,
+                                    right.id,
+                                    geometry.output.as_ptr(),
+                                    source.as_ptr().cast(),
+                                    source.len(),
+                                    error,
+                                    capacity,
+                                )
+                            }
+                        },
+                    )?
+                } else {
+                    self.value(
+                        "batched MatMul",
+                        geometry.output,
+                        |handle, error, capacity| {
+                            // SAFETY: the canonical operands belong to this builder.
+                            unsafe {
+                                (api.batched_matmul)(handle, left.id, right.id, error, capacity)
+                            }
+                        },
+                    )?
+                }
+            }
+        };
+        self.reshape(result, output)
+    }
+
     fn finish(self, outputs: &[Value]) -> Result<NonNull<c_void>> {
         let mut error = [0; 1024];
         // SAFETY: output IDs, expected shapes and the diagnostic buffer remain live through
@@ -172,8 +286,16 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift Rust builder: {detail}"))
 }
 
+#[derive(Clone, Copy)]
+enum MatrixRight<'a> {
+    Value(Value),
+    Packed { shape: Shape, data: &'a [f32] },
+}
+
 enum Command {
     Binary(Operation),
+    MatMul,
+    PackedProjection,
     Reshape,
     Expand,
     Transpose,
@@ -186,6 +308,7 @@ enum Command {
 impl Command {
     fn from_opcode(opcode: u32) -> Option<Self> {
         Some(match opcode {
+            MATMUL => Self::MatMul,
             RESHAPE => Self::Reshape,
             EXPAND => Self::Expand,
             TRANSPOSE => Self::Transpose,
@@ -202,6 +325,7 @@ impl Command {
         builder: &mut Builder<'_>,
         instruction: &RegionNode,
         values: &[Option<Value>],
+        packed: Option<MatrixRight<'_>>,
     ) -> Result<Value> {
         let get = |id: u32| {
             values.get(id as usize).copied().flatten().ok_or_else(|| {
@@ -246,6 +370,22 @@ impl Command {
                     }
                 })
             }
+            Self::MatMul => builder.matmul(
+                left,
+                MatrixRight::Value(get(instruction.node.right)?),
+                instruction.geometry,
+                output,
+            ),
+            Self::PackedProjection => builder.matmul(
+                left,
+                packed.ok_or_else(|| {
+                    invalid(
+                        "packed projection is missing immutable weights; rebuild the region plan",
+                    )
+                })?,
+                instruction.geometry,
+                output,
+            ),
             Self::Reshape => builder.reshape(left, output),
             Self::Expand => {
                 if left
@@ -346,18 +486,15 @@ impl Commands {
         instructions: &[RegionNode],
         values: &[ValuePlan],
     ) -> Option<Self> {
-        if inputs
-            .iter()
-            .any(|input| input.storage != FP32_REGION_INPUT)
-        {
-            return None;
-        }
         let commands = instructions
             .iter()
             .zip(&values[inputs.len()..])
             .map(|(instruction, &value)| match value {
                 ValuePlan::Unused => Some(None),
                 ValuePlan::Live => Command::from_opcode(instruction.node.op).map(Some),
+                ValuePlan::PackedProjection if instruction.node.op == MATMUL => {
+                    Some(Some(Command::PackedProjection))
+                }
                 ValuePlan::PackedProjection => None,
             })
             .collect::<Option<Vec<_>>>()?;
@@ -380,7 +517,11 @@ impl Commands {
         for (index, (input, &constant)) in inputs.iter().zip(constants).enumerate() {
             let value = if constant.is_none() || plan[index] != ValuePlan::Unused {
                 // SAFETY: the validated descriptors and borrowed constant are live.
-                Some(unsafe { builder.input(input.shape, constant)? })
+                Some(if input.storage == I64_CAST_REGION_INPUT {
+                    builder.i64_import(input.shape)?
+                } else {
+                    unsafe { builder.input(input.shape, constant)? }
+                })
             } else {
                 None
             };
@@ -388,7 +529,24 @@ impl Commands {
         }
         for (index, (command, instruction)) in self.0.into_iter().zip(instructions).enumerate() {
             let value = command
-                .map(|command| command.emit(&mut builder, instruction, &values))
+                .map(|command| {
+                    let packed = if matches!(command, Command::PackedProjection) {
+                        let id = instruction.node.right as usize;
+                        let slot = inputs.get(id).zip(constants.get(id).copied().flatten());
+                        let (input, pointer) = slot.ok_or_else(|| {
+                            invalid("packed projection is missing its constant input; rebuild the region plan")
+                        })?;
+                        let count = elements(input.shape)
+                            .ok_or_else(|| invalid("packed projection weight shape exceeds capacity"))?;
+                        // SAFETY: the compilation caller lends this complete and
+                        // validated FP32 input extent for the synchronous upload.
+                        let data = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), count as usize) };
+                        Some(MatrixRight::Packed { shape: input.shape, data })
+                    } else {
+                        None
+                    };
+                    command.emit(&mut builder, instruction, &values, packed)
+                })
                 .transpose()
                 .map_err(|error| {
                     invalid(format!(
@@ -424,6 +582,11 @@ mod tests {
         Transpose(u32, Shape),
         Tile(u32, Shape),
         Elementwise(u32, u32, u32),
+        InputWords(Shape),
+        CastWords(u32),
+        FullyConnected(u32, u32, Vec<f32>),
+        BatchedMatMul(u32, u32),
+        ShapedShader(u32, u32, Shape),
         Outputs(Vec<Value>),
     }
 
@@ -531,6 +694,60 @@ mod tests {
         u32::MAX
     }
 
+    unsafe extern "C" fn input_i32(h: Handle, shape: *const i32, _: *mut c_char, _: usize) -> u32 {
+        // SAFETY: the mock builder and four-dimensional input shape are live.
+        unsafe { record(h, Event::InputWords(*shape.cast::<Shape>())) }
+    }
+
+    unsafe extern "C" fn cast_words(h: Handle, value: u32, _: *mut c_char, _: usize) -> u32 {
+        // SAFETY: the mock builder handle is live.
+        unsafe { record(h, Event::CastWords(value)) }
+    }
+
+    unsafe extern "C" fn fully_connected(
+        h: Handle,
+        value: u32,
+        columns: u32,
+        context: *mut c_void,
+        fill: projection::FillWeights,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        let mut weights = vec![0.0; 2 * columns as usize];
+        // SAFETY: this fixture's dense input width is two, and the temporary
+        // writable span is disjoint from the caller's borrowed weights.
+        if unsafe { fill(context, weights.as_mut_ptr(), weights.len()) } != 0 {
+            return u32::MAX;
+        }
+        // SAFETY: the mock builder handle is live.
+        unsafe { record(h, Event::FullyConnected(value, columns, weights)) }
+    }
+
+    unsafe extern "C" fn batched_matmul(
+        h: Handle,
+        left: u32,
+        right: u32,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: the mock builder handle is live.
+        unsafe { record(h, Event::BatchedMatMul(left, right)) }
+    }
+
+    unsafe extern "C" fn shaped_shader(
+        h: Handle,
+        left: u32,
+        right: u32,
+        output: *const i32,
+        _: *const c_char,
+        _: usize,
+        _: *mut c_char,
+        _: usize,
+    ) -> u32 {
+        // SAFETY: the mock builder and four-dimensional output shape are live.
+        unsafe { record(h, Event::ShapedShader(left, right, *output.cast::<Shape>())) }
+    }
+
     fn mock_api() -> Api {
         Api {
             create,
@@ -547,6 +764,11 @@ mod tests {
             softmax: unary,
             reduce_mean: reduce,
             rms_normalization: rms,
+            input_i32,
+            cast_i64_words_to_f32: cast_words,
+            batched_matmul,
+            fully_connected,
+            add_shaped_gpu_operation: shaped_shader,
         }
     }
 
@@ -616,6 +838,101 @@ mod tests {
                 ]
             )
         });
+    }
+
+    #[test]
+    fn imports_int64_and_fills_projection_weights_without_uploading_the_source_as_a_tensor() {
+        let inputs = [
+            RegionInput {
+                shape: [1, 1, 1, 2],
+                storage: I64_CAST_REGION_INPUT,
+            },
+            RegionInput::float([1, 1, 2, 3]),
+        ];
+        let program = [instruction(
+            MATMUL,
+            0,
+            1,
+            [1, 1, 1, 3],
+            [1, 1, 1, 2, 3, 0, 0, 0],
+        )];
+        let plan = [
+            ValuePlan::Live,
+            ValuePlan::Unused,
+            ValuePlan::PackedProjection,
+        ];
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let api = mock_api();
+        let commands = Commands::resolve(&inputs, &program, &plan).unwrap();
+        // SAFETY: the FP32 initializer covers the six elements of the second input.
+        unsafe {
+            commands.compile(
+                &api,
+                &inputs,
+                &[None, NonNull::new(data.as_ptr().cast_mut())],
+                &program,
+                &plan,
+                &[2],
+            )
+        }
+        .unwrap();
+        EVENTS.with(|events| {
+            assert_eq!(
+                *events.borrow(),
+                [
+                    Event::InputWords([1, 1, 2, 2]),
+                    Event::CastWords(0),
+                    Event::Reshape(1, [1, 1, 1, 2]),
+                    Event::FullyConnected(2, 3, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
+                    Event::Outputs(vec![Value {
+                        id: 3,
+                        shape: [1, 1, 1, 3]
+                    }]),
+                ]
+            )
+        });
+    }
+
+    #[test]
+    fn chooses_small_shader_or_batched_matmul_at_the_existing_boundary() {
+        for rows in [4, 5] {
+            let left = [1, 2, rows, 3];
+            let right = [1, 1, 3, 7];
+            let output = [1, 2, rows, 7];
+            let inputs = [RegionInput::float(left), RegionInput::float(right)];
+            let program = [instruction(
+                MATMUL,
+                0,
+                1,
+                output,
+                [2, 1, rows, 3, 7, 0, 0, 0],
+            )];
+            let plan = [ValuePlan::Live; 3];
+            let api = mock_api();
+            let commands = Commands::resolve(&inputs, &program, &plan).unwrap();
+            // SAFETY: no constant pointers are supplied.
+            unsafe { commands.compile(&api, &inputs, &[None, None], &program, &plan, &[2]) }
+                .unwrap();
+            let matrix_call = if rows == 4 {
+                Event::ShapedShader(0, 1, output)
+            } else {
+                Event::BatchedMatMul(0, 1)
+            };
+            EVENTS.with(|events| {
+                assert_eq!(
+                    *events.borrow(),
+                    [
+                        Event::Input(left),
+                        Event::Input(right),
+                        matrix_call,
+                        Event::Outputs(vec![Value {
+                            id: 2,
+                            shape: output
+                        }]),
+                    ]
+                )
+            });
+        }
     }
 
     #[test]
