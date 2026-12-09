@@ -279,10 +279,10 @@ impl NgramMap {
             }
             let start = offset + n;
             let mut value_slot = None;
-            for candidate in 0..4 {
-                let existing = key.values[candidate].index;
+            for (candidate, record) in key.values.iter_mut().enumerate() {
+                let existing = record.index;
                 if existing == 0 {
-                    key.values[candidate] = ValueRecord {
+                    *record = ValueRecord {
                         index: start,
                         count: 0,
                         accepted: m as i16,

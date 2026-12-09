@@ -1,0 +1,2 @@
+onnx-genai: CPU decode budget 1 bounded the global Rayon pool (native prefill parallelism capped at 1 workers)
+Error: Custom { kind: InvalidInput, error: "complete-group target differs from the declared eligible set; increase the cache budget to fit active eligible experts or correct the requested placement" }

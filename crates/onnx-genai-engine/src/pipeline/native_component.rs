@@ -1254,6 +1254,7 @@ fn load_native_component(
         NativeDecodeDevice::Plugin {
             library,
             registration_name,
+            session_options,
             provider_name,
             require_full_graph,
             host_arenas,
@@ -1272,6 +1273,7 @@ fn load_native_component(
                 provider_name.clone(),
                 *require_full_graph,
                 Arc::clone(&cpu),
+                session_options.clone(),
             )
             .with_context(|| {
                 format!(

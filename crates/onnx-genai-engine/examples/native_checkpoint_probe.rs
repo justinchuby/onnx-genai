@@ -13,8 +13,17 @@ fn main() -> anyhow::Result<()> {
     let mut benchmark = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut offload_graph = false;
+    let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--plugin-option") => {
+                ensure!(
+                    args.len() >= 3,
+                    "--plugin-option requires KEY VALUE; supply one explicit plugin session entry"
+                );
+                plugin_entries.push((args[1].clone(), args[2].clone()));
+                args.drain(..3);
+            }
             Some("--plan-only") => {
                 plan_only = true;
                 args.remove(0);
@@ -51,6 +60,7 @@ fn main() -> anyhow::Result<()> {
                 device = NativeDecodeDevice::Plugin {
                     library: args[1].clone().into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: args[2].clone(),
                     require_full_graph: false,
                     dimension_overrides: vec![],
@@ -80,6 +90,7 @@ fn main() -> anyhow::Result<()> {
                 device = NativeDecodeDevice::HybridExperts {
                     library: args[1].clone().into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: args[2].clone(),
                     device_label: args[3].clone(),
                     offload_graph: false,
@@ -109,9 +120,25 @@ fn main() -> anyhow::Result<()> {
             _ => break,
         }
     }
+    let has_plugin_options = !plugin_entries.is_empty();
+    let session_options = onnx_runtime_ep_api::abi::PluginSessionOptions::new(plugin_entries)?;
+    match &mut device {
+        NativeDecodeDevice::Plugin {
+            session_options: selected,
+            ..
+        }
+        | NativeDecodeDevice::HybridExperts {
+            session_options: selected,
+            ..
+        } => *selected = session_options,
+        _ => ensure!(
+            !has_plugin_options,
+            "--plugin-option requires --plugin or --hybrid-experts; choose the intended provider before configuring it"
+        ),
+    }
     ensure!(
         args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),

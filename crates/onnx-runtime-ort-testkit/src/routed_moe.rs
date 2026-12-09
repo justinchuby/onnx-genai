@@ -402,3 +402,151 @@ pub fn unfused_reference(graph: &Graph, banks: [ValueId; 2]) -> Graph {
     }
     reference
 }
+
+/// Full-axis Softmax followed by two standard expert projections and ordered combine.
+pub fn softmax_first_fixture(
+    t: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    block: usize,
+    formats: [Option<Format>; 2],
+) -> Fixture {
+    let mut g = Graph::new();
+    g.opset_imports.insert(String::new(), 29);
+    let x = input(&mut g, "x", D::Float32, &[t, h]);
+    let logits = input(&mut g, "router", D::Float32, &[1, t, 3]);
+    let last = [("axis", A::Int(-1))];
+    let probability = op(&mut g, "Softmax", &[logits], D::Float32, &[1, t, 3], &last);
+    let flat_router = ints(&mut g, &[-1, 3]);
+    let flat_probability = op(
+        &mut g,
+        "Reshape",
+        &[probability, flat_router],
+        D::Float32,
+        &[t, 3],
+        &[],
+    );
+    let cast_float = [("to", A::Int(1))];
+    let probability = op(
+        &mut g,
+        "Cast",
+        &[flat_probability],
+        D::Float32,
+        &[t, 3],
+        &cast_float,
+    );
+    let k_value = ints(&mut g, &[k as i64]);
+    let routing = g.create_value(D::Float32, static_shape([t, k]));
+    let selected = g.create_value(D::Int64, static_shape([t, k]));
+    let mut node = Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(probability), Some(k_value)],
+        vec![routing, selected],
+    );
+    node.attributes.insert("axis".into(), A::Int(-1));
+    let top = g.insert_node(node);
+    let routing = op(&mut g, "Cast", &[routing], D::Float32, &[t, k], &cast_float);
+    let [w1, w2] = [
+        (["w1", "s1", "z1"], 2 * i, h, formats[0]),
+        (["w2", "s2", "z2"], h, i, formats[1]),
+    ]
+    .map(|(names, width, depth, format)| {
+        if format.is_some() {
+            encoded_bank(&mut g, names, width, depth, format)
+        } else {
+            bank(&mut g, names, width, depth, block)
+        }
+    });
+    let trans = [("transB", A::Int(1))];
+    let first = op(
+        &mut g,
+        "GroupedMatMul",
+        &[x, w1, selected],
+        D::Float32,
+        &[t, k, 2 * i],
+        &trans,
+    );
+    let split = ints(&mut g, &[i as i64, i as i64]);
+    let gate = g.create_value(D::Float32, static_shape([t, k, i]));
+    let up = g.create_value(D::Float32, static_shape([t, k, i]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Split",
+        vec![Some(first), Some(split)],
+        vec![gate, up],
+    );
+    node.attributes.insert("axis".into(), A::Int(-1));
+    g.insert_node(node);
+    let f =
+        |g: &mut Graph, name, inputs: &[ValueId]| op(g, name, inputs, D::Float32, &[t, k, i], &[]);
+    let neg = f(&mut g, "Neg", &[gate]);
+    let exp = f(&mut g, "Exp", &[neg]);
+    let one = f32_const(&mut g, 1.0);
+    let denom = f(&mut g, "Add", &[one, exp]);
+    let silu = f(&mut g, "Div", &[gate, denom]);
+    let act = f(&mut g, "Mul", &[silu, up]);
+    let act_shape = ints(&mut g, &[-1, i as i64]);
+    let id_shape = ints(&mut g, &[-1, 1]);
+    let act = op(
+        &mut g,
+        "Reshape",
+        &[act, act_shape],
+        D::Float32,
+        &[t * k, i],
+        &[],
+    );
+    let ids = op(
+        &mut g,
+        "Reshape",
+        &[selected, id_shape],
+        D::Int64,
+        &[t * k, 1],
+        &[],
+    );
+    let down = op(
+        &mut g,
+        "GroupedMatMul",
+        &[act, w2, ids],
+        D::Float32,
+        &[t * k, 1, h],
+        &trans,
+    );
+    let down_shape = ints(&mut g, &[-1, k as i64, h as i64]);
+    let down = op(
+        &mut g,
+        "Reshape",
+        &[down, down_shape],
+        D::Float32,
+        &[t, k, h],
+        &[],
+    );
+    let axis = ints(&mut g, &[2]);
+    let routing = op(
+        &mut g,
+        "Unsqueeze",
+        &[routing, axis],
+        D::Float32,
+        &[t, k, 1],
+        &[],
+    );
+    let weighted = op(&mut g, "Mul", &[down, routing], D::Float32, &[t, k, h], &[]);
+    let axis = ints(&mut g, &[1]);
+    let output = op(
+        &mut g,
+        "ReduceSum",
+        &[weighted, axis],
+        D::Float32,
+        &[t, h],
+        &[("keepdims", A::Int(0))],
+    );
+    g.value_mut(output).name = Some("output".into());
+    g.add_output(output);
+    Fixture {
+        graph: g,
+        selected,
+        banks: [w1, w2],
+        top,
+    }
+}

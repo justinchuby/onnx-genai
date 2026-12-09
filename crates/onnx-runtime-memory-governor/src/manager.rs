@@ -460,7 +460,7 @@ impl ManagerInner {
 
     fn next(&self) -> Result<u64, AllocationTransactionError> {
         self.next_identity
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| AllocationTransactionError::IdentityExhausted)
@@ -533,7 +533,7 @@ impl ProcessMemoryManager {
 
     pub fn with_limits(limits: ProcessMemoryLimits) -> Result<Self, BindingError> {
         let id = NEXT_MANAGER_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| BindingError::IdentityExhausted)?;

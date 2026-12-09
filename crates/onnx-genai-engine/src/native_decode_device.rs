@@ -38,6 +38,8 @@ pub enum NativeDecodeDevice {
     HybridExperts {
         library: std::path::PathBuf,
         registration_name: Option<String>,
+        /// Immutable options copied by the plugin factory before graph compilation.
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// The device label understood by the selected plugin.
         device_label: String,
@@ -52,6 +54,8 @@ pub enum NativeDecodeDevice {
     Plugin {
         library: std::path::PathBuf,
         registration_name: Option<String>,
+        /// Immutable options copied by the plugin factory before graph compilation.
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// Require every executable node to be admitted by the selected plugin.
         require_full_graph: bool,
@@ -103,6 +107,7 @@ pub(crate) fn hybrid_expert_execution_provider(
         host_arenas,
         cache,
         offload_graph,
+        session_options,
     } = device
     else {
         anyhow::bail!(
@@ -113,7 +118,12 @@ pub(crate) fn hybrid_expert_execution_provider(
     let resources = prepare_plugin_host_arenas(cpu.as_ref(), library, Some(*host_arenas))?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
-        library.clone(), registration_name.clone(), provider_name.clone(), device_label.clone(), cpu.clone(),
+        library.clone(),
+        registration_name.clone(),
+        provider_name.clone(),
+        device_label.clone(),
+        cpu.clone(),
+        session_options.clone(),
     ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?
         .without_cpu_fallback();
     let provider = cpu
@@ -125,8 +135,12 @@ pub(crate) fn hybrid_expert_execution_provider(
     let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
         std::sync::Arc::new(
             onnx_runtime_session::PluginExecutionProvider::new(
-                library.clone(), registration_name.clone(), provider_name.clone(),
-                device_label.clone(), provider,
+                library.clone(),
+                registration_name.clone(),
+                provider_name.clone(),
+                device_label.clone(),
+                provider,
+                session_options.clone(),
             ).with_context(|| format!(
                 "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
                 library.display()
@@ -172,6 +186,7 @@ pub(crate) fn plugin_execution_provider(
     provider_name: String,
     require_full_graph: bool,
     cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
     let provider = onnx_runtime_session::PluginExecutionProvider::new(
         library,
@@ -179,6 +194,7 @@ pub(crate) fn plugin_execution_provider(
         provider_name.clone(),
         provider_name,
         cpu,
+        session_options,
     )?;
     Ok(if require_full_graph {
         provider.without_cpu_fallback()
@@ -258,6 +274,7 @@ mod tests {
                 "metal".into(),
                 require_full_graph,
                 Arc::clone(&cpu),
+                Default::default(),
             )
             .unwrap();
             assert_eq!(
@@ -289,6 +306,7 @@ mod tests {
                 "ml_drift".into(),
                 true,
                 cpu.clone(),
+                Default::default(),
             )
         };
         let allocator = selected_provider("ml_drift:metal")?
@@ -359,6 +377,7 @@ mod tests {
                 NativeDecodeDevice::Plugin {
                     library: plugin.clone().into(),
                     registration_name: Some("ml_drift:metal".into()),
+                    session_options: Default::default(),
                     provider_name: "metal".into(),
                     require_full_graph: true,
                     dimension_overrides: dimensions,
@@ -535,6 +554,7 @@ mod tests {
                 NativeDecodeDevice::Plugin {
                     library: mlx.into(),
                     registration_name: None,
+                    session_options: Default::default(),
                     provider_name: "mlx".into(),
                     require_full_graph: true,
                     dimension_overrides: Vec::new(),
@@ -693,6 +713,7 @@ mod tests {
         let template = NativeDecodeDevice::Plugin {
             library: plugin.into(),
             registration_name: Some(format!("ml_drift:{backend}")),
+            session_options: Default::default(),
             provider_name: backend.clone(),
             require_full_graph: true,
             dimension_overrides: ports

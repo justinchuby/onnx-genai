@@ -117,6 +117,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
                     "mlx_dynamic_experts",
                     "mlx",
                     host.clone(),
+                    Default::default(),
                 )
                 .unwrap(),
             );

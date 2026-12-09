@@ -401,7 +401,7 @@ impl HostPool {
 /// ```
 ///
 /// So Rust's ownership of the allocation is given up for exactly the window in
-/// which it is shared: [`Box::into_raw`] on the way in, [`Box::from_raw`] in
+/// which it is shared: [`Box::into_non_null`] on the way in, [`Box::from_raw`] in
 /// `Drop` on the way out. In between there is no `Box` and no reference to
 /// conflict with, and the raw pointer is never retagged however many times it
 /// is moved. It is still an owning handle — this type frees the slot — so
@@ -412,8 +412,7 @@ impl PoolSlot {
     /// A fresh slot holding `pool`.
     fn new(pool: HostPool) -> Self {
         crate::dispatch_probe::count(crate::dispatch_probe::Event::DispatchAlloc);
-        // SAFETY: `Box::into_raw` never returns null.
-        Self(unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(pool))) })
+        Self(Box::into_non_null(Box::new(pool)))
     }
 
     /// Overwrites the slot for the next `Run`.

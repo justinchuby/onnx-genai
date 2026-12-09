@@ -51,6 +51,27 @@ fn gguf_views_preserve_typed_facts_canonical_rectangular_shape_and_borrowed_payl
     assert_eq!(view.data.len(), 24);
     assert_eq!(view.data.as_ptr(), bytes[bytes.len() - 24..].as_ptr());
 }
+
+#[test]
+fn gguf_e4m3fn_keeps_scalar_geometry_and_borrows_the_encoded_bytes() {
+    let payload = [0x00, 0x01, 0x7e, 0x7f, 0x80, 0xff];
+    let mut bytes = wire::container(
+        &facts(),
+        &[("fp8".into(), 43, vec![2, 3], payload.to_vec())],
+    );
+    let views = gguf_views(&bytes).unwrap();
+    let view = &views.tensors["fp8"];
+    assert_eq!(view.dtype, onnx_runtime_ir::DataType::Float8E4M3FN);
+    assert_eq!(view.shape, [2, 3]);
+    assert!(view.decoded_shape.is_none() && view.packed_format.is_none());
+    assert_eq!(view.data, payload);
+    assert_eq!(
+        view.data.as_ptr(),
+        bytes[bytes.len() - payload.len()..].as_ptr()
+    );
+    bytes.pop();
+    assert!(gguf_views(&bytes).is_err());
+}
 #[test]
 fn gguf_views_distinguish_missing_and_wrong_type_and_reject_duplicates_and_truncation() {
     let mut facts = facts();

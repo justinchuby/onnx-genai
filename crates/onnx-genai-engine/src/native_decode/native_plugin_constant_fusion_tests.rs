@@ -116,6 +116,7 @@ fn native_session(
         "mlx",
         "mlx",
         Arc::clone(&cpu),
+        Default::default(),
     )?);
     let bytes = onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?
         .encode_to_vec();

@@ -47,10 +47,7 @@
 # miri.yml`'s `cargo +nightly` is unaffected.
 
 [toolchain]
-# Matches what CI runners had resolved `stable` to when this was pinned:
-# `rustc 1.98.0 (88d9e12ae 2026-08-18)`, read from the job logs and confirmed
-# byte-identical to a local `rustup toolchain install 1.98.0`.
-channel = "1.98.0"
+channel = "1.100.1"
 profile = "minimal"
 # `profile = "minimal"` omits clippy and rustfmt, and `cargo llvm-cov` in the
 # coverage jobs needs `llvm-tools-preview`. rustup installs everything listed

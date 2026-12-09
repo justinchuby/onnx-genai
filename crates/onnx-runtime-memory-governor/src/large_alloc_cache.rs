@@ -752,7 +752,7 @@ impl DeviceAllocator for LargeAllocCache {
             // exceed the budget even transiently.
             let admitted = self
                 .retained_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                     let next = held.saturating_add(bytes as u64);
                     (next <= self.policy.budget_bytes() as u64).then_some(next)
                 })

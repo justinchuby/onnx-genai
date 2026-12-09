@@ -188,7 +188,7 @@ static GLOBAL_UNACCOUNTED_COMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// `Drop` infallible.
 fn subtract_counted(counter: &AtomicU64, amount: u64) {
     let clamped = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             Some(current.saturating_sub(amount))
         })
         .is_ok_and(|previous| previous < amount);
@@ -1319,7 +1319,7 @@ impl CudaVmmAllocator {
             &mut <CudaVirtualBacking as onnx_runtime_virtual_memory::ReservationBacking>::Reservation,
             &CudaVirtualBacking,
         ) -> R,
-    {
+{
         let mut arena = self.lock();
         f(&mut arena.reservation, &self.backing)
     }

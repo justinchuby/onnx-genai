@@ -714,6 +714,7 @@ pub(crate) mod routed_moe;
 // dead code.
 mod dequantize_packed;
 mod dequantize_packed_gather;
+mod expert_shapes;
 pub mod governed_weight_cache;
 mod grouped_matmul;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

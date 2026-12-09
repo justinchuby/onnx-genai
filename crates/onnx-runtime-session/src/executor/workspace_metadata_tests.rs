@@ -881,3 +881,344 @@ fn exact_execution_collection_rejects_even_a_live_bounded_instance() {
         }
     }
 }
+
+#[derive(Debug, Default)]
+struct RebindObservations {
+    compiles: AtomicUsize,
+    preparations: AtomicUsize,
+    resets: AtomicUsize,
+    fail_reset: AtomicBool,
+}
+#[derive(Debug, Default)]
+struct RebindProvider(Arc<RebindObservations>);
+struct RebindKernel(Arc<RebindObservations>);
+impl Kernel for RebindKernel {
+    fn check_input_shape_rebind(
+        &self,
+        previous: &[Vec<usize>],
+        next: &[Vec<usize>],
+    ) -> std::result::Result<(), &'static str> {
+        if previous.len() == 2
+            && next.len() == 2
+            && previous[0].len() == 2
+            && next[0].len() == 2
+            && previous[0][1..] == next[0][1..]
+            && previous[1] == next[1]
+        {
+            Ok(())
+        } else {
+            Err("rebind probe requires identical fixed contraction/bank axes and input ranks")
+        }
+    }
+    fn workspace_requirement(
+        &self,
+        _: &[TensorMetadata<'_>],
+        _: &[OutputMetadata<'_>],
+    ) -> EpResult<WorkspacePreparation> {
+        Ok(WorkspacePreparation::Ready(requirement(64)))
+    }
+    fn prepare_constant_inputs(
+        &mut self,
+        _: &[Option<KernelConstantInput<'_>>],
+        _: &dyn ExecutionProvider,
+    ) -> EpResult<()> {
+        self.0.preparations.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> EpResult<()> {
+        Ok(())
+    }
+}
+impl ExecutionProvider for RebindProvider {
+    fn name(&self) -> &str {
+        "graph-kernel-rebind-probe"
+    }
+    fn device_type(&self) -> DeviceType {
+        DeviceType::Cpu
+    }
+    fn device_id(&self) -> onnx_runtime_ir::DeviceId {
+        onnx_runtime_ir::DeviceId::cpu()
+    }
+    fn initialize(&mut self, _: &onnx_runtime_ep_api::EpConfig) -> EpResult<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> EpResult<()> {
+        Ok(())
+    }
+    fn supports_op(
+        &self,
+        _: &Node,
+        _: u64,
+        _: &[Shape],
+        _: &[DataType],
+        _: &[TensorLayout],
+    ) -> KernelMatch {
+        KernelMatch::Supported {
+            cost: onnx_runtime_ep_api::Cost::ZERO,
+            workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            required_input_layouts: None,
+            output_layouts: vec![],
+        }
+    }
+    fn get_kernel(&self, _: &Node, _: &[Vec<usize>], _: u64) -> EpResult<Box<dyn Kernel>> {
+        self.0.compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(RebindKernel(self.0.clone())))
+    }
+    fn get_graph_kernel(
+        &self,
+        request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        self.get_kernel(request.node, shapes, opset)
+    }
+    fn allocate(&self, _: usize, _: usize) -> EpResult<onnx_runtime_ep_api::DeviceBuffer> {
+        Err(EpError::KernelFailed(
+            "rebind probe never allocates payload".into(),
+        ))
+    }
+    fn deallocate(&self, _: onnx_runtime_ep_api::DeviceBuffer) -> EpResult<()> {
+        Ok(())
+    }
+    fn copy(
+        &self,
+        _: &onnx_runtime_ep_api::DeviceBuffer,
+        _: &mut onnx_runtime_ep_api::DeviceBuffer,
+        _: usize,
+    ) -> EpResult<()> {
+        Ok(())
+    }
+    fn copy_async(
+        &self,
+        _: &onnx_runtime_ep_api::DeviceBuffer,
+        _: &mut onnx_runtime_ep_api::DeviceBuffer,
+        _: usize,
+    ) -> EpResult<onnx_runtime_ep_api::Fence> {
+        Err(EpError::KernelFailed(
+            "rebind probe never copies payload".into(),
+        ))
+    }
+    fn sync(&self) -> EpResult<()> {
+        Ok(())
+    }
+    fn reset_owned_device_graph(&self, _: DeviceGraphToken) -> EpResult<bool> {
+        self.0.resets.fetch_add(1, Ordering::Relaxed);
+        if self.0.fail_reset.swap(false, Ordering::Relaxed) {
+            return Err(EpError::KernelFailed(
+                "injected owned graph reset refusal".into(),
+            ));
+        }
+        Ok(true)
+    }
+}
+struct RebindFixture {
+    graph: Box<Graph>,
+    node: NodeId,
+    provider: Box<RebindProvider>,
+    cache: KernelCache,
+    config: ExecutorArtifactConfig,
+    readiness: ProviderArtifactReadiness,
+    mask: Vec<bool>,
+    dtypes: Vec<DataType>,
+    facts: KernelShapeFacts,
+    resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+    scope: onnx_runtime_ep_api::GraphKernelScope,
+    graph_request: bool,
+    constants: Vec<u8>,
+    tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
+}
+impl RebindFixture {
+    fn new() -> Self {
+        let provider = Box::new(RebindProvider::default());
+        let config = ExecutorArtifactConfig::issue(
+            provider.executor_artifact_policy().unwrap(),
+            issue_executor_instance_id().unwrap(),
+        )
+        .unwrap();
+        let mut graph = Box::new(Graph::new());
+        graph.opset_imports.insert(String::new(), 29);
+        let n = graph.intern_symbol("N");
+        let x = graph.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![Dim::Symbolic(n), Dim::Static(4)],
+        );
+        graph.add_input(x);
+        let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
+        let y = graph.create_value(DataType::Float32, vec![Dim::Symbolic(n), Dim::Static(4)]);
+        graph.add_output(y);
+        let node = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
+        Self {
+            graph,
+            node,
+            provider,
+            cache: KernelCache::default(),
+            config,
+            readiness: ProviderArtifactReadiness::default(),
+            mask: vec![false, true],
+            dtypes: vec![DataType::Float32; 2],
+            facts: Default::default(),
+            resources: None,
+            scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
+                provider: config.provider(),
+                executor: config.executor(),
+                generation: config.generation(),
+            },
+            graph_request: true,
+            constants: vec![0; 16],
+            tokens: [None; DeviceGraphSlot::COUNT],
+        }
+    }
+    fn get(&mut self, rows: usize) -> Result<(usize, KernelKey)> {
+        let shapes = vec![vec![rows, 4], vec![4]];
+        let constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: DataType::Float32,
+                shape: &[4],
+                bytes: &self.constants,
+            }),
+        ];
+        let node = self.graph.node(self.node);
+        let request = self
+            .graph_request
+            .then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                initializer_resolver: None,
+                execution_resources: self.resources.as_ref(),
+                scope: self.scope,
+                graph: &self.graph,
+                node,
+                inputs: &node.inputs,
+            });
+        let (cached, key) = self.cache.get_or_create(
+            self.node,
+            node,
+            &shapes,
+            &self.dtypes,
+            &self.mask,
+            &constants,
+            29,
+            self.facts,
+            self.config,
+            &mut self.readiness,
+            self.provider.as_ref(),
+            self.tokens,
+            request,
+        )?;
+        Ok((
+            cached.kernel.as_ref() as *const dyn Kernel as *const () as usize,
+            key,
+        ))
+    }
+}
+#[test]
+fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() {
+    let mut fixture = RebindFixture::new();
+    let (pointer, old) = fixture.get(1).unwrap();
+    let validity = collection_evidence(&fixture.cache.entries[&old]);
+    assert!(validity.is_current());
+    let epoch = fixture.readiness.checked_next_epoch().unwrap();
+    let (new_pointer, new) = fixture.get(7).unwrap();
+    assert_eq!(pointer, new_pointer);
+    assert_ne!(old, new);
+    assert!(!fixture.cache.entries.contains_key(&old));
+    assert_eq!(fixture.cache.entries.len(), 1);
+    assert!(!validity.is_current());
+    assert!(fixture.cache.entries[&new].workspace.borrow().is_none());
+    assert_ne!(fixture.readiness.checked_next_epoch().unwrap(), epoch);
+    assert_eq!(fixture.cache.misses, 2);
+    assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.provider.0.preparations.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.get(1).unwrap().0, pointer);
+    assert!(!fixture.cache.entries.contains_key(&new));
+}
+#[test]
+fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
+    for case in 0..9 {
+        let mut fixture = RebindFixture::new();
+        if case == 8 {
+            let manager = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
+            fixture.resources = Some(Arc::new(
+                onnx_runtime_ep_api::resources::ExecutionResources::new(
+                    onnx_runtime_ep_api::resources::ResourceDomain::new(&manager),
+                    vec![],
+                )
+                .unwrap(),
+            ));
+        }
+        let (_, old) = fixture.get(1).unwrap();
+        match case {
+            0 => fixture.mask[1] = false,
+            1 => fixture.facts.capture_eligible = true,
+            2 => fixture.scope = onnx_runtime_ep_api::GraphKernelScope::Unscoped,
+            3 => {
+                fixture.config = ExecutorArtifactConfig::issue(
+                    fixture.provider.executor_artifact_policy().unwrap(),
+                    fixture.config.executor(),
+                )
+                .unwrap()
+            }
+            4 => fixture.graph_request = false,
+            5 => fixture.constants = vec![1; 16],
+            6 => {
+                let manager = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
+                fixture.resources = Some(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        onnx_runtime_ep_api::resources::ResourceDomain::new(&manager),
+                        vec![],
+                    )
+                    .unwrap(),
+                ));
+            }
+            7 => fixture.dtypes[0] = DataType::Float64,
+            8 => {
+                let previous = fixture.resources.as_ref().unwrap();
+                let store = onnx_runtime_loader::WeightStore::new();
+                let next = Arc::new(
+                    previous
+                        .with_initializer_sources(store.retained_external_mappings())
+                        .unwrap(),
+                );
+                assert!(!Arc::ptr_eq(previous, &next));
+                fixture.resources = Some(next);
+            }
+            _ => unreachable!(),
+        }
+        fixture.get(2).unwrap();
+        assert!(fixture.cache.entries.contains_key(&old), "case {case}");
+        assert_eq!(
+            fixture.provider.0.compiles.load(Ordering::Relaxed),
+            2,
+            "case {case}"
+        );
+    }
+}
+#[test]
+fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
+    let mut fixture = RebindFixture::new();
+    let (pointer, old) = fixture.get(1).unwrap();
+    let validity = collection_evidence(&fixture.cache.entries[&old]);
+    let epoch = fixture.readiness.checked_next_epoch().unwrap();
+    let misses = fixture.cache.misses;
+    fixture.tokens[0] = Some(DeviceGraphToken::new(
+        onnx_runtime_ep_api::DeviceGraphOwner::new(),
+        DeviceGraphSlot::Primary,
+        1,
+    ));
+    fixture.provider.0.fail_reset.store(true, Ordering::Relaxed);
+    assert!(
+        fixture
+            .get(3)
+            .unwrap_err()
+            .to_string()
+            .contains("injected owned graph reset refusal")
+    );
+    assert!(fixture.cache.entries.contains_key(&old));
+    assert_eq!(fixture.cache.entries.len(), 1);
+    assert!(validity.is_current());
+    assert_eq!(fixture.cache.misses, misses);
+    assert_eq!(fixture.readiness.checked_next_epoch().unwrap(), epoch);
+    assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.get(3).unwrap().0, pointer);
+    assert!(!validity.is_current());
+}

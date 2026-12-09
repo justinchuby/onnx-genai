@@ -283,7 +283,7 @@ pub struct ResourceScope(Arc<ScopeInner>);
 impl ResourceScope {
     pub fn new(lease: Box<dyn NativeResourceLease>) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| EpError::KernelFailed("native resource scope identities exhausted; recreate the runtime process before preparing more scopes".into()))?;
         Ok(Self(Arc::new(ScopeInner {
             id: ResourceScopeId(NonZeroU64::new(id).expect("scope identities start at one")),

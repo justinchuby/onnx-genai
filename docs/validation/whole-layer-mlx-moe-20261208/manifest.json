@@ -1,0 +1,15 @@
+{
+  "scope": "whole-layer partition and numerical correctness only",
+  "host": "Apple M1 Max; macOS 27.0.1 (26A434)",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "base_commit": "46f44c7b3063e59155b6ecc348d2a0186c11a869",
+  "plugin_sha256": "db9a42e3483f7bc1440ef556d24e739d151ca7d781e592f671a4232e0f1c321a",
+  "test_source_sha256": "8beba54a558ac73a9be5d5fe2894c3f2c6b8bd3d6c5c31e1749ef2070988ed31",
+  "lock_inode": 366497966,
+  "sha256": {
+    "test.log.gz": "ac916c62615051a4d8e525de7a0c195c7d39f45a7a74fa0f2f2c05b85faee5ba",
+    "trace.json.gz": "1e82e9d7a84ac0288ccc3e36fcedf724b3a5f94c575c9b5eae8de648ecf42774",
+    "clippy.log.gz": "08b39e5cf25cd67f050666e4f610cdfdf5be7abecb22bf32ed1f934d86b79e8d"
+  },
+  "test_executable_sha256": "82c671c82f58890225c73e7bc65fb47d01d1cffa3d14671df49e6dcb1b64f357"
+}

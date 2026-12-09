@@ -1,0 +1,142 @@
+{
+  "fixed": {
+    "arms": {
+      "baseline": {
+        "process_medians_us": [
+          472.333,
+          397.9585,
+          422.6665,
+          393.1255,
+          408.6875,
+          377.2085
+        ],
+        "median_us": 403.323,
+        "range_us": [
+          377.2085,
+          472.333
+        ],
+        "first_call_median_us": 135564.583,
+        "first_call_range_us": [
+          129780.25,
+          1530175.25
+        ]
+      },
+      "null": {
+        "process_medians_us": [
+          390.104,
+          398.854,
+          392.25,
+          394.583,
+          394.5,
+          392.104
+        ],
+        "median_us": 393.375,
+        "range_us": [
+          390.104,
+          398.854
+        ],
+        "first_call_median_us": 823373.7295,
+        "first_call_range_us": [
+          130111.792,
+          837229.917
+        ]
+      },
+      "candidate": {
+        "process_medians_us": [
+          407.396,
+          367.5205,
+          361.9165,
+          365.6665,
+          367.875,
+          368.3965
+        ],
+        "median_us": 367.69775,
+        "range_us": [
+          361.9165,
+          407.396
+        ],
+        "first_call_median_us": 848680.8125,
+        "first_call_range_us": [
+          841336.25,
+          865065.75
+        ]
+      }
+    },
+    "pooled_baseline_median_us": 394.5415,
+    "aa_discrepancy_fraction": 0.025288846520495678,
+    "baseline_noise_fraction": 0.2411013797027689,
+    "candidate_improvement_fraction": 0.06803783632393545,
+    "candidate_wins_every_block": false,
+    "improvement_qualified": false
+  },
+  "mutable": {
+    "arms": {
+      "baseline": {
+        "process_medians_us": [
+          391.7915,
+          397.6665,
+          397.854,
+          392.958,
+          385.125,
+          417.583
+        ],
+        "median_us": 395.31225,
+        "range_us": [
+          385.125,
+          417.583
+        ],
+        "first_call_median_us": 131110.5625,
+        "first_call_range_us": [
+          129617.458,
+          827717.292
+        ]
+      },
+      "null": {
+        "process_medians_us": [
+          396.5835,
+          396.146,
+          377.479,
+          397.458,
+          401.2915,
+          395.2915
+        ],
+        "median_us": 396.36475,
+        "range_us": [
+          377.479,
+          401.2915
+        ],
+        "first_call_median_us": 827205.9795,
+        "first_call_range_us": [
+          131400.542,
+          841847.416
+        ]
+      },
+      "candidate": {
+        "process_medians_us": [
+          412.729,
+          369.417,
+          365.146,
+          346.5,
+          369.5,
+          378.8125
+        ],
+        "median_us": 369.4585,
+        "range_us": [
+          346.5,
+          412.729
+        ],
+        "first_call_median_us": 851183.1045,
+        "first_call_range_us": [
+          839568.959,
+          856822.459
+        ]
+      }
+    },
+    "pooled_baseline_median_us": 396.36475,
+    "aa_discrepancy_fraction": 0.002655382447606658,
+    "baseline_noise_fraction": 0.10117953223640598,
+    "candidate_improvement_fraction": 0.06788255010063327,
+    "candidate_wins_every_block": false,
+    "improvement_qualified": false
+  }
+}

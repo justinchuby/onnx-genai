@@ -712,7 +712,7 @@ impl Executor {
             }
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let nonce = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |value| value.checked_add(1)).map_err(|_| private_error("private Host arena identity space exhausted; reload the session instead of accepting a stale ticket"))?;
+        let nonce = NEXT.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |value| value.checked_add(1)).map_err(|_| private_error("private Host arena identity space exhausted; reload the session instead of accepting a stale ticket"))?;
         let nonce = std::num::NonZeroU64::new(nonce).ok_or_else(|| {
             private_error(
                 "private Host arena issued a zero identity; preserve original owners and reload",

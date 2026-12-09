@@ -1,0 +1,34 @@
+{
+  "scope": "structural capture is qualified separately; latency improvement is unqualified under the preregistered criterion",
+  "protocol_commit": "a82f4069d8130bda758533d6299d3b18e9b0bbeb",
+  "base_commit": "efa6754bf08783bbf7966fe81d2899609acdbd65",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "host": "Apple M1 Max; macOS 27.0.1",
+  "host_sha256": "873e56659c9f5e9eb294b3eb0341e8e592a74a956a0d0fcb44e7b5f2c8f62fa7",
+  "source_sha256": {
+    "crates/onnx-runtime-session/src/executor/native_graph_tests.rs": "dd307ecaa5a016602b45f6e30c506fe224ffd09d5876401a83f5073d24a937f1"
+  },
+  "baseline_mlx_merge_commit": "7494ea70089216ac56c60346ba4526b3752f1fc9",
+  "candidate_mlx_merge_commit": "d9f87534b1469b86e4ee122eaafeb929cda95c50",
+  "sha256": {
+    "original-dynamic.log.gz": "3a2f562e19a9ebe72fdc75b5b9275ef6a89ed179c7d982155b6142a3de40458f",
+    "summary.json": "33b2be4f299cb77ba906f38a7dcce3bc3c13f2b97c72a940d50ca703cc5e5208",
+    "run.py": "65031ee7950bcb754e328fb2a808a3c3b80ca23ae3c8603fc501b0af39b15a56",
+    "cohort.tar.gz": "12e4618793c72232a83685fa2baaffb06e56bee19fc836713a05b862116da5ac",
+    "clippy.log.gz": "d3174b63911bddda1b378362dc87d1a0c6566315878263d0d3eace5ec5b1d300",
+    "original-mutable.log.gz": "00e02630001fdc4ae5eef76d2867822e37cd74bcf6200dbc2ed2979610c6bb9e",
+    "host-build.log.gz": "06ee1464935b25b09dc9fa587ffb6285917e6168b3224823fcf343b15a919750",
+    "README.md": "ca9a739f202207b6d833b3c9cdd9b0e78dba8d1ab32b6f67918f4503496926af",
+    "results.json.gz": "13951fc2f79d71840c2a53c7043cbcfb2464ecd6d9f1fd6a94204ee850c8ad7e",
+    "host-build.jsonl.gz": "77f84d8aca24e3aa2fde53e5d49ae0fc6e12042cdbb4b32a41d83d1757f88b47",
+    "original-fixed.log.gz": "778fde5438b27f8e74593c9ae04360e8c91768397648c67028cdaff9c87aae71",
+    "protocol.json": "30b72efb4ac929a2e4e029b708906be3e8a0d1ebd46c6a7681fd91c910c85588",
+    "verify.py": "acce650bd78c9928e89cd0dce6610a9c0ff35f4a76475b60a7ddafcaec132ce9",
+    "host-build.json": "74591448b758207107b22b31ffd810ae50e88e7604ead282978c27ab5dd726af",
+    "analyze.py": "4c8c3677badfa425f3557596cab1da9b51b638112c74b6eb255f138e52cf2040"
+  },
+  "sdk_sha256": {
+    "lib/libmlx.dylib": "8fc72c11fe0df77bbaf47dd42f1f40482ede7bf99780917eb4245e0cb8f9b2ec",
+    "lib/libmlxc.dylib": "672d1f8f6e1217f652c789381df093445d4dace8fad8763b2487a3a57f04d46f"
+  }
+}

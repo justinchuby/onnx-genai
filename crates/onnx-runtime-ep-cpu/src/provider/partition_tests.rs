@@ -166,3 +166,75 @@ fn explicit_expert_partition_preparation_canonicalizes_both_disjoint_boundaries(
     assert!(f.graph.try_node(f.expert_decode).is_none());
     assert_eq!(f.graph.node(f.grouped).op_type, "PackedGroupedMatMul");
 }
+
+fn transpose_expert_bank(f: &mut Fixture) -> NodeId {
+    let bank = f.graph.node(f.grouped).inputs[1].unwrap();
+    let shape = f.graph.value(bank).shape.clone();
+    let view = f.graph.create_named_value(
+        "transposed_expert_bank",
+        DataType::Float32,
+        vec![shape[0], shape[2], shape[1]],
+    );
+    let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(bank)], vec![view]);
+    transpose
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    let id = f.graph.insert_node(transpose);
+    f.graph.replace_input(f.grouped, 1, Some(view));
+    f.graph
+        .node_mut(f.grouped)
+        .attributes
+        .insert("transB".into(), Attribute::Int(0));
+    id
+}
+#[test]
+fn transposed_grouped_bank_is_canonical_before_quantized_partition_preparation() {
+    let host = cpu();
+    let hybrid = host
+        .fork_with_all_expert_body_provider(
+            std::sync::Arc::new(cpu()),
+            onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(
+                onnx_runtime_ep_api::ExpertCachePolicy::new(2 << 20, 0.5, 8).unwrap(),
+            ),
+        )
+        .unwrap();
+    for shared in [false, true] {
+        let mut f = fixture(&[4, 32], shared);
+        let transpose = transpose_expert_bank(&mut f);
+        run(&mut f.graph, hybrid.partition_preparation_passes());
+        assert!(f.graph.try_node(transpose).is_none());
+        if shared {
+            assert!(f.graph.try_node(f.expert_decode).is_some());
+            let grouped = f.graph.node(f.grouped);
+            assert_eq!(grouped.op_type, "GroupedMatMul");
+            assert_eq!(grouped.attr("transB").and_then(Attribute::as_int), Some(1));
+        } else {
+            assert!(f.graph.try_node(f.expert_decode).is_none());
+            assert_eq!(
+                f.graph.node(f.grouped).op_type,
+                onnx_runtime_ir::quantized_grouped::PACKED_OP
+            );
+        }
+    }
+}
+#[test]
+fn observed_transposed_bank_keeps_decode_and_its_original_output() {
+    let host = cpu();
+    let hybrid = host
+        .fork_with_all_expert_body_provider(
+            std::sync::Arc::new(cpu()),
+            onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(
+                onnx_runtime_ep_api::ExpertCachePolicy::new(2 << 20, 0.5, 8).unwrap(),
+            ),
+        )
+        .unwrap();
+    let mut f = fixture(&[4, 32], false);
+    let transpose = transpose_expert_bank(&mut f);
+    let view = f.graph.node(transpose).outputs[0].unwrap();
+    f.graph.add_output(view);
+    run(&mut f.graph, hybrid.partition_preparation_passes());
+    assert!(f.graph.try_node(transpose).is_some());
+    assert!(f.graph.try_node(f.expert_decode).is_some());
+    assert_eq!(f.graph.node(f.grouped).op_type, "GroupedMatMul");
+    assert!(f.graph.outputs.contains(&view));
+}

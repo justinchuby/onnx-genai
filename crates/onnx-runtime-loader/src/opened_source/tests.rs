@@ -32,7 +32,7 @@ impl ExternalMappingAdmission for Policy {
     ) -> Result<Box<dyn ExternalMappingLease>, SourceCheckError> {
         let bytes = usize::try_from(bytes)?;
         self.active
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 n.checked_add(bytes).filter(|n| *n <= self.limit)
             })
             .map_err(|_| std::io::Error::other("opened mapping quota denied"))?;
@@ -641,14 +641,15 @@ fn admitted_gguf_group_semantic_errors_preserve_original_ordered_source_labels_p
     let LoaderError::OpenedSourceValidation { label, source } = error else {
         panic!("semantic group parsing must retain opened-source validation context")
     };
-    for (ordinal, file, name) in [
-        (0, "upper.gguf", "selected-upper.gguf"),
-        (1, "root.gguf", "selected-root.gguf"),
-        (2, "lower.gguf", "selected-lower.gguf"),
+    for (ordinal, name) in [
+        (0, "selected-upper.gguf"),
+        (1, "selected-root.gguf"),
+        (2, "selected-lower.gguf"),
     ] {
         assert!(label.contains(&format!("member {ordinal}:")), "{label}");
         assert!(
-            label.contains(name) && label.contains(directory.0.join(file).to_str().unwrap()),
+            label.contains(name)
+                && label.contains(&sources[ordinal].source().path().display().to_string()),
             "{label}"
         );
     }

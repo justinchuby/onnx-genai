@@ -55,6 +55,19 @@ struct Factory {
     >,
 }
 type GetFactory = unsafe extern "C" fn(u32, *mut *const Factory, *mut c_char, usize) -> i32;
+
+/// Context must retain the typed admission cause. A failed reservation is not
+/// evidence that the plugin image could not be loaded, nor permission to replay.
+#[derive(Debug, thiserror::Error)]
+#[error("prepare {class:?} native arena from {path} ({requested_bytes} requested bytes): {source}")]
+struct PreparationError {
+    path: std::path::PathBuf,
+    class: ResourceClass,
+    requested_bytes: u64,
+    #[source]
+    source: EpError,
+}
+
 fn failure(operation: &str, status: i32, message: &[c_char]) -> EpError {
     let bytes: Vec<u8> = message
         .iter()
@@ -134,14 +147,25 @@ impl NativeArenaFactory {
         class: ResourceClass,
         requested_bytes: u64,
     ) -> Result<ResourceScope> {
-        prepare(&self.image, funding, class, requested_bytes).map_err(|source| {
-            EpError::EpLoadFailed {
-                path: self.path.clone(),
-                reason: format!(
-                    "prepare {class:?} native arena ({requested_bytes} requested bytes): {source}"
-                ),
-            }
-        })
+        prepare(&self.image, funding, class, requested_bytes)
+            .map_err(|source| preparation_error(&self.path, class, requested_bytes, source))
+    }
+}
+
+fn preparation_error(
+    path: &std::path::Path,
+    class: ResourceClass,
+    requested_bytes: u64,
+    source: EpError,
+) -> EpError {
+    EpError::Backend {
+        operation: "prepare native resource arena",
+        source: Box::new(PreparationError {
+            path: path.to_path_buf(),
+            class,
+            requested_bytes,
+            source,
+        }),
     }
 }
 
@@ -370,7 +394,7 @@ mod tests {
             .expect("set NXRT_MLX_PLUGIN_PATH to the resource-enabled MLX plugin dylib");
         // SAFETY: this explicit test selects a plugin implementing the native factory ABI.
         let image = super::super::code::NativeCodeImage::new(
-            unsafe { libloading::Library::new(path) }.unwrap(),
+            unsafe { libloading::Library::new(&path) }.unwrap(),
         );
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
             host_bytes: 2 << 20,
@@ -395,20 +419,29 @@ mod tests {
         let funding = domain
             .register_funding(authority.clone(), "MLX native factory test")
             .unwrap();
-        let scope = prepare(&image, &funding, ResourceClass::StepWorkspace, 1 << 20).unwrap();
+        let factory = NativeArenaFactory {
+            image: image.clone(),
+            path: path.into(),
+        };
+        let scope = factory
+            .prepare_scope(&funding, ResourceClass::StepWorkspace, 1 << 20)
+            .unwrap();
         let charged = scope.capacity();
         assert!(charged >= 1 << 20);
         assert_eq!(books.used(Tier::Host), charged);
         assert_eq!(manager.process_used(Tier::Host), charged);
         assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
-        let error = prepare(&image, &funding, ResourceClass::Weights, 4 << 20)
+        let error = factory
+            .prepare_scope(&funding, ResourceClass::Weights, 4 << 20)
             .err()
             .expect("physical cap must reject before native creation");
         assert!(
             error.to_string().contains("admit native resource capacity"),
             "{error}"
         );
+        assert!(has_capacity_cause(&error), "{error}");
         assert_eq!(manager.process_used(Tier::Host), charged);
+        drop(factory);
         let (array, free_array) = escaped_array(&image, &scope);
         drop(scope);
         drop(image);
@@ -435,6 +468,84 @@ mod tests {
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
         manager.remove_authority(&authority).unwrap();
     }
+    fn has_capacity_cause(error: &EpError) -> bool {
+        let mut cause: &(dyn std::error::Error + 'static) = error;
+        loop {
+            if let Some(onnx_runtime_memory_governor::AllocationTransactionError::Memory(
+                onnx_runtime_memory_api::MemoryError::TierExhausted { .. },
+            )) = cause.downcast_ref()
+            {
+                return true;
+            }
+            let Some(source) = cause.source() else {
+                return false;
+            };
+            cause = source;
+        }
+    }
+
+    #[test]
+    fn arena_context_preserves_actual_admission_error_and_healthy_retry() {
+        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: 1024,
+            ..ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024,
+            0,
+        )));
+        let authority = manager
+            .register_authority(DeviceKey::HOST, "arena admission test", Arc::new(()), books)
+            .unwrap();
+        let domain = ResourceDomain::new(&manager);
+        let funding = domain.register_funding(authority, "arena test").unwrap();
+        let rejected = funding
+            .reserve(ResourceClass::Weights, 2048)
+            .err()
+            .expect("oversized native backing must be rejected");
+        let error = preparation_error(
+            std::path::Path::new("selected-native-plugin.dylib"),
+            ResourceClass::Weights,
+            2048,
+            rejected,
+        );
+        assert!(has_capacity_cause(&error));
+        let text = error.to_string();
+        for expected in [
+            "selected-native-plugin.dylib",
+            "Weights",
+            "2048",
+            "admit native resource capacity",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        let healthy = funding.reserve(ResourceClass::Weights, 512).unwrap();
+        assert_eq!(healthy.bytes(), 512);
+    }
+
+    #[test]
+    fn arena_context_does_not_turn_backend_diagnostics_into_capacity_refusal() {
+        let error = preparation_error(
+            std::path::Path::new("selected-native-plugin.dylib"),
+            ResourceClass::Weights,
+            2048,
+            EpError::KernelFailed("capacity exhausted: native context unavailable".into()),
+        );
+        assert!(!has_capacity_cause(&error));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<EpError>()
+            .unwrap();
+        assert!(
+            matches!(source, EpError::KernelFailed(message) if message.contains("context unavailable"))
+        );
+    }
+
     #[test]
     fn native_error_preserves_utf8_and_stops_at_nul_on_signed_or_unsigned_c_char() {
         let bytes = b"caf\xc3\xa9\0ignored";

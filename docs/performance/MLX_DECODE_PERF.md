@@ -1,5 +1,13 @@
 # MLX EP decode performance — levers for onnx-genai
 
+**2026-12-08 status:** the [current-code full-model qualification](../validation/current-mlx-full-model-20261208/README.md)
+now verifies original-checkpoint numerical agreement and real packed-region
+cache hits through merged MLX #189. Four source nodes still execute on CPU.
+The [paired small-fixture timing study](../validation/whole-moe-capture-latency-20261208/README.md)
+does not qualify a speedup. The dated measurements and design proposals below
+are historical context, rather than a statement of today's measured throughput
+or a checklist of features that remain unimplemented.
+
 > Design note for the runtime team. Captures the onnx-genai-side work needed to
 > close the decode-throughput gap for the MLX execution provider. The EP-side
 > lever (`mlx_compile` compiled-decode) is being implemented in the

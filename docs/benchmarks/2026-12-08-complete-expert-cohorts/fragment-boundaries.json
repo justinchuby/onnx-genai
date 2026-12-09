@@ -1,0 +1,30 @@
+{
+  "q-r8-mlx-cost": {
+    "qualified_runs": 32,
+    "target_fragments_per_run": [
+      3
+    ],
+    "native_compute_calls": 96
+  },
+  "q-r8-mlx-cached": {
+    "qualified_runs": 32,
+    "target_fragments_per_run": [
+      3
+    ],
+    "native_compute_calls": 96
+  },
+  "q-r64-mlx-cost": {
+    "qualified_runs": 32,
+    "target_fragments_per_run": [
+      5
+    ],
+    "native_compute_calls": 160
+  },
+  "q-r64-mlx-cached": {
+    "qualified_runs": 32,
+    "target_fragments_per_run": [
+      5
+    ],
+    "native_compute_calls": 160
+  }
+}

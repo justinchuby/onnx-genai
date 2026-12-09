@@ -18,6 +18,7 @@ mod gemma2_companion;
 mod gpt2;
 mod gptneox;
 mod internlm2;
+mod lfm3;
 mod linear_rope;
 mod minicpm5_moe;
 mod orion;
@@ -146,6 +147,7 @@ pub struct ResolvedDecoder {
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
+    Lfm3(Box<crate::models::lfm3::Lfm3>),
     Sequential(Box<crate::models::sequential_hybrid::SequentialHybrid>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
@@ -156,6 +158,7 @@ impl ResolvedDecoder {
     fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
+            ResolvedKind::Lfm3(module) => vec![&module.rotary_factors],
             ResolvedKind::Sequential(_) | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
         let mut requirements = std::collections::BTreeMap::new();
@@ -201,6 +204,7 @@ impl ResolvedDecoder {
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
+            ResolvedKind::Lfm3(module) => module.context,
             ResolvedKind::Sequential(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
@@ -219,6 +223,7 @@ impl ResolvedDecoder {
                 model::CausalLMTask { options: task }.build(module, limits)
             }
             ResolvedKind::Sequential(module) => module.build(task, limits),
+            ResolvedKind::Lfm3(module) => module.build(task, limits),
             ResolvedKind::Hybrid { facts, module } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
@@ -262,6 +267,15 @@ fn resolve_header_topology(
     ) {
         return Ok(ResolvedDecoder {
             model: ResolvedKind::Sequential(Box::new(minicpm5_moe::resolve(index, options)?)),
+            context_limit: options.context_limit,
+        });
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("lfm3"))
+    ) {
+        return Ok(ResolvedDecoder {
+            model: ResolvedKind::Lfm3(Box::new(lfm3::resolve(index, options)?)),
             context_limit: options.context_limit,
         });
     }
@@ -407,6 +421,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
         ("gguf/orion.rs", include_bytes!("orion.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
+        ("gguf/lfm3.rs", include_bytes!("lfm3.rs")),
+        ("models/lfm3.rs", include_bytes!("../models/lfm3.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
         ("gguf/minicpm5_moe.rs", include_bytes!("minicpm5_moe.rs")),
