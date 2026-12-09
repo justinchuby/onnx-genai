@@ -281,20 +281,61 @@ impl<'a> Builder<'a> {
                         },
                     )?
                 } else {
-                    self.value(
-                        "batched MatMul",
-                        geometry.output,
-                        |handle, error, capacity| {
-                            // SAFETY: the canonical operands belong to this builder.
-                            unsafe {
-                                (api.batched_matmul)(handle, left.id, right.id, error, capacity)
-                            }
-                        },
-                    )?
+                    self.dynamic_matmul(left, right, geometry.output)?
                 }
             }
         };
         self.reshape(result, output)
+    }
+
+    fn dynamic_matmul(&mut self, left: Value, right: Value, output: Shape) -> Result<Value> {
+        let api = self.api;
+        if left.shape[2] == 1 && api.add_subgroup_shader.is_some() {
+            let grid = [32, output[1], (output[3] - 1) / 4 + 1];
+            return self.subgroup_shader(
+                [(c"left", left), (c"right", right)],
+                output,
+                grid,
+                matmul_shader::DECODE,
+            );
+        }
+        self.value("batched MatMul", output, |handle, error, capacity| {
+            // SAFETY: both canonical operands belong to the live builder.
+            unsafe { (api.batched_matmul)(handle, left.id, right.id, error, capacity) }
+        })
+    }
+
+    fn subgroup_shader<const N: usize>(
+        &mut self,
+        inputs: [(&CStr, Value); N],
+        output: Shape,
+        grid: [i32; 3],
+        source: &str,
+    ) -> Result<Value> {
+        let add_shader = self
+            .api
+            .add_subgroup_shader
+            .ok_or_else(|| invalid("subgroup shader is unavailable"))?;
+        let inputs = inputs.map(|(name, value)| ShaderInput {
+            id: value.id,
+            name: name.as_ptr(),
+        });
+        self.value("add subgroup shader", output, |handle, error, capacity| {
+            // SAFETY: tensors belong to the builder, and grid/source are live through the call.
+            unsafe {
+                add_shader(
+                    handle,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    output.as_ptr(),
+                    grid.as_ptr(),
+                    source.as_ptr().cast(),
+                    source.len(),
+                    error,
+                    capacity,
+                )
+            }
+        })
     }
 
     fn named_shader<const N: usize>(
@@ -437,10 +478,7 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<NonNull<c_void
         )
     };
     let output = [1, batch, rows, columns];
-    let result = builder.value("batched MatMul", output, |handle, error, capacity| {
-        // SAFETY: both tensors belong to the live builder.
-        unsafe { (api.batched_matmul)(handle, left.id, right.id, error, capacity) }
-    })?;
+    let result = builder.dynamic_matmul(left, right, output)?;
     builder.finish(&[result])
 }
 
@@ -479,40 +517,17 @@ pub(crate) fn subgroup_matrix(
     output: Shape,
     source: &str,
 ) -> Result<NonNull<c_void>> {
-    let add_shader = api
-        .add_subgroup_shader
-        .ok_or_else(|| invalid("subgroup shader is unavailable"))?;
     let mut builder = Builder::new(api)?;
     // SAFETY: the activation is a runtime input and has no borrowed constant.
     let activation = unsafe { builder.input(activation, None)? };
     let weights = builder.word_input(weights)?;
-    let inputs = [
-        ShaderInput {
-            id: activation.id,
-            name: c"x".as_ptr(),
-        },
-        ShaderInput {
-            id: weights.id,
-            name: c"weights".as_ptr(),
-        },
-    ];
     let grid = [32, output[2], (output[3] - 1) / 4 + 1];
-    let result = builder.value("add subgroup shader", output, |handle, error, capacity| {
-        // SAFETY: tensors belong to the builder, and grid/source are live through the call.
-        unsafe {
-            add_shader(
-                handle,
-                inputs.as_ptr(),
-                inputs.len(),
-                output.as_ptr(),
-                grid.as_ptr(),
-                source.as_ptr().cast(),
-                source.len(),
-                error,
-                capacity,
-            )
-        }
-    })?;
+    let result = builder.subgroup_shader(
+        [(c"x", activation), (c"weights", weights)],
+        output,
+        grid,
+        source,
+    )?;
     builder.finish(&[result])
 }
 
