@@ -318,72 +318,43 @@ fn dot(
             widen_half("minimum", "header >> 16u")
         )
     };
-    // A Q4_K block has a 16-byte header followed by 32-byte code groups.
-    // Aligned expert banks can load both vectors once, then use the same
-    // code words in the original accumulation order.
-    let vector_codes = subgroup
+    // Q4_K uses word-aligned bank and group offsets. On Metal, read its
+    // binary16 header, byte scales and code words directly from the buffer.
+    let direct_q4 = subgroup
         && format == Format::Q4K
         && [expert_bytes, bank_offset, bank_stride]
             .into_iter()
-            .all(|offset| offset.is_multiple_of(16));
-    // The aligned Q4_K header is one vector: half scales followed by three scale words.
-    let header_vectors = if vector_codes {
-        format!("int4 headers[{}];", results.len())
-    } else {
-        String::new()
-    };
-    let load_header = if vector_codes {
-        let read = |port| format!("args.{port}.Read(0, 0, base / 16)");
-        let value = if separate {
-            format!("bank == 0 ? {} : {}", read("weights"), read("up_weights"))
+            .all(|offset| offset.is_multiple_of(4));
+    let banks = if direct_q4 {
+        if separate {
+            "device const uchar* weights = reinterpret_cast<device const uchar*>(args.weights.GetHandle());\n      device const uchar* up_weights = reinterpret_cast<device const uchar*>(args.up_weights.GetHandle());"
         } else {
-            read("weights")
-        };
-        format!(
-            "headers[bank] = {value};\nuint header = ucl::Reinterpret<int, uint>(headers[bank].x);\n{}{}",
-            widen_half("delta", "header & 65535u"),
-            widen_half("minimum", "header >> 16u")
-        )
+            "device const uchar* weights = reinterpret_cast<device const uchar*>(args.weights.GetHandle());"
+        }
+    } else {
+        ""
+    };
+    let direct_base = if direct_q4 && separate {
+        "device const uchar* packed = (bank == 0 ? weights : up_weights) + base;"
+    } else if direct_q4 {
+        "device const uchar* packed = weights + base;"
+    } else {
+        ""
+    };
+    let load_header = if direct_q4 {
+        format!("{direct_base}\nfloat delta = float(*reinterpret_cast<device const half*>(packed));\nfloat minimum = float(*reinterpret_cast<device const half*>(packed + 2));")
     } else {
         read_header(0)
     };
-    let q4_scale_byte = |component, offset| {
-        if vector_codes {
-            format!(
-                "((ucl::Reinterpret<int, uint>(headers[bank].{component}) >> ucl::Convert<uint>(8 * (sub % 4))) & 255u)"
-            )
+    let q4_scale_byte = |relative: &str| {
+        if direct_q4 {
+            format!("uint(packed[{relative}])")
         } else {
-            read_byte(offset)
+            read_byte(&format!("base + {relative}"))
         }
     };
-    let load_codes = if vector_codes {
-        let read = |part| {
-            let read = |port| format!("args.{port}.Read(0, 0, code_base + {part})");
-            if separate {
-                format!("(bank == 0 ? {} : {})", read("weights"), read("up_weights"))
-            } else {
-                read("weights")
-            }
-        };
-        format!(
-            r#"
-          int4 low_codes[{banks}];
-          int4 high_codes[{banks}];
-          for (int bank = 0; bank < {banks}; ++bank) {{
-            int code_base = (block_base + bank * {bank_stride} + 16 + (sub / 2) * 32) / 16;
-            low_codes[bank] = {low};
-            high_codes[bank] = {high};
-          }}
-"#,
-            banks = results.len(),
-            low = read(0),
-            high = read(1)
-        )
-    } else {
-        String::new()
-    };
-    let read_codes = if vector_codes {
-        "int packed = j < 16 ? low_codes[bank][j / 4] : high_codes[bank][j / 4 - 4];\n              uint codes = ucl::Reinterpret<int, uint>(packed);".into()
+    let read_codes = if direct_q4 {
+        format!("int base = block_base + bank * {bank_stride};\n              {direct_base}\n              uint codes = *reinterpret_cast<device const uint*>(packed + 16 + (sub / 2) * 32 + j);")
     } else {
         let word = read_word("word");
         format!(
@@ -424,9 +395,9 @@ fn dot(
           offset = (high >> 4u) | ((offset_low >> 6u) << 4u);
         }}
 "#,
-                q4_scale_byte("y", "base + 4 + sub % 4"),
-                q4_scale_byte("z", "base + 8 + sub % 4"),
-                q4_scale_byte("w", "base + 12 + sub % 4"),
+                q4_scale_byte("4 + sub % 4"),
+                q4_scale_byte("8 + sub % 4"),
+                q4_scale_byte("12 + sub % 4"),
             ),
             ("base + 16 + (sub / 2) * 32 + j", "4 * (sub % 2)", 15),
         ),
@@ -434,6 +405,16 @@ fn dot(
     };
     let (code_offset, code_shift, code_mask) = codes;
     let read_codes = read_codes.replace("CODE_OFFSET", code_offset);
+    let unpack = if direct_q4 {
+        "float4 q = float4(as_type<uchar4>(codes >> shift) & uchar4(15));".to_owned()
+    } else {
+        format!(r#"
+              codes = codes >> shift;
+              uint4 codes_by_byte = ucl::Init<uint4>(
+                  codes, codes >> 8u, codes >> 16u, codes >> 24u);
+              float4 q = ucl::Convert<float4>(
+                  codes_by_byte & ucl::Init<uint4>({code_mask}u));"#)
+    };
     let bank_count = results.len();
     let declarations = results
         .iter()
@@ -465,13 +446,13 @@ fn dot(
         r#"
     {declarations}
     {{
+      {banks}
       float totals[{bank_count}];
       for (int bank = 0; bank < {bank_count}; ++bank) totals[bank] = 0.0f;
       for (int block = first_block; block < end_block; ++block) {{
         int block_base = expert * {expert_bytes} + {bank_offset} + (column * ({k} / 256) + block) * {block_bytes};
         float deltas[{bank_count}];
         float minima[{bank_count}];
-        {header_vectors}
         for (int bank = 0; bank < {bank_count}; ++bank) {{
           int base = block_base + bank * {bank_stride};
           {header}
@@ -484,6 +465,7 @@ fn dot(
           float4 dots[{bank_count}];
           for (int bank = 0; bank < {bank_count}; ++bank) {{
             int base = block_base + bank * {bank_stride};
+            {direct_base}
             {scales}
             scales_delta[bank] = deltas[bank] * ucl::Convert<float>(scale);
             offsets_minimum[bank] = minima[bank] * ucl::Convert<float>(offset);
@@ -491,18 +473,13 @@ fn dot(
           }}
           float4 sum_lanes = ucl::Init<float4>(0.0f);
           uint shift = ucl::Convert<uint>({code_shift});
-          {load_codes}
           for (int j = 0; j < {sub_width}; j += 4) {{
             int p = block * 256 + sub * {sub_width} + j;
             float4 x = args.x.Read(token, 0, p / 4);
             sum_lanes += x;
             for (int bank = 0; bank < {bank_count}; ++bank) {{
               {read_codes}
-              codes = codes >> shift;
-              uint4 codes_by_byte = ucl::Init<uint4>(
-                  codes, codes >> 8u, codes >> 16u, codes >> 24u);
-              float4 q = ucl::Convert<float4>(
-                  codes_by_byte & ucl::Init<uint4>({code_mask}u));
+              {unpack}
               dots[bank] += x * q;
             }}
           }}
