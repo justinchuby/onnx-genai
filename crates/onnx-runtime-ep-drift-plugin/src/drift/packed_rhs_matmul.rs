@@ -152,6 +152,86 @@ pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId,
     Some((*id, *output))
 }
 
+pub(super) struct MaskedScores {
+    pub(super) divide: NodeId,
+    pub(super) select: NodeId,
+    pub(super) mask: ValueId,
+    pub(super) output: ValueId,
+    pub(super) scale: f32,
+}
+
+fn sole_user(graph: &Graph, input: ValueId, slot: u32) -> Option<&Node> {
+    if graph.outputs.contains(&input) {
+        return None;
+    }
+    let uses = graph.uses(input);
+    let [(id, actual_slot)] = uses.as_slice() else {
+        return None;
+    };
+    (*actual_slot == slot).then(|| graph.node(*id))
+}
+
+fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
+    if !graph.is_constant_initializer(id) {
+        return None;
+    }
+    let onnx_runtime_ir::WeightRef::Inline(value) = graph.initializers.get(&id)? else {
+        return None;
+    };
+    if value.dtype != DataType::Float32 || !value.dims.is_empty() {
+        return None;
+    }
+    Some(f32::from_le_bytes(value.data.as_ref().try_into().ok()?))
+}
+
+// An invalid candidate's score is private to this Select, so its dot
+// products can be omitted entirely. Keep the original BOOL producer.
+pub(super) fn masked_scores(graph: &Graph, input: ValueId) -> Option<MaskedScores> {
+    let div = sole_user(graph, input, 0)?;
+    let ([Some(_), Some(scale)], [Some(scores)]) = (div.inputs.as_slice(), div.outputs.as_slice())
+    else {
+        return None;
+    };
+    if !plain(div, "Div") || !div.attributes.is_empty() || graph.effective_opset(div)? < 7 {
+        return None;
+    }
+    let scale = immutable_f32(graph, *scale)?;
+    if !(scale.is_finite() && scale > 0.) {
+        return None;
+    }
+    let select = sole_user(graph, *scores, 1)?;
+    let ([Some(mask), Some(_), Some(fill)], [Some(output)]) =
+        (select.inputs.as_slice(), select.outputs.as_slice())
+    else {
+        return None;
+    };
+    if !plain(select, "Where")
+        || !select.attributes.is_empty()
+        || graph.effective_opset(select)? < 9
+        || immutable_f32(graph, *fill)? != f32::NEG_INFINITY
+        || graph.value(*mask).dtype != DataType::Bool
+        || [scores, output]
+            .into_iter()
+            .any(|&id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    let shape = super::graph::logical_shape(graph, input).ok()?;
+    if [*mask, *scores, *output]
+        .into_iter()
+        .any(|id| super::graph::logical_shape(graph, id).ok().as_ref() != Some(&shape))
+    {
+        return None;
+    }
+    Some(MaskedScores {
+        divide: div.id,
+        select: select.id,
+        mask: *mask,
+        output: *output,
+        scale,
+    })
+}
+
 fn private_producer<'a>(
     graph: &'a Graph,
     output: ValueId,
@@ -174,11 +254,28 @@ pub(super) fn emit(
     output: Tensor,
     relu: bool,
     sum_heads: bool,
+    mask: Option<(&Value, f32)>,
 ) -> Result<Value> {
     let [1, queries, heads, depth] = left.shape() else {
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
     let keys = output.shape()[3];
+    let condition = if mask.is_some() {
+        format!("key < {keys} && valid[lane / 8] != 0")
+    } else {
+        format!("key < {keys}")
+    };
+    let read_mask = if mask.is_some() {
+        "int4 valid = args.mask.Read(query, 0, slice);"
+    } else {
+        ""
+    };
+    let normalize = mask.map_or_else(String::new, |(_, scale)| format!(
+        r#"
+        for (int i = 0; i < 4; ++i) {{
+            total[i] = valid[i] != 0 ? total[i] / {scale:.9e}f : ucl::Reinterpret<uint, float>(0xff800000u);
+        }}"#
+    ));
     let (rows, threads, coordinates, shared, write) = if sum_heads {
         (
             queries as u32,
@@ -192,6 +289,7 @@ pub(super) fn emit(
     if (ucl::GetLocalId<0>() == 0) {{
         float4 total = ucl::Init<float4>(0.0f);
         for (int h = 0; h < {heads}; ++h) total += scores[h];
+        {normalize}
         args.output.Write(total, query, 0, slice);
     }}"#
             ),
@@ -226,8 +324,9 @@ MAIN_FUNCTION($0) {{
   {coordinates}
   int slice = ucl::GetGroupId<2>();
   int key = slice * 4 + lane / 8;
+  {read_mask}
   float partial = 0.0f;
-  if (key < {keys}) {{
+  if ({condition}) {{
     for (int channel = lane % 8; channel < {depth} / 4; channel += 8) {{
       int4 words = args.right.Read(0, 0, key * ({depth} / 8) + channel / 2);
       int2 pair = (channel & 1) == 0 ? words.xy : words.zw;
@@ -248,10 +347,12 @@ MAIN_FUNCTION($0) {{
     );
     // SAFETY: the matcher validates aligned rows and matching depth. Each
     // workgroup writes one output vector and all lanes obey the shuffle order.
+    let mut inputs = vec![(c"left", left), (c"right", right)];
+    inputs.extend(mask.map(|(mask, _)| (c"mask", mask)));
     let mut result = unsafe {
         builder.shader(
             &source,
-            &[(c"left", left), (c"right", right)],
+            &inputs,
             &[(c"output", output)],
             Some([threads, rows, (keys as u32).div_ceil(4)]),
             Some([threads, 1, 1]),
@@ -359,6 +460,40 @@ mod tests {
             private_head_sum(&graph, activated),
             Some((NodeId(5), reduced))
         );
+
+        let mask = graph.create_value(DataType::Bool, static_shape([1, 2, 9]));
+        graph.add_input(mask);
+        let scale = graph.create_value(DataType::Float32, static_shape([]));
+        let fill = graph.create_value(DataType::Float32, static_shape([]));
+        for (id, value) in [(scale, 2_f32), (fill, f32::NEG_INFINITY)] {
+            graph.initializers.insert(
+                id,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())
+                        .into(),
+                ),
+            );
+        }
+        let scaled = graph.create_value(DataType::Float32, static_shape([1, 2, 9]));
+        graph.insert_node(Node::new(
+            NodeId(6),
+            "Div",
+            vec![Some(reduced), Some(scale)],
+            vec![scaled],
+        ));
+        let masked = graph.create_value(DataType::Float32, static_shape([1, 2, 9]));
+        graph.insert_node(Node::new(
+            NodeId(7),
+            "Where",
+            vec![Some(mask), Some(scaled), Some(fill)],
+            vec![masked],
+        ));
+        assert!(masked_scores(&graph, reduced).is_none());
+        graph.set_outputs(vec![masked]);
+        let match_mask = masked_scores(&graph, reduced).unwrap();
+        assert_eq!(match_mask.output, masked);
+        assert_eq!(match_mask.mask, mask);
+        assert_eq!(match_mask.scale, 2.);
 
         graph.add_output(widened);
         assert!(Match::recognize(&graph, graph.node(matmul)).is_none());

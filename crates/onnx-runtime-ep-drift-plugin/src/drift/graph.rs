@@ -941,18 +941,26 @@ fn compile_graph(
                 } else {
                     None
                 };
-                packed_rhs_matmuls.insert(node.id, (pattern, sum));
+                let masked = sum.and_then(|output| super::packed_rhs_matmul::masked_scores(graph, output));
+                let dispatch = if let Some(masked) = &masked {
+                    skipped_views.extend([node.id, masked.divide]);
+                    masked.select
+                } else {
+                    node.id
+                };
+                packed_rhs_matmuls.insert(dispatch, (pattern, sum, masked));
             }
         }
     }
     if graph_timer().is_some() {
         eprintln!(
-            "drift-packed-f16-cache attention_reads={} rhs_matmuls={} scatter_updates={} rhs_relu={} rhs_head_sums={}",
+            "drift-packed-f16-cache attention_reads={} rhs_matmuls={} scatter_updates={} rhs_relu={} rhs_head_sums={} rhs_masked={}",
             packed_cache_casts.len(),
             packed_rhs_matmuls.len(),
             packed_update_casts.len(),
-            packed_rhs_matmuls.values().filter(|(pattern, _)| pattern.relu.is_some()).count(),
-            packed_rhs_matmuls.values().filter(|(_, sum)| sum.is_some()).count()
+            packed_rhs_matmuls.values().filter(|(pattern, _, _)| pattern.relu.is_some()).count(),
+            packed_rhs_matmuls.values().filter(|(_, sum, _)| sum.is_some()).count(),
+            packed_rhs_matmuls.values().filter(|(_, _, masked)| masked.is_some()).count()
         );
     }
     let mut prefill_transposes = Vec::new();
@@ -1207,13 +1215,17 @@ fn compile_graph(
             values.insert(gate.output, result[1].clone());
             continue;
         }
-        if let Some((pattern, sum)) = packed_rhs_matmuls.remove(&id) {
-            let output = sum.or(pattern.relu.map(|(_, output)| output))
+        if let Some((pattern, sum, masked)) = packed_rhs_matmuls.remove(&id) {
+            let output = masked.as_ref().map(|entry| entry.output).or(sum).or(pattern.relu.map(|(_, output)| output))
                 .unwrap_or_else(|| node.output_values().next().expect("validated MatMul output"));
             let left = bind_value(graph, &mut builder, &mut values, pattern.left)?;
             let right = bind_value(graph, &mut builder, &mut values, pattern.right)?;
+            let mask = masked.map(|entry| {
+                bind_value(graph, &mut builder, &mut values, entry.mask).map(|mask| (mask, entry.scale))
+            }).transpose()?;
             let result = super::packed_rhs_matmul::emit(
                 &mut builder, &left, &right, tensor(graph, output)?, pattern.relu.is_some(), sum.is_some(),
+                mask.as_ref().map(|(mask, scale)| (mask, *scale)),
             ).map_err(|error| unsupported(node, error))?;
             values.insert(output, result);
             continue;

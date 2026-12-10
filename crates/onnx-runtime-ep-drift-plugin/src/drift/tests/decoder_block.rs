@@ -4049,15 +4049,19 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
     let right = builder.input(Tensor::new([1, 1, 1, 72], Scalar::I32)?)?;
     let descriptor = Tensor::new([1, 2, 3, 9], Scalar::F32)?;
     let output = crate::drift::packed_rhs_matmul::emit(
-        &mut builder, &left, &right, descriptor, false, false,
+        &mut builder, &left, &right, descriptor, false, false, None,
     )?;
     let activated = crate::drift::packed_rhs_matmul::emit(
-        &mut builder, &left, &right, descriptor, true, false,
+        &mut builder, &left, &right, descriptor, true, false, None,
     )?;
     let reduced = crate::drift::packed_rhs_matmul::emit(
-        &mut builder, &left, &right, Tensor::new([1, 1, 2, 9], Scalar::F32)?, true, true,
+        &mut builder, &left, &right, Tensor::new([1, 1, 2, 9], Scalar::F32)?, true, true, None,
     )?;
-    let executable = builder.compile(&[output, activated, reduced])?;
+    let mask = builder.input(Tensor::new([1, 1, 2, 9], Scalar::I32)?)?;
+    let masked = crate::drift::packed_rhs_matmul::emit(
+        &mut builder, &left, &right, Tensor::new([1, 1, 2, 9], Scalar::F32)?, true, true, Some((&mask, 2.)),
+    )?;
+    let executable = builder.compile(&[output, activated, reduced, masked])?;
     let queries: Vec<f32> = (0..96).map(|index| (index % 13) as f32 - 6.).collect();
     let keys: Vec<_> = (0..144)
         .map(|index| [(0x3c00_u16, 1.), (0x4000, 2.), (0xbc00, -1.), (0x3800, 0.5), (0, 0.)][(3 * index + index / 16) % 5])
@@ -4070,15 +4074,20 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
             query.iter().zip(key).map(|(x, (_, y))| x * y).sum::<f32>()
         })
     }).collect();
-    let mut values = vec![queries, packed, vec![0.; 54], vec![0.; 54], vec![0.; 18]];
-    host_run(&executable, &mut values, &[0, 1], &[2, 3, 4])?;
-    assert_eq!(values[2], expected);
+    let mask: Vec<_> = (0..18).map(|index| index < 9 && index % 3 != 1).collect();
+    let mask_bits = mask.iter().map(|&active| f32::from_bits(u32::from(active))).collect();
+    let mut values = vec![queries, packed, mask_bits, vec![0.; 54], vec![0.; 54], vec![0.; 18], vec![0.; 18]];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4, 5, 6])?;
+    assert_eq!(values[3], expected);
     let activated: Vec<_> = expected.into_iter().map(|x| x.max(0.)).collect();
-    assert_eq!(values[3], activated);
+    assert_eq!(values[4], activated);
     let reduced: Vec<_> = activated.chunks_exact(27).flat_map(|query| {
         (0..9).map(move |key| query[key] + query[9 + key] + query[18 + key])
     }).collect();
-    assert_eq!(values[4], reduced);
+    assert_eq!(values[5], reduced);
+    let masked: Vec<_> = reduced.into_iter().zip(mask)
+        .map(|(score, active)| if active { score / 2. } else { f32::NEG_INFINITY }).collect();
+    assert_eq!(values[6], masked);
     Ok(())
 }
 
