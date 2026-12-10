@@ -1214,7 +1214,7 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    for (rows, value) in [(1, 1.0), (1, -1.0), (2, 1.0), (1, 0.5)] {
+    for (rows, value) in [(1, 1.0), (1, -1.0), (2, 1.0), (16, 0.25), (17, -0.25), (1, 0.5)] {
         let x = Tensor::from_f32(&[rows, depth], &vec![value; rows * depth])?;
         let outputs = session.run(&[("x", &x)])?;
         assert_eq!(outputs[0].shape, [rows, width]);

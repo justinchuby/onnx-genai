@@ -255,6 +255,9 @@ pub(crate) fn emit_graph(
     }
     let (block, block_bytes) = Format::Q8_0.block();
     let blocks = depth / block;
+    // Parallelize columns for short prefill while preserving the serial
+    // block accumulation order within each column.
+    let ordered_rows = subgroup && (2..=ROW_TILE).contains(&rows);
     let subgroup = subgroup && rows == 1;
     let dot = q8_bank(block_bytes, matrix.row_bytes, 0, "column");
     let dot = if let Some([groups, channels, head_width]) = head_view {
@@ -274,7 +277,9 @@ pub(crate) fn emit_graph(
     let parallel = subgroup
         && blocks > BLOCKS_PER_PARTIAL
         && builder.supports_x_workgroup(PARALLEL_GROUP_WIDTH)?;
-    let source = if parallel {
+    let source = if ordered_rows {
+        ordered_row_projection(columns, blocks, &dot)
+    } else if parallel {
         parallel_columns(columns, blocks, &dot)
     } else if subgroup && blocks <= BLOCKS_PER_PARTIAL {
         short_subgroup_projection(columns, blocks, &dot)
@@ -282,8 +287,12 @@ pub(crate) fn emit_graph(
         projection_shader(columns, blocks, 1, subgroup, &dot)
     };
     let group_width = if parallel { PARALLEL_GROUP_WIDTH } else { 32 };
-    let grid = subgroup.then_some([group_width, rows as u32, columns.div_ceil(4) as u32]);
-    let group = subgroup.then_some([group_width, 1, 1]);
+    let grid = if ordered_rows {
+        Some([(columns.next_multiple_of(32)) as u32, rows as u32, 1])
+    } else {
+        subgroup.then_some([group_width, rows as u32, columns.div_ceil(4) as u32])
+    };
+    let group = (subgroup || ordered_rows).then_some([group_width, 1, 1]);
     // SAFETY: the shader is the in-tree Q8_0 projection. Activation, output,
     // and original compressed weight extents were checked above.
     let result = unsafe {
@@ -686,6 +695,32 @@ MAIN_FUNCTION($0) {{
     result[lane] = {reduce};
   }}
   {write}
+}}
+"#
+    )
+}
+
+fn ordered_row_projection(columns: usize, blocks: usize, dot: &str) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int column = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  int local = ucl::GetLocalId<0>();
+  int leader = (local / 4) * 4;
+  int first_block = 0;
+  int last_block = {blocks};
+  const int step = 1;
+  float total = 0.0f;
+  if (column < {columns}) {{
+    {dot}
+  }}
+  float4 result;
+  result.x = total;
+  result.y = ucl::SubGroupShuffleDown(total, 1u);
+  result.z = ucl::SubGroupShuffleDown(total, 2u);
+  result.w = ucl::SubGroupShuffleDown(total, 3u);
+  if (local == leader && column < {columns}) args.output.Write(result, row, 0, column / 4);
 }}
 "#
     )
