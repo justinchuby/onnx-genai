@@ -28,6 +28,10 @@ pub(super) type TileDot = fn([&[u8]; TILE], &[u8]) -> [f32; TILE];
 
 /// Output rows in one persistent Q4_K group (see [`repack_q4_k_rows8`]).
 pub(super) const ROWS8: usize = 8;
+/// Activation rows sharing each rows8 weight decode in the prefill GEMM tile.
+pub(super) const GEMM_ROWS: usize = 4;
+
+pub(super) type Rows8GemmDot = fn(&[u8], [&[u8]; GEMM_ROWS]) -> [[f32; ROWS8]; GEMM_ROWS];
 /// One 8-row Q4_K super-block group: `d: f32[8]`, `dmin: f32[8]` (exact f16
 /// widening), unpacked 6-bit `scales: u8[8 sub][8 row]`, `mins: u8[8 sub][8 row]`,
 /// then each row's 128 original quant bytes.
@@ -140,6 +144,23 @@ pub(super) fn rows8_dot() -> Rows8Dot {
         return q4_k_rows8_avx2_dispatch;
     }
     q4_k_rows8_scalar
+}
+
+/// Scalar reference for the prefill tile: each activation row independently
+/// through [`q4_k_rows8_scalar`].
+pub(super) fn q4_k_rows8_gemm_scalar(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS],
+) -> [[f32; ROWS8]; GEMM_ROWS] {
+    activations.map(|activation| q4_k_rows8_scalar(group, activation))
+}
+
+pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return q4_k_rows8_gemm_avx2_dispatch;
+    }
+    q4_k_rows8_gemm_scalar
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,6 +569,91 @@ mod avx2 {
         out
     }
 
+    /// One rows8 group against `GEMM_ROWS` activation rows (the llama.cpp
+    /// `gemm_q4_K_8x8_q8_K` structure): each weight row's nibbles are loaded
+    /// and split once per block and feed every activation row. Per
+    /// (activation row, weight row) the integer sums and f32 combine sequence
+    /// equal [`q4_k_rows8`]'s, so results are bit-identical.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn q4_k_rows8_gemm(
+        group: &[u8],
+        activations: [&[u8]; GEMM_ROWS],
+    ) -> [[f32; ROWS8]; GEMM_ROWS] {
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let mut sums = [_mm256_setzero_ps(); GEMM_ROWS];
+        for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
+            let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| {
+                &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
+            });
+            let mut accumulators = [[_mm256_setzero_si256(); ROWS8]; GEMM_ROWS];
+            for lane in 0..ROWS8 {
+                let mut lane_sums = [_mm256_setzero_si256(); GEMM_ROWS];
+                for pair in 0..4 {
+                    // SAFETY: a 1216-byte rows8 group holds 8x128 quant bytes
+                    // at 192; each 292-byte activation block 256 codes at 4.
+                    let packed = unsafe { load(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+                    let low = _mm256_and_si256(packed, nibbles);
+                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
+                    let low_scale =
+                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + lane]));
+                    let high_scale =
+                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + 8 + lane]));
+                    for (sum, activation) in lane_sums.iter_mut().zip(rows) {
+                        let first = unsafe { load(activation, 4 + 64 * pair) };
+                        let second = unsafe { load(activation, 4 + 64 * pair + 32) };
+                        let first = _mm256_madd_epi16(_mm256_maddubs_epi16(low, first), low_scale);
+                        let second =
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(high, second), high_scale);
+                        *sum = _mm256_add_epi32(*sum, _mm256_add_epi32(first, second));
+                    }
+                }
+                for (row, sum) in lane_sums.into_iter().enumerate() {
+                    accumulators[row][lane] = sum;
+                }
+            }
+            for ((total, accumulators), activation) in sums.iter_mut().zip(accumulators).zip(rows) {
+                let [a0, a1, a2, a3, a4, a5, a6, a7] = accumulators;
+                let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+                let u1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
+                let scaled = _mm256_add_epi32(
+                    _mm256_permute2x128_si256::<0x20>(u0, u1),
+                    _mm256_permute2x128_si256::<0x31>(u0, u1),
+                );
+                // SAFETY: the 16 i16 group sums occupy activation bytes 260..292.
+                let pair_sums = _mm256_madd_epi16(unsafe { load(activation, 4 + QK_K) }, ones);
+                let mut minimum = _mm256_setzero_si256();
+                for sub in 0..8 {
+                    // SAFETY: 8 minimum bytes per sub-block lie within 128..192.
+                    let mins = _mm256_cvtepu8_epi32(unsafe {
+                        _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
+                    });
+                    let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
+                    minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
+                }
+                let d_act = _mm256_set1_ps(activation_scale(activation));
+                // SAFETY: f32 d at 0..32 and dmin at 32..64 of the group block.
+                let (d, dmin) = unsafe {
+                    (
+                        _mm256_loadu_ps(block.as_ptr().cast()),
+                        _mm256_loadu_ps(block.as_ptr().add(32).cast()),
+                    )
+                };
+                let term = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(scaled)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin), _mm256_cvtepi32_ps(minimum)),
+                );
+                *total = _mm256_add_ps(*total, term);
+            }
+        }
+        let mut out = [[0f32; ROWS8]; GEMM_ROWS];
+        for (target, sum) in out.iter_mut().zip(sums) {
+            // SAFETY: each target holds exactly eight f32 lanes.
+            unsafe { _mm256_storeu_ps(target.as_mut_ptr(), sum) };
+        }
+        out
+    }
+
     /// `TILE` output rows against one activation row: each activation code
     /// window is loaded once and feeds every row's accumulator (the llama.cpp
     /// multi-output GEMV structure). Per row, the integer sums and the f32
@@ -753,6 +859,15 @@ fn q4_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn q4_k_rows8_gemm_avx2_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS],
+) -> [[f32; ROWS8]; GEMM_ROWS] {
+    // SAFETY: selected only after runtime AVX2 detection.
+    unsafe { avx2::q4_k_rows8_gemm(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q6_k_tile_avx2_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
     // SAFETY: selected only after runtime AVX2 detection.
     unsafe { avx2::q6_k_tile(weights, activations) }
@@ -900,6 +1015,7 @@ fn project_with(
     let weights = |feature: usize| &packed[feature * stride..(feature + 1) * stride];
     let bias_of = |feature: usize| bias.map_or(0., |bias| bias[feature]);
     let rows8_dot = rows8_dot();
+    let rows8_gemm_dot = rows8_gemm_dot();
     let group_stride = blocks * Q4_K_ROWS8_BYTES;
     let grouped = n / ROWS8 * ROWS8;
     rayon_decoded_columns(columns, rows, &|first, columns| {
@@ -916,7 +1032,23 @@ fn project_with(
                 && feature + ROWS8 <= end.min(grouped)
             {
                 let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                for (row, activation) in activations.chunks_exact(activation_stride).enumerate() {
+                let mut row = 0;
+                while row + GEMM_ROWS <= rows {
+                    let tile = std::array::from_fn(|offset| {
+                        &activations[(row + offset) * activation_stride..][..activation_stride]
+                    });
+                    for (offset, dots) in rows8_gemm_dot(group, tile).into_iter().enumerate() {
+                        for (lane, dot) in dots.into_iter().enumerate() {
+                            local[lane * rows + row + offset] = dot + bias_of(feature + lane);
+                        }
+                    }
+                    row += GEMM_ROWS;
+                }
+                for (row, activation) in activations
+                    .chunks_exact(activation_stride)
+                    .enumerate()
+                    .skip(row)
+                {
                     for (lane, dot) in rows8_dot(group, activation).into_iter().enumerate() {
                         local[lane * rows + row] = dot + bias_of(feature + lane);
                     }
@@ -959,7 +1091,7 @@ fn project_with(
     if rows8.is_some() {
         onnx_runtime_ep_api::record_kernel_variant!(
             "packed_projection.q8_k.rows8",
-            "Q8_K activations against persistent 8-row Q4_K repack: rows={rows}, K={k}, N={n}"
+            "Q8_K activations against persistent 8-row Q4_K repack (4-row prefill tiles, row tails): rows={rows}, K={k}, N={n}"
         );
     } else {
         onnx_runtime_ep_api::record_kernel_variant!(
@@ -1394,10 +1526,38 @@ mod tests {
                 .map(|i| if i % 89 == 0 { -3e3 } else { 7. * rng.unit() })
                 .collect();
             let activations = quantized(&x);
+            let tile: Vec<Vec<u8>> = (0..GEMM_ROWS)
+                .map(|row| {
+                    let x: Vec<f32> = (0..k)
+                        .map(|i| {
+                            if (i + row) % 61 == 0 {
+                                2e3
+                            } else {
+                                5. * rng.unit()
+                            }
+                        })
+                        .collect();
+                    quantized(&x)
+                })
+                .collect();
+            let tile: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| tile[row].as_slice());
             let stride = blocks * Q4_K_BYTES;
             let group_stride = blocks * Q4_K_ROWS8_BYTES;
             for group in 0..n / ROWS8 {
                 let packed_group = &repacked[group * group_stride..][..group_stride];
+                for gemm in [rows8_gemm_dot(), q4_k_rows8_gemm_scalar as Rows8GemmDot] {
+                    for (activation, dots) in tile.iter().zip(gemm(packed_group, tile)) {
+                        for lane in 0..ROWS8 {
+                            let row = group * ROWS8 + lane;
+                            assert_eq!(
+                                dots[lane].to_bits(),
+                                q4_k_row_scalar(&weights[row * stride..][..stride], activation)
+                                    .to_bits(),
+                                "gemm blocks={blocks} row={row}"
+                            );
+                        }
+                    }
+                }
                 for dot in [rows8_dot(), q4_k_rows8_scalar as Rows8Dot] {
                     let dots = dot(packed_group, &activations);
                     for lane in 0..ROWS8 {
@@ -1433,7 +1593,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .install(|| {
-                    for rows in [1usize, rows] {
+                    for rows in [1usize, rows, GEMM_ROWS, 2 * GEMM_ROWS + 1] {
                         let x: Vec<f32> = (0..rows * k)
                             .map(|i| ((i * 53 % 97) as f32 - 48.) / 13.)
                             .collect();
