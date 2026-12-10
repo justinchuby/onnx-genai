@@ -548,10 +548,16 @@ fn qwen4exp_fixed_f16_kv_keeps_prefill_and_decode_consistent() {
         for (a, b) in whole.iter().zip(chunked) {
             assert!((a - b).abs() <= 2e-4 * (1. + a.abs()));
         }
-        for name in ["key", "value"] {
+        let caches = if sparse { &["key", "value", "pooled"][..] } else { &["key", "value"][..] };
+        for &name in caches {
             let whole = &whole_steps[0]["outputs"][name];
             assert_eq!(whole["dtype"], "F16");
             assert_eq!(whole["shape"], steps.last().unwrap()["outputs"][name]["shape"]);
+        }
+        if sparse {
+            assert_eq!(whole_steps[0]["outputs"]["tail"]["dtype"], "F32");
+            let pool = &steps.last().unwrap()["outputs"]["pooled"]["values"];
+            assert!(pool.as_array().unwrap().iter().any(|v| v.as_u64().unwrap() & 0x7fff != 0));
         }
     }
 }

@@ -245,6 +245,9 @@ impl PooledKeyIndexer {
                 "pooled indexer requires actual rank/type contracts for hidden, position cos/sin, full counts and both histories",
             ));
         };
+        let half_pool = fixed_pool
+            && self.config.dtype == DataType::Float32
+            && old.dtype == DataType::Float16;
         if hidden.dtype != self.config.dtype
             || hidden.rank() != 3
             || hidden.shape[2].as_const() != Some(self.config.hidden as i64)
@@ -255,7 +258,7 @@ impl PooledKeyIndexer {
             || cos.shape[1] != hidden.shape[1]
             || cos.shape[2].as_const() != Some(self.config.rotary_width as i64)
             || (cos.shape[0] != hidden.shape[0] && cos.shape[0].as_const() != Some(1))
-            || old.dtype != self.config.dtype
+            || (old.dtype != self.config.dtype && !half_pool)
             || old.rank() != 3
             || old.shape[0] != hidden.shape[0]
             || old.shape[2].as_const() != Some(self.config.head_width as i64)
@@ -370,6 +373,14 @@ impl PooledKeyIndexer {
             &[(&input.sin).into(), (&position_shape).into()],
             &[],
         )?;
+        // A half-precision index cache rounds raw keys before pooling. Keep
+        // the adjacent position sine/cosine in their original compute dtype.
+        let k = if half_pool {
+            let rounded = op.cast(&k, DataType::Float16)?;
+            op.cast(&rounded, self.config.dtype)?
+        } else {
+            k
+        };
         let raw = op.onnx(
             "Concat",
             &[(&k).into(), (&cos).into(), (&sin).into()],
@@ -471,6 +482,11 @@ impl PooledKeyIndexer {
             let rows = op.add(&rows, &grouped.past_groups)?;
             let rows = unsqueeze(op, &rows, 2)?;
             let indices = op.onnx("Expand", &[(&rows).into(), (&key_shape).into()], &[])?;
+            let keys = if half_pool {
+                op.cast(&keys, DataType::Float16)?
+            } else {
+                keys
+            };
             op.onnx(
                 "ScatterElements",
                 &[(&pooled).into(), (&indices).into(), (&keys).into()],

@@ -137,7 +137,7 @@ impl HybridCausalLMTask {
                                 context.div_ceil(g.compression) as i64,
                                 g.index_width as i64,
                             ],
-                            DataType::Float32,
+                            cache_dtype,
                             PortMode::Fixed(0),
                         )?;
                         let (tail, tail_port) = port(
@@ -163,7 +163,7 @@ impl HybridCausalLMTask {
                         // The all-visible profile has no live indexer state.
                         // These shape witnesses are pruned from the executable.
                         let pooled_keys = graph.ops().constant(&TensorData::from_raw(
-                            DataType::Float32,
+                            cache_dtype,
                             vec![1, 0, g.index_width],
                             vec![],
                         ))?;

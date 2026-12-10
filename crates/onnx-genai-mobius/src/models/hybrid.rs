@@ -544,7 +544,7 @@ impl HybridBackbone {
                     )?;
                     tensor(
                         &state.pooled_keys,
-                        DataType::Float32,
+                        cache_dtype,
                         3,
                         Some(c.indexer.head_width as i64),
                     )?;
