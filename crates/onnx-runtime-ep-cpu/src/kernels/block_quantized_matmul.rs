@@ -963,6 +963,39 @@ impl BlockQuantizedMatMulKernel {
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
             let packed = source.read(&mut packed_lane)?;
+            if matches!(self.arithmetic, ActivationArithmetic::Float32) {
+                let read_ranges = [
+                    crate::dtype::slice_byte_range(activations),
+                    crate::dtype::slice_byte_range(packed),
+                    bias.map_or(0..0, crate::dtype::slice_byte_range),
+                ];
+                if crate::dtype::output_direct_write_eligible(
+                    &outputs[0],
+                    result_elements,
+                    &read_ranges,
+                ) {
+                    // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                    // host-accessible, aligned, contiguous Float32 buffer of `result_elements`
+                    // elements disjoint from `activations`, `packed`, and `bias`.
+                    let direct_out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<f32>(),
+                            result_elements,
+                        )
+                    };
+                    return plan.project(
+                        self.format,
+                        packed,
+                        activations,
+                        m,
+                        self.k,
+                        self.n,
+                        bias,
+                        &mut scratch,
+                        direct_out,
+                    );
+                }
+            }
             let result = output_staging.initialized_prefix(result_elements)?;
             plan.project(
                 self.format,
@@ -1348,6 +1381,20 @@ pub(super) fn linear_packed_prepared(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
+    if fused_fp32::available() {
+        return fused_fp32::linear_packed_prepared_fused(
+            format,
+            packed,
+            input,
+            rows,
+            in_features,
+            out_features,
+            bias,
+            plan,
+            scratch,
+            output,
+        );
+    }
     if super::matmul::serial_projection_is_portable() {
         linear_packed_prepared_tiled::<4>(
             format,
@@ -1390,6 +1437,29 @@ fn linear_packed_grouped(
     out_features: usize,
     bias: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
+    if fused_fp32::available() {
+        let plan = projection_plan();
+        let [cols, dec] = plan.workspace_elements(rows, in_features, out_features)?;
+        let mut backing = vec![0.0f32; cols + dec];
+        let scratch = ProjectionScratch::test_binding(&mut backing);
+        let out_len = rows
+            .checked_mul(out_features)
+            .ok_or_else(|| error("output element count overflow"))?;
+        let mut output = vec![0.0f32; out_len];
+        fused_fp32::linear_packed_prepared_fused(
+            format,
+            packed,
+            input,
+            rows,
+            in_features,
+            out_features,
+            bias,
+            plan,
+            &scratch,
+            &mut output,
+        )?;
+        return Ok(output);
+    }
     if super::matmul::serial_projection_is_portable() {
         linear_packed_tiled::<4>(format, packed, input, rows, in_features, out_features, bias)
     } else {
@@ -1484,7 +1554,7 @@ fn project_packed_tile<const FEATURE_TILE: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn linear_packed_prepared_tiled<const FEATURE_TILE: usize>(
+pub(self) fn linear_packed_prepared_tiled<const FEATURE_TILE: usize>(
     format: BlockFormat,
     packed: &[u8],
     input: &[f32],
@@ -4382,6 +4452,8 @@ mod tests {
         assert_eq!(books.used(Tier::Host), 0);
     }
 }
+
+mod fused_fp32;
 
 #[cfg(test)]
 mod packed_dot_contract;

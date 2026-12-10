@@ -487,6 +487,11 @@ impl DecodedProjectionPlan {
         )
     }
 
+    #[inline]
+    pub(super) fn shard_limit(self) -> usize {
+        self.shards.get()
+    }
+
     fn geometry(self, rows: usize, k: usize, n: usize) -> Result<(usize, usize, usize)> {
         if rows == 0 || n == 0 {
             return Ok((0, 0, 0));
@@ -548,15 +553,15 @@ impl DecodedProjectionPlan {
         })
     }
 
-    /// Partition only this projection's prefix, leaving the rest of a larger
-    /// shared lane untouched. Safe slice borrowing enforces non-overlap.
-    pub(super) fn split_scratch<'s>(
+    /// Validate scratch capacity for `(rows, k, n)` without touching or zero-filling
+    /// backing memory, enabling register-fused kernels to keep workspace contracts intact.
+    pub(super) fn validate_scratch_capacity(
         self,
         rows: usize,
         k: usize,
         n: usize,
-        scratch: &'s mut ProjectionScratch<'_>,
-    ) -> Result<(&'s mut [f32], &'s mut [f32])> {
+        scratch: &ProjectionScratch<'_>,
+    ) -> Result<usize> {
         let [columns, decoded] = self.workspace_elements(rows, k, n)?;
         let elements = columns.checked_add(decoded).ok_or_else(|| EpError::KernelFailed(format!(
             "decoded projection workspace element count overflows for rows={rows}, K={k}, N={n}; reduce projection dimensions"
@@ -567,6 +572,20 @@ impl DecodedProjectionPlan {
                 "decoded projection needs {elements} initialized scratch f32 values for rows={rows}, K={k}, N={n}, received {available}; prepare and pass the matching projection workspace"
             )));
         }
+        Ok(elements)
+    }
+
+    /// Partition only this projection's prefix, leaving the rest of a larger
+    /// shared lane untouched. Safe slice borrowing enforces non-overlap.
+    pub(super) fn split_scratch<'s>(
+        self,
+        rows: usize,
+        k: usize,
+        n: usize,
+        scratch: &'s mut ProjectionScratch<'_>,
+    ) -> Result<(&'s mut [f32], &'s mut [f32])> {
+        let [columns, _] = self.workspace_elements(rows, k, n)?;
+        let elements = self.validate_scratch_capacity(rows, k, n, scratch)?;
         Ok(scratch.initialized_prefix(elements)?.split_at_mut(columns))
     }
 
