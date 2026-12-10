@@ -2473,10 +2473,10 @@ fn metal_v5_whole_graph_scatter_compact_status() -> anyhow::Result<()> {
             vec![1, 2, 1, 4],
         ];
         let (output, status) = crate::scatter::emit_checked(
-            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, true,
+            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, true, false,
         )?;
         let (shared_check_output, shared_check_status) = crate::scatter::emit_checked(
-            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, false,
+            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, false, false,
         )?;
         assert!(shared_check_status.is_none());
         let executable = builder.compile(&[
@@ -4117,6 +4117,7 @@ fn metal_packed_half_scatter_preserves_cache_words() -> anyhow::Result<()> {
         builder.input(Tensor::new([1, 1, 1, 2], Scalar::I32)?)?,
         builder.input(Tensor::new([1, 1, 1, 8], Scalar::I32)?)?,
     ];
+    let float_updates = builder.input(Tensor::new([1, 1, 1, 16], Scalar::F32)?)?;
     let mut scatter = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
     scatter.attributes.insert("axis".into(), Attribute::Int(2));
     let (output, status) = crate::scatter::emit_checked(
@@ -4128,21 +4129,36 @@ fn metal_packed_half_scatter_preserves_cache_words() -> anyhow::Result<()> {
         DataType::Float16,
         cache,
         true,
+        false,
     )?;
-    let executable = builder.compile(&[output, status.expect("checked scatter reports status")])?;
+    let (fused, _) = crate::scatter::emit_checked(
+        &mut builder,
+        &scatter,
+        18,
+        &[inputs[0].clone(), inputs[1].clone(), float_updates],
+        &[vec![1, 2, 3, 8], vec![1, 1, 1, 1], vec![1, 2, 1, 8]],
+        DataType::Float16,
+        cache,
+        false,
+        true,
+    )?;
+    let executable = builder.compile(&[output, status.expect("checked scatter reports status"), fused])?;
     let mut values = vec![
         vec![f32::from_bits(0x3c00_8000); 24],
         vec![f32::from_bits(u32::MAX); 2],
         (0..8).map(|word| f32::from_bits(0x4200_4000 + word)).collect(),
+        (0..8).flat_map(|word| [2. + word as f32 / 512. + 1. / 2048., 3.]).collect(),
         vec![0.; 24],
         vec![0.],
+        vec![0.; 24],
     ];
-    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
+    host_run(&executable, &mut values, &[0, 1, 2, 3], &[4, 5, 6])?;
     let mut expected = values[0].clone();
     expected[8..12].copy_from_slice(&values[2][..4]);
     expected[20..24].copy_from_slice(&values[2][4..]);
-    assert_eq!(values[3], expected);
-    assert_eq!(values[4], [0.]);
+    assert_eq!(values[4], expected);
+    assert_eq!(values[5], [0.]);
+    assert_eq!(values[6], expected);
     Ok(())
 }
 
@@ -4169,7 +4185,7 @@ fn metal_scalar_scatter_updates_each_row_and_checks_signed_index() -> anyhow::Re
         &[vec![1, 2, 3, 4], vec![1, 1, 1, 1], vec![1, 2, 1, 4]],
         DataType::Float32,
         data,
-        true,
+        true, false,
     )?;
     let executable = builder.compile(&[updated, status.expect("checked scatter reports status")])?;
     let mut values = vec![

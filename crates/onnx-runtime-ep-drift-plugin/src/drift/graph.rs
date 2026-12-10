@@ -911,6 +911,7 @@ fn compile_graph(
     let recurrent_layouts = recurrent_boundary_layouts(graph)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let packed_cache_casts = packed_attention_casts(graph);
+    let packed_update_casts = packed_scatter_casts(graph);
     let gate_views = recurrent_gate_transposes(graph)?;
     let mut gate_transposes = HashMap::new();
     let device_info = device.info()?;
@@ -933,9 +934,10 @@ fn compile_graph(
     }
     if graph_timer().is_some() {
         eprintln!(
-            "drift-packed-f16-cache attention_reads={} rhs_matmuls={}",
+            "drift-packed-f16-cache attention_reads={} rhs_matmuls={} scatter_updates={}",
             packed_cache_casts.len(),
-            packed_rhs_matmuls.len()
+            packed_rhs_matmuls.len(),
+            packed_update_casts.len()
         );
     }
     let mut prefill_transposes = Vec::new();
@@ -1223,7 +1225,7 @@ fn compile_graph(
             continue;
         }
         if skipped_views.contains(&id)
-            || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output))
+            || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output) || packed_update_casts.contains_key(output))
         {
             continue;
         }
@@ -1770,7 +1772,7 @@ fn compile_graph(
                 continue;
             }
             let id = slot.ok_or_else(|| unsupported(node, "missing input slot"))?;
-            let id = broadcast_indices.get(&id).copied().unwrap_or(id);
+            let id = broadcast_indices.get(&id).or_else(|| packed_update_casts.get(&id)).copied().unwrap_or(id);
             if !chunked.contains_key(&id) {
                 let mut value = bind_value(graph, &mut builder, &mut values, id)
                     .map_err(|error| unsupported(node, error))?;
@@ -1951,6 +1953,7 @@ fn compile_graph(
                 graph.value(*data).dtype,
                 expected,
                 report_invalid,
+                packed_update_casts.contains_key(updates),
             )
             .map_err(|error| unsupported(node, error))?;
             if let Some(status) = status {
@@ -2218,6 +2221,61 @@ fn is_static_view(node: &Node) -> bool {
                 | "GatherND"
                 | "Pad"
         )
+}
+
+// Match the scalar-index, aligned overwrite path before eliding a private
+// Cast. The scatter shader then narrows only the replacement row.
+fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
+    graph.nodes.values().filter_map(|node| {
+        let opset = graph.effective_opset(node)?;
+        if !crate::scatter::is_scatter_elements(node, opset)
+            || node.has_runtime_artifact()
+            || !node.overload.is_empty()
+            || !matches!(onnx_runtime_ir::scatter::ScatterReduction::parse(node, opset).ok()?, onnx_runtime_ir::scatter::ScatterReduction::None)
+        {
+            return None;
+        }
+        let ([Some(data), Some(indices), Some(updates)], [Some(output)]) =
+            (node.inputs.as_slice(), node.outputs.as_slice())
+        else { return None; };
+        if [data, updates, output].into_iter().any(|&id| graph.value(id).dtype != DataType::Float16)
+            || graph.outputs.contains(updates)
+            || graph.uses(*updates).as_slice() != [(node.id, 2)]
+        {
+            return None;
+        }
+        let cast = graph.node(graph.value(*updates).producer?);
+        let ([Some(source)], [Some(target)]) = (cast.inputs.as_slice(), cast.outputs.as_slice()) else {
+            return None;
+        };
+        if target != updates
+            || graph.value(*source).dtype != DataType::Float32
+            || cast.has_runtime_artifact()
+            || !cast.overload.is_empty()
+            || crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float16)
+        {
+            return None;
+        }
+        let data_shape = logical_shape(graph, *data).ok()?;
+        let update_shape = logical_shape(graph, *updates).ok()?;
+        let axis = crate::scatter::elements_axis(node, data_shape.len())?;
+        if axis + 1 >= data_shape.len()
+            || data_shape.len() != update_shape.len()
+            || !data_shape.last().is_some_and(|&n| n > 0 && n.is_multiple_of(8))
+            || update_shape[axis] != 1
+            || data_shape.iter().zip(&update_shape).enumerate().any(|(i, (a,b))| i != axis && a != b)
+            || update_shape != logical_shape(graph, *source).ok()?
+            || update_shape != logical_shape(graph, *indices).ok()?
+            || data_shape != logical_shape(graph, *output).ok()?
+        {
+            return None;
+        }
+        let expand = graph.node(graph.value(*indices).producer?);
+        let (index_source, _) = scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
+        let index_shape = logical_shape(graph, index_source).ok()?;
+        (index_shape.len() == update_shape.len() && index_shape.iter().all(|&n| n == 1))
+            .then_some((*updates, *source))
+    }).collect()
 }
 
 // Scatter can address an immutable broadcast index view directly. Skip

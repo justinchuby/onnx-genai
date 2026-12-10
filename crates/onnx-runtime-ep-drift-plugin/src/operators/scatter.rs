@@ -107,6 +107,7 @@ pub(crate) fn emit_checked(
     dtype: DataType,
     output: crate::drift::builder::Tensor,
     report_invalid: bool,
+    narrow_updates: bool,
 ) -> Result<(crate::drift::builder::Value, Option<crate::drift::builder::Value>)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
@@ -225,7 +226,20 @@ pub(crate) fn emit_checked(
     {
         let data = graph.reshape(data, flat.shape())?;
         let indices = graph.reshape(indices, [1, 1, 1, 2])?;
-        let updates = graph.reshape(updates, [1, 1, 1, update_count])?;
+        let update_width = if narrow_updates {
+            update_count.checked_mul(2).filter(|&n| n <= i32::MAX - 3).ok_or_else(invalid)?
+        } else {
+            update_count
+        };
+        let updates = graph.reshape(updates, [1, 1, 1, update_width])?;
+        let read_replacement = if narrow_updates {
+            if dtype != DataType::Float16 {
+                return Err(invalid());
+            }
+            crate::region::word_cast_shader::pack_f16_scatter_slice()
+        } else {
+            "replacement = args.values.Read(0, 0, source_slice);".to_owned()
+        };
         let grid = super::region::builder::word_grid(output_count as usize);
         let [gx, gy, _] = grid;
         let stride = stride_words / 4;
@@ -250,7 +264,8 @@ MAIN_FUNCTION($0) {{
   {ty} replacement;
   if (valid && (slice / {stride}) % {extent} == selected) {{
     int row = slice / ({stride} * {extent});
-    replacement = args.values.Read(0, 0, row * {stride} + slice % {stride});
+    int source_slice = row * {stride} + slice % {stride};
+    {read_replacement}
   }} else {{
     replacement = args.data.Read(0, 0, slice);
   }}
@@ -280,6 +295,9 @@ MAIN_FUNCTION($0) {{
         }?;
         let failed = values.pop_if(|_| report_invalid);
         return Ok((graph.reshape(&values[0], output.shape())?, failed));
+    }
+    if narrow_updates {
+        return Err(invalid());
     }
     // Every position on the scatter axis checks the same list of indices.
     // If a four-word invocation cannot straddle that axis, only the first
