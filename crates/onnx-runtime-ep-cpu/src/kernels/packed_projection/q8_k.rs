@@ -21,6 +21,10 @@ pub(super) const QK_K: usize = 256;
 pub(super) const ACTIVATION_BYTES: usize = 4 + QK_K + 32;
 const Q4_K_BYTES: usize = 144;
 const Q6_K_BYTES: usize = 210;
+/// Output rows sharing each activation load in the tiled dot.
+pub(super) const TILE: usize = 4;
+
+pub(super) type TileDot = fn([&[u8]; TILE], &[u8]) -> [f32; TILE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KFormat {
@@ -62,6 +66,28 @@ impl KFormat {
         match self {
             Self::Q4K => q4_k_row_scalar,
             Self::Q6K => q6_k_row_scalar,
+        }
+    }
+
+    pub(super) fn tile_dot(self) -> TileDot {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return match self {
+                Self::Q4K => q4_k_tile_avx2_dispatch,
+                Self::Q6K => q6_k_tile_avx2_dispatch,
+            };
+        }
+        self.scalar_tile_dot()
+    }
+
+    pub(super) fn scalar_tile_dot(self) -> TileDot {
+        match self {
+            Self::Q4K => {
+                |weights, activations| weights.map(|weights| q4_k_row_scalar(weights, activations))
+            }
+            Self::Q6K => {
+                |weights, activations| weights.map(|weights| q6_k_row_scalar(weights, activations))
+            }
         }
     }
 }
@@ -330,6 +356,122 @@ mod avx2 {
         sum
     }
 
+    /// `TILE` output rows against one activation row: each activation code
+    /// window is loaded once and feeds every row's accumulator (the llama.cpp
+    /// multi-output GEMV structure). Per row, the integer sums and the f32
+    /// combine sequence equal [`q4_k_row`], so results are bit-identical.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn q4_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
+        let mut sums = [0f32; TILE];
+        let nibbles = _mm256_set1_epi8(0x0f);
+        for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
+            let blocks: [&[u8]; TILE] = std::array::from_fn(|row| {
+                &weights[row][block * Q4_K_BYTES..(block + 1) * Q4_K_BYTES]
+            });
+            let unpacked: [([u8; 8], [u8; 8]); TILE] =
+                std::array::from_fn(|row| q4_k_scales(blocks[row]));
+            let mut accumulators = [_mm256_setzero_si256(); TILE];
+            for pair in 0..4 {
+                // SAFETY: fixed-size Q4_K and Q8_K blocks as in `q4_k_row`.
+                let first = unsafe { load(activation, 4 + 64 * pair) };
+                let second = unsafe { load(activation, 4 + 64 * pair + 32) };
+                for row in 0..TILE {
+                    let packed = unsafe { load(blocks[row], 16 + 32 * pair) };
+                    let low = _mm256_and_si256(packed, nibbles);
+                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
+                    let scales = &unpacked[row].0;
+                    let first = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(low, first),
+                        _mm256_set1_epi16(i16::from(scales[2 * pair])),
+                    );
+                    let second = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(high, second),
+                        _mm256_set1_epi16(i16::from(scales[2 * pair + 1])),
+                    );
+                    accumulators[row] =
+                        _mm256_add_epi32(accumulators[row], _mm256_add_epi32(first, second));
+                }
+            }
+            for row in 0..TILE {
+                let scaled = unsafe { horizontal_sum(accumulators[row]) };
+                let minimum = q4_k_minimum_sum(activation, &unpacked[row].1);
+                sums[row] += q4_k_combine(blocks[row], activation, scaled, minimum);
+            }
+        }
+        sums
+    }
+
+    /// Q6_K counterpart of [`q4_k_tile`], bit-identical to [`q6_k_row`].
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn q6_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
+        let mut sums = [0f32; TILE];
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let pairs = _mm256_set1_epi8(3);
+        for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
+            let blocks: [&[u8]; TILE] = std::array::from_fn(|row| {
+                &weights[row][block * Q6_K_BYTES..(block + 1) * Q6_K_BYTES]
+            });
+            let mut accumulators = [_mm256_setzero_si256(); TILE];
+            for half in 0..2 {
+                // SAFETY: fixed-size Q6_K and Q8_K blocks as in `q6_k_row`.
+                let codes: [__m256i; 4] = std::array::from_fn(|quarter| unsafe {
+                    load(activation, 4 + 128 * half + 32 * quarter)
+                });
+                for row in 0..TILE {
+                    let weight = blocks[row];
+                    let scales = &weight[192..208];
+                    let low0 = unsafe { load(weight, 64 * half) };
+                    let low1 = unsafe { load(weight, 64 * half + 32) };
+                    let high = unsafe { load(weight, 128 + 32 * half) };
+                    let quants = [
+                        _mm256_or_si256(
+                            _mm256_and_si256(low0, nibbles),
+                            _mm256_slli_epi16::<4>(_mm256_and_si256(high, pairs)),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(low1, nibbles),
+                            _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                _mm256_srli_epi16::<2>(high),
+                                pairs,
+                            )),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(low0), nibbles),
+                            _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                _mm256_srli_epi16::<4>(high),
+                                pairs,
+                            )),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(low1), nibbles),
+                            _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                _mm256_srli_epi16::<6>(high),
+                                pairs,
+                            )),
+                        ),
+                    ];
+                    for (quarter, quant) in quants.into_iter().enumerate() {
+                        let group = 8 * half + 2 * quarter;
+                        let scale = _mm256_set_m128i(
+                            _mm_set1_epi16(i16::from(scales[group + 1] as i8)),
+                            _mm_set1_epi16(i16::from(scales[group] as i8)),
+                        );
+                        accumulators[row] = _mm256_add_epi32(
+                            accumulators[row],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(quant, codes[quarter]), scale),
+                        );
+                    }
+                }
+            }
+            for row in 0..TILE {
+                let scaled = unsafe { horizontal_sum(accumulators[row]) }
+                    - q6_k_offset(blocks[row], activation);
+                sums[row] += q6_k_combine(blocks[row], activation, scaled);
+            }
+        }
+        sums
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn q6_k_row(weights: &[u8], activations: &[u8]) -> f32 {
         let mut sum = 0f32;
@@ -404,6 +546,18 @@ fn q4_k_row_avx2_dispatch(weights: &[u8], activations: &[u8]) -> f32 {
 fn q6_k_row_avx2_dispatch(weights: &[u8], activations: &[u8]) -> f32 {
     // SAFETY: selected only after runtime AVX2 detection.
     unsafe { avx2::q6_k_row(weights, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4_k_tile_avx2_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
+    // SAFETY: selected only after runtime AVX2 detection.
+    unsafe { avx2::q4_k_tile(weights, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_tile_avx2_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
+    // SAFETY: selected only after runtime AVX2 detection.
+    unsafe { avx2::q6_k_tile(weights, activations) }
 }
 
 /// Publishes a packed view only after every activation block was overwritten,
@@ -482,22 +636,37 @@ pub(super) fn project(
     let activations = prepare_activations(input, rows, k, activation_storage)?;
     let activation_stride = blocks * ACTIVATION_BYTES;
     let row_dot = format.row_dot();
+    let tile_dot = format.tile_dot();
     let transpose = rows > 1 && n > 1;
     let columns = if transpose {
         &mut *column_major
     } else {
         &mut *output
     };
+    let weights = |feature: usize| &packed[feature * stride..(feature + 1) * stride];
+    let bias_of = |feature: usize| bias.map_or(0., |bias| bias[feature]);
     rayon_decoded_columns(columns, rows, &|first, columns| {
-        for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
-            let feature = first + local;
-            let weights = &packed[feature * stride..(feature + 1) * stride];
-            let bias = bias.map_or(0., |bias| bias[feature]);
+        // Tiles of TILE features share every activation load; the shard tail
+        // uses the single-row dot, which is bit-identical per feature.
+        let tail_first = first + (columns.len() / rows / TILE) * TILE;
+        let mut tiles = columns.chunks_exact_mut(TILE * rows);
+        for (tile, values) in tiles.by_ref().enumerate() {
+            let feature = first + tile * TILE;
+            let tile_weights = std::array::from_fn(|lane| weights(feature + lane));
+            for (row, activation) in activations.chunks_exact(activation_stride).enumerate() {
+                let dots = tile_dot(tile_weights, activation);
+                for (lane, dot) in dots.into_iter().enumerate() {
+                    values[lane * rows + row] = dot + bias_of(feature + lane);
+                }
+            }
+        }
+        for (local, values) in tiles.into_remainder().chunks_exact_mut(rows).enumerate() {
+            let feature = tail_first + local;
             for (value, activation) in values
                 .iter_mut()
                 .zip(activations.chunks_exact(activation_stride))
             {
-                *value = row_dot(weights, activation) + bias;
+                *value = row_dot(weights(feature), activation) + bias_of(feature);
             }
         }
         Ok(())
@@ -815,8 +984,45 @@ mod tests {
 
     #[test]
     fn projection_handles_rows_bias_partial_k_and_rejects_non_finite() {
+        // Two shards of N=11 features: tiled features plus per-row tails at
+        // both a zero and a non-zero shard offset.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(projection_handles_rows_bias_partial_k_and_rejects_non_finite_body);
+    }
+
+    #[test]
+    fn tiled_dots_are_bit_identical_to_single_row_dots() {
+        for format in [KFormat::Q4K, KFormat::Q6K] {
+            for (seed, blocks) in [(11, 1), (12, 3), (13, 8)] {
+                let stride = blocks * format.bytes();
+                let weights = weight_blocks(format, TILE * blocks, seed);
+                let mut rng = Lcg(seed + 7);
+                let x: Vec<f32> = (0..blocks * QK_K)
+                    .map(|i| if i % 97 == 0 { -1e4 } else { 5. * rng.unit() })
+                    .collect();
+                let activations = quantized(&x);
+                let rows: [&[u8]; TILE] =
+                    std::array::from_fn(|lane| &weights[lane * stride..(lane + 1) * stride]);
+                for tile in [format.tile_dot(), format.scalar_tile_dot()] {
+                    let dots = tile(rows, &activations);
+                    for lane in 0..TILE {
+                        assert_eq!(
+                            dots[lane].to_bits(),
+                            format.scalar_row_dot()(rows[lane], &activations).to_bits(),
+                            "{format:?} blocks={blocks} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
         use super::super::{ActivationArithmetic, PackedProjectionPlan};
-        let (rows, k, n) = (3usize, 300usize, 5usize);
+        let (rows, k, n) = (3usize, 300usize, 11usize);
         let blocks = k.div_ceil(QK_K);
         for format in [KFormat::Q4K, KFormat::Q6K] {
             let block_format = match format {

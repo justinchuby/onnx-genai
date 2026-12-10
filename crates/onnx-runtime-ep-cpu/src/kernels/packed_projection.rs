@@ -214,8 +214,22 @@ fn quantize_q8_0_row(row: usize, values: &[f32], bytes: &mut [u8]) -> Result<()>
 }
 
 /// One output feature: scaled i32 block dots accumulated in block order from
-/// +0, before any bias.
+/// +0, before any bias. AVX2 hosts compute the same exact block integers.
 fn q8_0_row_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: &[u8],
+) -> Result<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { q8_0_avx2::row_dot(format, feature, weights, activations) };
+    }
+    q8_0_row_dot_scalar(format, feature, weights, activations)
+}
+
+fn q8_0_row_dot_scalar(
     format: DotFormat,
     feature: usize,
     weights: &[u8],
@@ -375,6 +389,8 @@ fn project_q8(
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(target_arch = "x86_64")]
+mod q8_0_avx2;
 mod q8_k;
 
 #[cfg(test)]

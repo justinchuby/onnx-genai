@@ -323,3 +323,48 @@ fn unsupported_formats_and_activation_or_weight_ranges_have_actionable_errors() 
         "{message}"
     );
 }
+
+#[test]
+fn q8_0_dispatch_block_dots_are_bit_identical_to_scalar_at_byte_extremes() {
+    let mut state = 0x9e37_79b9u32;
+    let mut byte = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    };
+    for format in [DotFormat::Q8_0, DotFormat::Q4_0] {
+        for blocks in [1usize, 5] {
+            let mut weights = vec![0u8; blocks * format.bytes()];
+            let mut activations = vec![0u8; blocks * ACTIVATION_BYTES];
+            for (block, (weight, activation)) in weights
+                .chunks_exact_mut(format.bytes())
+                .zip(activations.chunks_exact_mut(ACTIVATION_BYTES))
+                .enumerate()
+            {
+                weight[..2]
+                    .copy_from_slice(&half::f16::from_f32(0.01 + block as f32).to_le_bytes());
+                activation[..2].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
+                for (lane, value) in weight[2..].iter_mut().enumerate() {
+                    *value = match (block, lane % 3) {
+                        (0, 0) => 0x80,
+                        (0, _) => 0x7f,
+                        _ => byte(),
+                    };
+                }
+                for (lane, value) in activation[2..].iter_mut().enumerate() {
+                    *value = match (block, lane % 2) {
+                        (0, 0) => 127,
+                        (0, _) => (-127i8) as u8,
+                        _ => (byte() as i8).max(-127) as u8,
+                    };
+                }
+            }
+            let scalar = q8_0_row_dot_scalar(format, 0, &weights, &activations).unwrap();
+            let dispatched = q8_0_row_dot(format, 0, &weights, &activations).unwrap();
+            assert_eq!(
+                scalar.to_bits(),
+                dispatched.to_bits(),
+                "{format:?} blocks={blocks}"
+            );
+        }
+    }
+}
