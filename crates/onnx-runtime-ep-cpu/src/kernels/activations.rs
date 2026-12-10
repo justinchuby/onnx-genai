@@ -556,6 +556,13 @@ pub(crate) fn silu_f32_slice(input: &[f32], output: &mut [f32]) {
     crate::kernels::simd_activations::run_chunked_fn(input, output, silu_native_chunk);
 }
 
+/// Evaluate SiLU on a single worker-owned slice without spawning nested Rayon tasks.
+/// Preserves bit-identical results with [`silu_f32_slice`].
+#[inline]
+pub(crate) fn silu_f32_chunk(input: &[f32], output: &mut [f32]) {
+    silu_native_chunk(input, output);
+}
+
 fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     for (xs, ys) in input
@@ -1745,7 +1752,10 @@ mod native_silu_contract {
 }
 
 mod gated {
-    use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
+    use crate::dtype::{
+        output_direct_write_eligible, slice_byte_range, to_dense, to_dense_f32_widen, write_dense,
+        write_dense_f32_narrow,
+    };
     use onnx_runtime_ep_api::standard_math::validate;
     use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
     use onnx_runtime_ir::{DataType, Node, standard_math::Math};
@@ -1821,6 +1831,69 @@ mod gated {
                     .unwrap_or_default();
                 eval_f64(self.0, &mut a, &b, |x| x);
                 write_dense(&mut outputs[0], &a)
+            } else if x.dtype == DataType::Float32 {
+                let a = to_dense_f32_widen(op, x)?;
+                let b = inputs
+                    .get(1)
+                    .map(|b| to_dense_f32_widen(op, b))
+                    .transpose()?;
+                let b_slice: &[f32] = b.as_deref().unwrap_or(&[]);
+                let read_ranges = [slice_byte_range(&a), slice_byte_range(b_slice)];
+                let kind = self.0;
+                if output_direct_write_eligible(&outputs[0], a.len(), &read_ranges) {
+                    // SAFETY: `output_direct_write_eligible` verified host-accessible,
+                    // aligned, contiguous Float32 storage of `a.len()` elements disjoint
+                    // from both `a` and `b_slice`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), a.len())
+                    };
+                    let eval_pair = |a_in: &[f32], b_in: &[f32], out: &mut [f32]| match kind {
+                        Math::SwiGlu { alpha } => {
+                            let alpha = alpha as f32;
+                            for ((o, &av), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
+                                let z = alpha * av;
+                                let e = (-z.abs()).exp();
+                                let sigmoid = if z >= 0. { 1. / (1. + e) } else { e / (1. + e) };
+                                *o = (av * sigmoid) * bv;
+                            }
+                        }
+                        Math::GeGlu { tanh } => {
+                            for ((o, &xv), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
+                                let v = if tanh {
+                                    ((GELU_TANH_SCALE as f32)
+                                        * (xv + 0.044715_f32 * xv * xv * xv))
+                                        .tanh()
+                                } else {
+                                    libm::erff(xv / (std::f64::consts::SQRT_2 as f32))
+                                };
+                                *o = (0.5 * xv * (1. + v)) * bv;
+                            }
+                        }
+                        _ => unreachable!("registered gated activation"),
+                    };
+                    if dst.len() >= 16 * 1024 {
+                        crate::task_runtime::chunks_mut(dst, 4096, 4, |chunk, out_chunk| {
+                            let start = chunk * 4096;
+                            let end = start + out_chunk.len();
+                            eval_pair(&a[start..end], &b_slice[start..end], out_chunk);
+                        });
+                    } else {
+                        eval_pair(&a, b_slice, dst);
+                    }
+                    return Ok(());
+                }
+
+                let mut owned = a.into_owned();
+                if owned.len() >= 16 * 1024 {
+                    crate::task_runtime::chunks_mut(&mut owned, 4096, 4, |chunk, out_chunk| {
+                        let start = chunk * 4096;
+                        let end = start + out_chunk.len();
+                        eval_f32(kind, out_chunk, &b_slice[start..end], |v| v);
+                    });
+                } else {
+                    eval_f32(kind, &mut owned, b_slice, |v| v);
+                }
+                write_dense_f32_narrow(op, &mut outputs[0], &owned)
             } else {
                 let mut a = to_dense_f32_widen(op, x)?.into_owned();
                 let b = inputs
@@ -1857,6 +1930,41 @@ mod gated {
                 .unwrap_err();
             assert!(err.to_string().contains("no broadcasting"), "{err}");
             assert_eq!(y.to_f32(), &[0., 0.]);
+        }
+
+        #[test]
+        fn swiglu_and_geglu_direct_write_and_parallel_chunks_match_reference() {
+            let n = 16 * 1024 + 137;
+            let a_vals: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 * 0.0173).sin() * 4.0) - 0.5)
+                .collect();
+            let b_vals: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 * 0.0211).cos() * 2.0) + 0.25)
+                .collect();
+            let a = Owned::f32(&[n], &a_vals);
+            let b = Owned::f32(&[n], &b_vals);
+
+            for kind in [
+                Math::SwiGlu { alpha: 1.0 },
+                Math::GeGlu { tanh: false },
+                Math::GeGlu { tanh: true },
+            ] {
+                let mut want = a_vals.clone();
+                eval_f32(kind, &mut want, &b_vals, |v| v);
+
+                let mut out = Owned::zeros_f32(&[n]);
+                GatedActivationKernel(kind)
+                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .unwrap();
+                let got = out.to_f32();
+                for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{kind:?} mismatch at {idx}: got {g}, want {w}"
+                    );
+                }
+            }
         }
     }
 }

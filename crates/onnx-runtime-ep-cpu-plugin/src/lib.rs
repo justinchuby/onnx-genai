@@ -129,16 +129,23 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
 fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
     use onnx_runtime_ir::DataType;
     let entries = build_kernel_registry_entries(CpuBackend::detect());
-    for (op, slots) in [
-        ("BlockQuantizedMatMul", &[1usize][..]),
-        ("BlockQuantizedMoE", &[2usize, 4, 6][..]),
+    for (op, total_slots, slots) in [
+        ("BlockQuantizedMatMul", 3usize, &[1usize][..]),
+        (
+            "BlockQuantizedMultiMatMul",
+            17usize,
+            &[1usize, 3, 5, 7, 9, 11, 13, 15][..],
+        ),
+        ("BlockQuantizedSwiGLU", 7usize, &[1usize, 2, 3][..]),
+        ("BlockQuantizedShortConv", 8usize, &[1usize, 4][..]),
+        ("BlockQuantizedMoE", 9usize, &[2usize, 4, 6][..]),
     ] {
         let entry = entries
             .iter()
             .find(|entry| entry.domain == onnx_runtime_ir::RUNTIME_DOMAIN && entry.op_type == op)
             .unwrap();
         assert_eq!(entry.supported_dtypes, &[DataType::Float32]);
-        for slot in 0..if op == "BlockQuantizedMatMul" { 3 } else { 9 } {
+        for slot in 0..total_slots {
             let allowed = entry
                 .input_dtype_constraints
                 .iter()

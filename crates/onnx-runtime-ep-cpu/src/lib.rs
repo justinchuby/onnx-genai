@@ -57,6 +57,7 @@ pub mod dispatch_ledger;
 pub mod dtype;
 pub mod kernels;
 pub mod optimizer;
+pub mod packed_fp32_fusion;
 pub(crate) mod persistent_pool_width;
 pub mod provider;
 mod resources;

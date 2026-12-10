@@ -228,6 +228,27 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // affine transform back into the Conv weight/bias and folds a trailing Relu
     // into the Conv activation epilogue, eliminating standalone BN/Relu kernels.
     passes.push(Box::new(ConvBatchNormActivationFusion::new()));
+    // Always-on, canonical-arithmetic-aware FP32 packed-quantized fusions:
+    // 1. Fold constant [N] biases into BlockQuantizedMatMul slot 2
+    // 2. Fuse [B|C|X] ShortConv chains into BlockQuantizedShortConv
+    // 3. Fuse gate + up + Swish/Silu + Mul (+ down) into BlockQuantizedSwiGLU
+    // 4. Fuse remaining sibling projections sharing (x, K) into BlockQuantizedMultiMatMul
+    // 5. Fold trailing Gelu / FastGelu / BiasGelu / Silu epilogues onto standalone BlockQuantizedMatMul
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedBiasFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedShortConvFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedSwiGluFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedSiblingFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedEpilogueFusion,
+    ));
     passes
 }
 

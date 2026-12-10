@@ -282,6 +282,67 @@ impl PreparedProjection {
     }
 }
 
+/// Optional fused unary activation epilogue applied on L1/L2-hot output strips
+/// of `BlockQuantizedMatMul`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PackedEpilogue {
+    #[default]
+    None,
+    GeluErf,
+    GeluTanh,
+    Silu,
+}
+
+impl PackedEpilogue {
+    pub(crate) fn parse_optional(node: &Node) -> Result<Self> {
+        match node.attr("epilogue") {
+            None => Ok(Self::None),
+            Some(attr) => match attr.as_str() {
+                Some("none") => Ok(Self::None),
+                Some("gelu_erf") => Ok(Self::GeluErf),
+                Some("gelu_tanh") => Ok(Self::GeluTanh),
+                Some("silu") => Ok(Self::Silu),
+                Some(other) => Err(error(format!(
+                    "unsupported BlockQuantizedMatMul epilogue '{other}'; expected 'none', 'gelu_erf', 'gelu_tanh', or 'silu'"
+                ))),
+                None => Err(error("attribute 'epilogue' must be a UTF-8 string")),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_in_place(self, buf: &mut [f32]) {
+        if buf.is_empty() || matches!(self, Self::None) {
+            return;
+        }
+        const PAR_CHUNK: usize = 4096;
+        let eval_chunk = |slice: &mut [f32]| {
+            let mut tmp = [0.0f32; 512];
+            for sub in slice.chunks_mut(512) {
+                let n = sub.len();
+                tmp[..n].copy_from_slice(sub);
+                match self {
+                    Self::None => {}
+                    Self::GeluErf => {
+                        super::simd_activations::erf_gelu_f32_slice(&tmp[..n], sub);
+                    }
+                    Self::GeluTanh => {
+                        super::simd_activations::tanh_gelu_f32_slice(&tmp[..n], sub);
+                    }
+                    Self::Silu => {
+                        super::activations::silu_f32_chunk(&tmp[..n], sub);
+                    }
+                }
+            }
+        };
+        if buf.len() >= PAR_CHUNK * 2 && rayon::current_num_threads() > 1 {
+            buf.par_chunks_mut(PAR_CHUNK).for_each(eval_chunk);
+        } else {
+            eval_chunk(buf);
+        }
+    }
+}
+
 struct BlockNodeState {
     cache: WeightCache<DenseWeightCacheKey>,
     /// Persistent explicit-q8_k Q4_K rows8 repack, governed like derived
@@ -289,14 +350,20 @@ struct BlockNodeState {
     /// original-layout tiled dots.
     rows8: WeightCache<Rows8Key, Vec<u8>>,
     identity: DenseWeightIdentity,
+    epilogue: PackedEpilogue,
 }
 impl BlockNodeState {
     fn new(cache: WeightCache<DenseWeightCacheKey>) -> Arc<Self> {
+        Self::with_epilogue(cache, PackedEpilogue::None)
+    }
+
+    fn with_epilogue(cache: WeightCache<DenseWeightCacheKey>, epilogue: PackedEpilogue) -> Arc<Self> {
         let rows8 = WeightCache::new(cache.memory().clone(), usize::MAX);
         Arc::new(Self {
             cache,
             rows8,
             identity: Default::default(),
+            epilogue,
         })
     }
 }
@@ -317,6 +384,7 @@ struct BlockStateParameters {
     n: usize,
     format: BlockFormat,
     arithmetic: ActivationArithmetic,
+    epilogue: PackedEpilogue,
     cache_bytes: usize,
 }
 struct SharedBlockWeightState {
@@ -381,7 +449,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;
 
-        let (format, arithmetic) = packed_configuration(node)?;
+        let (format, arithmetic, epilogue) = packed_configuration(node)?;
 
         Ok(Box::new(BlockQuantizedMatMulKernel {
             backend: self.backend,
@@ -391,23 +459,26 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             arithmetic,
             packed_b_constant: false,
             prepared_projection: std::cell::RefCell::new(None),
-            node_state: BlockNodeState::new(WeightCache::new(
-                self.memory.clone(),
-                if node
-                    .attr(onnx_runtime_optimizer::quantized_matmul::STREAM_DECODED_ROWS)
-                    .and_then(|a| a.as_int())
-                    == Some(1)
-                {
-                    0
-                } else {
-                    self.cache_bytes
-                },
-            )),
+            node_state: BlockNodeState::with_epilogue(
+                WeightCache::new(
+                    self.memory.clone(),
+                    if node
+                        .attr(onnx_runtime_optimizer::quantized_matmul::STREAM_DECODED_ROWS)
+                        .and_then(|a| a.as_int())
+                        == Some(1)
+                    {
+                        0
+                    } else {
+                        self.cache_bytes
+                    },
+                ),
+                epilogue,
+            ),
         }))
     }
 }
 
-fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmetic)> {
+fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmetic, PackedEpilogue)> {
     let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
     let format = node
         .attr("format")
@@ -416,7 +487,15 @@ fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmeti
         .ok_or_else(|| error("attribute 'format' must be a UTF-8 string"))
         .and_then(BlockFormat::parse_projection)?;
     validate_format(arithmetic, format)?;
-    Ok((format, arithmetic))
+    let epilogue = PackedEpilogue::parse_optional(node)?;
+    if epilogue != PackedEpilogue::None && arithmetic != ActivationArithmetic::Float32 {
+        return Err(error(format!(
+            "BlockQuantizedMatMul epilogue {:?} currently requires activation_arithmetic='float32', got '{}'; integer epilogue executor is not wired",
+            epilogue,
+            arithmetic.as_str()
+        )));
+    }
+    Ok((format, arithmetic, epilogue))
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
@@ -432,6 +511,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
                 n: self.n,
                 format: self.format,
                 arithmetic: self.arithmetic,
+                epilogue: self.node_state.epilogue,
                 cache_bytes: self.node_state.cache.byte_limit(),
             },
             state: Arc::clone(&self.node_state),
@@ -450,6 +530,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
             n: self.n,
             format: self.format,
             arithmetic: self.arithmetic,
+            epilogue: self.node_state.epilogue,
             cache_bytes: self.node_state.cache.byte_limit(),
         };
         if self.arithmetic != ActivationArithmetic::Float32
@@ -987,6 +1068,41 @@ impl BlockQuantizedMatMulKernel {
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
             let packed = source.read(&mut packed_lane)?;
+            if matches!(self.arithmetic, ActivationArithmetic::Float32) {
+                let read_ranges = [
+                    crate::dtype::slice_byte_range(activations),
+                    crate::dtype::slice_byte_range(packed),
+                    bias.map_or(0..0, crate::dtype::slice_byte_range),
+                ];
+                if crate::dtype::output_direct_write_eligible(
+                    &outputs[0],
+                    result_elements,
+                    &read_ranges,
+                ) {
+                    // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                    // host-accessible, aligned, contiguous Float32 buffer of `result_elements`
+                    // elements disjoint from `activations`, `packed`, and `bias`.
+                    let direct_out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<f32>(),
+                            result_elements,
+                        )
+                    };
+                    plan.project(
+                        self.format,
+                        packed,
+                        activations,
+                        m,
+                        self.k,
+                        self.n,
+                        bias,
+                        &mut scratch,
+                        direct_out,
+                    )?;
+                    self.node_state.epilogue.apply_in_place(direct_out);
+                    return Ok(());
+                }
+            }
             let result = output_staging.initialized_prefix(result_elements)?;
             if let Some(rows8) = self.rows8_weight(&inputs[1], &source, packed)? {
                 packed_projection::q8_k_rows8::project(
@@ -1014,6 +1130,7 @@ impl BlockQuantizedMatMulKernel {
                 &mut scratch,
                 result,
             )?;
+            self.node_state.epilogue.apply_in_place(result);
             return write_dense_f32_narrow(OP, &mut outputs[0], result);
         };
         onnx_runtime_ep_api::record_kernel_variant!(
@@ -1035,6 +1152,7 @@ impl BlockQuantizedMatMulKernel {
                 }
             }
         }
+        self.node_state.epilogue.apply_in_place(result);
         write_dense_f32_narrow(OP, &mut outputs[0], result)
     }
 
@@ -1433,6 +1551,20 @@ pub(super) fn linear_packed_prepared(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
+    if fused_fp32::available() {
+        return fused_fp32::linear_packed_prepared_fused(
+            format,
+            packed,
+            input,
+            rows,
+            in_features,
+            out_features,
+            bias,
+            plan,
+            scratch,
+            output,
+        );
+    }
     if super::matmul::serial_projection_is_portable() {
         linear_packed_prepared_tiled::<4>(
             format,
@@ -1475,6 +1607,29 @@ fn linear_packed_grouped(
     out_features: usize,
     bias: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
+    if fused_fp32::available() {
+        let plan = projection_plan();
+        let [cols, dec] = plan.workspace_elements(rows, in_features, out_features)?;
+        let mut backing = vec![0.0f32; cols + dec];
+        let scratch = ProjectionScratch::test_binding(&mut backing);
+        let out_len = rows
+            .checked_mul(out_features)
+            .ok_or_else(|| error("output element count overflow"))?;
+        let mut output = vec![0.0f32; out_len];
+        fused_fp32::linear_packed_prepared_fused(
+            format,
+            packed,
+            input,
+            rows,
+            in_features,
+            out_features,
+            bias,
+            plan,
+            &scratch,
+            &mut output,
+        )?;
+        return Ok(output);
+    }
     if super::matmul::serial_projection_is_portable() {
         linear_packed_tiled::<4>(format, packed, input, rows, in_features, out_features, bias)
     } else {
@@ -1485,7 +1640,7 @@ fn linear_packed_grouped(
 /// Validated packed rows and their resolved canonical decoder. Storage policy
 /// does not choose another representation parser or arithmetic implementation.
 #[derive(Clone, Copy)]
-struct PackedProjectionRows<'a> {
+pub(super) struct PackedProjectionRows<'a> {
     packed: &'a [u8],
     stride: usize,
     in_features: usize,
@@ -1494,7 +1649,7 @@ struct PackedProjectionRows<'a> {
     decode: fn(&[u8], &mut [f32]),
 }
 impl<'a> PackedProjectionRows<'a> {
-    fn new(
+    pub(super) fn new(
         format: BlockFormat,
         packed: &'a [u8],
         input: &[f32],
@@ -1568,8 +1723,137 @@ fn project_packed_tile<const FEATURE_TILE: usize>(
     }
 }
 
+/// Choose a 16-column-aligned work-stealing tile width for fused packed operators,
+/// falling back to bounded evenly divided strips on portable targets.
+pub(super) fn choose_fused_col_chunk(
+    out_features: usize,
+    rows: usize,
+    in_features: usize,
+    shard_limit: usize,
+) -> Option<usize> {
+    if fused_fp32::available() {
+        return fused_fp32::choose_col_chunk(out_features, rows, in_features, shard_limit);
+    }
+    let pool_threads = rayon::current_num_threads().min(shard_limit);
+    if pool_threads <= 1 || out_features <= 16 {
+        return None;
+    }
+    let work = rows.saturating_mul(in_features).saturating_mul(out_features);
+    if work < 16_384 {
+        return None;
+    }
+    Some(out_features.div_ceil(pool_threads * 4).max(16).next_multiple_of(16).min(out_features))
+}
+
+/// Run up to `shard_limit` concurrently active logical shards across `0..num_tiles`
+/// dynamic tiles.
+#[inline]
+pub(super) fn run_bounded_fused_tiles<F>(shard_limit: usize, num_tiles: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    fused_fp32::run_bounded_tiles(shard_limit, num_tiles, f);
+}
+
+/// Project columns `col_start..col_start + col_len` for `rows` tokens into
+/// `dst_ptr` (row stride `dst_stride`, column offset `dst_col_offset`) on the
+/// current worker thread, using 0-ULP fused AVX2+FMA when available and portable
+/// 1-row `gemm_bt_serial` decoding otherwise.
+///
+/// # Safety
+/// `dst_ptr` must be valid for exclusive writes at
+/// `row * dst_stride + (dst_col_offset..dst_col_offset + col_len)` for every
+/// `row in 0..rows`, with `dst_col_offset + col_len <= dst_stride`.
 #[allow(clippy::too_many_arguments)]
-fn linear_packed_prepared_tiled<const FEATURE_TILE: usize>(
+pub(super) unsafe fn project_col_strip_serial(
+    format: BlockFormat,
+    rows_meta: PackedProjectionRows<'_>,
+    input: &[f32],
+    rows: usize,
+    force_multirow: bool,
+    in_features: usize,
+    bias: Option<&[f32]>,
+    col_start: usize,
+    col_len: usize,
+    dst_stride: usize,
+    dst_col_offset: usize,
+    dst_ptr: *mut f32,
+) -> Result<()> {
+    if rows == 0 || col_len == 0 {
+        return Ok(());
+    }
+    if fused_fp32::available() {
+        // SAFETY: `fused_fp32::available()` is true and caller verified `dst_ptr` bounds.
+        unsafe {
+            fused_fp32::project_col_strip_avx2(
+                format,
+                rows_meta,
+                input,
+                rows,
+                force_multirow,
+                in_features,
+                bias,
+                col_start,
+                col_len,
+                dst_stride,
+                dst_col_offset,
+                dst_ptr,
+            );
+        }
+        return Ok(());
+    }
+
+    if in_features == 0 {
+        for r in 0..rows {
+            // SAFETY: caller verified `dst_ptr` bounds.
+            let dst_row = unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr.add(r * dst_stride + dst_col_offset), col_len)
+            };
+            if let Some(b) = bias {
+                dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
+            } else {
+                dst_row.fill(0.0);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut decode_row = rows_meta.decoder();
+    let mut stack_w = [0.0f32; 4096];
+    let mut heap_w = Vec::new();
+    let w_buf: &mut [f32] = if in_features <= stack_w.len() {
+        &mut stack_w[..in_features]
+    } else {
+        heap_w.resize(in_features, 0.0);
+        &mut heap_w
+    };
+    let mut stack_col = [0.0f32; 256];
+    let mut heap_col = Vec::new();
+    let col_out: &mut [f32] = if rows <= stack_col.len() {
+        &mut stack_col[..rows]
+    } else {
+        heap_col.resize(rows, 0.0);
+        &mut heap_col
+    };
+
+    for local_c in 0..col_len {
+        let col = col_start + local_c;
+        decode_row(col, w_buf)?;
+        super::matmul::gemm_bt_serial(input, w_buf, col_out, rows, in_features, 1)?;
+        let b_val = bias.map_or(0.0, |b| b[col]);
+        let dst_c = dst_col_offset + local_c;
+        for (r, &val) in col_out.iter().enumerate() {
+            // SAFETY: caller verified `dst_ptr` owns `r * dst_stride + dst_c`.
+            unsafe {
+                *dst_ptr.add(r * dst_stride + dst_c) = val + b_val;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(self) fn linear_packed_prepared_tiled<const FEATURE_TILE: usize>(
     format: BlockFormat,
     packed: &[u8],
     input: &[f32],
@@ -2087,7 +2371,7 @@ fn decode_q8_0_block(block: &[u8], output: &mut [f32]) {
     );
 }
 
-fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {
+pub(super) fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {
     let value = optional_int_attr(node, name)?
         .ok_or_else(|| error(format!("missing required integer attribute '{name}'")))?;
     if value <= 0 {
@@ -2098,7 +2382,7 @@ fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {
     Ok(value as usize)
 }
 
-fn optional_int_attr(node: &Node, name: &str) -> Result<Option<i64>> {
+pub(super) fn optional_int_attr(node: &Node, name: &str) -> Result<Option<i64>> {
     match node.attr(name) {
         Some(attribute) => attribute
             .as_int()
@@ -4467,6 +4751,8 @@ mod tests {
         assert_eq!(books.used(Tier::Host), 0);
     }
 }
+
+mod fused_fp32;
 
 #[cfg(test)]
 mod packed_dot_contract;

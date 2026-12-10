@@ -1,0 +1,2397 @@
+//! Fused block-quantized CPU operators (`pkg.nxrt._private`, `since_version = 1`):
+//!
+//! 1. [`BlockQuantizedMultiMatMul`] (`OP_MULTI`): fuses `2..=8` sibling packed
+//!    projections sharing one activation `x` (such as Q/K/V, Q/K/V + attention
+//!    output gate, and mixed `Q4_K`/`Q6_K`/`Q8_0` banks) into a single
+//!    `shard_limit`-bounded Rayon dispatch with 16-column-aligned L1/L2 tile reuse.
+//! 2. [`BlockQuantizedSwiGLU`] (`OP_SWIGLU`): fuses packed `gate` + `up` +
+//!    `SiLU(gate) * up` (+ optional packed `down` projection) using L1-resident
+//!    `16 x 64` stack strips and reusable `WorkspaceLayout` hidden storage,
+//!    eliminating 3–4 intermediate `[rows, N_ff]` tensor materializations per FFN.
+//! 3. [`BlockQuantizedShortConv`] (`OP_SHORTCONV`): fuses packed `[B|C|X]` input
+//!    projection, slice/split pre-gating (`B * X`), transpose `[B, S, H] -> [B, H, S]`,
+//!    stateful causal depthwise 1-D convolution (`CausalConvWithState`), inverse
+//!    transpose, post-gating (`C * conv`), and optional packed `out_proj` into
+//!    reusable `WorkspaceLayout` buffers with 0-ULP bit parity.
+//!
+//! ## Canonical Arithmetic Contract
+//!
+//! Every node carries canonical `activation_arithmetic` / `block_layout_version`
+//! metadata (`onnx_runtime_ir::packed_arithmetic::ActivationArithmetic`), plus
+//! optional per-bank `bank_arithmetics: Strings` so composite integer policies
+//! (`q8_k` on `Q4_K`/`Q6_K`, `q8_0` on `Q8_0`) share the exact same operator
+//! schemas. Both `unsupported_reason` and `create` fail closed whenever any bank
+//! specifies non-`float32` arithmetic until its matching integer executor arm is
+//! wired in.
+
+use std::alloc::Layout;
+use std::borrow::Cow;
+
+use onnx_runtime_ep_api::{
+    CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
+    TensorMut, TensorView, WorkspaceLayout, WorkspacePreparation, WorkspaceRequirement,
+    WorkspaceView,
+};
+use onnx_runtime_ir::causal_conv_with_state::Dilation;
+use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+use onnx_runtime_ir::{Attribute, DataType, Node};
+
+use super::activations::silu_f32_chunk;
+use super::block_quantized_matmul::{
+    BlockFormat, PackedProjectionRows, choose_fused_col_chunk, optional_int_attr,
+    project_col_strip_serial, required_positive_attr, run_bounded_fused_tiles,
+};
+use super::check_arity;
+use super::decoded_projection::DecodedProjectionPlan;
+use crate::dtype::{
+    output_direct_write_eligible, slice_byte_range, to_dense, to_dense_f32_widen,
+    write_dense_f32_narrow,
+};
+
+pub const OP_MULTI: &str = "BlockQuantizedMultiMatMul";
+pub const OP_SWIGLU: &str = "BlockQuantizedSwiGLU";
+pub const OP_SHORTCONV: &str = "BlockQuantizedShortConv";
+
+/// Maximum number of sibling banks supported by `BlockQuantizedMultiMatMul`.
+pub const MAX_MULTI_BANKS: usize = 8;
+
+/// Optional per-bank arithmetic override attribute (`Strings`), aligned 1-to-1
+/// with `formats`. Defaults to `[ActivationArithmetic::from_node(node); formats.len()]`.
+pub const BANK_ARITHMETICS_ATTR: &str = "bank_arithmetics";
+
+/// Per-bank activation arithmetic mode parsed from canonical node attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusedBankArithmetic {
+    Float32,
+    Q8_0,
+    Q8K,
+}
+
+impl FusedBankArithmetic {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Float32 => "float32",
+            Self::Q8_0 => "q8_0",
+            Self::Q8K => "q8_k",
+        }
+    }
+
+    fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw {
+            "float32" => Ok(Self::Float32),
+            "q8_0" => Ok(Self::Q8_0),
+            "q8_k" => Ok(Self::Q8K),
+            other => Err(format!(
+                "unsupported bank arithmetic {other:?}; expected 'float32', 'q8_0', or 'q8_k'"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+// SAFETY: Every parallel tile writes exclusively to disjoint column/channel strips
+// (`COL_ALIGN = 16` floats = 64-byte cache lines) within caller-validated buffers.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+fn op_err(op: &str, detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("{op}: {detail}"))
+}
+
+fn parse_formats_attr(op: &str, node: &Node, expected_len: usize) -> Result<Vec<BlockFormat>> {
+    let attr = node
+        .attr("formats")
+        .ok_or_else(|| op_err(op, "missing required strings attribute 'formats'"))?;
+    let Attribute::Strings(raw_list) = attr else {
+        return Err(op_err(op, "attribute 'formats' must be a list of strings"));
+    };
+    if raw_list.len() != expected_len {
+        return Err(op_err(
+            op,
+            format!(
+                "attribute 'formats' must have length {expected_len}, got {}",
+                raw_list.len()
+            ),
+        ));
+    }
+    let mut formats = Vec::with_capacity(expected_len);
+    for (idx, bytes) in raw_list.iter().enumerate() {
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            op_err(
+                op,
+                format!("attribute 'formats[{idx}]' must be valid UTF-8"),
+            )
+        })?;
+        let fmt = BlockFormat::parse_projection(s)
+            .map_err(|e| op_err(op, format!("invalid formats[{idx}]={s:?}: {e}")))?;
+        formats.push(fmt);
+    }
+    Ok(formats)
+}
+
+/// Parse canonical node-level `ActivationArithmetic` plus optional `bank_arithmetics`,
+/// and fail closed if any bank requests an integer mode without a wired executor.
+fn parse_and_require_fp32_arithmetics(
+    op: &str,
+    node: &Node,
+    expected_banks: usize,
+) -> Result<Vec<FusedBankArithmetic>> {
+    let base = ActivationArithmetic::from_node(node).map_err(|detail| op_err(op, detail))?;
+    let base_bank = match base {
+        ActivationArithmetic::Float32 => FusedBankArithmetic::Float32,
+        ActivationArithmetic::Q8_0 => FusedBankArithmetic::Q8_0,
+    };
+    let arithmetics = match node.attr(BANK_ARITHMETICS_ATTR) {
+        None => vec![base_bank; expected_banks],
+        Some(Attribute::Strings(items)) => {
+            if items.len() != expected_banks {
+                return Err(op_err(
+                    op,
+                    format!(
+                        "attribute '{BANK_ARITHMETICS_ATTR}' must have length {expected_banks}, got {}",
+                        items.len()
+                    ),
+                ));
+            }
+            let mut parsed = Vec::with_capacity(expected_banks);
+            for (idx, raw) in items.iter().enumerate() {
+                let text = std::str::from_utf8(raw).map_err(|_| {
+                    op_err(
+                        op,
+                        format!("attribute '{BANK_ARITHMETICS_ATTR}[{idx}]' must be valid UTF-8"),
+                    )
+                })?;
+                parsed.push(FusedBankArithmetic::parse(text).map_err(|d| op_err(op, d))?);
+            }
+            parsed
+        }
+        Some(_) => {
+            return Err(op_err(
+                op,
+                format!("attribute '{BANK_ARITHMETICS_ATTR}' must be a list of strings"),
+            ));
+        }
+    };
+
+    if let Some((idx, mode)) = arithmetics
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|&(_, m)| m != FusedBankArithmetic::Float32)
+    {
+        return Err(op_err(
+            op,
+            format!(
+                "bank {idx} specifies integer activation arithmetic '{}' (node activation_arithmetic='{}'), \
+                 which is not supported by the FP32 executor arm; wire the matching integer executor arm or emit float32 arithmetic",
+                mode.as_str(),
+                base.as_str()
+            ),
+        ));
+    }
+    Ok(arithmetics)
+}
+
+fn require_compute_dtype(op: &str, name: &str, got: DataType) -> Result<()> {
+    if matches!(
+        got,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) {
+        Ok(())
+    } else {
+        Err(op_err(
+            op,
+            format!(
+                "{name} has unsupported dtype {got:?}; requires Float32, Float16, or BFloat16 activation storage"
+            ),
+        ))
+    }
+}
+
+fn require_packed_weight<'a>(
+    op: &str,
+    name: &str,
+    view: &'a TensorView<'a>,
+    n: usize,
+    k: usize,
+    format: BlockFormat,
+) -> Result<Cow<'a, [u8]>> {
+    if view.dtype != DataType::Uint8 {
+        return Err(op_err(
+            op,
+            format!("{name} must have dtype Uint8, got {:?}", view.dtype),
+        ));
+    }
+    let expected_shape = [n, k.div_ceil(format.qk()), format.block_bytes()];
+    if view.shape != expected_shape {
+        return Err(op_err(
+            op,
+            format!(
+                "{name} must have shape {expected_shape:?} for format {format:?}, got {:?}",
+                view.shape
+            ),
+        ));
+    }
+    to_dense::<u8>(view)
+}
+
+fn read_optional_bias<'a>(
+    op: &str,
+    name: &str,
+    inputs: &'a [TensorView<'a>],
+    slot: usize,
+    expected_dtype: DataType,
+    expected_len: usize,
+) -> Result<Option<Cow<'a, [f32]>>> {
+    let Some(view) = inputs.get(slot).filter(|v| !v.is_absent()) else {
+        return Ok(None);
+    };
+    require_compute_dtype(op, name, view.dtype)?;
+    if view.dtype != expected_dtype {
+        return Err(op_err(
+            op,
+            format!(
+                "{name} dtype {:?} must match activation dtype {expected_dtype:?}",
+                view.dtype
+            ),
+        ));
+    }
+    if view.shape != [expected_len] {
+        return Err(op_err(
+            op,
+            format!(
+                "{name} must have shape [{expected_len}], got {:?}",
+                view.shape
+            ),
+        ));
+    }
+    Ok(Some(to_dense_f32_widen(op, view)?))
+}
+
+fn checked_prefix_rows(op: &str, shape: &[usize], expected_k: usize) -> Result<usize> {
+    if shape.is_empty() || shape.last() != Some(&expected_k) {
+        return Err(op_err(
+            op,
+            format!("activation shape {shape:?} must have rank >= 1 and last dim K={expected_k}"),
+        ));
+    }
+    let prefix = &shape[..shape.len() - 1];
+    if prefix.contains(&0) {
+        return Ok(0);
+    }
+    prefix
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| op_err(op, format!("activation shape {shape:?} overflows row count")))
+}
+
+fn layout_f32(op: &str, label: &str, elements: usize) -> Result<Layout> {
+    Layout::array::<f32>(elements).map_err(|_| {
+        op_err(
+            op,
+            format!("{label} workspace of {elements} f32 elements exceeds addressable memory"),
+        )
+    })
+}
+
+fn requirement_from_layout<const R: usize>(layout: &WorkspaceLayout<R>) -> Result<WorkspaceRequirement> {
+    let bytes = layout.bytes() as u64;
+    Ok(WorkspaceRequirement {
+        capacity: CapacityRange::new(bytes, bytes)?,
+        alignment: layout.alignment(),
+        ..WorkspaceRequirement::NONE
+    })
+}
+
+/// Initialize `len` zeroed `f32`s inside an exclusive bound `WorkspaceView`.
+///
+/// # Safety
+/// `view` must be exclusively owned for `'s` and hold at least `len * 4` aligned bytes.
+#[inline]
+unsafe fn init_workspace_f32<'s>(view: WorkspaceView, len: usize) -> &'s mut [f32] {
+    if len == 0 {
+        return &mut [];
+    }
+    let ptr = view.ptr().0.cast::<f32>();
+    // SAFETY: `WorkspaceLayout::bind` verified alignment and `>= len * 4` byte capacity.
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, len);
+        std::slice::from_raw_parts_mut(ptr, len)
+    }
+}
+
+fn current_shard_limit() -> usize {
+    DecodedProjectionPlan::for_current_pool(std::num::NonZeroUsize::new(1).unwrap()).shard_limit()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. BlockQuantizedMultiMatMul
+// ═════════════════════════════════════════════════════════════════════════════
+
+struct MultiMatMulConfig {
+    k: usize,
+    ns: Vec<usize>,
+    formats: Vec<BlockFormat>,
+}
+
+fn parse_multi_config(node: &Node) -> Result<MultiMatMulConfig> {
+    let k = required_positive_attr(node, "K").map_err(|e| op_err(OP_MULTI, e))?;
+    let ns_raw = node
+        .attr("ns")
+        .and_then(Attribute::as_ints)
+        .ok_or_else(|| op_err(OP_MULTI, "missing required integer-list attribute 'ns'"))?;
+    if !(2..=MAX_MULTI_BANKS).contains(&ns_raw.len()) {
+        return Err(op_err(
+            OP_MULTI,
+            format!(
+                "attribute 'ns' must contain 2..={MAX_MULTI_BANKS} output widths, got {}",
+                ns_raw.len()
+            ),
+        ));
+    }
+    let mut ns = Vec::with_capacity(ns_raw.len());
+    for (idx, &width) in ns_raw.iter().enumerate() {
+        if width <= 0 {
+            return Err(op_err(
+                OP_MULTI,
+                format!("attribute 'ns[{idx}]' must be positive, got {width}"),
+            ));
+        }
+        ns.push(width as usize);
+    }
+    let formats = parse_formats_attr(OP_MULTI, node, ns.len())?;
+    let _arith = parse_and_require_fp32_arithmetics(OP_MULTI, node, ns.len())?;
+    Ok(MultiMatMulConfig { k, ns, formats })
+}
+
+pub struct BlockQuantizedMultiMatMulKernel {
+    k: usize,
+    ns: Vec<usize>,
+    formats: Vec<BlockFormat>,
+    total_n: usize,
+}
+
+pub struct BlockQuantizedMultiMatMulFactory;
+
+impl KernelFactory for BlockQuantizedMultiMatMulFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[onnx_runtime_ir::Shape],
+        _dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_multi_config(node).err().map(|e| e.to_string())
+    }
+
+    fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let cfg = parse_multi_config(node)?;
+        let total_n = cfg
+            .ns
+            .iter()
+            .try_fold(0usize, |acc, &n| acc.checked_add(n))
+            .ok_or_else(|| op_err(OP_MULTI, "sum of 'ns' output widths overflows usize"))?;
+        Ok(Box::new(BlockQuantizedMultiMatMulKernel {
+            k: cfg.k,
+            ns: cfg.ns,
+            formats: cfg.formats,
+            total_n,
+        }))
+    }
+}
+
+impl BlockQuantizedMultiMatMulKernel {
+    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<1>> {
+        let elems = rows
+            .checked_mul(self.total_n)
+            .ok_or_else(|| op_err(OP_MULTI, "staging element count overflow"))?;
+        WorkspaceLayout::new([layout_f32(OP_MULTI, "output_staging", elems)?])
+    }
+
+    fn execute_impl(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        let num_banks = self.ns.len();
+        let min_inputs = 2 * num_banks;
+        let max_inputs = 1 + 2 * num_banks;
+        check_arity(OP_MULTI, inputs, outputs, min_inputs, max_inputs, num_banks)?;
+        if outputs.len() != num_banks {
+            return Err(op_err(
+                OP_MULTI,
+                format!("expected {num_banks} outputs, got {}", outputs.len()),
+            ));
+        }
+
+        let x_view = &inputs[0];
+        require_compute_dtype(OP_MULTI, "x", x_view.dtype)?;
+        let rows = checked_prefix_rows(OP_MULTI, x_view.shape, self.k)?;
+        let prefix = &x_view.shape[..x_view.shape.len() - 1];
+
+        for (b, (&n_b, out)) in self.ns.iter().zip(outputs.iter()).enumerate() {
+            require_compute_dtype(OP_MULTI, "y", out.dtype)?;
+            if out.dtype != x_view.dtype {
+                return Err(op_err(
+                    OP_MULTI,
+                    format!(
+                        "output[{b}] dtype {:?} must match x dtype {:?}",
+                        out.dtype, x_view.dtype
+                    ),
+                ));
+            }
+            if out.shape.len() != x_view.shape.len()
+                || &out.shape[..out.shape.len() - 1] != prefix
+                || out.shape.last() != Some(&n_b)
+            {
+                return Err(op_err(
+                    OP_MULTI,
+                    format!(
+                        "output[{b}] shape {:?} must match prefix {prefix:?} + N={n_b}",
+                        out.shape
+                    ),
+                ));
+            }
+        }
+
+        let x = to_dense_f32_widen(OP_MULTI, x_view)?;
+        let mut weights = Vec::with_capacity(num_banks);
+        let mut biases = Vec::with_capacity(num_banks);
+        let mut read_ranges = Vec::with_capacity(1 + 2 * num_banks);
+        read_ranges.push(slice_byte_range(&x));
+
+        for b in 0..num_banks {
+            let w_slot = 1 + 2 * b;
+            let b_slot = 2 + 2 * b;
+            let w_bytes = require_packed_weight(
+                OP_MULTI,
+                "packed_w",
+                &inputs[w_slot],
+                self.ns[b],
+                self.k,
+                self.formats[b],
+            )?;
+            read_ranges.push(slice_byte_range(&w_bytes));
+            let bias = read_optional_bias(
+                OP_MULTI,
+                "bias",
+                inputs,
+                b_slot,
+                x_view.dtype,
+                self.ns[b],
+            )?;
+            if let Some(ref bv) = bias {
+                read_ranges.push(slice_byte_range(bv));
+            }
+            weights.push(w_bytes);
+            biases.push(bias);
+        }
+
+        if rows == 0 {
+            for out in outputs.iter_mut() {
+                write_dense_f32_narrow(OP_MULTI, out, &[])?;
+            }
+            return Ok(());
+        }
+
+        let mut rows_metas = Vec::with_capacity(num_banks);
+        for b in 0..num_banks {
+            rows_metas.push(PackedProjectionRows::new(
+                self.formats[b],
+                &weights[b],
+                &x,
+                rows,
+                self.k,
+                self.ns[b],
+                biases[b].as_deref(),
+            )?);
+        }
+
+        // Determine per-output direct write eligibility; only allocate/touch
+        // staging for outputs that are non-f32, strided, or input-aliased.
+        let mut direct_flags = [false; MAX_MULTI_BANKS];
+        let mut staged_elems = 0usize;
+        for b in 0..num_banks {
+            let elems = rows * self.ns[b];
+            if output_direct_write_eligible(&outputs[b], elems, &read_ranges) {
+                direct_flags[b] = true;
+            } else {
+                staged_elems += elems;
+            }
+        }
+
+        let ws_layout = self.workspace_for_rows(rows)?;
+        let mut fallback_staging = Vec::new();
+        let staging_base: *mut f32 = if staged_elems == 0 {
+            std::ptr::NonNull::<f32>::dangling().as_ptr()
+        } else if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+            let [region] = ws_layout.bind(Some(ws))?;
+            // SAFETY: `region` is exclusively owned for this call and holds `rows * total_n >= staged_elems`.
+            unsafe { init_workspace_f32(region, staged_elems).as_mut_ptr() }
+        } else {
+            fallback_staging.resize(staged_elems, 0.0);
+            fallback_staging.as_mut_ptr()
+        };
+
+        let mut bank_ptrs = [SendMutPtr(std::ptr::null_mut()); MAX_MULTI_BANKS];
+        let mut staged_cursor = 0usize;
+        for b in 0..num_banks {
+            let elems = rows * self.ns[b];
+            bank_ptrs[b] = if direct_flags[b] {
+                SendMutPtr(outputs[b].data_ptr_mut::<f32>())
+            } else {
+                // SAFETY: `staged_cursor + elems <= staged_elems` within `staging_base`.
+                let ptr = unsafe { staging_base.add(staged_cursor) };
+                staged_cursor += elems;
+                SendMutPtr(ptr)
+            };
+        }
+
+        let shard_limit = current_shard_limit();
+        let chunk_cols = choose_fused_col_chunk(self.total_n, rows, self.k, shard_limit);
+
+        if let Some(tile_width) = chunk_cols {
+            let mut tiles = Vec::with_capacity(self.total_n.div_ceil(tile_width) + num_banks);
+            for (b, &n_b) in self.ns.iter().enumerate() {
+                let mut col = 0usize;
+                while col < n_b {
+                    let len = (n_b - col).min(tile_width);
+                    tiles.push((b, col, len));
+                    col += len;
+                }
+            }
+            let err_slot = std::sync::Mutex::new(None::<EpError>);
+            run_bounded_fused_tiles(shard_limit, tiles.len(), |t_idx| {
+                let (b, col_start, col_len) = tiles[t_idx];
+                let ptr = bank_ptrs[b];
+                // SAFETY: Every `(b, col_start, col_len)` tile writes exclusively to
+                // `col_start..col_start + col_len` of `bank_ptrs[b]`, with interior
+                // boundaries aligned to 16 floats (64-byte cache lines).
+                let res = unsafe {
+                    project_col_strip_serial(
+                        self.formats[b],
+                        rows_metas[b],
+                        &x,
+                        rows,
+                        false,
+                        self.k,
+                        biases[b].as_deref(),
+                        col_start,
+                        col_len,
+                        self.ns[b],
+                        col_start,
+                        ptr.0,
+                    )
+                };
+                if let Err(e) = res {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
+        } else {
+            for b in 0..num_banks {
+                // SAFETY: `bank_ptrs[b]` owns `rows * ns[b]` floats.
+                unsafe {
+                    project_col_strip_serial(
+                        self.formats[b],
+                        rows_metas[b],
+                        &x,
+                        rows,
+                        false,
+                        self.k,
+                        biases[b].as_deref(),
+                        0,
+                        self.ns[b],
+                        self.ns[b],
+                        0,
+                        bank_ptrs[b].0,
+                    )?;
+                }
+            }
+        }
+
+        for b in 0..num_banks {
+            if !direct_flags[b] {
+                let elems = rows * self.ns[b];
+                // SAFETY: `bank_ptrs[b]` points to `elems` initialized floats in `staging_base`.
+                let staged_slice = unsafe { std::slice::from_raw_parts(bank_ptrs[b].0, elems) };
+                write_dense_f32_narrow(OP_MULTI, &mut outputs[b], staged_slice)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Kernel for BlockQuantizedMultiMatMulKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        _outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let Some(a) = inputs.first().filter(|m| m.present) else {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        };
+        let rows = checked_prefix_rows(OP_MULTI, a.shape, self.k)?;
+        let layout = self.workspace_for_rows(rows)?;
+        Ok(WorkspacePreparation::Ready(requirement_from_layout(&layout)?))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.execute_impl(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        ctx: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.execute_impl(inputs, outputs, ctx.workspace())
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. BlockQuantizedSwiGLU
+// ═════════════════════════════════════════════════════════════════════════════
+
+struct SwiGluConfig {
+    k: usize,
+    n_ff: usize,
+    n: usize,
+    has_down: bool,
+    formats: Vec<BlockFormat>,
+}
+
+fn parse_swiglu_config(node: &Node) -> Result<SwiGluConfig> {
+    let k = required_positive_attr(node, "K").map_err(|e| op_err(OP_SWIGLU, e))?;
+    let n_ff = required_positive_attr(node, "N_ff").map_err(|e| op_err(OP_SWIGLU, e))?;
+    let n = required_positive_attr(node, "N").map_err(|e| op_err(OP_SWIGLU, e))?;
+    let has_down = match optional_int_attr(node, "has_down").map_err(|e| op_err(OP_SWIGLU, e))? {
+        Some(0) => false,
+        Some(1) | None => true,
+        Some(other) => {
+            return Err(op_err(
+                OP_SWIGLU,
+                format!("attribute 'has_down' must be 0 or 1, got {other}"),
+            ));
+        }
+    };
+    if !has_down && n != n_ff {
+        return Err(op_err(
+            OP_SWIGLU,
+            format!("when has_down=0, N ({n}) must equal N_ff ({n_ff})"),
+        ));
+    }
+    let expected_banks = if has_down { 3 } else { 2 };
+    let formats = parse_formats_attr(OP_SWIGLU, node, expected_banks)?;
+    let _arith = parse_and_require_fp32_arithmetics(OP_SWIGLU, node, expected_banks)?;
+    Ok(SwiGluConfig {
+        k,
+        n_ff,
+        n,
+        has_down,
+        formats,
+    })
+}
+
+pub struct BlockQuantizedSwiGluKernel {
+    k: usize,
+    n_ff: usize,
+    n: usize,
+    has_down: bool,
+    fmt_gate: BlockFormat,
+    fmt_up: BlockFormat,
+    fmt_down: Option<BlockFormat>,
+}
+
+pub struct BlockQuantizedSwiGluFactory;
+
+impl KernelFactory for BlockQuantizedSwiGluFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[onnx_runtime_ir::Shape],
+        _dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_swiglu_config(node).err().map(|e| e.to_string())
+    }
+
+    fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let cfg = parse_swiglu_config(node)?;
+        Ok(Box::new(BlockQuantizedSwiGluKernel {
+            k: cfg.k,
+            n_ff: cfg.n_ff,
+            n: cfg.n,
+            has_down: cfg.has_down,
+            fmt_gate: cfg.formats[0],
+            fmt_up: cfg.formats[1],
+            fmt_down: if cfg.has_down {
+                Some(cfg.formats[2])
+            } else {
+                None
+            },
+        }))
+    }
+}
+
+impl BlockQuantizedSwiGluKernel {
+    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<2>> {
+        let hidden_elems = if self.has_down {
+            rows.checked_mul(self.n_ff)
+                .ok_or_else(|| op_err(OP_SWIGLU, "SwiGLU hidden element count overflow"))?
+        } else {
+            0
+        };
+        let out_elems = rows
+            .checked_mul(self.n)
+            .ok_or_else(|| op_err(OP_SWIGLU, "SwiGLU output element count overflow"))?;
+        WorkspaceLayout::new([
+            layout_f32(OP_SWIGLU, "hidden", hidden_elems)?,
+            layout_f32(OP_SWIGLU, "output_staging", out_elems)?,
+        ])
+    }
+
+    fn execute_impl(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        let min_inputs = if self.has_down { 4 } else { 3 };
+        check_arity(OP_SWIGLU, inputs, outputs, min_inputs, 7, 1)?;
+        if outputs.len() != 1 {
+            return Err(op_err(
+                OP_SWIGLU,
+                format!("expected 1 output, got {}", outputs.len()),
+            ));
+        }
+
+        let x_view = &inputs[0];
+        require_compute_dtype(OP_SWIGLU, "x", x_view.dtype)?;
+        require_compute_dtype(OP_SWIGLU, "y", outputs[0].dtype)?;
+        if outputs[0].dtype != x_view.dtype {
+            return Err(op_err(
+                OP_SWIGLU,
+                format!(
+                    "output dtype {:?} must match x dtype {:?}",
+                    outputs[0].dtype, x_view.dtype
+                ),
+            ));
+        }
+
+        let rows = checked_prefix_rows(OP_SWIGLU, x_view.shape, self.k)?;
+        let prefix = &x_view.shape[..x_view.shape.len() - 1];
+        if outputs[0].shape.len() != x_view.shape.len()
+            || &outputs[0].shape[..outputs[0].shape.len() - 1] != prefix
+            || outputs[0].shape.last() != Some(&self.n)
+        {
+            return Err(op_err(
+                OP_SWIGLU,
+                format!(
+                    "output shape {:?} must match prefix {prefix:?} + N={}",
+                    outputs[0].shape, self.n
+                ),
+            ));
+        }
+
+        let x = to_dense_f32_widen(OP_SWIGLU, x_view)?;
+        let w_gate =
+            require_packed_weight(OP_SWIGLU, "w_gate", &inputs[1], self.n_ff, self.k, self.fmt_gate)?;
+        let w_up =
+            require_packed_weight(OP_SWIGLU, "w_up", &inputs[2], self.n_ff, self.k, self.fmt_up)?;
+        let w_down = if let Some(fmt_down) = self.fmt_down {
+            let view = inputs
+                .get(3)
+                .filter(|v| !v.is_absent())
+                .ok_or_else(|| op_err(OP_SWIGLU, "has_down=1 requires w_down in slot 3"))?;
+            Some(require_packed_weight(
+                OP_SWIGLU, "w_down", view, self.n, self.n_ff, fmt_down,
+            )?)
+        } else {
+            if inputs.get(3).is_some_and(|v| !v.is_absent()) {
+                return Err(op_err(OP_SWIGLU, "has_down=0 forbids w_down in slot 3"));
+            }
+            None
+        };
+
+        let b_gate =
+            read_optional_bias(OP_SWIGLU, "b_gate", inputs, 4, x_view.dtype, self.n_ff)?;
+        let b_up = read_optional_bias(OP_SWIGLU, "b_up", inputs, 5, x_view.dtype, self.n_ff)?;
+        let b_down = if self.has_down {
+            read_optional_bias(OP_SWIGLU, "b_down", inputs, 6, x_view.dtype, self.n)?
+        } else {
+            if inputs.get(6).is_some_and(|v| !v.is_absent()) {
+                return Err(op_err(OP_SWIGLU, "has_down=0 forbids b_down in slot 6"));
+            }
+            None
+        };
+
+        if rows == 0 {
+            return write_dense_f32_narrow(OP_SWIGLU, &mut outputs[0], &[]);
+        }
+
+        let gate_meta = PackedProjectionRows::new(
+            self.fmt_gate,
+            &w_gate,
+            &x,
+            rows,
+            self.k,
+            self.n_ff,
+            b_gate.as_deref(),
+        )?;
+        let up_meta = PackedProjectionRows::new(
+            self.fmt_up,
+            &w_up,
+            &x,
+            rows,
+            self.k,
+            self.n_ff,
+            b_up.as_deref(),
+        )?;
+
+        let out_elems = rows * self.n;
+        let mut read_ranges = Vec::with_capacity(7);
+        read_ranges.push(slice_byte_range(&x));
+        read_ranges.push(slice_byte_range(&w_gate));
+        read_ranges.push(slice_byte_range(&w_up));
+        if let Some(ref wd) = w_down {
+            read_ranges.push(slice_byte_range(wd));
+        }
+        if let Some(ref bg) = b_gate {
+            read_ranges.push(slice_byte_range(bg));
+        }
+        if let Some(ref bu) = b_up {
+            read_ranges.push(slice_byte_range(bu));
+        }
+        if let Some(ref bd) = b_down {
+            read_ranges.push(slice_byte_range(bd));
+        }
+        let direct_out = output_direct_write_eligible(&outputs[0], out_elems, &read_ranges);
+
+        let ws_layout = self.workspace_for_rows(rows)?;
+        let hidden_elems = if self.has_down { rows * self.n_ff } else { 0 };
+        let mut fallback_hidden = Vec::new();
+        let mut fallback_out = Vec::new();
+        let (hidden_slice, out_staging_opt): (&mut [f32], Option<&mut [f32]>) =
+            if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+                let [h_reg, o_reg] = ws_layout.bind(Some(ws))?;
+                // SAFETY: `WorkspaceLayout::bind` provides disjoint aligned regions.
+                let h = unsafe { init_workspace_f32(h_reg, hidden_elems) };
+                let o = if direct_out {
+                    None
+                } else {
+                    Some(unsafe { init_workspace_f32(o_reg, out_elems) })
+                };
+                (h, o)
+            } else {
+                if hidden_elems > 0 {
+                    fallback_hidden.resize(hidden_elems, 0.0);
+                }
+                if !direct_out {
+                    fallback_out.resize(out_elems, 0.0);
+                }
+                (
+                    fallback_hidden.as_mut_slice(),
+                    (!direct_out).then_some(fallback_out.as_mut_slice()),
+                )
+            };
+
+        let out_ptr = if direct_out {
+            outputs[0].data_ptr_mut::<f32>()
+        } else {
+            out_staging_opt.as_ref().unwrap().as_ptr().cast_mut()
+        };
+
+        let stage1_dst_ptr = if self.has_down {
+            hidden_slice.as_mut_ptr()
+        } else {
+            out_ptr
+        };
+        let stage1_send = SendMutPtr(stage1_dst_ptr);
+        let shard_limit = current_shard_limit();
+
+        // Stage 1: Fused `gate` + `up` + `SiLU(gate) * up` in L1-resident `16 x 64`
+        // stack tiles (`12 KiB` total per worker), preserving exact 0-ULP order.
+        const ROW_STEP: usize = 16;
+        const SUB_COLS: usize = 64; // Multiple of `COL_ALIGN = 16` and `NC = 8`.
+        let force_multirow = rows >= 3;
+
+        let compute_swiglu_strip = |col_start: usize, col_len: usize| -> Result<()> {
+            let mut gate_tile = [0.0f32; ROW_STEP * SUB_COLS];
+            let mut up_tile = [0.0f32; ROW_STEP * SUB_COLS];
+            let mut silu_tile = [0.0f32; ROW_STEP * SUB_COLS];
+            let ptr = stage1_send;
+
+            for row_base in (0..rows).step_by(ROW_STEP) {
+                let mr = (rows - row_base).min(ROW_STEP);
+                let x_sub = &x[row_base * self.k..(row_base + mr) * self.k];
+                let mut c0 = col_start;
+                let col_end = col_start + col_len;
+                while c0 < col_end {
+                    let sub = (col_end - c0).min(SUB_COLS);
+                    let tile_elems = mr * sub;
+                    // SAFETY: `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
+                    unsafe {
+                        project_col_strip_serial(
+                            self.fmt_gate,
+                            gate_meta,
+                            x_sub,
+                            mr,
+                            force_multirow,
+                            self.k,
+                            b_gate.as_deref(),
+                            c0,
+                            sub,
+                            sub,
+                            0,
+                            gate_tile.as_mut_ptr(),
+                        )?;
+                        project_col_strip_serial(
+                            self.fmt_up,
+                            up_meta,
+                            x_sub,
+                            mr,
+                            force_multirow,
+                            self.k,
+                            b_up.as_deref(),
+                            c0,
+                            sub,
+                            sub,
+                            0,
+                            up_tile.as_mut_ptr(),
+                        )?;
+                    }
+                    silu_f32_chunk(&gate_tile[..tile_elems], &mut silu_tile[..tile_elems]);
+                    for r in 0..mr {
+                        // SAFETY: Each tile owns disjoint columns `c0..c0 + sub` in every row.
+                        let dst_row = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr.0.add((row_base + r) * self.n_ff + c0),
+                                sub,
+                            )
+                        };
+                        let s_row = &silu_tile[r * sub..(r + 1) * sub];
+                        let u_row = &up_tile[r * sub..(r + 1) * sub];
+                        for c in 0..sub {
+                            dst_row[c] = s_row[c] * u_row[c];
+                        }
+                    }
+                    c0 += sub;
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(chunk_cols) =
+            choose_fused_col_chunk(self.n_ff, rows, self.k.saturating_mul(2), shard_limit)
+        {
+            let num_tiles = self.n_ff.div_ceil(chunk_cols);
+            let err_slot = std::sync::Mutex::new(None::<EpError>);
+            run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
+                let col_start = idx * chunk_cols;
+                let col_len = (self.n_ff - col_start).min(chunk_cols);
+                if let Err(e) = compute_swiglu_strip(col_start, col_len) {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
+        } else {
+            compute_swiglu_strip(0, self.n_ff)?;
+        }
+
+        // Stage 2: Optional `down` projection directly from L2-hot `hidden_slice` into `out_ptr`.
+        if let (Some(fmt_down), Some(w_down_bytes)) = (self.fmt_down, w_down.as_deref()) {
+            let down_meta = PackedProjectionRows::new(
+                fmt_down,
+                w_down_bytes,
+                hidden_slice,
+                rows,
+                self.n_ff,
+                self.n,
+                b_down.as_deref(),
+            )?;
+            let out_send = SendMutPtr(out_ptr);
+            if let Some(chunk_cols) =
+                choose_fused_col_chunk(self.n, rows, self.n_ff, shard_limit)
+            {
+                let num_tiles = self.n.div_ceil(chunk_cols);
+                let err_slot = std::sync::Mutex::new(None::<EpError>);
+                run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
+                    let ptr = out_send;
+                    let col_start = idx * chunk_cols;
+                    let col_len = (self.n - col_start).min(chunk_cols);
+                    // SAFETY: Disjoint 16-col-aligned strips in `out_ptr`.
+                    let res = unsafe {
+                        project_col_strip_serial(
+                            fmt_down,
+                            down_meta,
+                            hidden_slice,
+                            rows,
+                            false,
+                            self.n_ff,
+                            b_down.as_deref(),
+                            col_start,
+                            col_len,
+                            self.n,
+                            col_start,
+                            ptr.0,
+                        )
+                    };
+                    if let Err(e) = res {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                });
+                if let Some(e) = err_slot.into_inner().unwrap() {
+                    return Err(e);
+                }
+            } else {
+                // SAFETY: `out_ptr` owns `rows * self.n` floats.
+                unsafe {
+                    project_col_strip_serial(
+                        fmt_down,
+                        down_meta,
+                        hidden_slice,
+                        rows,
+                        false,
+                        self.n_ff,
+                        b_down.as_deref(),
+                        0,
+                        self.n,
+                        self.n,
+                        0,
+                        out_ptr,
+                    )?;
+                }
+            }
+        }
+
+        if let Some(staged) = out_staging_opt {
+            write_dense_f32_narrow(OP_SWIGLU, &mut outputs[0], staged)?;
+        }
+        Ok(())
+    }
+}
+
+impl Kernel for BlockQuantizedSwiGluKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        _outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let Some(a) = inputs.first().filter(|m| m.present) else {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        };
+        let rows = checked_prefix_rows(OP_SWIGLU, a.shape, self.k)?;
+        let layout = self.workspace_for_rows(rows)?;
+        Ok(WorkspacePreparation::Ready(requirement_from_layout(&layout)?))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.execute_impl(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        ctx: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.execute_impl(inputs, outputs, ctx.workspace())
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. BlockQuantizedShortConv
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortConvActivation {
+    None,
+    Silu,
+}
+
+struct ShortConvConfig {
+    k: usize,
+    h: usize,
+    n_out: usize,
+    conv_kernel: usize,
+    pad: usize,
+    dilation: usize,
+    piece_order: [usize; 3],
+    has_out_proj: bool,
+    conv_activation: ShortConvActivation,
+    formats: Vec<BlockFormat>,
+}
+
+fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
+    let k = required_positive_attr(node, "K").map_err(|e| op_err(OP_SHORTCONV, e))?;
+    let h = required_positive_attr(node, "H").map_err(|e| op_err(OP_SHORTCONV, e))?;
+    let n_out = required_positive_attr(node, "N_out").map_err(|e| op_err(OP_SHORTCONV, e))?;
+    let conv_kernel =
+        required_positive_attr(node, "conv_kernel").map_err(|e| op_err(OP_SHORTCONV, e))?;
+    let _three_h = h
+        .checked_mul(3)
+        .ok_or_else(|| op_err(OP_SHORTCONV, "3 * H overflows usize"))?;
+
+    let has_out_proj =
+        match optional_int_attr(node, "has_out_proj").map_err(|e| op_err(OP_SHORTCONV, e))? {
+            Some(0) => false,
+            Some(1) | None => true,
+            Some(other) => {
+                return Err(op_err(
+                    OP_SHORTCONV,
+                    format!("attribute 'has_out_proj' must be 0 or 1, got {other}"),
+                ));
+            }
+        };
+    if !has_out_proj && n_out != h {
+        return Err(op_err(
+            OP_SHORTCONV,
+            format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
+        ));
+    }
+
+    let order_raw = node
+        .attr("piece_order")
+        .and_then(Attribute::as_ints)
+        .unwrap_or(&[0, 2, 1]);
+    let [p0, p1, p2] = order_raw else {
+        return Err(op_err(
+            OP_SHORTCONV,
+            format!("attribute 'piece_order' must have length 3, got {}", order_raw.len()),
+        ));
+    };
+    let mut sorted = [*p0, *p1, *p2];
+    sorted.sort_unstable();
+    if sorted != [0, 1, 2] {
+        return Err(op_err(
+            OP_SHORTCONV,
+            format!("attribute 'piece_order' must be a permutation of [0, 1, 2], got {order_raw:?}"),
+        ));
+    }
+    let piece_order = [*p0 as usize, *p1 as usize, *p2 as usize];
+
+    let dil = Dilation::parse(node, node.local_opset().unwrap_or(1))
+        .map_err(|d| op_err(OP_SHORTCONV, d))?;
+    let pad = dil
+        .history_usize(conv_kernel)
+        .map_err(|d| op_err(OP_SHORTCONV, d))?;
+    let dilation = if conv_kernel == 1 {
+        1
+    } else {
+        dil.value() as usize
+    };
+
+    let conv_activation = match node.attr("conv_activation").and_then(Attribute::as_str) {
+        None | Some("none") => ShortConvActivation::None,
+        Some("silu") | Some("swish") => ShortConvActivation::Silu,
+        Some(other) => {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!("attribute 'conv_activation' must be 'none', 'silu', or 'swish'; got {other:?}"),
+            ));
+        }
+    };
+
+    let expected_banks = if has_out_proj { 2 } else { 1 };
+    let formats = parse_formats_attr(OP_SHORTCONV, node, expected_banks)?;
+    let _arith = parse_and_require_fp32_arithmetics(OP_SHORTCONV, node, expected_banks)?;
+
+    Ok(ShortConvConfig {
+        k,
+        h,
+        n_out,
+        conv_kernel,
+        pad,
+        dilation,
+        piece_order,
+        has_out_proj,
+        conv_activation,
+        formats,
+    })
+}
+
+pub struct BlockQuantizedShortConvKernel {
+    k: usize,
+    h: usize,
+    n_out: usize,
+    conv_kernel: usize,
+    pad: usize,
+    dilation: usize,
+    piece_order: [usize; 3],
+    has_out_proj: bool,
+    conv_activation: ShortConvActivation,
+    fmt_in: BlockFormat,
+    fmt_out: Option<BlockFormat>,
+}
+
+pub struct BlockQuantizedShortConvFactory;
+
+impl KernelFactory for BlockQuantizedShortConvFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[onnx_runtime_ir::Shape],
+        _dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_shortconv_config(node).err().map(|e| e.to_string())
+    }
+
+    fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let cfg = parse_shortconv_config(node)?;
+        Ok(Box::new(BlockQuantizedShortConvKernel {
+            k: cfg.k,
+            h: cfg.h,
+            n_out: cfg.n_out,
+            conv_kernel: cfg.conv_kernel,
+            pad: cfg.pad,
+            dilation: cfg.dilation,
+            piece_order: cfg.piece_order,
+            has_out_proj: cfg.has_out_proj,
+            conv_activation: cfg.conv_activation,
+            fmt_in: cfg.formats[0],
+            fmt_out: if cfg.has_out_proj {
+                Some(cfg.formats[1])
+            } else {
+                None
+            },
+        }))
+    }
+}
+
+impl BlockQuantizedShortConvKernel {
+    fn workspace_for_batch_seq(&self, batch: usize, seq_len: usize) -> Result<WorkspaceLayout<4>> {
+        let rows = batch
+            .checked_mul(seq_len)
+            .ok_or_else(|| op_err(OP_SHORTCONV, "batch * seq_len overflow"))?;
+        let three_h = self.h * 3;
+        let bcx_elems = rows
+            .checked_mul(three_h)
+            .ok_or_else(|| op_err(OP_SHORTCONV, "bcx workspace overflow"))?;
+        let gated_elems = if self.has_out_proj {
+            rows.checked_mul(self.h)
+                .ok_or_else(|| op_err(OP_SHORTCONV, "gated workspace overflow"))?
+        } else {
+            0
+        };
+        let out_elems = rows
+            .checked_mul(self.n_out)
+            .ok_or_else(|| op_err(OP_SHORTCONV, "output workspace overflow"))?;
+        let state_elems = batch
+            .checked_mul(self.h)
+            .and_then(|bh| bh.checked_mul(self.pad))
+            .ok_or_else(|| op_err(OP_SHORTCONV, "state workspace overflow"))?;
+
+        WorkspaceLayout::new([
+            layout_f32(OP_SHORTCONV, "bcx", bcx_elems)?,
+            layout_f32(OP_SHORTCONV, "gated", gated_elems)?,
+            layout_f32(OP_SHORTCONV, "y_staging", out_elems)?,
+            layout_f32(OP_SHORTCONV, "present_staging", state_elems)?,
+        ])
+    }
+
+    fn execute_impl(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        let min_inputs = if self.has_out_proj { 5 } else { 3 };
+        check_arity(OP_SHORTCONV, inputs, outputs, min_inputs, 8, 1)?;
+        if outputs.len() > 2 {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!("expected 1 or 2 outputs, got {}", outputs.len()),
+            ));
+        }
+
+        let x_view = &inputs[0];
+        require_compute_dtype(OP_SHORTCONV, "x", x_view.dtype)?;
+        if x_view.shape.len() != 3 || x_view.shape[2] != self.k {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!(
+                    "x must have rank-3 shape [B, S, K={}], got {:?}",
+                    self.k, x_view.shape
+                ),
+            ));
+        }
+        let (batch, seq_len) = (x_view.shape[0], x_view.shape[1]);
+        if seq_len.checked_add(self.pad).is_none() {
+            return Err(op_err(OP_SHORTCONV, "seq_len + pad overflows usize"));
+        }
+
+        require_compute_dtype(OP_SHORTCONV, "y", outputs[0].dtype)?;
+        if outputs[0].dtype != x_view.dtype {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!(
+                    "y dtype {:?} must match x dtype {:?}",
+                    outputs[0].dtype, x_view.dtype
+                ),
+            ));
+        }
+        if outputs[0].shape != [batch, seq_len, self.n_out] {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!(
+                    "y must have shape [{batch}, {seq_len}, {}], got {:?}",
+                    self.n_out, outputs[0].shape
+                ),
+            ));
+        }
+
+        let present_shape = [batch, self.h, self.pad];
+        let want_present = outputs.get(1).is_some_and(|o| !o.is_absent());
+        if want_present {
+            require_compute_dtype(OP_SHORTCONV, "present_state", outputs[1].dtype)?;
+            if outputs[1].shape != present_shape {
+                return Err(op_err(
+                    OP_SHORTCONV,
+                    format!(
+                        "present_state must have shape {present_shape:?}, got {:?}",
+                        outputs[1].shape
+                    ),
+                ));
+            }
+        }
+
+        let three_h = 3 * self.h;
+        let x = to_dense_f32_widen(OP_SHORTCONV, x_view)?;
+        let w_in =
+            require_packed_weight(OP_SHORTCONV, "w_in", &inputs[1], three_h, self.k, self.fmt_in)?;
+
+        let conv_w_view = &inputs[2];
+        require_compute_dtype(OP_SHORTCONV, "conv_w", conv_w_view.dtype)?;
+        let valid_conv_shape = conv_w_view.shape == [self.h, 1, self.conv_kernel]
+            || conv_w_view.shape == [self.h, self.conv_kernel];
+        if !valid_conv_shape {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!(
+                    "conv_w must have shape [{}, 1, {}] or [{}, {}], got {:?}",
+                    self.h, self.conv_kernel, self.h, self.conv_kernel, conv_w_view.shape
+                ),
+            ));
+        }
+        let conv_w = to_dense_f32_widen(OP_SHORTCONV, conv_w_view)?;
+
+        let past_state = if let Some(sv) = inputs.get(3).filter(|v| !v.is_absent()) {
+            require_compute_dtype(OP_SHORTCONV, "past_state", sv.dtype)?;
+            if sv.shape != present_shape {
+                return Err(op_err(
+                    OP_SHORTCONV,
+                    format!(
+                        "past_state must have shape {present_shape:?}, got {:?}",
+                        sv.shape
+                    ),
+                ));
+            }
+            Some(to_dense_f32_widen(OP_SHORTCONV, sv)?)
+        } else {
+            None
+        };
+
+        let w_out = if let Some(fmt_out) = self.fmt_out {
+            let view = inputs
+                .get(4)
+                .filter(|v| !v.is_absent())
+                .ok_or_else(|| op_err(OP_SHORTCONV, "has_out_proj=1 requires w_out in slot 4"))?;
+            Some(require_packed_weight(
+                OP_SHORTCONV,
+                "w_out",
+                view,
+                self.n_out,
+                self.h,
+                fmt_out,
+            )?)
+        } else {
+            if inputs.get(4).is_some_and(|v| !v.is_absent()) {
+                return Err(op_err(OP_SHORTCONV, "has_out_proj=0 forbids w_out in slot 4"));
+            }
+            None
+        };
+
+        let b_in = read_optional_bias(OP_SHORTCONV, "b_in", inputs, 5, x_view.dtype, three_h)?;
+        let b_conv = if let Some(bv) = inputs.get(6).filter(|v| !v.is_absent()) {
+            require_compute_dtype(OP_SHORTCONV, "b_conv", bv.dtype)?;
+            if bv.shape != [self.h] {
+                return Err(op_err(
+                    OP_SHORTCONV,
+                    format!("b_conv must have shape [{}], got {:?}", self.h, bv.shape),
+                ));
+            }
+            Some(to_dense_f32_widen(OP_SHORTCONV, bv)?)
+        } else {
+            None
+        };
+        let b_out = if self.has_out_proj {
+            read_optional_bias(OP_SHORTCONV, "b_out", inputs, 7, x_view.dtype, self.n_out)?
+        } else {
+            if inputs.get(7).is_some_and(|v| !v.is_absent()) {
+                return Err(op_err(OP_SHORTCONV, "has_out_proj=0 forbids b_out in slot 7"));
+            }
+            None
+        };
+
+        let rows = batch * seq_len;
+        let state_elems = batch * self.h * self.pad;
+        if batch == 0 {
+            write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[0], &[])?;
+            if want_present {
+                write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[1], &[])?;
+            }
+            return Ok(());
+        }
+        if seq_len == 0 {
+            write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[0], &[])?;
+            if want_present {
+                if let Some(ref st) = past_state {
+                    write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[1], st)?;
+                } else {
+                    let zeros = vec![0.0f32; state_elems];
+                    write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[1], &zeros)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut read_ranges = Vec::with_capacity(8);
+        read_ranges.push(slice_byte_range(&x));
+        read_ranges.push(slice_byte_range(&w_in));
+        read_ranges.push(slice_byte_range(&conv_w));
+        if let Some(ref st) = past_state {
+            read_ranges.push(slice_byte_range(st));
+        }
+        if let Some(ref wo) = w_out {
+            read_ranges.push(slice_byte_range(wo));
+        }
+        if let Some(ref bi) = b_in {
+            read_ranges.push(slice_byte_range(bi));
+        }
+        if let Some(ref bc) = b_conv {
+            read_ranges.push(slice_byte_range(bc));
+        }
+        if let Some(ref bo) = b_out {
+            read_ranges.push(slice_byte_range(bo));
+        }
+
+        let (primary_outs, present_outs) = outputs.split_at_mut(1);
+        let out_elems = rows * self.n_out;
+        let direct_y = output_direct_write_eligible(&primary_outs[0], out_elems, &read_ranges);
+        let direct_present = want_present
+            && state_elems != 0
+            && output_direct_write_eligible(&present_outs[0], state_elems, &read_ranges);
+
+        let ws_layout = self.workspace_for_batch_seq(batch, seq_len)?;
+        let bcx_elems = rows * three_h;
+        let gated_elems = if self.has_out_proj { rows * self.h } else { 0 };
+
+        let mut fb_bcx = Vec::new();
+        let mut fb_gated = Vec::new();
+        let mut fb_y = Vec::new();
+        let mut fb_present = Vec::new();
+
+        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt): (
+            &mut [f32],
+            &mut [f32],
+            Option<&mut [f32]>,
+            Option<&mut [f32]>,
+        ) = if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+            let [r_bcx, r_gated, r_y, r_pres] = ws_layout.bind(Some(ws))?;
+            // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
+            let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
+            let gated = unsafe { init_workspace_f32(r_gated, gated_elems) };
+            let y_st = if direct_y {
+                None
+            } else {
+                Some(unsafe { init_workspace_f32(r_y, out_elems) })
+            };
+            let p_st = if want_present && !direct_present && state_elems > 0 {
+                Some(unsafe { init_workspace_f32(r_pres, state_elems) })
+            } else {
+                None
+            };
+            (bcx, gated, y_st, p_st)
+        } else {
+            fb_bcx.resize(bcx_elems, 0.0);
+            if gated_elems > 0 {
+                fb_gated.resize(gated_elems, 0.0);
+            }
+            if !direct_y {
+                fb_y.resize(out_elems, 0.0);
+            }
+            if want_present && !direct_present && state_elems > 0 {
+                fb_present.resize(state_elems, 0.0);
+            }
+            (
+                fb_bcx.as_mut_slice(),
+                fb_gated.as_mut_slice(),
+                (!direct_y).then_some(fb_y.as_mut_slice()),
+                (want_present && !direct_present && state_elems > 0)
+                    .then_some(fb_present.as_mut_slice()),
+            )
+        };
+
+        let y_ptr = if direct_y {
+            primary_outs[0].data_ptr_mut::<f32>()
+        } else {
+            y_staging_opt.as_ref().unwrap().as_ptr().cast_mut()
+        };
+        let present_ptr: Option<SendMutPtr> = if !want_present || state_elems == 0 {
+            None
+        } else if direct_present {
+            Some(SendMutPtr(present_outs[0].data_ptr_mut::<f32>()))
+        } else {
+            Some(SendMutPtr(
+                present_staging_opt.as_ref().unwrap().as_ptr().cast_mut(),
+            ))
+        };
+
+        let shard_limit = current_shard_limit();
+
+        // Step 1: Project `x [rows, K] -> bcx_slice [rows, 3*H]` via bounded tiles.
+        let in_meta = PackedProjectionRows::new(
+            self.fmt_in,
+            &w_in,
+            &x,
+            rows,
+            self.k,
+            three_h,
+            b_in.as_deref(),
+        )?;
+        let bcx_send = SendMutPtr(bcx_slice.as_mut_ptr());
+        if let Some(chunk_cols) = choose_fused_col_chunk(three_h, rows, self.k, shard_limit) {
+            let num_tiles = three_h.div_ceil(chunk_cols);
+            let err_slot = std::sync::Mutex::new(None::<EpError>);
+            run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
+                let ptr = bcx_send;
+                let col_start = idx * chunk_cols;
+                let col_len = (three_h - col_start).min(chunk_cols);
+                // SAFETY: Disjoint 16-col-aligned strips in `bcx_slice`.
+                let res = unsafe {
+                    project_col_strip_serial(
+                        self.fmt_in,
+                        in_meta,
+                        &x,
+                        rows,
+                        false,
+                        self.k,
+                        b_in.as_deref(),
+                        col_start,
+                        col_len,
+                        three_h,
+                        col_start,
+                        ptr.0,
+                    )
+                };
+                if let Err(e) = res {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
+        } else {
+            // SAFETY: `bcx_slice` owns `rows * three_h` floats.
+            unsafe {
+                project_col_strip_serial(
+                    self.fmt_in,
+                    in_meta,
+                    &x,
+                    rows,
+                    false,
+                    self.k,
+                    b_in.as_deref(),
+                    0,
+                    three_h,
+                    three_h,
+                    0,
+                    bcx_slice.as_mut_ptr(),
+                )?;
+            }
+        }
+
+        // Step 2: Fused pre-gate (`pre_a * pre_b`), causal depthwise 1-D conv,
+        // `present_state` update, and post-gate (`post * conv`) directly in `[B, S, H]`
+        // row-major layout without materializing transposed `[B, H, S]` tensors.
+        let pre_a_off = self.piece_order[0] * self.h;
+        let pre_b_off = self.piece_order[1] * self.h;
+        let post_off = self.piece_order[2] * self.h;
+        let gated_dst_ptr = if self.has_out_proj {
+            gated_slice.as_mut_ptr()
+        } else {
+            y_ptr
+        };
+        let gated_send = SendMutPtr(gated_dst_ptr);
+        let bcx_ref: &[f32] = bcx_slice;
+        let past_ref = past_state.as_deref();
+        let b_conv_ref = b_conv.as_deref();
+        let pad = self.pad;
+        let k_conv = self.conv_kernel;
+        let dil = self.dilation;
+        let conv_act = self.conv_activation;
+        let h = self.h;
+
+        let process_channel_strip = |b_idx: usize, c_start: usize, c_len: usize| {
+            let gated_ptr = gated_send;
+            let pres_ptr_opt = present_ptr;
+            let mut stack_bx = [0.0f32; 256];
+            let mut stack_conv = [0.0f32; 256];
+            let mut heap_bx = Vec::new();
+            let mut heap_conv = Vec::new();
+            let (bx_buf, conv_buf): (&mut [f32], &mut [f32]) = if seq_len <= 256 {
+                (&mut stack_bx[..seq_len], &mut stack_conv[..seq_len])
+            } else {
+                heap_bx.resize(seq_len, 0.0);
+                heap_conv.resize(seq_len, 0.0);
+                (heap_bx.as_mut_slice(), heap_conv.as_mut_slice())
+            };
+
+            for c in c_start..(c_start + c_len) {
+                let w_row = &conv_w[c * k_conv..(c + 1) * k_conv];
+                let bias_c = b_conv_ref.map_or(0.0, |bv| bv[c]);
+                let state_row = past_ref.map(|sv| {
+                    let st_off = (b_idx * h + c) * pad;
+                    &sv[st_off..st_off + pad]
+                });
+
+                if seq_len == 1 {
+                    let bcx_row = &bcx_ref[b_idx * three_h..(b_idx + 1) * three_h];
+                    let bx_0 = bcx_row[pre_a_off + c] * bcx_row[pre_b_off + c];
+                    let post_0 = bcx_row[post_off + c];
+
+                    let mut acc = bias_c;
+                    if dil == 1 {
+                        for (k_i, &w_val) in w_row[..pad].iter().enumerate() {
+                            acc += w_val * state_row.map_or(0.0, |s| s[k_i]);
+                        }
+                        acc += w_row[pad] * bx_0;
+                    } else {
+                        for (k_i, &w_val) in w_row.iter().enumerate() {
+                            let pos = k_i * dil;
+                            let val = if pos < pad {
+                                state_row.map_or(0.0, |s| s[pos])
+                            } else {
+                                bx_0
+                            };
+                            acc += w_val * val;
+                        }
+                    }
+
+                    let conv_val = if conv_act == ShortConvActivation::Silu {
+                        let mut out_s = [0.0f32; 1];
+                        silu_f32_chunk(&[acc], &mut out_s);
+                        out_s[0]
+                    } else {
+                        acc
+                    };
+
+                    if let Some(pres_ptr) = pres_ptr_opt {
+                        let st_off = (b_idx * h + c) * pad;
+                        // SAFETY: Disjoint `(b_idx, c)` channel slice in `present_ptr`.
+                        let pres_row = unsafe {
+                            std::slice::from_raw_parts_mut(pres_ptr.0.add(st_off), pad)
+                        };
+                        for (slot, src) in pres_row[..pad - 1].iter_mut().zip(1..pad) {
+                            *slot = state_row.map_or(0.0, |s| s[src]);
+                        }
+                        pres_row[pad - 1] = bx_0;
+                    }
+
+                    // SAFETY: Disjoint `(b_idx, c)` element in `gated_ptr`.
+                    unsafe {
+                        *gated_ptr.0.add(b_idx * h + c) = post_0 * conv_val;
+                    }
+                } else {
+                    for (t, bx_slot) in bx_buf.iter_mut().enumerate() {
+                        let bcx_row =
+                            &bcx_ref[(b_idx * seq_len + t) * three_h..(b_idx * seq_len + t + 1) * three_h];
+                        *bx_slot = bcx_row[pre_a_off + c] * bcx_row[pre_b_off + c];
+                    }
+
+                    if dil == 1 {
+                        for (t, out_t) in conv_buf.iter_mut().enumerate() {
+                            let mut acc = bias_c;
+                            for (k_i, &w_val) in w_row.iter().enumerate() {
+                                let pos = t + k_i;
+                                let val = if pos < pad {
+                                    state_row.map_or(0.0, |s| s[pos])
+                                } else {
+                                    bx_buf[pos - pad]
+                                };
+                                acc += w_val * val;
+                            }
+                            *out_t = acc;
+                        }
+                    } else {
+                        for (t, out_t) in conv_buf.iter_mut().enumerate() {
+                            let mut acc = bias_c;
+                            for (k_i, &w_val) in w_row.iter().enumerate() {
+                                let pos = t + k_i * dil;
+                                let val = if pos < pad {
+                                    state_row.map_or(0.0, |s| s[pos])
+                                } else {
+                                    bx_buf[pos - pad]
+                                };
+                                acc += w_val * val;
+                            }
+                            *out_t = acc;
+                        }
+                    }
+
+                    if conv_act == ShortConvActivation::Silu {
+                        let mut act_tmp = [0.0f32; 256];
+                        for sub in conv_buf.chunks_mut(256) {
+                            let n = sub.len();
+                            act_tmp[..n].copy_from_slice(sub);
+                            silu_f32_chunk(&act_tmp[..n], sub);
+                        }
+                    }
+
+                    if let Some(pres_ptr) = pres_ptr_opt {
+                        let st_off = (b_idx * h + c) * pad;
+                        // SAFETY: Disjoint `(b_idx, c)` channel slice in `present_ptr`.
+                        let pres_row = unsafe {
+                            std::slice::from_raw_parts_mut(pres_ptr.0.add(st_off), pad)
+                        };
+                        for (p, slot) in pres_row.iter_mut().enumerate() {
+                            let pos = seq_len + p;
+                            *slot = if pos < pad {
+                                state_row.map_or(0.0, |s| s[pos])
+                            } else {
+                                bx_buf[pos - pad]
+                            };
+                        }
+                    }
+
+                    for (t, &conv_val) in conv_buf.iter().enumerate() {
+                        let post_t = bcx_ref[(b_idx * seq_len + t) * three_h + post_off + c];
+                        // SAFETY: Each strip owns disjoint channels `c_start..c_start + c_len`
+                        // aligned to 64 floats (256B = 4 cache lines) across every `(b_idx, t)`.
+                        unsafe {
+                            *gated_ptr.0.add((b_idx * seq_len + t) * h + c) = post_t * conv_val;
+                        }
+                    }
+                }
+            }
+        };
+
+        const CHAN_TILE: usize = 64; // 256B cache-line-aligned channel tile.
+        let chan_tiles_per_batch = h.div_ceil(CHAN_TILE);
+        let total_chan_tiles = batch * chan_tiles_per_batch;
+        let conv_work = rows.saturating_mul(h).saturating_mul(k_conv + 4);
+        if shard_limit > 1 && total_chan_tiles > 1 && conv_work >= 8_192 {
+            run_bounded_fused_tiles(shard_limit, total_chan_tiles, |tile_idx| {
+                let b_idx = tile_idx / chan_tiles_per_batch;
+                let c_tile = tile_idx % chan_tiles_per_batch;
+                let c_start = c_tile * CHAN_TILE;
+                let c_len = (h - c_start).min(CHAN_TILE);
+                process_channel_strip(b_idx, c_start, c_len);
+            });
+        } else {
+            for b_idx in 0..batch {
+                process_channel_strip(b_idx, 0, h);
+            }
+        }
+
+        // Step 3: Optional packed `out_proj` from L2-hot `gated_slice [rows, H]` into `y_ptr`.
+        if let (Some(fmt_out), Some(w_out_bytes)) = (self.fmt_out, w_out.as_deref()) {
+            let out_meta = PackedProjectionRows::new(
+                fmt_out,
+                w_out_bytes,
+                gated_slice,
+                rows,
+                self.h,
+                self.n_out,
+                b_out.as_deref(),
+            )?;
+            let y_send = SendMutPtr(y_ptr);
+            if let Some(chunk_cols) =
+                choose_fused_col_chunk(self.n_out, rows, self.h, shard_limit)
+            {
+                let num_tiles = self.n_out.div_ceil(chunk_cols);
+                let err_slot = std::sync::Mutex::new(None::<EpError>);
+                run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
+                    let ptr = y_send;
+                    let col_start = idx * chunk_cols;
+                    let col_len = (self.n_out - col_start).min(chunk_cols);
+                    // SAFETY: Disjoint 16-col-aligned strips in `y_ptr`.
+                    let res = unsafe {
+                        project_col_strip_serial(
+                            fmt_out,
+                            out_meta,
+                            gated_slice,
+                            rows,
+                            false,
+                            self.h,
+                            b_out.as_deref(),
+                            col_start,
+                            col_len,
+                            self.n_out,
+                            col_start,
+                            ptr.0,
+                        )
+                    };
+                    if let Err(e) = res {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                });
+                if let Some(e) = err_slot.into_inner().unwrap() {
+                    return Err(e);
+                }
+            } else {
+                // SAFETY: `y_ptr` owns `rows * self.n_out` floats.
+                unsafe {
+                    project_col_strip_serial(
+                        fmt_out,
+                        out_meta,
+                        gated_slice,
+                        rows,
+                        false,
+                        self.h,
+                        b_out.as_deref(),
+                        0,
+                        self.n_out,
+                        self.n_out,
+                        0,
+                        y_ptr,
+                    )?;
+                }
+            }
+        }
+
+        if let Some(y_staged) = y_staging_opt {
+            write_dense_f32_narrow(OP_SHORTCONV, &mut primary_outs[0], y_staged)?;
+        }
+        if want_present {
+            if state_elems == 0 {
+                write_dense_f32_narrow(OP_SHORTCONV, &mut present_outs[0], &[])?;
+            } else if let Some(p_staged) = present_staging_opt {
+                write_dense_f32_narrow(OP_SHORTCONV, &mut present_outs[0], p_staged)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Kernel for BlockQuantizedShortConvKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        _outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let Some(a) = inputs.first().filter(|m| m.present) else {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        };
+        if a.shape.len() != 3 || a.shape[2] != self.k {
+            return Err(op_err(
+                OP_SHORTCONV,
+                format!(
+                    "x workspace metadata shape {:?} must be [B, S, K={}]",
+                    a.shape, self.k
+                ),
+            ));
+        }
+        let layout = self.workspace_for_batch_seq(a.shape[0], a.shape[1])?;
+        Ok(WorkspacePreparation::Ready(requirement_from_layout(&layout)?))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.execute_impl(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        ctx: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.execute_impl(inputs, outputs, ctx.workspace())
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use onnx_runtime_ep_api::KernelFactory;
+    use onnx_runtime_ir::dequantize_packed::Format;
+    use onnx_runtime_ir::{Attribute, DataType, Node, RUNTIME_DOMAIN};
+
+    use super::*;
+    use crate::kernels::activations::silu_f32_slice;
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn rand_f32(len: usize, seed: u64) -> Vec<f32> {
+        let mut st = seed;
+        (0..len)
+            .map(|_| {
+                let bits = (splitmix64(&mut st) >> 40) as i32 - (1 << 23);
+                (bits as f32) * (1.0 / (1 << 22) as f32)
+            })
+            .collect()
+    }
+
+    fn rand_packed(fmt: BlockFormat, k: usize, n: usize, seed: u64) -> Vec<u8> {
+        let mut st = seed;
+        let blocks = k.div_ceil(fmt.qk());
+        let mut out = vec![0u8; n * blocks * fmt.block_bytes()];
+        for b in 0..(n * blocks) {
+            let chunk = &mut out[b * fmt.block_bytes()..(b + 1) * fmt.block_bytes()];
+            for byte in chunk.iter_mut() {
+                *byte = (splitmix64(&mut st) & 0xFF) as u8;
+            }
+            // Finite f16 scales in header bytes `[0..4]`.
+            let h0 = 0x3400u16.wrapping_add((splitmix64(&mut st) & 0x07FF) as u16);
+            chunk[0..2].copy_from_slice(&h0.to_le_bytes());
+            if chunk.len() >= 4 {
+                let h1 = 0x3000u16.wrapping_add((splitmix64(&mut st) & 0x07FF) as u16);
+                chunk[2..4].copy_from_slice(&h1.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn ref_project(
+        fmt: BlockFormat,
+        packed: &[u8],
+        x: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+        bias: Option<&[f32]>,
+    ) -> Vec<f32> {
+        let meta = PackedProjectionRows::new(fmt, packed, x, rows, k, n, bias).unwrap();
+        let mut out = vec![0.0f32; rows * n];
+        unsafe {
+            project_col_strip_serial(
+                fmt,
+                meta,
+                x,
+                rows,
+                false,
+                k,
+                bias,
+                0,
+                n,
+                n,
+                0,
+                out.as_mut_ptr(),
+            )
+            .unwrap();
+        }
+        out
+    }
+
+    fn make_node(op_type: &str, attrs: BTreeMap<String, Attribute>) -> Node {
+        Node {
+            name: op_type.to_string(),
+            op_type: op_type.to_string(),
+            domain: RUNTIME_DOMAIN.to_string(),
+            version: Some(1),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            attributes: attrs,
+            doc_string: String::new(),
+        }
+    }
+
+    #[test]
+    fn canonical_arithmetic_admission_rejects_integer_modes_fail_closed() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("K".into(), Attribute::Int(256));
+        attrs.insert("ns".into(), Attribute::Ints(vec![64, 64]));
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+        );
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_0".to_vec()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(2));
+        let q8_node = make_node(OP_MULTI, attrs);
+        let reason = BlockQuantizedMultiMatMulFactory
+            .unsupported_reason(&q8_node, 21, &[], &[])
+            .expect("q8_0 node must be rejected by FP32-only executor");
+        assert!(reason.contains("q8_0"), "unexpected reason: {reason}");
+        assert!(BlockQuantizedMultiMatMulFactory.create(&q8_node, &[]).is_err());
+
+        // Composite per-bank `bank_arithmetics` containing `q8_k` must also fail closed.
+        let mut comp_attrs = BTreeMap::new();
+        comp_attrs.insert("K".into(), Attribute::Int(256));
+        comp_attrs.insert("N_ff".into(), Attribute::Int(128));
+        comp_attrs.insert("N".into(), Attribute::Int(64));
+        comp_attrs.insert("has_down".into(), Attribute::Int(1));
+        comp_attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+        );
+        comp_attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        comp_attrs.insert("block_layout_version".into(), Attribute::Int(1));
+        comp_attrs.insert(
+            BANK_ARITHMETICS_ATTR.into(),
+            Attribute::Strings(vec![
+                b"q8_k".to_vec(),
+                b"q8_k".to_vec(),
+                b"q8_k".to_vec(),
+            ]),
+        );
+        let comp_node = make_node(OP_SWIGLU, comp_attrs);
+        let comp_reason = BlockQuantizedSwiGluFactory
+            .unsupported_reason(&comp_node, 21, &[], &[])
+            .expect("q8_k bank_arithmetics must fail closed until integer arm exists");
+        assert!(comp_reason.contains("q8_k"), "unexpected reason: {comp_reason}");
+    }
+
+    #[test]
+    fn multi_matmul_matches_standalone_banks_to_zero_ulp() {
+        let k = 256usize;
+        let ns = [96usize, 32usize, 32usize, 96usize];
+        let fmts = [
+            BlockFormat::Onnx(Format::Q4K),
+            BlockFormat::Q6K,
+            BlockFormat::Q8_0,
+            BlockFormat::Onnx(Format::Q4K),
+        ];
+        let mut attrs = BTreeMap::new();
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert(
+            "ns".into(),
+            Attribute::Ints(ns.iter().map(|&n| n as i64).collect()),
+        );
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![
+                b"Q4_K".to_vec(),
+                b"Q6_K".to_vec(),
+                b"Q8_0".to_vec(),
+                b"Q4_K".to_vec(),
+            ]),
+        );
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(1));
+        let kernel = BlockQuantizedMultiMatMulFactory
+            .create(&make_node(OP_MULTI, attrs), &[])
+            .unwrap();
+
+        let w0 = rand_packed(fmts[0], k, ns[0], 11);
+        let w1 = rand_packed(fmts[1], k, ns[1], 22);
+        let w2 = rand_packed(fmts[2], k, ns[2], 33);
+        let w3 = rand_packed(fmts[3], k, ns[3], 44);
+        let b0 = rand_f32(ns[0], 55);
+        let b2 = rand_f32(ns[2], 66);
+
+        for &rows in &[1usize, 2usize, 17usize] {
+            let x = rand_f32(rows * k, 100 + rows as u64);
+            let exp0 = ref_project(fmts[0], &w0, &x, rows, k, ns[0], Some(&b0));
+            let exp1 = ref_project(fmts[1], &w1, &x, rows, k, ns[1], None);
+            let exp2 = ref_project(fmts[2], &w2, &x, rows, k, ns[2], Some(&b2));
+            let exp3 = ref_project(fmts[3], &w3, &x, rows, k, ns[3], None);
+
+            let x_shape = [rows, k];
+            let s_w0 = [ns[0], k.div_ceil(fmts[0].qk()), fmts[0].block_bytes()];
+            let s_w1 = [ns[1], k.div_ceil(fmts[1].qk()), fmts[1].block_bytes()];
+            let s_w2 = [ns[2], k.div_ceil(fmts[2].qk()), fmts[2].block_bytes()];
+            let s_w3 = [ns[3], k.div_ceil(fmts[3].qk()), fmts[3].block_bytes()];
+            let s_b0 = [ns[0]];
+            let s_b2 = [ns[2]];
+            let strides_x = [k as i64, 1];
+            let strides_b = [1i64];
+            let st_w = |s: &[usize; 3]| [(s[1] * s[2]) as i64, s[2] as i64, 1i64];
+            let sw0 = st_w(&s_w0);
+            let sw1 = st_w(&s_w1);
+            let sw2 = st_w(&s_w2);
+            let sw3 = st_w(&s_w3);
+
+            let inputs = [
+                TensorView::from_slice(&x, &x_shape, &strides_x),
+                TensorView::from_slice(&w0, &s_w0, &sw0),
+                TensorView::from_slice(&b0, &s_b0, &strides_b),
+                TensorView::from_slice(&w1, &s_w1, &sw1),
+                TensorView::absent(),
+                TensorView::from_slice(&w2, &s_w2, &sw2),
+                TensorView::from_slice(&b2, &s_b2, &strides_b),
+                TensorView::from_slice(&w3, &s_w3, &sw3),
+            ];
+
+            let mut out0 = vec![0.0f32; rows * ns[0]];
+            let mut out1 = vec![0.0f32; rows * ns[1]];
+            let mut out2 = vec![0.0f32; rows * ns[2]];
+            let mut out3 = vec![0.0f32; rows * ns[3]];
+            let y0_s = [rows, ns[0]];
+            let y1_s = [rows, ns[1]];
+            let y2_s = [rows, ns[2]];
+            let y3_s = [rows, ns[3]];
+            let mut outputs = [
+                TensorMut::from_slice(&mut out0, &y0_s),
+                TensorMut::from_slice(&mut out1, &y1_s),
+                TensorMut::from_slice(&mut out2, &y2_s),
+                TensorMut::from_slice(&mut out3, &y3_s),
+            ];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+
+            for (exp, got) in [(&exp0, &out0), (&exp1, &out1), (&exp2, &out2), (&exp3, &out3)] {
+                for (&e, &g) in exp.iter().zip(got.iter()) {
+                    assert_eq!(e.to_bits(), g.to_bits(), "rows={rows}: 0-ULP mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiglu_matches_unfused_five_op_chain_to_zero_ulp() {
+        let k = 256usize;
+        let n_ff = 144usize;
+        let n = 80usize;
+        let fmt_g = BlockFormat::Onnx(Format::Q4K);
+        let fmt_u = BlockFormat::Onnx(Format::Q4K);
+        let fmt_d = BlockFormat::Q6K;
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert("N_ff".into(), Attribute::Int(n_ff as i64));
+        attrs.insert("N".into(), Attribute::Int(n as i64));
+        attrs.insert("has_down".into(), Attribute::Int(1));
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+        );
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(1));
+        let kernel = BlockQuantizedSwiGluFactory
+            .create(&make_node(OP_SWIGLU, attrs), &[])
+            .unwrap();
+
+        let wg = rand_packed(fmt_g, k, n_ff, 701);
+        let wu = rand_packed(fmt_u, k, n_ff, 702);
+        let wd = rand_packed(fmt_d, n_ff, n, 703);
+
+        for &rows in &[1usize, 2usize, 17usize, 18usize] {
+            let x = rand_f32(rows * k, 800 + rows as u64);
+            let gate = ref_project(fmt_g, &wg, &x, rows, k, n_ff, None);
+            let up = ref_project(fmt_u, &wu, &x, rows, k, n_ff, None);
+            let mut silu = vec![0.0f32; gate.len()];
+            silu_f32_slice(&gate, &mut silu);
+            let hidden: Vec<f32> = silu.iter().zip(&up).map(|(&s, &u)| s * u).collect();
+            let expected = ref_project(fmt_d, &wd, &hidden, rows, n_ff, n, None);
+
+            let x_shape = [rows, k];
+            let s_wg = [n_ff, k.div_ceil(fmt_g.qk()), fmt_g.block_bytes()];
+            let s_wu = [n_ff, k.div_ceil(fmt_u.qk()), fmt_u.block_bytes()];
+            let s_wd = [n, n_ff.div_ceil(fmt_d.qk()), fmt_d.block_bytes()];
+            let st_x = [k as i64, 1];
+            let st_wg = [(s_wg[1] * s_wg[2]) as i64, s_wg[2] as i64, 1];
+            let st_wu = [(s_wu[1] * s_wu[2]) as i64, s_wu[2] as i64, 1];
+            let st_wd = [(s_wd[1] * s_wd[2]) as i64, s_wd[2] as i64, 1];
+
+            let inputs = [
+                TensorView::from_slice(&x, &x_shape, &st_x),
+                TensorView::from_slice(&wg, &s_wg, &st_wg),
+                TensorView::from_slice(&wu, &s_wu, &st_wu),
+                TensorView::from_slice(&wd, &s_wd, &st_wd),
+            ];
+            let mut actual = vec![0.0f32; rows * n];
+            let y_shape = [rows, n];
+            let mut outputs = [TensorMut::from_slice(&mut actual, &y_shape)];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+
+            for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(
+                    e.to_bits(),
+                    g.to_bits(),
+                    "SwiGLU rows={rows} idx={idx}: expected {e} got {g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortconv_chunked_equals_autoregressive_step_by_step_and_handles_aliased_state() {
+        let b = 2usize;
+        let k = 256usize;
+        let h = 64usize;
+        let n_out = 64usize;
+        let k_conv = 7usize;
+        let pad = k_conv - 1;
+        let fmt_in = BlockFormat::Onnx(Format::Q4K);
+        let fmt_out = BlockFormat::Q8_0;
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert("H".into(), Attribute::Int(h as i64));
+        attrs.insert("N_out".into(), Attribute::Int(n_out as i64));
+        attrs.insert("conv_kernel".into(), Attribute::Int(k_conv as i64));
+        attrs.insert("has_out_proj".into(), Attribute::Int(1));
+        attrs.insert("piece_order".into(), Attribute::Ints(vec![0, 2, 1]));
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+        );
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(1));
+        let kernel = BlockQuantizedShortConvFactory
+            .create(&make_node(OP_SHORTCONV, attrs), &[])
+            .unwrap();
+
+        let w_in = rand_packed(fmt_in, k, 3 * h, 901);
+        let w_out = rand_packed(fmt_out, h, n_out, 902);
+        let conv_w = rand_f32(h * k_conv, 903);
+        let seq_total = 9usize;
+        let x_all = rand_f32(b * seq_total * k, 904);
+
+        // Run full 9-token prefill in one chunk.
+        let s_win = [3 * h, k.div_ceil(fmt_in.qk()), fmt_in.block_bytes()];
+        let s_wout = [n_out, h.div_ceil(fmt_out.qk()), fmt_out.block_bytes()];
+        let s_cw = [h, 1, k_conv];
+        let st_win = [(s_win[1] * s_win[2]) as i64, s_win[2] as i64, 1];
+        let st_wout = [(s_wout[1] * s_wout[2]) as i64, s_wout[2] as i64, 1];
+        let st_cw = [k_conv as i64, k_conv as i64, 1];
+
+        let x_chunk_shape = [b, seq_total, k];
+        let st_x_chunk = [(seq_total * k) as i64, k as i64, 1];
+        let mut y_chunk = vec![0.0f32; b * seq_total * n_out];
+        let mut state_chunk = vec![0.0f32; b * h * pad];
+        {
+            let inputs = [
+                TensorView::from_slice(&x_all, &x_chunk_shape, &st_x_chunk),
+                TensorView::from_slice(&w_in, &s_win, &st_win),
+                TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                TensorView::absent(),
+                TensorView::from_slice(&w_out, &s_wout, &st_wout),
+            ];
+            let y_s = [b, seq_total, n_out];
+            let p_s = [b, h, pad];
+            let mut outputs = [
+                TensorMut::from_slice(&mut y_chunk, &y_s),
+                TensorMut::from_slice(&mut state_chunk, &p_s),
+            ];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+        }
+
+        // Run step-by-step (`S = 1`) WITH in-place aliased `past_state` == `present_state` buffer!
+        let mut rolling_state = vec![0.0f32; b * h * pad];
+        let mut y_steps = vec![0.0f32; b * seq_total * n_out];
+        let state_shape = [b, h, pad];
+        let st_state = [(h * pad) as i64, pad as i64, 1];
+        for step in 0..seq_total {
+            let mut x_step = vec![0.0f32; b * k];
+            for bi in 0..b {
+                x_step[bi * k..(bi + 1) * k].copy_from_slice(
+                    &x_all[(bi * seq_total + step) * k..(bi * seq_total + step + 1) * k],
+                );
+            }
+            let x_s = [b, 1, k];
+            let st_x = [k as i64, k as i64, 1];
+            let mut y_one = vec![0.0f32; b * n_out];
+            let y_s = [b, 1, n_out];
+
+            // Intentionally alias `past_view` and `present_mut` onto `rolling_state`
+            // just like persistent `DeviceIoBinding` does during decode!
+            let state_ptr = rolling_state.as_mut_ptr();
+            let past_view = unsafe {
+                TensorView::from_raw_parts(
+                    DataType::Float32,
+                    state_ptr.cast(),
+                    rolling_state.len() * 4,
+                    &state_shape,
+                    &st_state,
+                )
+            };
+            let present_mut = unsafe {
+                TensorMut::from_raw_parts(
+                    DataType::Float32,
+                    state_ptr.cast(),
+                    rolling_state.len() * 4,
+                    &state_shape,
+                )
+            };
+            let inputs = [
+                TensorView::from_slice(&x_step, &x_s, &st_x),
+                TensorView::from_slice(&w_in, &s_win, &st_win),
+                TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                past_view,
+                TensorView::from_slice(&w_out, &s_wout, &st_wout),
+            ];
+            let mut outputs = [TensorMut::from_slice(&mut y_one, &y_s), present_mut];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+
+            for bi in 0..b {
+                y_steps[(bi * seq_total + step) * n_out..(bi * seq_total + step + 1) * n_out]
+                    .copy_from_slice(&y_one[bi * n_out..(bi + 1) * n_out]);
+            }
+        }
+
+        // For `rows == 1` vs `rows == 18` (`B=2, S=9`), `Q4_K`/`Q8_0` accumulation order is
+        // identical to within <= 1e-6 (in fact 0 ULP because both use `4x8` 32-wide K reduction!).
+        for (idx, (&yc, &ys)) in y_chunk.iter().zip(&y_steps).enumerate() {
+            assert_eq!(
+                yc.to_bits(),
+                ys.to_bits(),
+                "ShortConv output bit mismatch at {idx}: chunk={yc} step={ys}"
+            );
+        }
+        for (idx, (&sc, &ss)) in state_chunk.iter().zip(&rolling_state).enumerate() {
+            assert_eq!(
+                sc.to_bits(),
+                ss.to_bits(),
+                "ShortConv rolling state bit mismatch at {idx}: chunk={sc} step={ss}"
+            );
+        }
+    }
+}

@@ -11072,6 +11072,9 @@ mod weight_cache_accounting {
             | "DynamicQuantizeMatMul"
             | "MatMulIntegerToFloat"
             | "BlockQuantizedMatMul"
+            | "BlockQuantizedMultiMatMul"
+            | "BlockQuantizedSwiGLU"
+            | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
             | "GatherBlockQuantized" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
