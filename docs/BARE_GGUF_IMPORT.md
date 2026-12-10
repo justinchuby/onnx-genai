@@ -83,6 +83,9 @@ the dominant graph-execution cost. Complete packed blocks decode directly into
 bounded row scratch; only partial tails need an intermediate block. Original
 source tests log greedy token IDs, PCM bit hashes and dense-expansion counts
 to check that optimizations preserve output and packed weight execution.
+Q4_K and Q6_K decoding select AVX2 at runtime on capable x86-64 CPUs and retain
+portable decoding elsewhere. These paths preserve float32 dequantization
+arithmetic; they do not enable quantized activations or imply inference parity.
 
 Measure first visible text, first completed word, first PCM, full-buffer-ready
 and response completion separately. Report actual shared slots and audio
