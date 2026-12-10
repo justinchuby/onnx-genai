@@ -555,11 +555,22 @@ struct ScopedTensorBinding {
   ml_drift::ValueId id{};
   ml_drift::metal::MetalSpatialTensor *idle = nullptr;
   ml_drift::metal::MetalSpatialTensor borrowed;
+  bool release_owned_output = false;
 
-  absl::Status Restore() {
+  absl::Status Restore(bool completed = false) {
     if (!idle) return absl::OkStatus();
     auto *previous = idle;
     idle = nullptr;
+    if (completed && release_owned_output && previous->GetBufferHandle()) {
+      // A successful direct output supersedes the owned fallback allocation.
+      // Restore the descriptor with no backing until an ordinary run needs it.
+      const auto descriptor = previous->GetDescriptor();
+      auto status = ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, previous);
+      if (!status.ok()) {
+        valid = false;
+        return status;
+      }
+    }
     auto status = inference.SetTensor(id, previous);
     if (!status.ok()) valid = false;
     return status;
@@ -866,6 +877,8 @@ public:
                       shared->buffer, idle.GetDescriptor(), &binding.borrowed));
             binding.id = output_ids[i];
             binding.idle = &idle;
+            binding.release_owned_output = true;
+            output_staging_[i].reset();
             Check("Bind borrowed ML Drift Metal output",
                   inference_.SetTensor(binding.id, &binding.borrowed));
             retained_shared_outputs.push_back(std::move(shared));
@@ -1252,7 +1265,7 @@ public:
         }
       }
       for (auto &binding : borrowed_ports) {
-        Check("Restore ML Drift Metal port after borrowed run", binding.Restore());
+        Check("Restore ML Drift Metal port after borrowed run", binding.Restore(/*completed=*/true));
       }
       size_t released_input_staging_bytes = 0;
       for (const auto &[slot, copied] : pending_stable_imports) {
