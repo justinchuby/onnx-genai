@@ -511,6 +511,7 @@ fn interleave(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Val
         "cancel" => {
             phase = Phase::Done;
             remaining = 0;
+            text_done = false;
             history.clear();
         }
         "text" => {
@@ -1041,6 +1042,28 @@ mod tests {
         .err()
         .expect("exhausted mask");
         assert!(error.to_string().contains("entirely masked"));
+    }
+    #[test]
+    fn continuing_audio_and_completed_text_tail_flush_then_consume_textual_turn_end() {
+        for state in [vec![1, 0, 0], vec![4, 0, 1]] {
+            let eos = transition("audio", state, vec![], vec![], vec![0, 3, 2]);
+            assert_eq!(eos["state"].to_vec_i64().unwrap()[0], Phase::Text as i64);
+            assert!(eos["tokens"].to_vec_i64().unwrap().is_empty());
+            assert_eq!(eos["speech_ended"].as_raw_bytes().unwrap(), [1]);
+            assert_eq!(eos["speech"].as_raw_bytes().unwrap(), [0]);
+            let ending = transition(
+                "text",
+                eos["state"].to_vec_i64().unwrap(),
+                vec![],
+                vec![99],
+                vec![],
+            );
+            assert_eq!(ending["done"].as_raw_bytes().unwrap(), [1]);
+            assert_eq!(ending["text_eos"].as_raw_bytes().unwrap(), [1]);
+            assert_eq!(ending["slot"].to_vec_i64().unwrap(), [2]);
+        }
+        let cancelled = transition("cancel", vec![4, 0, 1], vec![], vec![], vec![]);
+        assert_eq!(cancelled["state"].to_vec_i64().unwrap(), [5, 0, 0]);
     }
     #[test]
     fn text_sampling_suppresses_source_control_ids_without_overriding_request_mask() {

@@ -902,6 +902,8 @@ impl Runner {
                 self.emit(out,json!({"type":"session.updated","session":self.settings.snapshot(&self.id,&self.model.id,&self.contract)})).await.map_err(Failure::native)?;
             }
             "input_audio_buffer.append" => {
+                self.conversation
+                    .validate_audio_append(self.settings.mode)?;
                 let audio = string(&event, "audio").map_err(Failure::invalid)?;
                 let starts_duplex = self.settings.mode == RealtimeMode::Duplex
                     && !audio.is_empty()
@@ -972,10 +974,12 @@ impl Runner {
                     .await?;
                 }
             }
-            "input_audio_buffer.clear" => self
-                .emit(out, self.conversation.clear_audio())
-                .await
-                .map_err(Failure::native)?,
+            "input_audio_buffer.clear" => {
+                self.conversation.validate_audio_clear(self.settings.mode)?;
+                self.emit(out, self.conversation.clear_audio())
+                    .await
+                    .map_err(Failure::native)?;
+            }
             "input_audio_buffer.commit" => {
                 if self.conversation.has_audio_to_commit()
                     && self.conversation.active().is_some_and(|active| {
@@ -2012,6 +2016,15 @@ mod tests {
         let delta = event(&mut client).await;
         assert_eq!(delta["type"], "response.function_call_arguments.delta");
         assert_eq!(delta["delta"], r#"{"city":"Pa"#);
+        for invalid in [
+            json!({"type":"input_audio_buffer.append","audio":"AAA="}),
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"interrupt"}]}}),
+        ] {
+            send(&mut client, invalid).await;
+            let error = event(&mut client).await;
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+        }
         // The real workflow is waiting for input, so neither a completed call
         // nor response completion can have been synthesized behind these events.
         send(&mut client,json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"call_lookup","output":"hello"}})).await;
@@ -2036,6 +2049,11 @@ mod tests {
         }
         send(&mut client,json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"call_lookup","output":"hello"}})).await;
         assert_eq!(event(&mut client).await["type"], "error");
+        send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}})).await;
+        assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+        assert_eq!(event(&mut client).await["type"], "conversation.item.done");
+        send(&mut client, json!({"type":"response.create"})).await;
+        assert_eq!(event(&mut client).await["type"], "response.created");
         drop(client);
         let model = state.registry.resolve("native-realtime").unwrap().unwrap();
         tokio::task::spawn_blocking(move || model.engine.shutdown())
@@ -2582,6 +2600,64 @@ node { input: "starting" input: "operation""#);
                 send(&mut client, json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"call_lookup","output":"world"}})).await;
                 assert_eq!(event(&mut client).await["type"], "error");
             }
+        }
+        client.close(None).await.unwrap();
+        drop(client);
+        let model = state.registry.resolve("native-realtime").unwrap().unwrap();
+        tokio::task::spawn_blocking(move || model.engine.shutdown())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_turn_based_uncommitted_audio_rejections_preserve_next_turn() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (state, address, task) = server().await;
+        let mut client = connect(address).await;
+        assert_eq!(event(&mut client).await["type"], "session.created");
+        send(&mut client, json!({"type":"session.update","session":{"output_modalities":["text"],"max_output_tokens":1}})).await;
+        assert_eq!(event(&mut client).await["type"], "session.updated");
+        send(
+            &mut client,
+            json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0;640])}),
+        )
+        .await;
+        for invalid in [
+            json!({"type":"input_audio_buffer.clear"}),
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"too early"}]}}),
+        ] {
+            send(&mut client, invalid).await;
+            let error = event(&mut client).await;
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("commit")
+            );
+        }
+        send(&mut client, json!({"type":"input_audio_buffer.commit"})).await;
+        assert_eq!(
+            event(&mut client).await["type"],
+            "input_audio_buffer.committed"
+        );
+        assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+        assert_eq!(event(&mut client).await["type"], "conversation.item.done");
+        for _ in 0..2 {
+            send(&mut client, json!({"type":"response.create"})).await;
+            loop {
+                let result = event(&mut client).await;
+                assert_ne!(result["type"], "error", "{result}");
+                if result["type"] == "response.done" {
+                    assert_eq!(result["response"]["status"], "completed");
+                    break;
+                }
+            }
+            send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}})).await;
+            assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+            assert_eq!(event(&mut client).await["type"], "conversation.item.done");
         }
         client.close(None).await.unwrap();
         drop(client);

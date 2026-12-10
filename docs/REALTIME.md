@@ -114,6 +114,15 @@ stale response completions and repeated/unmatched tool results fail explicitly.
 Duplex opens from audio with no ordinary generation cap. Transcription requires
 a committed audio item and uses its own response lifecycle. These transitions drive the native conditioning bridge and WebSocket runner.
 
+Turn-based sessions reject new text or audio while a response is active, and
+reject text while audio is uncommitted, before advancing native state. Finish or
+cancel the response and commit the audio before starting the next turn. Since
+audio is ingested incrementally, `input_audio_buffer.clear` cannot undo an
+uncommitted turn-based input: it returns a recoverable `invalid_request_error`
+instead of acknowledging a reset that did not happen. Commit to continue, or
+reconnect to discard model context. Duplex and transcription retain their
+existing input lifecycle.
+
 `realtime.prompt_template` uses the canonical bounded Jinja renderer. Its context
 includes `operation` (`session_start`, `user_text`, `tool_result`,
 `response_start`), `text`, `call_id`, `mode`, `instructions`, `voice`, `language`,
