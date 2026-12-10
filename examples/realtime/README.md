@@ -1,0 +1,83 @@
+# Realtime browser demo
+
+[`index.html`](index.html) is self-contained: no framework, build, CDN or stored
+credentials. It connects directly to the native `/v1/realtime` WebSocket.
+
+## Run
+
+1. Start a speech-capable native server. For original LFM3-Omni GGUF sources,
+   follow [source setup](../../docs/BARE_GGUF_IMPORT.md#realtime-audio-companion).
+   For example, in PowerShell after building the server:
+
+   ```powershell
+   cargo build --release -p onnx-genai-server --no-default-features --features native-backend
+   .\target\release\onnx-genai-server.exe C:\models\model.gguf `
+     --backend native --device cpu --addr 127.0.0.1:8080 --model-id native-omni `
+     --mmproj C:\models\mmproj.gguf --hf-config C:\models\config.json `
+     --gguf-source-config processor=C:\models\processor_config.json `
+     --gguf-source-config audio_codec=C:\models\audio_tokenizer\config.json `
+     --gguf-source-config audio_codec_math=C:\models\codec-math.json
+   ```
+
+2. From the repository root, serve this directory:
+
+   ```powershell
+   python -m http.server 8765 --bind 127.0.0.1 --directory examples\realtime
+   ```
+
+3. Open **http://localhost:8765**, check the WebSocket URL and model, and click
+   **Connect**. Send text, or **Start microphone**, speak, **Stop recording**,
+   then **Commit audio & respond**. Try “What is two plus two? Answer briefly.”
+   Model is the server's `--model-id`, **not** a GGUF path. When using one
+   worker, keep only one tab connected; Disconnect releases that worker.
+
+The microphone records up to 30 seconds locally. An AudioWorklet captures mono
+floating-point samples; the browser's offline audio renderer resamples them to
+16 kHz, then the client sends **raw little-endian PCM16**, base64 encoded, in
+ordered `input_audio_buffer.append` events followed by an explicit commit.
+It does not send WebM, WAV headers or microphone data before Commit.
+
+Text streams immediately. All response PCM chunks are joined byte-for-byte and
+played only after `response.done` with `completed` status, using the session's
+declared output sample rate. This avoids gaps when CPU generation is slower
+than realtime. **Stop playback** keeps audio for **Replay**; **Cancel response**
+discards it, including any late chunks for that response. Starting another turn
+stops old playback. Output slots limit both text tokens and audio frames, not
+seconds; the default 64 is suitable for a short mixed response.
+
+## Limitations and troubleshooting
+
+- Use localhost HTTP or HTTPS for microphone access, and allow the browser's
+  microphone permission. HTTPS pages require a `wss://` endpoint. Check the
+  browser's input-device selection if a recording is silent.
+- The default is **loopback-only, unauthenticated local development**. Browser
+  WebSockets cannot set `Authorization` headers; this demo does not put API keys
+  in URLs, subprotocols or storage. For a protected remote deployment, use an
+  appropriately authenticated same-origin proxy instead. Do not expose an
+  unauthenticated model server publicly.
+- A failed WebSocket handshake hides the HTTP error from JavaScript. Check the
+  server logs, URL/model and firewall, then reconnect. Disconnecting also resets
+  the model conversation. Server/protocol errors close the client connection
+  rather than risk continuing with mismatched state.
+- If autoplay is blocked, click **Replay**. Generation and playback states are
+  separate; buffering may take several seconds. The client caps buffered output
+  at 120 seconds. No voice/language/tool or full-duplex UI is implied.
+- Disconnect and page navigation release microphone tracks, WebSocket and audio
+  contexts. Browser permissions are managed by the browser, not this file.
+
+## Focused browser tests
+
+Optional Python Playwright tests use a real Chromium audio engine and a mocked
+WebSocket, without a model download:
+
+```powershell
+python -m pip install playwright
+python -m playwright install chromium
+python examples\realtime\test_demo.py
+```
+
+Set `REALTIME_DEMO_BROWSER` to an existing Chromium/Edge executable to avoid a
+browser download. Tests exercise PCM encoding/chunk joins, declared-rate playback,
+response cancellation and stale events, text/error handling, microphone
+start/stop/commit with a synthetic browser input device, and resource cleanup.
+Synthetic-device testing is not a physical microphone or listening-quality test.

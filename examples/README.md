@@ -1,5 +1,11 @@
 # Examples
 
+## Realtime text and microphone client
+
+[`realtime/index.html`](realtime/index.html) is a self-contained browser client
+for `/v1/realtime`, with explicit microphone commit and buffered PCM playback.
+See [`realtime/README.md`](realtime/README.md) for local launch instructions.
+
 ## Inference metadata visualizer
 
 Open [`inference_metadata/visualizer.html`](inference_metadata/visualizer.html)

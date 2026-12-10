@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native realtime demo</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+  body { max-width: 760px; margin: 32px auto; padding: 0 20px; }
+  h1 { font-size: 1.6rem; }
+  p { line-height: 1.5; }
+  label { display: block; margin: 12px 0; }
+  input, textarea, select, button { font: inherit; padding: 8px; }
+  input, textarea { box-sizing: border-box; width: 100%; }
+  textarea { min-height: 90px; resize: vertical; }
+  button { cursor: pointer; margin: 4px 4px 4px 0; }
+  button:disabled { cursor: default; opacity: .5; }
+  fieldset { border: 1px solid #8886; border-radius: 8px; margin: 18px 0; padding: 16px; }
+  #status { font-weight: 600; }
+  #error { color: light-dark(#a30d16, #ff9492); white-space: pre-wrap; }
+  #answer { white-space: pre-wrap; min-height: 50px; overflow-wrap: anywhere; }
+  small, #metrics { color: light-dark(#555, #bbb); }
+</style>
+<h1>Native realtime demo</h1>
+<p>Text and push-to-talk audio over <code>/v1/realtime</code>. Speech is buffered
+  until the response completes, then played without generation gaps. CPU generation
+  may be slower than playback. This is turn-based, not full duplex.</p>
+<fieldset>
+  <legend>Connection</legend>
+  <label>WebSocket URL <input id="url" value="ws://localhost:8080/v1/realtime" spellcheck="false"></label>
+  <label>Model <input id="model" value="native-omni" spellcheck="false"></label>
+  <small>Model is the server's <code>--model-id</code>, not a GGUF file path.
+    With one model worker, connect only one browser tab at a time.</small>
+  <button id="connect">Connect</button><button id="disconnect" disabled>Disconnect</button>
+  <p id="status" role="status" aria-live="polite">Disconnected</p>
+  <small id="rates">Microphone: mono PCM16, resampled to 16000 Hz. Output rate comes from the session.</small>
+  <p id="error" role="alert"></p>
+</fieldset>
+<fieldset>
+  <legend>Your turn</legend>
+  <label>Response
+    <select id="mode"><option value="both">Text + audio</option><option value="text">Text only</option><option value="audio">Audio only</option></select>
+  </label>
+  <label>Output token/frame slots <input id="budget" type="number" min="1" max="512" value="64"></label>
+  <label>Message <textarea id="message" placeholder="What is two plus two? Answer briefly."></textarea></label>
+  <button id="send" disabled>Send text</button>
+  <hr>
+  <button id="record" disabled>Start microphone</button>
+  <button id="stop" disabled>Stop recording</button>
+  <button id="commit" disabled>Commit audio &amp; respond</button>
+  <button id="discard" disabled>Discard recording</button>
+  <p id="recording">No recording. Start, speak, stop, then commit (maximum 30 seconds).</p>
+  <small>Microphone requires localhost or HTTPS and permission. Nothing is sent until Commit.
+    No API keys are stored or accepted: use a local, loopback-only server without API-key authentication.</small>
+</fieldset>
+<fieldset>
+  <legend>Assistant</legend>
+  <button id="cancel" disabled>Cancel response</button>
+  <button id="stopPlayback" disabled>Stop playback</button>
+  <button id="replay" disabled>Replay audio</button>
+  <p id="metrics">No response yet.</p>
+  <div id="answer" aria-live="polite"></div>
+</fieldset>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const INPUT_RATE = 16000;
+const MAX_RECORD_SECONDS = 30;
+const MAX_RESPONSE_SECONDS = 120;
+
+function joinChunks(chunks, Type = Uint8Array) {
+  const result = new Type(chunks.reduce((n, chunk) => n + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
+  return result;
+}
+function encodePcm16(samples) {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  samples.forEach((value, i) => {
+    if (!Number.isFinite(value)) throw new Error("Microphone contains invalid samples; record again.");
+    value = Math.max(-1, Math.min(1, value));
+    view.setInt16(i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+  });
+  return bytes;
+}
+function decodePcm16(bytes) {
+  if (bytes.length % 2) throw new Error("Response has an incomplete PCM16 sample; reconnect and retry.");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return Float32Array.from({ length: bytes.length / 2 }, (_, i) => view.getInt16(i * 2, true) / 32768);
+}
+function base64(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(text);
+}
+function unbase64(text) {
+  if (typeof text !== "string") throw new Error("Audio event has no base64 PCM; reconnect and inspect the server.");
+  return Uint8Array.from(atob(text), ch => ch.charCodeAt(0));
+}
+async function resample(samples, sourceRate, targetRate) {
+  if (!samples.length) throw new Error("Recording is empty; speak before stopping.");
+  if (sourceRate === targetRate) return samples;
+  const offline = new OfflineAudioContext(1, Math.ceil(samples.length * targetRate / sourceRate), targetRate);
+  const buffer = offline.createBuffer(1, samples.length, sourceRate);
+  buffer.copyToChannel(samples, 0);
+  const source = offline.createBufferSource();
+  source.buffer = buffer;
+  source.connect(offline.destination);
+  source.start();
+  return (await offline.startRendering()).getChannelData(0);
+}
+class ResponseAudio {
+  constructor() { this.reset(); }
+  reset() { this.id = null; this.cancelled = false; this.chunks = []; this.bytes = 0; }
+  begin(id) {
+    if (typeof id !== "string" || !id) throw new Error("Response is missing its ID; reconnect.");
+    this.id = id;
+  }
+  append(id, bytes, rate) {
+    if (id !== this.id || this.cancelled) return;
+    if (this.bytes + bytes.length > rate * 2 * MAX_RESPONSE_SECONDS) {
+      throw new Error("Response exceeds the 120-second audio buffer; reduce output slots and reconnect.");
+    }
+    this.chunks.push(bytes);
+    this.bytes += bytes.length;
+  }
+  cancel() { this.cancelled = true; this.chunks = []; this.bytes = 0; }
+  finish(id, status) {
+    if (id !== this.id) return null;
+    const bytes = !this.cancelled && status === "completed" ? joinChunks(this.chunks) : null;
+    this.reset();
+    return bytes;
+  }
+}
+
+let socket = null, ready = false, pending = false, pendingInput = null, response = false;
+let outputRate = null, responseRate = null, started = 0, firstPcm = null;
+let playbackContext = null, playback = null, playable = null, playbackEpoch = 0;
+let capture = null, captureEpoch = 0, recordingBusy = false, recorded = null;
+const responseAudio = new ResponseAudio();
+const status = text => { $("status").textContent = text; };
+function controls() {
+  const connected = socket !== null;
+  const busy = pending || response || recordingBusy || !!capture;
+  $("connect").disabled = connected;
+  $("disconnect").disabled = !connected;
+  $("url").disabled = connected; $("model").disabled = connected;
+  $("send").disabled = !ready || busy || !!recorded;
+  $("record").disabled = !ready || busy || !!recorded;
+  $("stop").disabled = !capture || recordingBusy;
+  $("commit").disabled = !ready || busy || !recorded;
+  $("discard").disabled = !recorded || busy;
+  $("cancel").disabled = !response || responseAudio.cancelled;
+  $("stopPlayback").disabled = !playback;
+  $("replay").disabled = !playable || !!playback || busy;
+}
+function send(event) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("Socket is not open; reconnect before sending.");
+  socket.send(JSON.stringify(event));
+}
+function stopPlayback() {
+  playbackEpoch++;
+  if (playback) { playback.onended = null; playback.stop(); playback.disconnect(); playback = null; }
+  controls();
+}
+async function play() {
+  if (!playable) return;
+  stopPlayback();
+  const epoch = playbackEpoch, clip = playable, context = playbackContext;
+  try { await context.resume(); } catch (error) {
+    if (epoch !== playbackEpoch) return;
+    throw error;
+  }
+  if (epoch !== playbackEpoch || playable !== clip) return;
+  if (context.state !== "running") {
+    throw new Error("Browser paused audio; click Replay to allow playback.");
+  }
+  const buffer = context.createBuffer(1, clip.samples.length, clip.rate);
+  buffer.copyToChannel(clip.samples, 0);
+  const node = context.createBufferSource();
+  playback = node;
+  node.buffer = buffer;
+  node.connect(context.destination);
+  node.onended = () => {
+    node.disconnect();
+    if (playback !== node) return;
+    playback = null; status("Playback finished. Ready for another turn."); controls();
+  };
+  node.start();
+  status("Playing buffered response (generation completed)");
+  controls();
+}
+function releaseCapture(current) {
+  if (!current) return;
+  clearTimeout(current.timer);
+  current.node.port.onmessage = null;
+  current.source.disconnect(); current.node.disconnect();
+  current.stream.getTracks().forEach(track => track.stop());
+  void current.context.close();
+}
+function disconnect() {
+  ready = false; pending = false; pendingInput = null; response = false;
+  responseAudio.reset(); recorded = null; captureEpoch++;
+  releaseCapture(capture); capture = null; recordingBusy = false;
+  stopPlayback(); playable = null;
+  if (playbackContext) { void playbackContext.close(); playbackContext = null; }
+  const old = socket; socket = null;
+  if (old) { old.onopen = old.onmessage = old.onerror = old.onclose = null; old.close(); }
+  $("recording").textContent = "No recording. Microphone released.";
+  status("Disconnected"); controls();
+}
+function fail(error) {
+  disconnect();
+  $("error").textContent = error.message || String(error);
+}
+function action(fn) {
+  return () => { $("error").textContent = ""; Promise.resolve().then(fn).catch(fail); };
+}
+function requestOptions() {
+  const budget = Number($("budget").value);
+  if (!Number.isInteger(budget) || budget < 1 || budget > 512) {
+    throw new Error("Output slots must be an integer from 1 to 512; use 64 for a short response.");
+  }
+  const modes = $("mode").value === "both" ? ["text", "audio"] : [$("mode").value];
+  if (modes.includes("audio") && !outputRate) throw new Error("This session has no audio output; choose Text only and reconnect.");
+  return { output_modalities: modes, max_output_tokens: budget };
+}
+function beginResponse() {
+  const options = requestOptions();
+  pendingInput = null; response = true;
+  responseRate = outputRate; responseAudio.reset();
+  started = performance.now(); firstPcm = null;
+  $("answer").textContent = ""; $("metrics").textContent = "Generating; buffering audio until response.done...";
+  send({ type: "response.create", response: options });
+  status("Generating (not playing)"); controls();
+}
+function readSession(session) {
+  const input = session?.audio?.input?.format, output = session?.audio?.output?.format;
+  if (input?.type !== "audio/pcm" || input.rate !== INPUT_RATE) {
+    throw new Error("Server did not accept 16000 Hz mono PCM16 input; select a compatible realtime model.");
+  }
+  outputRate = null;
+  if (output) {
+    if (output.type !== "audio/pcm" || !Number.isInteger(output.rate) || output.rate < 8000 || output.rate > 192000) {
+      throw new Error("Unsupported server output format; this client requires mono PCM16 at 8000-192000 Hz.");
+    }
+    outputRate = output.rate;
+  }
+  $("rates").textContent = `Input: mono PCM16 ${INPUT_RATE} Hz. Output: ${outputRate ? `mono PCM16 ${outputRate} Hz` : "text only"}.`;
+}
+async function receive(event) {
+  switch (event.type) {
+    case "error":
+      throw new Error(`Server: ${event.error?.message || "request rejected"}. Reconnect after correcting the request or server configuration.`);
+    case "session.created":
+      send({ type: "session.update", session: { audio: { input: {
+        format: { type: "audio/pcm", rate: INPUT_RATE }, turn_detection: null
+      } } } });
+      break;
+    case "session.updated":
+      readSession(event.session); ready = true; status("Connected. Ready."); controls(); break;
+    case "conversation.item.done":
+      if (pendingInput === "text" && event.item?.role === "user") beginResponse();
+      break;
+    case "input_audio_buffer.committed":
+      if (pendingInput === "audio") beginResponse();
+      break;
+    case "response.created":
+      if (!response) throw new Error("Unexpected response; reconnect to reset conversation state.");
+      responseAudio.begin(event.response?.id); break;
+    case "response.output_text.delta":
+      if (response && event.response_id === responseAudio.id && !responseAudio.cancelled) {
+        $("answer").textContent += event.delta;
+      }
+      break;
+    case "response.output_audio.delta":
+      if (response && event.response_id === responseAudio.id && !responseAudio.cancelled) {
+        if (!responseRate) throw new Error("Audio arrived without a declared output rate; reconnect.");
+        const bytes = unbase64(event.delta);
+        responseAudio.append(event.response_id, bytes, responseRate);
+        if (bytes.length && firstPcm === null) firstPcm = (performance.now() - started) / 1000;
+        $("metrics").textContent = `Generating; ${(responseAudio.bytes / 2 / responseRate).toFixed(2)} s buffered. Not playing yet.`;
+      }
+      break;
+    case "response.done": {
+      if (!response || event.response?.id !== responseAudio.id) break;
+      const state = event.response.status;
+      const bytes = responseAudio.finish(event.response.id, state);
+      response = false; pending = false;
+      const elapsed = (performance.now() - started) / 1000;
+      $("metrics").textContent = `Response ${state}; generation ${elapsed.toFixed(2)} s; first PCM ${firstPcm === null ? "none" : `${firstPcm.toFixed(2)} s`}.`;
+      if (bytes?.length) {
+        playable = { samples: decodePcm16(bytes), rate: responseRate };
+        $("metrics").textContent += ` Audio ${(playable.samples.length / playable.rate).toFixed(2)} s at ${playable.rate} Hz.`;
+        try { await play(); } catch (error) {
+          $("error").textContent = `${error.message} Click Replay to try again.`;
+          status("Generation complete. Playback needs a user gesture."); controls();
+        }
+      } else {
+        playable = null; status(state === "completed" ? "Response complete. Ready." : "Response cancelled or incomplete; audio discarded.");
+      }
+      controls(); break;
+    }
+  }
+}
+async function connect() {
+  const url = new URL($("url").value);
+  if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("Use a ws:// or wss:// endpoint without credentials, query or fragment; enter the model separately.");
+  }
+  if (location.protocol === "https:" && url.protocol !== "wss:") throw new Error("HTTPS pages require a wss:// server; use localhost HTTP for local ws:// testing.");
+  url.searchParams.set("model", $("model").value.trim());
+  playbackContext = new AudioContext();
+  await playbackContext.resume();
+  const current = new WebSocket(url, ["realtime"]);
+  socket = current;
+  status("Connecting; model initialization may take a while..."); controls();
+  current.onerror = () => fail(new Error("WebSocket connection failed. Check URL/model, server logs, and firewall; disconnect other tabs if the single model worker is reserved. Browser WebSockets cannot send Authorization headers: use a loopback-only server without API-key authentication, or an authenticated same-origin proxy."));
+  current.onclose = event => fail(new Error(`WebSocket closed (${event.code}). Check the server/model and reconnect.`));
+  current.onmessage = event => {
+    if (socket !== current) return;
+    try { void receive(JSON.parse(event.data)).catch(fail); } catch (error) { fail(error); }
+  };
+}
+async function startRecording() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Microphone needs a secure context; serve this page at http://localhost or use HTTPS.");
+  }
+  requestOptions();
+  stopPlayback(); playable = null;
+  const epoch = ++captureEpoch;
+  recordingBusy = true; controls();
+  let stream, context, moduleUrl;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      channelCount: 1, echoCancellation: true, noiseSuppression: true
+    } });
+    if (epoch !== captureEpoch || !ready) { stream.getTracks().forEach(t => t.stop()); return; }
+    context = new AudioContext();
+    const code = `class Capture extends AudioWorkletProcessor {
+      process(inputs) {
+        const channel = inputs[0]?.[0];
+        if (channel) this.port.postMessage(channel.slice());
+        return true;
+      }
+    } registerProcessor("pcm-capture", Capture);`;
+    moduleUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    await context.audioWorklet.addModule(moduleUrl);
+    if (epoch !== captureEpoch || !ready) { stream.getTracks().forEach(t => t.stop()); await context.close(); return; }
+    const node = new AudioWorkletNode(context, "pcm-capture", {
+      channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers"
+    });
+    const source = context.createMediaStreamSource(stream);
+    const current = { context, stream, node, source, chunks: [], samples: 0, timer: null };
+    capture = current;
+    node.port.onmessage = event => {
+      if (capture !== current) return;
+      const remaining = Math.max(0, MAX_RECORD_SECONDS * context.sampleRate - current.samples);
+      const chunk = event.data.subarray(0, remaining);
+      if (chunk.length) { current.chunks.push(chunk); current.samples += chunk.length; }
+      $("recording").textContent = `Recording ${(current.samples / context.sampleRate).toFixed(1)} s. Nothing sent yet.`;
+    };
+    source.connect(node); node.connect(context.destination);
+    await context.resume();
+    current.timer = setTimeout(action(stopRecording), MAX_RECORD_SECONDS * 1000);
+    status("Recording microphone");
+  } catch (error) {
+    stream?.getTracks().forEach(t => t.stop());
+    if (context && context.state !== "closed") await context.close();
+    if (epoch !== captureEpoch) return;
+    capture = null;
+    throw new Error(`Microphone capture failed (${error.name}): ${error.message}. Allow microphone access in browser settings and check the selected input device.`);
+  } finally {
+    if (moduleUrl) URL.revokeObjectURL(moduleUrl);
+    if (epoch === captureEpoch) recordingBusy = false;
+    controls();
+  }
+}
+async function stopRecording() {
+  const current = capture;
+  if (!current) return;
+  capture = null; recordingBusy = true;
+  releaseCapture(current); controls();
+  const epoch = captureEpoch;
+  const samples = await resample(joinChunks(current.chunks, Float32Array), current.context.sampleRate, INPUT_RATE);
+  if (epoch !== captureEpoch || !ready) return;
+  recorded = encodePcm16(samples);
+  recordingBusy = false;
+  $("recording").textContent = `${(samples.length / INPUT_RATE).toFixed(2)} s recorded at ${INPUT_RATE} Hz. Commit to send, or discard.`;
+  status("Recording stopped; not sent"); controls();
+}
+function startTurn(kind) {
+  requestOptions(); stopPlayback(); playable = null;
+  pending = true; pendingInput = kind;
+  status(kind === "audio" ? "Committing audio; waiting for server..." : "Sending text; waiting for server...");
+  controls();
+}
+$("connect").onclick = action(connect);
+$("disconnect").onclick = disconnect;
+$("send").onclick = action(() => {
+  const text = $("message").value.trim();
+  if (!text) throw new Error("Enter a text message before sending.");
+  startTurn("text");
+  send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+});
+$("record").onclick = action(startRecording);
+$("stop").onclick = action(stopRecording);
+$("discard").onclick = () => { recorded = null; $("recording").textContent = "Recording discarded."; controls(); };
+$("commit").onclick = action(() => {
+  if (!recorded?.length) throw new Error("No PCM recording; start and stop the microphone first.");
+  startTurn("audio");
+  for (let i = 0; i < recorded.length; i += 8192) {
+    send({ type: "input_audio_buffer.append", audio: base64(recorded.subarray(i, i + 8192)) });
+  }
+  recorded = null; $("recording").textContent = "Recording sent. Microphone is off.";
+  send({ type: "input_audio_buffer.commit" });
+});
+$("cancel").onclick = action(() => {
+  responseAudio.cancel(); playable = null; stopPlayback();
+  send({ type: "response.cancel" }); status("Cancelling; buffered audio discarded..."); controls();
+});
+$("stopPlayback").onclick = () => { stopPlayback(); status("Playback stopped. Replay is available."); };
+$("replay").onclick = action(play);
+window.addEventListener("pagehide", disconnect);
+controls();
+</script>
+</html>
