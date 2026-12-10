@@ -185,6 +185,11 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
                 None
             }
         };
+    if let Some(policy) = packed_arithmetic.clone() {
+        passes.push(Box::new(
+            onnx_runtime_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
+        ));
+    }
     passes.push(Box::new(
         onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: false,

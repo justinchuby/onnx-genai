@@ -55,6 +55,14 @@ pub(super) fn matches(node: &Node) -> bool {
 }
 
 fn metadata(node: &Node) -> Result<Metadata> {
+    let arithmetic = onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node)
+        .map_err(invalid)?;
+    if arithmetic != onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32 {
+        return Err(invalid(format!(
+            "activation_arithmetic='{}' is not implemented; select 'float32' with block_layout_version=1 or a provider implementing it",
+            arithmetic.name()
+        )));
+    }
     let metadata = Metadata::from_node(node).map_err(invalid)?;
     let (block, bytes) = metadata.format().block();
     let &[groups, n, k] = metadata.shape() else {

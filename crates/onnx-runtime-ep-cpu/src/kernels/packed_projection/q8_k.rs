@@ -47,7 +47,7 @@ impl KFormat {
         }
     }
 
-    fn row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
+    pub(super) fn row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             return match self {
@@ -414,21 +414,29 @@ fn prepare_activations<'a>(
     k: usize,
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
-    let blocks = k.div_ceil(QK_K);
+    let stride = k.div_ceil(QK_K) * ACTIVATION_BYTES;
     for (row, values) in input.chunks_exact(k).enumerate().take(rows) {
-        if let Some(column) = values.iter().position(|value| !value.is_finite()) {
-            return Err(error(format!(
-                "q8_k projection activation row {row} column {column} is non-finite; select activation_arithmetic='float32' with block_layout_version=1"
-            )));
-        }
-        for (block, chunk) in values.chunks(QK_K).enumerate() {
-            let start = (row * blocks + block) * ACTIVATION_BYTES;
-            quantize_block(chunk, &mut bytes[start..start + ACTIVATION_BYTES]);
-            #[cfg(test)]
-            super::ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
-        }
+        quantize_row(row, values, &mut bytes[row * stride..(row + 1) * stride])?;
     }
     Ok(bytes)
+}
+
+/// Quantize one activation row into `ceil(K/256)` Q8_K blocks.
+pub(super) fn quantize_row(row: usize, values: &[f32], target: &mut [u8]) -> Result<()> {
+    if let Some(column) = values.iter().position(|value| !value.is_finite()) {
+        return Err(error(format!(
+            "q8_k projection activation row {row} column {column} is non-finite; select activation_arithmetic='float32' with block_layout_version=1"
+        )));
+    }
+    for (chunk, block) in values
+        .chunks(QK_K)
+        .zip(target.chunks_exact_mut(ACTIVATION_BYTES))
+    {
+        quantize_block(chunk, block);
+        #[cfg(test)]
+        super::ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

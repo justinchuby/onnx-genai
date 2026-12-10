@@ -44,6 +44,56 @@ impl PackedArithmeticPolicy {
             arithmetic != ActivationArithmetic::Float32 && (self.implements)(arithmetic, format)
         })
     }
+
+    /// Stamp the selected arithmetic and its ABI version on `node`.
+    fn stamp(&self, node: &mut Node, format: &str) {
+        if let Some(selected) = self.select(format) {
+            node.attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                Attribute::String(selected.name().as_bytes().to_vec()),
+            );
+            node.attributes.insert(
+                "block_layout_version".into(),
+                Attribute::Int(selected.layout_version()),
+            );
+        }
+    }
+}
+
+/// Applies a provider's packed arithmetic policy to grouped selected-bank
+/// projections (`PackedGroupedMatMul`, e.g. depthformer codebook heads and
+/// packed expert banks). Nodes already declaring an arithmetic, including an
+/// explicit float32, are left unchanged.
+pub struct PackedGroupedArithmeticStamp {
+    pub policy: PackedArithmeticPolicy,
+}
+
+impl OptimizationPass for PackedGroupedArithmeticStamp {
+    fn name(&self) -> &str {
+        "PackedGroupedArithmeticStamp"
+    }
+
+    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
+        for node in graph.nodes.values_mut() {
+            if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                || node.op_type != onnx_runtime_ir::quantized_grouped::PACKED_OP
+                || node
+                    .attributes
+                    .contains_key(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
+                || node.attributes.contains_key("block_layout_version")
+            {
+                continue;
+            }
+            let Some(Attribute::String(format)) = node.attributes.get("format") else {
+                continue;
+            };
+            let Ok(format) = String::from_utf8(format.clone()) else {
+                continue;
+            };
+            self.policy.stamp(node, &format);
+        }
+        Ok(())
+    }
 }
 
 impl OptimizationPass for AffineMatMulFusion {
@@ -196,15 +246,8 @@ fn lower_gguf(
     fused
         .attributes
         .insert("N".into(), Attribute::Int(p.n as i64));
-    if let Some(selected) = arithmetic.and_then(|policy| policy.select(&p.format)) {
-        fused.attributes.insert(
-            onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
-            Attribute::String(selected.name().as_bytes().to_vec()),
-        );
-        fused.attributes.insert(
-            "block_layout_version".into(),
-            Attribute::Int(selected.layout_version()),
-        );
+    if let Some(policy) = arithmetic {
+        policy.stamp(&mut fused, &p.format);
     }
     fused
         .attributes
@@ -498,6 +541,70 @@ mod ownership_tests {
             node.attr("block_layout_version")
                 .and_then(Attribute::as_int),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn grouped_stamp_applies_policy_only_to_undeclared_packed_grouped_nodes() {
+        let implements = |arithmetic, format: &str| match arithmetic {
+            ActivationArithmetic::Q8K => format == "gguf:q4_k",
+            ActivationArithmetic::Q8_0 => format == "gguf:q8_0",
+            ActivationArithmetic::Float32 => true,
+        };
+        let mut graph = Graph::new();
+        let mut ids = Vec::new();
+        for (format, declared) in [
+            ("gguf:q8_0", None),
+            ("gguf:q4_k", None),
+            ("gguf:q5_k", None),
+            ("gguf:q8_0", Some("float32")),
+        ] {
+            let mut node = Node::new(
+                NodeId(0),
+                onnx_runtime_ir::quantized_grouped::PACKED_OP,
+                vec![],
+                vec![],
+            );
+            node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+            node.attributes
+                .insert("format".into(), Attribute::String(format.into()));
+            if let Some(declared) = declared {
+                node.attributes.insert(
+                    onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                    Attribute::String(declared.into()),
+                );
+            }
+            ids.push(graph.insert_node(node));
+        }
+        PackedGroupedArithmeticStamp {
+            policy: PackedArithmeticPolicy {
+                arithmetics: vec![ActivationArithmetic::Q8K, ActivationArithmetic::Q8_0],
+                implements,
+            },
+        }
+        .run(&mut graph, &PassContext::new())
+        .unwrap();
+        let stamped: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let node = graph.node(id);
+                (
+                    node.attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    node.attr("block_layout_version")
+                        .and_then(Attribute::as_int),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                (Some("q8_0".to_owned()), Some(2)),
+                (Some("q8_k".to_owned()), Some(3)),
+                (None, None),
+                (Some("float32".to_owned()), None),
+            ]
         );
     }
 

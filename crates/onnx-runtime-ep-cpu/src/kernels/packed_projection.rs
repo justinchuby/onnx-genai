@@ -168,41 +168,142 @@ fn prepare_activations<'a>(
     k: usize,
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
-    let blocks = k.div_ceil(QK);
+    let stride = k.div_ceil(QK) * ACTIVATION_BYTES;
     for row in 0..rows {
-        for block in 0..blocks {
-            let start = row * k + block * QK;
-            let values = &input[start..(start + QK).min((row + 1) * k)];
-            let mut maximum = 0f32;
-            for &value in values {
-                if !value.is_finite() {
-                    return Err(error(format!(
-                        "q8_0 projection activation grouped row {row} block {block} contains non-finite values; select activation_arithmetic='float32' with block_layout_version=1"
-                    )));
-                }
-                maximum = maximum.max(value.abs());
-            }
-            let scale = maximum / 127.;
-            let stored = half::f16::from_f32(scale);
-            if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
-                return Err(error(format!(
-                    "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
-                )));
-            }
-            let target = &mut bytes[(row * blocks + block) * ACTIVATION_BYTES
-                ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-            target[..2].copy_from_slice(&stored.to_le_bytes());
-            target[2..].fill(0);
-            if maximum != 0. {
-                for (target, &value) in target[2..].iter_mut().zip(values) {
-                    *target = ((value / scale).round().clamp(-127., 127.) as i8) as u8;
-                }
-            }
-            #[cfg(test)]
-            ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
-        }
+        quantize_q8_0_row(
+            row,
+            &input[row * k..(row + 1) * k],
+            &mut bytes[row * stride..(row + 1) * stride],
+        )?;
     }
     Ok(bytes)
+}
+
+fn quantize_q8_0_row(row: usize, values: &[f32], bytes: &mut [u8]) -> Result<()> {
+    let k = values.len();
+    for block in 0..k.div_ceil(QK) {
+        let values = &values[block * QK..(block * QK + QK).min(k)];
+        let mut maximum = 0f32;
+        for &value in values {
+            if !value.is_finite() {
+                return Err(error(format!(
+                    "q8_0 projection activation grouped row {row} block {block} contains non-finite values; select activation_arithmetic='float32' with block_layout_version=1"
+                )));
+            }
+            maximum = maximum.max(value.abs());
+        }
+        let scale = maximum / 127.;
+        let stored = half::f16::from_f32(scale);
+        if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
+            return Err(error(format!(
+                "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        let target = &mut bytes[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES];
+        target[..2].copy_from_slice(&stored.to_le_bytes());
+        target[2..].fill(0);
+        if maximum != 0. {
+            for (target, &value) in target[2..].iter_mut().zip(values) {
+                *target = ((value / scale).round().clamp(-127., 127.) as i8) as u8;
+            }
+        }
+        #[cfg(test)]
+        ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
+    }
+    Ok(())
+}
+
+/// One output feature: scaled i32 block dots accumulated in block order from
+/// +0, before any bias.
+fn q8_0_row_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: &[u8],
+) -> Result<f32> {
+    let mut sum = 0.;
+    for (block, (weight, activation)) in weights
+        .chunks_exact(format.bytes())
+        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .enumerate()
+    {
+        let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
+        if !scale.is_finite() {
+            return Err(error(format!(
+                "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        let activation_scale = half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
+        sum += format.dot(weight, activation) as f32 * (scale * activation_scale);
+    }
+    Ok(sum)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IntegerKind {
+    Q8_0(DotFormat),
+    Q8K(q8_k::KFormat),
+}
+
+/// Quantize-once activation rows and per-output-row integer dots for one
+/// explicit activation arithmetic and weight format. Consumers outside
+/// BlockQuantizedMatMul (grouped selected-bank heads, fused projections) reuse
+/// exactly these primitives, so each output equals the corresponding
+/// BlockQuantizedMatMul integer result bit for bit (bias excluded).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IntegerRowDot {
+    kind: IntegerKind,
+}
+impl IntegerRowDot {
+    /// `None` for float32; an actionable error when the arithmetic does not
+    /// implement `format`.
+    pub(super) fn new(
+        arithmetic: ActivationArithmetic,
+        format: BlockFormat,
+    ) -> Result<Option<Self>> {
+        let kind = match arithmetic {
+            ActivationArithmetic::Float32 => return Ok(None),
+            ActivationArithmetic::Q8_0 => IntegerKind::Q8_0(DotFormat::from_format(format)?),
+            ActivationArithmetic::Q8K => IntegerKind::Q8K(q8_k::KFormat::from_format(format)?),
+        };
+        Ok(Some(Self { kind }))
+    }
+    pub(super) fn arithmetic(self) -> ActivationArithmetic {
+        match self.kind {
+            IntegerKind::Q8_0(_) => ActivationArithmetic::Q8_0,
+            IntegerKind::Q8K(_) => ActivationArithmetic::Q8K,
+        }
+    }
+    /// Quantized bytes for one activation row of depth `k`.
+    pub(super) fn activation_bytes(self, k: usize) -> Option<usize> {
+        match self.kind {
+            IntegerKind::Q8_0(_) => k.div_ceil(QK).checked_mul(ACTIVATION_BYTES),
+            IntegerKind::Q8K(_) => k.div_ceil(q8_k::QK_K).checked_mul(q8_k::ACTIVATION_BYTES),
+        }
+    }
+    /// Quantize one activation row; `target` has exactly
+    /// [`Self::activation_bytes`] bytes and is fully overwritten on success.
+    pub(super) fn quantize(self, row: usize, values: &[f32], target: &mut [u8]) -> Result<()> {
+        if Some(target.len()) != self.activation_bytes(values.len()) {
+            return Err(error(format!(
+                "{} activation row {row} has {} quantized bytes for K={}; bind the exact quantized row workspace",
+                self.arithmetic().name(),
+                target.len(),
+                values.len()
+            )));
+        }
+        match self.kind {
+            IntegerKind::Q8_0(_) => quantize_q8_0_row(row, values, target),
+            IntegerKind::Q8K(_) => q8_k::quantize_row(row, values, target),
+        }
+    }
+    /// Integer dot of one encoded weight row with one quantized activation row.
+    pub(super) fn dot(self, feature: usize, weights: &[u8], activation: &[u8]) -> Result<f32> {
+        match self.kind {
+            IntegerKind::Q8_0(format) => q8_0_row_dot(format, feature, weights, activation),
+            IntegerKind::Q8K(format) => Ok(format.row_dot()(weights, activation)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,6 +339,7 @@ fn project_q8(
         return Ok(());
     }
     let activations = prepare_activations(input, rows, k, activation_storage)?;
+    let activation_stride = blocks * ACTIVATION_BYTES;
     let transpose = rows > 1 && n > 1;
     let columns = if transpose {
         &mut *column_major
@@ -247,24 +349,12 @@ fn project_q8(
     rayon_decoded_columns(columns, rows, &|first, columns| {
         for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
             let feature = first + local;
+            let weights = &packed[feature * stride..(feature + 1) * stride];
             for (row, value) in values.iter_mut().enumerate() {
-                let mut sum = 0.;
-                for block in 0..blocks {
-                    let weight = &packed[feature * stride + block * format.bytes()
-                        ..feature * stride + (block + 1) * format.bytes()];
-                    let activation = &activations[(row * blocks + block) * ACTIVATION_BYTES
-                        ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-                    let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
-                    if !scale.is_finite() {
-                        return Err(error(format!(
-                            "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
-                        )));
-                    }
-                    let activation_scale =
-                        half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-                    sum += format.dot(weight, activation) as f32 * (scale * activation_scale);
-                }
-                *value = sum + bias.map_or(0., |bias| bias[feature]);
+                let activation =
+                    &activations[row * activation_stride..(row + 1) * activation_stride];
+                *value = q8_0_row_dot(format, feature, weights, activation)?
+                    + bias.map_or(0., |bias| bias[feature]);
             }
         }
         Ok(())
