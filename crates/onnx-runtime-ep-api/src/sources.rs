@@ -127,6 +127,7 @@ impl SourceCatalog {
             };
             if left.mapping.bytes().as_ptr() != right.mapping.bytes().as_ptr()
                 || left.mapping.bytes().len() != right.mapping.bytes().len()
+                || left.mapping.import_backing_len() != right.mapping.import_backing_len()
                 || original_receipt(left) != original_receipt(right)
             {
                 return Err(EpError::KernelFailed(format!(
@@ -210,6 +211,9 @@ impl SourceView<'_> {
     pub fn backing_bytes(&self) -> &[u8] {
         self.entry.mapping.bytes()
     }
+    pub(crate) fn import_backing_len(&self) -> usize {
+        self.entry.mapping.import_backing_len()
+    }
     pub fn offset(&self) -> usize {
         self.offset
     }
@@ -251,6 +255,9 @@ impl SourceLease {
     }
     pub fn backing_bytes(&self) -> &[u8] {
         self.mapping.bytes()
+    }
+    pub(crate) fn import_backing_len(&self) -> usize {
+        self.mapping.import_backing_len()
     }
     pub fn bytes(&self) -> &[u8] {
         &self.mapping.bytes()[self.offset..self.offset + self.len]

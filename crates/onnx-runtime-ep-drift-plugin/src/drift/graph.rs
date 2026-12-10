@@ -4119,7 +4119,11 @@ impl Kernel for GraphKernel {
                                 let bytes = unsafe {
                                     std::slice::from_raw_parts(bytes.as_ptr(), bytes.len())
                                 };
-                                let buffer = device.import(bytes)?;
+                                // SAFETY: the retained host source certifies the
+                                // readable import extent and owns it until drop.
+                                let buffer = unsafe {
+                                    device.import_backing(bytes, source.import_backing_len())?
+                                };
                                 entry.insert(RetainedMapping { buffer, source });
                             }
                         }

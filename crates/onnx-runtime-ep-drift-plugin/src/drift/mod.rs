@@ -399,7 +399,19 @@ impl Device {
     }
 
     pub(crate) fn import<'a>(&self, data: &'a [u8]) -> Result<Buffer<'a>> {
-        if data.is_empty() {
+        // SAFETY: the slice covers the complete input extent.
+        unsafe { self.import_backing(data, data.len()) }
+    }
+
+    /// # Safety
+    /// The import extent must be readable and immutable for the full buffer
+    /// lifetime, even when it includes padding beyond the logical slice.
+    pub(crate) unsafe fn import_backing<'a>(
+        &self,
+        data: &'a [u8],
+        import_bytes: usize,
+    ) -> Result<Buffer<'a>> {
+        if data.is_empty() || import_bytes < data.len() {
             return Err(invalid("imported buffer byte extent must be positive"));
         }
         let import = entry(self.table().import_host_buffer, "import_host_buffer")?;
@@ -410,7 +422,7 @@ impl Device {
                 import(
                     self.0.handle.ptr(),
                     data.as_ptr().cast(),
-                    data.len(),
+                    import_bytes,
                     out,
                     error,
                 )

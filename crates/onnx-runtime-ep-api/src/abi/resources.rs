@@ -159,12 +159,13 @@ impl MappedSourceRetention<'_> {
             },
             "acquire source owner",
         )?;
-        let retained = RetainedMappedSource {
+        let mut retained = RetainedMappedSource {
             owner: NonNull::new(owner).ok_or_else(|| error("host returned no source owner"))?,
             release: self.source.table.release_source,
             release_status,
             base: expected.as_ptr() as usize,
             bytes: expected.len(),
+            import_backing_len: expected.len(),
         };
         let mut info = empty_source_info();
         // SAFETY: the ABI owner is live and the info slot is initialized.
@@ -181,6 +182,10 @@ impl MappedSourceRetention<'_> {
                 "the retained source does not match the certified input",
             ));
         }
+        retained.import_backing_len = usize::try_from(info.import_backing_bytes)
+            .ok()
+            .filter(|&bytes| bytes >= retained.bytes && bytes <= isize::MAX as usize)
+            .unwrap_or(retained.bytes);
         Ok(retained)
     }
 }
@@ -193,6 +198,7 @@ pub struct RetainedMappedSource {
     release_status: unsafe extern "C" fn(ort::OrtStatusPtr),
     base: usize,
     bytes: usize,
+    import_backing_len: usize,
 }
 
 // SAFETY: the resource ABI transfers a unique owner of a thread-safe
@@ -200,6 +206,10 @@ pub struct RetainedMappedSource {
 unsafe impl Send for RetainedMappedSource {}
 
 impl RetainedMappedSource {
+    pub fn import_backing_len(&self) -> usize {
+        self.import_backing_len
+    }
+
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: the retained source owns this already-validated byte range.
         unsafe { std::slice::from_raw_parts(self.base as *const u8, self.bytes) }
@@ -310,6 +320,7 @@ pub struct NxrtSourceInfo {
     pub funded_bytes: u64,
     pub funding_tier: u32,
     pub funding_index: u32,
+    pub import_backing_bytes: u64,
 }
 /// All borrowed pointers expire with their owning callback or retained handle.
 /// Only explicit retain calls allocate a handle; lookup/info do not issue quota.
@@ -532,31 +543,47 @@ fn empty_source_info() -> NxrtSourceInfo {
         funded_bytes: 0,
         funding_tier: 0,
         funding_index: 0,
+        import_backing_bytes: 0,
     }
 }
-unsafe fn prepare_source_output(out: *mut NxrtSourceInfo) -> Result<(), String> {
+unsafe fn prepare_source_output(out: *mut NxrtSourceInfo) -> Result<usize, String> {
     if out.is_null() {
         return Err(
             "source info output is null; initialize NxrtSourceInfo and supply writable storage"
                 .into(),
         );
     }
-    if unsafe { out.cast::<u32>().read() } < size_of::<NxrtSourceInfo>() as u32 {
+    // SAFETY: the caller supplies the size at the start of the output buffer.
+    let capacity = unsafe { out.cast::<u32>().read() } as usize;
+    let minimum = std::mem::offset_of!(NxrtSourceInfo, import_backing_bytes);
+    if capacity < minimum {
         return Err(
             "source info struct_size is too small; initialize it to sizeof(NxrtSourceInfo)".into(),
         );
     }
-    unsafe {
-        *out = empty_source_info();
-    }
-    Ok(())
+    let size = if capacity < size_of::<NxrtSourceInfo>() {
+        minimum
+    } else {
+        size_of::<NxrtSourceInfo>()
+    };
+    // SAFETY: size names a complete version of the caller's writable storage.
+    unsafe { write_source_info(out, size, empty_source_info()) };
+    Ok(size)
 }
+
+unsafe fn write_source_info(out: *mut NxrtSourceInfo, size: usize, mut info: NxrtSourceInfo) {
+    info.struct_size = size as u32;
+    // SAFETY: the caller validated the complete output prefix.
+    unsafe { ptr::copy_nonoverlapping(ptr::from_ref(&info).cast(), out.cast::<u8>(), size) };
+}
+
 fn source_info_values(
     identity: usize,
     backing: &[u8],
     offset: usize,
     len: usize,
     funded: u64,
+    import_backing_len: usize,
     source: onnx_runtime_memory_api::DeviceKey,
 ) -> NxrtSourceInfo {
     NxrtSourceInfo {
@@ -570,6 +597,7 @@ fn source_info_values(
         funded_bytes: funded,
         funding_tier: source.tier.index() as u32,
         funding_index: source.index,
+        import_backing_bytes: import_backing_len as u64,
     }
 }
 unsafe extern "C" fn context_input_source_info(
@@ -578,9 +606,7 @@ unsafe extern "C" fn context_input_source_info(
     out: *mut NxrtSourceInfo,
 ) -> ort::OrtStatusPtr {
     boundary("context_input_source_info", || {
-        unsafe {
-            prepare_source_output(out)?;
-        }
+        let size = unsafe { prepare_source_output(out)? };
         if context.is_null() {
             return Err("context is null; query a source during its live Compute".into());
         }
@@ -592,13 +618,18 @@ unsafe extern "C" fn context_input_source_info(
                 .map_err(|error| error.to_string())?
         {
             unsafe {
-                *out = source_info_values(
-                    source.identity(),
-                    source.backing_bytes(),
-                    source.offset(),
-                    source.len(),
-                    source.funded_bytes(),
-                    source.funding_device(),
+                write_source_info(
+                    out,
+                    size,
+                    source_info_values(
+                        source.identity(),
+                        source.backing_bytes(),
+                        source.offset(),
+                        source.len(),
+                        source.funded_bytes(),
+                        source.import_backing_len(),
+                        source.funding_device(),
+                    ),
                 );
             }
         }
@@ -646,21 +677,24 @@ unsafe extern "C" fn owned_source_info(
     out: *mut NxrtSourceInfo,
 ) -> ort::OrtStatusPtr {
     boundary("owned_source_info", || {
-        unsafe {
-            prepare_source_output(out)?;
-        }
+        let size = unsafe { prepare_source_output(out)? };
         if value.is_null() {
             return Err("owned source is null; supply an unreleased source owner".into());
         }
         let source = &unsafe { &*value.cast::<OwnedSource>() }.source;
         unsafe {
-            *out = source_info_values(
-                source.identity(),
-                source.backing_bytes(),
-                source.offset(),
-                source.bytes().len(),
-                source.funded_bytes(),
-                source.funding_device(),
+            write_source_info(
+                out,
+                size,
+                source_info_values(
+                    source.identity(),
+                    source.backing_bytes(),
+                    source.offset(),
+                    source.bytes().len(),
+                    source.funded_bytes(),
+                    source.import_backing_len(),
+                    source.funding_device(),
+                ),
             );
         }
         Ok(())
@@ -959,6 +993,12 @@ mod tests {
         unsafe {
             let reader = ComputeInputSources::discover(&*super::super::host::ort_api(), raw)
                 .expect("native host advertises the source API");
+            let mut prefix = empty_source_info();
+            prefix.struct_size = std::mem::offset_of!(NxrtSourceInfo, import_backing_bytes) as u32;
+            prefix.import_backing_bytes = u64::MAX;
+            check((API.context_input_source_info)(raw, 0, &mut prefix));
+            assert_eq!(prefix.backing_bytes, 8);
+            assert_eq!(prefix.import_backing_bytes, u64::MAX);
             let original = reader.attach(0, inputs[0]).unwrap();
             assert_eq!(original.mapped_source().unwrap().as_ptr(), base);
             assert_eq!(original.mapped_source().unwrap().len(), 8);
@@ -993,6 +1033,12 @@ mod tests {
                 assert_eq!(info.identity, id as u64);
                 assert_eq!(info.base, base.cast());
                 assert_eq!(info.backing_bytes, 8);
+                assert_eq!(info.import_backing_bytes, retained_rust.import_backing_len() as u64);
+                if cfg!(target_os = "macos") {
+                    assert!(info.import_backing_bytes > info.backing_bytes);
+                } else {
+                    assert_eq!(info.import_backing_bytes, info.backing_bytes);
+                }
                 assert_eq!(info.view_offset, 3);
                 assert_eq!(info.view_bytes, 3);
                 assert_eq!(info.funded_bytes, 8);
