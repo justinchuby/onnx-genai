@@ -467,8 +467,33 @@ where
     Ok(())
 }
 
+/// Returns `true` only when the calling thread is currently inside an explicit
+/// Rayon worker context (such as a unit test's `rayon::ThreadPool::install`),
+/// and NOT inside a [`crate::task_runtime`] worker.
+///
+/// Production `InferenceSession` and ORT plugin calls execute outside Rayon, so
+/// routing them through [`crate::task_runtime`] keeps one persistent adaptive-spin
+/// worker team across all operators instead of waking a competing Rayon pool.
+#[inline]
+pub(crate) fn in_explicit_rayon_pool() -> bool {
+    rayon::current_thread_index().is_some() && !crate::task_runtime::in_task()
+}
+
+/// Effective worker width for projection planning without prematurely spawning
+/// [`crate::task_runtime`]'s native worker pool during kernel construction.
+#[inline]
+pub(crate) fn active_projection_pool_width() -> usize {
+    if in_explicit_rayon_pool() {
+        rayon::current_num_threads().max(1)
+    } else if crate::task_runtime::in_task() {
+        1
+    } else {
+        crate::task_runtime::planning_width().max(1)
+    }
+}
+
 /// A fixed logical concurrency bound. Tasks carry their exclusive scratch slice;
-/// the Rayon worker that happens to execute a task is irrelevant to ownership.
+/// the worker thread that happens to execute a task is irrelevant to ownership.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DecodedProjectionPlan {
     shards: std::num::NonZeroUsize,
@@ -482,7 +507,7 @@ impl DecodedProjectionPlan {
 
     pub(super) fn for_current_pool(tile: std::num::NonZeroUsize) -> Self {
         Self::new(
-            std::num::NonZeroUsize::new(rayon::current_num_threads().max(1)).unwrap(),
+            std::num::NonZeroUsize::new(active_projection_pool_width()).unwrap(),
             tile,
         )
     }
@@ -632,31 +657,85 @@ impl DecodedProjectionPlan {
         } else {
             &mut *output
         };
-        if tile_elements == 0 {
-            // K=0 needs no decoded storage, but still writes output and bias.
-            columns
-                .par_chunks_mut(per_shard * rows)
-                .enumerate()
-                .try_for_each(|(shard, values)| {
-                    project_shard::<FEATURE_TILE, _>(
-                        input,
-                        rows,
-                        k,
-                        bias,
-                        shard * per_shard,
-                        values,
-                        &mut [],
-                        &make_decoder,
-                        &project,
-                    )
-                })?;
+        if in_explicit_rayon_pool() {
+            if tile_elements == 0 {
+                // K=0 needs no decoded storage, but still writes output and bias.
+                columns
+                    .par_chunks_mut(per_shard * rows)
+                    .enumerate()
+                    .try_for_each(|(shard, values)| {
+                        project_shard::<FEATURE_TILE, _>(
+                            input,
+                            rows,
+                            k,
+                            bias,
+                            shard * per_shard,
+                            values,
+                            &mut [],
+                            &make_decoder,
+                            &project,
+                        )
+                    })?;
+            } else {
+                columns
+                    .par_chunks_mut(per_shard * rows)
+                    .zip(decoded.par_chunks_mut(tile_elements))
+                    .enumerate()
+                    .try_for_each(|(shard, (values, weights))| {
+                        project_shard::<FEATURE_TILE, _>(
+                            input,
+                            rows,
+                            k,
+                            bias,
+                            shard * per_shard,
+                            values,
+                            weights,
+                            &make_decoder,
+                            &project,
+                        )
+                    })?;
+            }
         } else {
-            columns
-                .par_chunks_mut(per_shard * rows)
-                .zip(decoded.par_chunks_mut(tile_elements))
-                .enumerate()
-                .try_for_each(|(shard, (values, weights))| {
-                    project_shard::<FEATURE_TILE, _>(
+            #[derive(Clone, Copy)]
+            struct SendF32Ptr(*mut f32);
+            impl SendF32Ptr {
+                #[inline]
+                fn ptr(self) -> *mut f32 {
+                    self.0
+                }
+            }
+            // SAFETY: Each `shard` index in `0..shards` accesses disjoint slices of
+            // `columns` (`per_shard * rows` stride) and `decoded` (`tile_elements` stride),
+            // and `for_each_range` blocks synchronously before returning.
+            unsafe impl Send for SendF32Ptr {}
+            unsafe impl Sync for SendF32Ptr {}
+
+            let col_len = columns.len();
+            let col_ptr = SendF32Ptr(columns.as_mut_ptr());
+            let dec_ptr = SendF32Ptr(decoded.as_mut_ptr());
+            let shard_elems = per_shard * rows;
+            let err_slot = std::sync::Mutex::new(None::<EpError>);
+
+            crate::task_runtime::for_each_range(shards, 1, |start, end| {
+                for shard in start..end {
+                    let col_off = shard * shard_elems;
+                    let this_col_len = shard_elems.min(col_len.saturating_sub(col_off));
+                    // SAFETY: `shard` is visited by at most one task and slices are disjoint.
+                    let values = unsafe {
+                        std::slice::from_raw_parts_mut(col_ptr.ptr().add(col_off), this_col_len)
+                    };
+                    let weights: &mut [f32] = if tile_elements == 0 {
+                        &mut []
+                    } else {
+                        // SAFETY: `decoded.len() == shards * tile_elements`.
+                        unsafe {
+                            std::slice::from_raw_parts_mut(
+                                dec_ptr.ptr().add(shard * tile_elements),
+                                tile_elements,
+                            )
+                        }
+                    };
+                    if let Err(e) = project_shard::<FEATURE_TILE, _>(
                         input,
                         rows,
                         k,
@@ -666,8 +745,18 @@ impl DecodedProjectionPlan {
                         weights,
                         &make_decoder,
                         &project,
-                    )
-                })?;
+                    ) {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
         }
         if transpose {
             for (row, target) in output.chunks_exact_mut(n).enumerate() {

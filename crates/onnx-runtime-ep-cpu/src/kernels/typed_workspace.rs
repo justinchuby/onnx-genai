@@ -43,6 +43,17 @@ impl<T: Copy + Default, const N: usize> TypedWorkspace<T, N> {
         }
     }
 
+    /// Validate capacity and alignment of all declared workspace regions without
+    /// zero-filling unused staging regions (used when output direct-write applies).
+    pub(super) fn bind_regions(
+        &self,
+        workspace: Option<WorkspaceView>,
+    ) -> Result<[WorkspaceView; N]> {
+        self.layout
+            .bind(workspace)
+            .map_err(|error| EpError::KernelFailed(format!("{}: {error}", self.op)))
+    }
+
     /// # Safety
     /// The caller proves that nonempty backing is live, Host-accessible and
     /// exclusively writable through the closure, disjoint from all other live

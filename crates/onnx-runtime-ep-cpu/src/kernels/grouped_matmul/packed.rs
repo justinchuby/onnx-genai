@@ -172,6 +172,79 @@ impl Packed {
             .windows(2)
             .any(|pair| routes[pair[0]] == routes[pair[1]])
         {
+            let total_slots = order.len();
+            let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
+            if total_slots > 1
+                && l.n > 0
+                && pool_width > 1
+                && total_slots.saturating_mul(l.n).saturating_mul(l.k) >= 64 * 1024
+            {
+                // Flatten `(slot, 64-col chunk)` across all distinct experts (e.g. LFM3
+                // Depthformer's 12 codebooks) into one single parallel fan-out rather
+                // than paying `total_slots` separate fork-join barriers.
+                let num_tokens = total_slots / l.selections;
+                let mut stack_rows: [&[f32]; 32] = [&[]; 32];
+                let mut heap_rows: Vec<&[f32]> = Vec::new();
+                let token_rows: &[&[f32]] = if num_tokens <= stack_rows.len() {
+                    for (t, slot) in stack_rows[..num_tokens].iter_mut().enumerate() {
+                        *slot = rows.get(t)?;
+                    }
+                    &stack_rows[..num_tokens]
+                } else {
+                    heap_rows.reserve_exact(num_tokens);
+                    for t in 0..num_tokens {
+                        heap_rows.push(rows.get(t)?);
+                    }
+                    &heap_rows
+                };
+                let chunks_per_slot = l.n.div_ceil(64);
+                let total_chunks = total_slots * chunks_per_slot;
+
+                #[derive(Clone, Copy)]
+                struct SendOutPtr(*mut f32);
+                impl SendOutPtr {
+                    #[inline]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                // SAFETY: Every `flat_chunk` in `0..total_chunks` maps to a unique
+                // `(slot, chunk_idx)` pair owning disjoint slice
+                // `output[slot * l.n + col_start .. slot * l.n + col_end]`.
+                unsafe impl Send for SendOutPtr {}
+                unsafe impl Sync for SendOutPtr {}
+
+                let out_ptr = SendOutPtr(output.as_mut_ptr());
+                let run_chunk = |flat_chunk: usize| {
+                    let slot = flat_chunk / chunks_per_slot;
+                    let chunk_idx = flat_chunk % chunks_per_slot;
+                    let col_start = chunk_idx * 64;
+                    let col_len = (l.n - col_start).min(64);
+                    let expert = routes[slot];
+                    let activation = token_rows[slot / l.selections];
+                    // SAFETY: Disjoint `[slot * l.n + col_start .. + col_len]` within `output`.
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_ptr.ptr().add(slot * l.n + col_start),
+                            col_len,
+                        )
+                    };
+                    bank.project_serial(expert * l.n + col_start, activation, out_slice);
+                };
+
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    use rayon::prelude::*;
+                    (0..total_chunks).into_par_iter().for_each(run_chunk);
+                } else {
+                    crate::task_runtime::for_each_range(total_chunks, 1, |start, end| {
+                        for flat_chunk in start..end {
+                            run_chunk(flat_chunk);
+                        }
+                    });
+                }
+                return Ok(());
+            }
+
             for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
                 let activation = rows.get(token)?;
                 for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {

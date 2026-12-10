@@ -208,8 +208,9 @@ pub(crate) fn with_shard_observer<R>(obs: &ShardObserver, f: impl FnOnce() -> R)
 /// concurrently active logical shards, while allowing each active shard to
 /// dynamically claim multiple tiles via `AtomicUsize::fetch_add`.
 ///
-/// Preserves `DecodedProjectionPlan`'s admission/concurrency contract even when
-/// the enclosing Rayon pool has more threads than `shard_limit`.
+/// Routes production inference onto [`crate::task_runtime`]'s persistent
+/// adaptive-spin worker pool (avoiding Rayon park/wake latency and dual-pool
+/// core contention), while honoring caller-installed `rayon::ThreadPool`s in tests.
 pub(crate) fn run_bounded_tiles<F>(shard_limit: usize, num_tiles: usize, f: F)
 where
     F: Fn(usize) + Sync,
@@ -217,11 +218,22 @@ where
     if num_tiles == 0 {
         return;
     }
-    let active_shards = rayon::current_num_threads()
-        .min(shard_limit.max(1))
-        .min(num_tiles);
+    let use_rayon = crate::kernels::decoded_projection::in_explicit_rayon_pool();
+    let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
+    let active_shards = pool_width.min(shard_limit.max(1)).min(num_tiles);
     if active_shards <= 1 {
+        #[cfg(test)]
+        let _guard = TEST_SHARD_OBSERVER.with(|cell| {
+            cell.get().map(|ptr| {
+                // SAFETY: `with_shard_observer` keeps `ShardObserver` live across `run_bounded_tiles`.
+                unsafe { (*ptr).enter_shard() }
+            })
+        });
         for tile_idx in 0..num_tiles {
+            #[cfg(test)]
+            if let Some(ref g) = _guard {
+                g.record_tile();
+            }
             f(tile_idx);
         }
         return;
@@ -229,12 +241,11 @@ where
     let next_tile = std::sync::atomic::AtomicUsize::new(0);
     #[cfg(test)]
     let observer_addr = TEST_SHARD_OBSERVER.with(|cell| cell.get().map(|p| p as usize));
-    use rayon::prelude::*;
-    (0..active_shards).into_par_iter().for_each(|_shard| {
+    let drain_tiles = || {
         #[cfg(test)]
         let _guard = observer_addr.map(|addr| {
             // SAFETY: `with_shard_observer` keeps `ShardObserver` alive across the
-            // synchronous `into_par_iter().for_each(...)` scope.
+            // synchronous parallel dispatch scope.
             unsafe { (*(addr as *const ShardObserver)).enter_shard() }
         });
         loop {
@@ -248,7 +259,21 @@ where
             }
             f(tile_idx);
         }
-    });
+    };
+    if use_rayon {
+        use rayon::prelude::*;
+        (0..active_shards).into_par_iter().for_each(|_| drain_tiles());
+    } else {
+        // `for_each_range(active_shards, 1, ...)` publishes at most `active_shards <= shard_limit`
+        // tasks (`by_grain = active_shards`), and every published task receives a non-empty
+        // subrange `start < end`. If native pool slots are busy or width == 1, `for_each_range`
+        // runs `(0, active_shards)` inline and `drain_tiles` completes all `0..num_tiles`.
+        crate::task_runtime::for_each_range(active_shards, 1, |start, end| {
+            if start < end {
+                drain_tiles();
+            }
+        });
+    }
 }
 
 /// Choose a 16-column-aligned (64-byte cache-line) work-stealing column chunk size
@@ -420,17 +445,12 @@ mod avx2 {
 
     #[inline]
     fn choose_col_chunk(out_features: usize, rows: usize, in_features: usize, shard_limit: usize) -> Option<usize> {
-        let pool_threads = rayon::current_num_threads().min(shard_limit);
+        let pool_threads = crate::kernels::decoded_projection::active_projection_pool_width().min(shard_limit);
         if pool_threads <= 1 || out_features <= COL_ALIGN {
             return None;
         }
         let work = rows.saturating_mul(in_features).saturating_mul(out_features);
         if work < PAR_MIN_WORK {
-            return None;
-        }
-        // If already inside a Rayon worker task, avoid oversubscribing tiny inner shapes
-        // unless this is a substantial projection.
-        if rayon::current_thread_index().is_some() && work < PAR_MIN_WORK * 8 {
             return None;
         }
         let target_tasks = if out_features >= 32_768 {
@@ -2290,16 +2310,20 @@ mod tests {
         let format = BlockFormat::Onnx(Format::Q4K);
         let k = 512usize;
         let n = 512usize;
-        let packed = make_packed_bytes(format, k, n, 0x9E37_79B9_7F4A_7C15);
+        let stride = k.div_ceil(format.qk()) * format.block_bytes();
+        let packed = pseudo_bytes(0x9E37_79B9_7F4A_7C15, n * stride, format);
 
         for &(rows, cap) in &[(1usize, 2usize), (2usize, 2usize), (5usize, 3usize)] {
-            let input = make_f32(rows * k, 0xA24B_AED4_963E_E407 ^ (rows as u64));
-            let bias = make_f32(n, 0x9FB2_1C65_1E98_DF25);
-            let plan = DecodedProjectionPlan::for_concurrency(NonZeroUsize::new(cap).unwrap());
+            let input = pseudo_f32(0xA24B_AED4_963E_E407 ^ (rows as u64), rows * k);
+            let bias = pseudo_f32(0x9FB2_1C65_1E98_DF25, n);
+            let plan = DecodedProjectionPlan::new(
+                NonZeroUsize::new(cap).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
+            );
             let [cols, dec] = plan.workspace_elements(rows, k, n).expect("workspace");
             let mut ref_backing = vec![0.0f32; cols + dec];
             let mut fused_backing = vec![0.0f32; cols + dec];
-            let ref_scratch = ProjectionScratch::test_binding(&mut ref_backing);
+            let mut ref_scratch = ProjectionScratch::test_binding(&mut ref_backing);
             let fused_scratch = ProjectionScratch::test_binding(&mut fused_backing);
 
             let mut expected = vec![0.0f32; rows * n];
@@ -2316,7 +2340,7 @@ mod tests {
                     n,
                     Some(&bias),
                     plan,
-                    &ref_scratch,
+                    &mut ref_scratch,
                     &mut expected,
                 )
                 .expect("reference projection");
@@ -2360,6 +2384,42 @@ mod tests {
                     "rows={rows} idx={idx}: bit mismatch under bounded shard_limit={cap}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn task_runtime_dispatch_respects_shard_limit_outside_rayon_pool() {
+        // Verify production non-Rayon path uses `crate::task_runtime` while enforcing
+        // `peak_active <= shard_limit` and executing every tile exactly once.
+        assert!(
+            rayon::current_thread_index().is_none(),
+            "test must run outside an explicit Rayon pool"
+        );
+        let num_tiles = 16usize;
+        let cap = 2usize;
+        let observer = ShardObserver::new(15);
+        let visited = std::sync::atomic::AtomicU32::new(0);
+        let saw_task_runtime = std::sync::atomic::AtomicBool::new(false);
+        with_shard_observer(&observer, || {
+            run_bounded_tiles(cap, num_tiles, |tile_idx| {
+                if crate::task_runtime::in_task() {
+                    saw_task_runtime.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                visited.fetch_or(1u32 << tile_idx, std::sync::atomic::Ordering::Relaxed);
+            });
+        });
+        assert_eq!(visited.load(std::sync::atomic::Ordering::Relaxed), 0xFFFF);
+        assert_eq!(observer.tiles_claimed(), num_tiles);
+        assert!(
+            observer.peak_active() <= cap,
+            "peak active shards ({}) exceeded cap={cap}",
+            observer.peak_active()
+        );
+        if crate::task_runtime::width() >= 2 {
+            assert!(
+                saw_task_runtime.load(std::sync::atomic::Ordering::Relaxed),
+                "expected multi-thread task_runtime execution outside Rayon"
+            );
         }
     }
 }

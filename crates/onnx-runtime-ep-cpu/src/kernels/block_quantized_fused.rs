@@ -322,7 +322,7 @@ unsafe fn init_workspace_f32<'s>(view: WorkspaceView, len: usize) -> &'s mut [f3
 }
 
 fn current_shard_limit() -> usize {
-    DecodedProjectionPlan::for_current_pool().shard_limit()
+    DecodedProjectionPlan::for_current_pool(std::num::NonZeroUsize::new(1).unwrap()).shard_limit()
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

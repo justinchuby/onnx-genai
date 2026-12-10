@@ -25,7 +25,10 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
 use super::typed_workspace::TypedWorkspace;
-use crate::dtype::{to_dense_f32_widen, validate_f32_widen_input, write_dense_f32_narrow};
+use crate::dtype::{
+    output_direct_write_eligible, slice_byte_range, to_dense_f32_widen, validate_f32_widen_input,
+    write_dense_f32_narrow,
+};
 
 #[derive(Clone, Copy)]
 enum RmsKind {
@@ -323,16 +326,38 @@ impl RmsNormKernel {
                 .saturating_mul(4)
                 .saturating_add((geometry.groups as u64).saturating_mul(4))
         });
+        // Validate workspace geometry up front before reading inputs or touching outputs.
+        let _bound = geometry.workspace.bind_regions(workspace)?;
+        if geometry.count == 0 {
+            return Ok(());
+        }
+
+        let x = to_dense_f32_widen(op, &inputs[0])?;
+        let scale = to_dense_f32_widen(op, &inputs[1])?;
+        let read_ranges = [slice_byte_range(&x), slice_byte_range(&scale)];
+        if !geometry.stats
+            && output_direct_write_eligible(&outputs[0], geometry.count, &read_ranges)
+        {
+            // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a contiguous,
+            // aligned, host-accessible Float32 buffer of `geometry.count` elements disjoint
+            // from both `x` and `scale`. Writing directly skips staging zero-fill and copy-out.
+            let y_out = unsafe {
+                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), geometry.count)
+            };
+            rms_norm_into(
+                &geometry,
+                self.epsilon,
+                [&x, &scale],
+                [inputs[0].shape, inputs[1].shape],
+                [y_out, &mut []],
+            );
+            return Ok(());
+        }
+
         // SAFETY: CPU execution owns exclusive live Host scratch through this
         // synchronous borrow. The descriptor validates and initializes all regions.
         unsafe {
             geometry.workspace.with_buffers(workspace, |[y, stats]| {
-                if geometry.count == 0 {
-                    return Ok(());
-                }
-
-                let x = to_dense_f32_widen(op, &inputs[0])?;
-                let scale = to_dense_f32_widen(op, &inputs[1])?;
                 rms_norm_into(
                     &geometry,
                     self.epsilon,
@@ -572,21 +597,38 @@ fn rms_norm_into(
     // A contiguous suffix containing all normalized axes can vary by group
     // without requiring per-element multidimensional broadcast indexing.
     if scale_shape.len() >= x_shape.len() - axis && x_shape.ends_with(scale_shape) {
-        for g in 0..groups {
-            let base = g * norm_size;
-            let slice = &x[base..base + norm_size];
-            let mean_sq = crate::kernels::simd_sumsq::sum_of_squares(slice) / norm_size as f32;
-            let inv_rms = 1.0 / (mean_sq + epsilon).sqrt();
-            if let Some(stat) = stats.next() {
-                *stat = inv_rms;
+        if stats.len() == 0 && groups > 1 && geometry.count >= 16 * 1024 {
+            let min_groups = (16 * 1024usize).div_ceil(norm_size.max(1)).max(1);
+            crate::task_runtime::chunks_mut(y, norm_size, min_groups, |g, y_group| {
+                let base = g * norm_size;
+                let slice = &x[base..base + norm_size];
+                let mean_sq = crate::kernels::simd_sumsq::sum_of_squares(slice) / norm_size as f32;
+                let inv_rms = 1.0 / (mean_sq + epsilon).sqrt();
+                let scale_base = base % scale.len();
+                crate::kernels::simd_normalize::normalize_and_scale(
+                    slice,
+                    y_group,
+                    inv_rms,
+                    &scale[scale_base..scale_base + norm_size],
+                );
+            });
+        } else {
+            for g in 0..groups {
+                let base = g * norm_size;
+                let slice = &x[base..base + norm_size];
+                let mean_sq = crate::kernels::simd_sumsq::sum_of_squares(slice) / norm_size as f32;
+                let inv_rms = 1.0 / (mean_sq + epsilon).sqrt();
+                if let Some(stat) = stats.next() {
+                    *stat = inv_rms;
+                }
+                let scale_base = base % scale.len();
+                crate::kernels::simd_normalize::normalize_and_scale(
+                    slice,
+                    &mut y[base..base + norm_size],
+                    inv_rms,
+                    &scale[scale_base..scale_base + norm_size],
+                );
             }
-            let scale_base = base % scale.len();
-            crate::kernels::simd_normalize::normalize_and_scale(
-                slice,
-                &mut y[base..base + norm_size],
-                inv_rms,
-                &scale[scale_base..scale_base + norm_size],
-            );
         }
     } else {
         let rank = x_shape.len();
@@ -1587,6 +1629,82 @@ mod tests {
             }
             assert_eq!(got_stats[g * 2], half::f16::from_f32(inverse).to_bits());
             assert_eq!(got_stats[g * 2 + 1], half::f16::from_f32(-456.).to_bits());
+        }
+    }
+
+    #[test]
+    fn rms_direct_write_and_parallel_prefill_preserve_bit_identity_and_untouched_workspace() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        let groups = 32usize;
+        let norm_size = 2048usize;
+        let count = groups * norm_size;
+        let x_values: Vec<f32> = (0..count)
+            .map(|i| ((i as f32 * 0.0137).sin() * 2.5) + ((i % 17) as f32 * 0.03))
+            .collect();
+        let scale_values: Vec<f32> = (0..norm_size)
+            .map(|j| 0.5 + ((j as f32 * 0.019).cos() * 0.75))
+            .collect();
+        let x = Owned::f32(&[groups, norm_size], &x_values);
+        let scale = Owned::f32(&[norm_size], &scale_values);
+        let mut y = Owned::f32(&[groups, norm_size], &vec![-999.0; count]);
+
+        let kernel = RmsNormKernel {
+            kind: RmsKind::Standard,
+            axis: -1,
+            epsilon: 1e-5,
+        };
+
+        // Missing workspace still fails closed before touching output.
+        assert!(
+            kernel
+                .execute_in_context(
+                    &[x.view(), scale.view()],
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
+                .is_err()
+        );
+        assert_eq!(y.to_f32()[0], -999.0);
+
+        // Valid workspace is bound for admission, while direct-write leaves staging untouched.
+        let mut sentinel_ws = vec![0x5a5a_5a5au32; count];
+        let ws = WorkspaceView::new(
+            DevicePtrMut(sentinel_ws.as_mut_ptr().cast()),
+            count * std::mem::size_of::<f32>(),
+        );
+        kernel
+            .execute_in_context(
+                &[x.view(), scale.view()],
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+            )
+            .unwrap();
+        assert!(
+            sentinel_ws.iter().all(|&word| word == 0x5a5a_5a5a),
+            "direct-write f32 output must not zero-fill or stage through workspace"
+        );
+
+        let actual = y.to_f32();
+        let mut expected = vec![0.0f32; count];
+        for g in 0..groups {
+            let base = g * norm_size;
+            let row = &x_values[base..base + norm_size];
+            let inv_rms =
+                1.0 / (crate::kernels::simd_sumsq::sum_of_squares(row) / norm_size as f32 + 1e-5)
+                    .sqrt();
+            crate::kernels::simd_normalize::normalize_and_scale(
+                row,
+                &mut expected[base..base + norm_size],
+                inv_rms,
+                &scale_values,
+            );
+        }
+        for (idx, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "0-ULP mismatch at element {idx}: got {got}, want {want}"
+            );
         }
     }
 }
