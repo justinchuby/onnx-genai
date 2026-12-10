@@ -332,10 +332,14 @@ size_t FlatPortBytes(const ml_drift::TensorDescriptor &descriptor) {
 
 // Borrow only when the logical port and physical Metal buffer are byte-identical.
 auto FlatSharedBuffer(ml_drift::metal::MetalSpatialTensor &tensor,
-                     const TensorPort &port, size_t bytes)
+                     const TensorPort &port, size_t bytes,
+                     bool allow_dense_shape = false)
     -> std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter> {
   const auto descriptor = tensor.GetDescriptor();
-  if (FlatPortBytes(descriptor) != bytes ||
+  const auto shape = descriptor.GetBHWDCShape();
+  const bool flat = shape.b == 1 && shape.h == 1 && shape.w == 1 &&
+                    shape.d == 1 && shape.c > 0 && shape.c % 4 == 0;
+  if ((!flat && (!allow_dense_shape || FlatPortBytes(descriptor) != bytes)) ||
       descriptor.GetDataType() != port.dtype ||
       descriptor.GetBHWCShape() != port.shape ||
       tensor.GetMemorySizeInBytes() != bytes) {
@@ -1495,7 +1499,7 @@ private:
                         ml_drift::metal::MetalSpatialTensor &idle,
                         const TensorPort &port, size_t bytes)
       -> ml_drift::metal::GPUResourcesWithValue::BufferParameter {
-    if (auto target = FlatSharedBuffer(idle, port, bytes)) return *target;
+    if (auto target = FlatSharedBuffer(idle, port, bytes, /*allow_dense_shape=*/true)) return *target;
     id<MTLBuffer> buffer = [device_->device newBufferWithLength:bytes
                                                 options:MTLResourceStorageModeShared];
     if (!buffer || !buffer.contents)
@@ -1505,7 +1509,7 @@ private:
           ml_drift::metal::CreateTensorSharedBuffer(buffer, descriptor, &idle));
     bindings_valid_ = false;
     Check("Bind owned ML Drift Metal port", inference_.SetTensor(input_id, &idle));
-    auto target = FlatSharedBuffer(idle, port, bytes);
+    auto target = FlatSharedBuffer(idle, port, bytes, /*allow_dense_shape=*/true);
     if (!target)
       throw std::runtime_error("Owned ML Drift Metal port disagrees with its flat buffer port");
     bindings_valid_ = true;
