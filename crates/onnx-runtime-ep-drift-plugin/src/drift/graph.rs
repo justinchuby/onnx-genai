@@ -4325,7 +4325,11 @@ impl Kernel for GraphKernel {
             .zip(&executable.outputs)
             .enumerate()
         {
-            if !direct.get(slot).copied().unwrap_or(false) && staging.is_none() {
+            if direct.get(slot).copied().unwrap_or(false) {
+                // The caller's shared scratch is the output allocation. A
+                // previous staged call may have left a full state buffer here.
+                *staging = None;
+            } else if staging.is_none() {
                 *staging = Some(device.allocate(port.bytes, true)?);
                 output_allocations += 1;
             }
