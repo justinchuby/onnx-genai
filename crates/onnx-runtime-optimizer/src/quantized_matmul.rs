@@ -23,12 +23,27 @@ pub struct AffineMatMulFusion {
 }
 
 /// A provider's explicit packed activation arithmetic selection.
-#[derive(Clone, Copy, Debug)]
+///
+/// `arithmetics` is an ordered preference list. Each lowered projection gets
+/// the first listed arithmetic the provider implements for its weight format
+/// (for example `[q8_k, q8_0]` selects q8_k for Q4_K/Q6_K weights and q8_0
+/// for Q8_0 weights). Formats no listed arithmetic implements keep float32.
+/// The selection is stamped on each node as its explicit arithmetic and ABI.
+#[derive(Clone, Debug)]
 pub struct PackedArithmeticPolicy {
-    pub arithmetic: ActivationArithmetic,
-    /// Whether the claiming provider implements `arithmetic` for a GGUF
-    /// format string; unsupported formats keep float32 arithmetic.
+    pub arithmetics: Vec<ActivationArithmetic>,
+    /// Whether the claiming provider implements an arithmetic for a GGUF
+    /// format string.
     pub implements: fn(ActivationArithmetic, &str) -> bool,
+}
+
+impl PackedArithmeticPolicy {
+    /// The non-float32 arithmetic this policy selects for `format`, if any.
+    pub fn select(&self, format: &str) -> Option<ActivationArithmetic> {
+        self.arithmetics.iter().copied().find(|&arithmetic| {
+            arithmetic != ActivationArithmetic::Float32 && (self.implements)(arithmetic, format)
+        })
+    }
 }
 
 impl OptimizationPass for AffineMatMulFusion {
@@ -55,7 +70,14 @@ impl OptimizationPass for AffineMatMulFusion {
                     PackedMatMul::recognize(graph, graph.node(id), &captured, self.gguf_layout)
                     && self.accepts(packed.k, packed.n, packed.single_row)
                 {
-                    lower_gguf(graph, id, packed, ctx, &captured, self.packed_arithmetic);
+                    lower_gguf(
+                        graph,
+                        id,
+                        packed,
+                        ctx,
+                        &captured,
+                        self.packed_arithmetic.as_ref(),
+                    );
                 }
                 continue;
             };
@@ -128,7 +150,7 @@ fn lower_gguf(
     p: PackedMatMul,
     ctx: &PassContext,
     captured: &std::collections::HashSet<ValueId>,
-    arithmetic: Option<PackedArithmeticPolicy>,
+    arithmetic: Option<&PackedArithmeticPolicy>,
 ) {
     let Some(source) = graph.initializers.get(&p.weight) else {
         return;
@@ -174,17 +196,14 @@ fn lower_gguf(
     fused
         .attributes
         .insert("N".into(), Attribute::Int(p.n as i64));
-    if let Some(policy) = arithmetic.filter(|policy| {
-        policy.arithmetic != ActivationArithmetic::Float32
-            && (policy.implements)(policy.arithmetic, &p.format)
-    }) {
+    if let Some(selected) = arithmetic.and_then(|policy| policy.select(&p.format)) {
         fused.attributes.insert(
             onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
-            Attribute::String(policy.arithmetic.name().as_bytes().to_vec()),
+            Attribute::String(selected.name().as_bytes().to_vec()),
         );
         fused.attributes.insert(
             "block_layout_version".into(),
-            Attribute::Int(policy.arithmetic.layout_version()),
+            Attribute::Int(selected.layout_version()),
         );
     }
     fused
@@ -424,7 +443,7 @@ mod ownership_tests {
             lower(
                 &mut graph,
                 Some(PackedArithmeticPolicy {
-                    arithmetic: ActivationArithmetic::Q8K,
+                    arithmetics: vec![ActivationArithmetic::Q8K],
                     implements: if implemented {
                         |arithmetic, format| {
                             arithmetic == ActivationArithmetic::Q8K && format == "gguf:q8_0"
@@ -450,6 +469,36 @@ mod ownership_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn composite_policy_selects_first_arithmetic_implementing_each_format() {
+        // Q8_0 weights: q8_k is listed first but does not implement Q8_0,
+        // so the node gets its own declared q8_0 arithmetic and ABI tag.
+        let implements = |arithmetic, format: &str| match arithmetic {
+            ActivationArithmetic::Q8K => format == "gguf:q4_k",
+            ActivationArithmetic::Q8_0 => format == "gguf:q8_0",
+            ActivationArithmetic::Float32 => true,
+        };
+        let policy = PackedArithmeticPolicy {
+            arithmetics: vec![ActivationArithmetic::Q8K, ActivationArithmetic::Q8_0],
+            implements,
+        };
+        assert_eq!(policy.select("gguf:q4_k"), Some(ActivationArithmetic::Q8K));
+        assert_eq!(policy.select("gguf:q8_0"), Some(ActivationArithmetic::Q8_0));
+        assert_eq!(policy.select("gguf:q5_k"), None);
+        let (mut graph, node, _, _) = q8_0_packed_matmul();
+        lower(&mut graph, Some(policy));
+        let node = graph.node(node);
+        assert_eq!(
+            ActivationArithmetic::from_node(node).unwrap(),
+            ActivationArithmetic::Q8_0
+        );
+        assert_eq!(
+            node.attr("block_layout_version")
+                .and_then(Attribute::as_int),
+            Some(2)
+        );
     }
 
     #[test]

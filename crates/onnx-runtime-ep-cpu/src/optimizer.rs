@@ -54,9 +54,12 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 /// Explicit opt-in packed activation arithmetic for lowered GGUF projections.
-/// Unset or float32 keeps the default float32 arithmetic. q8_k lowers
-/// Q4_K/Q6_K projections to ggml Q8_K integer activation dots and can change
-/// outputs; other formats keep float32.
+/// Unset or float32 keeps the default float32 arithmetic. The value may be one
+/// arithmetic or an ordered comma-separated composite such as `q8_k,q8_0`:
+/// each projection gets the first listed arithmetic the CPU implements for its
+/// weight format, and formats none implement keep float32. q8_k lowers
+/// Q4_K/Q6_K to ggml Q8_K integer activation dots; q8_0 lowers Q4_0/Q8_0 to
+/// per-32 f16-scale Q8_0 activation dots. Both can change outputs.
 pub const PACKED_ACTIVATION_ARITHMETIC_ENV: &str = "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC";
 
 fn packed_arithmetic_policy(
@@ -66,26 +69,33 @@ fn packed_arithmetic_policy(
     let Some(value) = value else {
         return Ok(None);
     };
-    let arithmetic = value
-        .to_str()
-        .and_then(ActivationArithmetic::parse)
-        .ok_or_else(|| {
-            format!(
-                "{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not a packed activation arithmetic; set 'float32' (default) or 'q8_k', or unset it"
-            )
-        })?;
-    if arithmetic == ActivationArithmetic::Float32 {
+    let remedy = "set 'float32' (default), 'q8_k', 'q8_0', or an ordered comma-separated list of distinct integer arithmetics such as 'q8_k,q8_0', or unset it";
+    let text = value.to_str().ok_or_else(|| {
+        format!("{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not UTF-8; {remedy}")
+    })?;
+    if text == "float32" {
         return Ok(None);
     }
-    if arithmetic != ActivationArithmetic::Q8K {
-        return Err(format!(
-            "{PACKED_ACTIVATION_ARITHMETIC_ENV}='{}' is not a CPU lowering policy; set 'float32' (default) or 'q8_k', or unset it",
-            arithmetic.name()
-        ));
+    let mut arithmetics = Vec::new();
+    for item in text.split(',') {
+        let arithmetic = ActivationArithmetic::parse(item)
+            .filter(|arithmetic| *arithmetic != ActivationArithmetic::Float32)
+            .ok_or_else(|| {
+                format!(
+                    "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?}: {item:?} is not an integer packed activation arithmetic (float32 is only valid alone); {remedy}"
+                )
+            })?;
+        if arithmetics.contains(&arithmetic) {
+            return Err(format!(
+                "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?} lists '{}' more than once; {remedy}",
+                arithmetic.name()
+            ));
+        }
+        arithmetics.push(arithmetic);
     }
     Ok(Some(
         onnx_runtime_optimizer::quantized_matmul::PackedArithmeticPolicy {
-            arithmetic,
+            arithmetics,
             implements: crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
         },
     ))
@@ -1467,23 +1477,35 @@ mod tests {
         assert!(super::packed_arithmetic_policy(None).unwrap().is_none());
         assert!(policy("float32").unwrap().is_none());
         let q8_k = policy("q8_k").unwrap().unwrap();
-        assert_eq!(q8_k.arithmetic, ActivationArithmetic::Q8K);
+        assert_eq!(q8_k.arithmetics, [ActivationArithmetic::Q8K]);
         for (format, implemented) in [
             ("gguf:q4_k", true),
             ("gguf:q6_k", true),
             ("gguf:q4_0", false),
             ("gguf:q5_k", false),
         ] {
-            assert_eq!(
-                (q8_k.implements)(q8_k.arithmetic, format),
-                implemented,
-                "{format}"
-            );
+            assert_eq!(q8_k.select(format).is_some(), implemented, "{format}");
         }
-        for invalid in ["q8_0", "Q8_K", "fast"] {
+        let composite = policy("q8_k,q8_0").unwrap().unwrap();
+        for (format, expected) in [
+            ("gguf:q4_k", Some(ActivationArithmetic::Q8K)),
+            ("gguf:q6_k", Some(ActivationArithmetic::Q8K)),
+            ("gguf:q8_0", Some(ActivationArithmetic::Q8_0)),
+            ("gguf:q4_0", Some(ActivationArithmetic::Q8_0)),
+            ("gguf:q5_k", None),
+        ] {
+            assert_eq!(composite.select(format), expected, "{format}");
+        }
+        assert_eq!(
+            policy("q8_0").unwrap().unwrap().select("gguf:q4_k"),
+            None,
+            "q8_0 alone must not claim K-quant weights"
+        );
+        for invalid in ["Q8_K", "fast", "q8_k,float32", "q8_k,q8_k", "q8_k,", ""] {
             let error = policy(invalid).unwrap_err();
             assert!(
-                error.contains(super::PACKED_ACTIVATION_ARITHMETIC_ENV) && error.contains("q8_k"),
+                error.contains(super::PACKED_ACTIVATION_ARITHMETIC_ENV)
+                    && error.contains("q8_k,q8_0"),
                 "{error}"
             );
         }
