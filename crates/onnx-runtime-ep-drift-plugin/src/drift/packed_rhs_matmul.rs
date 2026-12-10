@@ -104,7 +104,48 @@ fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
         || relu.inputs.as_slice() != [Some(input)]
         || graph.effective_opset(relu).is_none_or(|opset| opset < 6)
         || graph.value(*output).dtype != DataType::Float32
-        || super::graph::logical_shape(graph, *output).ok()? != super::graph::logical_shape(graph, input).ok()?
+        || super::graph::logical_shape(graph, *output).ok()?
+            != super::graph::logical_shape(graph, input).ok()?
+    {
+        return None;
+    }
+    Some((*id, *output))
+}
+
+// Reduce a private score tensor across the head axis. One subgroup per head
+// lets the workgroup publish the sum without allocating a per-head score row.
+pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
+    if graph.outputs.contains(&input) {
+        return None;
+    }
+    let [1, queries, heads, keys] = *super::graph::logical_shape(graph, input).ok()?.as_slice()
+    else {
+        return None;
+    };
+    if !(2..=8).contains(&heads) {
+        return None;
+    }
+    let uses = graph.uses(input);
+    let [(id, 0)] = uses.as_slice() else {
+        return None;
+    };
+    let node = graph.node(*id);
+    let ([Some(source), Some(_)], [Some(output)]) =
+        (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return None;
+    };
+    if !plain(node, "ReduceSum")
+        || source != &input
+        || graph.effective_opset(node).is_none_or(|opset| opset < 13)
+        || node.attributes.len() != 1
+        || node.attr("keepdims").and_then(|value| value.as_int()) != Some(0)
+        || !matches!(
+            super::graph::constant_i64(graph, node, 1).ok()?.as_slice(),
+            [2] | [-2]
+        )
+        || graph.value(*output).dtype != DataType::Float32
+        || super::graph::logical_shape(graph, *output).ok()?.as_slice() != [1, queries, keys]
     {
         return None;
     }
@@ -132,13 +173,46 @@ pub(super) fn emit(
     right: &Value,
     output: Tensor,
     relu: bool,
+    sum_heads: bool,
 ) -> Result<Value> {
-    let [1, queries, heads, keys] = output.shape() else {
+    let [1, queries, heads, depth] = left.shape() else {
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
-    let depth = left.shape()[3];
-    let rows = u32::try_from(i64::from(queries) * i64::from(heads))
-        .map_err(|_| super::invalid("packed broadcast MatMul row count exceeds GPU indexing"))?;
+    let keys = output.shape()[3];
+    let (rows, threads, coordinates, shared, write) = if sum_heads {
+        (
+            queries as u32,
+            heads as u32 * 32,
+            "int query = ucl::GetGroupId<1>(); int head = ucl::GetLocalId<0>() / 32;",
+            format!("threadgroup float4 scores[{heads}];"),
+            format!(
+                r#"
+    if (lane == 0) scores[head] = result;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (ucl::GetLocalId<0>() == 0) {{
+        float4 total = ucl::Init<float4>(0.0f);
+        for (int h = 0; h < {heads}; ++h) total += scores[h];
+        args.output.Write(total, query, 0, slice);
+    }}"#
+            ),
+        )
+    } else {
+        let rows = u32::try_from(i64::from(queries) * i64::from(heads)).map_err(|_| {
+            super::invalid("packed broadcast MatMul row count exceeds GPU indexing")
+        })?;
+        (
+            rows,
+            32,
+            "uint row = ucl::GetGroupId<1>();",
+            String::new(),
+            "if (lane == 0) args.output.Write(result, head, query, slice);".to_owned(),
+        )
+    };
+    let coordinates = if sum_heads {
+        coordinates.to_owned()
+    } else {
+        format!("{coordinates} int query = int(row / {heads}u); int head = int(row % {heads}u);")
+    };
     let epilogue = if relu {
         "result = max(result, ucl::Init<float4>(0.0f));"
     } else {
@@ -147,10 +221,9 @@ pub(super) fn emit(
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int lane = ucl::GetLocalId<0>();
-  uint row = ucl::GetGroupId<1>();
-  int query = int(row / {heads}u);
-  int head = int(row % {heads}u);
+  {shared}
+  int lane = ucl::GetLocalId<0>() % 32;
+  {coordinates}
   int slice = ucl::GetGroupId<2>();
   int key = slice * 4 + lane / 8;
   float partial = 0.0f;
@@ -168,10 +241,8 @@ MAIN_FUNCTION($0) {{
   float4 result = ucl::Init<float4>(
       ucl::SubGroupBroadcast(partial, 0u), ucl::SubGroupBroadcast(partial, 8u),
       ucl::SubGroupBroadcast(partial, 16u), ucl::SubGroupBroadcast(partial, 24u));
-  if (lane == 0) {{
-    {epilogue}
-    args.output.Write(result, head, query, slice);
-  }}
+  {epilogue}
+  {write}
 }}
 "#
     );
@@ -182,8 +253,8 @@ MAIN_FUNCTION($0) {{
             &source,
             &[(c"left", left), (c"right", right)],
             &[(c"output", output)],
-            Some([32, rows, (keys as u32).div_ceil(4)]),
-            Some([32, 1, 1]),
+            Some([threads, rows, (keys as u32).div_ceil(4)]),
+            Some([threads, 1, 1]),
         )
     }?;
     Ok(result.remove(0))
@@ -249,13 +320,44 @@ mod tests {
 
         let activated = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 9]));
         graph.insert_node(Node::new(
-            NodeId(4), "Relu", vec![Some(output)], vec![activated],
+            NodeId(4),
+            "Relu",
+            vec![Some(output)],
+            vec![activated],
         ));
-        assert!(Match::recognize(&graph, graph.node(matmul)).unwrap().relu.is_none());
+        assert!(
+            Match::recognize(&graph, graph.node(matmul))
+                .unwrap()
+                .relu
+                .is_none()
+        );
         graph.set_outputs(vec![activated]);
         assert_eq!(
             Match::recognize(&graph, graph.node(matmul)).unwrap().relu,
             Some((NodeId(4), activated))
+        );
+
+        let reduced = graph.create_value(DataType::Float32, static_shape([1, 2, 9]));
+        let sum_axes = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.initializers.insert(
+            sum_axes,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 2_i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        let mut sum = Node::new(
+            NodeId(5),
+            "ReduceSum",
+            vec![Some(activated), Some(sum_axes)],
+            vec![reduced],
+        );
+        sum.attributes.insert("keepdims".into(), Attribute::Int(0));
+        graph.insert_node(sum);
+        assert!(private_head_sum(&graph, activated).is_none());
+        graph.set_outputs(vec![reduced]);
+        assert_eq!(
+            private_head_sum(&graph, activated),
+            Some((NodeId(5), reduced))
         );
 
         graph.add_output(widened);

@@ -4049,12 +4049,15 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
     let right = builder.input(Tensor::new([1, 1, 1, 72], Scalar::I32)?)?;
     let descriptor = Tensor::new([1, 2, 3, 9], Scalar::F32)?;
     let output = crate::drift::packed_rhs_matmul::emit(
-        &mut builder, &left, &right, descriptor, false,
+        &mut builder, &left, &right, descriptor, false, false,
     )?;
     let activated = crate::drift::packed_rhs_matmul::emit(
-        &mut builder, &left, &right, descriptor, true,
+        &mut builder, &left, &right, descriptor, true, false,
     )?;
-    let executable = builder.compile(&[output, activated])?;
+    let reduced = crate::drift::packed_rhs_matmul::emit(
+        &mut builder, &left, &right, Tensor::new([1, 1, 2, 9], Scalar::F32)?, true, true,
+    )?;
+    let executable = builder.compile(&[output, activated, reduced])?;
     let queries: Vec<f32> = (0..96).map(|index| (index % 13) as f32 - 6.).collect();
     let keys: Vec<_> = (0..144)
         .map(|index| [(0x3c00_u16, 1.), (0x4000, 2.), (0xbc00, -1.), (0x3800, 0.5), (0, 0.)][(3 * index + index / 16) % 5])
@@ -4067,10 +4070,15 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
             query.iter().zip(key).map(|(x, (_, y))| x * y).sum::<f32>()
         })
     }).collect();
-    let mut values = vec![queries, packed, vec![0.; 54], vec![0.; 54]];
-    host_run(&executable, &mut values, &[0, 1], &[2, 3])?;
+    let mut values = vec![queries, packed, vec![0.; 54], vec![0.; 54], vec![0.; 18]];
+    host_run(&executable, &mut values, &[0, 1], &[2, 3, 4])?;
     assert_eq!(values[2], expected);
-    assert_eq!(values[3], expected.into_iter().map(|x| x.max(0.)).collect::<Vec<_>>());
+    let activated: Vec<_> = expected.into_iter().map(|x| x.max(0.)).collect();
+    assert_eq!(values[3], activated);
+    let reduced: Vec<_> = activated.chunks_exact(27).flat_map(|query| {
+        (0..9).map(move |key| query[key] + query[9 + key] + query[18 + key])
+    }).collect();
+    assert_eq!(values[4], reduced);
     Ok(())
 }
 
