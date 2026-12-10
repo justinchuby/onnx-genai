@@ -8,6 +8,8 @@ use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
+#[path = "support/native_projection_inventory.rs"]
+mod projection_inventory;
 #[path = "support/admitted_gguf_source.rs"]
 mod source;
 #[path = "support/build_gguf_lora.rs"]
@@ -188,6 +190,7 @@ fn run(path: &std::path::Path, packed: bool) {
         .option("optimization", "none")
         .build()
         .unwrap();
+    projection_inventory::record(if packed { "encoder" } else { "fixture_encoder" }, &session);
     if packed {
         assert!(
             session
@@ -415,6 +418,7 @@ fn run_codec(path: &std::path::Path, packed: bool) {
         .option("optimization", "none")
         .build()
         .unwrap();
+    projection_inventory::record(if packed { "codec" } else { "fixture_codec" }, &session);
     if packed {
         assert!(
             session
@@ -757,6 +761,14 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
         .option("optimization", "none")
         .build()
         .unwrap();
+    projection_inventory::record(
+        if expected.is_none() {
+            "depthformer"
+        } else {
+            "fixture_depthformer"
+        },
+        &pass,
+    );
     if expected.is_none() {
         assert!(
             pass.graph()
@@ -791,15 +803,15 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
         let values = output[0].try_as_slice_f32().unwrap().to_vec();
         assert_eq!(values.len(), built.codebooks * built.vocabulary);
         assert!(values.iter().all(|v| v.is_finite()));
-        if expected.is_none() {
-            if let Some(dir) = std::env::var_os("LFM3_OMNI_OUTPUT_DIR") {
-                for (name, data) in [
-                    ("depth-hidden.f32".to_string(), &hidden),
-                    (format!("depth-logits-{reveal}.f32"), &values),
-                ] {
-                    let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
-                }
+        if expected.is_none()
+            && let Some(dir) = std::env::var_os("LFM3_OMNI_OUTPUT_DIR")
+        {
+            for (name, data) in [
+                ("depth-hidden.f32".to_string(), &hidden),
+                (format!("depth-logits-{reveal}.f32"), &values),
+            ] {
+                let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
             }
         }
         if let Some(weights) = expected {
@@ -826,6 +838,14 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
         .option("optimization", "none")
         .build()
         .unwrap();
+    projection_inventory::record(
+        if expected.is_none() {
+            "feedback"
+        } else {
+            "fixture_feedback"
+        },
+        &feedback,
+    );
     let ids: Vec<_> = (0..built.codebooks)
         .map(|i| (i % built.vocabulary) as i64)
         .collect();

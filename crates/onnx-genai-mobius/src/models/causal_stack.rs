@@ -16,6 +16,8 @@ enum State<'a> {
     Conv(&'a ShortConv, Value),
 }
 
+type StackOutputs = (Value, Vec<(String, Value)>, Vec<DecoderStateGroup>);
+
 pub(crate) struct BoundLayers<'a> {
     layers: &'a [Layer],
     states: Vec<State<'a>>,
@@ -91,7 +93,7 @@ impl<'a> BoundLayers<'a> {
         op: &mut OpBuilder<'_>,
         mut x: Value,
         positions: &Value,
-    ) -> Result<(Value, Vec<(String, Value)>, Vec<DecoderStateGroup>)> {
+    ) -> Result<StackOutputs> {
         let mut outputs = Vec::new();
         for ((layer, state), g) in self.layers.iter().zip(self.states).zip(&self.groups) {
             let normalized = layer.pre_mixer.forward(op, x.clone())?;

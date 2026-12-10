@@ -6,6 +6,8 @@ use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
+#[path = "support/native_projection_inventory.rs"]
+mod projection_inventory;
 #[path = "support/admitted_gguf_source.rs"]
 mod source;
 #[path = "support/build_gguf_lora.rs"]
@@ -406,6 +408,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             .option("optimization", "none")
             .build()
             .unwrap();
+        projection_inventory::record("fixture_backbone", &session);
         if packed {
             assert!(
                 session
@@ -591,6 +594,7 @@ fn vendor_lfm3(
     for (_, node) in session.graph().nodes.iter() {
         *counts.entry(node.op_type.as_str()).or_insert(0) += 1;
     }
+    projection_inventory::record("backbone_and_head", &session);
     assert_eq!(counts.get("BlockQuantizedMatMul"), Some(&154));
     assert_eq!(counts.get("DequantizePackedGather"), Some(&1));
     assert!(!counts.contains_key("DequantizePacked"));
