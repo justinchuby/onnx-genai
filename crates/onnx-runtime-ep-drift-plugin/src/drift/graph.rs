@@ -2981,8 +2981,10 @@ fn emit(
         && node.op_type == super::stream_writeback::OP
         && node.version == Some(1)
     {
-        let [original, block, gates] = inputs else {
-            return Err(unsupported(node, "stream writeback requires three inputs"));
+        let (original, block, gates, second_block) = match inputs {
+            [original, block, gates] => (original, block, gates, None),
+            [original, block, gates, second] => (original, block, gates, Some(second)),
+            _ => return Err(unsupported(node, "stream writeback requires three or four inputs")),
         };
         let expected = tensor(graph, output)?;
         let order = node
@@ -2996,6 +2998,7 @@ fn emit(
             || original.shape() != expected.shape()
             || block.shape() != [batch, height, width, channels / 4]
             || gates.shape() != [batch, height, width, 4]
+            || second_block.is_some_and(|value| value.shape() != block.shape())
             || node
                 .input_values()
                 .chain([output])
@@ -3006,7 +3009,7 @@ fn emit(
                 "stream writeback requires matching FP32 leading coordinates and four aligned streams",
             ));
         }
-        return super::stream_writeback::emit(builder, original, block, gates, expected, order);
+        return super::stream_writeback::emit(builder, original, block, gates, second_block, expected, order);
     }
     if crate::packed_matmul::accepts_graph(node) {
         let ([activation, weights], [Some(x), Some(w)]) = (inputs, node.inputs.as_slice()) else {

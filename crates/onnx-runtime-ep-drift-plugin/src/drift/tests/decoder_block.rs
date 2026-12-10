@@ -3243,6 +3243,76 @@ fn metal_v5_paired_projection_reads_flat_weight_rows() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_stream_writeback_fuses_exclusive_block_add() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        DataType, Node, NodeId, TensorData, WeightRef,
+        graph_rewrite::OptimizationPass, static_shape,
+    };
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    for expose_block in [false, true] {
+        let mut graph = ir();
+        let original = graph.create_value(DataType::Float32, static_shape([1, 16]));
+        let left = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let right = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let gate = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        for input in [original, left, right, gate] {
+            graph.add_input(input);
+        }
+        let mut param = |values: &[i64]| {
+            let id = graph.create_value(DataType::Int64, static_shape([values.len()]));
+            let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+            graph.initializers.insert(id, WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64, vec![values.len()], bytes,
+            ))));
+            id
+        };
+        let block_axis = param(&[-2]);
+        let gate_axis = param(&[-1]);
+        let flatten = param(&[0, 16]);
+        let block = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let wide_block = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+        let wide_gate = graph.create_value(DataType::Float32, static_shape([1, 4, 1]));
+        let product = graph.create_value(DataType::Float32, static_shape([1, 4, 4]));
+        let flat = graph.create_value(DataType::Float32, static_shape([1, 16]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 16]));
+        for (id, op, a, b, y) in [
+            (0, "Add", left, right, block),
+            (1, "Unsqueeze", block, block_axis, wide_block),
+            (2, "Unsqueeze", gate, gate_axis, wide_gate),
+            (3, "Mul", wide_block, wide_gate, product),
+            (4, "Reshape", product, flatten, flat),
+            (5, "Add", original, flat, output),
+        ] {
+            graph.insert_node(Node::new(NodeId(id), op, vec![Some(a), Some(b)], vec![y]));
+        }
+        graph.add_output(output);
+        if expose_block {
+            graph.add_output(block);
+        }
+        let replacements = crate::drift::stream_writeback::Fuse.closed_replacements(&graph)?;
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(replacements[0].source_nodes.contains(&NodeId(0)), !expose_block);
+
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut values = vec![
+            vec![1.0; 16], vec![1.0, 2.0, 3.0, 4.0], vec![2.0, 1.0, 0.0, -1.0],
+            vec![0.0, 1.0, 2.0, 3.0], vec![0.0; 16], vec![0.0; 4],
+        ];
+        let outputs = if expose_block { &[4, 5][..] } else { &[4][..] };
+        host_run(&executable, &mut values, &[0, 1, 2, 3], outputs)?;
+        let expected = [1.0, 4.0, 7.0, 10.0].into_iter().flat_map(|x| [x; 4]).collect::<Vec<_>>();
+        assert_eq!(values[4], expected);
+        if expose_block {
+            assert_eq!(values[5], [3.0; 4]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_softplus() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Node, NodeId};
 

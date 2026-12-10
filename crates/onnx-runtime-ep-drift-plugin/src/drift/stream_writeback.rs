@@ -140,12 +140,22 @@ fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
                 let Some((gate_node, gates)) = expand(gates, &[4, 1], -1, &gates_shape) else {
                     continue;
                 };
-                let mut replacement = Node::new(
-                    add.id,
-                    OP,
-                    vec![Some(original), Some(block), Some(gates)],
-                    vec![*output],
-                );
+                let mut inputs = vec![Some(original), Some(block), Some(gates)];
+                let mut source_nodes = vec![block_node, gate_node, mul.id, reshape.id, add.id];
+                if !graph.outputs.contains(&block)
+                    && graph.uses(block).as_slice() == [(block_node, 0)]
+                    && let Some(combine) = producer(block)
+                    && standard(graph, combine, "Add", 7)
+                    && let [Some(lhs), Some(rhs)] = combine.inputs.as_slice()
+                    && combine.outputs.as_slice() == [Some(block)]
+                    && shape(graph, *lhs)? == block_shape
+                    && shape(graph, *rhs)? == block_shape
+                {
+                    inputs[1] = Some(*lhs);
+                    inputs.push(Some(*rhs));
+                    source_nodes.push(combine.id);
+                }
+                let mut replacement = Node::new(add.id, OP, inputs, vec![*output]);
                 replacement.domain = RUNTIME_DOMAIN.into();
                 replacement.version = Some(1);
                 replacement.attributes.insert(
@@ -153,7 +163,7 @@ fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
                     Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
                 );
                 return Some(ClosedReplacement {
-                    source_nodes: vec![block_node, gate_node, mul.id, reshape.id, add.id],
+                    source_nodes,
                     replacement,
                 });
             }
@@ -171,6 +181,7 @@ pub(super) fn emit(
     original: &Value,
     block: &Value,
     gates: &Value,
+    second_block: Option<&Value>,
     output: Tensor,
     order: i64,
 ) -> Result<Value> {
@@ -184,6 +195,11 @@ pub(super) fn emit(
     } else {
         "original + product"
     };
+    let combine = if second_block.is_some() {
+        "block += args.second_block.Read(x, y, s % slices, b);"
+    } else {
+        ""
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -196,22 +212,21 @@ MAIN_FUNCTION($0) {{
   int slices = args.block.Slices();
   float gate = args.gates.Read(x, y, 0, b)[s / slices];
   float4 block = args.block.Read(x, y, s % slices, b);
+  {combine}
   float4 original = args.original.Read(x, y, s, b);
   float4 product = {multiply};
   args.output.Write({add}, x, y, s, b);
 }}
 "#
     );
+    let mut ports = vec![(c"original", original), (c"block", block), (c"gates", gates)];
+    ports.extend(second_block.map(|value| (c"second_block", value)));
     // SAFETY: the matched geometry has four whole streams of equally wide
     // vectors. All operands share the same leading coordinates.
     let out = unsafe {
         builder.shader(
             &source,
-            &[
-                (c"original", original),
-                (c"block", block),
-                (c"gates", gates),
-            ],
+            &ports,
             &[(c"output", output)],
             None,
             None,
