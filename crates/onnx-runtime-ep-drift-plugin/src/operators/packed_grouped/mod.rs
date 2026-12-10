@@ -193,7 +193,8 @@ pub(crate) fn emit_graph(
     output_shape: &[usize],
     output: crate::drift::builder::Tensor,
     subgroup: bool,
-) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    topk_index_limit: Option<usize>,
+) -> Result<(crate::drift::builder::Value, Option<crate::drift::builder::Value>)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let [activation, bank, indices, extra @ ..] = inputs else {
@@ -302,86 +303,96 @@ pub(crate) fn emit_graph(
     )?;
     let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
     let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
-    let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
-    // Decode routes fit in a few vectors. Emit the complete table and one
-    // status from a single invocation, avoiding a second reduction dispatch.
-    let compact = tokens == 1 && layout.routes <= 32;
-    let status_shape = if compact {
-        [1; 4]
+    let (routes, failed) = if tokens == 1
+        && index_words == 2
+        && topk_index_limit.is_some_and(|limit| limit <= layout.groups)
+    {
+        // A local TopK writes (expert id, zero) i64 words. For one token
+        // that is also the exact (expert id, token row) table.
+        (indices, None)
     } else {
-        route_tensor.shape()
-    };
-    let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
-    let [x, y, z] = if compact {
-        [1; 3]
-    } else {
-        builder::word_grid(words as usize)
-    };
-    let slices = if compact {
-        "bool any_failed = false;
-  for (int slice = 0; slice < args.routes.Slices(); ++slice) {"
-            .to_owned()
-    } else {
-        format!(
-            "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
-  if (slice >= args.routes.Slices()) return;"
-        )
-    };
-    let status_update = if compact {
-        "any_failed = any_failed || bad;"
-    } else {
-        "failed[slot] = bad ? 1.0f : 0.0f;"
-    };
-    let status_write = if compact {
-        "}
-  args.failed.Write(ucl::Init<float4>(any_failed ? 1.0f : 0.0f), 0, 0, 0);"
-    } else {
-        "args.failed.Write(failed, 0, 0, slice);"
-    };
-    let groups = layout.groups;
-    let selections = layout.selections;
-    let route_shader = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int gx = ucl::GetGlobalId<0>();
-  int gy = ucl::GetGlobalId<1>();
-  if (gx >= {x} || gy >= {y}) return;
-  {slices}
-  int4 routes = ucl::Init<int4>(0);
-  float4 failed = ucl::Init<float4>(0.0f);
-  for (int slot = 0; slot < 4; slot += 2) {{
-    int row = slice * 2 + slot / 2;
-    if (row >= {rows}) break;
-    int word = row * {index_words};
-    int4 packed = args.indices.Read(0, 0, word / 4);
-    int expert = packed[word % 4];
-    bool bad = expert < 0 || expert >= {groups};
-    if ({index_words} == 2) bad = bad || packed[(word + 1) % 4] != 0;
-    routes[slot] = bad ? 0 : expert;
-    routes[slot + 1] = row / {selections};
-    {status_update}
-  }}
-  args.routes.Write(routes, 0, 0, slice);
-  {status_write}
-}}
-"#
-    );
-    // SAFETY: slices and input reads are bounded by the declared table sizes.
-    // Parallel invocations write disjoint slices; the compact path has one
-    // invocation. Every emitted expert ID is clamped to a valid bank.
-    let routes = unsafe {
-        graph.shader(
-            &route_shader,
-            &[(c"indices", &indices)],
-            &[(c"routes", route_tensor), (c"failed", status_tensor)],
-            Some([x as u32, y as u32, z as u32]),
-            compact.then_some([1; 3]),
-        )
-    }?;
-    let failed = if compact {
-        routes[1].clone()
-    } else {
-        graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
+        let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
+        // Decode routes fit in a few vectors. Emit the complete table and one
+        // status from a single invocation, avoiding a second reduction dispatch.
+        let compact = tokens == 1 && layout.routes <= 32;
+        let status_shape = if compact {
+            [1; 4]
+        } else {
+            route_tensor.shape()
+        };
+        let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
+        let [x, y, z] = if compact {
+            [1; 3]
+        } else {
+            builder::word_grid(words as usize)
+        };
+        let slices = if compact {
+            "bool any_failed = false;
+      for (int slice = 0; slice < args.routes.Slices(); ++slice) {"
+                .to_owned()
+        } else {
+            format!(
+                "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
+      if (slice >= args.routes.Slices()) return;"
+            )
+        };
+        let status_update = if compact {
+            "any_failed = any_failed || bad;"
+        } else {
+            "failed[slot] = bad ? 1.0f : 0.0f;"
+        };
+        let status_write = if compact {
+            "}
+      args.failed.Write(ucl::Init<float4>(any_failed ? 1.0f : 0.0f), 0, 0, 0);"
+        } else {
+            "args.failed.Write(failed, 0, 0, slice);"
+        };
+        let groups = layout.groups;
+        let selections = layout.selections;
+        let route_shader = format!(
+            r#"
+    MAIN_FUNCTION($0) {{
+      int gx = ucl::GetGlobalId<0>();
+      int gy = ucl::GetGlobalId<1>();
+      if (gx >= {x} || gy >= {y}) return;
+      {slices}
+      int4 routes = ucl::Init<int4>(0);
+      float4 failed = ucl::Init<float4>(0.0f);
+      for (int slot = 0; slot < 4; slot += 2) {{
+        int row = slice * 2 + slot / 2;
+        if (row >= {rows}) break;
+        int word = row * {index_words};
+        int4 packed = args.indices.Read(0, 0, word / 4);
+        int expert = packed[word % 4];
+        bool bad = expert < 0 || expert >= {groups};
+        if ({index_words} == 2) bad = bad || packed[(word + 1) % 4] != 0;
+        routes[slot] = bad ? 0 : expert;
+        routes[slot + 1] = row / {selections};
+        {status_update}
+      }}
+      args.routes.Write(routes, 0, 0, slice);
+      {status_write}
+    }}
+    "#
+        );
+        // SAFETY: slices and input reads are bounded by the declared table sizes.
+        // Parallel invocations write disjoint slices; the compact path has one
+        // invocation. Every emitted expert ID is clamped to a valid bank.
+        let routes = unsafe {
+            graph.shader(
+                &route_shader,
+                &[(c"indices", &indices)],
+                &[(c"routes", route_tensor), (c"failed", status_tensor)],
+                Some([x as u32, y as u32, z as u32]),
+                compact.then_some([1; 3]),
+            )
+        }?;
+        let failed = if compact {
+            routes[1].clone()
+        } else {
+            graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
+        };
+        (routes[0].clone(), Some(failed))
     };
     let bytes = expert_bytes(&metadata);
     let source = if let Some((up, _)) = &up {
@@ -407,7 +418,7 @@ MAIN_FUNCTION($0) {{
     let mut ports = vec![
         (c"x", &activation),
         (c"weights", &bank),
-        (c"routes", &routes[0]),
+        (c"routes", &routes),
     ];
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
@@ -466,7 +477,7 @@ MAIN_FUNCTION($0) {{
                     &[
                         (c"x", &value),
                         (c"weights", &weights),
-                        (c"routes", &routes[0]),
+                        (c"routes", &routes),
                         (c"coefficients", coefficients),
                     ],
                     &[(c"output", Tensor::new([1, 1, 1, width], Scalar::F32)?)],
@@ -500,7 +511,7 @@ MAIN_FUNCTION($0) {{
                 &[
                     (c"x", &value),
                     (c"weights", &weights),
-                    (c"routes", &routes[0]),
+                    (c"routes", &routes),
                 ],
                 &[(c"output", Tensor::new([1, 1, rows, width], Scalar::F32)?)],
                 Some(grid),

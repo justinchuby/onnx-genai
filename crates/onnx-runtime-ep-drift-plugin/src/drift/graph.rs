@@ -976,6 +976,7 @@ fn compile_graph(
     let mut skipped_views = std::collections::HashSet::new();
     let mut l2_normalizations = HashMap::new();
     let mut conv_prefixes = HashMap::new();
+    let mut topk_index_limits = HashMap::new();
     let mut direct_matmuls = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for add in graph.nodes.values() {
@@ -1452,6 +1453,10 @@ fn compile_graph(
                 .map_err(|error| unsupported(node, error))?;
             values.insert(*selected, selected_value);
             values.insert(*indices, index_value);
+            // Record the actual compiled domain of locally produced indices.
+            if constant_tail_start.is_none() {
+                topk_index_limits.insert(*indices, scores.shape()[3] as usize);
+            }
             continue;
         }
         if node.is_default_domain()
@@ -1585,18 +1590,20 @@ fn compile_graph(
                 .zip(&shapes)
                 .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype, shape, true))
                 .collect::<Vec<_>>();
-            Some(
-                crate::packed_grouped::emit_graph(
-                    &mut builder,
-                    node,
-                    &inputs,
-                    &facts,
-                    &logical_shape(graph, *output)?,
-                    expected,
-                    subgroup,
-                )
-                .map_err(|error| unsupported(node, error))?,
+            let (value, status) = crate::packed_grouped::emit_graph(
+                &mut builder,
+                node,
+                &inputs,
+                &facts,
+                &logical_shape(graph, *output)?,
+                expected,
+                subgroup,
+                ids.get(2).and_then(|id| topk_index_limits.get(id)).copied(),
             )
+            .map_err(|error| unsupported(node, error))?;
+            failed.extend(status);
+            values.insert(*output, value);
+            continue;
         } else if runtime_gather
             && let [Some(data), Some(indices)] = node.inputs.as_slice()
             && graph.value(*output).dtype == DataType::Float32
