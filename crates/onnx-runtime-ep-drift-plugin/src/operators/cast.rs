@@ -612,12 +612,13 @@ const INT64_FLOAT_SHADER: &str = r#"
 }
 "#;
 
-pub(crate) fn emit_graph_half_float(
+pub(crate) fn emit_graph_packed_float(
     builder: &mut crate::drift::builder::Builder,
     input: &crate::drift::builder::Value,
     dtype: DataType,
     output: crate::drift::builder::Tensor,
     count: usize,
+    unpack: bool,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     use crate::region::builder::WordFormat;
@@ -627,7 +628,7 @@ pub(crate) fn emit_graph_half_float(
         DataType::BFloat16 => WordFormat::BFloat16,
         _ => {
             return Err(EpError::KernelFailed(
-                "half Cast requires FP16 or BF16 input".into(),
+                "packed Cast requires an FP16 or BF16 endpoint".into(),
             ));
         }
     };
@@ -636,18 +637,23 @@ pub(crate) fn emit_graph_half_float(
         .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % 2 == 0)
         .ok_or_else(|| {
             EpError::KernelFailed(
-                "half Cast requires a word-aligned input within signed GPU indexing limits".into(),
+                "half Cast requires a word-aligned tensor within signed GPU indexing limits".into(),
             )
         })?;
-    let input = builder.reshape(input, [1, 1, 1, count / 2])?;
-    let (grid, source) = crate::region::word_cast_shader::packed(count, format, true);
-    // SAFETY: the shared unpack shader guards its output lanes before reading
-    // the corresponding packed words, and the flat descriptors match their extents.
+    let (source_width, width, scalar) = if unpack {
+        (count / 2, count, Scalar::F32)
+    } else {
+        (count, count / 2, Scalar::I32)
+    };
+    let input = builder.reshape(input, [1, 1, 1, source_width])?;
+    let (grid, source) = crate::region::word_cast_shader::packed(width, format, unpack);
+    // SAFETY: the shared conversion shader bounds each access against the
+    // flat descriptors. Packing uses one 32-bit word for every pair.
     let result = unsafe {
         builder.shader(
             &source,
             &[(c"src", &input)],
-            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::F32)?)],
+            &[(c"output", Tensor::new([1, 1, 1, width], scalar)?)],
             Some(grid.map(|n| n as u32)),
             None,
         )

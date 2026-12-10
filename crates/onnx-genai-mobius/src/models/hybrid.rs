@@ -439,7 +439,7 @@ impl HybridBackbone {
             head,
         })
     }
-    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs) -> Result<()> {
+    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs, fixed_cache: bool) -> Result<()> {
         if input.states.len() != self.layers.len() {
             return Err(invalid("state vector must match every actual layer"));
         }
@@ -529,10 +529,16 @@ impl HybridBackbone {
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
-                    tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    let key_dtype = op.type_info(&state.key)?.map(|ty| ty.dtype);
+                    let cache_dtype = if fixed_cache && key_dtype == Some(DataType::Float16) {
+                        DataType::Float16
+                    } else {
+                        DataType::Float32
+                    };
+                    tensor(&state.key, cache_dtype, 4, Some(c.head_width as i64))?;
                     tensor(
                         &state.value,
-                        DataType::Float32,
+                        cache_dtype,
                         4,
                         Some(c.head_width as i64),
                     )?;
@@ -674,7 +680,7 @@ impl HybridBackbone {
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
     ) -> Result<HybridOutputs> {
-        self.validate(op, &input)?;
+        self.validate(op, &input, fixed_positions.is_some())?;
         let embedding =
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)?;
         let mut hyper = op.onnx(

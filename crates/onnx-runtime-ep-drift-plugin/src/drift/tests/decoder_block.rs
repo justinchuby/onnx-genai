@@ -3673,9 +3673,9 @@ fn metal_v5_whole_graph_half_cast_and_normalized_sign() -> anyhow::Result<()> {
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    for (dtype, half) in [
-        (DataType::BFloat16, [0xc080_u16, 0xbe80, 0x3f80, 0x4080]),
-        (DataType::Float16, [0xc400_u16, 0xb400, 0x3c00, 0x4400]),
+    for (dtype, half, rounded_negative_floor) in [
+        (DataType::BFloat16, [0xc080_u16, 0xbe80, 0x3f80, 0x4080], 0xbf00),
+        (DataType::Float16, [0xc400_u16, 0xb400, 0x3c00, 0x4400], 0xb800),
     ] {
         let mut graph = ir();
         let input = graph.create_value(dtype, static_shape([4]));
@@ -3685,9 +3685,11 @@ fn metal_v5_whole_graph_half_cast_and_normalized_sign() -> anyhow::Result<()> {
         let clamped = graph.create_value(DataType::Float32, static_shape([4]));
         let sign = graph.create_value(DataType::Float32, static_shape([4]));
         let output = graph.create_value(DataType::Float32, static_shape([4]));
+        let narrowed = graph.create_value(dtype, static_shape([4]));
         graph.add_input(input);
         graph.add_input(floor);
         graph.add_output(output);
+        graph.add_output(narrowed);
         let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![x]);
         cast.attributes
             .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
@@ -3708,9 +3710,13 @@ fn metal_v5_whole_graph_half_cast_and_normalized_sign() -> anyhow::Result<()> {
                 vec![out],
             ));
         }
+        let mut narrow = Node::new(NodeId(5), "Cast", vec![Some(output)], vec![narrowed]);
+        narrow.attributes.insert("to".into(), Attribute::Int(dtype as i64));
+        graph.insert_node(narrow);
         let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
-        let floor = [0.5_f32];
+        let floor = [0.500_122_1_f32];
         let mut actual = [0_f32; 4];
+        let mut narrowed = [0_u16; 4];
         kernel.execute(
             &[
                 TensorView::new(
@@ -3728,15 +3734,25 @@ fn metal_v5_whole_graph_half_cast_and_normalized_sign() -> anyhow::Result<()> {
                     DeviceId::cpu(),
                 ),
             ],
-            &mut [TensorMut::new(
-                DevicePtrMut(actual.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[4],
-                &[1],
-                DeviceId::cpu(),
-            )],
+            &mut [
+                TensorMut::new(
+                    DevicePtrMut(actual.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                TensorMut::new(
+                    DevicePtrMut(narrowed.as_mut_ptr().cast()),
+                    dtype,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+            ],
         )?;
-        assert_eq!(actual, [-4., -0.5, 1., 4.]);
+        assert_eq!(actual, [-4., -floor[0], 1., 4.]);
+        assert_eq!(narrowed, [half[0], rounded_negative_floor, half[2], half[3]]);
     }
     Ok(())
 }
@@ -4000,6 +4016,83 @@ fn metal_visibility_bitmap_handles_duplicate_invalid_and_padded_ranks() -> anyho
         .filter_map(|(position, mask)| (mask.to_bits() != 0).then_some(position))
         .collect();
     assert_eq!(present, [0, 31, 32, 34]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_attention_reads_packed_f16_cache() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    let query = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 8]));
+    let key = graph.create_value(DataType::Float16, static_shape([1, 1, 2, 8]));
+    let value = graph.create_value(DataType::Float16, static_shape([1, 1, 2, 8]));
+    let widened = [key, value].map(|source| {
+        let out = graph.create_value(DataType::Float32, static_shape([1, 1, 2, 8]));
+        let mut cast = Node::new(NodeId(graph.nodes.len() as u32), "Cast", vec![Some(source)], vec![out]);
+        cast.attributes.insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cast);
+        out
+    });
+    let output = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 8]));
+    for input in [query, key, value] {
+        graph.add_input(input);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(2), "Attention", vec![Some(query), Some(widened[0]), Some(widened[1])], vec![output],
+    ));
+    let packed = [0x4000_3c00, 0x4400_4200, 0xc000_bc00, 0xc400_c200]
+        .map(f32::from_bits);
+    let mut inputs_and_output = vec![vec![0.; 8], vec![0.; 8], packed.repeat(2), vec![0.; 8]];
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    host_run(&executable, &mut inputs_and_output, &[0, 1, 2], &[3])?;
+    assert_eq!(inputs_and_output[3], [1., 2., 3., 4., -1., -2., -3., -4.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_packed_half_scatter_preserves_cache_words() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
+
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let cache = Tensor::new([1, 1, 1, 24], Scalar::I32)?;
+    let inputs = [
+        builder.input(cache)?,
+        builder.input(Tensor::new([1, 1, 1, 2], Scalar::I32)?)?,
+        builder.input(Tensor::new([1, 1, 1, 8], Scalar::I32)?)?,
+    ];
+    let mut scatter = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+    scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    let (output, status) = crate::scatter::emit_checked(
+        &mut builder,
+        &scatter,
+        18,
+        &inputs,
+        &[vec![1, 2, 3, 8], vec![1, 1, 1, 1], vec![1, 2, 1, 8]],
+        DataType::Float16,
+        cache,
+        true,
+    )?;
+    let executable = builder.compile(&[output, status.expect("checked scatter reports status")])?;
+    let mut values = vec![
+        vec![f32::from_bits(0x3c00_8000); 24],
+        vec![f32::from_bits(u32::MAX); 2],
+        (0..8).map(|word| f32::from_bits(0x4200_4000 + word)).collect(),
+        vec![0.; 24],
+        vec![0.],
+    ];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
+    let mut expected = values[0].clone();
+    expected[8..12].copy_from_slice(&values[2][..4]);
+    expected[20..24].copy_from_slice(&values[2][4..]);
+    assert_eq!(values[3], expected);
+    assert_eq!(values[4], [0.]);
     Ok(())
 }
 

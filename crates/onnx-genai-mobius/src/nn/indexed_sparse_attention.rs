@@ -160,14 +160,23 @@ impl IndexedSparseAttention {
                 &[("axis", Attribute::Int(2))],
             )
         };
+        let cache_dtype = op
+            .type_info(past_key)?
+            .map(|ty| ty.dtype)
+            .filter(|dtype| matches!(dtype, DataType::Float16 | DataType::Float32))
+            .ok_or_else(|| invalid("fixed QSA requires F16 or FP32 K/V"))?;
+        let key = op.cast(&key, cache_dtype)?;
+        let value = op.cast(&value, cache_dtype)?;
         let key = update(op, past_key, &key)?;
         let value = update(op, past_value, &value)?;
+        let attention_key = op.cast(&key, DataType::Float32)?;
+        let attention_value = op.cast(&value, DataType::Float32)?;
         let context = op.onnx(
             "Attention",
             &[
                 (&query).into(),
-                (&key).into(),
-                (&value).into(),
+                (&attention_key).into(),
+                (&attention_value).into(),
                 mask.into(),
             ],
             &[("scale", Attribute::Float(self.config.attention_scale))],
@@ -239,8 +248,9 @@ impl IndexedSparseAttention {
         let value = op
             .type_info(&input.past_value)?
             .ok_or_else(|| invalid("indexed past value needs actual shape contract"))?;
-        if key.dtype != DataType::Float32
-            || value.dtype != DataType::Float32
+        if !(key.dtype == DataType::Float32
+            || (fixed_positions.is_some() && key.dtype == DataType::Float16))
+            || value.dtype != key.dtype
             || key.rank() != 4
             || key.shape != value.shape
             || key.shape[0] != hidden.shape[0]
@@ -248,7 +258,7 @@ impl IndexedSparseAttention {
             || key.shape[3].as_const() != Some(self.config.head_width as i64)
         {
             return Err(invalid(
-                "indexed attention past K/V must be aligned F32 [B,kv_heads,past_positions,head_width], including explicit zero-length initial history",
+                "indexed attention past K/V must be aligned [B,kv_heads,past_positions,head_width] with matching storage, F32 for growing cache, including explicit zero-length initial history",
             ));
         }
         let full_boundaries = input.indexer.boundary_counts.clone();

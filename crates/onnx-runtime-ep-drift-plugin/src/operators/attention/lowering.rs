@@ -542,16 +542,36 @@ pub(crate) fn scores<B: AttentionBuilder>(
     scores_with_flat_key(builder, query, key, o, None, None)
 }
 
+fn flat_cache_read(
+    tensor: &str,
+    row: &str,
+    slice: &str,
+    channels: i32,
+    storage: super::FlatCache,
+) -> String {
+    match storage {
+        super::FlatCache::Float32 => {
+            format!("args.{tensor}.Read(0, 0, ({row}) * {} + {slice}, 0)", channels / 4)
+        }
+        super::FlatCache::PackedF16 => {
+            let words = format!("args.{tensor}.Read(0, 0, ({row}) * {} + {slice} / 2, 0)", channels / 8);
+            format!(
+                "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({slice} & 1) == 0) ? {words}.xy : {words}.zw))"
+            )
+        }
+    }
+}
+
 pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
     builder: &mut B,
     query: B::Port,
     key: B::Port,
     o: ScoreOptions<B::Port>,
-    flat_key: Option<[i32; 4]>,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
     mask_limit: Option<B::Port>,
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
-    let [_, kh, k, key_width] = flat_key.unwrap_or_else(|| B::shape(&key));
+    let [_, kh, k, key_width] = flat_key.map_or_else(|| B::shape(&key), |(shape, _)| shape);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let mut code = String::from(SCORE_START);
     if let Some(limit) = mask_limit {
@@ -664,13 +684,10 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
     )
     .replace("args.score_scale", &literal(o.scale))
     .replace("args.softcap", &literal(o.softcap));
-    if flat_key.is_some() {
+    if let Some((_, storage)) = flat_key {
         code = code.replace(
             "args.key.Read(kpos, key_head, d, 0)",
-            &format!(
-                "args.key.Read(0, 0, (key_head * {k} + kpos) * {} + d, 0)",
-                key_width / 4,
-            ),
+            &flat_cache_read("key", &format!("key_head * {k} + kpos"), "d", key_width, storage),
         );
     }
     builder.emit_attention(&inputs, [b, h, q, k], None, &code)
@@ -792,10 +809,10 @@ pub(crate) fn values_with_bound<B: AttentionBuilder>(
     bfloat: bool,
     pullback_root: Option<f32>,
     bound: bool,
-    flat_value: Option<[i32; 4]>,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
 ) -> Result<B::Port> {
     let [b, heads, q, _] = B::shape(&probabilities);
-    let [_, kh, keys, width] = flat_value.unwrap_or_else(|| B::shape(&value));
+    let [_, kh, keys, width] = flat_value.map_or_else(|| B::shape(&value), |(shape, _)| shape);
     let mut parts = vec![VALUES_START];
     if pullback_root.is_some() {
         parts.push(VALUES_PULLBACK);
@@ -817,14 +834,11 @@ pub(crate) fn values_with_bound<B: AttentionBuilder>(
     } else {
         code
     };
-    let code = if flat_value.is_some() {
+    let code = if let Some((_, storage)) = flat_value {
         code.replace("args.values.Width()", &keys.to_string())
             .replace(
                 "args.values.Read(token, value_head, slice, 0)",
-                &format!(
-                    "args.values.Read(0, 0, (value_head * {keys} + token) * {} + slice, 0)",
-                    width / 4,
-                ),
+                &flat_cache_read("values", &format!("value_head * {keys} + token"), "slice", width, storage),
             )
     } else {
         code

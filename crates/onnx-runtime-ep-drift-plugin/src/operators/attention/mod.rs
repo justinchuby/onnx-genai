@@ -31,6 +31,12 @@ pub(super) struct AttentionSpec {
     present: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FlatCache {
+    Float32,
+    PackedF16,
+}
+
 impl AttentionSpec {
     pub(super) fn parse(node: &Node, opset: u64) -> Option<Self> {
         if node.op_type != "Attention"
@@ -143,7 +149,7 @@ impl AttentionSpec {
         inputs: &[Option<crate::drift::builder::Value>],
         shapes: &[Vec<usize>],
         bool_mask: bool,
-        [flat_key, flat_value]: [bool; 2],
+        [flat_key, flat_value]: [Option<FlatCache>; 2],
         mask_limit: Option<crate::drift::builder::Value>,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         let fail = || {
@@ -182,12 +188,12 @@ impl AttentionSpec {
                 }
             };
         let query = bind(builder, 0, qh, queries, depth)?;
-        let mut key = if flat_key {
+        let mut key = if flat_key.is_some() {
             port(1)?.clone()
         } else {
             bind(builder, 1, kh, keys, depth)?
         };
-        let mut value = if flat_value {
+        let mut value = if flat_value.is_some() {
             port(2)?.clone()
         } else {
             bind(builder, 2, kh, keys, vd)?
@@ -235,7 +241,7 @@ impl AttentionSpec {
                 exporter_bias: false,
                 empty_external_bias: false,
             },
-            flat_key.then_some([1, batch * kh, keys, depth]),
+            flat_key.map(|storage| ([1, batch * kh, keys, depth], storage)),
             mask_limit.clone(),
         )?;
         let probability = lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
@@ -246,7 +252,7 @@ impl AttentionSpec {
             false,
             None,
             bound,
-            flat_value.then_some([1, batch * kh, keys, vd]),
+            flat_value.map(|storage| ([1, batch * kh, keys, vd], storage)),
         )?;
         if flags & 4 != 0 && queries > 1 && qh > 1 {
             output = builder.reshape(&output, [batch, qh, queries, vd])?;

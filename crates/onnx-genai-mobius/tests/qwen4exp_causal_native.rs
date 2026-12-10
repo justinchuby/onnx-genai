@@ -49,6 +49,10 @@ fn seed(abi: &DecoderAbi) -> BTreeMap<String, Tensor> {
             };
             let tensor = match value {
                 ScalarValue::Integer(v) => Tensor::from_i64(&shape, &vec![*v; count]).unwrap(),
+                ScalarValue::Float(v) if p.contract.dtype == "float16" => {
+                    assert_eq!(*v, 0.0);
+                    Tensor::from_raw(DataType::Float16, shape, &vec![0; count * 2]).unwrap()
+                }
                 ScalarValue::Float(v) => Tensor::from_f32(&shape, &vec![*v as f32; count]).unwrap(),
                 _ => panic!("unexpected task seed"),
             };
@@ -59,6 +63,11 @@ fn seed(abi: &DecoderAbi) -> BTreeMap<String, Tensor> {
 fn tensor_json(t: &Tensor) -> serde_json::Value {
     if t.dtype == DataType::Int64 {
         serde_json::json!({"dtype":"I64","shape":t.shape,"values":t.to_vec_i64()})
+    } else if t.dtype == DataType::Float16 {
+        let bits = t.as_bytes().chunks_exact(2)
+            .map(|word| u16::from_le_bytes([word[0], word[1]]))
+            .collect::<Vec<_>>();
+        serde_json::json!({"dtype":"F16","shape":t.shape,"values":bits})
     } else {
         serde_json::json!({"dtype":"F32","shape":t.shape,"values":t.to_vec_f32()})
     }
@@ -97,6 +106,7 @@ fn run_with_cache_profile(
         logits_indices,
         prefer_fixed_qsa,
         false,
+        DataType::Float32,
     )
 }
 
@@ -107,6 +117,7 @@ fn run_with_qsa_profiles(
     logits_indices: Option<&[i64]>,
     prefer_fixed_qsa: bool,
     fixed_sparse_qsa: bool,
+    cache_dtype: DataType,
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
     let source = admitted_source::open(path);
     let bytes = source.bytes();
@@ -120,6 +131,7 @@ fn run_with_qsa_profiles(
     let index = &admitted_group.index().index;
     let options = BuildOptions {
         context_limit: context_limit.map(|limit| std::num::NonZeroUsize::new(limit).unwrap()),
+        cache_dtype,
         ..options()
     };
     let limits = onnx_genai_mobius::builder::Limits {
@@ -366,6 +378,12 @@ fn run_with_qsa_profiles(
                 if port.contract.dtype == "int64" {
                     assert_eq!(value.dtype, DataType::Int64);
                     assert_eq!(value.to_vec_i64().len(), numel);
+                } else if port.contract.dtype == "float16" {
+                    assert_eq!(value.dtype, DataType::Float16);
+                    assert_eq!(value.as_bytes().len(), numel * 2);
+                    assert!(value.as_bytes().chunks_exact(2).all(|pair| {
+                        u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00
+                    }));
                 } else {
                     assert_eq!(port.contract.dtype, "float32");
                     assert_eq!(value.dtype, DataType::Float32);
@@ -501,7 +519,7 @@ fn qwen4exp_fixed_sparse_qsa_matches_growing_cache_past_budget() {
     std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
     let (reference_hidden, reference_logits, _) = run_with_context(&path, &[4, 1, 1, 1], Some(7));
     for schedule in [&[7][..], &[4, 1, 1, 1][..]] {
-        let (hidden, logits, _) = run_with_qsa_profiles(&path, schedule, Some(7), None, true, true);
+        let (hidden, logits, _) = run_with_qsa_profiles(&path, schedule, Some(7), None, true, true, DataType::Float32);
         assert_eq!(hidden.len(), reference_hidden.len());
         assert_eq!(logits.len(), reference_logits.len());
         for (actual, reference) in hidden
@@ -510,6 +528,30 @@ fn qwen4exp_fixed_sparse_qsa_matches_growing_cache_past_budget() {
             .chain(logits.iter().zip(&reference_logits))
         {
             assert!((actual - reference).abs() <= 2e-4 * (1. + reference.abs()));
+        }
+    }
+}
+
+#[test]
+fn qwen4exp_fixed_f16_kv_keeps_prefill_and_decode_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
+    for (limit, chunks, sparse) in [(5, &[3, 1, 1][..], false), (7, &[4, 1, 1, 1][..], true)] {
+        let (_, whole, whole_steps) = run_with_qsa_profiles(
+            &path, &[limit], Some(limit), None, true, sparse, DataType::Float16,
+        );
+        let (_, chunked, steps) = run_with_qsa_profiles(
+            &path, chunks, Some(limit), None, true, sparse, DataType::Float16,
+        );
+        assert_eq!(whole.len(), chunked.len());
+        for (a, b) in whole.iter().zip(chunked) {
+            assert!((a - b).abs() <= 2e-4 * (1. + a.abs()));
+        }
+        for name in ["key", "value"] {
+            let whole = &whole_steps[0]["outputs"][name];
+            assert_eq!(whole["dtype"], "F16");
+            assert_eq!(whole["shape"], steps.last().unwrap()["outputs"][name]["shape"]);
         }
     }
 }
@@ -542,7 +584,7 @@ fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_
     options.sequence_source = SequenceInputKind::TokenIds;
     options.cache_dtype = DataType::Float16;
     let error = gguf::inspect_headers(&index, options, None).err().unwrap();
-    assert!(error.to_string().contains("F32"), "{error}");
+    assert!(error.to_string().contains("fixed-capacity"), "{error}");
     options.cache_dtype = DataType::Float32;
     assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }

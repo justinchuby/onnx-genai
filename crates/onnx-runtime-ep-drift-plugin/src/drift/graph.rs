@@ -400,6 +400,39 @@ fn pair_ordered_matmuls(
 
 // ScatterElements already operates on dense words. Keep an exported cache
 // in that layout when its only consumer can index the same dense storage.
+// Keep ONNX Attention's FP32 K/V signature while reading the original F16
+// cache directly. Only elide casts whose results are private to these reads.
+fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
+    graph.nodes.values().filter_map(|cast| {
+        let ([Some(input)], [Some(output)]) = (cast.inputs.as_slice(), cast.outputs.as_slice()) else {
+            return None;
+        };
+        if cast.has_runtime_artifact()
+            || !cast.overload.is_empty()
+            || crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
+            || graph.value(*input).dtype != DataType::Float16
+            || graph.value(*output).dtype != DataType::Float32
+            || graph.outputs.contains(output)
+        {
+            return None;
+        }
+        let shape = logical_shape(graph, *input).ok()?;
+        if !matches!(shape.as_slice(), [1, _, _, width] if *width > 0 && width.is_multiple_of(8))
+            || shape != logical_shape(graph, *output).ok()?
+        {
+            return None;
+        }
+        let uses = graph.uses(*output);
+        (!uses.is_empty() && uses.iter().all(|(id, slot)| {
+            let node = graph.node(*id);
+            matches!(slot, 1 | 2)
+                && node.inputs.get(4..).is_none_or(|past| past.iter().all(Option::is_none))
+                && matches!(node.outputs.as_slice(), [Some(_)])
+                && crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
+        })).then_some((*output, *input))
+    }).collect()
+}
+
 fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>> {
     let mut layouts = HashMap::new();
     for node in graph.nodes.values() {
@@ -877,6 +910,7 @@ fn compile_graph(
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
     let recurrent_layouts = recurrent_boundary_layouts(graph)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
+    let packed_cache_casts = packed_attention_casts(graph);
     let gate_views = recurrent_gate_transposes(graph)?;
     let mut gate_transposes = HashMap::new();
     let device_info = device.info()?;
@@ -1162,7 +1196,9 @@ fn compile_graph(
             values.insert(output, result[0].clone());
             continue;
         }
-        if skipped_views.contains(&id) {
+        if skipped_views.contains(&id)
+            || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output))
+        {
             continue;
         }
         if let Some((conv, view, source, full)) = conv_input_prefix(graph, node) {
@@ -1482,7 +1518,10 @@ fn compile_graph(
                 .map(|(slot, shape)| {
                     let empty_cache = shape.contains(&0);
                     slot.filter(|_| !empty_cache)
-                        .map(|id| bind_value(graph, &mut builder, &mut values, id))
+                        .map(|id| {
+                            let input = packed_cache_casts.get(&id).copied().unwrap_or(id);
+                            bind_value(graph, &mut builder, &mut values, input)
+                        })
                         .transpose()
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1533,11 +1572,12 @@ fn compile_graph(
                     &shapes,
                     bool_mask,
                     [1, 2].map(|slot| {
-                        node.inputs
-                            .get(slot)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|id| flat_cache_layouts.contains_key(&id))
+                        let id = node.inputs.get(slot).copied().flatten()?;
+                        if packed_cache_casts.contains_key(&id) {
+                            Some(crate::attention::FlatCache::PackedF16)
+                        } else {
+                            flat_cache_layouts.contains_key(&id).then_some(crate::attention::FlatCache::Float32)
+                        }
                     }),
                     limit,
                 )
@@ -1845,7 +1885,7 @@ fn compile_graph(
             && let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice()
             && matches!(
                 graph.value(*data).dtype,
-                DataType::Float32 | DataType::Int64
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Int64
             )
             && graph.value(*indices).dtype == DataType::Int64
             && graph.value(*updates).dtype == graph.value(*data).dtype
@@ -3192,15 +3232,18 @@ fn emit(
             )
             .map_err(|error| unsupported(node, error));
         }
-        if target == DataType::Float32 && matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+        if let (DataType::Float32, half @ (DataType::Float16 | DataType::BFloat16))
+        | (half @ (DataType::Float16 | DataType::BFloat16), DataType::Float32) = (dtype, target)
+        {
             let count = onnx_runtime_ir::checked_numel(&shape)
                 .ok_or_else(|| unsupported(node, "Cast element count overflows"))?;
-            return crate::cast::emit_graph_half_float(
+            return crate::cast::emit_graph_packed_float(
                 builder,
                 input,
-                dtype,
+                half,
                 tensor(graph, output)?,
                 count,
+                target == DataType::Float32,
             )
             .map_err(|error| unsupported(node, error));
         }
@@ -4591,6 +4634,31 @@ fn recurrent_query_geometry_uses_decode_cache_only_for_one_row() {
         graph.insert_node(recurrent);
         assert_eq!(single_query_past(&graph), (rows == 1).then_some(0));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_attention_cache_keeps_casts_that_are_observable() {
+    use onnx_runtime_ir::{Attribute, NodeId, static_shape};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 23);
+    let cache = graph.create_value(DataType::Float16, static_shape([1, 1, 8, 8]));
+    let cast = graph.create_value(DataType::Float32, static_shape([1, 1, 8, 8]));
+    let query = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 8]));
+    let result = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 8]));
+    for input in [cache, query] {
+        graph.add_input(input);
+    }
+    graph.add_output(result);
+    let mut widen = Node::new(NodeId(0), "Cast", vec![Some(cache)], vec![cast]);
+    widen.attributes.insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(widen);
+    graph.insert_node(Node::new(
+        NodeId(1), "Attention", vec![Some(query), Some(cast), Some(cast)], vec![result],
+    ));
+    assert_eq!(packed_attention_casts(&graph), HashMap::from([(cast, cache)]));
+    graph.add_output(cast);
+    assert!(packed_attention_casts(&graph).is_empty());
 }
 
 #[cfg(test)]

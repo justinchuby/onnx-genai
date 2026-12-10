@@ -30,6 +30,7 @@ impl HybridCausalLMTask {
         logits_indices_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
+        cache_dtype: DataType,
     ) -> Result<BuiltModel> {
         if task.sequence_source != SequenceInputKind::TokenIds {
             return Err(invalid(
@@ -45,6 +46,9 @@ impl HybridCausalLMTask {
             && !fixed_qsa
             && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
         let fixed_kv = fixed_qsa || fixed_sparse_qsa;
+        if cache_dtype == DataType::Float16 && !fixed_kv {
+            return Err(invalid("F16 QSA K/V requires a fixed-capacity cache profile"));
+        }
         if g.context == 0 || i64::try_from(g.context).is_err() {
             return Err(invalid(
                 "declared maximum context must be positive and fit INT64 state bounds",
@@ -110,12 +114,12 @@ impl HybridCausalLMTask {
                     let (key, mut k) = port(
                         &mut graph, i, "fixed_key",
                         &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                        DataType::Float32, PortMode::Fixed(0),
+                        cache_dtype, PortMode::Fixed(0),
                     )?;
                     let (value, mut v) = port(
                         &mut graph, i, "fixed_value",
                         &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                        DataType::Float32, PortMode::Fixed(0),
+                        cache_dtype, PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
                     v.role = Some(StatePortRole::Value);

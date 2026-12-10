@@ -111,7 +111,7 @@ pub(crate) fn emit_checked(
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let invalid = || {
-        EpError::KernelFailed("Drift ScatterElements requires matching nonempty FP32/INT64 data and updates, INT64 indices, a valid axis, and bounded geometry".into())
+        EpError::KernelFailed("Drift ScatterElements requires matching nonempty FP32, INT64 or aligned packed half data and updates, INT64 indices, a valid axis, and bounded geometry".into())
     };
     let ([data, indices, updates], [shape, index_shape, update_shape]) = (inputs, shapes) else {
         return Err(invalid());
@@ -134,14 +134,37 @@ pub(crate) fn emit_checked(
     }
     let reduction = ScatterReduction::parse(node, opset)
         .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+    let packed_half = matches!(dtype, DataType::Float16 | DataType::BFloat16);
+    let packed_shapes;
+    let (shape, update_shape) = if packed_half {
+        if reduction != ScatterReduction::None
+            || axis + 1 == shape.len()
+            || shape.last() != update_shape.last()
+            || !shape.last().is_some_and(|&n| n > 0 && n.is_multiple_of(8))
+            || index_shape.last() != Some(&1)
+        {
+            return Err(EpError::KernelFailed(
+                "packed half ScatterElements requires overwrite with a shared index per aligned row".into(),
+            ));
+        }
+        packed_shapes = [shape, update_shape].map(|logical| {
+            let mut words = logical.clone();
+            *words.last_mut().expect("validated channel axis") /= 2;
+            words
+        });
+        (&packed_shapes[0], &packed_shapes[1])
+    } else {
+        (shape, update_shape)
+    };
     let (word_width, scalar, ty) = match dtype {
         DataType::Float32 => (1, Scalar::F32, "float4"),
+        DataType::Float16 | DataType::BFloat16 => (1, Scalar::I32, "int4"),
         DataType::Int64 => (2, Scalar::I32, "int4"),
         _ => return Err(invalid()),
     };
     // A channel-broadcast index selects the same destination for all four
     // words of an aligned FP32 slice.
-    let vector_update = dtype == DataType::Float32
+    let vector_update = (dtype == DataType::Float32 || packed_half)
         && reduction == ScatterReduction::None
         && axis + 1 < shape.len()
         && shape
@@ -150,7 +173,7 @@ pub(crate) fn emit_checked(
         && shape.last() == update_shape.last()
         && index_shape.last() == Some(&1);
     let update = match (dtype, reduction) {
-        (DataType::Float32, ScatterReduction::None) if vector_update => {
+        (DataType::Float32 | DataType::Float16 | DataType::BFloat16, ScatterReduction::None) if vector_update => {
             "result = args.values.Read(0, 0, element / 4);".to_owned()
         }
         (DataType::Float32, ScatterReduction::None) => {
@@ -224,7 +247,7 @@ MAIN_FUNCTION($0) {{
   bool valid = index.y == (selected < 0 ? -1 : 0)
       && selected >= -{extent} && selected < {extent};
   if (valid && selected < 0) selected += {extent};
-  float4 replacement;
+  {ty} replacement;
   if (valid && (slice / {stride}) % {extent} == selected) {{
     int row = slice / ({stride} * {extent});
     replacement = args.values.Read(0, 0, row * {stride} + slice % {stride});

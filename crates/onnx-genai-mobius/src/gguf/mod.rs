@@ -152,6 +152,7 @@ enum ResolvedKind {
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
+        cache_dtype: DataType,
     },
 }
 impl ResolvedDecoder {
@@ -275,7 +276,7 @@ impl ResolvedDecoder {
             }
             ResolvedKind::Sequential(module) => module.build(task, limits),
             ResolvedKind::Lfm3(module) => module.build(task, limits),
-            ResolvedKind::Hybrid { facts, module } => {
+            ResolvedKind::Hybrid { facts, module, cache_dtype } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
@@ -287,6 +288,7 @@ impl ResolvedDecoder {
                     logits_indices_input,
                     prefer_fixed_qsa,
                     prefer_fixed_sparse_qsa,
+                    *cache_dtype,
                 )
             }
         }
@@ -362,8 +364,8 @@ fn resolve_header_topology(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
-        if options.cache_dtype != DataType::Float32 {
-            return Err(MobiusError::InvalidArgument("hybrid text task currently declares F32 KV/recurrent/convolution state; select Float32 state storage instead of silently changing its numerical contract".into()));
+        if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
+            return Err(MobiusError::InvalidArgument("hybrid text task requires F32 or fixed-capacity F16 K/V storage".into()));
         }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
             index,
@@ -379,6 +381,7 @@ fn resolve_header_topology(
             model: ResolvedKind::Hybrid {
                 facts: Box::new(facts),
                 module: Box::new(module),
+                cache_dtype: options.cache_dtype,
             },
         })
     } else {
