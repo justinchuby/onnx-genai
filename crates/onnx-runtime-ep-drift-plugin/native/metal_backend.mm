@@ -330,14 +330,13 @@ size_t FlatPortBytes(const ml_drift::TensorDescriptor &descriptor) {
   return batch * shape.b * sizeof(uint32_t);
 }
 
-// Flat, four-channel-aligned buffers have the same logical and Metal layout.
+// Borrow only when the logical port and physical Metal buffer are byte-identical.
 auto FlatSharedBuffer(ml_drift::metal::MetalSpatialTensor &tensor,
                      const TensorPort &port, size_t bytes)
     -> std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter> {
   const auto descriptor = tensor.GetDescriptor();
-  const auto shape = descriptor.GetBHWDCShape();
-  if (shape.b != 1 || shape.h != 1 || shape.w != 1 || shape.d != 1 ||
-      shape.c <= 0 || shape.c % 4 != 0 ||
+  if (FlatPortBytes(descriptor) != bytes ||
+      descriptor.GetDataType() != port.dtype ||
       descriptor.GetBHWCShape() != port.shape ||
       tensor.GetMemorySizeInBytes() != bytes) {
     return std::nullopt;
