@@ -928,16 +928,18 @@ fn compile_graph(
         for node in graph.nodes.values() {
             if let Some(pattern) = super::packed_rhs_matmul::Match::recognize(graph, node) {
                 skipped_views.extend(pattern.views);
+                skipped_views.extend(pattern.relu.map(|(id, _)| id));
                 packed_rhs_matmuls.insert(node.id, pattern);
             }
         }
     }
     if graph_timer().is_some() {
         eprintln!(
-            "drift-packed-f16-cache attention_reads={} rhs_matmuls={} scatter_updates={}",
+            "drift-packed-f16-cache attention_reads={} rhs_matmuls={} scatter_updates={} rhs_relu={}",
             packed_cache_casts.len(),
             packed_rhs_matmuls.len(),
-            packed_update_casts.len()
+            packed_update_casts.len(),
+            packed_rhs_matmuls.values().filter(|pattern| pattern.relu.is_some()).count()
         );
     }
     let mut prefill_transposes = Vec::new();
@@ -1193,11 +1195,14 @@ fn compile_graph(
             continue;
         }
         if let Some(pattern) = packed_rhs_matmuls.remove(&id) {
-            let output = node.output_values().next().expect("validated MatMul output");
+            let output = pattern.relu.map_or_else(
+                || node.output_values().next().expect("validated MatMul output"),
+                |(_, output)| output,
+            );
             let left = bind_value(graph, &mut builder, &mut values, pattern.left)?;
             let right = bind_value(graph, &mut builder, &mut values, pattern.right)?;
             let result = super::packed_rhs_matmul::emit(
-                &mut builder, &left, &right, tensor(graph, output)?,
+                &mut builder, &left, &right, tensor(graph, output)?, pattern.relu.is_some(),
             ).map_err(|error| unsupported(node, error))?;
             values.insert(output, result);
             continue;

@@ -9,6 +9,7 @@ pub(super) struct Match {
     pub(super) left: ValueId,
     pub(super) right: ValueId,
     pub(super) views: [NodeId; 3],
+    pub(super) relu: Option<(NodeId, ValueId)>,
 }
 
 impl Match {
@@ -74,6 +75,7 @@ impl Match {
             left: *left,
             right: *right,
             views: [cast.id, transpose.id, expand.id],
+            relu: private_relu(graph, *output),
         })
     }
 }
@@ -83,6 +85,30 @@ fn plain(node: &Node, op: &str) -> bool {
         && node.op_type == op
         && node.overload.is_empty()
         && !node.has_runtime_artifact()
+}
+
+fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
+    if graph.outputs.contains(&input) {
+        return None;
+    }
+    let uses = graph.uses(input);
+    let [(id, 0)] = uses.as_slice() else {
+        return None;
+    };
+    let relu = graph.node(*id);
+    let [Some(output)] = relu.outputs.as_slice() else {
+        return None;
+    };
+    if !plain(relu, "Relu")
+        || !relu.attributes.is_empty()
+        || relu.inputs.as_slice() != [Some(input)]
+        || graph.effective_opset(relu).is_none_or(|opset| opset < 6)
+        || graph.value(*output).dtype != DataType::Float32
+        || super::graph::logical_shape(graph, *output).ok()? != super::graph::logical_shape(graph, input).ok()?
+    {
+        return None;
+    }
+    Some((*id, *output))
 }
 
 fn private_producer<'a>(
@@ -105,6 +131,7 @@ pub(super) fn emit(
     left: &Value,
     right: &Value,
     output: Tensor,
+    relu: bool,
 ) -> Result<Value> {
     let [1, queries, heads, keys] = output.shape() else {
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
@@ -112,6 +139,11 @@ pub(super) fn emit(
     let depth = left.shape()[3];
     let rows = u32::try_from(i64::from(queries) * i64::from(heads))
         .map_err(|_| super::invalid("packed broadcast MatMul row count exceeds GPU indexing"))?;
+    let epilogue = if relu {
+        "result = max(result, ucl::Init<float4>(0.0f));"
+    } else {
+        ""
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -136,7 +168,10 @@ MAIN_FUNCTION($0) {{
   float4 result = ucl::Init<float4>(
       ucl::SubGroupBroadcast(partial, 0u), ucl::SubGroupBroadcast(partial, 8u),
       ucl::SubGroupBroadcast(partial, 16u), ucl::SubGroupBroadcast(partial, 24u));
-  if (lane == 0) args.output.Write(result, head, query, slice);
+  if (lane == 0) {{
+    {epilogue}
+    args.output.Write(result, head, query, slice);
+  }}
 }}
 "#
     );
@@ -211,6 +246,17 @@ mod tests {
         assert_eq!(pattern.left, q);
         assert_eq!(pattern.right, pool);
         assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)]);
+
+        let activated = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 9]));
+        graph.insert_node(Node::new(
+            NodeId(4), "Relu", vec![Some(output)], vec![activated],
+        ));
+        assert!(Match::recognize(&graph, graph.node(matmul)).unwrap().relu.is_none());
+        graph.set_outputs(vec![activated]);
+        assert_eq!(
+            Match::recognize(&graph, graph.node(matmul)).unwrap().relu,
+            Some((NodeId(4), activated))
+        );
 
         graph.add_output(widened);
         assert!(Match::recognize(&graph, graph.node(matmul)).is_none());
