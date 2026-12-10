@@ -66,12 +66,7 @@ pub(crate) fn port(
     }
     let tensor = graph.input(&input, dtype, dims)?;
     let contract = TensorContract {
-        dtype: if dtype == DataType::Int64 {
-            "int64"
-        } else {
-            "float32"
-        }
-        .into(),
+        dtype: crate::io::dtype_name(dtype).into(),
         shape: contract_shape,
         optional: false,
         batch_layout: BatchLayout::RequestAligned { axis: 0 },

@@ -50,7 +50,7 @@ impl<'a> BoundLayers<'a> {
                             ordinal,
                             role,
                             &shape,
-                            DataType::Float32,
+                            attention.cache_dtype,
                             PortMode::Bounded {
                                 axis: 2,
                                 name: "audio_past_tokens",

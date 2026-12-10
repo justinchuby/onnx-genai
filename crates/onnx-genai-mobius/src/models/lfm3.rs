@@ -29,6 +29,7 @@ pub(crate) struct Attention {
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
     pub(crate) head_width: usize,
+    pub(crate) cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -74,7 +75,7 @@ impl Attention {
             CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
-                cache_dtype: DataType::Float32,
+                cache_dtype: self.cache_dtype,
                 scale: None,
                 softcap: None,
                 mask: CausalAttentionMask::AppendOrder {
@@ -227,7 +228,7 @@ impl Lfm3 {
                         i,
                         "key",
                         &shape,
-                        DataType::Float32,
+                        m.cache_dtype,
                         mode(StatePortRole::Key),
                     )?;
                     let (value, v) = port(
@@ -235,7 +236,7 @@ impl Lfm3 {
                         i,
                         "value",
                         &shape,
-                        DataType::Float32,
+                        m.cache_dtype,
                         mode(StatePortRole::Value),
                     )?;
                     (

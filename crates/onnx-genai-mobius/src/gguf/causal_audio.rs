@@ -184,6 +184,7 @@ impl Sources {
                     heads: g.heads,
                     kv_heads: g.kv_heads,
                     head_width,
+                    cache_dtype: DataType::Float32,
                     window: g.window.clone(),
                 }))
             };

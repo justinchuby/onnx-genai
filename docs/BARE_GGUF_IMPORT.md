@@ -39,6 +39,15 @@ Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
 codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
+For LFM3, the selected graph KV storage applies to attention keys and values,
+not short-convolution history. Keys are rounded after normalization/RoPE and
+values after projection, before attention; attention accumulation remains
+Float32. Short-convolution history and audio-component state remain Float32.
+Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
+to use half-precision backbone KV. The canonical attention graph currently
+widens stored KV for computation, so half-sized retained state does not imply
+a direct half-storage attention kernel or a measured speedup.
+
 ## Realtime audio companion
 
 For a supported realtime audio GGUF and its matching original `mmproj`, supply

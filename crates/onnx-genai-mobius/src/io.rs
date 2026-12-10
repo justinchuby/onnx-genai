@@ -1,7 +1,7 @@
 //! Graph-interface projection into the existing lower typed contract.
 use crate::{GraphTensorInfo, MobiusError, ModelGraphInfo, Result};
 use onnx_runtime_ir::{DataType, Graph};
-fn dtype_name(dtype: DataType) -> &'static str {
+pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
     match dtype {
         DataType::Undefined => "undefined",
         DataType::Float32 => "float32",

@@ -168,7 +168,12 @@ impl Fixture {
         &self.values[&format!("blk.{layer}.{role}.weight")]
     }
 
-    fn expected(&self, end: usize, local_window: usize) -> BTreeMap<String, Vec<f32>> {
+    fn expected(
+        &self,
+        end: usize,
+        local_window: usize,
+        cache_dtype: DataType,
+    ) -> BTreeMap<String, Vec<f32>> {
         let mut outputs = BTreeMap::<String, Vec<f32>>::new();
         let mut history = [[0.; KERNEL - 1]; H];
         let mut cache: [[Vec<f32>; 2]; 2] = std::array::from_fn(|_| [vec![], vec![]]);
@@ -222,8 +227,14 @@ impl Fixture {
                         r
                     };
                     let [keys, vals] = &mut cache[i - 1];
-                    keys.extend(rotate(&k, norm("attn_k_norm")));
-                    vals.extend(v);
+                    let store = |value| match cache_dtype {
+                        DataType::Float32 => value,
+                        DataType::Float16 => half::f16::from_f32(value).to_f32(),
+                        DataType::BFloat16 => half::bf16::from_f32(value).to_f32(),
+                        other => panic!("unsupported scalar KV storage {other:?}"),
+                    };
+                    keys.extend(rotate(&k, norm("attn_k_norm")).into_iter().map(store));
+                    vals.extend(v.into_iter().map(store));
                     let gate = matvec(norm("attn_gate"), &h);
                     let context = q
                         .chunks_exact(d)
@@ -336,11 +347,32 @@ fn options() -> BuildOptions {
     }
 }
 
+fn tensor_values(tensor: &Tensor) -> Vec<f32> {
+    match tensor.dtype {
+        DataType::Float32 => tensor.to_vec_f32(),
+        DataType::Float16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        DataType::BFloat16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        other => panic!("unexpected Native output dtype {other:?}"),
+    }
+}
+
 #[test]
 fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weights() {
-    for (packed, window) in [false, true]
+    for (cache_dtype, packed, window) in [DataType::Float32, DataType::Float16, DataType::BFloat16]
         .into_iter()
-        .flat_map(|packed| [1, WINDOW, IDS.len() + 1].map(|w| (packed, w)))
+        .flat_map(|dtype| {
+            [false, true].into_iter().flat_map(move |packed| {
+                [1, WINDOW, IDS.len() + 1].map(move |window| (dtype, packed, window))
+            })
+        })
     {
         let mut fixture = Fixture::new(packed);
         fixture
@@ -361,9 +393,32 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             || Ok(()),
         )
         .unwrap();
-        let built = gguf::build(&group, options()).unwrap();
+        let built = gguf::build(
+            &group,
+            BuildOptions {
+                cache_dtype,
+                ..options()
+            },
+        )
+        .unwrap();
         assert_eq!(built.max_sequence_length, 8);
         assert_eq!(built.decoder.state_groups.len(), 3);
+        for (i, group) in built.decoder.state_groups.iter().enumerate() {
+            let dtype = if i == 0 {
+                "float32"
+            } else {
+                match cache_dtype {
+                    DataType::Float32 => "float32",
+                    DataType::Float16 => "float16",
+                    DataType::BFloat16 => "bfloat16",
+                    _ => unreachable!(),
+                }
+            };
+            for port in &group.ports {
+                assert_eq!(port.contract.dtype, dtype);
+                assert_eq!(port.initializer.as_ref().unwrap().contract.dtype, dtype);
+            }
+        }
         let metadata = onnx_genai_mobius::metadata::decoder_metadata(
             built.decoder.clone(),
             0,
@@ -427,8 +482,8 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             );
         }
         let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
-        let full = fixture.expected(IDS.len(), window);
-        let no_window = fixture.expected(IDS.len(), IDS.len());
+        let full = fixture.expected(IDS.len(), window, cache_dtype);
+        let no_window = fixture.expected(IDS.len(), IDS.len(), cache_dtype);
         if window < IDS.len() {
             assert!(
                 full["logits"]
@@ -451,7 +506,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                         } else {
                             format!("past_key_values.{i}.{role}")
                         },
-                        Tensor::zeros(DataType::Float32, vec![1, 1, 0, d]).unwrap(),
+                        Tensor::zeros(cache_dtype, vec![1, 1, 0, d]).unwrap(),
                     );
                 }
             }
@@ -468,7 +523,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                     .cloned()
                     .zip(session.run(&inputs).unwrap())
                     .collect();
-                let expected = fixture.expected(end, window);
+                let expected = fixture.expected(end, window, cache_dtype);
                 assert_eq!(expected.len(), actual.len());
                 for (name, tensor) in actual {
                     let e = &expected[&name];
@@ -477,13 +532,22 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                         "last_hidden_state" => &e[start * H..],
                         _ => &e[..],
                     };
-                    let a = tensor.try_as_slice_f32().unwrap();
+                    let expected_dtype = if name == "logits"
+                        || name == "last_hidden_state"
+                        || name.ends_with("shortconv")
+                    {
+                        DataType::Float32
+                    } else {
+                        cache_dtype
+                    };
+                    assert_eq!(tensor.dtype, expected_dtype, "{name}");
+                    let a = tensor_values(&tensor);
                     assert_eq!(a.len(), e.len(), "{name}");
                     for (i, (&a, &e)) in a.iter().zip(e).enumerate() {
                         let tolerance = if packed { 0.025 } else { 0.0004 };
                         assert!(
                             (a - e).abs() <= tolerance * (1. + e.abs()),
-                            "{name}[{i}] at {start}..{end}, packed={packed}: Native {a}, scalar {e}"
+                            "{name}[{i}] at {start}..{end}, packed={packed}, cache={cache_dtype:?}: Native {a}, scalar {e}"
                         );
                     }
                     if let Some(state) = name.strip_prefix("present_state.") {
@@ -530,6 +594,25 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
         .unwrap();
     field.2[12] = 1;
     assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
+
+    let fixture = Fixture::new(false);
+    let bytes = fixture.bytes();
+    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
+    for cache_dtype in [DataType::Int8, DataType::Float64] {
+        let error = gguf::inspect_headers(
+            &index,
+            BuildOptions {
+                cache_dtype,
+                ..options()
+            },
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("select Float32, Float16 or BFloat16 attention KV storage"));
+        assert!(error.contains("short-convolution history remains Float32"));
+    }
 }
 
 #[test]
