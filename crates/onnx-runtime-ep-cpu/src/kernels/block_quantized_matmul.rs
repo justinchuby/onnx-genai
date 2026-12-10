@@ -33,7 +33,7 @@ use super::matmul::dense_workspace;
 #[cfg(test)]
 use super::matmul::gemm_with_backend;
 use super::packed_bytes::{PackedByteDigest, PackedByteSource};
-use super::packed_projection::{PackedProjectionPlan, validate_format};
+use super::packed_projection::{self, PackedProjectionPlan, validate_format};
 use super::projection_input::ProjectionInput;
 use crate::dtype::write_dense_f32_narrow;
 use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
@@ -284,14 +284,31 @@ impl PreparedProjection {
 
 struct BlockNodeState {
     cache: WeightCache<DenseWeightCacheKey>,
+    /// Persistent explicit-q8_k Q4_K rows8 repack, governed like derived
+    /// weights; pressure reclaim or a declined grant falls back to the
+    /// original-layout tiled dots.
+    rows8: WeightCache<Rows8Key, Vec<u8>>,
     identity: DenseWeightIdentity,
 }
 impl BlockNodeState {
     fn new(cache: WeightCache<DenseWeightCacheKey>) -> Arc<Self> {
+        let rows8 = WeightCache::new(cache.memory().clone(), usize::MAX);
         Arc::new(Self {
             cache,
+            rows8,
             identity: Default::default(),
         })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Rows8Key {
+    source: Arc<DenseWeightCacheKey>,
+    bytes: usize,
+}
+impl super::weight_cache::WeightCacheKey for Rows8Key {
+    fn weight_bytes(&self) -> Result<usize> {
+        Ok(self.bytes)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -971,6 +988,21 @@ impl BlockQuantizedMatMulKernel {
         let Some((dense, dense_bytes, cache_budget)) = dense else {
             let packed = source.read(&mut packed_lane)?;
             let result = output_staging.initialized_prefix(result_elements)?;
+            if let Some(rows8) = self.rows8_weight(&inputs[1], &source, packed)? {
+                packed_projection::q8_k_rows8::project(
+                    self.format,
+                    packed,
+                    rows8.as_slice(),
+                    activations,
+                    m,
+                    self.k,
+                    self.n,
+                    bias,
+                    &mut scratch,
+                    result,
+                )?;
+                return write_dense_f32_narrow(OP, &mut outputs[0], result);
+            }
             plan.project(
                 self.format,
                 packed,
@@ -1004,6 +1036,52 @@ impl BlockQuantizedMatMulKernel {
             }
         }
         write_dense_f32_narrow(OP, &mut outputs[0], result)
+    }
+
+    /// The governed persistent rows8 repack for an explicit q8_k Q4_K
+    /// projection with a constant weight, built once per weight identity.
+    fn rows8_weight(
+        &self,
+        view: &TensorView,
+        source: &PackedByteSource,
+        packed: &[u8],
+    ) -> Result<Option<Arc<super::weight_cache::GrantedWeight<Vec<u8>>>>> {
+        if self.arithmetic != ActivationArithmetic::Q8K || !self.packed_b_constant {
+            return Ok(None);
+        }
+        let Some(bytes) = packed_projection::q8_k_rows8::bytes(self.format, self.k, self.n) else {
+            return Ok(None);
+        };
+        let key = Rows8Key {
+            source: self.node_state.identity.resolve(
+                view,
+                self.format,
+                self.k,
+                self.n,
+                0,
+                None,
+                || source.digest(),
+            )?,
+            bytes,
+        };
+        if let Some(weight) = self.node_state.rows8.get(&key) {
+            return Ok(Some(weight));
+        }
+        match self
+            .node_state
+            .rows8
+            .load_group(&[WeightSpec::cached(&key)?], |_, target| {
+                packed_projection::q8_k_rows8::repack(packed, self.k, self.n, target)
+            })? {
+            WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
+            WeightLoad::Declined(reason) => {
+                onnx_runtime_ep_api::record_kernel_variant!(
+                    "packed_projection.q8_k.rows8_declined",
+                    "persistent rows8 repack grant of {bytes} bytes declined: {reason}; using original-layout tiled dots"
+                );
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(test)]

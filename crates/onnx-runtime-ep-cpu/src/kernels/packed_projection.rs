@@ -87,6 +87,45 @@ impl PackedProjectionPlan {
     }
 }
 
+/// Persistent-weight rows8 support for explicit q8_k Q4_K projections.
+pub(super) mod q8_k_rows8 {
+    use super::*;
+
+    /// Repacked byte count when `format`/`n` admit rows8, else `None`.
+    pub(in crate::kernels) fn bytes(format: BlockFormat, k: usize, n: usize) -> Option<usize> {
+        (q8_k::KFormat::from_format(format).ok() == Some(q8_k::KFormat::Q4K)
+            && n >= q8_k::ROWS8
+            && k != 0)
+            .then(|| q8_k::q4_k_rows8_bytes(k, n))
+            .flatten()
+    }
+    pub(in crate::kernels) fn repack(
+        packed: &[u8],
+        k: usize,
+        n: usize,
+        target: &mut [u8],
+    ) -> Result<()> {
+        q8_k::repack_q4_k_rows8(packed, k, n, target)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn project(
+        format: BlockFormat,
+        packed: &[u8],
+        rows8: &[u8],
+        input: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+        bias: Option<&[f32]>,
+        scratch: &mut ProjectionScratch<'_>,
+        output: &mut [f32],
+    ) -> Result<()> {
+        q8_k::project_rows8(
+            format, packed, rows8, input, rows, k, n, bias, scratch, output,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum DotFormat {
     Q8_0,

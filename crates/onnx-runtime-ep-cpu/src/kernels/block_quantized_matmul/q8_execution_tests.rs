@@ -173,3 +173,54 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         .unwrap();
     assert!(y.to_f32().iter().all(|x| x.is_finite()));
 }
+
+#[test]
+fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
+    use onnx_runtime_ir::dequantize_packed::Format;
+    let (k, n, rows) = (300usize, 13usize, 3usize);
+    let format = BlockFormat::Onnx(Format::Q4K);
+    let mut w = packed_for_format(format, 1, n, k);
+    for block in w.chunks_exact_mut(format.block_bytes()) {
+        block[2..4].copy_from_slice(&half::f16::from_f32(0.0625).to_le_bytes());
+    }
+    let blocks = k.div_ceil(format.qk());
+    let b = Owned::u8(&[n, blocks, format.block_bytes()], &w);
+    let x: Vec<f32> = (0..rows * k)
+        .map(|i| ((i * 31 % 89) as f32 - 44.) / 9.)
+        .collect();
+    let a = Owned::f32(&[rows, k], &x);
+    let bias = Owned::f32(&[n], &(0..n).map(|i| i as f32 - 6.).collect::<Vec<_>>());
+    let run = |constant: bool| {
+        let kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            arithmetic: ActivationArithmetic::Q8K,
+            k,
+            n,
+            format,
+            packed_b_constant: constant,
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::new(Default::default(), 1 << 20)),
+        };
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let mut y = Owned::zeros_f32(&[rows, n]);
+            kernel
+                .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
+                .unwrap();
+            results.push(y.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(kernel.node_state.cache.activity(), (0, 0));
+        let (entries, bytes) = kernel.node_state.rows8.stats();
+        if constant {
+            assert_eq!((entries, bytes), (1, blocks * 1216));
+            assert_eq!(kernel.node_state.rows8.activity(), (1, 1));
+        } else {
+            assert_eq!((entries, bytes), (0, 0));
+        }
+        results.remove(0)
+    };
+    let streamed = run(false);
+    assert!(streamed.iter().all(|&v| f32::from_bits(v).is_finite()));
+    assert_eq!(run(true), streamed);
+}
