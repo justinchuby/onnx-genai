@@ -3,8 +3,8 @@
 //! --plan-only loads and compiles original weights, but returns before decoder forward.
 use anyhow::{Context, ensure};
 use onnx_genai_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostArenaCapacities,
-    NativePluginHostResources,
+    Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice,
+    NativePluginHostArenaCapacities, NativePluginHostResources,
 };
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
@@ -60,9 +60,19 @@ mod arena_capacity_tests {
     }
 }
 
+fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
+    match value {
+        "float32" => Ok(ImportedKvStorage::Float32),
+        "float16" => Ok(ImportedKvStorage::Float16),
+        "bfloat16" => Ok(ImportedKvStorage::Bfloat16),
+        _ => anyhow::bail!("invalid GGUF K/V storage {value:?}; use float32, float16, or bfloat16"),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
+    let mut kv_storage = None;
     let mut benchmark = None;
     let mut last_logits = false;
     let mut greedy_feedback = false;
@@ -79,6 +89,11 @@ fn main() -> anyhow::Result<()> {
                 );
                 plugin_entries.push((args[1].clone(), args[2].clone()));
                 args.drain(..3);
+            }
+            Some("--kv-storage") => {
+                ensure!(args.len() >= 2 && kv_storage.is_none(), "--kv-storage requires one storage type");
+                kv_storage = Some(parse_kv_storage(&args[1])?);
+                args.drain(..2);
             }
             Some("--plan-only") => {
                 plan_only = true;
@@ -217,7 +232,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -287,6 +302,14 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     config.limits.host_ram_limit = onnx_genai_scheduler::ResourceLimit::Bytes(host_bytes);
+    if let Some(storage) = kv_storage {
+        config.gguf_import.kv_storage = storage;
+    }
+    let gguf_kv_storage = match config.gguf_import.kv_storage {
+        ImportedKvStorage::Float32 => "float32",
+        ImportedKvStorage::Float16 => "float16",
+        ImportedKvStorage::Bfloat16 => "bfloat16",
+    };
     let load_begin = std::time::Instant::now();
     let mut engine = Engine::from_dir(std::path::Path::new(&args[0]), config).context(
         "load original checkpoint with explicit Native placement and load context ceiling",
@@ -365,6 +388,17 @@ fn main() -> anyhow::Result<()> {
             "inputs":source.inputs.iter().map(|v| v.0).collect::<Vec<_>>(),
             "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
     }).collect();
+    let state_ports = |ports: &[onnx_runtime_ir::ValueId], prefixes: &[&str]| {
+        ports.iter().filter_map(|&port| {
+            let value = graph.value(port);
+            let name = value.name.as_deref()?;
+            prefixes.iter().any(|prefix| name.starts_with(prefix)).then(|| {
+                serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype)})
+            })
+        }).collect::<Vec<_>>()
+    };
+    let state_inputs = state_ports(&graph.inputs, &["past_state.", "past_key_values."]);
+    let state_outputs = state_ports(&graph.outputs, &["present_state.", "present."]);
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)
@@ -376,7 +410,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(

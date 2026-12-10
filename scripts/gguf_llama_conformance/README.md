@@ -131,6 +131,11 @@ to GPU execution. Record the source revisions and build settings of the loaded
 Drift libraries alongside the result directory. The standalone `llama_checkpoint_probe` accepts
 `--ubatch-size N` to cap the physical prefill microbatch. Benchmark output
 records the resolved `ubatch_size`, so comparisons can verify the batch setting.
+Use `--kv-storage float16` on the benchmark driver to require F16 K/V on
+both probes. For fixed sparse QSA, also pass
+`--native-env=NXRT_DRIFT_FIXED_SPARSE_QSA=1` and use a context ceiling that
+permits the intended prompt and decode lengths. The Native plan lists the
+actual state tensor dtypes.
 
 The driver alternates process order across pairs and excludes warmups from the
 reported prefill and steady-state cached decode rates. Both probes use the same
