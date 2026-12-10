@@ -25,8 +25,9 @@ credentials. It connects directly to the native `/v1/realtime` WebSocket.
    python -m http.server 8765 --bind 127.0.0.1 --directory examples\realtime
    ```
 
-3. Open **http://localhost:8765**, check the WebSocket URL and model, and click
-   **Connect**. Send text, or **Start microphone**, speak, **Stop recording**,
+3. Open **http://localhost:8765**, expand **Server settings** if the WebSocket URL
+   or model needs changing, and click **Connect**. Send text, or **Start talking**,
+   speak, tap the microphone again (or **Stop recording**),
    then **Commit audio & respond**. Try “What is two plus two? Answer briefly.”
    Model is the server's `--model-id`, **not** a GGUF path. When using one
    worker, keep only one tab connected; Disconnect releases that worker.
@@ -59,6 +60,13 @@ server context. Click Connect to begin again. The demo retains up to 20 turns
 and 32 MiB of decoded history audio; older replay buffers are explicitly marked
 as released if the audio limit is reached. Local form, microphone-permission and
 playback errors do not reset a healthy model conversation.
+
+The voice-first input layout takes general interaction inspiration from
+[LiquidAI's WebGPU demo](https://huggingface.co/spaces/LiquidAI/LFM3-Omni-2B-WebGPU),
+with original styling and no copied assets or model-loader code. Enter sends
+the compact message composer; Shift+Enter inserts a newline. Space is never
+intercepted for microphone capture. **Hide conversation** only hides the
+transcript; it does not reset context or stop receiving replies.
 
 ## Limitations and troubleshooting
 
@@ -98,4 +106,6 @@ start/stop/commit with a synthetic browser input device, and resource cleanup.
 They also cover same-socket multi-turn history/replay, generation/playback
 indicators, recoverable form/permission/playback errors, connection races,
 snapshotted response options and bounded history audio eviction.
+Composer keyboard/IME behavior, microphone toggle state and transcript visibility
+are exercised without using the model worker.
 Synthetic-device testing is not a physical microphone or listening-quality test.

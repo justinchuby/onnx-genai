@@ -4,17 +4,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Native realtime demo</title>
 <style>
-  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
-  body { max-width: 760px; margin: 32px auto; padding: 0 20px; }
-  h1 { font-size: 1.6rem; }
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; --accent: light-dark(#126959, #85dbc5); }
+  body { max-width: 820px; margin: 24px auto; padding: 0 20px; background: light-dark(#f6f8f7, #101716); }
+  h1 { font-size: 1.5rem; margin-bottom: 4px; }
+  h2 { font-size: 1.3rem; margin: 14px 0 6px; }
   p { line-height: 1.5; }
-  label { display: block; margin: 12px 0; }
-  input, textarea, select, button { font: inherit; padding: 8px; }
+  label { display: block; margin: 10px 0; }
+  input, textarea, select, button { font: inherit; padding: 9px; border: 1px solid #8886; border-radius: 8px; }
   input, textarea { box-sizing: border-box; width: 100%; }
-  textarea { min-height: 90px; resize: vertical; }
-  button { cursor: pointer; margin: 4px 4px 4px 0; }
+  textarea { min-height: 44px; max-height: 144px; resize: vertical; }
+  button { cursor: pointer; margin: 4px 4px 4px 0; background: transparent; }
+  button:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
   button:disabled { cursor: default; opacity: .5; }
-  fieldset { border: 1px solid #8886; border-radius: 8px; margin: 18px 0; padding: 16px; }
+  fieldset { min-width: 0; border: 1px solid #8885; border-radius: 14px; margin: 18px 0; padding: 16px; background: light-dark(#fff, #17201e); }
+  summary { cursor: pointer; padding: 8px 0; }
+  details small { display: block; }
+  .connectionRow, .options, .sectionHeading { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .connectionRow #status { flex: 1; margin: 0; font-size: .9rem; }
+  .options label { display: flex; align-items: center; gap: 8px; }
+  #budget { width: 6em; }
+  .voice { text-align: center; padding: 12px 0; }
+  .voice small { display: block; max-width: 480px; margin: 0 auto; }
+  #record { width: 142px; height: 142px; border-radius: 50%; border: 2px solid var(--accent); color: var(--accent); font-weight: 600; }
+  #record::before { content: ""; display: block; width: 12px; height: 26px; border: 2px solid currentColor; border-radius: 9px; margin: 0 auto 10px; }
+  #record[aria-pressed="true"] { border-color: light-dark(#ae2440, #ff9aaf); color: light-dark(#ae2440, #ff9aaf); box-shadow: 0 0 0 7px #c34a651a; }
+  #recording { margin: 8px 0; }
+  .composer { display: flex; align-items: flex-end; gap: 8px; margin-top: 20px; }
+  .composer textarea { flex: 1; min-width: 0; }
+  #send, #connect { background: var(--accent); color: light-dark(#fff, #10271f); border-color: transparent; }
+  #send { margin: 0; min-height: 44px; }
+  .hint { margin: 6px 0; font-size: .85rem; }
+  .sectionHeading h2 { flex: 1; margin: 0; }
+  #toggleTranscript { font-size: .85rem; }
   #status { font-weight: 600; }
   #error { color: light-dark(#a30d16, #ff9492); white-space: pre-wrap; }
   #answer { white-space: pre-wrap; min-height: 50px; overflow-wrap: anywhere; }
@@ -26,46 +47,58 @@
   .turn[data-role="user"] { background: #8881; }
   .turnText { white-space: pre-wrap; overflow-wrap: anywhere; }
   .turnState { font-size: .85rem; margin-left: 10px; }
-  small, #metrics { color: light-dark(#555, #bbb); }
+  small, .hint, #metrics { color: light-dark(#555, #bbb); }
 </style>
 <h1>Native realtime demo</h1>
-<p>Text and push-to-talk audio over <code>/v1/realtime</code>. Speech is buffered
-  until the response completes, then played without generation gaps. CPU generation
-  may be slower than playback. This is turn-based, not full duplex.</p>
+<p class="hint">A conversation with your native server. Turn-based audio, buffered for gap-free playback.</p>
 <fieldset>
   <legend>Connection</legend>
-  <label>WebSocket URL <input id="url" value="ws://localhost:8080/v1/realtime" spellcheck="false"></label>
-  <label>Model <input id="model" value="native-omni" spellcheck="false"></label>
-  <small>Model is the server's <code>--model-id</code>, not a GGUF file path.
-    With one model worker, connect only one browser tab at a time.</small>
-  <button id="connect">Connect</button><button id="disconnect" disabled>Disconnect</button>
-  <button id="reset">New conversation</button>
-  <p><small>Successive turns share one model session. Disconnect or New conversation clears
-    the displayed history and ends server context; click Connect to start again.</small></p>
-  <p>Connection: <span id="connection" data-state="disconnected" role="status">Disconnected</span></p>
-  <p id="status" role="status" aria-live="polite">Disconnected</p>
+  <div class="connectionRow">
+    <span id="connection" data-state="disconnected" role="status">Disconnected</span>
+    <p id="status" role="status" aria-live="polite">Connect to begin.</p>
+    <button id="connect">Connect</button><button id="disconnect" disabled>Disconnect</button>
+    <button id="reset">New conversation</button>
+  </div>
+  <details>
+    <summary>Server settings</summary>
+    <label>WebSocket URL <input id="url" value="ws://localhost:8080/v1/realtime" spellcheck="false"></label>
+    <label>Model <input id="model" value="native-omni" spellcheck="false"></label>
+    <small>Model is the server's <code>--model-id</code>, not a GGUF path.
+      Connect only one tab when the server has one worker. This demo accepts no API keys;
+      use a local, loopback-only server without API-key authentication.</small>
+  </details>
+  <p class="hint">Turns share one model session. Disconnect or New conversation clears history and server context.</p>
   <small id="rates">Microphone: mono PCM16, resampled to 16000 Hz. Output rate comes from the session.</small>
   <p id="error" role="alert"></p>
 </fieldset>
 <fieldset>
   <legend>Your turn</legend>
-  <label>Response
-    <select id="mode"><option value="both">Text + audio</option><option value="text">Text only</option><option value="audio">Audio only</option></select>
-  </label>
-  <label>Output token/frame slots <input id="budget" type="number" min="1" max="512" value="64"></label>
-  <label>Message <textarea id="message" placeholder="What is two plus two? Answer briefly."></textarea></label>
-  <button id="send" disabled>Send text</button>
-  <hr>
-  <button id="record" disabled>Start microphone</button>
-  <button id="stop" disabled>Stop recording</button>
-  <button id="commit" disabled>Commit audio &amp; respond</button>
-  <button id="discard" disabled>Discard recording</button>
-  <p id="recording">No recording. Start, speak, stop, then commit (maximum 30 seconds).</p>
-  <small>Microphone requires localhost or HTTPS and permission. Nothing is sent until Commit.
-    No API keys are stored or accepted: use a local, loopback-only server without API-key authentication.</small>
+  <div class="options">
+    <label>Reply <select id="mode"><option value="both">Text + audio</option><option value="text">Text only</option><option value="audio">Audio only</option></select></label>
+    <label>Output slots <input id="budget" type="number" min="1" max="512" value="64"></label>
+  </div>
+  <div class="voice">
+    <button id="record" aria-pressed="false" aria-describedby="micHint recording" disabled>Start talking</button>
+    <h2>Speak, or send a message.</h2>
+    <small id="micHint">Tap to record, tap again to stop, then commit to send.
+      Microphone requires localhost or HTTPS and permission.</small>
+    <p id="recording" role="status">Microphone off. Nothing is sent until Commit (maximum 30 seconds).</p>
+    <button id="stop" disabled hidden>Stop recording</button>
+    <button id="commit" disabled hidden>Commit audio &amp; respond</button>
+    <button id="discard" disabled hidden>Discard recording</button>
+  </div>
+  <div class="composer">
+    <textarea id="message" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+    <button id="send" disabled>Send</button>
+  </div>
+  <p class="hint">Enter to send; Shift+Enter for a new line. No microphone keyboard shortcut.</p>
 </fieldset>
 <fieldset>
-  <legend>Conversation</legend>
+  <legend>Response</legend>
+  <div class="sectionHeading">
+    <h2>Conversation</h2>
+    <button id="toggleTranscript" aria-controls="conversation" aria-expanded="true">Hide conversation</button>
+  </div>
   <p>Phase: <strong id="phase" role="status">Idle</strong></p>
   <label id="progressLabel" for="progress">Response progress</label>
   <progress id="progress" max="1" value="0" aria-describedby="buffer"></progress>
@@ -234,10 +267,14 @@ function controls() {
   $("url").disabled = connected; $("model").disabled = connected;
   $("mode").disabled = busy; $("budget").disabled = busy;
   $("send").disabled = !ready || busy || !!recorded;
-  $("record").disabled = !ready || busy || !!recorded;
+  $("record").disabled = !ready || pending || response || recordingBusy || !!recorded;
+  $("record").textContent = capture ? "Stop recording" : "Start talking";
+  $("record").setAttribute("aria-pressed", String(!!capture));
   $("stop").disabled = !capture || recordingBusy;
+  $("stop").hidden = !capture;
   $("commit").disabled = !ready || busy || !recorded;
   $("discard").disabled = !recorded || busy;
+  $("commit").hidden = !recorded; $("discard").hidden = !recorded;
   $("cancel").disabled = !response || responseAudio.cancelled;
   $("stopPlayback").disabled = !playback;
   $("replay").disabled = !playable || !!playback || busy;
@@ -574,7 +611,22 @@ $("send").onclick = action(() => {
   startTurn("text", text);
   send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
 });
-$("record").onclick = action(startRecording);
+$("record").onclick = action(() => capture ? stopRecording() : startRecording());
+$("message").onkeydown = event => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!event.repeat && !$("send").disabled) $("send").click();
+};
+$("message").oninput = () => {
+  $("message").style.height = "auto";
+  $("message").style.height = `${Math.min($("message").scrollHeight, 144)}px`;
+};
+$("toggleTranscript").onclick = () => {
+  const hidden = !$("conversation").hidden;
+  $("conversation").hidden = hidden;
+  $("toggleTranscript").setAttribute("aria-expanded", String(!hidden));
+  $("toggleTranscript").textContent = hidden ? "Show conversation" : "Hide conversation";
+};
 $("stop").onclick = action(stopRecording);
 $("discard").onclick = () => { recorded = null; $("recording").textContent = "Recording discarded."; controls(); };
 $("commit").onclick = action(() => {
