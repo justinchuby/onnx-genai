@@ -4260,6 +4260,9 @@ impl Kernel for GraphKernel {
                 || borrowed[*slot].is_some()
                 || reusable_states.contains_key(slot)
             {
+                // This port already has live backing. Retaining a copy from a
+                // staged call can keep an entire KV input allocation resident.
+                *staging = None;
                 continue;
             }
             let size = range.len();
