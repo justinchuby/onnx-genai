@@ -555,14 +555,14 @@ struct ScopedTensorBinding {
   ml_drift::ValueId id{};
   ml_drift::metal::MetalSpatialTensor *idle = nullptr;
   ml_drift::metal::MetalSpatialTensor borrowed;
-  bool release_owned_output = false;
+  bool release_owned_buffer = false;
 
   absl::Status Restore(bool completed = false) {
     if (!idle) return absl::OkStatus();
     auto *previous = idle;
     idle = nullptr;
-    if (completed && release_owned_output && previous->GetBufferHandle()) {
-      // A successful direct output supersedes the owned fallback allocation.
+    if (completed && release_owned_buffer && previous->GetBufferHandle()) {
+      // A successful direct binding supersedes the owned fallback allocation.
       // Restore the descriptor with no backing until an ordinary run needs it.
       const auto descriptor = previous->GetDescriptor();
       auto status = ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, previous);
@@ -877,7 +877,7 @@ public:
                       shared->buffer, idle.GetDescriptor(), &binding.borrowed));
             binding.id = output_ids[i];
             binding.idle = &idle;
-            binding.release_owned_output = true;
+            binding.release_owned_buffer = true;
             output_staging_[i].reset();
             Check("Bind borrowed ML Drift Metal output",
                   inference_.SetTensor(binding.id, &binding.borrowed));
@@ -946,6 +946,10 @@ public:
                       imported->buffer, descriptor, &binding.borrowed, imported->offset));
             binding.id = input_ids[i];
             binding.idle = &idle;
+            binding.release_owned_buffer = idle.GetBufferHandle() != nil;
+            // A later fallback must refill the released owned buffer.
+            if (binding.release_owned_buffer) copied_imports_.erase(binding.id);
+            input_staging_[i].reset();
             Check("Bind borrowed ML Drift Metal input",
                   inference_.SetTensor(binding.id, &binding.borrowed));
             mapped_inputs += mapping != nullptr;
