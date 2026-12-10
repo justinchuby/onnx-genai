@@ -34,7 +34,12 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
     let [Some(x), Some(w), Some(routes)] = packed.inputs.as_slice() else {
         return None;
     };
-    if packed.outputs.as_slice() != [Some(value)] {
+    if packed.outputs.as_slice() != [Some(value)]
+        // The fused SwiGLU kernels compute float32 activations only; keep a
+        // declared integer projection standalone where it is honored.
+        || onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(&packed)
+            != Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
+    {
         return None;
     }
     source.push(node.id);

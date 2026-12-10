@@ -73,7 +73,23 @@ impl ActivationArithmetic {
             .into_iter()
             .find(|arithmetic| arithmetic.name() == name)
     }
+
+    /// The validated arithmetic a node declares explicitly, or None when it
+    /// carries neither arithmetic attribute (implicit float32 default).
+    pub fn declared(node: &Node) -> Result<Option<Self>, String> {
+        if !node.attributes.keys().any(|name| is_attribute(name)) {
+            return Ok(None);
+        }
+        Self::from_node(node).map(Some)
+    }
 }
+
+/// Whether `name` is one of the canonical arithmetic declaration attributes.
+pub fn is_attribute(name: &str) -> bool {
+    name == ATTRIBUTE || name == LAYOUT_ATTRIBUTE
+}
+
+pub const LAYOUT_ATTRIBUTE: &str = "block_layout_version";
 
 #[cfg(test)]
 mod tests {

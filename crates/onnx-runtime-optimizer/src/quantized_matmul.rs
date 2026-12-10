@@ -48,16 +48,20 @@ impl PackedArithmeticPolicy {
     /// Stamp the selected arithmetic and its ABI version on `node`.
     fn stamp(&self, node: &mut Node, format: &str) {
         if let Some(selected) = self.select(format) {
-            node.attributes.insert(
-                onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
-                Attribute::String(selected.name().as_bytes().to_vec()),
-            );
-            node.attributes.insert(
-                "block_layout_version".into(),
-                Attribute::Int(selected.layout_version()),
-            );
+            stamp_arithmetic(node, selected);
         }
     }
+}
+
+fn stamp_arithmetic(node: &mut Node, arithmetic: ActivationArithmetic) {
+    node.attributes.insert(
+        onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+        Attribute::String(arithmetic.name().as_bytes().to_vec()),
+    );
+    node.attributes.insert(
+        onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+        Attribute::Int(arithmetic.layout_version()),
+    );
 }
 
 /// Applies a provider's packed arithmetic policy to grouped selected-bank
@@ -246,8 +250,15 @@ fn lower_gguf(
     fused
         .attributes
         .insert("N".into(), Attribute::Int(p.n as i64));
-    if let Some(policy) = arithmetic {
-        policy.stamp(&mut fused, &p.format);
+    match p.declared_arithmetic {
+        // The source declaration is authoritative; the kernel factory
+        // refuses an arithmetic it does not implement for this format.
+        Some(declared) => stamp_arithmetic(&mut fused, declared),
+        None => {
+            if let Some(selected) = arithmetic.and_then(|policy| policy.select(&p.format)) {
+                stamp_arithmetic(&mut fused, selected);
+            }
+        }
     }
     fused
         .attributes
@@ -542,6 +553,87 @@ mod ownership_tests {
                 .and_then(Attribute::as_int),
             Some(2)
         );
+    }
+
+    #[test]
+    fn source_arithmetic_declaration_is_carried_and_overrides_policy() {
+        let policy = PackedArithmeticPolicy {
+            arithmetics: vec![ActivationArithmetic::Q8_0],
+            implements: |arithmetic, format| {
+                arithmetic == ActivationArithmetic::Q8_0 && format == "gguf:q8_0"
+            },
+        };
+        for (declared, version, policy, expected) in [
+            ("q8_0", Some(2), None, Some(ActivationArithmetic::Q8_0)),
+            (
+                "float32",
+                None,
+                Some(policy.clone()),
+                Some(ActivationArithmetic::Float32),
+            ),
+            // A malformed declaration is refused by the recognizer: the decode
+            // stays unfused and placement validation reports it.
+            ("q8_0", None, Some(policy.clone()), None),
+        ] {
+            let (mut graph, node, _, _) = q8_0_packed_matmul();
+            let dq = graph
+                .nodes
+                .iter()
+                .find(|(_, n)| n.op_type == "DequantizePacked")
+                .map(|(id, _)| id)
+                .unwrap();
+            let attributes = &mut graph.node_mut(dq).attributes;
+            attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                Attribute::String(declared.into()),
+            );
+            if let Some(version) = version {
+                attributes.insert(
+                    onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+                    Attribute::Int(version),
+                );
+            }
+            lower(&mut graph, policy);
+            let node = graph.node(node);
+            match expected {
+                Some(expected) => {
+                    assert_eq!(node.op_type, "BlockQuantizedMatMul");
+                    assert_eq!(ActivationArithmetic::from_node(node).unwrap(), expected);
+                    assert_eq!(
+                        node.attr(onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE)
+                            .and_then(Attribute::as_int),
+                        Some(expected.layout_version())
+                    );
+                }
+                None => {
+                    assert_eq!(node.op_type, "MatMul");
+                    let error = onnx_runtime_ir::dequantize_packed::validate_claim(
+                        graph.node(dq),
+                        &[],
+                        &[],
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("block_layout_version"), "{error}");
+                }
+            }
+        }
+        let (graph, _, _, _) = q8_0_packed_matmul();
+        let mut dq = graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.op_type == "DequantizePacked")
+            .map(|(_, n)| n.clone())
+            .unwrap();
+        dq.attributes.insert(
+            onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+            Attribute::String(b"q8_0".to_vec()),
+        );
+        dq.attributes.insert(
+            onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+            Attribute::Int(2),
+        );
+        let error = onnx_runtime_ir::dequantize_packed::validate_claim(&dq, &[], &[]).unwrap_err();
+        assert!(error.contains("not fused"), "{error}");
     }
 
     #[test]

@@ -11,6 +11,7 @@ use onnx_runtime_ir::{
 };
 
 use crate::{OptimizationPass, PassContext, Result};
+use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 
 pub struct PackedMatMulFusion {
     accepts: fn(&Node) -> bool,
@@ -69,12 +70,23 @@ pub(crate) fn projection(
             Format::parse(name).map(Format::block)
         }) {
         let decode = graph.node(*pattern.removed.last().expect("recognizer includes decode"));
+        // Runtime PackedMatMul kernels implement float32 activations only;
+        // leave a declared integer arithmetic unfused so placement refuses it.
+        if pattern
+            .declared_arithmetic
+            .is_some_and(|declared| declared != ActivationArithmetic::Float32)
+        {
+            return None;
+        }
         let mut replacement = source.clone();
         replacement.domain = RUNTIME_DOMAIN.into();
         replacement.op_type = packed_matmul::OP.into();
         replacement.version = Some(1);
         replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
         replacement.attributes = decode.attributes.clone();
+        replacement
+            .attributes
+            .retain(|name, _| !onnx_runtime_ir::packed_arithmetic::is_attribute(name));
         (pattern.removed, replacement)
     } else {
         packed_matmul::recognize_half(graph, source, captured).ok()?
