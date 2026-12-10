@@ -81,6 +81,10 @@ mod gguf_adapters;
 #[cfg(feature = "native-backend")]
 mod gguf_sources;
 #[cfg(feature = "native-backend")]
+mod prepared_audio;
+#[cfg(feature = "native-backend")]
+mod prepared_audio_workflow;
+#[cfg(feature = "native-backend")]
 mod prepared_image;
 pub(crate) mod prepared_import;
 pub use prepared_import::{ImageInputContract, PreparedModel};

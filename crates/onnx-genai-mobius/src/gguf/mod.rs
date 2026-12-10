@@ -1,9 +1,12 @@
 //! GGUF input resolution into shared typed architecture builders. Selection is
 //! owned here; Engine callers never dispatch on model-family names.
 mod arcee;
+pub mod audio_codec;
+pub mod causal_audio;
 mod command_r;
 mod companion;
 mod deci;
+pub mod depthformer;
 mod granite;
 mod jais2;
 mod minicpm;
@@ -21,6 +24,9 @@ mod internlm2;
 mod lfm3;
 mod linear_rope;
 mod minicpm5_moe;
+mod mmproj;
+pub mod omni;
+pub use mmproj::{MmprojFrontend, mmproj_frontend};
 mod orion;
 mod phi2;
 mod phi3;
@@ -415,6 +421,7 @@ fn resolve_dense(
 pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
+        ("gguf/mmproj.rs", include_bytes!("mmproj.rs")),
         ("gguf/source_values.rs", include_bytes!("source_values.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),

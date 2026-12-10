@@ -35,6 +35,17 @@ pub(crate) struct MemoryStrategyOverrides {
     pub(crate) async_pagein: Option<bool>,
 }
 
+#[cfg(feature = "native-backend")]
+pub(crate) fn cpu_weight_cache_predicted_bytes(graph: &onnx_runtime_ir::Graph) -> u64 {
+    onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
+        .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
+            graph,
+        ))
+        .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
+            graph,
+        ))
+}
+
 pub(crate) struct MemoryStrategyPlanInput<'a> {
     pub(crate) config: &'a EngineConfig,
     /// The resolved *device* (VRAM) capacity limit, or `None` when the device

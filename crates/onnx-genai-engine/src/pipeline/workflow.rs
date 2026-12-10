@@ -12,6 +12,8 @@ use super::*;
 use crate::decode::clone_value;
 use onnx_genai_metadata::{StateAliasing, StatePortAccess};
 use onnx_genai_ort::{IoBinding, Session};
+#[path = "streaming_audio.rs"]
+mod streaming_audio;
 
 type ResolvedComponentInvocation<'a> = (
     &'a str,
@@ -377,6 +379,10 @@ fn workflow_adapter_registry()
         HashMap<(&'static str, &'static str), WorkflowAdapterExecutor>,
     > = std::sync::LazyLock::new(|| {
         HashMap::from([
+            (
+                ("onnx-genai.streaming-audio", "1"),
+                streaming_audio::execute as WorkflowAdapterExecutor,
+            ),
             (
                 ("onnx-genai.image-preprocess", "1"),
                 WorkflowRuntime::run_image_preprocess_adapter as WorkflowAdapterExecutor,

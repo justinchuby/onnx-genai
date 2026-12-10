@@ -341,7 +341,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Lf
                 q_norm: sources.norm(&weight("attn_q_norm"), head_width, epsilon)?,
                 k_norm: sources.norm(&weight("attn_k_norm"), head_width, epsilon)?,
                 rotary: Rotary::new(rotary, base, 1., RotaryLayout::SplitHalves, factor, 1.)?,
-                gate: sources.linear(&weight("attn_gate"), heads, hidden)?,
+                gate: Some(sources.linear(&weight("attn_gate"), heads, hidden)?),
                 out: sources.linear(&weight("attn_output"), hidden, q)?,
                 heads,
                 kv_heads,

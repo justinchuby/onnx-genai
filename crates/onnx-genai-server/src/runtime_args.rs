@@ -46,7 +46,10 @@ pub struct EngineArgs {
     /// Explicit original HF config for missing GGUF semantic facts. No automatic discovery or download.
     #[arg(long, value_name = "FILE")]
     pub hf_config: Option<std::path::PathBuf>,
-    /// Original GGUF vision/projector companion for the selected decoder.
+    /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
+    #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
+    pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
+    /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
     pub mmproj: Option<std::path::PathBuf>,
@@ -209,6 +212,25 @@ pub fn parse_limit(input: &str) -> Result<ResourceLimit, String> {
     })
 }
 
+fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf), String> {
+    let (role, path) = value.split_once('=').ok_or_else(|| {
+        "expected ROLE=PATH, e.g. --gguf-source-config processor=processor_config.json".to_string()
+    })?;
+    if role.is_empty()
+        || !role.as_bytes()[0].is_ascii_lowercase()
+        || !role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || path.trim().is_empty()
+    {
+        return Err("expected a lowercase role identifier and nonempty path (ROLE=PATH)".into());
+    }
+    if role == "hf_config" {
+        return Err("use --hf-config FILE for the original model configuration".into());
+    }
+    Ok((role.into(), path.into()))
+}
+
 impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
@@ -221,6 +243,16 @@ impl EngineArgs {
             ..EngineConfig::default()
         };
         config.gguf_import.hf_config = self.hf_config.clone();
+        for (role, path) in &self.gguf_source_config {
+            anyhow::ensure!(
+                config
+                    .gguf_import
+                    .auxiliary_configs
+                    .insert(role.clone(), path.clone())
+                    .is_none(),
+                "duplicate --gguf-source-config role {role:?}; select exactly one JSON file per role"
+            );
+        }
         if let Some(limit) = self.vram_limit {
             config.limits.vram_limit = limit;
         }
@@ -738,5 +770,49 @@ mod model_config_cli_tests {
                 .hf_config
                 .is_none()
         );
+    }
+
+    #[test]
+    fn gguf_source_config_is_repeatable_and_refuses_duplicate_roles() {
+        let parse = |arguments: &[&str]| {
+            let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
+                .try_get_matches_from(arguments)?;
+            <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        let args = parse(&[
+            "nxrt",
+            "--gguf-source-config",
+            "processor=folder with spaces/processor.json",
+            "--gguf-source-config",
+            "audio_codec=second=path.json",
+        ])
+        .unwrap();
+        let roles = args.to_config().unwrap().gguf_import.auxiliary_configs;
+        assert_eq!(
+            roles["processor"],
+            std::path::Path::new("folder with spaces/processor.json")
+        );
+        assert_eq!(
+            roles["audio_codec"],
+            std::path::Path::new("second=path.json")
+        );
+        let args = parse(&[
+            "nxrt",
+            "--gguf-source-config",
+            "processor=a",
+            "--gguf-source-config",
+            "processor=b",
+        ])
+        .unwrap();
+        assert!(
+            args.to_config()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate --gguf-source-config role \"processor\"")
+        );
+        for malformed in ["=a", "processor=", "processor", "hf_config=a"] {
+            assert!(parse(&["nxrt", "--gguf-source-config", malformed]).is_err());
+        }
     }
 }

@@ -25,7 +25,9 @@ impl OptimizationPass for DequantizePackedGatherFusion {
                 })
             {
                 graph.replace_node(id, fused);
-                graph.remove_node(dq);
+                for id in dq {
+                    graph.remove_node(id);
+                }
                 changed = true;
             }
         }

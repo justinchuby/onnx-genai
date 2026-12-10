@@ -448,6 +448,12 @@ impl ModelPresetRuntime {
 /// Recognizing upstream syntax is not a promise that GPU placement or a child
 /// process lifecycle exists in this runtime.
 fn option_key(key: &str) -> anyhow::Result<&'static str> {
+    if key == "gguf-source-config" || key.starts_with("gguf-source-config.") {
+        anyhow::bail!(
+            "models-preset does not support per-model GGUF source configuration roles; launch the model with repeatable --gguf-source-config ROLE=PATH arguments"
+        );
+    }
+
     Ok(match key {
         "m" | "model" | "LLAMA_ARG_MODEL" => "model",
         "hf" | "hfr" | "hf-repo" | "LLAMA_ARG_HF_REPO" => "hf-repo",
@@ -474,6 +480,18 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
             "preset option {key:?} is unknown or unsupported by nxrt; remove it or use a supported source, context, sampling, template, backend or device option (GPU-layer placement and subprocess stop-timeout are not implemented)"
         ),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn per_model_gguf_source_configs_reject_with_repeatable_cli_alternative() {
+    for key in ["gguf-source-config", "gguf-source-config.processor"] {
+        let ini = format!("[selected]\n{key}=processor.json\n");
+        let error = ModelPresets::parse(Path::new("source.ini"), ini.as_bytes())
+            .err()
+            .expect("the INI entry must not be silently ignored");
+        assert!(format!("{error:#}").contains("--gguf-source-config ROLE=PATH"));
+    }
 }
 
 pub(crate) fn parse_bool(value: &str, key: &str) -> anyhow::Result<bool> {

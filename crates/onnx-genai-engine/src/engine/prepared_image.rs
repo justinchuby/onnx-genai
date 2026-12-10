@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-fn contract(port: &GraphTensorInfo, request: bool) -> anyhow::Result<TensorContract> {
+pub(super) fn contract(port: &GraphTensorInfo, request: bool) -> anyhow::Result<TensorContract> {
     Ok(TensorContract {
         dtype: port.dtype.clone(),
         shape: port
@@ -38,9 +38,17 @@ fn contract(port: &GraphTensorInfo, request: bool) -> anyhow::Result<TensorContr
     })
 }
 
-fn component(
+pub(super) fn component(
     graph: &onnx_runtime_ir::Graph,
     purpose: &str,
+    request_aligned_ports: &[&str],
+) -> anyhow::Result<WorkflowComponent> {
+    graph_component(graph, Some(purpose), request_aligned_ports)
+}
+
+pub(super) fn graph_component(
+    graph: &onnx_runtime_ir::Graph,
+    purpose: Option<&str>,
     request_aligned_ports: &[&str],
 ) -> anyhow::Result<WorkflowComponent> {
     let info = onnx_genai_mobius::io::model_graph_info(graph)?;
@@ -50,7 +58,8 @@ fn component(
                 .iter()
                 .chain(&info.outputs)
                 .any(|port| port.name == *name),
-            "prepared task {purpose:?} declares request-aligned port {name:?} absent from its actual graph; update its task interface contract"
+            "prepared task {:?} declares request-aligned port {name:?} absent from its actual graph; update its task interface contract",
+            purpose.unwrap_or("ordinary graph")
         );
     }
     Ok(WorkflowComponent {
@@ -78,7 +87,7 @@ fn component(
                 .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
             roles: BTreeMap::new(),
         },
-        contract: Some(ComponentContract {
+        contract: purpose.map(|purpose| ComponentContract {
             id: extensions::AUXILIARY_COMPUTE_V1.identity.into(),
             version: "1.0".into(),
             equivalence: Default::default(),
@@ -92,7 +101,11 @@ fn component(
         batch_capacity: None,
     })
 }
-fn invoke(component: &str, inputs: &[(&str, &str)], outputs: &[(&str, &str)]) -> WorkflowStep {
+pub(super) fn invoke(
+    component: &str,
+    inputs: &[(&str, &str)],
+    outputs: &[(&str, &str)],
+) -> WorkflowStep {
     WorkflowStep::Invoke {
         component: component.into(),
         inputs: inputs
@@ -105,7 +118,7 @@ fn invoke(component: &str, inputs: &[(&str, &str)], outputs: &[(&str, &str)]) ->
             .collect(),
     }
 }
-fn application(name: &str, contract: TensorContract, media: bool) -> WorkflowInput {
+pub(super) fn application(name: &str, contract: TensorContract, media: bool) -> WorkflowInput {
     WorkflowInput {
         contract,
         role: if media {
@@ -131,38 +144,10 @@ pub(super) fn attach(
     imported: &mut PreparedImport,
     decoder: onnx_genai_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    selection: &crate::GgufSourceSelection,
+    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        matches!(config.speculative_mode, crate::SpeculativeMode::None)
-            && config.draft_model.is_none(),
-        "paired image workflow has no authored speculative propose/verify branch; remove the draft/speculative override or use a package declaring that combined workflow"
-    );
-    anyhow::ensure!(
-        matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
-        "paired image workflow has no declared external KV transfer participant; select the null connector instead of silently bypassing it"
-    );
-    let requested_selection = selection.absolute()?;
-    let sources = super::gguf_sources::admit(
-        selection,
-        &imported.mapping,
-        &config.gguf_import,
-        control,
-        "mmproj.gguf",
-    )?;
-    let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
-        &sources,
-        config.gguf_import.max_shards.get(),
-        config.gguf_import.header_bytes.get(),
-        || {
-            control
-                .check(crate::ModelLoadPhase::BuildGraph)
-                .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
-        },
-    )?;
-    super::gguf_sources::validate_source_order(selection, &group)?;
     let index = &group.index().index;
     let companion_files = group.keyed_files();
     let bounds = || onnx_genai_mobius::gguf::clip::BuildOptions {
@@ -197,9 +182,7 @@ pub(super) fn attach(
     )?;
 
     control.check(crate::ModelLoadPhase::BuildGraph)?;
-    for source in sources.iter().chain(imported.sources.iter()) {
-        source.verify_unchanged()?;
-    }
+    imported.verify_sources_unchanged()?;
     let empty_module = embedding::EmptyFeatures::new(decoder.input_embedding.logical_shape[1])?;
     let empty_features = embedding::EmptyFeaturesTask.build(
         &empty_module,
@@ -556,22 +539,21 @@ pub(super) fn attach(
             per_component: BTreeMap::new(),
         },
     };
-    let source_bytes =
-        imported
-            .sources
-            .iter()
-            .chain(sources.iter())
-            .try_fold(0u64, |total, source| {
-                total
-                    .checked_add(source.source().length())
-                    .context("paired admitted source lengths overflow")
-            })?;
+    let source_bytes = imported
+        .sources
+        .iter()
+        .chain(imported.companion_sources.iter())
+        .try_fold(0u64, |total, source| {
+            total
+                .checked_add(source.source().length())
+                .context("paired admitted source lengths overflow")
+        })?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.v1");
     crate::state_identity::part(&mut hash, &imported.identity);
-    for &ordinal in &group.index().source_order {
-        crate::state_identity::part(&mut hash, &sources[ordinal].digest());
+    for source in &imported.companion_sources {
+        crate::state_identity::part(&mut hash, &source.digest());
     }
     for (label, bytes) in onnx_genai_mobius::gguf::clip::compiler_source_inputs() {
         super::prepared_import::hash_compiler_source(&mut hash, label, bytes);
@@ -599,13 +581,6 @@ pub(super) fn attach(
         source_bytes,
     }));
     imported.image_geometry = Some((vision.model.patch_rows, decoder.max_sequence_length));
-    imported.companion_sources = group
-        .index()
-        .source_order
-        .iter()
-        .map(|&i| sources[i].clone())
-        .collect();
-    imported.companion_selection = Some(requested_selection);
     Ok(())
 }
 

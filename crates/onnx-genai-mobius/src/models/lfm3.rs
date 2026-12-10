@@ -1,5 +1,5 @@
 //! Dense, contiguous causal LFM3 text: gated short convolution and gated
-//! full/local attention. Local KV remains append-only; the mask limits reads.
+//! full/local attention. Local KV retains only its declared attention window.
 use super::{
     decoder::{BuiltModel, TaskOptions, head_major_decoder_abi},
     dense::{self, CausalAttentionMask, CausalAttentionOptions, KvValues, Rotary},
@@ -11,8 +11,8 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::TensorBinding,
     nn::{
-        CausalDepthwiseConv, GatedMlp, Linear, Projection3, RmsNorm, ShortConvInputs,
-        SlidingWindowMask, split_last,
+        CausalDepthwiseConv, GatedMlp, Linear, Projection3, ProjectionValues, RmsNorm,
+        ShortConvInputs, SlidingWindowMask, split_last,
     },
 };
 use onnx_genai_metadata::{LoopStatePair, SequenceInputKind, StatePortRole};
@@ -24,7 +24,7 @@ pub(crate) struct Attention {
     pub(crate) q_norm: RmsNorm,
     pub(crate) k_norm: RmsNorm,
     pub(crate) rotary: Rotary,
-    pub(crate) gate: Linear,
+    pub(crate) gate: Option<Linear>,
     pub(crate) out: Linear,
     pub(crate) heads: usize,
     pub(crate) kv_heads: usize,
@@ -33,13 +33,12 @@ pub(crate) struct Attention {
 }
 
 impl Attention {
-    fn forward(
+    fn project(
         &self,
         op: &mut OpBuilder<'_>,
-        x: Value,
+        x: &Value,
         positions: &Value,
-        cache: KvValues,
-    ) -> Result<(Value, KvValues)> {
+    ) -> Result<ProjectionValues> {
         let p = self.qkv.forward(op, x.clone())?;
         let mut normalize = |v: Value, heads: usize, norm: &RmsNorm| {
             let v = op.reshape_to(&v, &[0, 0, heads as i64, self.head_width as i64])?;
@@ -51,10 +50,25 @@ impl Attention {
         let (cos, sin) = self.rotary.phases(op, positions)?;
         let q = self.rotary.rotate(op, &q, &cos, &sin, self.heads)?;
         let k = self.rotary.rotate(op, &k, &cos, &sin, self.kv_heads)?;
-        let (context, cache) = dense::causal_attention(
+        Ok(ProjectionValues {
+            query: q,
+            key: k,
+            value: p.value,
+        })
+    }
+
+    pub(crate) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        positions: &Value,
+        cache: KvValues,
+    ) -> Result<(Value, KvValues)> {
+        let p = self.project(op, &x, positions)?;
+        let (context, mut cache) = dense::causal_attention(
             op,
-            q,
-            k,
+            p.query,
+            p.key,
             p.value,
             cache,
             CausalAttentionOptions {
@@ -68,14 +82,52 @@ impl Attention {
                 },
             },
         )?;
-        let gate = self.gate.forward(op, x)?;
-        let gate = op.unary("Sigmoid", &gate)?;
-        let gate = op.onnx("Unsqueeze", &[(&gate).into(), Input::Ints(&[-1])], &[])?;
-        let context =
-            op.reshape_to(&context, &[0, 0, self.heads as i64, self.head_width as i64])?;
-        let gated = op.mul(&context, &gate)?;
-        let gated = op.reshape_to(&gated, &[0, 0, -1])?;
-        Ok((self.out.forward(op, gated)?, cache))
+        if let Some(window) = &self.window {
+            cache.key = window.retain_cache(op, &cache.key)?;
+            cache.value = window.retain_cache(op, &cache.value)?;
+        }
+        Ok((self.finish(op, x, context)?, cache))
+    }
+
+    pub(crate) fn forward_bidirectional(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        positions: &Value,
+    ) -> Result<Value> {
+        let p = self.project(op, &x, positions)?;
+        let context = op.onnx(
+            "Attention",
+            &[(&p.query).into(), (&p.key).into(), (&p.value).into()],
+            &[
+                ("is_causal", onnx_runtime_ir::Attribute::Int(0)),
+                (
+                    "q_num_heads",
+                    onnx_runtime_ir::Attribute::Int(self.heads as i64),
+                ),
+                (
+                    "kv_num_heads",
+                    onnx_runtime_ir::Attribute::Int(self.kv_heads as i64),
+                ),
+            ],
+        )?;
+        self.finish(op, x, context)
+    }
+
+    fn finish(&self, op: &mut OpBuilder<'_>, x: Value, context: Value) -> Result<Value> {
+        let context = match &self.gate {
+            Some(gate) => {
+                let gate = gate.forward(op, x)?;
+                let gate = op.unary("Sigmoid", &gate)?;
+                let gate = op.onnx("Unsqueeze", &[(&gate).into(), Input::Ints(&[-1])], &[])?;
+                let context =
+                    op.reshape_to(&context, &[0, 0, self.heads as i64, self.head_width as i64])?;
+                let gated = op.mul(&context, &gate)?;
+                op.reshape_to(&gated, &[0, 0, -1])?
+            }
+            None => context,
+        };
+        self.out.forward(op, context)
     }
 }
 
@@ -86,7 +138,7 @@ pub(crate) struct ShortConv {
 }
 
 impl ShortConv {
-    fn forward(
+    pub(crate) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
         x: Value,
@@ -162,16 +214,21 @@ impl Lfm3 {
             let (mixer, state_group) = match &layer.mixer {
                 Mixer::Attention(m) => {
                     let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
+                    let mode = |role| match &m.window {
+                        Some(window) => PortMode::Bounded {
+                            axis: 2,
+                            name: "local_past_tokens",
+                            max: window.width().min(context),
+                        },
+                        None => PortMode::Append { max: context, role },
+                    };
                     let (key, k) = port(
                         &mut graph,
                         i,
                         "key",
                         &shape,
                         DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
+                        mode(StatePortRole::Key),
                     )?;
                     let (value, v) = port(
                         &mut graph,
@@ -179,15 +236,11 @@ impl Lfm3 {
                         "value",
                         &shape,
                         DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
+                        mode(StatePortRole::Value),
                     )?;
-                    // Local attention masks the append-only cache; it does not evict state.
                     (
                         BoundMixer::Attention(m, KvValues { key, value }),
-                        group(format!("lfm3.{i}.kv"), vec![k, v], true),
+                        group(format!("lfm3.{i}.kv"), vec![k, v], m.window.is_none()),
                     )
                 }
                 Mixer::ShortConv(m) => {

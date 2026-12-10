@@ -39,6 +39,56 @@ Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
 codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
+## Realtime audio companion
+
+For a supported realtime audio GGUF and its matching original `mmproj`, supply
+the semantic JSON files explicitly. For example, with the LFM3-Omni sources:
+
+```sh
+nxrt serve model.gguf --backend native --device cpu \
+  --mmproj mmproj.gguf --hf-config config.json \
+  --gguf-source-config processor=processor_config.json \
+  --gguf-source-config audio_codec=audio_tokenizer/config.json \
+  --gguf-source-config audio_codec_math=codec-math.json
+```
+
+`codec-math.json` supplies the two scalar facts not serialized by the original
+codec config: `{"rope_base":1000000,"epsilon":0.00001}` for the released
+LFM3-Omni codec recipe. The server exposes the profile at `/v1/realtime` with
+explicit audio commits; this profile does not advertise Duplex or live
+Transcription mode, and it rejects external tool results. Request
+`output_modalities: ["audio"]` for speech or
+`["text", "audio"]` for interleaved text and speech. Select exactly one file per
+role; the loader never discovers nearby JSON files or downloads them. These
+options apply to this serve invocation, not to per-model INI preset entries.
+
+The current profile admits text and audio, not image/video, voice/language
+selection, external tool results, live transcription or full duplex. Incoming
+audio is prefilled incrementally; generation starts after commit. Original
+packed weights remain shared across the encoder, decoder, depthformer and
+codec graphs. Sliding attention and DSP tails are bounded; the vocabulary head
+runs only for text slots. Cancellation discards unfinished PCM and analysis
+tails, and the next turn closes any interrupted conversation wrappers.
+
+Original Q4_K_M backbone plus Q8_0 projector acceptance exercises a spoken
+arithmetic question yielding `Four.` and PCM, repeated mixed text/audio quotas,
+and text recovery after cancellation. Run the opt-in
+`gguf_realtime_native` and `lfm3_omni_realtime` tests with the original sources;
+the latter requires `LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
+containing "What is two plus two?".
+
+This is incremental streaming support, not a CPU realtime-speed claim. On the
+measured Windows Xeon Platinum 8573C host (32 logical CPUs, 128 GiB RAM), lazy
+text projection reduced a speech quantum from about
+307 ms to 276 ms; backbone and depthformer execution dominate. A 1.28-second
+audio-only response took about 4.4 seconds, while mixed spoken arithmetic
+produced its first PCM after about 1.8 seconds. Warmed non-finalizing generation
+measured 0.29x audio/wall-clock time. Observed peak process working set was
+1.66 GB for the workflow test and 1.77 GB for the WebSocket test, not a hard
+memory bound. Short audio-only prompts can
+have substantial leading silence; general perceptual speech-quality parity
+has not been established. These measurements do not establish GPU support.
+
 ## Source and execution ownership
 
 Preparation opens the confined regular source once and retains its original

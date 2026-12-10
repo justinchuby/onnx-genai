@@ -2643,7 +2643,7 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
     assert_eq!(imported.sources.len(), 1);
     assert!(imported.companion_sources.is_empty());
     assert_eq!(
-        imported.model_config_source.as_ref().unwrap().bytes(),
+        imported.config_sources[HF_CONFIG].source.bytes(),
         raw.as_slice()
     );
     let original_identity = imported.identity;
@@ -2676,7 +2676,7 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
             .err()
             .unwrap()
             .to_string()
-            .contains("configuration selection changed")
+            .contains("configuration role set changed")
     );
     let other_path = root.path().join("other.json");
     std::fs::write(&other_path, &raw).unwrap();
@@ -2687,7 +2687,7 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
             .err()
             .unwrap()
             .to_string()
-            .contains("configuration selection changed")
+            .contains("configuration selection for role \"hf_config\" changed")
     );
     let replacement = root.path().join("replacement.json");
     let mut spaced = raw.clone();
