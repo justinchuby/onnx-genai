@@ -1451,10 +1451,15 @@ impl<'a> PackedProjectionRows<'a> {
         move |feature, weight_row: &mut [f32]| {
             let packed_row = &self.packed[feature * self.stride..(feature + 1) * self.stride];
             for (index, bytes) in packed_row.chunks_exact(self.block_bytes).enumerate() {
-                (self.decode)(bytes, &mut block[..self.block_values]);
                 let start = index * self.block_values;
                 let count = self.block_values.min(self.in_features - start);
-                weight_row[start..start + count].copy_from_slice(&block[..count]);
+                let target = &mut weight_row[start..start + count];
+                if count == self.block_values {
+                    (self.decode)(bytes, target);
+                } else {
+                    (self.decode)(bytes, &mut block[..self.block_values]);
+                    target.copy_from_slice(&block[..count]);
+                }
             }
             Ok(())
         }
@@ -3113,6 +3118,52 @@ mod tests {
             }
         }
         (k, packed)
+    }
+
+    #[test]
+    fn packed_rows_preserve_exact_values_and_bounds_across_full_and_partial_blocks() {
+        for format in [
+            BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q4K),
+            BlockFormat::Q6K,
+            BlockFormat::Q8_0,
+            BlockFormat::Mxfp4,
+            BlockFormat::Iq4Xs,
+        ] {
+            let width = format.qk();
+            for k in [width, 2 * width, 2 * width - 3] {
+                let packed = packed_for_format(format, 1, 2, k);
+                let input = vec![0.25; k];
+                let rows =
+                    PackedProjectionRows::new(format, &packed, &input, 1, k, 2, None).unwrap();
+                let mut decode = rows.decoder();
+                for feature in 0..2 {
+                    let mut expected = Vec::new();
+                    for bytes in packed[feature * rows.stride..(feature + 1) * rows.stride]
+                        .chunks_exact(format.block_bytes())
+                    {
+                        let mut block = vec![0.0; width];
+                        (format.decoder())(bytes, &mut block);
+                        expected.extend(block);
+                    }
+                    expected.truncate(k);
+                    let mut guarded = vec![-123.0; k + 2];
+                    decode(feature, &mut guarded[1..k + 1]).unwrap();
+                    assert_eq!(guarded[0], -123.0);
+                    assert_eq!(guarded[k + 1], -123.0);
+                    assert_eq!(
+                        guarded[1..k + 1]
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{format:?}, k={k}, feature={feature}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

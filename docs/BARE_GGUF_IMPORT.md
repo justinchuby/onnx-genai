@@ -77,17 +77,21 @@ and text recovery after cancellation. Run the opt-in
 the latter requires `LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
 containing "What is two plus two?".
 
-This is incremental streaming support, not a CPU realtime-speed claim. On the
-measured Windows Xeon Platinum 8573C host (32 logical CPUs, 128 GiB RAM), lazy
-text projection reduced a speech quantum from about
-307 ms to 276 ms; backbone and depthformer execution dominate. A 1.28-second
-audio-only response took about 4.4 seconds, while mixed spoken arithmetic
-produced its first PCM after about 1.8 seconds. Warmed non-finalizing generation
-measured 0.29x audio/wall-clock time. Observed peak process working set was
-1.66 GB for the workflow test and 1.77 GB for the WebSocket test, not a hard
-memory bound. Short audio-only prompts can
-have substantial leading silence; general perceptual speech-quality parity
-has not been established. These measurements do not establish GPU support.
+This is incremental streaming support, not a CPU realtime-speed or llama.cpp
+performance-parity claim. Native CPU profiles identify packed projections as
+the dominant graph-execution cost. Complete packed blocks decode directly into
+bounded row scratch; only partial tails need an intermediate block. Original
+source tests log greedy token IDs, PCM bit hashes and dense-expansion counts
+to check that optimizations preserve output and packed weight execution.
+
+Measure first visible text, first completed word, first PCM, full-buffer-ready
+and response completion separately. Report actual shared slots and audio
+amount, worker/affinity settings, KV precision and background load alongside
+timings; a budget-limited reply is not natural completion. The browser demo
+buffers complete responses before playback, which is separate from the model's
+first-PCM latency. Short audio-only prompts can have substantial leading
+silence; general perceptual speech-quality parity has not been established.
+GPU support and uncontended performance remain unverified for this profile.
 
 ## Source and execution ownership
 

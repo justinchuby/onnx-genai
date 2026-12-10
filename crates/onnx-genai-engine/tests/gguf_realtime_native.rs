@@ -8,6 +8,7 @@ use onnx_genai_engine::{
 };
 use onnx_genai_metadata::RealtimeMode;
 use onnx_genai_model_io::TokenizationOptions;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 fn source_path(name: &str) -> anyhow::Result<PathBuf> {
@@ -174,6 +175,16 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         !first.done && !first.audio.is_empty(),
         "first speech frame must leave a live response and synthesis tail"
     );
+    eprintln!(
+        "first speech PCM-f32 SHA256={:x}",
+        Sha256::digest(
+            first
+                .audio
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>()
+        )
+    );
     let cancelled = session.step(
         RealtimeInput::Cancel,
         RealtimeTokenBudget::Unlimited,
@@ -218,6 +229,15 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         next.audio.len(),
         1920,
         "fresh response must flush exactly its own frame, without cancelled mel/codec tails"
+    );
+    eprintln!(
+        "recovered speech PCM-f32 SHA256={:x}",
+        Sha256::digest(
+            next.audio
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>()
+        )
     );
     session.step(
         RealtimeInput::Text(&question),
@@ -265,6 +285,11 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         engine.workflow_performance_diagnostic()
     );
     eprintln!("native source resources: {:?}", engine.resource_snapshot());
+    eprintln!(
+        "native block projection dense expansions={}",
+        onnx_runtime_ep_cpu::kernels::block_quantized_matmul::BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
     Ok(())
 }
 
@@ -340,6 +365,7 @@ fn original_realtime_explanation_reports_budget_cutoff_and_natural_completion() 
         eprintln!(
             "explanation allowance={allowance}, shared_slots={used}, limited={limited:?}, text={text:?}"
         );
+        eprintln!("explanation allowance={allowance}, token_ids={tokens:?}");
         assert_eq!(limited, Some(allowance == 64));
         if allowance == 64 {
             assert_eq!(used, allowance);
