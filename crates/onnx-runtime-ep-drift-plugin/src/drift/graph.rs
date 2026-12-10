@@ -302,6 +302,7 @@ fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, Valu
 #[derive(Clone, Copy)]
 struct ProjectionPort {
     weights: ValueId,
+    rhs: ValueId,
     layout: Tensor,
     output: ValueId,
 }
@@ -348,7 +349,7 @@ fn pair_ordered_matmuls(
         }
         by_activation.entry(left).or_default().push((
             id,
-            ProjectionPort { weights, layout, output },
+            ProjectionPort { weights, rhs: right, layout, output },
         ));
     }
     let mut paired = HashMap::new();
@@ -856,6 +857,46 @@ fn compile_graph(
     let mut builder = device.builder()?;
     let mut values = HashMap::new();
 
+    let mut skipped_views = std::collections::HashSet::new();
+    let mut l2_normalizations = HashMap::new();
+    let mut direct_matmuls = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for add in graph.nodes.values() {
+            if let Some(([square, reduce], input)) = l2_square_reduction(graph, add) {
+                skipped_views.insert(square);
+                l2_normalizations.insert(reduce, input);
+            }
+        }
+        for transpose in graph.nodes.values() {
+            if let Some((matmul, right)) = direct_matmul_source(graph, transpose) {
+                direct_matmuls.insert(matmul, right);
+                skipped_views.insert(transpose.id);
+            }
+        }
+    }
+    let mut paired_matmuls =
+        pair_ordered_matmuls(graph, &order, &mut direct_matmuls, &mut skipped_views)?;
+    let mut ordered_weight_layouts = HashMap::new();
+    for [wide, _] in paired_matmuls.values() {
+        let [1, 1, _, inner] = wide.layout.shape() else {
+            continue;
+        };
+        // The SIMD kernel can read a flat bank when each weight row is
+        // vector-aligned and the transpose is its only logical consumer.
+        if inner % 4 == 0
+            && !graph.outputs.contains(&wide.weights)
+            && !graph.outputs.contains(&wide.rhs)
+            && graph.uses(wide.weights).len() == 1
+            && graph.uses(wide.rhs).len() == 1
+            && let Ok(words) = i32::try_from(wide.layout.bytes / 4)
+        {
+            ordered_weight_layouts.insert(
+                wide.weights,
+                Tensor::new([1, 1, 1, words], Scalar::F32)?,
+            );
+        }
+    }
+
     // Keep boundary order, including explicit initializer overrides.
     let mut bindings = Vec::new();
     let mut chunked = HashMap::new();
@@ -956,6 +997,13 @@ fn compile_graph(
             }
             chunked.insert(id, (ports, None));
         } else {
+            if let Some(&descriptor) = ordered_weight_layouts.get(&id) {
+                bindings.push((slot, 0..descriptor.bytes));
+                let backing = builder.input(descriptor)?;
+                let logical = builder.reshape(&backing, tensor(graph, id)?.shape())?;
+                values.insert(id, logical);
+                continue;
+            }
             let descriptor = match recurrent_layouts
                 .get(&id)
                 .or_else(|| flat_cache_layouts.get(&id))
@@ -973,27 +1021,8 @@ fn compile_graph(
     let mut projection_views = HashMap::new();
     let mut recurrent_value_views = HashMap::new();
     let mut shared_mask_bounds = HashMap::new();
-    let mut skipped_views = std::collections::HashSet::new();
-    let mut l2_normalizations = HashMap::new();
     let mut conv_prefixes = HashMap::new();
     let mut topk_index_limits = HashMap::new();
-    let mut direct_matmuls = HashMap::new();
-    if subgroup && builder.supports_x_workgroup(32)? {
-        for add in graph.nodes.values() {
-            if let Some(([square, reduce], input)) = l2_square_reduction(graph, add) {
-                skipped_views.insert(square);
-                l2_normalizations.insert(reduce, input);
-            }
-        }
-        for transpose in graph.nodes.values() {
-            if let Some((matmul, right)) = direct_matmul_source(graph, transpose) {
-                direct_matmuls.insert(matmul, right);
-                skipped_views.insert(transpose.id);
-            }
-        }
-    }
-    let mut paired_matmuls =
-        pair_ordered_matmuls(graph, &order, &mut direct_matmuls, &mut skipped_views)?;
     for id in order {
         let node = graph.node(id);
         if let Some([wide, gate]) = paired_matmuls.remove(&id) {
@@ -1001,7 +1030,17 @@ fn compile_graph(
             let left = bind_value(graph, &mut builder, &mut values, left)?;
             let right = bind_value(graph, &mut builder, &mut values, wide.weights)?;
             let scalar = bind_value(graph, &mut builder, &mut values, gate.weights)?;
-            let right = builder.reshape(&right, wide.layout.shape())?;
+            let source = crate::region::matmul_shader::TRANSPOSED_RHS_ORDERED_PAIR;
+            let flat_rhs;
+            let (right, source) = if ordered_weight_layouts.contains_key(&wide.weights) {
+                flat_rhs = source.replace(
+                    "args.right.Read(column, 0, k)",
+                    "args.right.Read(0, 0, column * inner_slices + k)",
+                );
+                (right.storage_view()?, flat_rhs.as_str())
+            } else {
+                (builder.reshape(&right, wide.layout.shape())?, source)
+            };
             let scalar = builder.reshape(&scalar, gate.layout.shape())?;
             let output_wire = tensor(graph, wide.output)?;
             let gate_wire = tensor(graph, gate.output)?;
@@ -1009,7 +1048,7 @@ fn compile_graph(
             // SAFETY: one disjoint subgroup writes each wide slice or the gate.
             let result = unsafe {
                 builder.shader(
-                    crate::region::matmul_shader::TRANSPOSED_RHS_ORDERED_PAIR,
+                    source,
                     &[(c"left", &left), (c"right", &right), (c"scalar_weights", &scalar)],
                     &[(c"output", output_wire), (c"scalar", gate_wire)],
                     Some([32, 1, columns.div_ceil(4) + 1]),
