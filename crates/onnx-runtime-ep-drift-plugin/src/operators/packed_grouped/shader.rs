@@ -1,4 +1,4 @@
-use crate::packed_shader::{SWIGLU_LANE, read_byte, read_half};
+use crate::packed_shader::{SWIGLU_LANE, widen_half};
 use onnx_runtime_ir::dequantize_packed::Format;
 
 pub(super) fn reduce_swiglu() -> String {
@@ -38,7 +38,16 @@ pub(super) fn projection(
     let segments = up.map_or(1, |(_, segments)| segments);
     let up = up.map(|(format, _)| format);
     let dot = |format, offset, stride, results: &[&str]| {
-        dot(format, k, expert_bytes, offset, stride, results, subgroup)
+        dot(
+            format,
+            k,
+            expert_bytes,
+            offset,
+            stride,
+            results,
+            subgroup,
+            false,
+        )
     };
     let projections = match (up, down_offset) {
         (_, Some(offset)) => dot(format, offset, 0, &["gate"]),
@@ -50,18 +59,159 @@ pub(super) fn projection(
         }
         (None, None) => dot(format, 0, 0, &["gate"]),
     };
+    projection_source(
+        &projections,
+        up.is_some(),
+        segments,
+        n,
+        k,
+        down_offset.is_some(),
+        subgroup,
+    )
+}
+
+pub(super) fn separate_swiglu(
+    gate: (Format, usize),
+    up: (Format, usize),
+    n: usize,
+    k: usize,
+    subgroup: bool,
+) -> String {
+    let (gate_format, gate_bytes) = gate;
+    let (up_format, up_bytes) = up;
+    let projections = if gate_format == up_format {
+        dot(
+            gate_format,
+            k,
+            gate_bytes,
+            0,
+            0,
+            &["gate", "up"],
+            subgroup,
+            true,
+        )
+    } else {
+        let gate = dot(
+            gate_format,
+            k,
+            gate_bytes,
+            0,
+            0,
+            &["gate"],
+            subgroup,
+            false,
+        );
+        let up = dot(up_format, k, up_bytes, 0, 0, &["up"], subgroup, false)
+            .replace("args.weights.", "args.up_weights.");
+        format!("{gate}\n{up}")
+    };
+    projection_source(&projections, true, 1, n, k, false, subgroup)
+}
+
+// Preserve a four-lane multiply-add per selection, as in the separate mixture shader.
+pub(super) fn down_mixture(format: Format, n: usize, k: usize, bytes: usize) -> String {
+    let projection = dot(format, k, bytes, 0, 0, &["gate"], true, false);
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int thread_lane = ucl::GetGlobalId<0>();
+  int token_id = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (token_id >= args.output.Width() || slice >= args.output.Slices()) return;
+  int column = slice * 4 + thread_lane / 8;
+  int first_block = 0;
+  int end_block = column < {n} ? {k} / 256 : 0;
+  float4 total = ucl::Init<float4>(0.0f);
+  int count = args.coefficients.Channels();
+  for (int pack = 0; pack < count; pack += 4) {{
+    float4 coefficients = args.coefficients.Read(token_id, 0, pack / 4);
+    int valid_count = count - pack < 4 ? count - pack : 4;
+    int4 route;
+    for (int slot = 0; slot < valid_count; ++slot) {{
+      int token = token_id * count + pack + slot;
+      if (slot == 0 || token % 2 == 0) route = args.routes.Read(0, 0, token / 2);
+      int expert = route[2 * (token % 2)];
+      {projection}
+      float4 projected;
+      projected.x = ucl::SubGroupBroadcast(gate, 0u);
+      projected.y = ucl::SubGroupBroadcast(gate, 8u);
+      projected.z = ucl::SubGroupBroadcast(gate, 16u);
+      projected.w = ucl::SubGroupBroadcast(gate, 24u);
+      total += projected * coefficients[slot];
+    }}
+  }}
+  if (thread_lane == 0) args.output.Write(total, token_id, 0, slice);
+}}
+"#
+    )
+}
+
+pub(super) fn parallel_down_mixture(
+    format: Format,
+    n: usize,
+    k: usize,
+    bytes: usize,
+    selections: usize,
+    groups: usize,
+) -> String {
+    let projection = dot(format, k, bytes, 0, 0, &["gate"], true, false);
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 expert_output[{selections}];
+  int local_id = ucl::GetLocalId<0>();
+  int thread_lane = local_id % 32;
+  int subgroup = local_id / 32;
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int column = slice * 4 + thread_lane / 8;
+  int first_block = 0;
+  int end_block = column < {n} ? {k} / 256 : 0;
+  for (int token = subgroup; token < {selections}; token += {groups}) {{
+    int4 route = args.routes.Read(0, 0, token / 2);
+    int expert = route[2 * (token % 2)];
+    {projection}
+    float4 projected;
+    projected.x = ucl::SubGroupBroadcast(gate, 0u);
+    projected.y = ucl::SubGroupBroadcast(gate, 8u);
+    projected.z = ucl::SubGroupBroadcast(gate, 16u);
+    projected.w = ucl::SubGroupBroadcast(gate, 24u);
+    if (thread_lane == 0) expert_output[token] = projected;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local_id == 0) {{
+    float4 total = ucl::Init<float4>(0.0f);
+    for (int pack = 0; pack < {selections}; pack += 4) {{
+      float4 coefficients = args.coefficients.Read(0, 0, pack / 4);
+      int valid_count = min({selections} - pack, 4);
+      for (int slot = 0; slot < valid_count; ++slot) {{
+        total = fma(expert_output[pack + slot], ucl::Init<float4>(coefficients[slot]), total);
+      }}
+    }}
+    args.output.Write(total, 0, 0, slice);
+  }}
+}}
+"#
+    )
+}
+
+fn projection_source(
+    projections: &str,
+    swiglu: bool,
+    segments: usize,
+    n: usize,
+    k: usize,
+    down: bool,
+    subgroup: bool,
+) -> String {
     let combine = if segments > 1 {
         "result[lane] = gate; up_result[lane] = up;"
-    } else if up.is_some() {
+    } else if swiglu {
         SWIGLU_LANE
     } else {
         "result[lane] = gate;"
     };
-    let token = if down_offset.is_some() {
-        "row"
-    } else {
-        "route[slot + 1]"
-    };
+    let token = if down { "row" } else { "route[slot + 1]" };
     let (segment, second, write) = if segments > 1 {
         (
             format!("int part = ucl::GetGlobalId<1>(); if (part >= {segments}) return;"),
@@ -142,12 +292,109 @@ fn dot(
     bank_stride: usize,
     results: &[&str],
     subgroup: bool,
+    separate: bool,
 ) -> String {
+    let read_word = |word: &str| {
+        let from = |port| format!("args.{port}.Read(0, 0, ({word}) / 4)[({word}) % 4]");
+        if separate {
+            format!("(bank == 0 ? {} : {})", from("weights"), from("up_weights"))
+        } else {
+            from("weights")
+        }
+    };
+    let read_byte = |offset: &str| {
+        let word = read_word(&format!("({offset}) / 4"));
+        format!(
+            "((ucl::Reinterpret<int, uint>({word}) >> ucl::Convert<uint>(8 * (({offset}) % 4))) & 255u)"
+        )
+    };
+    // Both codecs and all bank offsets are word-aligned, and each block
+    // stores its two binary16 header fields in a single four-byte word.
+    let read_header = |offset: usize| {
+        let word = read_word(&format!("(base + {offset}) / 4"));
+        format!(
+            "uint header = ucl::Reinterpret<int, uint>({word});\n{}{}",
+            widen_half("delta", "header & 65535u"),
+            widen_half("minimum", "header >> 16u")
+        )
+    };
+    // A Q4_K block has a 16-byte header followed by 32-byte code groups.
+    // Aligned expert banks can load both vectors once, then use the same
+    // code words in the original accumulation order.
+    let vector_codes = subgroup
+        && format == Format::Q4K
+        && [expert_bytes, bank_offset, bank_stride]
+            .into_iter()
+            .all(|offset| offset.is_multiple_of(16));
+    // The aligned Q4_K header is one vector: half scales followed by three scale words.
+    let header_vectors = if vector_codes {
+        format!("int4 headers[{}];", results.len())
+    } else {
+        String::new()
+    };
+    let load_header = if vector_codes {
+        let read = |port| format!("args.{port}.Read(0, 0, base / 16)");
+        let value = if separate {
+            format!("bank == 0 ? {} : {}", read("weights"), read("up_weights"))
+        } else {
+            read("weights")
+        };
+        format!(
+            "headers[bank] = {value};\nuint header = ucl::Reinterpret<int, uint>(headers[bank].x);\n{}{}",
+            widen_half("delta", "header & 65535u"),
+            widen_half("minimum", "header >> 16u")
+        )
+    } else {
+        read_header(0)
+    };
+    let q4_scale_byte = |component, offset| {
+        if vector_codes {
+            format!(
+                "((ucl::Reinterpret<int, uint>(headers[bank].{component}) >> ucl::Convert<uint>(8 * (sub % 4))) & 255u)"
+            )
+        } else {
+            read_byte(offset)
+        }
+    };
+    let load_codes = if vector_codes {
+        let read = |part| {
+            let read = |port| format!("args.{port}.Read(0, 0, code_base + {part})");
+            if separate {
+                format!("(bank == 0 ? {} : {})", read("weights"), read("up_weights"))
+            } else {
+                read("weights")
+            }
+        };
+        format!(
+            r#"
+          int4 low_codes[{banks}];
+          int4 high_codes[{banks}];
+          for (int bank = 0; bank < {banks}; ++bank) {{
+            int code_base = (block_base + bank * {bank_stride} + 16 + (sub / 2) * 32) / 16;
+            low_codes[bank] = {low};
+            high_codes[bank] = {high};
+          }}
+"#,
+            banks = results.len(),
+            low = read(0),
+            high = read(1)
+        )
+    } else {
+        String::new()
+    };
+    let read_codes = if vector_codes {
+        "int packed = j < 16 ? low_codes[bank][j / 4] : high_codes[bank][j / 4 - 4];\n              uint codes = ucl::Reinterpret<int, uint>(packed);".into()
+    } else {
+        let word = read_word("word");
+        format!(
+            "int base = block_base + bank * {bank_stride};\n              int word = (CODE_OFFSET) / 4;\n              uint codes = ucl::Reinterpret<int, uint>({word});"
+        )
+    };
     let (_, block_bytes) = format.block();
     let (sub_width, header, scales, codes) = match format {
         Format::Q2K => (
             16,
-            read_half("delta", 80) + &read_half("minimum", 82),
+            read_header(80),
             format!(
                 r#"
         uint packed_scale = {};
@@ -164,24 +411,29 @@ fn dot(
         ),
         Format::Q4K => (
             32,
-            read_half("delta", 0) + &read_half("minimum", 2),
+            load_header,
             format!(
                 r#"
         uint scale_low = {};
         uint offset_low = {};
-        uint high = {};
-        uint scale = sub < 4 ? scale_low & 63u : (high & 15u) | ((scale_low >> 6u) << 4u);
-        uint offset = sub < 4 ? offset_low & 63u : (high >> 4u) | ((offset_low >> 6u) << 4u);
+        uint scale = scale_low & 63u;
+        uint offset = offset_low & 63u;
+        if (sub >= 4) {{
+          uint high = {};
+          scale = (high & 15u) | ((scale_low >> 6u) << 4u);
+          offset = (high >> 4u) | ((offset_low >> 6u) << 4u);
+        }}
 "#,
-                read_byte("base + 4 + sub % 4"),
-                read_byte("base + 8 + sub % 4"),
-                read_byte("base + 12 + sub % 4"),
+                q4_scale_byte("y", "base + 4 + sub % 4"),
+                q4_scale_byte("z", "base + 8 + sub % 4"),
+                q4_scale_byte("w", "base + 12 + sub % 4"),
             ),
             ("base + 16 + (sub / 2) * 32 + j", "4 * (sub % 2)", 15),
         ),
         _ => unreachable!("packed grouped admission validates the codec"),
     };
     let (code_offset, code_shift, code_mask) = codes;
+    let read_codes = read_codes.replace("CODE_OFFSET", code_offset);
     let bank_count = results.len();
     let declarations = results
         .iter()
@@ -219,6 +471,7 @@ fn dot(
         int block_base = expert * {expert_bytes} + {bank_offset} + (column * ({k} / 256) + block) * {block_bytes};
         float deltas[{bank_count}];
         float minima[{bank_count}];
+        {header_vectors}
         for (int bank = 0; bank < {bank_count}; ++bank) {{
           int base = block_base + bank * {bank_stride};
           {header}
@@ -238,20 +491,18 @@ fn dot(
           }}
           float4 sum_lanes = ucl::Init<float4>(0.0f);
           uint shift = ucl::Convert<uint>({code_shift});
+          {load_codes}
           for (int j = 0; j < {sub_width}; j += 4) {{
             int p = block * 256 + sub * {sub_width} + j;
             float4 x = args.x.Read(token, 0, p / 4);
             sum_lanes += x;
             for (int bank = 0; bank < {bank_count}; ++bank) {{
-              int base = block_base + bank * {bank_stride};
-              int word = ({code_offset}) / 4;
-              uint codes = ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, word / 4)[word % 4]);
+              {read_codes}
               codes = codes >> shift;
-              float4 q;
-              q.x = ucl::Convert<float>(codes & {code_mask}u);
-              q.y = ucl::Convert<float>((codes >> 8u) & {code_mask}u);
-              q.z = ucl::Convert<float>((codes >> 16u) & {code_mask}u);
-              q.w = ucl::Convert<float>((codes >> 24u) & {code_mask}u);
+              uint4 codes_by_byte = ucl::Init<uint4>(
+                  codes, codes >> 8u, codes >> 16u, codes >> 24u);
+              float4 q = ucl::Convert<float4>(
+                  codes_by_byte & ucl::Init<uint4>({code_mask}u));
               dots[bank] += x * q;
             }}
           }}

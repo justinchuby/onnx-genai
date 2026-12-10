@@ -1,0 +1,486 @@
+//! Shape-specialized Rust lowering for FP32 elementwise operations.
+
+use std::sync::{Arc, Mutex};
+
+use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, Shape};
+
+use super::{Backend, DriftKernel, broadcast_shape, drift_shape, region, unary_shader};
+
+pub(super) fn supports(arity: usize, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    if shapes.len() != arity
+        || dtypes.len() != arity
+        || dtypes.iter().any(|&dtype| dtype != DataType::Float32)
+    {
+        return false;
+    }
+    if let [left, right] = shapes {
+        if left.len().max(right.len()) > 4 {
+            return left == right;
+        }
+        if left
+            .iter()
+            .rev()
+            .zip(right.iter().rev())
+            .any(|(left, right)| {
+                left.as_static()
+                    .zip(right.as_static())
+                    .is_some_and(|(left, right)| left != right && left != 1 && right != 1)
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn compile(
+    backend: &Backend,
+    name: &str,
+    code: u32,
+    arity: usize,
+    shapes: &[Vec<usize>],
+) -> Result<DriftKernel> {
+    if arity == 2 {
+        let shape = broadcast_shape(shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift cannot broadcast {} inputs {shapes:?}",
+                name
+            ))
+        })?;
+        let handle = region::builder::broadcast(
+            &backend.builder_api,
+            code,
+            shape.left,
+            shape.right,
+            shape.output_bhwc,
+        )?;
+        return Ok(DriftKernel {
+            handle,
+            output_shapes: vec![Some(shape.output)],
+            input_shapes: shapes.to_vec(),
+        });
+    }
+    let shape = drift_shape(shapes).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
+            name
+        ))
+    })?;
+    let channels = shape.iter().product();
+    let handle = unary_shader::compile(&backend.builder_api, channels, code)?;
+    Ok(DriftKernel {
+        handle,
+        output_shapes: vec![Some(shapes[0].clone())],
+        input_shapes: shapes.to_vec(),
+    })
+}
+
+pub(super) fn prepare(
+    backend: Arc<Backend>,
+    name: String,
+    code: u32,
+    arity: usize,
+) -> Box<dyn Kernel> {
+    from_parts(backend, name, Program::Pointwise(code), arity, None)
+}
+
+pub(super) fn prepare_word_arithmetic(
+    backend: Arc<Backend>,
+    name: String,
+    float: u32,
+    integer: u32,
+) -> Box<dyn Kernel> {
+    let arithmetic = super::bitwise::prepare_arithmetic(integer, Arc::clone(&backend));
+    from_parts(
+        backend,
+        name,
+        Program::Pointwise(float),
+        2,
+        Some(Mutex::new(arithmetic)),
+    )
+}
+
+pub(super) fn prepare_softmax(backend: Arc<Backend>) -> Box<dyn Kernel> {
+    from_parts(backend, "Softmax".into(), Program::Softmax, 1, None)
+}
+
+pub(super) fn swish_alpha(node: &Node, opset: u64) -> Option<f32> {
+    if !node.is_default_domain()
+        || node.op_type != "Swish"
+        || opset < 24
+        || !matches!(node.inputs.as_slice(), [Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+    {
+        return None;
+    }
+    match node.attributes.len() {
+        0 => Some(1.),
+        1 => node.attr("alpha")?.as_float(),
+        _ => None,
+    }
+}
+
+pub(super) fn prepare_swish(backend: Arc<Backend>, alpha: f32) -> Box<dyn Kernel> {
+    from_parts(backend, "Swish".into(), Program::Swish(alpha), 1, None)
+}
+
+pub(super) const SIGMOID_MUL: &str = "SigmoidMul";
+const DOMAIN: &str = "nxrt.ml_drift";
+
+pub(super) fn sigmoid_mul_slot(node: &Node, opset: u64) -> Option<usize> {
+    if node.domain != DOMAIN
+        || node.op_type != SIGMOID_MUL
+        || opset != 1
+        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || node.attributes.len() != 1
+    {
+        return None;
+    }
+    match node.attr("sigmoid_slot")?.as_int()? {
+        slot @ 0..=1 => Some(slot as usize),
+        _ => None,
+    }
+}
+
+pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn Kernel> {
+    from_parts(
+        backend,
+        SIGMOID_MUL.into(),
+        Program::SigmoidMul(slot),
+        2,
+        None,
+    )
+}
+
+pub(super) struct FuseSigmoidMul;
+
+impl OptimizationPass for FuseSigmoidMul {
+    fn name(&self) -> &str {
+        "MLDriftFuseSigmoidMul"
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        use std::collections::HashSet;
+        let captured: HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let standard = |node: &Node, name: &str, since: u64| {
+            node.is_default_domain()
+                && node.op_type == name
+                && node.overload.is_empty()
+                && node.attributes.is_empty()
+                && !node.has_runtime_artifact()
+                && graph
+                    .effective_opset(node)
+                    .is_some_and(|opset| opset >= since)
+        };
+        let groups = graph
+            .nodes
+            .values()
+            .filter_map(|mul| {
+                if !standard(mul, "Mul", 7) {
+                    return None;
+                }
+                let ([Some(left), Some(right)], [Some(output)]) =
+                    (mul.inputs.as_slice(), mul.outputs.as_slice())
+                else {
+                    return None;
+                };
+                let inputs = [*left, *right];
+                for (slot, intermediate) in inputs.into_iter().enumerate() {
+                    let info = graph.value(intermediate);
+                    if info.dtype != DataType::Float32
+                        || info.is_graph_output
+                        || captured.contains(&intermediate)
+                        || graph.outputs.contains(&intermediate)
+                        || graph.consumers(intermediate) != [mul.id]
+                        || inputs[1 - slot] == intermediate
+                    {
+                        continue;
+                    }
+                    let Some(sigmoid) = info.producer.and_then(|id| graph.nodes.get(id)) else {
+                        continue;
+                    };
+                    if !standard(sigmoid, "Sigmoid", 6)
+                        || sigmoid.outputs.as_slice() != [Some(intermediate)]
+                    {
+                        continue;
+                    }
+                    let [Some(input)] = sigmoid.inputs.as_slice() else {
+                        continue;
+                    };
+                    let mut operands = inputs;
+                    operands[slot] = *input;
+                    let [left, right] = operands.map(|id| graph.value(id));
+                    if !supports(
+                        2,
+                        &[left.tensor_shape()?.clone(), right.tensor_shape()?.clone()],
+                        &[left.dtype, right.dtype],
+                    ) || graph.value(*output).dtype != DataType::Float32
+                    {
+                        continue;
+                    }
+                    let mut fused = Node::new(
+                        mul.id,
+                        SIGMOID_MUL,
+                        operands.into_iter().map(Some).collect(),
+                        vec![*output],
+                    );
+                    fused.domain = DOMAIN.into();
+                    fused.version = Some(1);
+                    fused.name.clone_from(&mul.name);
+                    fused
+                        .attributes
+                        .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
+                    return Some((vec![sigmoid.id, mul.id], fused));
+                }
+                None
+            })
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+enum Program {
+    Pointwise(u32),
+    Swish(f32),
+    SigmoidMul(usize),
+    Softmax,
+}
+
+fn from_parts(
+    backend: Arc<Backend>,
+    name: String,
+    program: Program,
+    arity: usize,
+    integer: Option<Mutex<Box<dyn Kernel>>>,
+) -> Box<dyn Kernel> {
+    Box::new(Elementwise {
+        backend,
+        name,
+        program,
+        arity,
+        compiled: Mutex::new(None),
+        integer,
+    })
+}
+
+struct Elementwise {
+    backend: Arc<Backend>,
+    name: String,
+    program: Program,
+    arity: usize,
+    compiled: Mutex<Option<DriftKernel>>,
+    integer: Option<Mutex<Box<dyn Kernel>>>,
+}
+
+impl Kernel for Elementwise {
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if let Some(integer) = &self.integer
+            && inputs
+                .first()
+                .is_some_and(|input| input.dtype == DataType::Int64)
+        {
+            return integer
+                .lock()
+                .map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift {} integer dispatch lock is poisoned",
+                        self.name
+                    ))
+                })?
+                .execute(inputs, outputs);
+        }
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {} requires one output",
+                self.name
+            )));
+        };
+        if inputs.len() != self.arity
+            || inputs.iter().any(|input| {
+                input.is_absent() || input.dtype != DataType::Float32 || !input.is_contiguous()
+            })
+            || output.is_absent()
+            || output.dtype != DataType::Float32
+            || !output.is_contiguous()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {} requires dense FP32 operands",
+                self.name
+            )));
+        }
+        let expected = match inputs {
+            [input] => input.shape.to_vec(),
+            [left, right] => {
+                onnx_runtime_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
+                    EpError::KernelFailed(format!("ML Drift {}: {error}", self.name))
+                })?
+            }
+            _ => {
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift {} has invalid arity",
+                    self.name
+                )));
+            }
+        };
+        if output.shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {} expected output shape {expected:?}, got {:?}",
+                self.name, output.shape
+            )));
+        }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(format!("ML Drift {} graph cache is poisoned", self.name))
+        })?;
+        if let Some(kernel) = compiled.as_ref().filter(|kernel| {
+            kernel
+                .input_shapes
+                .iter()
+                .map(Vec::as_slice)
+                .eq(inputs.iter().map(|input| input.shape))
+        }) {
+            return kernel.execute(inputs, outputs);
+        }
+        let shapes = inputs
+            .iter()
+            .map(|input| input.shape.to_vec())
+            .collect::<Vec<_>>();
+        let kernel = match self.program {
+            Program::Pointwise(code) => {
+                compile(&self.backend, &self.name, code, self.arity, &shapes)?
+            }
+            Program::SigmoidMul(slot) => {
+                let geometry = broadcast_shape(&shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift SigmoidMul cannot broadcast {shapes:?}"
+                    ))
+                })?;
+                let mut builder = region::builder::Builder::new(&self.backend.builder_api)?;
+                let left = builder.float_input(geometry.left)?;
+                let right = builder.float_input(geometry.right)?;
+                let shader = super::binary_shader::BinaryShader::SigmoidMul(slot).source(
+                    geometry.left,
+                    geometry.right,
+                    geometry.output_bhwc,
+                );
+                let output = builder.named_shader(
+                    [(c"left", left), (c"right", right)],
+                    geometry.output_bhwc,
+                    &shader,
+                )?;
+                DriftKernel {
+                    handle: builder.finish(&[output])?,
+                    input_shapes: shapes,
+                    output_shapes: vec![Some(geometry.output)],
+                }
+            }
+            Program::Swish(alpha) => {
+                use super::lowering_binary::ElementwiseOperation::Mul;
+                use region::builder::{Builder, UnaryPrimitive::Sigmoid};
+                let wire = drift_shape(&shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift Swish exceeds GPU limits for {expected:?}"
+                    ))
+                })?;
+                let wire = [1, 1, 1, wire.iter().product()];
+                let mut builder = Builder::new(&self.backend.builder_api)?;
+                let input = builder.float_input(wire)?;
+                let scaled = if alpha == 1. {
+                    input
+                } else {
+                    let factor = builder.float_constant([1; 4], &[alpha])?;
+                    builder.elementwise(Mul, input, factor, wire)?
+                };
+                let gate = builder.unary(scaled, Sigmoid)?;
+                let value = builder.elementwise(Mul, input, gate, wire)?;
+                DriftKernel {
+                    handle: builder.finish(&[value])?,
+                    input_shapes: shapes,
+                    output_shapes: vec![Some(expected)],
+                }
+            }
+            Program::Softmax => {
+                let shape = super::bhwc(&shapes[0]).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift Softmax cannot bind shape {:?}",
+                        shapes[0]
+                    ))
+                })?;
+                let handle = region::builder::layout(
+                    &self.backend.builder_api,
+                    shape,
+                    region::builder::LayoutPrimitive::Softmax,
+                )?;
+                DriftKernel {
+                    handle,
+                    input_shapes: shapes,
+                    output_shapes: vec![Some(expected)],
+                }
+            }
+        };
+        compiled.insert(kernel).execute(inputs, outputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Dim, NodeId, static_shape};
+
+    #[test]
+    fn sigmoid_mul_fusion_keeps_operand_order_and_preserves_observable_sigmoid() {
+        for sigmoid_slot in [0, 1] {
+            for exposed in [false, true] {
+                let mut graph = Graph::new();
+                graph.opset_imports.insert(String::new(), 18);
+                let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+                let x =
+                    graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(1)]);
+                let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3]));
+                let gate =
+                    graph.create_named_value("gate", DataType::Float32, vec![rows, Dim::Static(1)]);
+                let output = graph.create_named_value(
+                    "output",
+                    DataType::Float32,
+                    vec![rows, Dim::Static(3)],
+                );
+                graph.add_input(x);
+                graph.add_input(y);
+                graph.add_output(output);
+                if exposed {
+                    graph.add_output(gate);
+                }
+                graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(x)], vec![gate]));
+                let mut args = vec![Some(y); 2];
+                args[sigmoid_slot] = Some(gate);
+                graph.insert_node(Node::new(NodeId(1), "Mul", args, vec![output]));
+                FuseSigmoidMul.run(&mut graph, &PassContext::new()).unwrap();
+                graph.validate().unwrap();
+                if exposed {
+                    assert_eq!(graph.nodes.len(), 2);
+                } else {
+                    assert_eq!(graph.nodes.len(), 1);
+                    let fused = graph.nodes.values().next().unwrap();
+                    assert_eq!(sigmoid_mul_slot(fused, 1), Some(sigmoid_slot));
+                    assert_eq!(fused.inputs[sigmoid_slot], Some(x));
+                    assert_eq!(fused.inputs[1 - sigmoid_slot], Some(y));
+                }
+            }
+        }
+    }
+}

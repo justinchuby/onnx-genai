@@ -214,6 +214,57 @@ impl ResolvedDecoder {
         sequence_source: onnx_genai_metadata::SequenceInputKind,
         limits: crate::builder::Limits,
     ) -> Result<BuiltModel> {
+        self.build_with_logits_indices(sequence_source, limits, None)
+    }
+
+    pub fn supports_logits_indices(&self) -> bool {
+        matches!(self.model, ResolvedKind::Hybrid { .. })
+    }
+
+    /// A declared index port selects query rows before the vocabulary
+    /// projection. Supply an INT64 vector of query-relative indices, in
+    /// output order. The default build returns every query row.
+    pub fn build_with_logits_indices(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
+        self.build_with_cache_profile(sequence_source, limits, logits_indices_input, false)
+    }
+
+    /// Prefer a fixed-capacity QSA cache when all causal groups are visible.
+    /// Other decoder geometries use their normal state layout.
+    pub fn build_with_cache_profile(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+    ) -> Result<BuiltModel> {
+        self.build_with_qsa_profiles(
+            sequence_source,
+            limits,
+            logits_indices_input,
+            prefer_fixed_qsa,
+            false,
+        )
+    }
+
+    /// Select fixed QSA state for contiguous short or sparse decoder profiles.
+    pub fn build_with_qsa_profiles(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+    ) -> Result<BuiltModel> {
+        if logits_indices_input.is_some() && !self.supports_logits_indices() {
+            return Err(MobiusError::InvalidArgument(
+                "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
+            ));
+        }
         let task = crate::models::decoder::TaskOptions {
             sequence_source,
             context_limit: self.context_limit,
@@ -228,7 +279,15 @@ impl ResolvedDecoder {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
-                crate::models::hybrid_causal::HybridCausalLMTask.build(facts, module, task, limits)
+                crate::models::hybrid_causal::HybridCausalLMTask.build(
+                    facts,
+                    module,
+                    task,
+                    limits,
+                    logits_indices_input,
+                    prefer_fixed_qsa,
+                    prefer_fixed_sparse_qsa,
+                )
             }
         }
     }

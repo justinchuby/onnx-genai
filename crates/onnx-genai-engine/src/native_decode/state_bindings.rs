@@ -310,6 +310,38 @@ impl NativeStateBindings {
     }
 }
 impl NativeStateBinding {
+    pub fn shared_output_shape(&self, logical_len: usize) -> Option<Vec<usize>> {
+        if self.dtype != DataType::Float32 {
+            return None;
+        }
+        match self.update {
+            StateUpdate::Replace if self.bounded.is_none() => {
+                onnx_runtime_ir::as_static_shape(&self.shape)
+            }
+            StateUpdate::Append => {
+                let sequence_axis = self.sequence_axis?;
+                if self
+                    .bounded
+                    .is_some_and(|(axis, max)| axis != sequence_axis || logical_len > max)
+                {
+                    return None;
+                }
+                self.shape
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, dim)| {
+                        if axis == sequence_axis {
+                            Some(logical_len)
+                        } else {
+                            dim.as_static()
+                        }
+                    })
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+
     pub fn validate_shape(
         &self,
         name: &str,

@@ -39,11 +39,13 @@ backend_files=(BUILD backend_internal.h drift_backend.cc
              gl_backend.cc metal_backend.mm opencl_backend.cc webgpu_backend.cc)
 staged_library=
 header_dir=
+metal_overlay=
 cleanup() {
   if [[ -n $staged_library ]]; then rm -f "$staged_library"; fi
   rm -f "$package_dir/mldrift.h"
   for file in "${backend_files[@]}"; do rm -f "$package_dir/$file"; done
   if [[ -n $header_dir ]]; then rm -rf "$header_dir"; fi
+  if [[ -n $metal_overlay ]]; then rm -rf "$metal_overlay"; fi
   rmdir "$package_dir"
 }
 trap cleanup EXIT
@@ -63,6 +65,15 @@ case "$platform" in
     ;;
   *) bazel_flags+=(--cxxopt=-std=c++20) ;;
 esac
+if [[ $backend == metal ]]; then
+  # Keep the pinned ML Drift checkout intact. Bazel resolves this one package
+  # from the overlay and all remaining packages from the original workspace.
+  metal_overlay=$(mktemp -d)
+  mkdir -p "$metal_overlay/ml_drift"
+  cp -R "$drift_dir/ml_drift/metal" "$metal_overlay/ml_drift/metal"
+  (cd "$metal_overlay" && patch -s -p1 < "$source_dir/metal-pipeline-cache.patch")
+  bazel_flags+=("--package_path=$metal_overlay:%workspace%")
+fi
 if [[ $backend == opengl_es ]]; then
   # Resolve the pinned Khronos headers without relying on GitHub's archive
   # redirect. Keep overrides outside the upstream checkout.

@@ -2,7 +2,7 @@
 
 use super::builder::WordFormat;
 
-pub(super) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3], String) {
+pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3], String) {
     let slices = (width - 1) / 4 + 1;
     let grid_x = slices.min(1024);
     let rows = (slices - 1) / grid_x + 1;

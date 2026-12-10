@@ -13,6 +13,11 @@ use mldrift_sys::v5 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
 pub(crate) mod builder;
+pub(crate) mod graph;
+mod rank_lookup;
+mod visibility;
+mod stream_writeback;
+mod row_binding;
 pub(crate) mod session_graph;
 use builder::{Executable, Tensor};
 
@@ -82,9 +87,19 @@ impl<T> Drop for Owned<T> {
     }
 }
 
+type BorrowHostBuffer = unsafe extern "C" fn(
+    *mut ffi::NxrtDriftDevice,
+    *mut std::ffi::c_void,
+    usize,
+    u32,
+    *mut *mut ffi::NxrtDriftBuffer,
+    ffi::NxrtDriftError,
+) -> ffi::NxrtDriftStatus;
+
 #[derive(Clone)]
 pub(crate) struct Api {
     table: ffi::NxrtDriftApiV5,
+    borrow_host_buffer: Option<BorrowHostBuffer>,
     _library: Option<Arc<libloading::Library>>,
 }
 
@@ -97,6 +112,7 @@ impl Api {
     pub(crate) fn from_test_table(table: ffi::NxrtDriftApiV5) -> Self {
         Self {
             table,
+            borrow_host_buffer: None,
             _library: None,
         }
     }
@@ -120,8 +136,14 @@ impl Api {
             path: path.to_owned(),
             reason: "ML Drift v5 returned a null API table".into(),
         })?;
+        // SAFETY: this optional symbol has its own versioned ABI.
+        let borrow_host_buffer =
+            unsafe { library.get::<BorrowHostBuffer>(b"nxrt_drift_borrow_host_buffer_v1") }
+                .ok()
+                .map(|entry| *entry);
         Ok(Some(Self {
             table,
+            borrow_host_buffer,
             _library: Some(library),
         }))
     }
@@ -372,6 +394,7 @@ impl Device {
             device: self.clone(),
             bytes,
             imported: None,
+            borrowed_output: None,
         })
     }
 
@@ -398,6 +421,67 @@ impl Device {
             device: self.clone(),
             bytes: data.len(),
             imported: Some(data),
+            borrowed_output: None,
+        })
+    }
+
+    pub(crate) fn can_borrow_host(&self) -> bool {
+        self.0.api.borrow_host_buffer.is_some()
+    }
+
+    pub(crate) fn borrow_input<'a>(&self, bytes: &'a [u8]) -> Result<Buffer<'a>> {
+        let borrow = entry(self.0.api.borrow_host_buffer, "borrow_host_buffer")?;
+        let release = entry(self.table().release_buffer, "release_buffer")?;
+        let handle = Owned::new("borrow host input", release, |out, error| {
+            // SAFETY: access mode zero only reads the live slice.
+            unsafe {
+                borrow(
+                    self.0.handle.ptr(),
+                    bytes.as_ptr().cast_mut().cast(),
+                    bytes.len(),
+                    0,
+                    out,
+                    error,
+                )
+            }
+        })?;
+        Ok(Buffer {
+            handle,
+            device: self.clone(),
+            bytes: bytes.len(),
+            imported: Some(bytes),
+            borrowed_output: None,
+        })
+    }
+
+    /// The tensor must be validated, dense, writable host memory.
+    pub(crate) unsafe fn borrow_output<'a>(
+        &self,
+        tensor: &'a mut onnx_runtime_ep_api::TensorMut<'_>,
+    ) -> Result<Buffer<'a>> {
+        let borrow = entry(self.0.api.borrow_host_buffer, "borrow_host_buffer")?;
+        let release = entry(self.table().release_buffer, "release_buffer")?;
+        let bytes = tensor.byte_size();
+        let handle = Owned::new("borrow host output", release, |out, error| {
+            // SAFETY: the caller validated this dense, writable host tensor.
+            // Buffer holds the exclusive borrow for the native handle's lifetime.
+            unsafe {
+                borrow(
+                    self.0.handle.ptr(),
+                    tensor.data_ptr_mut::<u8>().cast(),
+                    bytes,
+                    1,
+                    out,
+                    error,
+                )
+            }
+        })?;
+        Ok(Buffer {
+            handle,
+            device: self.clone(),
+            bytes,
+            imported: None,
+            borrowed_output: Some(std::marker::PhantomData),
         })
     }
 
@@ -440,12 +524,13 @@ pub(crate) struct Buffer<'a> {
     device: Device,
     bytes: usize,
     imported: Option<&'a [u8]>,
+    borrowed_output: Option<std::marker::PhantomData<&'a mut [u8]>>,
 }
 
 impl Buffer<'_> {
     pub(crate) fn host_bytes(&mut self) -> Result<&mut [u8]> {
-        if self.imported.is_some() {
-            return Err(invalid("imported host buffers are immutable"));
+        if self.imported.is_some() || self.borrowed_output.is_some() {
+            return Err(invalid("external buffers do not expose owned host bytes"));
         }
         let address = entry(
             self.device.table().buffer_host_address,
@@ -506,6 +591,9 @@ impl Span<'_> {
 
     pub(crate) fn read(self, destination: &mut [u8]) -> Result<()> {
         self.check_length(destination.len())?;
+        if self.buffer.borrowed_output.is_some() {
+            return Err(invalid("borrowed host buffers are output-only"));
+        }
         let read = entry(self.buffer.device.table().read_buffer, "read_buffer")?;
         call("read buffer", |error| {
             // SAFETY: the destination is writable and has the checked span extent.
@@ -586,6 +674,13 @@ impl Dispatch<'_> {
                 })
                 .collect()
         };
+        if self
+            .inputs
+            .iter()
+            .any(|span| span.buffer.borrowed_output.is_some())
+        {
+            return Err(invalid("borrowed host buffers are output-only"));
+        }
         let inputs = bind(self.inputs, &self.executable.inputs, "input")?;
         let outputs = bind(self.outputs, &self.executable.outputs, "output")?;
         for (index, &output) in self.outputs.iter().enumerate() {

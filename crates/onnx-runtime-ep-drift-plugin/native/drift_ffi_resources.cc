@@ -10,13 +10,18 @@ struct NxrtDriftBuffer {
   std::shared_ptr<nxrt_drift::SharedTensor> shared;
   std::vector<std::byte> host;
   const std::byte *imported = nullptr;
+  std::shared_ptr<nxrt_drift::HostImportCache> imported_cache;
+  const std::byte *borrowed_input = nullptr;
+  std::byte *borrowed_output = nullptr;
   size_t bytes = 0;
 
   std::byte *WritableData() {
+    if (borrowed_output) return borrowed_output;
     return shared ? static_cast<std::byte *>(shared->Data()) : host.data();
   }
 
   const std::byte *ReadableData() {
+    if (borrowed_input) return borrowed_input;
     return imported ? imported : WritableData();
   }
 };
@@ -50,9 +55,12 @@ NxrtDriftBuffer &RequireSpan(NxrtDriftBufferSpan span, bool write) {
     throw std::invalid_argument(
         "ML Drift span must be nonempty and within its buffer allocation");
   }
-  if (write && buffer.imported) {
+  if (write && (buffer.imported || buffer.borrowed_input)) {
     throw std::invalid_argument(
         "ML Drift imported host buffers are read-only; bind owned storage for writes");
+  }
+  if (!write && buffer.borrowed_output) {
+    throw std::invalid_argument("ML Drift borrowed host buffers are output-only");
   }
   return buffer;
 }
@@ -80,6 +88,7 @@ struct Binding {
   bool needs_staging;
   const std::byte *import_base;
   size_t import_bytes;
+  const std::shared_ptr<nxrt_drift::HostImportCache> *import_cache;
   const std::shared_ptr<nxrt_drift::SharedTensor> *complete_shared;
   std::vector<std::byte> staging;
 
@@ -117,6 +126,7 @@ Binding Bind(const DeviceState &device, NxrtDriftBufferSpan span,
   const bool whole_shared = !needs_staging && buffer.shared &&
                             span.offset == 0 && span.bytes == buffer.bytes;
   return {data, span.bytes, write, needs_staging, buffer.imported, buffer.bytes,
+          buffer.imported_cache ? &buffer.imported_cache : nullptr,
           whole_shared ? &buffer.shared : nullptr, {}};
 }
 
@@ -191,7 +201,7 @@ void RunDispatch(PreparedDispatch &dispatch) {
   inputs.reserve(model.input_ports.size());
   std::vector<void *> outputs;
   outputs.reserve(model.output_ports.size());
-  std::vector<NxrtDriftInputMapping> mappings;
+  std::vector<nxrt_drift::MappedInput> mappings;
   for (auto &binding : dispatch.bindings) {
     if (binding.needs_staging) {
       binding.staging.resize(binding.bytes);
@@ -203,7 +213,8 @@ void RunDispatch(PreparedDispatch &dispatch) {
       outputs.push_back(binding.WriteAddress());
     } else {
       if (binding.import_base && !binding.needs_staging) {
-        mappings.push_back({inputs.size(), binding.import_base, binding.import_bytes});
+        mappings.push_back({inputs.size(), binding.import_base, binding.import_bytes,
+                            binding.import_cache});
       }
       inputs.push_back(binding.ReadAddress());
     }
@@ -366,6 +377,7 @@ NxrtDriftStatus ImportHostBuffer(NxrtDriftDevice *device, const void *data,
     buffer->device = device->device;
     buffer->bytes = bytes;
     buffer->imported = static_cast<const std::byte *>(data);
+    buffer->imported_cache = std::make_shared<nxrt_drift::HostImportCache>();
     *out = buffer.release();
   });
 }
@@ -379,8 +391,8 @@ NxrtDriftStatus BufferHostAddress(NxrtDriftBuffer *buffer, void **out,
       throw std::invalid_argument(
           "ML Drift buffer_host_address needs a buffer and an output address");
     }
-    if (buffer->imported) {
-      Unsupported("ML Drift imported host buffers expose no writable address");
+    if (buffer->imported || buffer->borrowed_input || buffer->borrowed_output) {
+      Unsupported("ML Drift external buffers expose no owned host address");
     }
     *out = buffer->WritableData();
   });
@@ -442,3 +454,29 @@ NxrtDriftStatus Execute(NxrtDriftDevice *device, const NxrtDriftDispatch *comman
 }
 
 }  // namespace nxrt_drift_ffi
+
+
+extern "C" NxrtDriftStatus nxrt_drift_borrow_host_buffer_v1(
+    NxrtDriftDevice *device, void *data, size_t bytes, uint32_t writable,
+    NxrtDriftBuffer **out,
+    NxrtDriftError error) {
+  using namespace nxrt_drift_ffi;
+  return Guard(error, [&] {
+    RequireDevice(device);
+    CheckExtent(bytes);
+    if (!data || !out || writable > 1 ||
+        bytes > std::numeric_limits<uintptr_t>::max() -
+                    reinterpret_cast<uintptr_t>(data)) {
+      throw std::invalid_argument("ML Drift needs a valid host range and access mode");
+    }
+    auto buffer = std::make_unique<NxrtDriftBuffer>();
+    buffer->device = device->device;
+    buffer->bytes = bytes;
+    if (writable) {
+      buffer->borrowed_output = static_cast<std::byte *>(data);
+    } else {
+      buffer->borrowed_input = static_cast<const std::byte *>(data);
+    }
+    *out = buffer.release();
+  });
+}

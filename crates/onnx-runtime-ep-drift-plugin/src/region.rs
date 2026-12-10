@@ -4,12 +4,12 @@ pub(super) mod axis_layout;
 pub(super) mod builder;
 pub(crate) mod layout;
 pub(crate) mod layout_shader;
-mod matmul_shader;
+pub(crate) mod matmul_shader;
 mod plan;
 mod projection;
 mod rewrites;
 mod spatial;
-mod word_cast_shader;
+pub(crate) mod word_cast_shader;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
@@ -1936,7 +1936,7 @@ pub(super) struct Clip {
 }
 
 impl Clip {
-    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+    fn signature(node: &Node, opset: u64) -> Option<([Option<ClipBound>; 2], Vec<usize>)> {
         if node.op_type != "Clip"
             || !node.is_default_domain()
             || opset < 6
@@ -1952,13 +1952,6 @@ impl Clip {
             .enumerate()
             .filter_map(|(index, input)| input.is_some().then_some(index))
             .collect();
-        let selected = if shapes.len() == node.inputs.len() {
-            slots.iter().map(|&index| shapes[index].clone()).collect()
-        } else if shapes.len() == slots.len() {
-            shapes.to_vec()
-        } else {
-            return None;
-        };
         if opset < 11 {
             if node.inputs.len() != 1 {
                 return None;
@@ -1976,30 +1969,110 @@ impl Clip {
                 return None;
             }
             for (runtime, &slot) in slots.iter().enumerate().skip(1) {
-                if !selected[runtime].is_empty() {
-                    return None;
-                }
                 bounds[slot - 1] = Some(ClipBound::Input(runtime as u32));
             }
+        }
+        Some((bounds, slots))
+    }
+
+    pub(super) fn supports(
+        node: &Node,
+        opset: u64,
+        shapes: &[onnx_runtime_ir::Shape],
+        types: &[DataType],
+    ) -> bool {
+        let Some((_, slots)) = Self::signature(node, opset) else {
+            return false;
+        };
+        shapes.first().is_some_and(|data| data.len() <= 4)
+            && slots.iter().enumerate().all(|(position, &slot)| {
+                let shape = if shapes.len() == node.inputs.len() {
+                    shapes.get(slot)
+                } else {
+                    shapes.get(position)
+                };
+                let dtype = if types.len() == node.inputs.len() {
+                    types.get(slot)
+                } else {
+                    types.get(position)
+                };
+                dtype == Some(&DataType::Float32)
+                    && shape.is_some_and(|shape| slot == 0 || shape.is_empty())
+            })
+    }
+
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let (bounds, slots) = Self::signature(node, opset)?;
+        let selected: Vec<_> = if shapes.len() == node.inputs.len() {
+            slots.iter().map(|&index| shapes[index].clone()).collect()
+        } else if shapes.len() == slots.len() {
+            shapes.to_vec()
+        } else {
+            return None;
+        };
+        if selected[1..].iter().any(|shape| !shape.is_empty()) {
+            return None;
         }
         Some(Self {
             bounds,
             slots,
             inputs: selected
                 .iter()
-                .map(|shape| bhwc(shape))
+                .map(|shape| {
+                    bhwc(
+                        &shape
+                            .iter()
+                            .map(|&extent| extent.max(1))
+                            .collect::<Vec<_>>(),
+                    )
+                })
                 .collect::<Option<_>>()?,
             shapes: selected,
         })
     }
 
-    pub(super) fn accepts_dtypes(&self, dtypes: &[DataType]) -> bool {
-        if dtypes.len() == self.slots.len() {
-            return dtypes.iter().all(|dtype| *dtype == DataType::Float32);
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[crate::drift::builder::Value],
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::binary_shader::BinaryShader;
+        use crate::drift::builder::{Scalar, Tensor};
+        let Some(input) = inputs.first() else {
+            return Err(EpError::KernelFailed(
+                "whole-graph Clip is missing its data input".into(),
+            ));
+        };
+        let output = Tensor::new(input.shape(), Scalar::F32)?;
+        let mut result = input.clone();
+        for (operation, bound) in [BinaryShader::Maximum, BinaryShader::Minimum]
+            .into_iter()
+            .zip(self.bounds)
+        {
+            let Some(bound) = bound else { continue };
+            let bound = match bound {
+                ClipBound::Input(slot) => inputs.get(slot as usize).cloned().ok_or_else(|| {
+                    EpError::KernelFailed("whole-graph Clip is missing a bound".into())
+                })?,
+                ClipBound::Constant(value) => {
+                    builder.constant(Tensor::new([1; 4], Scalar::F32)?, &value.to_le_bytes())?
+                }
+            };
+            let shader = operation.source(input.shape(), bound.shape(), input.shape());
+            // SAFETY: Clip accepts only scalar bounds and the shared pointwise
+            // shader preserves the validated input geometry.
+            let values = unsafe {
+                builder.shader(
+                    &shader,
+                    &[(c"left", &result), (c"right", &bound)],
+                    &[(c"output", output)],
+                    None,
+                    None,
+                )
+            }?;
+            result = values[0].clone();
         }
-        self.slots
-            .iter()
-            .all(|&slot| dtypes.get(slot) == Some(&DataType::Float32))
+        Ok(result)
     }
 
     pub(super) fn compile(self, backend: &Arc<Backend>) -> Result<Box<dyn Kernel>> {
@@ -2041,6 +2114,16 @@ struct ClipKernel {
 
 impl Kernel for ClipKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if let (Some(input), [output]) = (inputs.first(), &*outputs)
+            && input.shape.contains(&0)
+            && input.shape == output.shape
+            && input.dtype == DataType::Float32
+            && output.dtype == DataType::Float32
+            && !input.is_absent()
+            && !output.is_absent()
+        {
+            return Ok(());
+        }
         if inputs.len() == self.slots.len() {
             return self.inner.execute(inputs, outputs);
         }
@@ -2079,7 +2162,6 @@ impl Activation {
         let mut piecewise = None;
         let mut gamma = None;
         match (node.op_type.as_str(), shapes) {
-            ("Swish", [_]) if opset >= 24 => {}
             ("SwiGLU", [x, y]) if opset >= 28 && x == y => {}
             ("HardSigmoid", [_]) if opset >= 6 => {
                 alpha = 0.2;
@@ -2602,6 +2684,33 @@ struct PadGeometry {
 }
 
 impl PadKernel {
+    pub(super) fn supports(
+        spec: &onnx_runtime_ir::pad::Parameters,
+        shapes: &[onnx_runtime_ir::Shape],
+        types: &[DataType],
+    ) -> bool {
+        let Some(input) = shapes.first() else {
+            return false;
+        };
+        if spec.pads.is_some() && input.iter().any(|dim| dim.as_static().is_none()) {
+            return false;
+        }
+        let concrete = shapes
+            .iter()
+            .enumerate()
+            .map(|(slot, shape)| {
+                shape
+                    .iter()
+                    .map(|dim| {
+                        dim.as_static()
+                            .unwrap_or(if slot == 0 { 1 } else { usize::MAX })
+                    })
+                    .collect()
+            })
+            .collect::<Vec<_>>();
+        Self::admits(spec, &concrete, types)
+    }
+
     pub(super) fn admits(
         spec: &onnx_runtime_ir::pad::Parameters,
         shapes: &[Vec<usize>],
@@ -2610,14 +2719,14 @@ impl PadKernel {
         if types.first() != Some(&DataType::Float32) {
             return false;
         }
-        let Some(input) = shapes.first().filter(|shape| bhwc(shape).is_some()) else {
+        let Some(input) = shapes
+            .first()
+            .filter(|shape| shape.len() <= 4 && (shape.contains(&0) || bhwc(shape).is_some()))
+        else {
             return false;
         };
         if spec.pads.is_some() {
-            return spec.plan(input, None, None).is_ok_and(|axes| {
-                axes.iter()
-                    .all(|axis| axis.output != 0 && axis.cropped != 0)
-            });
+            return spec.plan(input, None, None).is_ok();
         }
         let vector_len = |slot| match (types.get(slot), shapes.get(slot).map(Vec::as_slice)) {
             (Some(DataType::Int64 | DataType::Int32), Some([count])) => Some(*count),
@@ -2649,9 +2758,11 @@ impl PadKernel {
     ) -> Result<Box<dyn Kernel>> {
         let input = shapes
             .first()
-            .filter(|shape| bhwc(shape).is_some())
+            .filter(|shape| shape.len() <= 4 && (shape.contains(&0) || bhwc(shape).is_some()))
             .ok_or_else(|| {
-                EpError::KernelFailed("ML Drift Pad needs a static rank-four-or-less input".into())
+                EpError::KernelFailed(
+                    "ML Drift Pad needs a rank-four-or-less input within GPU index capacity".into(),
+                )
             })?;
         Ok(Box::new(Self {
             backend,
@@ -2773,6 +2884,34 @@ impl PadKernel {
             .plan(&self.input, pads, axes)
             .map_err(EpError::KernelFailed)?;
         let expected: Vec<_> = plan.iter().map(|axis| axis.output).collect();
+        if output.dtype != DataType::Float32
+            || output.shape != expected
+            || !output.is_contiguous()
+            || output.is_absent()
+            || !output.device.device_type.is_host_accessible()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Pad requires dense FP32 output with shape {expected:?}, got {:?}",
+                output.shape
+            )));
+        }
+        data.validate()?;
+        output.validate()?;
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        let destination = output.data_ptr_mut::<f32>();
+        if destination.is_null() || !destination.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Pad requires aligned writable FP32 output".into(),
+            ));
+        }
+        if self.spec.mode == Mode::Constant && plan.iter().any(|axis| axis.cropped == 0) {
+            // SAFETY: the validated contiguous output covers these FP32 elements.
+            unsafe { std::slice::from_raw_parts_mut(destination, output.byte_size() / 4) }
+                .fill(fill);
+            return Ok(());
+        }
         let invalid_geometry = || {
             EpError::KernelFailed(
             "ML Drift Pad requires nonempty cropped and padded tensors within GPU index capacity".into(),
@@ -2799,21 +2938,10 @@ impl PadKernel {
             geometry.padding[axis + shift + 4] = after;
         }
         let source = data.data_ptr::<f32>();
-        let destination = output.data_ptr_mut::<f32>();
-        if output.dtype != DataType::Float32
-            || output.shape != expected
-            || !output.is_contiguous()
-            || output.is_absent()
-            || !output.device.device_type.is_host_accessible()
-            || source.is_null()
-            || !source.is_aligned()
-            || destination.is_null()
-            || !destination.is_aligned()
-        {
-            return Err(EpError::KernelFailed(format!(
-                "ML Drift Pad requires dense FP32 output with shape {expected:?}, got {:?}",
-                output.shape
-            )));
+        if source.is_null() || !source.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Pad requires aligned FP32 input".into(),
+            ));
         }
         let mut guard = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift Pad graph cache lock was poisoned".into())

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node, squeeze::normalize_axes};
+use onnx_runtime_ir::{DataType, Node, Shape, squeeze::normalize_axes};
 
 use mldrift_sys::v5 as ffi;
 
@@ -20,26 +20,20 @@ pub(super) struct TopK {
     axis: usize,
     largest: bool,
     k: KSource,
-    elements: usize,
+    rank: usize,
 }
 
 impl TopK {
-    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+    pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Self> {
         if node.op_type != "TopK"
             || !node.is_default_domain()
             || opset == 0
+            || !(1..=4).contains(&rank)
             || !matches!(node.outputs.as_slice(), [Some(_), Some(_)])
-        {
-            return None;
-        }
-        let data = match (opset < 10, shapes, node.inputs.as_slice()) {
-            (true, [data], [Some(_)]) => data,
-            (false, [data, k], [Some(_), Some(_)]) if k == &[1] => data,
-            _ => return None,
-        };
-        if !(1..=4).contains(&data.len())
-            || data.iter().any(|&extent| extent > i32::MAX as usize)
-            || (!data.contains(&0) && bhwc(data).is_none())
+            || !matches!(
+                (opset < 10, node.inputs.as_slice()),
+                (true, [Some(_)]) | (false, [Some(_), Some(_)])
+            )
         {
             return None;
         }
@@ -56,44 +50,50 @@ impl TopK {
                 _ => return None,
             }
         }
-        let axis = normalize_axes(&[axis], data.len()).ok()?[0];
-        let extent = data[axis];
-        if extent == 0 {
-            return None;
-        }
+        let axis = normalize_axes(&[axis], rank).ok()?[0];
         let k = if opset < 10 {
-            KSource::Attribute(k_attr.filter(|k| (1..=extent).contains(k))?)
+            KSource::Attribute(k_attr.filter(|&k| k != 0)?)
         } else {
             KSource::Input
-        };
-        let elements = if data.contains(&0) {
-            0
-        } else {
-            data.iter().product()
         };
         Some(Self {
             axis,
             largest,
             k,
-            elements,
+            rank,
         })
     }
 
-    pub(super) fn supports(&self, node: &Node, opset: u64, dtypes: &[DataType]) -> bool {
-        let Some((&data, trailing)) = dtypes.split_first() else {
+    pub(super) fn supports(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+    ) -> bool {
+        let ([shape, tail @ ..], [data, trailing @ ..]) = (shapes, dtypes) else {
             return false;
         };
-        Self::storage(data).is_some()
-            && (!data.is_int() || opset >= 11)
-            && self
-                .elements
-                .checked_mul(data.byte_size())
-                .is_some_and(|bytes| bytes.div_ceil(4) <= (i32::MAX - 3) as usize)
-            && onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, data).is_ok()
-            && match self.k {
-                KSource::Input => trailing == [DataType::Int64],
-                KSource::Attribute(_) => trailing.is_empty(),
+        if shape.len() != self.rank
+            || Self::storage(*data).is_none()
+            || (data.is_int() && opset < 11)
+            || onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, *data).is_err()
+        {
+            return false;
+        }
+        match self.k {
+            KSource::Input => {
+                trailing == [DataType::Int64]
+                    && matches!(tail, [k] if k.len() == 1 && k[0].as_static().is_none_or(|size| size == 1))
             }
+            KSource::Attribute(k) => {
+                tail.is_empty()
+                    && trailing.is_empty()
+                    && shape[self.axis]
+                        .as_static()
+                        .is_none_or(|extent| k <= extent)
+            }
+        }
     }
 
     fn storage(dtype: DataType) -> Option<i32> {
@@ -114,11 +114,142 @@ impl TopK {
         })
     }
 
-    pub(super) fn prepare(self, backend: Arc<Backend>, shape: &[usize]) -> Box<dyn Kernel> {
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        shape: &[usize],
+        k: Option<i64>,
+        expected: &[usize],
+        constant_tail_start: Option<usize>,
+        subgroup: bool,
+    ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let invalid = || {
+            EpError::KernelFailed("whole-graph TopK requires a positive constant K, last axis, and matching output shapes".into())
+        };
+        let requested = match self.k {
+            KSource::Attribute(k) => Some(k),
+            KSource::Input => k.and_then(|k| usize::try_from(k).ok()),
+        }
+        .ok_or_else(invalid)?;
+        let [b, h, w, channels] = input.shape();
+        if self.axis + 1 != shape.len()
+            || !(1..=channels as usize).contains(&requested)
+            || requested > i32::MAX as usize / 2
+        {
+            return Err(invalid());
+        }
+        let mut result_shape = shape.to_vec();
+        result_shape[self.axis] = requested;
+        if result_shape != expected {
+            return Err(invalid());
+        }
+        let k = requested as i32;
+        let values = Tensor::new([b, h, w, k], Scalar::F32)?;
+        let indices = Tensor::new([b, h, w, k * 2], Scalar::I32)?;
+        if subgroup
+            && [b, h, w] == [1; 3]
+            && channels == 256
+            && requested <= 16
+            && constant_tail_start.is_none()
+            && builder.supports_x_workgroup(32)?
+        {
+            let source = subgroup_selection_source(self.largest, k);
+            // SAFETY: one 32-lane subgroup covers all 256 channels. Lane 0
+            // writes each bounded slice, with the same i64 layout as below.
+            let pair = unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"src", input)],
+                    &[(c"values", values), (c"indices", indices)],
+                    Some([32, 1, 1]),
+                    Some([32, 1, 1]),
+                )
+            }?;
+            return Ok((pair[0].clone(), pair[1].clone()));
+        }
+        const SORT_THREADS: u32 = 128;
+        if subgroup
+            && b == 1
+            && (512..=2048).contains(&channels)
+            && (w as u32) <= u32::MAX / SORT_THREADS
+            && requested >= 64
+            && constant_tail_start.is_none_or(|start| start >= 64)
+            && builder.supports_x_workgroup(SORT_THREADS)?
+        {
+            let source = workgroup_selection_source(
+                self.largest,
+                k,
+                channels,
+                SORT_THREADS,
+                constant_tail_start,
+            );
+            // SAFETY: a group owns one output row. Pairing makes each sort
+            // stage disjoint, and barriers separate read/write stages.
+            let pair = unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"src", input)],
+                    &[(c"values", values), (c"indices", indices)],
+                    Some([w as u32 * SORT_THREADS, h as u32, 1]),
+                    Some([SORT_THREADS, 1, 1]),
+                )
+            }?;
+            return Ok((pair[0].clone(), pair[1].clone()));
+        }
+        // The selection shader computes i32 indices in registers. Write each
+        // pair with a zero upper word to match the graph's INT64 storage.
+        let mut source = selection_source(DataType::Float32, self.largest);
+        if let Some(start) = constant_tail_start {
+            // A constant suffix contributes at most one contender per rank.
+            // Its earliest eligible index has the same key as the remaining
+            // suffix and wins every tie against those later indices.
+            source = source
+                .replace(
+                    "in_slice < args.src.Slices()",
+                    &format!("in_slice <= {start} / 4"),
+                )
+                .replace(
+                    "if (index < args.src.Channels()) {",
+                    &format!(
+                        "bool eligible = index <= {start};\n\
+                         if (index == {start}) index = max(index, previous_index + 1);\n\
+                         if (eligible && index < args.src.Channels()) {{"
+                    ),
+                );
+        }
+        let source = source.replace(
+            "args.indices.Write(indices, x, y, out_slice, b);",
+            r#"int4 low = ucl::Init<int4>(0);
+    int4 high = ucl::Init<int4>(0);
+    low.x = indices.x;
+    low.z = indices.y;
+    high.x = indices.z;
+    high.z = indices.w;
+    args.indices.Write(low, x, y, out_slice * 2, b);
+    if (out_slice * 2 + 1 < args.indices.Slices()) {
+      args.indices.Write(high, x, y, out_slice * 2 + 1, b);
+    }"#,
+        );
+        // SAFETY: the selection loops are bounded by the checked input and
+        // output channel counts. Every thread owns one row in both outputs.
+        let pair = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", input)],
+                &[(c"values", values), (c"indices", indices)],
+                Some([w as u32 * b as u32, h as u32, 1]),
+                None,
+            )
+        }?;
+        Ok((pair[0].clone(), pair[1].clone()))
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         Box::new(TopKKernel {
             backend,
             spec: self,
-            input: shape.to_vec(),
             graph: Mutex::new(None),
         })
     }
@@ -127,8 +258,7 @@ impl TopK {
 struct TopKKernel {
     backend: Arc<Backend>,
     spec: TopK,
-    input: Vec<usize>,
-    graph: Mutex<Option<((usize, i32), DeviceGraph)>>,
+    graph: Mutex<Option<((usize, i32, [i32; 4]), DeviceGraph)>>,
 }
 
 impl Kernel for TopKKernel {
@@ -157,10 +287,10 @@ impl Kernel for TopKKernel {
             _ => return Err(malformed()),
         };
         let storage = TopK::storage(input.dtype).ok_or_else(malformed)?;
-        if input.shape != self.input || !dense(input) {
+        if input.shape.len() != self.spec.rank || !dense(input) {
             return Err(malformed());
         }
-        let extent = self.input[self.spec.axis];
+        let extent = input.shape[self.spec.axis];
         let k = usize::try_from(requested)
             .ok()
             .filter(|&k| (1..=extent).contains(&k))
@@ -169,7 +299,7 @@ impl Kernel for TopKKernel {
                     "ML Drift TopK requires K in 1..={extent}, got {requested}"
                 ))
             })?;
-        let mut shape = self.input.clone();
+        let mut shape = input.shape.to_vec();
         shape[self.spec.axis] = k;
         let index_ptr = indices.data_ptr_mut::<i64>();
         if values.shape != shape
@@ -193,18 +323,18 @@ impl Kernel for TopKKernel {
             return Ok(());
         }
 
-        let key = (k, storage);
+        let dims = bhwc(input.shape).ok_or_else(malformed)?;
+        let key = (k, storage, dims);
         let mut compiled = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift TopK compiled graph lock is poisoned".into())
         })?;
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                let dims = bhwc(&self.input).ok_or_else(malformed)?;
                 let handle = compile(
                     &self.backend.builder_api,
                     dims,
-                    4 - self.input.len() + self.spec.axis,
+                    4 - self.spec.rank + self.spec.axis,
                     k as i32,
                     self.spec.largest,
                     input.dtype,
@@ -497,6 +627,226 @@ fn payloads(
         .replace("args.elements", &elements.to_string())
         .replace("args.value_bits", &(bytes * 8).to_string());
     builder.named_word_shader([(c"src", input)], [1, 1, 1, lanes], Some(grid), &source)
+}
+
+fn subgroup_selection_source(largest: bool, k: i32) -> String {
+    let invert = if largest { "" } else { "key = ~key;" };
+    let mut reduce = String::new();
+    for distance in [16, 8, 4, 2, 1] {
+        reduce.push_str(&format!(
+            r#"
+      uint other_key_{distance} = ucl::SubGroupShuffleDown(best_key, {distance}u);
+      int other_index_{distance} = ucl::SubGroupShuffleDown(best_index, {distance}u);
+      if (lane + {distance} < 32 &&
+          (other_key_{distance} > best_key ||
+           (other_key_{distance} == best_key && other_index_{distance} < best_index))) {{
+        best_key = other_key_{distance};
+        best_index = other_index_{distance};
+      }}
+"#
+        ));
+    }
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  uint keys[8];
+  for (int group = 0; group < 2; ++group) {{
+    float4 source = args.src.Read(0, 0, lane + group * 32);
+    for (int part = 0; part < 4; ++part) {{
+      uint key;
+      uint order_bits = ucl::Reinterpret<float, uint>(source[part]);
+      {FLOAT_ORDER}
+      {invert}
+      keys[group * 4 + part] = key;
+    }}
+  }}
+  uint previous_key = 0u;
+  int previous_index = -1;
+  for (int slice = 0; slice < args.values.Slices(); ++slice) {{
+    float4 values = ucl::Init<float4>(0.0f);
+    int4 low = ucl::Init<int4>(0);
+    int4 high = ucl::Init<int4>(0);
+    for (int out_lane = 0; out_lane < 4; ++out_lane) {{
+      if (slice * 4 + out_lane >= {k}) break;
+      uint best_key = 0u;
+      int best_index = 256;
+      for (int part = 0; part < 8; ++part) {{
+        uint key = keys[part];
+        int index = lane * 4 + part % 4 + part / 4 * 128;
+        bool after_previous = previous_index < 0 || key < previous_key ||
+            (key == previous_key && index > previous_index);
+        if (after_previous && (key > best_key || (key == best_key && index < best_index))) {{
+          best_key = key;
+          best_index = index;
+        }}
+      }}
+      {reduce}
+      previous_key = ucl::SubGroupBroadcast(best_key, 0u);
+      previous_index = ucl::SubGroupBroadcast(best_index, 0u);
+      if (lane == 0) {{
+        values[out_lane] = args.src.Read(0, 0, previous_index / 4)[previous_index % 4];
+        if (out_lane < 2) low[out_lane * 2] = previous_index;
+        else high[(out_lane - 2) * 2] = previous_index;
+      }}
+    }}
+    if (lane == 0) {{
+      args.values.Write(values, 0, 0, slice);
+      args.indices.Write(low, 0, 0, slice * 2);
+      if (slice * 2 + 1 < args.indices.Slices()) args.indices.Write(high, 0, 0, slice * 2 + 1);
+    }}
+  }}
+}}
+"#
+    )
+}
+
+fn workgroup_selection_source(
+    largest: bool,
+    k: i32,
+    channels: i32,
+    threads: u32,
+    constant_tail_start: Option<usize>,
+) -> String {
+    let slots = (channels as u32).next_power_of_two();
+    let invert = if largest { "" } else { "key = ~key;" };
+    // Padded scores have a proven constant suffix. Compare raw bits to
+    // discover whether the runtime mask extends that suffix into the prefix.
+    let (load_suffix, track_prefix, merge_suffix, read_index) =
+        if let Some(tail) = constant_tail_start {
+            let load = format!(
+                r#"
+  threadgroup int ends[{threads}];
+  uint tail_payload = ucl::Reinterpret<float, uint>(args.src.Read(x, y, {tail} / 4)[{tail} % 4]);
+  int prefix_end = 0;
+"#
+            );
+            let track =
+                "if (valid && order_bits != tail_payload) prefix_end = max(prefix_end, index + 1);";
+            let merge = format!(
+                r#"
+  ends[local] = prefix_end;
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int stride = {threads} / 2; stride > 0; stride /= 2) {{
+    if (local < stride) ends[local] = max(ends[local], ends[local + stride]);
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  int prefix = ends[0];
+  int sort_slots = 1;
+  while (sort_slots < prefix) sort_slots *= 2;
+  for (int index = prefix + local; index < sort_slots; index += {threads}) {{
+    keys[index] = 0u;
+    indices[index] = {channels};
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+"#
+            );
+            let read = format!(
+                r#"
+      int index;
+      if (rank < before_tail) index = indices[rank];
+      else if (rank < before_tail + {channels} - prefix) index = prefix + rank - before_tail;
+      else index = indices[rank - ({channels} - prefix)];
+"#
+            );
+            (load, track, merge, read)
+        } else {
+            (
+                String::new(),
+                "",
+                format!("int sort_slots = {slots};"),
+                "int index = indices[rank];".to_owned(),
+            )
+        };
+    // Every suffix index follows every prefix index on ties. Merge the
+    // constant run at the first strictly worse key in the sorted prefix.
+    let find_tail = if constant_tail_start.is_some() {
+        format!(
+            r#"
+  uint key;
+  uint order_bits = tail_payload;
+  {FLOAT_ORDER}
+  {invert}
+  int before_tail = 0;
+  int end = prefix;
+  while (before_tail < end) {{
+    int mid = (before_tail + end) / 2;
+    if (keys[mid] >= key) before_tail = mid + 1;
+    else end = mid;
+  }}
+"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup uint keys[{slots}];
+  threadgroup int indices[{slots}];
+  int local = ucl::GetLocalId<0>();
+  int x = ucl::GetGlobalId<0>() / {threads};
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.src.Width() || y >= args.src.Height()) return;
+  {load_suffix}
+  for (int slice = local; slice < {slots} / 4; slice += {threads}) {{
+    float4 payload = ucl::Init<float4>(0.0f);
+    if (slice < args.src.Slices()) payload = args.src.Read(x, y, slice);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int index = slice * 4 + lane;
+      uint key;
+      uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
+      {FLOAT_ORDER}
+      {invert}
+      bool valid = index < {channels};
+      {track_prefix}
+      keys[index] = valid ? key : 0u;
+      indices[index] = valid ? index : {channels};
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  {merge_suffix}
+  for (int width = 2; width <= sort_slots; width *= 2) {{
+    for (int stride = width / 2; stride > 0; stride /= 2) {{
+      for (int pair = local; pair < sort_slots / 2; pair += {threads}) {{
+        int left = pair + pair / stride * stride;
+        int right = left + stride;
+        uint a = keys[left];
+        uint b = keys[right];
+        int ia = indices[left];
+        int ib = indices[right];
+        bool right_wins = b > a || (b == a && ib < ia);
+        bool descending = (left & width) == 0;
+        if (right_wins == descending) {{
+          keys[left] = b;
+          keys[right] = a;
+          indices[left] = ib;
+          indices[right] = ia;
+        }}
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}
+  }}
+  {find_tail}
+  for (int slice = local; slice < args.values.Slices(); slice += {threads}) {{
+    float4 values = ucl::Init<float4>(0.0f);
+    int4 low = ucl::Init<int4>(0);
+    int4 high = ucl::Init<int4>(0);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int rank = slice * 4 + lane;
+      if (rank >= {k}) break;
+      {read_index}
+      values[lane] = args.src.Read(x, y, index / 4)[index % 4];
+      if (lane < 2) low[lane * 2] = index;
+      else high[(lane - 2) * 2] = index;
+    }}
+    args.values.Write(values, x, y, slice);
+    args.indices.Write(low, x, y, slice * 2);
+    if (slice * 2 + 1 < args.indices.Slices()) args.indices.Write(high, x, y, slice * 2 + 1);
+  }}
+}}
+"#
+    )
 }
 
 fn selection_source(dtype: DataType, largest: bool) -> String {

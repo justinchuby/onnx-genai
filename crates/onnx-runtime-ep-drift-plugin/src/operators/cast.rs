@@ -13,6 +13,7 @@ pub(super) fn is_cast_like(node: &Node, opset: u64) -> bool {
 
 pub(super) struct CastLikeKernel {
     pub(super) copy: WordLayoutKernel,
+    pub(super) input_shape: Vec<usize>,
     pub(super) convert: Mutex<Option<Box<dyn Kernel>>>,
 }
 
@@ -47,7 +48,7 @@ impl Kernel for CastLikeKernel {
         let mut cached = self.convert.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift CastLike conversion cache lock is poisoned".into())
         })?;
-        let shape = &self.copy.input_shape;
+        let shape = &self.input_shape;
         let kernel = match cached.as_ref() {
             Some(kernel) => kernel,
             None => cached.insert(CastF32Kernel::compile(
@@ -86,13 +87,15 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
     matches!(
         (source, target),
         (
-            DataType::Int64
+            DataType::Float32
+                | DataType::Int64
                 | DataType::Int32
                 | DataType::Bool
                 | DataType::Float16
                 | DataType::BFloat16,
             DataType::Float32
         ) | (DataType::Float32, DataType::Float16 | DataType::BFloat16)
+            | (DataType::Bool, DataType::Int64)
     )
 }
 
@@ -111,6 +114,24 @@ pub(super) fn cast_elements_or_empty(shapes: &[Vec<usize>]) -> Option<i32> {
     } else {
         cast_elements(shapes)
     }
+}
+
+pub(super) fn prepare_conversion(
+    backend: Arc<Backend>,
+    target: DataType,
+    shapes: &[Vec<usize>],
+) -> Result<Box<dyn Kernel>> {
+    let [shape] = shapes else {
+        return Err(EpError::KernelFailed(
+            "ML Drift Cast requires one input shape".into(),
+        ));
+    };
+    Ok(Box::new(CastKernel {
+        backend,
+        shape: shape.clone(),
+        target,
+        compiled: Mutex::new(None),
+    }))
 }
 
 pub(super) struct CastKernel {
@@ -155,6 +176,18 @@ impl Kernel for CastKernel {
         if count == 0 {
             return Ok(());
         }
+        if input.dtype == self.target {
+            // SAFETY: validation established the equal dense spans. CAST preserves
+            // the exact bytes when the source and target dtypes are identical.
+            unsafe {
+                std::ptr::copy(
+                    input.data_ptr::<u8>(),
+                    outputs[0].data_ptr_mut::<u8>(),
+                    input.byte_size(),
+                );
+            }
+            return Ok(());
+        }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(
                 "ML Drift Cast cache lock is poisoned; rebuild the Session and retry".into(),
@@ -164,7 +197,9 @@ impl Kernel for CastKernel {
             .as_ref()
             .is_none_or(|(dtype, _)| *dtype != input.dtype)
         {
-            let kernel = if matches!(input.dtype, DataType::Int64 | DataType::Bool) {
+            let kernel = if self.target == DataType::Float32
+                && matches!(input.dtype, DataType::Int64 | DataType::Bool)
+            {
                 CastF32Kernel::compile(
                     &self.backend,
                     std::slice::from_ref(&self.shape),
@@ -230,6 +265,46 @@ impl NumericCastKernel {
         source: DataType,
         target: DataType,
     ) -> Result<Box<dyn Kernel>> {
+        if (source, target) == (DataType::Bool, DataType::Int64) {
+            let words = count * 2;
+            let grid = region::builder::word_grid(words as usize);
+            let shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>() + {gx} *
+      (ucl::GetGlobalId<1>() + {gy} * ucl::GetGlobalId<2>());
+  if (slice >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int pair = 0; pair < 2; ++pair) {{
+    int element = slice * 2 + pair;
+    if (element >= {count}) break;
+    int word = element / 4;
+    uint packed = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+    result[2 * pair] = ((packed >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#,
+                gx = grid[0],
+                gy = grid[1]
+            );
+            let handle = region::builder::word_shader_grid(
+                &backend.builder_api,
+                [(c"src", [1, 1, 1, (count + 3) / 4])],
+                [1, 1, 1, words],
+                Some(grid),
+                &shader,
+            )?;
+            return Ok(Box::new(Self {
+                graph: DeviceGraph {
+                    handle,
+                    backend: Arc::clone(backend),
+                },
+                shape,
+                source,
+                target,
+            }));
+        }
         let mut builder = region::builder::Builder::new(&backend.builder_api)?;
         let packed = |dtype| match dtype {
             DataType::Float16 => Some(region::builder::WordFormat::Float16),
@@ -404,4 +479,178 @@ impl Kernel for CastF32Kernel {
         }
         Ok(())
     }
+}
+
+/// Convert internal masks carried as one I32 word per boolean.
+pub(crate) fn emit_graph_bool(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    target: DataType,
+    output: crate::drift::builder::Tensor,
+    count: usize,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let count = i32::try_from(count)
+        .ok()
+        .filter(|&n| n > 0 && n <= (i32::MAX - 3) / 2)
+        .ok_or_else(|| EpError::KernelFailed("Drift BOOL Cast exceeds word capacity".into()))?;
+    let (words, scalar, wire_type) = match target {
+        DataType::Int64 => (count * 2, Scalar::I32, "int4"),
+        DataType::Float32 => (count, Scalar::F32, "float4"),
+        _ => {
+            return Err(EpError::KernelFailed(
+                "Drift graph BOOL Cast supports INT64 or FP32".into(),
+            ));
+        }
+    };
+    let input = builder.reshape(input, [1, 1, 1, count])?;
+    let grid = region::builder::word_grid(words as usize);
+    let [gx, gy, _] = grid;
+    let width = if target == DataType::Int64 { 2 } else { 1 };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>() + {gx} *
+      (ucl::GetGlobalId<1>() + {gy} * ucl::GetGlobalId<2>());
+  if (slice >= args.output.Slices()) return;
+  {wire_type} result = ucl::Init<{wire_type}>(0);
+  for (int lane = 0; lane < 4; lane += {width}) {{
+    int element = (slice * 4 + lane) / {width};
+    if (element >= {count}) break;
+    result[lane] = args.src.Read(0, 0, element / 4)[element % 4] != 0 ? 1 : 0;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+    );
+    // SAFETY: source and destination word counts are checked, all indexed lanes
+    // are guarded, and the high INT64 words remain initialized to zero.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"src", &input)],
+            &[(c"output", Tensor::new([1, 1, 1, words], scalar)?)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    builder.reshape(&result[0], output.shape())
+}
+
+/// Convert paired INT64 words without rounding the high and low parts separately.
+pub(crate) fn emit_graph_int64_float(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    output: crate::drift::builder::Tensor,
+    count: usize,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+
+    let count = i32::try_from(count)
+        .ok()
+        .filter(|&n| n > 0 && n <= (i32::MAX - 3) / 2)
+        .ok_or_else(|| EpError::KernelFailed("Drift INT64 Cast exceeds word capacity".into()))?;
+    let input = builder.reshape(input, [1, 1, 1, 2 * count])?;
+    let grid = region::builder::word_grid(count as usize);
+    let source = crate::packed_codecs::flat_program(
+        grid,
+        &[&INT64_FLOAT_SHADER.replace("ELEMENT_COUNT", &count.to_string())],
+    );
+    // SAFETY: each iteration bounds-checks the element before reading its two
+    // words, and each thread writes one validated flat output slice.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"src", &input)],
+            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::F32)?)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    builder.reshape(&result[0], output.shape())
+}
+
+const INT64_FLOAT_SHADER: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int element = slice * 4 + lane;
+    if (element >= ELEMENT_COUNT) break;
+    int4 packed = args.src.Read(0, 0, element / 2);
+    int word = 2 * (element % 2);
+    int lo_signed = packed[word];
+    int hi_signed = packed[word + 1];
+    if (hi_signed == (lo_signed < 0 ? -1 : 0)) {
+      result[lane] = ucl::Convert<float>(lo_signed);
+      continue;
+    }
+
+    uint lo = ucl::Reinterpret<int, uint>(lo_signed);
+    uint hi = ucl::Reinterpret<int, uint>(hi_signed);
+    bool negative = hi_signed < 0;
+    if (negative) {
+      lo = 0u - lo;
+      hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+
+    // Keep 24 significant bits plus a guard bit and the OR of earlier drops.
+    uint shift = 0u;
+    uint guard = 0u;
+    uint sticky = 0u;
+    while (hi != 0u || lo >= 0x1000000u) {
+      sticky |= guard;
+      guard = lo & 1u;
+      lo = (lo >> 1u) | (hi << 31u);
+      hi >>= 1u;
+      ++shift;
+    }
+    lo += guard & (sticky | (lo & 1u));
+    float factor = ucl::Reinterpret<uint, float>((127u + shift) << 23u);
+    float exact = ucl::Convert<float>(lo) * factor;
+    result[lane] = negative ? -exact : exact;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+pub(crate) fn emit_graph_half_float(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    dtype: DataType,
+    output: crate::drift::builder::Tensor,
+    count: usize,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    use crate::region::builder::WordFormat;
+
+    let format = match dtype {
+        DataType::Float16 => WordFormat::Float16,
+        DataType::BFloat16 => WordFormat::BFloat16,
+        _ => {
+            return Err(EpError::KernelFailed(
+                "half Cast requires FP16 or BF16 input".into(),
+            ));
+        }
+    };
+    let count = i32::try_from(count)
+        .ok()
+        .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % 2 == 0)
+        .ok_or_else(|| {
+            EpError::KernelFailed(
+                "half Cast requires a word-aligned input within signed GPU indexing limits".into(),
+            )
+        })?;
+    let input = builder.reshape(input, [1, 1, 1, count / 2])?;
+    let (grid, source) = crate::region::word_cast_shader::packed(count, format, true);
+    // SAFETY: the shared unpack shader guards its output lanes before reading
+    // the corresponding packed words, and the flat descriptors match their extents.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"src", &input)],
+            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::F32)?)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    builder.reshape(&result[0], output.shape())
 }

@@ -99,6 +99,18 @@ impl Module for CompressionGroups {
     type Inputs = CompressionGroupsInputs;
     type Outputs = CompressionGroupsOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
+        self.forward_with_count_window(op, input, false)
+    }
+}
+impl CompressionGroups {
+    // A query window contains exactly the boundaries before and after the
+    // supplied token rows. Public masked callers supply their full table.
+    pub(super) fn forward_with_count_window(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: CompressionGroupsInputs,
+        query_window: bool,
+    ) -> Result<CompressionGroupsOutputs> {
         let states = op.type_info(&input.states)?.cloned();
         let counts = op.type_info(&input.boundary_counts)?.cloned();
         let tail = op.type_info(&input.past_tail)?.cloned();
@@ -147,6 +159,9 @@ impl Module for CompressionGroups {
                 "compression full boundary counts must contain at least current sequence length + 1 entries",
             ));
         }
+        if query_window && self.layout != CompressionCountLayout::Batched {
+            return Err(invalid("query-window boundaries require batched counts"));
+        }
         // The count producer owns monotonic bounded context facts: the last S+1
         // entries start nonnegative, slots fit the declared full mask capacity,
         // and all differences/products fit INT64. These are count semantics,
@@ -157,9 +172,13 @@ impl Module for CompressionGroups {
         let width = shape_dim(op, &state_shape, 2)?;
         let counts_shape = op.onnx("Shape", &[(&input.boundary_counts).into()], &[])?;
         let full_len = shape_dim(op, &counts_shape, length_axis as i64)?;
-        let window_len = op.onnx("Add", &[(&time).into(), Input::I64(1)], &[])?;
-        let query_start = op.sub(&full_len, &window_len)?;
-        let counts = slice(op, &input.boundary_counts, &query_start, i64::MAX, -1)?;
+        let counts = if query_window {
+            input.boundary_counts
+        } else {
+            let window_len = op.onnx("Add", &[(&time).into(), Input::I64(1)], &[])?;
+            let query_start = op.sub(&full_len, &window_len)?;
+            slice(op, &input.boundary_counts, &query_start, i64::MAX, -1)?
+        };
         let counts = if self.layout == CompressionCountLayout::Packed {
             unsqueeze(op, &counts, &[0])?
         } else {

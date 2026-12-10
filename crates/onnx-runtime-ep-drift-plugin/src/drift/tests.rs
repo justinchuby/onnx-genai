@@ -420,6 +420,24 @@ MAIN_FUNCTION($0) {
         let (id, _, _) = store.external_mmap_provenance(&weight).unwrap();
         let backing = store.mmap_full_bytes(id).unwrap();
         let mapped = device.import(backing)?;
+        // Word-aligned spans that cannot be borrowed by the Metal vector
+        // kernel use the graph-owned fallback. Reusing the executable with
+        // a different view must replace the copied bytes.
+        for offset in [4, 4, 8] {
+            device.execute(&[Dispatch {
+                executable: &graph,
+                inputs: &[
+                    mapped.span(offset..bytes + offset)?,
+                    mapped.span(bytes..2 * bytes)?,
+                ],
+                outputs: &[output.span(0..bytes)?],
+            }])?;
+            let result = output.host_bytes()?;
+            assert!(result[..bytes - offset].iter().all(|&byte| byte == 18));
+            assert!(result[bytes - offset..].iter().all(|&byte| byte == 22));
+        }
+        drop(mapped);
+        let mapped = device.import(backing)?;
         device.execute(&[Dispatch {
             executable: &graph,
             inputs: &[mapped.span(0..bytes)?, mapped.span(bytes..2 * bytes)?],
@@ -438,6 +456,54 @@ MAIN_FUNCTION($0) {
         outputs: &[output.span(0..bytes)?],
     }])?;
     assert!(output.host_bytes()?.iter().all(|&byte| byte == 4));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend and a Metal device"]
+fn metal_v5_rebinds_packed_float_input_after_staging_release() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, WeightRef};
+    use onnx_runtime_loader::WeightStore;
+
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let tensor = Tensor::new([1, 1, 128, 128], Scalar::F32)?;
+    let input = builder.input(tensor)?;
+    let negated = builder.unary(builder::Unary::Neg, &input)?;
+    let graph = builder.compile(&[negated])?;
+    let mut output = device.allocate(tensor.bytes, true)?;
+    let directory = tempfile::tempdir()?;
+    for value in [2.0_f32, 7.0] {
+        let path = directory.path().join(format!("weights-{value}.bin"));
+        std::fs::write(&path, value.to_ne_bytes().repeat(tensor.bytes / 4))?;
+        let mut store = WeightStore::new();
+        store.map_external(&path)?;
+        let weight = WeightRef::External {
+            path,
+            offset: 0,
+            length: tensor.bytes,
+            dtype: DataType::Float32,
+            dims: vec![128, 128],
+        };
+        let (id, _, _) = store.external_mmap_provenance(&weight).unwrap();
+        let mapping = device.import(store.mmap_full_bytes(id).unwrap())?;
+        // The second run reuses the converted input. The next mapping must
+        // upload its own values even if staging storage reuses an address.
+        for _ in 0..2 {
+            device.execute(&[Dispatch {
+                executable: &graph,
+                inputs: &[mapping.span(0..tensor.bytes)?],
+                outputs: &[output.span(0..tensor.bytes)?],
+            }])?;
+            assert!(
+                output
+                    .host_bytes()?
+                    .chunks_exact(4)
+                    .all(|bytes| bytes == (-value).to_ne_bytes())
+            );
+        }
+    }
     Ok(())
 }
 
@@ -557,3 +623,80 @@ fn metal_v5_reuses_executable_in_ordered_shared_batch() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend and a Metal device"]
+fn metal_v5_topk_constant_tail_preserves_values_and_indices() -> anyhow::Result<()> {
+    use crate::top_k::TopK;
+    use onnx_runtime_ir::{Attribute, Node, NodeId, ValueId};
+
+    let device = metal_device()?;
+    let input = [2., f32::NEG_INFINITY, 2., -1., -1.];
+    let k = 9;
+    for largest in [false, true] {
+        for fill in [f32::NEG_INFINITY, -1.] {
+            let mut node = Node::new(
+                NodeId(0),
+                "TopK",
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2), ValueId(3)],
+            );
+            node.attributes
+                .insert("largest".into(), Attribute::Int(i64::from(largest)));
+            let topk = TopK::parse(&node, 29, 1).expect("valid TopK attributes");
+            let mut builder = device.builder()?;
+            let src = builder.input(Tensor::new([1, 1, 1, 5], Scalar::F32)?)?;
+            let padded = builder.pad(&src, [0; 4], [0, 0, 0, 8], fill.to_bits())?;
+            let (values, indices) = topk.emit_graph(
+                &mut builder,
+                &padded,
+                &[13],
+                Some(k),
+                &[k as usize],
+                Some(input.len()),
+                false,
+            )?;
+            let exe = builder.compile(&[values, indices])?;
+            let bytes = f32_bytes(&input);
+            let mut src = device.allocate(bytes.len(), true)?;
+            let mut result = device.allocate(k as usize * 4, true)?;
+            let mut ranks = device.allocate(k as usize * 8, true)?;
+            src.host_bytes()?.copy_from_slice(&bytes);
+            device.execute(&[Dispatch {
+                executable: &exe,
+                inputs: &[src.span(0..bytes.len())?],
+                outputs: &[
+                    result.span(0..k as usize * 4)?,
+                    ranks.span(0..k as usize * 8)?,
+                ],
+            }])?;
+            let mut reference = input
+                .into_iter()
+                .chain(std::iter::repeat_n(fill, 8))
+                .enumerate()
+                .collect::<Vec<_>>();
+            reference.sort_by(|a, b| {
+                if largest {
+                    b.1.total_cmp(&a.1)
+                } else {
+                    a.1.total_cmp(&b.1)
+                }
+            });
+            for (i, &(index, value)) in reference.iter().take(k as usize).enumerate() {
+                assert_eq!(
+                    result.host_bytes()?[4 * i..4 * (i + 1)],
+                    value.to_ne_bytes()
+                );
+                assert_eq!(
+                    ranks.host_bytes()?[8 * i..8 * (i + 1)],
+                    (index as i64).to_ne_bytes()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod decoder_block;

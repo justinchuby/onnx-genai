@@ -992,6 +992,204 @@ impl Spec {
         })
     }
 
+    /// Add the recurrent kernel and its state outputs to the enclosing graph.
+    /// Dense FP32 bytes can be bound directly in this layout for the
+    /// single-token recurrent kernel, without a spatial reshape dispatch.
+    pub(crate) fn graph_state_wire(&self, query: &[usize], state: &[usize]) -> Option<[i32; 4]> {
+        let [_, 1, _] = query else {
+            return None;
+        };
+        let [_, _, _, width] = state else {
+            return None;
+        };
+        if self.window != 0 || !width.is_multiple_of(4) || state.contains(&0) {
+            return None;
+        }
+        let elements = onnx_runtime_ir::checked_numel(state)?;
+        Some([1, 1, 1, i32::try_from(elements).ok()?])
+    }
+
+    pub(crate) fn admits_value_head_view(&self, groups: i32, channels: i32) -> bool {
+        self.gates.groups[0] == 1
+            && groups.checked_mul(channels).and_then(|heads| usize::try_from(heads).ok())
+                == Some(self.heads.state)
+    }
+
+    pub(crate) fn scalar_gate_heads(&self, slot: usize) -> Option<usize> {
+        match slot {
+            4 if self.decay => Some(self.heads.state),
+            5 if self.beta && self.heads.state > 1 => Some(self.heads.state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[Option<crate::drift::builder::Value>],
+        shapes: &[Vec<usize>],
+        outputs: &[(Vec<usize>, crate::drift::builder::Tensor)],
+        gate_transposes: [Option<[i32; 2]>; 2],
+        value_view: Option<([i32; 3], bool)>,
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        use crate::drift::builder::{Scalar, Tensor};
+
+        if self.readout.is_some()
+            || self.convolution_qkv.is_some()
+            || self.input_l2.iter().any(Option::is_some)
+            || self.gates.decay_softplus
+        {
+            return Err(error(
+                "whole-graph recurrence requires explicit Q, K, V and gate tensors",
+            ));
+        }
+        let [q, k, v, ..] = shapes else {
+            return Err(error(
+                "whole-graph recurrence requires query, key and value shapes",
+            ));
+        };
+        let shape = |slot| shapes.get(slot).map(Vec::as_slice);
+        let geom = self.geometry(
+            q,
+            k,
+            v,
+            if self.past { shape(3) } else { None },
+            if self.decay { shape(4) } else { None },
+            if self.beta { shape(5) } else { None },
+            DataType::Float32,
+            DataType::Float32,
+        )?;
+        if geom.descriptor[..7].contains(&0) {
+            return Err(error(
+                "whole-graph recurrence requires positive input and state extents",
+            ));
+        }
+        let mut expected = vec![geom.output.to_vec()];
+        if self.present {
+            expected.push(geom.state_shape());
+        }
+        if self.trajectory {
+            expected.push(geom.trajectory_shape().to_vec());
+        }
+        if !expected.iter().eq(outputs.iter().map(|(shape, _)| shape)) {
+            return Err(error(format!(
+                "expected recurrent outputs with shapes {expected:?}"
+            )));
+        }
+        let scale = self
+            .scale
+            .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
+        let [batch, sequence, _, _, heads, _, _, decay, beta, ..] = geom.descriptor;
+        let gate_storage = |slot: usize, scalar_per_head: bool| -> Result<Option<_>> {
+            let Some(value) = inputs
+                .get(slot)
+                .and_then(Option::as_ref)
+                .filter(|_| scalar_per_head)
+            else {
+                return Ok(None);
+            };
+            let tokens = batch
+                .checked_mul(sequence)
+                .ok_or_else(|| error("gate row count overflows"))?;
+            let transpose = gate_transposes[slot - 4];
+            let stored = value.storage_view()?;
+            let shape = stored.shape();
+            if transpose.is_some() && shape == [1, 1, tokens, heads] {
+                return Ok(Some((
+                    stored,
+                    shader::GateStorage {
+                        shape,
+                        transpose,
+                        tokens_in_width: true,
+                    },
+                )));
+            }
+            if let [1, rows, groups, channels] = shape
+                && rows == tokens
+                && channels > 1
+                && groups.checked_mul(channels) == Some(heads)
+            {
+                return Ok(Some((
+                    stored,
+                    shader::GateStorage {
+                        shape,
+                        transpose,
+                        tokens_in_width: false,
+                    },
+                )));
+            }
+            if transpose.is_some() {
+                return Err(error(
+                    "transposed scalar gate storage does not match recurrence geometry",
+                ));
+            }
+            Ok(None)
+        };
+        let decay_storage = gate_storage(4, decay == 1)?;
+        let beta_storage = gate_storage(5, beta == 2)?;
+        let mut gates = self.gates;
+        let mut flat_value = false;
+        if let Some(([groups, channels, width], flat)) = value_view {
+            if batch != 1 || sequence != 1 || geom.descriptor[6] != width
+                || groups.checked_mul(channels) != Some(heads) || gates.groups[0] != 1
+            {
+                return Err(error("recurrent value head view disagrees with attention geometry"));
+            }
+            gates.groups[0] = groups;
+            flat_value = flat;
+        }
+        let program = shader::recurrent_program_with_gate_storage(
+            geom.descriptor,
+            scale,
+            gates,
+            [&decay_storage, &beta_storage].map(|gate| gate.as_ref().map(|(_, storage)| *storage)),
+            flat_value,
+        )?;
+        let enabled = [true, true, true, self.past, self.decay, self.beta];
+        let bindings = enabled
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, enabled)| enabled)
+            .map(|(slot, _)| {
+                let storage = match slot {
+                    4 => decay_storage.as_ref().map(|(value, _)| value),
+                    5 => beta_storage.as_ref().map(|(value, _)| value),
+                    _ => None,
+                };
+                storage
+                    .or_else(|| inputs.get(slot).and_then(Option::as_ref))
+                    .ok_or_else(|| error(format!("missing recurrent input slot {slot}")))
+            })
+            .zip(&program.inputs)
+            .map(|(value, port)| Ok((port.name, builder.reshape(value?, port.shape)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let sources = bindings
+            .iter()
+            .map(|(name, value)| (*name, value))
+            .collect::<Vec<_>>();
+        let targets = program
+            .outputs
+            .iter()
+            .map(|port| Ok((port.name, Tensor::new(port.shape, Scalar::F32)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // SAFETY: geometry validates all recurrence dimensions and port extents.
+        // A thread owns one batch/head and value slice for the full sequence.
+        let values = unsafe {
+            builder.shader(
+                &program.source,
+                &sources,
+                &targets,
+                Some(program.grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        values
+            .iter()
+            .zip(outputs)
+            .map(|(value, (_, target))| builder.reshape(value, target.shape()))
+            .collect()
+    }
+
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         let shared_weights = self.stream.and_then(|stream| {
             self.input_projections

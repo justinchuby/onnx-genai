@@ -261,6 +261,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
         )?
         .without_cpu_fallback(),
     );
+    let whole_graph = std::env::var("NXRT_DRIFT_COMPILE_PARTITION").as_deref() == Ok("1");
     for format in [Format::Q2K, Format::Q4K] {
         let (block, _) = format.block();
         for (rows, route_dtype, columns, blocks, swiglu, mlp, mixture) in [
@@ -272,8 +273,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             (1, DataType::Int32, 257, 9, true, false, false),
             (3, DataType::Int64, 256, 8, true, true, false),
             (3, DataType::Int64, 256, 8, true, true, true),
+            (1, DataType::Int64, 256, 8, true, true, true),
         ] {
-            let (groups, selections, k) = (4, 3, blocks * block);
+            if whole_graph && (rows != 1 || !mixture) {
+                continue;
+            }
+            let selections = if rows == 1 && mixture { 8 } else { 3 };
+            let (groups, k) = (4, blocks * block);
             let make_bank = |codec: Format, columns, k, salt| {
                 let (block, block_bytes) = codec.block();
                 let scales = if codec == Format::Q2K {
@@ -658,8 +664,8 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             let before = unsafe { packed_runs() };
             let actual = session.run(&bindings)?[0].to_vec_f32();
             anyhow::ensure!(
-                unsafe { packed_runs() } == before + 1,
-                "{format:?}: source rewrite did not execute the packed kernel"
+                unsafe { packed_runs() } == before + usize::from(!whole_graph),
+                "{format:?}: packed expert projection did not use the selected execution path"
             );
             anyhow::ensure!(
                 actual.len()
@@ -2012,30 +2018,41 @@ fn check_scatter_elements(
 fn check_scatter_words(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
-    for (op, opset, dtype, update_shape) in [
-        ("Scatter", 9, DataType::Int64, [2, 1]),
-        ("Scatter", 11, DataType::Int64, [2, 1]),
-        ("ScatterElements", 18, DataType::Int64, [3, 1]),
-        ("ScatterND", 18, DataType::Complex128, [3, 2]),
+    for (op, opset, dtype, update_shape, add) in [
+        ("Scatter", 9, DataType::Int64, [2, 1], false),
+        ("Scatter", 11, DataType::Int64, [2, 1], false),
+        ("ScatterElements", 18, DataType::Int64, [3, 1], false),
+        ("ScatterElements", 18, DataType::Int64, [3, 1], true),
+        ("ScatterND", 18, DataType::Complex128, [3, 2], false),
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), opset);
         let shape = [2, 2];
         let index_shape = [update_shape[0], 1];
         let x = graph.create_named_value("data", dtype, static_shape(shape));
-        let i = graph.create_named_value("indices", DataType::Int64, static_shape(index_shape));
-        let u = graph.create_named_value("updates", dtype, static_shape(update_shape));
+        let shape_for = |shape: [usize; 2]| {
+            if op == "ScatterElements" {
+                vec![
+                    onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+                    onnx_runtime_ir::Dim::Static(shape[1]),
+                ]
+            } else {
+                static_shape(shape)
+            }
+        };
+        let i = graph.create_named_value("indices", DataType::Int64, shape_for(index_shape));
+        let u = graph.create_named_value("updates", dtype, shape_for(update_shape));
         let y = graph.create_named_value("output", dtype, static_shape(shape));
         for id in [x, i, u] {
             graph.add_input(id);
         }
         graph.add_output(y);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            op,
-            vec![Some(x), Some(i), Some(u)],
-            vec![y],
-        ));
+        let mut node = Node::new(NodeId(0), op, vec![Some(x), Some(i), Some(u)], vec![y]);
+        if add {
+            node.attributes
+                .insert("reduction".into(), Attribute::String(b"add".to_vec()));
+        }
+        graph.insert_node(node);
 
         let width = dtype.byte_size();
         let initial: Vec<_> = (0..4 * width).map(|n| (29 * n + 9) as u8).collect();
@@ -2050,8 +2067,15 @@ fn check_scatter_words(
         for (source, row) in [1, 0, 1].into_iter().take(index_shape[0]).enumerate() {
             let bytes = columns * width;
             let target = row * 2 * width;
-            expected[target..target + bytes]
-                .copy_from_slice(&changes[source * bytes..(source + 1) * bytes]);
+            let update = &changes[source * bytes..(source + 1) * bytes];
+            let output = &mut expected[target..target + bytes];
+            if add {
+                let lhs = u64::from_le_bytes(output.try_into().unwrap());
+                let rhs = u64::from_le_bytes(update.try_into().unwrap());
+                output.copy_from_slice(&lhs.wrapping_add(rhs).to_le_bytes());
+            } else {
+                output.copy_from_slice(update);
+            }
         }
         let output =
             build(graph)?.run(&[("data", &data), ("indices", &index), ("updates", &updates)])?;
@@ -2061,7 +2085,7 @@ fn check_scatter_words(
                 && output[0].as_bytes() == expected,
             "{op} changed {dtype:?} payloads or update order"
         );
-        println!("PASS: strict {op}-{opset} replaces complete {dtype:?} elements");
+        println!("PASS: strict {op}-{opset} updates complete {dtype:?} elements (add={add})");
     }
     Ok(())
 }
@@ -2398,8 +2422,12 @@ fn check_high_rank_transpose(
         let output_shape = perm.map(|axis| input_shape[axis]);
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 18);
-        let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
-        let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+        let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+        let mut input_dims = static_shape(input_shape);
+        input_dims[0] = batch;
+        let output_dims = perm.iter().map(|&axis| input_dims[axis]).collect();
+        let x = graph.create_named_value("x", DataType::Float32, input_dims);
+        let y = graph.create_named_value("y", DataType::Float32, output_dims);
         graph.add_input(x);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]);
@@ -2943,8 +2971,9 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         for op in ["BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot"] {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 18);
-            let x = graph.create_named_value("x", dtype, static_shape([2, 5]));
-            let y = graph.create_named_value("y", dtype, static_shape([2, 5]));
+            let width = Dim::Symbolic(graph.intern_symbol("width"));
+            let x = graph.create_named_value("x", dtype, vec![Dim::Static(2), width]);
+            let y = graph.create_named_value("y", dtype, vec![Dim::Static(2), width]);
             graph.add_input(x);
             graph.add_output(y);
             let mut inputs = vec![Some(x)];
@@ -3070,9 +3099,10 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         for fmod in [0, 1] {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 28);
-            let x = graph.create_named_value("x", dtype, static_shape([3, 1]));
+            let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+            let x = graph.create_named_value("x", dtype, vec![rows, Dim::Static(1)]);
             let n = graph.create_named_value("n", dtype, static_shape([1, 6]));
-            let y = graph.create_named_value("y", dtype, static_shape([3, 6]));
+            let y = graph.create_named_value("y", dtype, vec![rows, Dim::Static(6)]);
             graph.add_input(x);
             graph.add_input(n);
             graph.add_output(y);
@@ -3298,6 +3328,80 @@ fn check_reductions(
             }
         }
         println!("PASS: strict FP32 {op} over runtime batch and channel axes");
+    }
+    for (op, dtype) in [
+        ("ReduceSum", DataType::Float32),
+        ("ReduceMin", DataType::Int64),
+        ("ReduceMax", DataType::Int64),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let width = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("width"));
+        let input =
+            graph.create_named_value("input", dtype, vec![onnx_runtime_ir::Dim::Static(2), width]);
+        let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let output = graph.create_named_value("output", dtype, static_shape([2, 1]));
+        graph.add_input(input);
+        graph.add_input(axes);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(input), Some(axes)],
+            vec![output],
+        ));
+        let mut session = build(graph)?;
+        anyhow::ensure!(
+            session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused"),
+            "dynamic {op} must execute in Drift"
+        );
+        let axis = Tensor::from_i64(&[1], &[-1])?;
+        let data = [i64::MIN, (1_i64 << 45), -5, 2, i64::MAX, -3];
+        for width in [3, 1, 0, 3] {
+            let input = if dtype == DataType::Float32 {
+                Tensor::from_f32(&[2, width], &[1., 2., 3., 4., 5., 6.][..width * 2])?
+            } else {
+                Tensor::from_i64(&[2, width], &data[..width * 2])?
+            };
+            let actual = session.run(&[("input", &input), ("axes", &axis)])?;
+            let values = &actual[0];
+            anyhow::ensure!(
+                values.shape == [2, 1],
+                "dynamic {op} returned the wrong shape"
+            );
+            if dtype == DataType::Float32 {
+                let expected = match width {
+                    3 => [6., 15.],
+                    1 => [1., 2.],
+                    _ => [0., 0.],
+                };
+                anyhow::ensure!(
+                    values.to_vec_f32() == expected,
+                    "dynamic {op} changed values"
+                );
+            } else {
+                let expected: Vec<_> = [0, width]
+                    .into_iter()
+                    .map(|start| {
+                        let values = &data[start..start + width];
+                        if op == "ReduceMin" {
+                            values.iter().copied().min().unwrap_or(i64::MAX)
+                        } else {
+                            values.iter().copied().max().unwrap_or(i64::MIN)
+                        }
+                    })
+                    .collect();
+                anyhow::ensure!(
+                    values.to_vec_i64() == expected,
+                    "dynamic {op} changed INT64 extrema"
+                );
+            }
+        }
+        println!("PASS: Drift {op} specializes dynamic axes and empty groups for {dtype:?}");
     }
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
@@ -4281,6 +4385,58 @@ fn check_packed_rms_normalization(
     println!(
         "PASS: packed RMSNormalization and SimplifiedLayerNormalization use typed scale, stash and optional statistics"
     );
+    let mut dynamic = Graph::new();
+    dynamic.opset_imports.insert(String::new(), 23);
+    let shape = vec![
+        onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        onnx_runtime_ir::Dim::Static(3),
+    ];
+    let input = dynamic.create_named_value("input", DataType::Float32, shape.clone());
+    let scale = dynamic.create_named_value("scale", DataType::Float32, static_shape([3]));
+    let output = dynamic.create_named_value("output", DataType::Float32, shape);
+    dynamic.add_input(input);
+    dynamic.add_input(scale);
+    dynamic.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(input), Some(scale)],
+        vec![output],
+    );
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(EPSILON));
+    dynamic.insert_node(node);
+    let mut session = build(dynamic)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic FP32 RMSNormalization must run in Drift"
+    );
+    let scale = Tensor::from_f32(&[3], &gains)?;
+    for rows in [1, 2, 0, 1] {
+        let input = Tensor::from_f32(&[rows, 3], &data[..rows * 3])?;
+        let result = session.run(&[("input", &input), ("scale", &scale)])?;
+        let expected: Vec<_> = data[..rows * 3]
+            .chunks_exact(3)
+            .flat_map(|row| {
+                let rms = (row.iter().map(|&x| x * x).sum::<f32>() / 3. + EPSILON).sqrt();
+                row.iter().zip(gains).map(move |(&x, gain)| x / rms * gain)
+            })
+            .collect();
+        anyhow::ensure!(
+            result[0].shape == [rows, 3]
+                && result[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 2e-6),
+            "dynamic FP32 RMSNormalization differed for {rows} rows"
+        );
+    }
+    println!("PASS: Drift FP32 RMSNormalization specializes dynamic and empty batches");
     Ok(())
 }
 
@@ -4292,6 +4448,36 @@ fn check_normalization(
     let gains = [1., 2., -1., 3.];
     let offsets = [0.5, -0.5];
     let epsilon = 0.001;
+    let mut high_rank = Graph::new();
+    high_rank.opset_imports.insert(String::new(), 23);
+    let rows = Dim::Symbolic(high_rank.intern_symbol("rows"));
+    let mut dims = static_shape([1, 1, 2, 1, 2]);
+    dims[1] = rows;
+    let x = high_rank.create_named_value("x", DataType::Float32, dims.clone());
+    let scale = high_rank.create_named_value("scale", DataType::Float32, static_shape([1, 2]));
+    let y = high_rank.create_named_value("y", DataType::Float32, dims);
+    high_rank.add_input(x);
+    high_rank.add_input(scale);
+    high_rank.add_output(y);
+    high_rank.insert_node(Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![y],
+    ));
+    let mut session = build(high_rank)?;
+    let scale = Tensor::from_f32(&[1, 2], &[1., 2.])?;
+    for rows in [1, 2] {
+        let x = Tensor::from_f32(&[1, rows, 2, 1, 2], &vec![3., 4.].repeat(rows * 2))?;
+        let y = session.run(&[("x", &x), ("scale", &scale)])?;
+        let root = (12.5_f32 + 1e-5).sqrt();
+        anyhow::ensure!(
+            y[0].to_vec_f32()
+                .chunks_exact(2)
+                .all(|row| (row[0] - 3. / root).abs() < 1e-5 && (row[1] - 8. / root).abs() < 1e-5),
+            "rank-five RMS changed row normalization or scale broadcasting"
+        );
+    }
     let data = Tensor::from_f32(&shape, &values)?;
     let weights = Tensor::from_f32(&[2, 2], &gains)?;
     let bias = Tensor::from_f32(&[2], &offsets)?;
@@ -10031,6 +10217,47 @@ fn check_external_attention(
             "PASS: strict external Attention causal={causal} with changing per-batch KV lengths"
         );
     }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 1]));
+    let mut cache_shape = static_shape([1, 1, 1, 1]);
+    let sequence = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("sequence"));
+    cache_shape[2] = sequence;
+    let k = graph.create_named_value("k", DataType::Float32, cache_shape.clone());
+    let v = graph.create_named_value("v", DataType::Float32, cache_shape);
+    let mask = graph.create_named_value("mask", DataType::Bool, vec![sequence]);
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 1, 1]));
+    for input in [q, k, v, mask] {
+        graph.add_input(input);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![output],
+    ));
+    let mut session = build(graph)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic masked Attention must execute in Drift"
+    );
+    let q = Tensor::from_f32(&[1, 1, 1, 1], &[0.])?;
+    for (sequence, expected) in [(2, 2.), (3, 4.), (2, 2.)] {
+        let k = Tensor::from_f32(&[1, 1, sequence, 1], &[0.; 3][..sequence])?;
+        let v = Tensor::from_f32(&[1, 1, sequence, 1], &[2., 11., 6.][..sequence])?;
+        let mask = Tensor::from_raw(DataType::Bool, vec![sequence], &[1, 0, 1][..sequence])?;
+        let output = session.run(&[("q", &q), ("k", &k), ("v", &v), ("mask", &mask)])?;
+        anyhow::ensure!(
+            (output[0].to_vec_f32()[0] - expected).abs() < 1e-6,
+            "dynamic masked Attention gave wrong values for KV length {sequence}"
+        );
+    }
+    println!("PASS: Drift masked Attention specializes changing KV lengths");
     Ok(())
 }
 
@@ -10469,8 +10696,9 @@ fn check_clip(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), opset);
-        let input = graph.create_named_value("x", DataType::Float32, static_shape([5]));
-        let output = graph.create_named_value("y", DataType::Float32, static_shape([5]));
+        let width = Dim::Symbolic(graph.intern_symbol("width"));
+        let input = graph.create_named_value("x", DataType::Float32, vec![width]);
+        let output = graph.create_named_value("y", DataType::Float32, vec![width]);
         graph.add_input(input);
         graph.add_output(output);
         let mut inputs = vec![Some(input)];
@@ -10493,10 +10721,18 @@ fn check_clip(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
             node.attributes.insert("max".into(), Attribute::Float(1.0));
         }
         graph.insert_node(node);
-        let actual = build(graph)?.run(&feeds)?;
+        let mut session = build(graph)?;
+        let actual = session.run(&feeds)?;
         anyhow::ensure!(
             actual[0].to_vec_f32() == expected,
             "strict Clip opset {opset}, min present={include_min} differs"
+        );
+        let resized = Tensor::from_f32(&[2], &[-2., 2.])?;
+        feeds[0] = ("x", &resized);
+        let actual = session.run(&feeds)?;
+        anyhow::ensure!(
+            actual[0].to_vec_f32() == [expected[0], expected[4]],
+            "strict Clip with a changed extent differs"
         );
     }
     println!("PASS: strict FP32 Clip with legacy attributes and optional scalar inputs");
@@ -10539,6 +10775,59 @@ fn check_cumsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         );
     }
     println!("PASS: strict FP32 CumSum with all reverse and exclusive flags");
+    for (exclusive, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+        let shape = vec![onnx_runtime_ir::Dim::Static(2), width];
+        let data = graph.create_named_value("x", DataType::Int64, shape.clone());
+        let axis = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        let output = graph.create_named_value("y", DataType::Int64, shape);
+        graph.add_input(data);
+        graph.add_input(axis);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(data), Some(axis)],
+            vec![output],
+        );
+        node.attributes
+            .insert("exclusive".into(), Attribute::Int(i64::from(exclusive)));
+        node.attributes
+            .insert("reverse".into(), Attribute::Int(i64::from(reverse)));
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for (width, scan_axis) in [(3, -1_i64), (3, 0), (1, 1), (0, -1), (3, -1)] {
+            let values = [i64::MAX, 2, -3, (1_i64 << 32) - 1, 4, -9];
+            let data = Tensor::from_i64(&[2, width], &values[..2 * width])?;
+            let axis = Tensor::from_i64(&[], &[scan_axis])?;
+            let output = session.run(&[("x", &data), ("axis", &axis)])?;
+            let mut expected = vec![0i64; 2 * width];
+            let (lines, size, stride) = if scan_axis == 0 {
+                (width, 2, width)
+            } else {
+                (2, width, 1)
+            };
+            for line in 0..lines {
+                let base = if scan_axis == 0 { line } else { line * width };
+                let mut sum = 0i64;
+                for step in 0..size {
+                    let position = if reverse { size - 1 - step } else { step };
+                    let index = base + position * stride;
+                    let next = sum.wrapping_add(values[index]);
+                    expected[index] = if exclusive { sum } else { next };
+                    sum = next;
+                }
+            }
+            let expected: Vec<_> = expected.into_iter().flat_map(i64::to_le_bytes).collect();
+            anyhow::ensure!(
+                output[0].shape == [2, width] && output[0].as_bytes() == expected,
+                "strict INT64 CumSum differs at width={width}, axis={scan_axis}, exclusive={exclusive}, reverse={reverse}"
+            );
+        }
+    }
+    println!("PASS: strict INT64 CumSum with dynamic shape, axes, carry and overflow");
     Ok(())
 }
 
@@ -10608,6 +10897,43 @@ fn check_cumprod(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
 fn check_attr_activations(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
+    for sigmoid_slot in [0, 1] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(1)]);
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3]));
+        let gate = graph.create_named_value("gate", DataType::Float32, vec![rows, Dim::Static(1)]);
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![rows, Dim::Static(3)]);
+        graph.add_input(x);
+        graph.add_input(y);
+        graph.add_output(output);
+        graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(x)], vec![gate]));
+        let mut args = vec![Some(y); 2];
+        args[sigmoid_slot] = Some(gate);
+        graph.insert_node(Node::new(NodeId(1), "Mul", args, vec![output]));
+        let mut session = build(graph)?;
+        let weights = [-4., 3., 7.];
+        let y = Tensor::from_f32(&[1, 3], &weights)?;
+        for values in [&[-2., 0., 2.][..], &[0.5_f32][..], &[][..]] {
+            let x = Tensor::from_f32(&[values.len(), 1], values)?;
+            let output = session.run(&[("x", &x), ("y", &y)])?;
+            let expected: Vec<_> = values
+                .iter()
+                .flat_map(|x| weights.map(|weight| weight / (1. + (-x).exp())))
+                .collect();
+            anyhow::ensure!(
+                output[0].shape == [values.len(), 3]
+                    && output[0]
+                        .to_vec_f32()
+                        .iter()
+                        .zip(expected)
+                        .all(|(out, expected)| (out - expected).abs() < 1e-5),
+                "strict dynamic Sigmoid followed by Mul differs for slot {sigmoid_slot}"
+            );
+        }
+    }
     let values: [f32; 5] = [-3., -1., 0., 1., 3.];
     let data = Tensor::from_f32(&[5], &values)?;
     let factors = [1., 2., 3., 4., 5.];
@@ -10624,8 +10950,13 @@ fn check_attr_activations(
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), opset);
-        let x = graph.create_named_value("x", DataType::Float32, static_shape([5]));
-        let y = graph.create_named_value("y", DataType::Float32, static_shape([5]));
+        let shape = if op == "Swish" {
+            vec![Dim::Symbolic(graph.intern_symbol("length"))]
+        } else {
+            static_shape([5])
+        };
+        let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+        let y = graph.create_named_value("y", DataType::Float32, shape);
         graph.add_input(x);
         graph.add_output(y);
         let mut feeds = vec![("x", &data)];
@@ -10647,7 +10978,15 @@ fn check_attr_activations(
                 .insert("gamma".into(), Attribute::Float(0.8));
         }
         graph.insert_node(node);
-        let actual = build(graph)?.run(&feeds)?;
+        let mut session = build(graph)?;
+        let actual = session.run(&feeds)?;
+        if op == "Swish" {
+            let empty = Tensor::from_f32(&[0], &[])?;
+            anyhow::ensure!(
+                session.run(&[("x", &empty)])?[0].shape == [0],
+                "dynamic Swish changed an empty output shape"
+            );
+        }
         for (index, (&value, produced)) in values.iter().zip(actual[0].to_vec_f32()).enumerate() {
             let expected = match op {
                 "HardSigmoid" => (0.5 * value + 0.2).clamp(0., 1.),
@@ -13343,6 +13682,7 @@ fn check_packed_codecs(
         Format::Q4K,
         Format::Q5K,
         Format::Q6K,
+        Format::Iq4Nl,
     ];
     for format in cases {
         let (width, bytes) = format.block();
@@ -13387,7 +13727,7 @@ fn check_packed_codecs(
             graph.insert_node(node);
             let x = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
             let expected = build_cpu(graph.clone())?.run(&[("x", &x)])?;
-            let actual = build(graph)?.run(&[("x", &x)])?;
+            let actual = build(graph.clone())?.run(&[("x", &x)])?;
             anyhow::ensure!(
                 actual[0].dtype == dtype
                     && actual[0].shape == [2, width]
@@ -13395,6 +13735,49 @@ fn check_packed_codecs(
                 "DequantizePacked {} {dtype:?} differs from CPU",
                 format.name()
             );
+            if matches!(format, Format::Q8_0 | Format::Iq4Nl) {
+                let op = onnx_runtime_ir::dequantize_packed_gather::OP;
+                let domain = onnx_runtime_ir::RUNTIME_DOMAIN;
+                graph.opset_imports.insert(domain.into(), 1);
+                let rows = Dim::Symbolic(graph.intern_symbol("selected_rows"));
+                let ids = graph.create_named_value("indices", DataType::Int64, vec![rows]);
+                let gathered =
+                    graph.create_named_value("gathered", dtype, vec![rows, Dim::Static(width)]);
+                graph.add_input(ids);
+                graph.set_outputs(vec![gathered]);
+                let mut gather =
+                    Node::new(NodeId(0), op, vec![Some(input), Some(ids)], vec![gathered]);
+                gather.domain = domain.into();
+                gather.version = Some(1);
+                gather.attributes = graph.node(NodeId(0)).attributes.clone();
+                graph.replace_node(NodeId(0), gather);
+                let mut session = build(graph)?;
+                let row_bytes = width * dtype.byte_size();
+                let decoded = expected[0].as_bytes();
+                for selected in [&[-1_i64, 0, -1][..], &[1_i64][..], &[][..]] {
+                    let ids = Tensor::from_i64(&[selected.len()], selected)?;
+                    let output = session.run(&[("x", &x), ("indices", &ids)])?;
+                    let want: Vec<_> = selected
+                        .iter()
+                        .flat_map(|&index| {
+                            let row = index.rem_euclid(2) as usize;
+                            decoded[row * row_bytes..(row + 1) * row_bytes]
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    anyhow::ensure!(
+                        output[0].as_bytes() == want,
+                        "packed Gather {} {dtype:?} selected incorrect rows",
+                        format.name()
+                    );
+                }
+                let invalid = Tensor::from_i64(&[1], &[2])?;
+                anyhow::ensure!(
+                    session.run(&[("x", &x), ("indices", &invalid)]).is_err(),
+                    "packed Gather accepted an invalid row"
+                );
+            }
         }
         println!(
             "PASS: strict DequantizePacked {} FP32, FP16 and BF16",
@@ -14561,7 +14944,16 @@ fn check_ml_features(
     anyhow::ensure!(
         result[0].to_vec_f32()
             == [
-                1., 2., (halfway + 1) as f32, 0., 0., 4., 5., i64::MIN as f32, 0., 0.,
+                1.,
+                2.,
+                (halfway + 1) as f32,
+                0.,
+                0.,
+                4.,
+                5.,
+                i64::MIN as f32,
+                0.,
+                0.,
             ],
         "FeatureVectorizer must truncate and zero-pad each block: {:?}",
         result[0].to_vec_f32()
@@ -17432,7 +17824,14 @@ fn check_gather_elements(
     ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 18);
-        let x = graph.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+        let x = graph.create_named_value(
+            "data",
+            DataType::Float32,
+            vec![
+                onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+                onnx_runtime_ir::Dim::Static(3),
+            ],
+        );
         let ids = graph.create_named_value("indices", dtype, static_shape(shape));
         let y = graph.create_named_value("output", DataType::Float32, static_shape(shape));
         graph.add_input(x);
@@ -17681,9 +18080,11 @@ fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         let pads_value = Tensor::from_i64(&[pads.len()], &pads)?;
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 19);
-        let x = graph.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+        let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+        let x = graph.create_named_value("data", DataType::Float32, vec![batch, Dim::Static(3)]);
         let pads = graph.create_named_value("pads", DataType::Int64, static_shape([pads.len()]));
-        let y = graph.create_named_value("output", DataType::Float32, static_shape([2, width]));
+        let y =
+            graph.create_named_value("output", DataType::Float32, vec![batch, Dim::Static(width)]);
         let mut inputs = vec![Some(x), Some(pads)];
         graph.add_input(x);
         graph.add_input(pads);
@@ -17708,6 +18109,38 @@ fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
             "strict Pad mode={mode}: expected {expected:?}, got {actual:?}"
         );
         println!("PASS: strict FP32 Pad mode={mode}");
+    }
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 19);
+    let length = Dim::Symbolic(graph.intern_symbol("length"));
+    let padded = Dim::Symbolic(graph.intern_symbol("padded"));
+    let x = graph.create_named_value("x", DataType::Float32, vec![length]);
+    let pads = graph.create_named_value("pads", DataType::Int64, static_shape([2]));
+    let fill = graph.create_named_value("fill", DataType::Float32, vec![]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![padded]);
+    for input in [x, pads, fill] {
+        graph.add_input(input);
+    }
+    graph.add_output(y);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(x), Some(pads), Some(fill)],
+        vec![y],
+    ));
+    let mut session = build(graph)?;
+    for (xs, ends, expected) in [
+        (&[][..], [1, 2], &[9., 9., 9.][..]),
+        (&[4.][..], [-1, 2], &[9., 9.][..]),
+        (&[][..], [0, 0], &[][..]),
+    ] {
+        let xs = Tensor::from_f32(&[xs.len()], xs)?;
+        let ends = Tensor::from_i64(&[2], &ends)?;
+        let y = session.run(&[("x", &xs), ("pads", &ends), ("fill", &fill_value)])?;
+        anyhow::ensure!(
+            y[0].to_vec_f32() == expected,
+            "strict Pad changed empty or entirely cropped input"
+        );
     }
     Ok(())
 }
@@ -17907,6 +18340,8 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
         65_535,
     ];
     for (from, to) in [
+        (DataType::Bool, DataType::Int64),
+        (DataType::Float32, DataType::Float32),
         (DataType::Float32, DataType::Float16),
         (DataType::Float32, DataType::BFloat16),
         (DataType::Float16, DataType::Float32),
@@ -17916,8 +18351,9 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
         for count in [0, 1, 3, 4, 5, 9, 16] {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), 18);
-            let input = graph.create_named_value("input", from, static_shape([count]));
-            let output = graph.create_named_value("output", to, static_shape([count]));
+            let length = Dim::Symbolic(graph.intern_symbol("length"));
+            let input = graph.create_named_value("input", from, vec![length]);
+            let output = graph.create_named_value("output", to, vec![length]);
             graph.add_input(input);
             graph.add_output(output);
             let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
@@ -17925,6 +18361,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
                 .insert("to".into(), Attribute::Int(to as i64));
             graph.insert_node(cast);
             let bytes: Vec<_> = match from {
+                DataType::Bool => (0..count).map(|i| u8::from(i % 3 != 0)).collect(),
                 DataType::Float32 => floats[..count]
                     .iter()
                     .flat_map(|x| x.to_le_bytes())
@@ -18205,9 +18642,23 @@ fn strict_session() -> anyhow::Result<()> {
 
     let mut matmul = Graph::new();
     matmul.opset_imports.insert(String::new(), 18);
-    let left = matmul.create_named_value("left", DataType::Float32, static_shape([2, 2, 3]));
-    let right = matmul.create_named_value("right", DataType::Float32, static_shape([3, 2]));
-    let result = matmul.create_named_value("result", DataType::Float32, static_shape([2, 2, 2]));
+    let batch = Dim::Symbolic(matmul.intern_symbol("batch"));
+    let width = Dim::Symbolic(matmul.intern_symbol("width"));
+    let left = matmul.create_named_value(
+        "left",
+        DataType::Float32,
+        vec![batch, Dim::Static(2), Dim::Static(3)],
+    );
+    let right = matmul.create_named_value(
+        "right",
+        DataType::Float32,
+        vec![Dim::Static(1), Dim::Static(3), width],
+    );
+    let result = matmul.create_named_value(
+        "result",
+        DataType::Float32,
+        vec![batch, Dim::Static(2), width],
+    );
     matmul.add_input(left);
     matmul.add_input(right);
     matmul.add_output(result);
@@ -18222,12 +18673,19 @@ fn strict_session() -> anyhow::Result<()> {
         &[2, 2, 3],
         &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
     )?;
-    let right = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
-    let actual = build(matmul)?.run(&[("left", &left), ("right", &right)])?;
+    let right = Tensor::from_f32(&[1, 3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let mut session = build(matmul)?;
+    let actual = session.run(&[("left", &left), ("right", &right)])?;
     anyhow::ensure!(
         actual[0].to_vec_f32() == reference,
         "incorrect ML Drift batched MatMul output: {:?}",
         actual[0].to_vec_f32()
+    );
+    let right = Tensor::from_f32(&[1, 3, 1], &[1., 2., 3.])?;
+    let actual = session.run(&[("left", &left), ("right", &right)])?;
+    anyhow::ensure!(
+        actual[0].to_vec_f32() == [14., 32., 50., 68.],
+        "strict shared-right MatMul changed results after resizing the right matrix"
     );
     let (batch, depth, width) = (3, 131, 5);
     for right_batch in [1, batch] {
@@ -18871,11 +19329,79 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict variadic FP32 Concat with an empty middle input");
 
+    let mut index_concat = Graph::new();
+    index_concat.opset_imports.insert(String::new(), 14);
+    let width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+    let result_width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(1));
+    let left = index_concat.create_named_value(
+        "left",
+        DataType::Int64,
+        vec![onnx_runtime_ir::Dim::Static(2), width],
+    );
+    let right = index_concat.create_named_value("right", DataType::Int64, static_shape([2, 1]));
+    let joined = index_concat.create_named_value(
+        "joined",
+        DataType::Int64,
+        vec![onnx_runtime_ir::Dim::Static(2), result_width],
+    );
+    index_concat.add_input(left);
+    index_concat.add_input(right);
+    index_concat.add_output(joined);
+    let mut node = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(left), Some(right)],
+        vec![joined],
+    );
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    index_concat.insert_node(node);
+    let mut session = build(index_concat)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic INT64 Concat was not placed in Drift"
+    );
+    let rhs = Tensor::from_i64(&[2, 1], &[i64::MAX, i64::MIN])?;
+    for columns in [1, 3, 0, 1] {
+        let values = [i64::MIN, 9_007_199_254_740_993, -17, 23, 65_537, -3];
+        let left = Tensor::from_i64(&[2, columns], &values[..columns * 2])?;
+        let actual = session.run(&[("left", &left), ("right", &rhs)])?;
+        let expected = values[..columns]
+            .iter()
+            .copied()
+            .chain([i64::MAX])
+            .chain(values[columns..columns * 2].iter().copied())
+            .chain([i64::MIN])
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            actual[0].shape == [2, columns + 1] && actual[0].as_bytes() == expected,
+            "INT64 Concat changed exact words for width {columns}"
+        );
+    }
+    println!("PASS: Drift INT64 Concat with dynamic odd and empty channel dimensions");
+
     let mut reshape = Graph::new();
     reshape.opset_imports.insert(String::new(), 14);
-    let data = reshape.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+    let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+    let data = reshape.create_named_value(
+        "data",
+        DataType::Float32,
+        vec![rows, onnx_runtime_ir::Dim::Static(3)],
+    );
     let target = reshape.create_named_value("target", DataType::Int64, static_shape([3]));
-    let output = reshape.create_named_value("output", DataType::Float32, static_shape([2, 1, 3]));
+    let output = reshape.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![
+            rows,
+            onnx_runtime_ir::Dim::Static(1),
+            onnx_runtime_ir::Dim::Static(3),
+        ],
+    );
     reshape.add_input(data);
     reshape.add_input(target);
     reshape.add_output(output);
@@ -18905,6 +19431,180 @@ fn strict_session() -> anyhow::Result<()> {
         "incorrect strict FP32 Reshape bits"
     );
     println!("PASS: strict FP32 Reshape preserves bits with dynamic target shape");
+
+    // The runtime shape operand keeps Reshape out of a static shader region,
+    // so the routed executor can transfer the first Neg's intermediate.
+    let mut view_chain = Graph::new();
+    view_chain.opset_imports.insert(String::new(), 14);
+    let x = view_chain.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let target = view_chain.create_named_value("target", DataType::Int64, static_shape([2]));
+    let first = view_chain.create_value(DataType::Float32, static_shape([2, 3]));
+    let view = view_chain.create_value(DataType::Float32, static_shape([3, 2]));
+    let result = view_chain.create_named_value("result", DataType::Float32, static_shape([3, 2]));
+    view_chain.add_input(x);
+    view_chain.add_input(target);
+    view_chain.add_output(result);
+    for (op, inputs, output) in [
+        ("Neg", vec![Some(x)], first),
+        ("Reshape", vec![Some(first), Some(target)], view),
+        ("Neg", vec![Some(view)], result),
+    ] {
+        view_chain.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+    }
+    let mut session = build(view_chain)?;
+    anyhow::ensure!(
+        session.graph().nodes.len() == 1
+            && session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused"),
+        "routed layout regression requires one partition containing all three operators"
+    );
+    let x = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    let target = Tensor::from_i64(&[2], &[3, 2])?;
+    let result = session.run(&[("x", &x), ("target", &target)])?;
+    anyhow::ensure!(
+        result[0].shape == [3, 2] && result[0].to_vec_f32() == [1., 2., 3., 4., 5., 6.],
+        "routed internal Reshape changed the forwarded data"
+    );
+    println!("PASS: routed Neg → Reshape → Neg preserves data in one Drift partition");
+
+    let mut dynamic_add = Graph::new();
+    dynamic_add.opset_imports.insert(String::new(), 14);
+    let shape = vec![
+        onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        onnx_runtime_ir::Dim::Static(3),
+    ];
+    let left = dynamic_add.create_named_value("left", DataType::Float32, shape.clone());
+    let right = dynamic_add.create_named_value("right", DataType::Float32, static_shape([3]));
+    let sum = dynamic_add.create_named_value("sum", DataType::Float32, shape);
+    dynamic_add.add_input(left);
+    dynamic_add.add_input(right);
+    dynamic_add.add_output(sum);
+    dynamic_add.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(left), Some(right)],
+        vec![sum],
+    ));
+    let mut session = build(dynamic_add)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic Add must execute in Drift"
+    );
+    let right = Tensor::from_f32(&[3], &[10., 20., 30.])?;
+    for rows in [1, 2, 0, 1] {
+        let left = Tensor::from_f32(&[rows, 3], &vec![1.; rows * 3])?;
+        let output = session.run(&[("left", &left), ("right", &right)])?;
+        anyhow::ensure!(
+            output[0].shape == [rows, 3] && output[0].to_vec_f32() == [11., 21., 31.].repeat(rows),
+            "dynamic Drift Add differs at {rows} rows"
+        );
+    }
+    println!("PASS: Drift FP32 Add rebinds dynamic broadcast shapes including empty batches");
+
+    let mut softmax_graph = Graph::new();
+    softmax_graph.opset_imports.insert(String::new(), 18);
+    let shape = vec![
+        onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        onnx_runtime_ir::Dim::Static(3),
+    ];
+    let x = softmax_graph.create_named_value("x", DataType::Float32, shape.clone());
+    let y = softmax_graph.create_named_value("y", DataType::Float32, shape);
+    softmax_graph.add_input(x);
+    softmax_graph.add_output(y);
+    softmax_graph.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+    let mut session = build(softmax_graph)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic Softmax must execute in Drift"
+    );
+    let sum = 1.0 + 1.0f32.exp() + 2.0f32.exp();
+    let expected = [1.0 / sum, 1.0f32.exp() / sum, 2.0f32.exp() / sum];
+    for rows in [1, 2, 0, 1] {
+        let input = Tensor::from_f32(&[rows, 3], &[0., 1., 2.].repeat(rows))?;
+        let output = session.run(&[("x", &input)])?;
+        anyhow::ensure!(
+            output[0].shape == [rows, 3]
+                && output[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(expected.iter().cycle())
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+            "dynamic Softmax gave wrong values for {rows} rows"
+        );
+    }
+    println!("PASS: Drift Softmax specializes dynamic rows and empty batches");
+
+    for (op, reference) in [
+        ("Add", i64::wrapping_add as fn(i64, i64) -> i64),
+        ("Sub", i64::wrapping_sub),
+        ("Mul", i64::wrapping_mul),
+        ("Div", |left, right| {
+            if right == 0 {
+                0
+            } else {
+                left.wrapping_div(right)
+            }
+        }),
+        ("Min", i64::min),
+        ("Max", i64::max),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let shape = vec![
+            onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+            onnx_runtime_ir::Dim::Static(3),
+        ];
+        let x = graph.create_named_value("x", DataType::Int64, shape.clone());
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([3]));
+        let output = graph.create_named_value("out", DataType::Int64, shape);
+        graph.add_input(x);
+        graph.add_input(y);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(x), Some(y)],
+            vec![output],
+        ));
+        let mut session = build(graph)?;
+        anyhow::ensure!(
+            session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused"),
+            "dynamic INT64 {op} was not placed in Drift"
+        );
+        let values = [i64::MIN, i64::MAX, 0xffff_ffff, -17, 4_294_967_297, 3];
+        for rhs in [[-33_333_339i64, 2, 0xffff_fffd], [-1, 0, 1_i64 << 40]] {
+            let y = Tensor::from_i64(&[3], &rhs)?;
+            for rows in [2, 1, 0, 2] {
+                let x = Tensor::from_i64(&[rows, 3], &values[..rows * 3])?;
+                let output = session.run(&[("x", &x), ("y", &y)])?;
+                let expected = values[..rows * 3]
+                    .iter()
+                    .zip(rhs.iter().cycle())
+                    .flat_map(|(&x, &y)| reference(x, y).to_le_bytes())
+                    .collect::<Vec<_>>();
+                anyhow::ensure!(
+                    output[0].shape == [rows, 3] && output[0].as_bytes() == expected,
+                    "dynamic INT64 {op} gave the wrong words for {rows} rows"
+                );
+            }
+        }
+        println!("PASS: Drift INT64 {op} preserves exact broadcast arithmetic");
+    }
 
     let mut cast = Graph::new();
     cast.opset_imports.insert(String::new(), 14);
@@ -19244,6 +19944,64 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
 
+    let mut index_select = Graph::new();
+    index_select.opset_imports.insert(String::new(), 18);
+    let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+    let shape = vec![rows, onnx_runtime_ir::Dim::Static(3)];
+    let x = index_select.create_named_value("x", DataType::Int64, shape.clone());
+    let rhs = index_select.create_named_value("rhs", DataType::Int64, static_shape([3]));
+    let mask = index_select.create_value(DataType::Bool, shape.clone());
+    let output = index_select.create_named_value("out", DataType::Int64, shape);
+    index_select.add_input(x);
+    index_select.add_input(rhs);
+    index_select.add_output(output);
+    index_select.insert_node(Node::new(
+        NodeId(0),
+        "Less",
+        vec![Some(x), Some(rhs)],
+        vec![mask],
+    ));
+    index_select.insert_node(Node::new(
+        NodeId(0),
+        "Where",
+        vec![Some(mask), Some(x), Some(rhs)],
+        vec![output],
+    ));
+    let mut session = build(index_select)?;
+    anyhow::ensure!(
+        session.graph().nodes.len() == 1
+            && session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused"),
+        "dynamic INT64 Less and Where must share the Drift partition"
+    );
+    let values = [
+        i64::MAX,
+        -1,
+        (1_i64 << 32) + 2,
+        i64::MIN,
+        -4,
+        (1_i64 << 32) + 1,
+    ];
+    let rhs = [i64::MIN, -3, (1_i64 << 32) + 1];
+    let bound = Tensor::from_i64(&[3], &rhs)?;
+    for rows in [1, 2, 0, 2] {
+        let source = Tensor::from_i64(&[rows, 3], &values[..rows * 3])?;
+        let result = session.run(&[("x", &source), ("rhs", &bound)])?;
+        let expected = values[..rows * 3]
+            .iter()
+            .zip(rhs.iter().cycle())
+            .flat_map(|(&x, &y)| x.min(y).to_le_bytes())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            result[0].shape == [rows, 3] && result[0].as_bytes() == expected,
+            "dynamic INT64 Less and Where differ for {rows} rows"
+        );
+    }
+    println!("PASS: Drift INT64 Less and Where preserve exact signed comparisons and odd widths");
+
     // SAFETY: the region diagnostic remains backed by the live library.
     check_stable_unary(build)?;
     check_log_cum_sum_exp(build)?;
@@ -19460,8 +20218,17 @@ fn strict_session() -> anyhow::Result<()> {
     let mut gather_nd = Graph::new();
     gather_nd.opset_imports.insert(String::new(), 18);
     let x = gather_nd.create_named_value("data", DataType::Float32, static_shape([2, 2, 3, 2]));
-    let ids = gather_nd.create_named_value("indices", DataType::Int64, static_shape([2, 2, 2]));
-    let y = gather_nd.create_named_value("output", DataType::Float32, static_shape([2, 2, 2]));
+    let count = Dim::Symbolic(gather_nd.intern_symbol("index_count"));
+    let ids = gather_nd.create_named_value(
+        "indices",
+        DataType::Int64,
+        vec![Dim::Static(2), count, Dim::Static(2)],
+    );
+    let y = gather_nd.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![Dim::Static(2), count, Dim::Static(2)],
+    );
     gather_nd.add_input(x);
     gather_nd.add_input(ids);
     gather_nd.add_output(y);
@@ -19472,10 +20239,17 @@ fn strict_session() -> anyhow::Result<()> {
     let values: Vec<_> = (1..=24).map(|value| value as f32).collect();
     let data = Tensor::from_f32(&[2, 2, 3, 2], &values)?;
     let indices = Tensor::from_i64(&[2, 2, 2], &[0, 1, -1, -1, 1, 0, 0, -1])?;
-    let result = build(gather_nd)?.run(&[("data", &data), ("indices", &indices)])?;
+    let mut session = build(gather_nd)?;
+    let result = session.run(&[("data", &data), ("indices", &indices)])?;
     anyhow::ensure!(
         result[0].to_vec_f32() == [3., 4., 11., 12., 19., 20., 17., 18.],
         "strict GatherND changed batch, tuple or slice order"
+    );
+    let indices = Tensor::from_i64(&[2, 1, 2], &[0, 1, 1, 0])?;
+    let result = session.run(&[("data", &data), ("indices", &indices)])?;
+    anyhow::ensure!(
+        result[0].to_vec_f32() == [3., 4., 19., 20.],
+        "strict GatherND with a changed tuple count differs"
     );
     println!("PASS: strict FP32 GatherND with batch dimensions and negative tuple indices");
     let mut gather_int = Graph::new();
@@ -19523,12 +20297,21 @@ fn strict_session() -> anyhow::Result<()> {
 
     let mut slice = Graph::new();
     slice.opset_imports.insert(String::new(), 14);
-    let data = slice.create_named_value("data", DataType::Float32, static_shape([2, 5]));
+    let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+    let data = slice.create_named_value(
+        "data",
+        DataType::Float32,
+        vec![rows, onnx_runtime_ir::Dim::Static(5)],
+    );
     let bounds: Vec<_> = ["starts", "ends", "axes", "steps"]
         .into_iter()
         .map(|name| slice.create_named_value(name, DataType::Int64, static_shape([1])))
         .collect();
-    let output = slice.create_named_value("output", DataType::Float32, static_shape([2, 3]));
+    let output = slice.create_named_value(
+        "output",
+        DataType::Float32,
+        vec![rows, onnx_runtime_ir::Dim::Static(3)],
+    );
     slice.add_input(data);
     for &input in &bounds {
         slice.add_input(input);
@@ -19570,6 +20353,89 @@ fn strict_session() -> anyhow::Result<()> {
         "PASS: strict FP32 Slice specializes different runtime bounds with the same output shape"
     );
 
+    {
+        let mut index_slice = Graph::new();
+        index_slice.opset_imports.insert(String::new(), 14);
+        let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+        let data = index_slice.create_named_value(
+            "data",
+            DataType::Int64,
+            vec![rows, onnx_runtime_ir::Dim::Static(5)],
+        );
+        let bounds: Vec<_> = ["starts", "ends", "axes", "steps"]
+            .into_iter()
+            .map(|name| index_slice.create_named_value(name, DataType::Int64, static_shape([1])))
+            .collect();
+        let output = index_slice.create_named_value(
+            "output",
+            DataType::Int64,
+            vec![rows, onnx_runtime_ir::Dim::Static(3)],
+        );
+        index_slice.add_input(data);
+        for &input in &bounds {
+            index_slice.add_input(input);
+        }
+        index_slice.add_output(output);
+        index_slice.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            std::iter::once(Some(data))
+                .chain(bounds.into_iter().map(Some))
+                .collect(),
+            vec![output],
+        ));
+        let mut session = build(index_slice)?;
+        anyhow::ensure!(
+            session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.op_type == "NativePluginFused"),
+            "dynamic INT64 Slice was not placed in Drift"
+        );
+        let values = [
+            i64::MIN,
+            2,
+            i64::MAX,
+            -4,
+            9_007_199_254_740_993,
+            6,
+            -7,
+            8,
+            9,
+            -10,
+        ];
+        let data = Tensor::from_i64(&[2, 5], &values)?;
+        let axis = Tensor::from_i64(&[1], &[-1])?;
+        for (start, end, step, columns) in
+            [(0, i64::MAX, 2, [0, 2, 4]), (-1, i64::MIN, -2, [4, 2, 0])]
+        {
+            let start = Tensor::from_i64(&[1], &[start])?;
+            let end = Tensor::from_i64(&[1], &[end])?;
+            let step = Tensor::from_i64(&[1], &[step])?;
+            let result = session.run(&[
+                ("data", &data),
+                ("starts", &start),
+                ("ends", &end),
+                ("axes", &axis),
+                ("steps", &step),
+            ])?;
+            let expected = [0, 5]
+                .into_iter()
+                .flat_map(|row| {
+                    columns
+                        .into_iter()
+                        .flat_map(move |column| values[row + column].to_le_bytes())
+                })
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                result[0].shape == [2, 3] && result[0].as_bytes() == expected,
+                "dynamic INT64 Slice changed words with runtime steps"
+            );
+        }
+        println!("PASS: Drift INT64 Slice preserves exact words in forward and reverse order");
+    }
+
     let mut fill = Graph::new();
     fill.opset_imports.insert(String::new(), 14);
     let shape = fill.create_named_value("shape", DataType::Int64, static_shape([2]));
@@ -19599,6 +20465,106 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 ConstantOfShape fills a runtime shape");
 
+    let mut integer_fill = Graph::new();
+    integer_fill.opset_imports.insert(String::new(), 18);
+    let shape = integer_fill.create_named_value("shape", DataType::Int64, static_shape([2]));
+    let width = onnx_runtime_ir::Dim::Symbolic(integer_fill.intern_symbol("width"));
+    let output = integer_fill.create_named_value(
+        "output",
+        DataType::Int64,
+        vec![onnx_runtime_ir::Dim::Static(2), width],
+    );
+    integer_fill.add_input(shape);
+    integer_fill.add_output(output);
+    let mut node = Node::new(
+        NodeId(0),
+        "ConstantOfShape",
+        vec![Some(shape)],
+        vec![output],
+    );
+    let value = i64::MIN + 123;
+    node.attributes.insert(
+        "value".into(),
+        Attribute::Tensor(onnx_runtime_ir::TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            value.to_le_bytes().to_vec(),
+        )),
+    );
+    integer_fill.insert_node(node);
+    let mut session = build(integer_fill)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "INT64 ConstantOfShape must execute in Drift"
+    );
+    for columns in [3, 65_537, 0] {
+        let shape = Tensor::from_i64(&[2], &[2, columns as i64])?;
+        let output = session.run(&[("shape", &shape)])?;
+        anyhow::ensure!(
+            output[0].shape == [2, columns]
+                && output[0]
+                    .as_bytes()
+                    .chunks_exact(8)
+                    .all(|word| word == value.to_le_bytes()),
+            "INT64 ConstantOfShape changed value bits at width {columns}"
+        );
+    }
+    println!(
+        "PASS: Drift INT64 ConstantOfShape preserves exact small, device-sized and empty fills"
+    );
+
+    let mut index_expand = Graph::new();
+    index_expand.opset_imports.insert(String::new(), 18);
+    let rows = onnx_runtime_ir::Dim::Symbolic(index_expand.intern_symbol("rows"));
+    let x = index_expand.create_named_value(
+        "x",
+        DataType::Int64,
+        vec![rows, onnx_runtime_ir::Dim::Static(1)],
+    );
+    let shape = index_expand.create_named_value("shape", DataType::Int64, static_shape([2]));
+    let output = index_expand.create_named_value(
+        "output",
+        DataType::Int64,
+        vec![rows, onnx_runtime_ir::Dim::Static(3)],
+    );
+    index_expand.add_input(x);
+    index_expand.add_input(shape);
+    index_expand.add_output(output);
+    index_expand.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(x), Some(shape)],
+        vec![output],
+    ));
+    let mut session = build(index_expand)?;
+    anyhow::ensure!(
+        session
+            .graph()
+            .nodes
+            .values()
+            .all(|node| node.op_type == "NativePluginFused"),
+        "INT64 Expand must execute in Drift"
+    );
+    let numbers = [i64::MIN, i64::MAX];
+    for rows in [1, 2, 0, 1] {
+        let x = Tensor::from_i64(&[rows, 1], &numbers[..rows])?;
+        let shape = Tensor::from_i64(&[2], &[rows as i64, 3])?;
+        let output = session.run(&[("x", &x), ("shape", &shape)])?;
+        let expected: Vec<_> = numbers[..rows]
+            .iter()
+            .flat_map(|number| [*number; 3])
+            .collect();
+        anyhow::ensure!(
+            output[0].shape == [rows, 3] && output[0].to_vec_i64() == expected,
+            "INT64 Expand changed words for {rows} rows"
+        );
+    }
+    println!("PASS: Drift INT64 Expand preserves repeated words in dynamic batches");
+
     let left = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
     let right = Tensor::from_f32(&[1, 5], &[-3., 2., 7., -1., 8.])?;
     let actual = build(graph(5, "Sub"))?.run(&[("left", &left), ("right", &right)])?;
@@ -19623,5 +20589,164 @@ fn strict_session() -> anyhow::Result<()> {
         ),
     }
     println!("PASS: pre-opset-28 FP32 floor Mod was rejected with CPU fallback disabled");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift plugin and NXRT_DRIFT_COMPILE_PARTITION=1"]
+fn strict_whole_partition() -> anyhow::Result<()> {
+    anyhow::ensure!(std::env::var("NXRT_DRIFT_COMPILE_PARTITION").as_deref() == Ok("1"));
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+            .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built nxrt Drift EP")?,
+    );
+    let provider = PluginExecutionProvider::new(
+        path,
+        Some("ml_drift:metal".to_string()),
+        "ml_drift",
+        "metal",
+        Arc::new(CpuExecutionProvider::new()?),
+        Default::default(),
+    )?
+    .without_cpu_fallback();
+    let provider = Arc::new(provider);
+    let mut dynamic = graph(4, "Mul");
+    for value in dynamic.values.values_mut() {
+        value.shape[0] = Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+    }
+    let shape = dynamic.create_value(DataType::Int64, static_shape([2]));
+    let output = dynamic.create_value(
+        DataType::Float32,
+        dynamic.value(dynamic.outputs[0]).shape.clone(),
+    );
+    dynamic.insert_node(Node::new(
+        NodeId(2),
+        "Shape",
+        vec![Some(dynamic.inputs[0])],
+        vec![shape],
+    ));
+    dynamic.insert_node(Node::new(
+        NodeId(3),
+        "Reshape",
+        vec![Some(dynamic.outputs[0]), Some(shape)],
+        vec![output],
+    ));
+    dynamic.set_outputs(vec![output]);
+    let mut session = InferenceSession::builder()
+        .model_graph(dynamic, Arc::new(Default::default()))
+        .execution_provider(provider.clone())
+        .build()?;
+    assert_eq!(
+        session.graph().nodes.len(),
+        1,
+        "whole graph must have exactly one partition"
+    );
+    let node = session.graph().nodes.values().next().unwrap();
+    assert_eq!(
+        onnx_runtime_session::plugin_shape_graph(node)
+            .unwrap()
+            .nodes
+            .len(),
+        4
+    );
+    let a = Tensor::from_f32(&[1, 4], &[1., 2., 3., 4.])?;
+    let b = Tensor::from_f32(&[1, 4], &[2., 3., 4., 5.])?;
+    let output = session.run(&[("left", &a), ("right", &b)])?;
+    assert_eq!(output[0].to_vec_f32(), [6., 15., 28., 45.]);
+    let a = Tensor::from_f32(&[2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.])?;
+    let b = Tensor::from_f32(&[2, 4], &[2., 3., 4., 5., 1., 1., 1., 1.])?;
+    for _ in 0..2 {
+        let output = session.run(&[("left", &a), ("right", &b)])?;
+        assert_eq!(output[0].to_vec_f32(), [6., 15., 28., 45., 6., 7., 8., 9.]);
+    }
+    // One-row GEMV reads the original [N,K] weights. Both K and N exercise
+    // a partial four-value slice, and exporting the transpose keeps it live.
+    for export_transpose in [false, true] {
+        let mut model = Graph::new();
+        model.opset_imports.insert(String::new(), 18);
+        let left = model.create_named_value("left", DataType::Float32, static_shape([1, 5]));
+        let right = model.create_named_value("right", DataType::Float32, static_shape([3, 5]));
+        let view = model.create_value(DataType::Float32, static_shape([5, 3]));
+        let result = model.create_value(DataType::Float32, static_shape([1, 3]));
+        model.add_input(left);
+        model.add_input(right);
+        model.add_output(result);
+        if export_transpose {
+            model.add_output(view);
+        }
+        model.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(right)],
+            vec![view],
+        ));
+        model.insert_node(Node::new(
+            NodeId(1),
+            "MatMul",
+            vec![Some(left), Some(view)],
+            vec![result],
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(model, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        assert_eq!(session.graph().nodes.len(), 1);
+        let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
+        let b = Tensor::from_f32(
+            &[3, 5],
+            &[1., 2., 3., 4., 5., 5., 4., 3., 2., 1., 1., -1., 1., -1., 1.],
+        )?;
+        let outputs = session.run(&[("left", &a), ("right", &b)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [55., 35., 3.]);
+        if export_transpose {
+            assert_eq!(
+                outputs[1].to_vec_f32(),
+                [1., 5., 1., 2., 4., -1., 3., 3., 1., 4., 2., -1., 5., 1., 1.]
+            );
+        }
+    }
+    let mut model = Graph::new();
+    model.opset_imports.insert(String::new(), 18);
+    let x = model.create_named_value("x", DataType::Float32, static_shape([1, 5]));
+    let weights = model.create_named_value("w", DataType::Float32, static_shape([4, 5]));
+    let gate_weights = model.create_named_value("g", DataType::Float32, static_shape([1, 5]));
+    let w = model.create_value(DataType::Float32, static_shape([5, 4]));
+    let g = model.create_value(DataType::Float32, static_shape([5, 1]));
+    let wide = model.create_value(DataType::Float32, static_shape([1, 4]));
+    let dot = model.create_value(DataType::Float32, static_shape([1, 1]));
+    let sigmoid = model.create_value(DataType::Float32, static_shape([1, 1]));
+    for value in [x, weights, gate_weights] {
+        model.add_input(value);
+    }
+    model.add_output(wide);
+    model.add_output(sigmoid);
+    for (id, op, inputs, output) in [
+        (0, "Transpose", vec![weights], w),
+        (1, "MatMul", vec![x, w], wide),
+        (2, "Transpose", vec![gate_weights], g),
+        (3, "MatMul", vec![x, g], dot),
+        (4, "Sigmoid", vec![dot], sigmoid),
+    ] {
+        model.insert_node(Node::new(
+            NodeId(id),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![output],
+        ));
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(model, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    assert_eq!(session.graph().nodes.len(), 1);
+    let outputs = session.run(&[
+        ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
+        ("w", &Tensor::from_f32(&[4, 5], &[
+            1., 2., 3., 4., 5., 5., 4., 3., 2., 1., 1., 1., 1., 1., 1., -1., -1., -1., -1., -1.,
+        ])?),
+        ("g", &Tensor::from_f32(&[1, 5], &[2., -1., 0., 0., 0.])?),
+    ])?;
+    assert_eq!(outputs[0].to_vec_f32(), [55., 35., 15., -15.]);
+    assert_eq!(outputs[1].to_vec_f32(), [0.5]);
     Ok(())
 }

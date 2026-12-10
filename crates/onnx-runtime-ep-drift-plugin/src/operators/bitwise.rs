@@ -4,13 +4,104 @@ use std::{
 };
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
     select_shader::{self, Operation, Words},
     select_shape,
 };
+
+/// Arithmetic and ordering on signed 64-bit index tensors carried as paired words.
+pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<(u32, u32)> {
+    if !cfg!(target_endian = "little")
+        || !node.is_default_domain()
+        || !node.attributes.is_empty()
+        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+    {
+        return None;
+    }
+    match node.op_type.as_str() {
+        "Add" if opset >= 7 => Some((25, super::ADD_CODE)),
+        "Sub" if opset >= 7 => Some((26, super::SUB_CODE)),
+        "Mul" if opset >= 7 => Some((27, 1)),
+        "Min" if opset >= 13 => Some((28, 41)),
+        "Max" if opset >= 13 => Some((29, 40)),
+        "Div" if opset >= 7 => Some((30, 2)),
+        _ => None,
+    }
+}
+
+pub(super) fn prepare_arithmetic(code: u32, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(IntegerArithmetic {
+        code,
+        backend,
+        compiled: Mutex::new(None),
+    })
+}
+
+struct IntegerArithmetic {
+    code: u32,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<BitwiseKernel>>,
+}
+
+impl Kernel for IntegerArithmetic {
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let ([left, right], [output]) = (inputs, &*outputs) else {
+            return Err(EpError::KernelFailed(
+                "ML Drift INT64 arithmetic needs two inputs and one output".into(),
+            ));
+        };
+        let expected =
+            onnx_runtime_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
+                EpError::KernelFailed(format!("ML Drift INT64 arithmetic: {error}"))
+            })?;
+        if inputs
+            .iter()
+            .any(|input| input.is_absent() || input.dtype != DataType::Int64)
+            || output.is_absent()
+            || output.dtype != DataType::Int64
+            || output.shape != expected
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift INT64 arithmetic requires INT64 inputs and output shape {expected:?}"
+            )));
+        }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift INT64 arithmetic specialization lock is poisoned".into(),
+            )
+        })?;
+        if let Some(kernel) = compiled.as_ref().filter(|kernel| {
+            kernel
+                .spec
+                .input_shapes
+                .iter()
+                .map(Vec::as_slice)
+                .eq([left.shape, right.shape])
+        }) {
+            return kernel.execute(inputs, outputs);
+        }
+        let shapes = [left.shape.to_vec(), right.shape.to_vec()];
+        let spec = Bitwise::arithmetic(self.code, &shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift INT64 arithmetic cannot bind shapes {shapes:?}"
+            ))
+        })?;
+        compiled
+            .insert(BitwiseKernel {
+                spec,
+                backend: Arc::clone(&self.backend),
+                compiled: Mutex::new(None),
+            })
+            .execute(inputs, outputs)
+    }
+}
 
 pub(super) struct Bitwise {
     code: u32,
@@ -39,11 +130,8 @@ fn is_signed(dtype: DataType) -> bool {
 }
 
 impl Bitwise {
-    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if !node.is_default_domain()
-            || !matches!(node.outputs.as_slice(), [Some(_)])
-            || node.inputs.len() != shapes.len()
-        {
+    pub(super) fn opcode(node: &Node, opset: u64) -> Option<u32> {
+        if !node.is_default_domain() || !matches!(node.outputs.as_slice(), [Some(_)]) {
             return None;
         }
         let code = if node.op_type == "BitShift" {
@@ -83,10 +171,59 @@ impl Bitwise {
                 _ => return None,
             }
         };
-        let (output_shape, inputs, output) = select_shape(shapes)?;
+        Some(code)
+    }
+
+    pub(super) fn supports_shapes(
+        node: &Node,
+        opset: u64,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+    ) -> bool {
+        let arity = node.inputs.len();
+        if !shapes.iter().all(|shape| shape.len() <= 4)
+            || !super::elementwise::supports(arity, shapes, &vec![DataType::Float32; arity])
+        {
+            return false;
+        }
+        let probe = shapes
+            .iter()
+            .map(|shape| vec![1; shape.len()])
+            .collect::<Vec<_>>();
+        Self::parse(node, opset, &probe).is_some_and(|spec| spec.supports(dtypes))
+    }
+
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let code = Self::opcode(node, opset)?;
+        if node.inputs.len() != shapes.len() {
+            return None;
+        }
+        let actual_output = shapes.iter().try_fold(Vec::new(), |output, input| {
+            onnx_runtime_ir::broadcast_shapes(&output, input).ok()
+        })?;
+        let (output_shape, inputs, output) = if actual_output.contains(&0) {
+            if shapes.iter().any(|shape| shape.len() > 4) {
+                return None;
+            }
+            (actual_output, vec![[1; 4]; shapes.len()], [1; 4])
+        } else {
+            select_shape(shapes)?
+        };
         Some(Self {
             code,
             opset,
+            input_shapes: shapes.to_vec(),
+            output_shape,
+            inputs,
+            output,
+        })
+    }
+
+    fn arithmetic(code: u32, shapes: &[Vec<usize>]) -> Option<Self> {
+        let (output_shape, inputs, output) = select_shape(shapes)?;
+        Some(Self {
+            code,
+            opset: 0,
             input_shapes: shapes.to_vec(),
             output_shape,
             inputs,
@@ -109,6 +246,9 @@ impl Bitwise {
     }
 
     fn wire_width(&self, dtype: DataType) -> Option<usize> {
+        if (25..=30).contains(&self.code) {
+            return (dtype == DataType::Int64).then_some(8);
+        }
         if dtype == DataType::Float32 {
             use onnx_runtime_ir::modulo::ModMode;
             let mode = match self.code {
@@ -199,16 +339,19 @@ impl Kernel for BitwiseKernel {
                         || input.is_absent()
                         || !input.is_contiguous()
                         || !input.device.device_type.is_host_accessible()
-                        || input.data_ptr::<u8>().is_null()
+                        || (input.byte_size() != 0 && input.data_ptr::<u8>().is_null())
                 })
             || output.shape != self.spec.output_shape
             || output.is_absent()
             || !output.is_contiguous()
             || !output.device.device_type.is_host_accessible()
-            || output.data_ptr_mut::<u8>().is_null()
+            || (output.byte_size() != 0 && output.data_ptr_mut::<u8>().is_null())
             || (width == 8 && !self.spec.words_fit())
         {
             return Err(invalid());
+        }
+        if output.shape.contains(&0) {
+            return Ok(());
         }
         let paired = width == 8;
         let words = Words {

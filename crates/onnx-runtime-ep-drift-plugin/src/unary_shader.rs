@@ -6,6 +6,8 @@ use onnx_runtime_ep_api::{EpError, Result};
 
 use super::region::builder::{Api, Builder, UnaryPrimitive, Value};
 
+pub(super) const SOFTPLUS_OPCODE: u32 = 51;
+
 pub(super) fn compile(
     api: &Api,
     channels: i32,
@@ -42,7 +44,7 @@ pub(super) fn emit(builder: &mut Builder<'_>, input: Value, opcode: u32) -> Resu
     builder.unary(input, primitive)
 }
 
-fn shader_source(opcode: u32) -> Result<String> {
+pub(super) fn shader_source(opcode: u32) -> Result<String> {
     let mut source = String::from(
         r#"
 MAIN_FUNCTION($0) {
@@ -65,13 +67,13 @@ MAIN_FUNCTION($0) {
         35 => "cosh(unary_input)",
         36 => "atan(unary_input)",
         37 => "asinh(unary_input)",
-        4 | 5 | 50 | 51 | 64..=68 => {
+        4 | 5 | 50 | SOFTPLUS_OPCODE | 64..=68 => {
             for lane in ['x', 'y', 'z', 'w'] {
                 writeln!(source, "{{ float value = unary_input.{lane};").unwrap();
                 match opcode {
                     4 | 5 => append_portable_trig(&mut source, opcode == 5),
                     50 => source.push_str(ROUND),
-                    51 => source.push_str(SOFTPLUS),
+                    SOFTPLUS_OPCODE => source.push_str(SOFTPLUS),
                     64 | 65 => {
                         source.push_str(CLASSIFY);
                         source.push_str(ASIN_POLYNOMIAL);

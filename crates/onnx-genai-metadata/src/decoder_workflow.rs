@@ -376,6 +376,13 @@ fn decoder_workflow_impl(
         }
     }
 
+    if let Some(port) = abi.logits_indices_input.as_deref() {
+        let mut contract = token_contract();
+        contract.shape.remove(0);
+        let contract = facts.port_contracts.get(port).cloned().unwrap_or(contract);
+        builder.optional_application_port(port, contract, Some(PortRole::LogitsIndices));
+    }
+
     let logits_contract_declared = facts
         .port_contracts
         .get(&logits)

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape, checked_numel};
 
 use super::{Backend, DeviceGraph, bhwc, diagnostic};
 
@@ -159,23 +159,134 @@ impl Reduction {
         })
     }
 
-    pub(super) fn supports(&self, shapes: &[Vec<usize>], types: &[DataType]) -> bool {
+    pub(crate) fn graph_primitive(&self) -> Option<crate::drift::builder::Reduction> {
+        use crate::drift::builder::Reduction as Primitive;
+        if self.spatial_only || self.scan.is_some() {
+            return None;
+        }
+        Some(match self.operation {
+            Operation::Sum => Primitive::Sum,
+            Operation::Product => Primitive::Product,
+            Operation::Max => Primitive::Max,
+            Operation::Min => Primitive::Min,
+            Operation::Mean => Primitive::Mean,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn graph_int64_scan(&self) -> bool {
+        matches!(self.operation, Operation::CumSum) && self.scan.is_some()
+    }
+
+    pub(crate) fn emit_graph_int64_scan(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        shape: &[usize],
+        axis: i64,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], shape.len())
+            .map_err(EpError::KernelFailed)?[0];
+        let scan = self
+            .scan
+            .filter(|_| self.graph_int64_scan())
+            .ok_or_else(|| {
+                EpError::KernelFailed("whole-graph INT64 scan requires CumSum".into())
+            })?;
+        let (port, grid, stages) = lowering::scan_int64_sources(shape, axis, scan)?;
+        let original = input.shape();
+        let descriptor = Tensor::new(port, Scalar::I32)?;
+        let mut value = builder.reshape(input, port)?;
+        for shader in stages {
+            // SAFETY: the shared scan bounds both packed-word accesses by the
+            // validated axis extent and emits a separate value at each stage.
+            let result = unsafe {
+                builder.shader(
+                    &shader,
+                    &[(c"source", &value)],
+                    &[(c"output", descriptor)],
+                    Some(grid.map(|n| n as u32)),
+                    None,
+                )
+            }?;
+            value = result[0].clone();
+        }
+        builder.reshape(&value, original)
+    }
+
+    pub(crate) fn graph_int64_extreme(&self) -> bool {
+        matches!(self.operation, Operation::Min | Operation::Max)
+    }
+
+    pub(crate) fn emit_graph_int64(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        input_shape: &[usize],
+        output_shape: &[usize],
+        mask: u32,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let (source, destination, grid, shader) = lowering::extreme_int64_source(
+            input_shape,
+            output_shape,
+            mask,
+            matches!(self.operation, Operation::Max),
+        )?;
+        let input = builder.reshape(input, source)?;
+        // SAFETY: source and destination flatten the validated paired INT64 geometry;
+        // the reduction shader visits only the extents in the admitted mask.
+        let result = unsafe {
+            builder.shader(
+                &shader,
+                &[(c"source", &input)],
+                &[(c"output", Tensor::new(destination, Scalar::I32)?)],
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        Ok(result[0].clone())
+    }
+
+    pub(crate) fn graph_axes(
+        &self,
+        input: &[usize],
+        axes: Option<&[i64]>,
+    ) -> Result<(u32, Vec<usize>)> {
+        let axes = axes.or(self.axes.as_deref()).unwrap_or_default();
+        let ([mask, ..], shape) = self.plan(input, axes)?;
+        Ok((mask as u32, shape))
+    }
+
+    pub(super) fn supports(&self, shapes: &[Shape], types: &[DataType]) -> bool {
         if self.scan.is_some() {
             return matches!((shapes, types),
-                ([data, axis], [DataType::Float32, DataType::Int32 | DataType::Int64])
-                if !data.is_empty() && bhwc(data).is_some() && axis.is_empty());
+                ([data, axis], [dtype, DataType::Int32 | DataType::Int64])
+                    if (1..=4).contains(&data.len()) && axis.is_empty()
+                        && (*dtype == DataType::Float32
+                            || (*dtype == DataType::Int64 && matches!(self.operation, Operation::CumSum))));
         }
-        match (self.runtime_axes, shapes, types) {
-            (true, [input, axes], [DataType::Float32, DataType::Int64]) => {
-                bhwc(input).is_some() && matches!(axes.as_slice(), [count] if *count <= input.len())
-            }
-            (false, [input], [DataType::Float32]) => {
-                bhwc(input).is_some()
-                    && self
-                        .plan(input, self.axes.as_deref().unwrap_or_default())
-                        .is_ok()
-            }
-            _ => false,
+        let ([input, tail @ ..], [dtype, axis_types @ ..]) = (shapes, types) else {
+            return false;
+        };
+        if input.len() > 4
+            || (self.spatial_only && input.len() < 3)
+            || (*dtype != DataType::Float32
+                && !(*dtype == DataType::Int64
+                    && !self.spatial_only
+                    && matches!(self.operation, Operation::Max | Operation::Min)))
+        {
+            return false;
+        }
+        if self.runtime_axes {
+            matches!(tail, [axes] if axes.len() == 1 && axes[0].as_static().is_none_or(|count| count <= input.len()))
+                && axis_types == [DataType::Int64]
+        } else {
+            tail.len() <= 1
+                && self.axes.as_ref().is_none_or(|axes| {
+                    onnx_runtime_ir::squeeze::normalize_axes(axes, input.len()).is_ok()
+                })
         }
     }
 
@@ -194,7 +305,7 @@ impl Reduction {
                 onnx_runtime_ir::squeeze::normalize_axes(&[*axis], input.len()).map(|axes| axes[0])
             }
             .map_err(|error| EpError::KernelFailed(format!("ML Drift {op}: {error}")))?;
-            if scan.exclusive && !product {
+            if scan.exclusive && !product && !input.contains(&0) {
                 let mut padded = input.to_vec();
                 padded[axis] = padded[axis].checked_add(1).ok_or_else(|| {
                     EpError::KernelFailed("ML Drift CumSum axis is too large".into())
@@ -260,34 +371,14 @@ impl Reduction {
         backend: Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
-        let input_shape = shapes
-            .first()
-            .filter(|shape| bhwc(shape).is_some())
-            .ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "ML Drift reduction input shape is unsupported: {shapes:?}"
-                ))
-            })?;
-        let axes_count = if self.runtime_axes && self.scan.is_none() {
-            let [_, axes] = shapes else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift reduction requires a rank-one axes tensor".into(),
-                ));
-            };
-            let [count] = axes.as_slice() else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift reduction requires a rank-one axes tensor".into(),
-                ));
-            };
-            Some(*count)
-        } else {
-            None
-        };
+        if shapes.is_empty() {
+            return Err(EpError::KernelFailed(
+                "ML Drift reduction requires input data".into(),
+            ));
+        }
         Ok(Box::new(ReductionKernel {
             backend,
             spec: self,
-            input_shape: input_shape.clone(),
-            axes_count,
             graph: Mutex::new(None),
         }))
     }
@@ -304,9 +395,7 @@ fn flag(value: i64) -> Option<bool> {
 struct ReductionKernel {
     backend: Arc<Backend>,
     spec: Reduction,
-    input_shape: Vec<usize>,
-    axes_count: Option<usize>,
-    graph: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    graph: Mutex<Option<([i32; 4], Vec<usize>, DataType, DeviceGraph)>>,
 }
 
 impl Kernel for ReductionKernel {
@@ -318,7 +407,7 @@ impl Kernel for ReductionKernel {
         };
         let invalid = || {
             EpError::KernelFailed(
-                "ML Drift reduction requires dense host FP32 data and optional INT64 axes".into(),
+                "ML Drift reduction requires dense host data and compatible integer axes".into(),
             )
         };
         let axis;
@@ -350,10 +439,15 @@ impl Kernel for ReductionKernel {
             };
             (input, axis.as_slice())
         } else {
-            match (self.axes_count, inputs) {
-                (Some(count), [input, axes])
-                    if dense(axes) && axes.dtype == DataType::Int64 && axes.shape == [count] =>
-                {
+            match (self.spec.runtime_axes, inputs) {
+                (true, [input, axes]) if dense(axes) && axes.dtype == DataType::Int64 => {
+                    let &[count] = axes.shape else {
+                        return Err(invalid());
+                    };
+                    if count > input.shape.len() {
+                        return Err(invalid());
+                    }
+                    axes.validate()?;
                     let pointer = axes.data_ptr::<i64>();
                     let values = if count == 0 {
                         &[][..]
@@ -365,30 +459,50 @@ impl Kernel for ReductionKernel {
                     };
                     (input, values)
                 }
-                (None, [input]) => (input, self.spec.axes.as_deref().unwrap_or_default()),
+                (false, [input]) => (input, self.spec.axes.as_deref().unwrap_or_default()),
+                (false, [input, optional]) if optional.is_absent() => {
+                    (input, self.spec.axes.as_deref().unwrap_or_default())
+                }
                 _ => return Err(invalid()),
             }
         };
         let [output] = outputs else {
             return Err(invalid());
         };
-        if !dense(input) || input.dtype != DataType::Float32 || input.shape != self.input_shape {
+        let integer_scan =
+            input.dtype == DataType::Int64 && matches!(self.spec.operation, Operation::CumSum);
+        let integer_extreme = input.dtype == DataType::Int64
+            && matches!(self.spec.operation, Operation::Max | Operation::Min)
+            && !self.spec.spatial_only;
+        if !dense(input)
+            || !(input.dtype == DataType::Float32 || integer_scan || integer_extreme)
+            || input.shape.len() > 4
+            || (self.spec.scan.is_some() && input.shape.is_empty())
+        {
             return Err(invalid());
         }
-        let (geometry, expected) = self.spec.plan(&self.input_shape, axes)?;
-        if output.dtype != DataType::Float32
+        let (geometry, expected) = self.spec.plan(input.shape, axes)?;
+        if output.dtype != input.dtype
             || output.shape != expected
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift reduction output must be dense FP32 with shape {expected:?}, got {:?}",
-                output.shape
+                "ML Drift reduction output must be dense {:?} with shape {expected:?}, got {:?}",
+                input.dtype, output.shape
             )));
         }
-        let source = input.data_ptr::<f32>();
-        let destination = output.data_ptr_mut::<f32>();
+        input.validate()?;
+        output.validate()?;
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        if input.shape.contains(&0) {
+            return fill_empty(self.spec.operation, output);
+        }
+        let source = input.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
         if source.is_null()
             || !source.is_aligned()
             || destination.is_null()
@@ -400,37 +514,55 @@ impl Kernel for ReductionKernel {
         let mut cache = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift reduction graph lock was poisoned".into())
         })?;
-        if !cache
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == geometry)
-        {
-            let input = bhwc(&self.input_shape).ok_or_else(invalid)?;
-            let handle = if let Some(scan) = self.spec.scan {
-                lowering::scan(
+        if !cache.as_ref().is_some_and(|(cached, shape, dtype, _)| {
+            *cached == geometry && shape == input.shape && *dtype == input.dtype
+        }) {
+            let handle = if integer_scan {
+                lowering::scan_int64(
                     &self.backend.builder_api,
-                    input,
-                    geometry[0] as usize,
-                    scan,
-                    matches!(self.spec.operation, Operation::CumProd),
+                    input.shape,
+                    geometry[0] as usize + input.shape.len() - 4,
+                    self.spec.scan.ok_or_else(invalid)?,
+                )?
+            } else if integer_extreme {
+                lowering::extreme_int64(
+                    &self.backend.builder_api,
+                    input.shape,
+                    &expected,
+                    geometry[0] as u32,
+                    matches!(self.spec.operation, Operation::Max),
                 )?
             } else {
-                lowering::compile(
-                    &self.backend.builder_api,
-                    self.spec.operation,
-                    input,
-                    geometry[0] as u32,
-                    geometry[1] != 0,
-                )?
+                let input = bhwc(input.shape).ok_or_else(invalid)?;
+                if let Some(scan) = self.spec.scan {
+                    lowering::scan(
+                        &self.backend.builder_api,
+                        input,
+                        geometry[0] as usize,
+                        scan,
+                        matches!(self.spec.operation, Operation::CumProd),
+                    )?
+                } else {
+                    lowering::compile(
+                        &self.backend.builder_api,
+                        self.spec.operation,
+                        input,
+                        geometry[0] as u32,
+                        geometry[1] != 0,
+                    )?
+                }
             };
             *cache = Some((
                 geometry,
+                input.shape.to_vec(),
+                input.dtype,
                 DeviceGraph {
                     handle,
                     backend: Arc::clone(&self.backend),
                 },
             ));
         }
-        let (_, graph) = cache.as_ref().ok_or_else(invalid)?;
+        let (_, _, _, graph) = cache.as_ref().ok_or_else(invalid)?;
         // SAFETY: both buffers match the compiled graph and remain live through the synchronous call.
         let status = unsafe {
             graph
@@ -476,4 +608,33 @@ mod tests {
             assert_eq!(noop.plan(&[2, 3], &[]).unwrap(), ([0, 1, 0, 0], vec![2, 3]));
         }
     }
+}
+
+fn fill_empty(operation: Operation, output: &mut TensorMut<'_>) -> Result<()> {
+    let count = checked_numel(output.shape).ok_or_else(|| {
+        EpError::KernelFailed("ML Drift empty reduction output extent overflow".into())
+    })?;
+    let word = match (output.dtype, operation) {
+        (DataType::Int64, Operation::Max) => i64::MIN.to_le_bytes(),
+        (DataType::Int64, Operation::Min) => i64::MAX.to_le_bytes(),
+        _ => {
+            let value = match operation {
+                Operation::Product => 1.0,
+                Operation::Max | Operation::LogSum | Operation::LogSumExp => f32::NEG_INFINITY,
+                Operation::Min => f32::INFINITY,
+                Operation::Mean => f32::NAN,
+                _ => 0.0,
+            };
+            let bytes = value.to_le_bytes();
+            [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]
+        }
+    };
+    let width = output.dtype.byte_size();
+    // SAFETY: the caller checked the nonempty dense host output and its exact dtype.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), count * width) };
+    for value in bytes.chunks_exact_mut(width) {
+        value.copy_from_slice(&word[..width]);
+    }
+    Ok(())
 }

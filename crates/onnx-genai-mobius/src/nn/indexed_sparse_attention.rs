@@ -101,6 +101,95 @@ impl Module for IndexedSparseAttention {
     type Inputs = IndexedSparseAttentionInputs;
     type Outputs = IndexedSparseAttentionOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
+        self.forward_with_context(op, input, None, None)
+    }
+}
+
+impl IndexedSparseAttention {
+    pub(crate) fn all_groups_visible(&self, context: usize) -> bool {
+        let group = self.indexer.group_size();
+        context / group <= self.config.token_budget / group
+    }
+
+    pub(crate) fn fixed_causal_mask(
+        op: &mut OpBuilder<'_>,
+        positions: &Value,
+        capacity: usize,
+    ) -> Result<Value> {
+        let capacity =
+            i64::try_from(capacity).map_err(|_| invalid("fixed QSA capacity exceeds INT64"))?;
+        let slots: Vec<_> = (0..capacity).collect();
+        let positions = op.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        op.onnx(
+            "LessOrEqual",
+            &[Input::Ints(&slots), (&positions).into()],
+            &[],
+        )
+    }
+
+    /// Updates fixed-capacity K/V and reads the supplied causal or sparse mask.
+    pub(crate) fn forward_fixed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        key: &Value,
+        value: &Value,
+        past_key: &Value,
+        past_value: &Value,
+        positions: &Value,
+        mask: &Value,
+    ) -> Result<[Value; 3]> {
+        let heads = |op: &mut OpBuilder<'_>, value: &Value, n: usize| -> Result<Value> {
+            let split = op.reshape_to(value, &[0, 0, n as i64, self.config.head_width as i64])?;
+            op.onnx(
+                "Transpose",
+                &[(&split).into()],
+                &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
+            )
+        };
+        let query = heads(op, query, self.config.query_heads)?;
+        let key = heads(op, key, self.config.kv_heads)?;
+        let value = heads(op, value, self.config.kv_heads)?;
+        let positions = op.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let shape = op.shape(&key)?;
+        let indices = op.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+        let update = |op: &mut OpBuilder<'_>, past: &Value, current: &Value| {
+            op.onnx(
+                "ScatterElements",
+                &[past.into(), (&indices).into(), current.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let key = update(op, past_key, &key)?;
+        let value = update(op, past_value, &value)?;
+        let context = op.onnx(
+            "Attention",
+            &[
+                (&query).into(),
+                (&key).into(),
+                (&value).into(),
+                mask.into(),
+            ],
+            &[("scale", Attribute::Float(self.config.attention_scale))],
+        )?;
+        let context = op.onnx(
+            "Transpose",
+            &[(&context).into()],
+            &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
+        )?;
+        let context = op.reshape_to(&context, &[0, 0, self.q_width as i64])?;
+        Ok([context, key, value])
+    }
+    pub(crate) fn forward_with_context(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: IndexedSparseAttentionInputs,
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+    ) -> Result<IndexedSparseAttentionOutputs> {
+        // Complete groups consume the budget. An unfinished tail is always
+        // visible, up to one position before the next group becomes complete.
+        let all_visible = contiguous_context.is_some_and(|(ceiling, _)| self.all_groups_visible(ceiling));
         // Every outside handle is checked BEFORE the first indexer projection/node.
         for value in [
             &input.indexer.hidden,
@@ -163,14 +252,28 @@ impl Module for IndexedSparseAttention {
             ));
         }
         let full_boundaries = input.indexer.boundary_counts.clone();
-        let indexed = self.indexer.forward(op, input.indexer)?;
-        let boundaries = self.boundaries.forward(
+        let contiguous = contiguous_context.is_some();
+        let indexed = self.indexer.forward_with_count_window(
             op,
-            CompressionQueryInputs {
-                scores: indexed.scores.clone(),
-                boundary_counts: full_boundaries,
-            },
+            input.indexer,
+            contiguous_context.map(|(_, length)| length),
+            fixed_positions.is_some(),
         )?;
+        let boundaries = if contiguous {
+            super::compression_boundaries::contiguous_query_boundaries(
+                op,
+                &indexed.scores,
+                full_boundaries,
+            )?
+        } else {
+            self.boundaries.forward(
+                op,
+                CompressionQueryInputs {
+                    scores: indexed.scores.clone(),
+                    boundary_counts: full_boundaries,
+                },
+            )?
+        };
         let ranks = self.selection.forward(
             op,
             GroupSelectionInputs {
@@ -179,13 +282,19 @@ impl Module for IndexedSparseAttention {
                 sequence_starts: boundaries.sequence_starts.clone(),
             },
         )?;
-        let physical = RankToPhysical.forward(
-            op,
-            RankToPhysicalInputs {
-                selected_ranks: ranks,
-                boundary_counts: boundaries.full_boundaries,
-            },
-        )?;
+        let physical = if contiguous {
+            // Grouped selection emits -1 or ranks inside the actual prefix.
+            // The contiguous prefix's logical ranks are physical positions.
+            ranks
+        } else {
+            RankToPhysical.forward(
+                op,
+                RankToPhysicalInputs {
+                    selected_ranks: ranks,
+                    boundary_counts: boundaries.full_boundaries,
+                },
+            )?
+        };
         // One full KV table is the actual decoder past plus current query rows.
         let query_shape = op.shape(&input.query)?;
         let past_shape = op.shape(&input.past_key)?;
@@ -204,7 +313,11 @@ impl Module for IndexedSparseAttention {
             &[(&past_shape).into(), Input::Ints(&[2])],
             &[("axis", Attribute::Int(0))],
         )?;
-        let length = op.add(&old, &queries)?;
+        let length = if fixed_positions.is_some() {
+            old
+        } else {
+            op.add(&old, &queries)?
+        };
         let mask_shape = op.onnx(
             "Concat",
             &[(&batch).into(), (&queries).into(), (&length).into()],
@@ -230,31 +343,51 @@ impl Module for IndexedSparseAttention {
         )?;
         let visibility = op.onnx("Greater", &[(&counts).into(), Input::I64(0)], &[])?;
         let mask = op.onnx("Unsqueeze", &[(&visibility).into(), Input::Ints(&[1])], &[])?;
-        let output = op.onnx_multi(
-            "Attention",
-            3,
-            &[
-                (&input.query).into(),
-                (&input.key).into(),
-                (&input.value).into(),
-                (&mask).into(),
-                (&input.past_key).into(),
-                (&input.past_value).into(),
-            ],
-            &[
-                ("is_causal", Attribute::Int(0)),
-                (
-                    "q_num_heads",
-                    Attribute::Int(self.config.query_heads as i64),
-                ),
-                ("kv_num_heads", Attribute::Int(self.config.kv_heads as i64)),
-                ("scale", Attribute::Float(self.config.attention_scale)),
-            ],
-        )?;
-        let [context, present_key, present_value]: [Value; 3] =
-            output.try_into().map_err(|_| {
+        let [context, present_key, present_value] = if let Some(positions) = fixed_positions {
+            if contiguous_context.is_none() {
+                return Err(invalid("fixed sparse QSA requires contiguous counts"));
+            }
+            self.forward_fixed(
+                op,
+                &input.query,
+                &input.key,
+                &input.value,
+                &input.past_key,
+                &input.past_value,
+                positions,
+                &mask,
+            )?
+        } else {
+            let output = op.onnx_multi(
+                "Attention",
+                3,
+                &[
+                    (&input.query).into(),
+                    (&input.key).into(),
+                    (&input.value).into(),
+                    if all_visible {
+                        Input::Missing
+                    } else {
+                        (&mask).into()
+                    },
+                    (&input.past_key).into(),
+                    (&input.past_value).into(),
+                ],
+                &[
+                    ("is_causal", Attribute::Int(i64::from(all_visible))),
+                    (
+                        "q_num_heads",
+                        Attribute::Int(self.config.query_heads as i64),
+                    ),
+                    ("kv_num_heads", Attribute::Int(self.config.kv_heads as i64)),
+                    ("scale", Attribute::Float(self.config.attention_scale)),
+                ],
+            )?;
+            let result: [Value; 3] = output.try_into().map_err(|_| {
                 invalid("canonical Attention must return context and complete present K/V")
             })?;
+            result
+        };
         Ok(IndexedSparseAttentionOutputs {
             context,
             present_key,

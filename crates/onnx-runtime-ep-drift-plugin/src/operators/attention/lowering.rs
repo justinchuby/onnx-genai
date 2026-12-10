@@ -128,7 +128,7 @@ const SCORE_CAP: &str = r#"
         score = args.softcap * tanh(score / args.softcap);
 "#;
 
-const MASK_START: &str = r#"
+const MASK_COORDINATES: &str = r#"
         int mb = batch;
         int mh = head % args.query_heads;
         int mq = qpos;
@@ -137,7 +137,25 @@ const MASK_START: &str = r#"
         if (args.mask_heads == 1) { mh = 0; }
         if (args.mask.Width() == 1) { mq = 0; }
         if (args.scalar_mask != 0) { mk = 0; }
+"#;
+
+const MASK_BOOLEAN_EARLY: &str = r#"
         if (mk >= args.mask.Channels()) {
+          result[lane] = negative_infinity;
+          continue;
+        }
+        int4 visible = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+        if (visible[mk % 4] == 0) {
+          result[lane] = negative_infinity;
+          continue;
+        }
+"#;
+
+const MASK_BOOLEAN_END: &str = r#"
+        } else {
+          int4 visible = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+          if (visible[mk % 4] == 0) score = negative_infinity;
+        }
 "#;
 
 const MASK_END: &str = r#"
@@ -405,32 +423,99 @@ const VALUES_END: &str = r#"
 }
 "#;
 
+// Both builders send the same validated attention shaders to ML Drift.
+pub(crate) trait AttentionBuilder {
+    type Port;
+    fn shape(port: &Self::Port) -> [i32; 4];
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Self::Port)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Self::Port>;
+}
+
+impl AttentionBuilder for Builder<'_> {
+    type Port = Value;
+
+    fn shape(port: &Value) -> [i32; 4] {
+        port.shape()
+    }
+
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Value)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Value> {
+        self.named_shader_grid(inputs, output, grid, source)
+    }
+}
+
+impl AttentionBuilder for crate::drift::builder::Builder {
+    type Port = crate::drift::builder::Value;
+
+    fn shape(port: &Self::Port) -> [i32; 4] {
+        port.shape()
+    }
+
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Self::Port)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Self::Port> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let inputs = inputs
+            .iter()
+            .map(|(name, port)| (*name, port))
+            .collect::<Vec<_>>();
+        let output = Tensor::new(output, Scalar::F32)?;
+        // SAFETY: the only callers below generate the in-tree attention shaders.
+        // The graph caller supplies the same verified Q/K/V and mask shapes.
+        let mut ports = unsafe {
+            self.shader(
+                source,
+                &inputs,
+                &[(c"output", output)],
+                grid.map(|grid| grid.map(|n| n as u32)),
+                None,
+            )?
+        };
+        Ok(ports.remove(0))
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct Padding {
-    pub tensor: Value,
+pub(crate) struct Padding<V = Value> {
+    pub tensor: V,
     pub mode: i32,
     pub words: i32,
     pub filter: f32,
 }
 
-pub(crate) struct Bias {
-    pub tensor: Value,
+pub(crate) struct Bias<V = Value> {
+    pub tensor: V,
     pub batches: i32,
     pub heads: i32,
     pub scalar: bool,
+    pub boolean: bool,
 }
 
-pub(crate) struct ScoreOptions {
+pub(crate) struct ScoreOptions<V = Value> {
     pub query_heads: i32,
-    pub lengths: Option<Value>,
-    pub mask: Option<Bias>,
+    pub lengths: Option<V>,
+    pub mask: Option<Bias<V>>,
     pub causal: bool,
     pub causal_offset: i32,
     pub scale: f32,
     pub softcap: f32,
     pub split_scale: bool,
     pub window: i32,
-    pub padding: Option<Padding>,
+    pub padding: Option<Padding<V>>,
     pub finite_causal_fill: bool,
     pub bfloat: bool,
     pub exporter_bias: bool,
@@ -448,16 +533,31 @@ fn specialize(mut code: String, constants: &[(&str, i32)]) -> String {
     code
 }
 
-pub(crate) fn scores(
-    builder: &mut Builder<'_>,
-    query: Value,
-    key: Value,
-    o: ScoreOptions,
-) -> Result<Value> {
-    let [b, h, q, _] = query.shape();
-    let [_, kh, k, _] = key.shape();
+pub(crate) fn scores<B: AttentionBuilder>(
+    builder: &mut B,
+    query: B::Port,
+    key: B::Port,
+    o: ScoreOptions<B::Port>,
+) -> Result<B::Port> {
+    scores_with_flat_key(builder, query, key, o, None, None)
+}
+
+pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
+    builder: &mut B,
+    query: B::Port,
+    key: B::Port,
+    o: ScoreOptions<B::Port>,
+    flat_key: Option<[i32; 4]>,
+    mask_limit: Option<B::Port>,
+) -> Result<B::Port> {
+    let [b, h, q, _] = B::shape(&query);
+    let [_, kh, k, key_width] = flat_key.unwrap_or_else(|| B::shape(&key));
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let mut code = String::from(SCORE_START);
+    if let Some(limit) = mask_limit {
+        inputs.push((c"limit", limit));
+        code.push_str("if (slice >= args.limit.Read(0, 0, 0, 0).x) return;\n");
+    }
     if let Some(lengths) = o.lengths {
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
@@ -471,6 +571,16 @@ pub(crate) fn scores(
     } else {
         code.push_str(SCORE_BLOCKED);
     }
+    // A plain boolean mask replaces the score rather than modifying it.
+    // Masked positions therefore need neither a query read nor a key dot.
+    let early_boolean = o.mask.as_ref().is_some_and(|mask| mask.boolean)
+        && !o.exporter_bias
+        && !o.empty_external_bias
+        && o.padding.is_none();
+    if early_boolean {
+        code.push_str(MASK_COORDINATES);
+        code.push_str(MASK_BOOLEAN_EARLY);
+    }
     code.push_str(SCORE_DOT);
     code.push_str(if o.bfloat { SCORE_BF16 } else { SCORE_FP32 });
     code.push_str(SCORE_DOT_END);
@@ -482,13 +592,20 @@ pub(crate) fn scores(
     }
     if let Some(mask) = o.mask {
         inputs.push((c"mask", mask.tensor));
-        code.push_str(MASK_START);
-        code.push_str(if o.exporter_bias {
-            ADD_NEGATIVE_INFINITY
-        } else {
-            "score = negative_infinity;\n"
-        });
-        code.push_str(MASK_END);
+        if !early_boolean {
+            code.push_str(MASK_COORDINATES);
+            code.push_str("if (mk >= args.mask.Channels()) {\n");
+            code.push_str(if o.exporter_bias {
+                ADD_NEGATIVE_INFINITY
+            } else {
+                "score = negative_infinity;\n"
+            });
+            code.push_str(if mask.boolean {
+                MASK_BOOLEAN_END
+            } else {
+                MASK_END
+            });
+        }
         code = specialize(
             code,
             &[
@@ -547,50 +664,138 @@ pub(crate) fn scores(
     )
     .replace("args.score_scale", &literal(o.scale))
     .replace("args.softcap", &literal(o.softcap));
-    builder.named_shader(&inputs, [b, h, q, k], &code)
+    if flat_key.is_some() {
+        code = code.replace(
+            "args.key.Read(kpos, key_head, d, 0)",
+            &format!(
+                "args.key.Read(0, 0, (key_head * {k} + kpos) * {} + d, 0)",
+                key_width / 4,
+            ),
+        );
+    }
+    builder.emit_attention(&inputs, [b, h, q, k], None, &code)
 }
 
-pub(crate) fn softmax(
-    builder: &mut Builder<'_>,
-    scores: Value,
-    sink: Option<Value>,
+pub(crate) fn softmax<B: AttentionBuilder>(
+    builder: &mut B,
+    scores: B::Port,
+    sink: Option<B::Port>,
     exporter: bool,
-) -> Result<Value> {
+) -> Result<B::Port> {
+    softmax_with_bound(builder, scores, sink, exporter, false, None)
+}
+
+pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
+    builder: &mut B,
+    scores: B::Port,
+    sink: Option<B::Port>,
+    exporter: bool,
+    bound: bool,
+    mask_limit: Option<B::Port>,
+) -> Result<B::Port> {
+    let shape @ [_, heads, queries, _] = B::shape(&scores);
+    let has_sink = sink.is_some();
     let mut inputs = vec![(c"scores", scores)];
     if let Some(sink) = sink {
         inputs.push((c"sink", sink));
     }
+    // Only the paired values kernel can consume a partially written probability row.
+    // Preserve a full row on NaN so its propagation remains unchanged.
+    let mut max_code = if bound {
+        SOFTMAX_MAX.replace(
+            "          any = true;",
+            "          any = true;\n          last_score_block = slice + 1;",
+        )
+    } else {
+        SOFTMAX_MAX.to_owned()
+    };
+    if let Some(limit) = mask_limit {
+        inputs.push((c"limit", limit));
+        max_code = max_code.replace(
+            "slice < args.scores.Slices()",
+            "slice < args.limit.Read(0, 0, 0, 0).x",
+        );
+    }
+    let end_code = if bound {
+        SOFTMAX_END.replace("slice < args.scores.Slices()", "slice < last_score_block")
+    } else {
+        SOFTMAX_END.to_owned()
+    };
     let code = [
         SOFTMAX_START,
-        if sink.is_some() { SOFTMAX_SINK } else { "" },
-        SOFTMAX_MAX,
-        if exporter { SOFTMAX_EXPORTER } else { "" },
-        SOFTMAX_TOTAL,
-        if sink.is_some() {
-            SOFTMAX_SINK_TOTAL
+        if has_sink { SOFTMAX_SINK } else { "" },
+        if bound {
+            "  int last_score_block = 0;\n"
         } else {
             ""
         },
-        SOFTMAX_END,
+        &max_code,
+        if exporter { SOFTMAX_EXPORTER } else { "" },
+        if bound {
+            "  if (nonfinite) last_score_block = args.scores.Slices();\n"
+        } else {
+            ""
+        },
+        SOFTMAX_TOTAL,
+        if has_sink { SOFTMAX_SINK_TOTAL } else { "" },
+        &end_code,
     ]
     .concat()
     .replace(
         "ucl::Reinterpret<int, float>(args.exporter_nan_bits)",
         &literal(f32::NAN),
     );
-    let shape @ [_, heads, queries, _] = scores.shape();
-    builder.named_shader_grid(&inputs, shape, Some([queries, heads, 1]), &code)
+    let (shape, code) = if bound {
+        // Reserve a separate vector for the count of probability blocks that
+        // the paired value pass must visit. Holes within that range remain zero.
+        let mut padded = shape;
+        let blocks = shape[3].div_euclid(4) + i32::from(shape[3] % 4 != 0);
+        padded[3] = (blocks + 1) * 4;
+        let loop_start =
+            "  for (int slice = 0; slice < last_score_block; ++slice) {\n    float4 result";
+        let record_start = format!("  int used_blocks = 0;\n{loop_start}");
+        let code = code
+            .replace(loop_start, &record_start)
+            .replace(
+                "    args.output.Write(result, x, y, slice, 0);\n  }",
+                "    if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = slice + 1;\n    args.output.Write(result, x, y, slice, 0);\n  }\n  args.output.Write(ucl::Init<float4>(ucl::Convert<float>(used_blocks)), x, y, args.scores.Slices(), 0);",
+            );
+        (padded, code)
+    } else {
+        (shape, code)
+    };
+    builder.emit_attention(&inputs, shape, Some([queries, heads, 1]), &code)
 }
 
-pub(crate) fn values(
-    builder: &mut Builder<'_>,
-    probabilities: Value,
-    value: Value,
+pub(crate) fn values<B: AttentionBuilder>(
+    builder: &mut B,
+    probabilities: B::Port,
+    value: B::Port,
     bfloat: bool,
     pullback_root: Option<f32>,
-) -> Result<Value> {
-    let [b, heads, q, _] = probabilities.shape();
-    let [_, kh, _, width] = value.shape();
+) -> Result<B::Port> {
+    values_with_bound(
+        builder,
+        probabilities,
+        value,
+        bfloat,
+        pullback_root,
+        false,
+        None,
+    )
+}
+
+pub(crate) fn values_with_bound<B: AttentionBuilder>(
+    builder: &mut B,
+    probabilities: B::Port,
+    value: B::Port,
+    bfloat: bool,
+    pullback_root: Option<f32>,
+    bound: bool,
+    flat_value: Option<[i32; 4]>,
+) -> Result<B::Port> {
+    let [b, heads, q, _] = B::shape(&probabilities);
+    let [_, kh, keys, width] = flat_value.unwrap_or_else(|| B::shape(&value));
     let mut parts = vec![VALUES_START];
     if pullback_root.is_some() {
         parts.push(VALUES_PULLBACK);
@@ -604,9 +809,30 @@ pub(crate) fn values(
         .concat()
         .replace("args.head_group", &(heads / kh).to_string())
         .replace("args.pullback_root", &literal(pullback_root.unwrap_or(1.0)));
-    builder.named_shader(
-        [(c"probabilities", probabilities), (c"values", value)],
+    let code = if bound {
+        code.replace(
+            "  for (int block = 0; block < args.probabilities.Slices(); ++block) {",
+            "  int used_blocks = ucl::Convert<int>(args.probabilities.Read(qpos, head, args.probabilities.Slices() - 1, 0).x);\n  for (int block = 0; block < used_blocks; ++block) {",
+        )
+    } else {
+        code
+    };
+    let code = if flat_value.is_some() {
+        code.replace("args.values.Width()", &keys.to_string())
+            .replace(
+                "args.values.Read(token, value_head, slice, 0)",
+                &format!(
+                    "args.values.Read(0, 0, (value_head * {keys} + token) * {} + slice, 0)",
+                    width / 4,
+                ),
+            )
+    } else {
+        code
+    };
+    builder.emit_attention(
+        &[(c"probabilities", probabilities), (c"values", value)],
         [b, heads, q, width],
+        None,
         &code,
     )
 }
@@ -719,6 +945,7 @@ pub(crate) fn compile(
             batches,
             heads,
             scalar: scalar != 0,
+            boolean: false,
         })
     } else {
         None
@@ -889,6 +1116,7 @@ pub(crate) fn compile_multi_head(
             batches,
             heads,
             scalar: false,
+            boolean: false,
         })
     } else {
         None
@@ -1056,6 +1284,7 @@ pub(crate) fn compile_packed(
                 batches: 1,
                 heads: mask_heads,
                 scalar: false,
+                boolean: false,
             })
         } else {
             None

@@ -201,7 +201,10 @@ impl IndexedMixer {
         sin: &Value,
         counts: &Value,
         state: IndexedState,
-    ) -> Result<(Value, IndexedState, IndexedDiagnostics)> {
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+        causal_mask: &mut Option<Value>,
+    ) -> Result<(Value, IndexedState, Option<IndexedDiagnostics>)> {
         let projected = self.query_gate.forward(op, hidden.clone())?;
         let query = self.query_norm.forward(op, projected.query)?;
         let key = self.key.forward(op, hidden.clone())?;
@@ -220,44 +223,55 @@ impl IndexedMixer {
         let query = op.reshape_to(&query, &[0, 0, self.query_width as i64])?;
         let key = op.reshape_to(&key, &[0, 0, self.kv_width as i64])?;
         let value = self.value.forward(op, hidden.clone())?;
-        let attention = self.attention.forward(
-            op,
-            IndexedSparseAttentionInputs {
-                indexer: PooledKeyIndexerInputs {
-                    hidden,
-                    cos: cos.clone(),
-                    sin: sin.clone(),
-                    boundary_counts: counts.clone(),
-                    tail: state.tail,
-                    pooled_keys: state.pooled_keys,
+        let (context, state, diagnostics) = if let Some(positions) = fixed_positions
+            && contiguous_context
+                .is_some_and(|(capacity, _)| self.attention.all_groups_visible(capacity))
+        {
+            let (capacity, _) = contiguous_context
+                .ok_or_else(|| invalid("fixed QSA cache requires a context ceiling"))?;
+            let mask = match causal_mask {
+                Some(mask) => mask,
+                None => causal_mask.insert(IndexedSparseAttention::fixed_causal_mask(
+                    op, positions, capacity,
+                )?),
+            };
+            let [context, key, value] = self.attention.forward_fixed(
+                op, &query, &key, &value, &state.key, &state.value, positions, mask,
+            )?;
+            (context, IndexedState { key, value, ..state }, None)
+        } else {
+            let attention = self.attention.forward_with_context(
+                op,
+                IndexedSparseAttentionInputs {
+                    indexer: PooledKeyIndexerInputs {
+                        hidden, cos: cos.clone(), sin: sin.clone(),
+                        boundary_counts: counts.clone(), tail: state.tail, pooled_keys: state.pooled_keys,
+                    },
+                    query, key, value, past_key: state.key, past_value: state.value,
                 },
-                query,
-                key,
-                value,
-                past_key: state.key,
-                past_value: state.value,
-            },
-        )?;
+                contiguous_context,
+                fixed_positions,
+            )?;
+            (
+                attention.context,
+                IndexedState {
+                    key: attention.present_key, value: attention.present_value,
+                    pooled_keys: attention.indexer_keys, tail: attention.indexer_tail,
+                },
+                Some(IndexedDiagnostics {
+                    physical_indices: attention.physical_indices,
+                    visibility: attention.visibility,
+                    raw_groups: attention.indexer_raw_groups,
+                    query_counts: attention.query_counts,
+                    sequence_starts: attention.sequence_starts,
+                }),
+            )
+        };
         let gate = op.reshape_to(&projected.gate, &[0, 0, self.query_width as i64])?;
         let gate = op.unary("Sigmoid", &gate)?;
-        let context = op.mul(&attention.context, &gate)?;
-        let output = self.output.forward(op, context)?;
-        Ok((
-            output,
-            IndexedState {
-                key: attention.present_key,
-                value: attention.present_value,
-                pooled_keys: attention.indexer_keys,
-                tail: attention.indexer_tail,
-            },
-            IndexedDiagnostics {
-                physical_indices: attention.physical_indices,
-                visibility: attention.visibility,
-                raw_groups: attention.indexer_raw_groups,
-                query_counts: attention.query_counts,
-                sequence_starts: attention.sequence_starts,
-            },
-        ))
+        let gated = op.mul(&context, &gate)?;
+        let output = self.output.forward(op, gated)?;
+        Ok((output, state, diagnostics))
     }
 }
 /// Construction seals matching config and module; callers cannot pair a module
@@ -635,6 +649,31 @@ impl Module for HybridBackbone {
     type Inputs = HybridInputs;
     type Outputs = HybridOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: HybridInputs) -> Result<HybridOutputs> {
+        self.forward_with_context(op, input, None, None)
+    }
+}
+impl HybridBackbone {
+    pub(crate) fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
+        let indexers: Vec<_> = self
+            .layers
+            .iter()
+            .filter_map(|layer| match &layer.mixer.inner {
+                Mixer::Indexed(module) => Some(&module.attention),
+                _ => None,
+            })
+            .collect();
+        !indexers.is_empty()
+            && indexers
+                .iter()
+                .all(|attention| attention.all_groups_visible(ceiling))
+    }
+    pub(crate) fn forward_with_context(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: HybridInputs,
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+    ) -> Result<HybridOutputs> {
         self.validate(op, &input)?;
         let embedding =
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)?;
@@ -648,6 +687,8 @@ impl Module for HybridBackbone {
         )?;
         let mut states = Vec::with_capacity(self.layers.len());
         let mut diagnostics = Vec::with_capacity(self.layers.len());
+        // All fixed dense layers in this graph use the same positions and capacity.
+        let mut causal_mask = None;
         for (layer, state) in self.layers.iter().zip(input.states) {
             let ple = match (&layer.ple, state.ple) {
                 (Some(module), Some(state)) => {
@@ -686,9 +727,9 @@ impl Module for HybridBackbone {
                             convolution: result.convolution_history,
                             recurrent: result.recurrent_state,
                         }),
-                        HybridDiagnostics::GatedDelta {
+                        Some(HybridDiagnostics::GatedDelta {
                             trajectory: result.trajectory,
-                        },
+                        }),
                     )
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
@@ -699,11 +740,14 @@ impl Module for HybridBackbone {
                         &input.sin,
                         &input.boundary_counts,
                         state,
+                        contiguous_context,
+                        fixed_positions,
+                        &mut causal_mask,
                     )?;
                     (
                         output,
                         MixerState::Indexed(state),
-                        HybridDiagnostics::Indexed(diagnostic),
+                        diagnostic.map(HybridDiagnostics::Indexed),
                     )
                 }
                 _ => return Err(invalid("private mixer state kind changed after preflight")),
@@ -713,7 +757,7 @@ impl Module for HybridBackbone {
             let mixed = layer.feed_forward.forward(op, residual.mixed)?;
             hyper = residual.context.combine(op, mixed)?;
             states.push(HybridLayerState { mixer, ple });
-            diagnostics.push(diagnostic);
+            diagnostics.extend(diagnostic);
         }
         Ok(HybridOutputs {
             hidden: self.head.forward(op, hyper)?,

@@ -54,7 +54,7 @@ MAIN_FUNCTION($0) {
 "#;
 
 /// Use a row-major [columns, inner] RHS without materializing its transpose.
-pub(super) const TRANSPOSED_RHS_DECODE: &str = r#"
+pub(crate) const TRANSPOSED_RHS_DECODE: &str = r#"
 MAIN_FUNCTION($0) {
   int lane = ucl::GetGlobalId<0>();
   int batch = ucl::GetGlobalId<1>();
@@ -80,5 +80,96 @@ MAIN_FUNCTION($0) {
   sum.z = ucl::SubGroupReduceAdd(sum.z);
   sum.w = ucl::SubGroupReduceAdd(sum.w);
   if (lane == 0) args.output.Write(sum, 0, batch, slice);
+}
+"#;
+
+// Lanes cooperatively read each contiguous tile, then add its dot products
+// in K order. Shuffles distribute only independent dot products.
+pub(crate) const TRANSPOSED_RHS_ORDERED_TILES: &str = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  int column = slice * 4 + lane / 8;
+  int tile_lane = lane % 8;
+  int inner_slices = args.left.Slices();
+  float sum = 0.0f;
+  for (int first = 0; first < inner_slices; first += 8) {
+    int k = first + tile_lane;
+    float partial = 0.0f;
+    if (column < args.output.Channels() && k < inner_slices) {
+      float4 weight = args.right.Read(column, 0, k);
+      float4 x = args.left.Read(0, 0, k);
+      partial = dot(weight, x);
+    }
+    float p1 = ucl::SubGroupShuffleDown(partial, 1u);
+    float p2 = ucl::SubGroupShuffleDown(partial, 2u);
+    float p3 = ucl::SubGroupShuffleDown(partial, 3u);
+    float p4 = ucl::SubGroupShuffleDown(partial, 4u);
+    float p5 = ucl::SubGroupShuffleDown(partial, 5u);
+    float p6 = ucl::SubGroupShuffleDown(partial, 6u);
+    float p7 = ucl::SubGroupShuffleDown(partial, 7u);
+    sum += partial;
+    sum += p1;
+    sum += p2;
+    sum += p3;
+    sum += p4;
+    sum += p5;
+    sum += p6;
+    sum += p7;
+  }
+  float4 result = ucl::Init<float4>(
+      ucl::SubGroupBroadcast(sum, 0u), ucl::SubGroupBroadcast(sum, 8u),
+      ucl::SubGroupBroadcast(sum, 16u), ucl::SubGroupBroadcast(sum, 24u));
+  if (lane == 0) {
+    args.output.Write(result, 0, 0, slice);
+  }
+}
+"#;
+
+pub(crate) const TRANSPOSED_RHS_ORDERED_PAIR: &str = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  bool is_scalar = slice == args.output.Slices();
+  int column = is_scalar ? lane / 8 : slice * 4 + lane / 8;
+  int tile_lane = lane % 8;
+  int inner_slices = args.left.Slices();
+  float sum = 0.0f;
+  for (int first = 0; first < inner_slices; first += 8) {
+    int k = first + tile_lane;
+    float partial = 0.0f;
+    if (column < (is_scalar ? 1 : args.output.Channels()) && k < inner_slices) {
+      float4 weight = is_scalar ? args.scalar_weights.Read(0, 0, k)
+                                : args.right.Read(column, 0, k);
+      float4 x = args.left.Read(0, 0, k);
+      partial = dot(weight, x);
+    }
+    float p1 = ucl::SubGroupShuffleDown(partial, 1u);
+    float p2 = ucl::SubGroupShuffleDown(partial, 2u);
+    float p3 = ucl::SubGroupShuffleDown(partial, 3u);
+    float p4 = ucl::SubGroupShuffleDown(partial, 4u);
+    float p5 = ucl::SubGroupShuffleDown(partial, 5u);
+    float p6 = ucl::SubGroupShuffleDown(partial, 6u);
+    float p7 = ucl::SubGroupShuffleDown(partial, 7u);
+    sum += partial;
+    sum += p1;
+    sum += p2;
+    sum += p3;
+    sum += p4;
+    sum += p5;
+    sum += p6;
+    sum += p7;
+  }
+  float4 result = ucl::Init<float4>(
+      ucl::SubGroupBroadcast(sum, 0u), ucl::SubGroupBroadcast(sum, 8u),
+      ucl::SubGroupBroadcast(sum, 16u), ucl::SubGroupBroadcast(sum, 24u));
+  if (lane == 0) {
+    if (is_scalar) {
+      float4 gate = 1.0f / (ucl::Init<float4>(1.0f) + exp(-result));
+      args.scalar.Write(gate, 0, 0, 0);
+    } else {
+      args.output.Write(result, 0, 0, slice);
+    }
+  }
 }
 "#;

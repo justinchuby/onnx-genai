@@ -108,11 +108,15 @@ pub(crate) fn rewritten_whole_graph_claim(
         }
     }
     source.set_inputs(inputs);
-    let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
-
-    if proposed.num_nodes() >= original.num_nodes()
-        || admit(&source, &proposed, provider, entries, exclusions).is_err()
-    {
+    if !provider.admits_whole_partition(&source) {
+        let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
+        if proposed.num_nodes() >= original.num_nodes()
+            || admit(&source, &proposed, provider, entries, exclusions).is_err()
+        {
+            return Ok(None);
+        }
+    }
+    if original.nodes.is_empty() {
         return Ok(None);
     }
     let cache = GraphViewCache::build(original)
@@ -277,6 +281,59 @@ pub(crate) fn rewritten_region_claims(
         });
     }
     Ok(claims)
+}
+
+/// Combine compatible claimed regions, validating each new ORT boundary with
+/// the same rewrite pipeline that will compile it.
+pub(crate) fn coalesce_validated_claims(
+    view: &GraphView<'_>,
+    claims: Vec<onnx_runtime_ep_api::SubgraphClaim>,
+    metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Vec<onnx_runtime_ep_api::SubgraphClaim> {
+    let Some(groups) = onnx_runtime_ep_api::abi::OrtGraphView::new(view).coalesce_claims(&claims)
+    else {
+        return claims;
+    };
+    if groups.len() == claims.len() {
+        return claims;
+    }
+    let original = view.graph();
+    let owners: HashMap<_, _> = claims
+        .iter()
+        .enumerate()
+        .flat_map(|(index, claim)| claim.node_ids.iter().map(move |&id| (id, index)))
+        .collect();
+    let order: Vec<_> = view.nodes().map(|node| view.node_id(node)).collect();
+    let mut result = Vec::new();
+    for group in groups {
+        let group_owners: std::collections::BTreeSet<_> =
+            group.node_ids.iter().map(|id| owners[id]).collect();
+        if group_owners.len() == 1 {
+            result.extend(group_owners.into_iter().map(|index| claims[index].clone()));
+            continue;
+        }
+        let members: HashSet<_> = group.node_ids.iter().copied().collect();
+        let outside = order
+            .iter()
+            .copied()
+            .filter(|id| !members.contains(id))
+            .collect::<Vec<_>>();
+        let mut source = original.clone();
+        source.set_inputs(group.input_values.clone());
+        source.set_outputs(group.output_values.clone());
+        source.remove_nodes(&outside);
+        let admitted = optimize(&source, metadata, provider, entries, exclusions)
+            .is_ok_and(|graph| admit(&source, &graph, provider, entries, exclusions).is_ok());
+        if admitted {
+            result.push(group);
+        } else {
+            result.extend(group_owners.into_iter().map(|index| claims[index].clone()));
+        }
+    }
+    result
 }
 
 fn excludes_source(
@@ -491,6 +548,50 @@ mod tests {
         let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
         assert!(matches!(optimized, Cow::Borrowed(_)));
         assert!(optimized.initializers.is_empty());
+    }
+
+    #[test]
+    fn adjacent_claims_merge_only_with_an_admitted_combined_boundary() {
+        use onnx_runtime_ep_api::{EpId, SubgraphClaim};
+
+        let mut graph = silu_graph(false);
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
+        let order = graph.topological_order().unwrap();
+        let claims: Vec<_> = order
+            .iter()
+            .map(|&id| {
+                let node = graph.node(id);
+                SubgraphClaim {
+                    ep_id: EpId(0),
+                    node_ids: vec![id],
+                    input_values: node.input_values().collect(),
+                    output_values: node.output_values().collect(),
+                    meta_def: None,
+                }
+            })
+            .collect();
+        let merge = |graph: &Graph| {
+            let cache = GraphViewCache::build(graph).unwrap();
+            coalesce_validated_claims(
+                &GraphView::new(graph, &cache),
+                claims.clone(),
+                &HashMap::new(),
+                &provider,
+                &[],
+                &[],
+            )
+        };
+        let merged = merge(&graph);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].node_ids, order);
+        assert_eq!(merged[0].input_values, [graph.inputs[1]]);
+        assert_eq!(merged[0].output_values, graph.outputs);
+
+        graph.node_mut(order[1]).op_type = "NotRegistered".into();
+        let unmerged = merge(&graph);
+        assert_eq!(unmerged.len(), 2);
+        assert_eq!(unmerged[0].node_ids, [order[0]]);
+        assert_eq!(unmerged[1].node_ids, [order[1]]);
     }
 
     #[test]

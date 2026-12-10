@@ -10,6 +10,8 @@ pub struct CompressionQueryBoundaries {
 }
 pub struct CompressionQueryInputs {
     pub scores: Value,
+    /// Full nondecreasing count rows. A jump above one starts a new segment
+    /// at the new positive count minus one. Packed negative padding is consecutive.
     pub boundary_counts: Value,
 }
 pub struct CompressionQueryOutputs {
@@ -52,6 +54,33 @@ fn tail(op: &mut OpBuilder<'_>, value: &Value, length: &Value) -> Result<Value> 
         &[],
     )
 }
+// The canonical contiguous decoder emits exactly [0, 1, ..., history + query].
+pub(super) fn contiguous_query_boundaries(
+    op: &mut OpBuilder<'_>,
+    scores: &Value,
+    full: Value,
+) -> Result<CompressionQueryOutputs> {
+    let shape = op.shape(scores)?;
+    let query_length = op.onnx(
+        "Gather",
+        &[(&shape).into(), Input::Ints(&[1])],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    let query_shape = op.onnx(
+        "Slice",
+        &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[2])],
+        &[],
+    )?;
+    let counts = tail(op, &full, &query_length)?;
+    let counts = op.reshape(&counts, &query_shape)?;
+    let starts = fill(op, &query_shape, 0)?;
+    Ok(CompressionQueryOutputs {
+        query_counts: counts,
+        sequence_starts: starts,
+        full_boundaries: full,
+    })
+}
+
 impl CompressionQueryBoundaries {
     pub fn new(layout: CompressionCountLayout) -> Self {
         Self { layout }
@@ -140,44 +169,12 @@ impl Module for CompressionQueryBoundaries {
             &[(&jumps).into(), (&minus_one).into(), Input::I64(0)],
             &[],
         )?;
-        // Exact monotonic prefix-max without an O(queries²) triangular comparison.
-        // Count values are bounded real context ranks, not sparse tokenizer IDs.
-        let maximum = op.onnx(
-            "ReduceMax",
-            &[(&next).into()],
-            &[("keepdims", Attribute::Int(0))],
-        )?;
-        let maximum = op.onnx("Max", &[(&maximum).into(), Input::I64(0)], &[])?;
-        let width = op.onnx("Add", &[(&maximum).into(), Input::I64(1)], &[])?;
-        let width = op.onnx("Unsqueeze", &[(&width).into(), Input::Ints(&[0])], &[])?;
-        let full_shape = op.shape(&full)?;
-        let batch = op.onnx(
-            "Gather",
-            &[(&full_shape).into(), Input::Ints(&[0])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let histogram_shape = op.onnx(
-            "Concat",
-            &[(&batch).into(), (&width).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let empty = fill(op, &histogram_shape, 0)?;
+        // Count segment boundaries in physical order. Monotonic counts make
+        // this the same ordinal as a cumulative histogram by count, while the
+        // scan geometry follows the input shape even when count values have gaps.
         let updates = op.cast(&jumps, DataType::Int64)?;
-        let histogram = op.onnx(
-            "ScatterElements",
-            &[(&empty).into(), (&markers).into(), (&updates).into()],
-            &[
-                ("axis", Attribute::Int(1)),
-                ("reduction", Attribute::String(b"add".to_vec())),
-            ],
-        )?;
-        let ordinal_by_rank = op.onnx("CumSum", &[(&histogram).into(), Input::I64(1)], &[])?;
-        let nonnegative = op.onnx("Max", &[(&next).into(), Input::I64(0)], &[])?;
-        let ordinal = op.onnx(
-            "GatherElements",
-            &[(&ordinal_by_rank).into(), (&nonnegative).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
+        let ordinal = op.onnx("CumSum", &[(&updates).into(), Input::I64(1)], &[])?;
+        let full_shape = op.shape(&full)?;
         let start_table = fill(op, &full_shape, 0)?;
         let start_table = op.onnx(
             "ScatterElements",

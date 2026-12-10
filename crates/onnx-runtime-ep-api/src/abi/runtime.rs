@@ -431,6 +431,31 @@ impl Kernel for PluginCompiledKernel {
         .into_dynamic_outputs()
     }
 
+    fn supports_bound_kernel_sized_outputs(&self) -> bool {
+        self.shared.dynamic_output_dtypes.is_some()
+    }
+
+    fn execute_bound_kernel_sized(
+        &self,
+        inputs: &[TensorView],
+        requested: &[bool],
+        bound: &mut [Option<TensorMut>],
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
+    ) -> Result<Vec<Option<crate::KernelSizedOutput>>> {
+        let dtypes = self.shared.dynamic_output_dtypes.as_ref().ok_or_else(|| {
+            EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
+        })?;
+        let mut context = HostKernelContext::dynamic_with_bindings(
+            inputs,
+            dtypes,
+            requested,
+            &self.shared.input_bindings,
+        )?;
+        context.bind_dynamic_outputs(bound)?;
+        self.compute(context, kernel_execution_context)?
+            .into_dynamic_outputs()
+    }
+
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         false
     }

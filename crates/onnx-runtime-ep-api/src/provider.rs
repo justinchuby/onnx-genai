@@ -2974,6 +2974,21 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Admit a source graph directly through the partition compiler. This is
+    /// independent of per-node kernel admission. Providers returning true own
+    /// the complete graph and must implement `compile_claimed_partition`.
+    fn admits_whole_partition(&self, _graph: &Graph) -> bool {
+        false
+    }
+
+    /// Optionally compile a claimed partition as one kernel with the graph's
+    /// exact input/output order. Dynamic outputs require metadata-only shape
+    /// resolution. Returning `None`
+    /// leaves ordinary node compilation in charge. An error aborts the claim.
+    fn compile_claimed_partition(&self, _graph: &Graph) -> Result<Option<Box<dyn Kernel>>> {
+        Ok(None)
+    }
+
     /// Compile an explicit tensor region in this provider's existing context.
     /// The compiler validates the complete region before preparing artifacts.
     fn get_tensor_body_kernel(&self, request: TensorBodyRequest<'_>) -> Result<Box<dyn Kernel>> {

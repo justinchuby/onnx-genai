@@ -224,6 +224,146 @@ impl Spec {
         Ok([batch, channels, length, kernel, history, dilation])
     }
 
+    /// Append convolution and its raw-sample state update to an enclosing graph.
+    pub(crate) fn supports_single_token_prefix(&self, taps: usize) -> bool {
+        !self.present || self.dilation.history_usize(taps).is_ok_and(|history| history > 1)
+    }
+
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[Option<crate::drift::builder::Value>],
+        shapes: &[Vec<usize>],
+        parts: Option<[i32; 3]>,
+        x_is_prefix: bool,
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        use crate::drift::builder::{Scalar, Tensor};
+
+        let [Some(x), Some(weight), ..] = inputs else {
+            return Err(error("whole-graph convolution requires x and weight"));
+        };
+        let bias = inputs.get(2).and_then(Option::as_ref);
+        let past = inputs.get(3).and_then(Option::as_ref);
+        let [batch, channels, length, taps, history, dilation] = self
+            .geometry(
+                &shapes[0],
+                &shapes[1],
+                bias.map(|_| shapes[2].as_slice()),
+                past.map(|_| shapes[3].as_slice()),
+            )?
+            .map(|n| n as i32);
+        if batch == 0 || channels == 0 || length == 0 || (self.present && history == 0) {
+            return Err(error(
+                "whole-graph convolution requires positive tensor extents",
+            ));
+        }
+        if let Some(parts) = parts
+            && (batch != 1 || length != 1 || parts.iter().sum::<i32>() != channels
+                || parts.iter().any(|&width| width <= 0 || width % 4 != 0))
+        {
+            return Err(error("convolution output parts must cover one aligned channel row"));
+        }
+        let flat = |count| [1, 1, 1, count];
+        let count = batch * channels * length;
+        let flat_x = if x_is_prefix {
+            let [1, 1, 1, extent] = x.shape() else {
+                return Err(error("convolution prefix requires a flat input row"));
+            };
+            if batch != 1
+                || length != 1
+                || extent < count
+                || !self.supports_single_token_prefix(taps as usize)
+            {
+                return Err(error("convolution prefix does not fit the input geometry"));
+            }
+            x.clone()
+        } else {
+            builder.reshape(x, flat(count))?
+        };
+        let stored_weight = weight.storage_view()?;
+        // Keep the original channel and tap axes whenever the shader can read
+        // them directly. Flattening this layout materializes a new tensor.
+        let channel_weights = stored_weight.shape() == [1, 1, channels, taps];
+        let weight = if channel_weights {
+            stored_weight
+        } else {
+            builder.reshape(weight, flat(channels * taps))?
+        };
+        let bias = bias
+            .map(|value| builder.reshape(value, flat(channels)))
+            .transpose()?;
+        let flat_past = past
+            .filter(|_| history != 0)
+            .map(|value| builder.reshape(value, flat(batch * channels * history)))
+            .transpose()?;
+        let mut ports = vec![(c"x", &flat_x), (c"w", &weight)];
+        ports.extend(bias.as_ref().map(|value| (c"bias", value)));
+        ports.extend(flat_past.as_ref().map(|value| (c"past", value)));
+        // A short decode step can write history directly from the same flat
+        // inputs, skipping the separate slice and concatenation.
+        let fused_history = self.present && length == 1 && length < history;
+        let state_words = batch * channels * history;
+        let work = if fused_history { state_words } else { count };
+        let grid = crate::region::builder::word_grid(work as usize);
+        let source = shader::convolution(
+            [channels, length, taps, history, dilation],
+            bias.is_some(),
+            flat_past.is_some(),
+            self.silu,
+            fused_history,
+            channel_weights,
+            parts,
+            grid,
+        );
+        let mut targets = Vec::new();
+        if let Some(parts) = parts {
+            for (name, width) in [c"part0", c"part1", c"part2"].into_iter().zip(parts) {
+                targets.push((name, Tensor::new(flat(width), Scalar::F32)?));
+            }
+        } else {
+            targets.push((c"dst", Tensor::new(flat(count), Scalar::F32)?));
+        }
+        if fused_history {
+            targets.push((c"present", Tensor::new(flat(state_words), Scalar::F32)?));
+        }
+        // SAFETY: the geometry bounds each input read and each output slice.
+        let output = unsafe {
+            builder.shader(
+                &source,
+                &ports,
+                &targets,
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        let dims = |time| [1, batch, channels, time];
+        let mut output = output.into_iter();
+        let mut results = if parts.is_some() {
+            output.by_ref().take(3).collect()
+        } else {
+            vec![builder.reshape(&output.next().expect("convolution result"), dims(length))?]
+        };
+        if fused_history {
+            results.push(builder.reshape(&output.next().expect("convolution history"), dims(history))?);
+        } else if self.present {
+            let tail = |builder: &mut crate::drift::builder::Builder, value, total, keep| {
+                let rows = builder.reshape(value, dims(total))?;
+                builder.slice(&rows, [0, 0, 0, total - keep], dims(total), [1; 4])
+            };
+            let current = tail(builder, x, length, length.min(history))?;
+            let state = if length >= history {
+                current
+            } else if let Some(past) = past {
+                let prior = tail(builder, past, history, history - length)?;
+                builder.concat(&[prior, current], 3)?
+            } else {
+                builder.pad(&current, [0, 0, 0, history - length], [0; 4], 0)?
+            };
+            results.push(state);
+        }
+        Ok(results)
+    }
+
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         Box::new(CausalConv {
             backend,

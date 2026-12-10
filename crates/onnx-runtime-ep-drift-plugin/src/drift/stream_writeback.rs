@@ -1,0 +1,415 @@
+//! Lower the gated four-stream residual writeback without a broadcast product.
+
+use onnx_runtime_ir::graph_rewrite::{ClosedReplacement, OptimizationPass, PassContext};
+use onnx_runtime_ir::pattern::MatchSession;
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, as_static_shape};
+
+use super::Result;
+use super::builder::{Builder, Tensor, Value};
+use super::graph::constant_i64;
+
+pub(super) const OP: &str = "DriftStreamWriteback";
+
+pub(super) struct Fuse;
+
+impl OptimizationPass for Fuse {
+    fn name(&self) -> &str {
+        OP
+    }
+
+    fn closed_replacements(
+        &self,
+        graph: &Graph,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
+        let session = MatchSession::new(graph)?;
+        Ok(graph
+            .nodes
+            .values()
+            .filter_map(|add| {
+                let proposal = recognize(graph, add)?;
+                let output = proposal.replacement.output_values().next()?;
+                session
+                    .first_escaping_use(&proposal.source_nodes, &[output])
+                    .is_none()
+                    .then_some(proposal)
+            })
+            .collect())
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let groups = self
+            .closed_replacements(graph)?
+            .into_iter()
+            .map(|replacement| (replacement.source_nodes, replacement.replacement))
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+fn standard(graph: &Graph, node: &Node, op: &str, since: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == op
+        && node.overload.is_empty()
+        && node.attributes.is_empty()
+        && !node.has_runtime_artifact()
+        && graph.effective_opset(node).is_some_and(|v| v >= since)
+}
+
+fn shape(graph: &Graph, id: ValueId) -> Option<Vec<usize>> {
+    let info = graph.value(id);
+    if info.dtype != DataType::Float32 {
+        return None;
+    }
+    as_static_shape(info.tensor_shape()?)
+}
+
+fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
+    if !standard(graph, add, "Add", 7) {
+        return None;
+    }
+    let ([Some(left), Some(right)], [Some(output)]) =
+        (add.inputs.as_slice(), add.outputs.as_slice())
+    else {
+        return None;
+    };
+    let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
+    let output_shape = shape(graph, *output)?;
+    let (&channels, prefix) = output_shape.split_last()?;
+    if !(1..=3).contains(&prefix.len()) || channels == 0 || channels % 16 != 0 {
+        return None;
+    }
+    let width = channels / 4;
+    let reshape_target: Vec<_> = std::iter::repeat_n(0, prefix.len())
+        .chain([i64::try_from(channels).ok()?])
+        .collect();
+    let block_shape: Vec<_> = prefix.iter().copied().chain([width]).collect();
+    let gates_shape: Vec<_> = prefix.iter().copied().chain([4]).collect();
+    let product_shape: Vec<_> = prefix.iter().copied().chain([4, width]).collect();
+    let expand = |value, suffix: &[usize], axis, expected: &[usize]| {
+        let node = producer(value)?;
+        let [Some(source), Some(_)] = node.inputs.as_slice() else {
+            return None;
+        };
+        if !standard(graph, node, "Unsqueeze", 13)
+            || node.outputs.as_slice() != [Some(value)]
+            || constant_i64(graph, node, 1).ok()?.as_slice() != [axis]
+            || shape(graph, *source)? != expected
+            || shape(graph, value)?.as_slice()
+                != prefix
+                    .iter()
+                    .copied()
+                    .chain(suffix.iter().copied())
+                    .collect::<Vec<_>>()
+        {
+            return None;
+        }
+        Some((node.id, *source))
+    };
+    for (original_first, original, reshaped) in [(true, *left, *right), (false, *right, *left)] {
+        let attempt = || {
+            let reshape = producer(reshaped)?;
+            let [Some(product), Some(_)] = reshape.inputs.as_slice() else {
+                return None;
+            };
+            if !standard(graph, reshape, "Reshape", 5)
+                || reshape.outputs.as_slice() != [Some(reshaped)]
+                || constant_i64(graph, reshape, 1).ok()? != reshape_target
+                || shape(graph, original)? != output_shape
+                || shape(graph, reshaped)? != output_shape
+                || shape(graph, *product)? != product_shape
+            {
+                return None;
+            }
+            let mul = producer(*product)?;
+            let [Some(a), Some(b)] = mul.inputs.as_slice() else {
+                return None;
+            };
+            if !standard(graph, mul, "Mul", 7) || mul.outputs.as_slice() != [Some(*product)] {
+                return None;
+            }
+            for (block_first, block, gates) in [(true, *a, *b), (false, *b, *a)] {
+                let Some((block_node, block)) = expand(block, &[1, width], -2, &block_shape) else {
+                    continue;
+                };
+                let Some((gate_node, gates)) = expand(gates, &[4, 1], -1, &gates_shape) else {
+                    continue;
+                };
+                let mut replacement = Node::new(
+                    add.id,
+                    OP,
+                    vec![Some(original), Some(block), Some(gates)],
+                    vec![*output],
+                );
+                replacement.domain = RUNTIME_DOMAIN.into();
+                replacement.version = Some(1);
+                replacement.attributes.insert(
+                    "order".into(),
+                    Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
+                );
+                return Some(ClosedReplacement {
+                    source_nodes: vec![block_node, gate_node, mul.id, reshape.id, add.id],
+                    replacement,
+                });
+            }
+            None
+        };
+        if let Some(replacement) = attempt() {
+            return Some(replacement);
+        }
+    }
+    None
+}
+
+pub(super) fn emit(
+    builder: &mut Builder,
+    original: &Value,
+    block: &Value,
+    gates: &Value,
+    output: Tensor,
+    order: i64,
+) -> Result<Value> {
+    let multiply = if order & 2 == 0 {
+        "gate * block"
+    } else {
+        "block * gate"
+    };
+    let add = if order & 1 == 0 {
+        "product + original"
+    } else {
+        "original + product"
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int linear_x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  int b = linear_x / args.output.Width();
+  int x = linear_x % args.output.Width();
+  if (b >= args.output.Batch() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  int slices = args.block.Slices();
+  float gate = args.gates.Read(x, y, 0, b)[s / slices];
+  float4 block = args.block.Read(x, y, s % slices, b);
+  float4 original = args.original.Read(x, y, s, b);
+  float4 product = {multiply};
+  args.output.Write({add}, x, y, s, b);
+}}
+"#
+    );
+    // SAFETY: the matched geometry has four whole streams of equally wide
+    // vectors. All operands share the same leading coordinates.
+    let out = unsafe {
+        builder.shader(
+            &source,
+            &[
+                (c"original", original),
+                (c"block", block),
+                (c"gates", gates),
+            ],
+            &[(c"output", output)],
+            None,
+            None,
+        )?
+    };
+    Ok(out.into_iter().next().expect("one stream writeback output"))
+}
+
+pub(super) const MIX_OP: &str = "DriftStreamMix";
+
+pub(super) struct FuseMix;
+
+impl OptimizationPass for FuseMix {
+    fn name(&self) -> &str {
+        MIX_OP
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let replacements: Vec<_> = graph
+            .nodes
+            .values()
+            .filter_map(|node| match_mix(graph, node))
+            .collect();
+        if !replacements.is_empty() {
+            graph
+                .opset_imports
+                .entry(RUNTIME_DOMAIN.into())
+                .or_insert(1);
+        }
+        for node in replacements {
+            graph.replace_node(node.id, node);
+        }
+        Ok(())
+    }
+}
+
+fn match_mix(graph: &Graph, mean: &Node) -> Option<Node> {
+    if !mean.is_default_domain()
+        || mean.op_type != "ReduceMean"
+        || !mean.overload.is_empty()
+        || mean.has_runtime_artifact()
+        || mean.attributes.len() != 1
+        || mean.attr("keepdims").and_then(Attribute::as_int) != Some(0)
+        || graph.effective_opset(mean)? < 18
+    {
+        return None;
+    }
+    let ([Some(expanded), Some(_)], [Some(output)]) =
+        (mean.inputs.as_slice(), mean.outputs.as_slice())
+    else {
+        return None;
+    };
+    let output_shape = shape(graph, *output)?;
+    let (&width, leading) = output_shape.split_last()?;
+    let full_shape = shape(graph, *expanded)?;
+    let [prefix @ .., streams, channels] = full_shape.as_slice() else {
+        return None;
+    };
+    let axis = i64::try_from(full_shape.len()).ok()? - 2;
+    let axes = constant_i64(graph, mean, 1).ok()?;
+    if prefix != leading
+        || *channels != width
+        || width == 0
+        || !width.is_multiple_of(4)
+        || !(2..=8).contains(streams)
+        || (axes.as_slice() != [-2] && axes.as_slice() != [axis])
+    {
+        return None;
+    }
+    let producer = |value| {
+        graph
+            .value(value)
+            .producer
+            .and_then(|id| graph.try_node(id))
+    };
+    let reshape = producer(*expanded)?;
+    if !standard(graph, reshape, "Reshape", 5) {
+        return None;
+    }
+    let [Some(product), Some(_)] = reshape.inputs.as_slice() else {
+        return None;
+    };
+    let requested = constant_i64(graph, reshape, 1).ok()?;
+    if requested.len() != full_shape.len()
+        || requested
+            .iter()
+            .zip(&full_shape)
+            .enumerate()
+            .any(|(axis, (&extent, &expected))| {
+                usize::try_from(extent).ok() != Some(expected)
+                    && !(extent == 0 && axis < leading.len())
+            })
+    {
+        return None;
+    }
+    let flat_shape: Vec<_> = leading
+        .iter()
+        .copied()
+        .chain([width.checked_mul(*streams)?])
+        .collect();
+    let mul = producer(*product)?;
+    if !standard(graph, mul, "Mul", 7) || shape(graph, *product)? != flat_shape {
+        return None;
+    }
+    let [Some(a), Some(b)] = mul.inputs.as_slice() else {
+        return None;
+    };
+    for (gate_first, gate, input) in [(true, *a, *b), (false, *b, *a)] {
+        let Some(sigmoid) = producer(gate) else {
+            continue;
+        };
+        let [Some(projected)] = sigmoid.inputs.as_slice() else {
+            continue;
+        };
+        if !standard(graph, sigmoid, "Sigmoid", 6)
+            || shape(graph, *projected)? != flat_shape
+            || shape(graph, gate)? != flat_shape
+            || shape(graph, input)? != flat_shape
+        {
+            continue;
+        }
+        let mut replacement = Node::new(
+            mean.id,
+            MIX_OP,
+            vec![Some(*projected), Some(input)],
+            vec![*output],
+        );
+        replacement.domain = RUNTIME_DOMAIN.into();
+        replacement.version = Some(1);
+        replacement
+            .attributes
+            .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
+        return Some(replacement);
+    }
+    None
+}
+
+pub(super) fn emit_mix(
+    builder: &mut Builder,
+    projection: &Value,
+    input: &Value,
+    output: Tensor,
+    gate_first: bool,
+) -> Result<Value> {
+    let [batch, height, width, channels] = output.shape();
+    let [input_batch, input_height, input_width, flat] = input.shape();
+    if [input_batch, input_height, input_width] != [batch, height, width]
+        || projection.shape() != input.shape()
+        || channels % 4 != 0
+        || flat % channels != 0
+        || !(2..=8).contains(&(flat / channels))
+    {
+        return Err(super::invalid(
+            "stream mix requires matching aligned FP32 stream rows",
+        ));
+    }
+    let streams = flat / channels;
+    let inverse = 1.0f32 / streams as f32;
+    let multiplier = inverse.to_bits();
+    let multiply = if gate_first { "gates * x" } else { "x * gates" };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+#pragma clang fp contract(off)
+  int linear = ucl::GetGlobalId<0>();
+  int batch = linear % args.output.Batch();
+  int x_coord = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x_coord >= args.output.Width() || y >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int stream = 0; stream < {streams}; ++stream) {{
+    int channel_slice = stream * args.output.Slices() + slice;
+    float4 logits = args.projection.Read(x_coord, y, channel_slice, batch);
+    float4 gates = ucl::Init<float4>(1.0f) / (ucl::Init<float4>(1.0f) + exp(-logits));
+    float4 x = args.input.Read(x_coord, y, channel_slice, batch);
+    float4 product = {multiply};
+    sum += product;
+  }}
+  args.output.Write(sum * ucl::Reinterpret<uint, float>({multiplier}u),
+                    x_coord, y, slice, batch);
+}}
+"#
+    );
+    // SAFETY: the checked shape matches one contiguous vector range per stream.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"projection", projection), (c"input", input)],
+            &[(c"output", output)],
+            None,
+            None,
+        )
+    }?;
+    Ok(result[0].clone())
+}

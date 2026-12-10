@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <utility>
 #include <span>
@@ -30,6 +31,19 @@ public:
   virtual void *Data() const = 0;
   virtual uint64_t DeviceReads() const = 0;
   virtual uint64_t DeviceWrites() const = 0;
+};
+
+// Device-specific imported handles are owned by the immutable host buffer.
+struct HostImportCache {
+  std::mutex mutex;
+  std::map<std::pair<size_t, size_t>, std::shared_ptr<void>> ranges;
+};
+
+struct MappedInput {
+  size_t input_index;
+  const void *base;
+  size_t bytes;
+  const std::shared_ptr<HostImportCache> *cache = nullptr;
 };
 
 class Backend;
@@ -62,7 +76,7 @@ public:
                          const std::vector<ml_drift::ValueId> &input_ids,
                          const std::vector<ml_drift::ValueId> &output_ids,
                          const void *const *inputs, void *const *outputs,
-                         std::span<const NxrtDriftInputMapping>) {
+                         std::span<const MappedInput>) {
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
   virtual bool SupportsSharedBatch() const { return false; }

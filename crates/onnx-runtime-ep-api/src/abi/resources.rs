@@ -8,12 +8,13 @@ use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{DeviceId, DeviceType};
 use std::{
     ffi::{CStr, c_char, c_void},
-    ptr,
+    ptr::{self, NonNull},
 };
 
 pub const RESOURCE_API_VERSION: u32 = 1;
 
 /// Read-only input mappings borrowed for one plugin Compute callback.
+#[derive(Clone, Copy)]
 pub struct ComputeInputSources<'a> {
     api: &'a ort::OrtApi,
     table: &'a NxrtResourceApi,
@@ -95,9 +96,126 @@ impl<'a> ComputeInputSources<'a> {
         // SAFETY: the negotiated host callback certifies the complete read-only
         // mapped range for the duration of the originating Compute.
         let backing = unsafe { std::slice::from_raw_parts(info.base.cast::<u8>(), bytes) };
-        Ok(input.with_mapped_source(backing, offset))
+        Ok(input.with_mapped_source(
+            backing,
+            offset,
+            MappedSourceRetention {
+                source: *self,
+                slot,
+                identity: info.identity,
+            },
+        ))
     }
 }
+/// A Compute-scoped capability for retaining a certified original mapping.
+#[derive(Clone, Copy)]
+pub(crate) struct MappedSourceRetention<'a> {
+    source: ComputeInputSources<'a>,
+    slot: usize,
+    pub(crate) identity: u64,
+}
+
+impl MappedSourceRetention<'_> {
+    pub(crate) fn retain(self, expected: &[u8]) -> crate::Result<RetainedMappedSource> {
+        let error = |reason: &str| {
+            crate::EpError::KernelFailed(format!(
+                "retain immutable mapping for input {}: {reason}",
+                self.slot
+            ))
+        };
+        let release_status = self
+            .source
+            .api
+            .ReleaseStatus
+            .ok_or_else(|| error("missing ReleaseStatus"))?;
+        let check = |status: ort::OrtStatusPtr, operation: &str| {
+            if status.is_null() {
+                return Ok(());
+            }
+            let message = self.source.api.GetErrorMessage.and_then(|get| {
+                // SAFETY: the returned status is live until the release below.
+                let ptr = unsafe { get(status) };
+                (!ptr.is_null()).then(|| {
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            });
+            unsafe { release_status(status) };
+            Err(error(&format!(
+                "{operation}: {}",
+                message.as_deref().unwrap_or("host error")
+            )))
+        };
+        let mut owner = ptr::null_mut();
+        // SAFETY: the retention capability is borrowed from this live Compute.
+        check(
+            unsafe {
+                (self.source.table.retain_context_input_source)(
+                    self.source.context,
+                    self.slot,
+                    &mut owner,
+                )
+            },
+            "acquire source owner",
+        )?;
+        let retained = RetainedMappedSource {
+            owner: NonNull::new(owner).ok_or_else(|| error("host returned no source owner"))?,
+            release: self.source.table.release_source,
+            release_status,
+            base: expected.as_ptr() as usize,
+            bytes: expected.len(),
+        };
+        let mut info = empty_source_info();
+        // SAFETY: the ABI owner is live and the info slot is initialized.
+        check(
+            unsafe { (self.source.table.owned_source_info)(retained.owner.as_ptr(), &mut info) },
+            "verify source owner",
+        )?;
+        if info.present == 0
+            || info.identity != self.identity
+            || info.base as usize != retained.base
+            || usize::try_from(info.backing_bytes).ok() != Some(retained.bytes)
+        {
+            return Err(error(
+                "the retained source does not match the certified input",
+            ));
+        }
+        Ok(retained)
+    }
+}
+
+/// One host lease retaining both the immutable byte mapping and its admission
+/// receipt. It is independent of the Compute that issued it.
+pub struct RetainedMappedSource {
+    owner: NonNull<NxrtOwnedSource>,
+    release: unsafe extern "C" fn(*mut NxrtOwnedSource) -> ort::OrtStatusPtr,
+    release_status: unsafe extern "C" fn(ort::OrtStatusPtr),
+    base: usize,
+    bytes: usize,
+}
+
+// SAFETY: the resource ABI transfers a unique owner of a thread-safe
+// immutable source lease. Release runs only once, after the final use.
+unsafe impl Send for RetainedMappedSource {}
+
+impl RetainedMappedSource {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the retained source owns this already-validated byte range.
+        unsafe { std::slice::from_raw_parts(self.base as *const u8, self.bytes) }
+    }
+}
+
+impl Drop for RetainedMappedSource {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique unreleased source handle.
+        let status = unsafe { (self.release)(self.owner.as_ptr()) };
+        if !status.is_null() {
+            unsafe { (self.release_status)(status) };
+        }
+    }
+}
+
 #[repr(C)]
 pub struct NxrtDomain {
     _private: [u8; 0],
@@ -837,12 +955,23 @@ mod tests {
         let raw = (&context as *const HostKernelContext).cast();
         let mut info = empty_source_info();
         let mut retained = ptr::null_mut();
+        let retained_rust;
         unsafe {
             let reader = ComputeInputSources::discover(&*super::super::host::ort_api(), raw)
                 .expect("native host advertises the source API");
             let original = reader.attach(0, inputs[0]).unwrap();
             assert_eq!(original.mapped_source().unwrap().as_ptr(), base);
             assert_eq!(original.mapped_source().unwrap().len(), 8);
+            assert_eq!(original.mapped_source_identity(), Some(id as u64));
+            retained_rust = original.retain_mapped_source().unwrap().unwrap();
+            assert!(
+                reader
+                    .attach(1, inputs[0])
+                    .unwrap()
+                    .retain_mapped_source()
+                    .unwrap()
+                    .is_none()
+            );
             assert!(
                 reader
                     .attach(0, inputs[1])
@@ -921,6 +1050,8 @@ mod tests {
             );
             check((API.release_source)(retained));
             check((API.release_source)(ptr::null_mut()));
+            assert_eq!(retained_rust.bytes(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+            drop(retained_rust);
         })
         .join()
         .unwrap();

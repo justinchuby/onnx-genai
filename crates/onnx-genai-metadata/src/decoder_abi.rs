@@ -364,7 +364,12 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 // back, which is exactly what "owns this state" means. A
                 // read-only sharer binds the group but yields no pairs.
                 writes_attention_state = true;
-                if !scatter {
+                if matches!(group.update, Some(StateUpdate::Replace)) {
+                    state_pairs.push(LoopStatePair {
+                        input: input.to_string(),
+                        output: output.to_string(),
+                    });
+                } else if !scatter {
                     kv_inputs.push(input.to_string());
                     kv_outputs.push(output.to_string());
                 }
@@ -507,6 +512,8 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
         attention_mask_input: port_with_role(roles, inputs, PortRole::AttentionMask)
             .map(str::to_string),
         position_ids_input: port_with_role(roles, inputs, PortRole::PositionIds)
+            .map(str::to_string),
+        logits_indices_input: port_with_role(roles, inputs, PortRole::LogitsIndices)
             .map(str::to_string),
         logits_output: port_with_role(roles, outputs, PortRole::Logits).map(str::to_string),
         hidden_output: port_with_role(roles, outputs, PortRole::HiddenStates).map(str::to_string),

@@ -1,0 +1,3874 @@
+//! Compare the same decoder-block graph across primitive execution boundaries.
+use std::time::Instant;
+
+use super::metal_device;
+use crate::drift::{
+    Buffer, Device, Dispatch, Result,
+    builder::{Executable, Scalar, Tensor},
+    call, entry,
+};
+
+type Shape = [i32; 4];
+
+#[derive(Clone, Copy)]
+enum Op {
+    MatMul,
+    ConcatRows,
+    TransposeMatrix,
+    Add,
+    Mul,
+    Sigmoid,
+    Softmax,
+}
+
+impl Op {
+    fn node(
+        self,
+        id: usize,
+        inputs: Vec<onnx_runtime_ir::ValueId>,
+        output: onnx_runtime_ir::ValueId,
+    ) -> onnx_runtime_ir::Node {
+        use onnx_runtime_ir::{Attribute, Node, NodeId};
+        let (name, attribute) = match self {
+            Self::MatMul => ("MatMul", None),
+            Self::ConcatRows => ("Concat", Some(("axis", Attribute::Int(2)))),
+            Self::TransposeMatrix => (
+                "Transpose",
+                Some(("perm", Attribute::Ints(vec![0, 1, 3, 2]))),
+            ),
+            Self::Add => ("Add", None),
+            Self::Mul => ("Mul", None),
+            Self::Sigmoid => ("Sigmoid", None),
+            Self::Softmax => ("Softmax", None),
+        };
+        let mut node = Node::new(
+            NodeId(id as u32),
+            name,
+            inputs.into_iter().map(Some).collect(),
+            vec![output],
+        );
+        if let Some((key, value)) = attribute {
+            node.attributes.insert(key.into(), value);
+        }
+        node
+    }
+}
+
+fn ir() -> onnx_runtime_ir::Graph {
+    let mut graph = onnx_runtime_ir::Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    graph
+}
+
+fn value(
+    graph: &mut onnx_runtime_ir::Graph,
+    index: usize,
+    shape: Shape,
+) -> onnx_runtime_ir::ValueId {
+    graph.create_named_value(
+        &format!("block_value_{index}"),
+        onnx_runtime_ir::DataType::Float32,
+        onnx_runtime_ir::static_shape(shape.map(|dim| dim as usize)),
+    )
+}
+
+struct Step {
+    op: Op,
+    inputs: &'static [usize],
+    shape: Shape,
+}
+
+fn block(width: i32, history: i32) -> (Vec<Shape>, Vec<Step>) {
+    use Op::*;
+    let token = [1, 1, 1, width];
+    let projection = [1, 1, width, width];
+    let past = [1, 1, history, width];
+    let present = [1, 1, history + 1, width];
+    let scores = [1, 1, 1, history + 1];
+    let inputs = vec![
+        token, projection, projection, projection, past, past, [1; 4], projection, projection,
+        projection, projection,
+    ];
+    let steps = [
+        (MatMul, &[0, 1][..], token),        // 11 query
+        (MatMul, &[0, 2][..], token),        // 12 current key
+        (MatMul, &[0, 3][..], token),        // 13 current value
+        (ConcatRows, &[4, 12][..], present), // 14 present key
+        (ConcatRows, &[5, 13][..], present), // 15 present value
+        (TransposeMatrix, &[14][..], [1, 1, width, history + 1]),
+        (MatMul, &[11, 16][..], scores),
+        (Mul, &[17, 6][..], scores),
+        (Softmax, &[18][..], scores),
+        (MatMul, &[19, 15][..], token),
+        (MatMul, &[20, 7][..], token),
+        (Add, &[0, 21][..], token),    // 22 attention residual
+        (MatMul, &[22, 8][..], token), // 23 gate
+        (Sigmoid, &[23][..], token),
+        (Mul, &[23, 24][..], token),   // 25 SiLU
+        (MatMul, &[22, 9][..], token), // 26 up projection
+        (Mul, &[25, 26][..], token),
+        (MatMul, &[27, 10][..], token),
+        (Add, &[22, 28][..], token), // 29 block output
+    ]
+    .into_iter()
+    .map(|(op, inputs, shape)| Step { op, inputs, shape })
+    .collect();
+    (inputs, steps)
+}
+
+fn host_run(
+    executable: &Executable,
+    values: &mut [Vec<f32>],
+    input: &[usize],
+    output: &[usize],
+) -> Result<()> {
+    assert_eq!(input.len(), executable.inputs.len());
+    assert_eq!(output.len(), executable.outputs.len());
+    let ptr = values.as_mut_ptr();
+    let ins: Vec<_> = input
+        .iter()
+        .zip(&executable.inputs)
+        .map(|(&i, tensor)| {
+            assert_eq!(values[i].len() * 4, tensor.bytes);
+            values[i].as_ptr().cast()
+        })
+        .collect();
+    let outs: Vec<_> = output
+        .iter()
+        .enumerate()
+        .zip(&executable.outputs)
+        .map(|((index, &i), tensor)| {
+            assert!(i < values.len() && !input.contains(&i) && !output[..index].contains(&i));
+            assert_eq!(values[i].len() * 4, tensor.bytes);
+            // SAFETY: the index is in bounds and each output is distinct from every other port.
+            unsafe { (*ptr.add(i)).as_mut_ptr().cast() }
+        })
+        .collect();
+    let run = entry(executable.device.table().run_host, "run_host")?;
+    call("execute decoder block probe", |error| {
+        // SAFETY: each live, disjoint output and live input covers its validated port.
+        unsafe {
+            run(
+                executable.handle.ptr(),
+                ins.as_ptr(),
+                outs.as_ptr(),
+                error.data,
+                error.capacity,
+            )
+        }
+    })
+}
+
+fn shared(device: &Device, values: &[f32]) -> Result<Buffer<'static>> {
+    let bytes = super::f32_bytes(values);
+    let mut buffer = device.allocate(bytes.len(), true)?;
+    buffer.host_bytes()?.copy_from_slice(&bytes);
+    Ok(buffer)
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let width = 128;
+    let history = 64;
+    let (inputs, steps) = block(width, history);
+    let shapes: Vec<_> = inputs
+        .iter()
+        .copied()
+        .chain(steps.iter().map(|step| step.shape))
+        .collect();
+    let tensors = shapes
+        .iter()
+        .map(|&shape| Tensor::new(shape, Scalar::F32))
+        .collect::<Result<Vec<_>>>()?;
+    let results = [29, 14, 15];
+    let input_ids: Vec<_> = (0..inputs.len()).collect();
+    let mut graph = ir();
+    let ids = shapes
+        .iter()
+        .enumerate()
+        .map(|(index, &shape)| value(&mut graph, index, shape))
+        .collect::<Vec<_>>();
+    for &index in &input_ids {
+        graph.add_input(ids[index]);
+    }
+    for &index in &results {
+        graph.add_output(ids[index]);
+    }
+    let mut serial = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let output = inputs.len() + index;
+        graph.insert_node(step.op.node(
+            index,
+            step.inputs.iter().map(|&i| ids[i]).collect(),
+            ids[output],
+        ));
+        let mut one = ir();
+        let ordered_inputs = step
+            .inputs
+            .iter()
+            .map(|&i| {
+                let id = value(&mut one, i, shapes[i]);
+                one.add_input(id);
+                id
+            })
+            .collect();
+        let result = value(&mut one, output, shapes[output]);
+        one.add_output(result);
+        one.insert_node(step.op.node(0, ordered_inputs, result));
+        serial.push(crate::drift::graph::compile(&device, &one)?);
+    }
+    let whole = crate::drift::graph::compile(&device, &graph)?;
+    let mut values: Vec<Vec<f32>> = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, tensor)| {
+            if i == 6 {
+                return vec![1. / (width as f32).sqrt()];
+            }
+            (0..tensor.bytes / 4)
+                .map(|j| {
+                    if i < inputs.len() {
+                        (((i * 17 + j * 37) % 251) as f32 - 125.) / 1024.
+                    } else {
+                        0.
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut expected = Vec::new();
+    let iterations = 12;
+    for mode in ["serial", "whole"] {
+        let mut samples = Vec::new();
+        for iteration in 0..=iterations {
+            eprintln!("decoder-block-probe mode={mode} sample={iteration}");
+            let start = Instant::now();
+            if mode == "serial" {
+                for (index, (step, executable)) in steps.iter().zip(&serial).enumerate() {
+                    host_run(
+                        executable,
+                        &mut values,
+                        step.inputs,
+                        &[inputs.len() + index],
+                    )?;
+                }
+            } else {
+                host_run(&whole, &mut values, &input_ids, &results)?;
+            }
+            if iteration > 0 {
+                samples.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let traffic = if mode == "serial" {
+            steps
+                .iter()
+                .map(|step| {
+                    step.inputs.iter().map(|&i| tensors[i].bytes).sum::<usize>()
+                        + step
+                            .shape
+                            .into_iter()
+                            .map(|dim| dim as usize)
+                            .product::<usize>()
+                            * 4
+                })
+                .sum()
+        } else {
+            input_ids
+                .iter()
+                .chain(&results)
+                .map(|&i| tensors[i].bytes)
+                .sum::<usize>()
+        };
+        println!(
+            "decoder-block mode={mode} calls={} logical_port_bytes={traffic} median_ms={:.6}",
+            if mode == "serial" { steps.len() } else { 1 },
+            (samples[5] + samples[6]) * 0.5
+        );
+        if mode == "serial" {
+            expected = results.map(|i| values[i].clone()).to_vec();
+        }
+    }
+
+    // Bind the same compiled graph to shared device allocations. The two
+    // present-cache buffers are published at the graph boundary, alongside Y.
+    let resident_inputs = input_ids
+        .iter()
+        .map(|&i| shared(&device, &values[i]))
+        .collect::<Result<Vec<_>>>()?;
+    let input_spans = resident_inputs
+        .iter()
+        .zip(&input_ids)
+        .map(|(buffer, &i)| buffer.span(0..tensors[i].bytes))
+        .collect::<Result<Vec<_>>>()?;
+    let mut resident_outputs = results
+        .iter()
+        .map(|&i| device.allocate(tensors[i].bytes, true))
+        .collect::<Result<Vec<_>>>()?;
+    let output_spans = resident_outputs
+        .iter()
+        .zip(&results)
+        .map(|(buffer, &i)| buffer.span(0..tensors[i].bytes))
+        .collect::<Result<Vec<_>>>()?;
+    eprintln!("decoder-block-probe mode=resident sample=1");
+    let start = Instant::now();
+    device.execute(&[Dispatch {
+        executable: &whole,
+        inputs: &input_spans,
+        outputs: &output_spans,
+    }])?;
+    println!(
+        "decoder-block mode=resident calls=1 elapsed_ms={:.6}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    for ((slot, expected), output) in results
+        .into_iter()
+        .zip(&expected)
+        .zip(&mut resident_outputs)
+    {
+        let resident: Vec<_> = output
+            .host_bytes()?
+            .chunks_exact(4)
+            .map(|v| f32::from_ne_bytes(v.try_into().unwrap()))
+            .collect();
+        let tolerance = if slot == results[0] { 1e-5 } else { 0. };
+        for (label, actual) in [("whole", &values[slot]), ("resident", &resident)] {
+            let max = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f32::max);
+            assert!(
+                actual.iter().all(|v| v.is_finite())
+                    && expected.iter().all(|v| v.is_finite())
+                    && max <= tolerance,
+                "{label} output {slot} differs from serial by {max}"
+            );
+            println!("decoder-block parity mode={label} output={slot} max_abs={max}");
+        }
+    }
+    use onnx_runtime_ep_api::{
+        DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelScope, TensorBodyOutputStorage,
+        TensorBodyRequest, TensorMut, TensorView,
+    };
+    use onnx_runtime_ir::{DataType, DeviceId};
+    use std::sync::Arc;
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let provider = crate::DriftProvider {
+        backend: Arc::new(crate::Backend::load(std::path::Path::new(&path))?),
+        host: Arc::new(crate::CpuExecutionProvider::new()?),
+        graph_compiler: None,
+    };
+    let body_nodes = graph.topological_order()?;
+    let kernel = provider.get_tensor_body_kernel(TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: TensorBodyOutputStorage::CallerProvided,
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        nodes: &body_nodes,
+        inputs: &graph.inputs,
+        outputs: &graph.outputs,
+    })?;
+    let dims: Vec<_> = shapes
+        .iter()
+        .map(|shape| shape.map(|n| n as usize))
+        .collect();
+    let strides: Vec<_> = dims
+        .iter()
+        .map(|&[_, h, w, c]| [h * w * c, w * c, c, 1].map(|n| n as i64))
+        .collect();
+    let views: Vec<_> = input_ids
+        .iter()
+        .map(|&i| {
+            TensorView::new(
+                DevicePtr(values[i].as_ptr().cast()),
+                DataType::Float32,
+                &dims[i],
+                &strides[i],
+                DeviceId::cpu(),
+            )
+        })
+        .collect();
+    let mut body_results = results.map(|i| vec![0_f32; values[i].len()]);
+    let mut mut_views: Vec<_> = results
+        .iter()
+        .zip(&mut body_results)
+        .map(|(&i, data)| {
+            TensorMut::new(
+                DevicePtrMut(data.as_mut_ptr().cast()),
+                DataType::Float32,
+                &dims[i],
+                &strides[i],
+                DeviceId::cpu(),
+            )
+        })
+        .collect();
+    eprintln!("decoder-block-probe mode=provider-tensor-body sample=1");
+    kernel.execute(&views, &mut mut_views)?;
+    for (actual, expected) in body_results.iter().zip(&expected) {
+        assert_eq!(actual, expected);
+    }
+    println!("decoder-block parity mode=provider-tensor-body output_and_kv=exact");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend and a GGUF member with a named Q8_0 weight"]
+fn whole_graph_original_gguf_q8_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let device = metal_device()?;
+    let members = std::env::var_os("NXRT_DRIFT_TEST_GGUF_MEMBERS").ok_or_else(|| {
+        anyhow::anyhow!("set NXRT_DRIFT_TEST_GGUF_MEMBERS to the complete original GGUF group")
+    })?;
+    let paths: Vec<_> = std::env::split_paths(&members).collect();
+    let mut files = paths
+        .iter()
+        .map(std::fs::File::open)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    anyhow::ensure!((1..=64).contains(&files.len()), "provide 1–64 GGUF members");
+    let headers = files
+        .iter_mut()
+        .map(|source| {
+            let file_len = source.metadata()?.len();
+            let mut header = Vec::new();
+            source.take(16 * 1024 * 1024).read_to_end(&mut header)?;
+            Ok((header, file_len))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let index = onnx_runtime_loader::gguf_group_index(
+        headers
+            .iter()
+            .map(|(prefix, file_len)| onnx_runtime_loader::GgufMemberHeader {
+                prefix,
+                file_len: *file_len,
+            })
+            .collect(),
+    )?;
+    let requested = std::env::var("NXRT_DRIFT_TEST_GGUF_TENSOR").ok();
+    let (name, tensor) = index
+        .index
+        .tensors
+        .iter()
+        .find(|(name, value)| {
+            value.packed_format == Some("gguf:q8_0")
+                && matches!(value.decoded_shape.as_deref(), Some([_, _]))
+                && requested.as_ref().map_or_else(
+                    || name.contains(".attn_") && name.ends_with(".weight"),
+                    |wanted| *name == wanted,
+                )
+        })
+        .ok_or_else(|| anyhow::anyhow!("the GGUF group has no matching Q8_0 attention matrix"))?;
+    let [columns, depth] = tensor.decoded_shape.as_deref().unwrap() else {
+        unreachable!()
+    };
+    let (columns, depth) = (*columns, *depth);
+    let mut weight_bytes = vec![0; tensor.storage.bytes];
+    let source = &mut files[index.tensor_sources[name]];
+    source.seek(SeekFrom::Start(tensor.storage.offset as u64))?;
+    source.read_exact(&mut weight_bytes)?;
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let activation =
+        graph.create_named_value("activation", DataType::Float32, static_shape([1, 1, depth]));
+    let norm = std::env::var("NXRT_DRIFT_TEST_GGUF_NORM")
+        .ok()
+        .map(|name| load_gguf_projection_norm(&index, &mut files, &name, depth))
+        .transpose()?;
+    let normalized = if let Some((width, epsilon, scale)) = &norm {
+        gguf_grouped_norm(&mut graph, activation, *width, *epsilon, scale)?
+    } else {
+        activation
+    };
+    let weights =
+        graph.create_named_value(name, DataType::Uint8, static_shape([weight_bytes.len()]));
+    let addend =
+        graph.create_named_value("addend", DataType::Float32, static_shape([1, 1, columns]));
+    let decoded =
+        graph.create_named_value("decoded", DataType::Float32, static_shape([columns, depth]));
+    let transposed = graph.create_named_value(
+        "transposed",
+        DataType::Float32,
+        static_shape([depth, columns]),
+    );
+    let projected = graph.create_named_value(
+        "projection",
+        DataType::Float32,
+        static_shape([1, 1, columns]),
+    );
+    let output =
+        graph.create_named_value("output", DataType::Float32, static_shape([1, 1, columns]));
+    graph.add_input(activation);
+    graph.add_input(weights);
+    let up = std::env::var("NXRT_DRIFT_TEST_GGUF_UP").ok();
+    if up.is_some() {
+        anyhow::ensure!(
+            norm.is_some(),
+            "the stream mixer requires the GGUF normalization scale"
+        );
+    } else if norm.is_some() {
+        graph.add_output(projected);
+    } else {
+        graph.add_input(addend);
+        graph.add_output(output);
+    }
+    let mut decode = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(weights)],
+        vec![decoded],
+    );
+    decode
+        .attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    decode.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![columns as i64, depth as i64]),
+    );
+    graph.insert_node(decode);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Transpose",
+        vec![Some(decoded)],
+        vec![transposed],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "MatMul",
+        vec![Some(normalized), Some(transposed)],
+        vec![projected],
+    ));
+    if norm.is_none() {
+        graph.insert_node(Node::new(
+            NodeId(3),
+            "Add",
+            vec![Some(projected), Some(addend)],
+            vec![output],
+        ));
+    }
+
+    let mixer = if let Some(up) = up {
+        let tensor = index
+            .index
+            .tensors
+            .get(&up)
+            .ok_or_else(|| anyhow::anyhow!("GGUF has no projection {up}"))?;
+        let Some([channels, lowrank]) = tensor.decoded_shape.as_deref() else {
+            anyhow::bail!("GGUF stream up must be a matrix");
+        };
+        let width = norm.as_ref().unwrap().0;
+        let streams = depth / width;
+        anyhow::ensure!(
+            tensor.packed_format == Some("gguf:q8_0")
+                && *channels == depth
+                && *lowrank + streams == columns,
+            "GGUF stream projection dimensions disagree"
+        );
+        add_gguf_mixer(
+            &mut graph,
+            normalized,
+            projected,
+            &up,
+            tensor.storage.bytes,
+            streams,
+            width,
+            *lowrank,
+        );
+        Some((
+            up,
+            *lowrank,
+            streams,
+            width,
+            tensor.storage.offset,
+            tensor.storage.bytes,
+        ))
+    } else {
+        None
+    };
+
+    // Compile the source graph so the test exercises the production rewrite.
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+
+    let x: Vec<f32> = (0..depth)
+        .map(|i| ((i * 37 % 131) as f32 - 65.) / 512.)
+        .collect();
+    let b: Vec<f32> = (0..columns)
+        .map(|i| {
+            if norm.is_some() {
+                0.
+            } else {
+                (i % 11) as f32 / 32.
+            }
+        })
+        .collect();
+    let x_buffer = shared(&device, &x)?;
+    let path = &paths[index.tensor_sources[name]];
+    let mut store = onnx_runtime_loader::WeightStore::new();
+    store.map_external(path)?;
+    let weight = onnx_runtime_ir::WeightRef::External {
+        path: path.clone(),
+        offset: tensor.storage.offset,
+        length: weight_bytes.len(),
+        dtype: DataType::Uint8,
+        dims: vec![weight_bytes.len()],
+    };
+    let (mapping, offset, length) = store
+        .external_mmap_provenance(&weight)
+        .ok_or_else(|| anyhow::anyhow!("could not certify the GGUF mapping for {name}"))?;
+    let backing = store
+        .mmap_full_bytes(mapping)
+        .ok_or_else(|| anyhow::anyhow!("GGUF file mapping for {name} expired"))?;
+    let mapped_weight = &backing[offset..offset + length];
+    let (weights_buffer, weight_range) = crate::drift::graph::import_input(
+        &device,
+        backing,
+        mapped_weight.as_ptr(),
+        mapped_weight.len(),
+    )?;
+    let bias_buffer = shared(&device, &b)?;
+    let mapped_up = mixer
+        .as_ref()
+        .map(|(name, _, _, _, offset, bytes)| -> anyhow::Result<_> {
+            let path = &paths[index.tensor_sources[name]];
+            let mut owner = onnx_runtime_loader::WeightStore::new();
+            owner.map_external(path)?;
+            let weight = onnx_runtime_ir::WeightRef::External {
+                path: path.clone(),
+                offset: *offset,
+                length: *bytes,
+                dtype: DataType::Uint8,
+                dims: vec![*bytes],
+            };
+            let (mapping, _, _) = owner
+                .external_mmap_provenance(&weight)
+                .ok_or_else(|| anyhow::anyhow!("could not certify stream up mapping"))?;
+            Ok((owner, mapping, *offset..*offset + *bytes))
+        })
+        .transpose()?;
+    let imported_up = mapped_up
+        .as_ref()
+        .map(|(owner, mapping, range)| -> anyhow::Result<_> {
+            let backing = owner
+                .mmap_full_bytes(*mapping)
+                .ok_or_else(|| anyhow::anyhow!("stream up mapping expired"))?;
+            let bytes = &backing[range.clone()];
+            let (buffer, span) =
+                crate::drift::graph::import_input(&device, backing, bytes.as_ptr(), bytes.len())?;
+            Ok((buffer, span, bytes))
+        })
+        .transpose()?;
+    let mut y_buffer = device.allocate(mixer.as_ref().map_or(columns, |m| m.3) * 4, true)?;
+    let mut injection = mixer
+        .as_ref()
+        .map(|m| device.allocate(m.2 * 4, true))
+        .transpose()?;
+    eprintln!(
+        "gguf-q8-graph {name} [{columns},{depth}] packed_bytes={}",
+        weight_bytes.len()
+    );
+    let mut inputs = vec![
+        x_buffer.span(0..depth * 4)?,
+        weights_buffer.span(weight_range)?,
+    ];
+    if norm.is_none() {
+        inputs.push(bias_buffer.span(0..columns * 4)?);
+    }
+    if let Some((buffer, span, _)) = &imported_up {
+        inputs.push(buffer.span(span.clone())?);
+    }
+    let mut outputs = vec![y_buffer.span(0..mixer.as_ref().map_or(columns, |m| m.3) * 4)?];
+    if let (Some(buffer), Some(m)) = (&injection, &mixer) {
+        outputs.push(buffer.span(0..m.2 * 4)?);
+    }
+    let start = Instant::now();
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &inputs,
+        outputs: &outputs,
+    }])?;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut reference_input = x;
+    if let Some((width, epsilon, scale)) = norm {
+        for (group, scale) in reference_input
+            .chunks_exact_mut(width)
+            .zip(scale.chunks_exact(width))
+        {
+            let rms = (group.iter().map(|x| x * x).sum::<f32>() / width as f32 + epsilon).sqrt();
+            for (value, scale) in group.iter_mut().zip(scale) {
+                *value = *value / rms * scale;
+            }
+        }
+    }
+    let down = q8_reference(&weight_bytes, &reference_input);
+    let max_abs =
+        if let (Some((_, lowrank, streams, width, _, _)), Some((_, _, up)), Some(injection)) =
+            (mixer, imported_up, injection.as_mut())
+        {
+            let (down, inject) = down.split_at(lowrank);
+            let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+            let activated: Vec<_> = down
+                .iter()
+                .map(|v| {
+                    let v = v / streams as f32;
+                    v * sigmoid(v)
+                })
+                .collect();
+            let up = q8_reference(up, &activated);
+            let mut mixed = vec![0.; width];
+            for (gate, activation) in up
+                .chunks_exact(width)
+                .zip(reference_input.chunks_exact(width))
+            {
+                for ((sum, &gate), &activation) in mixed.iter_mut().zip(gate).zip(activation) {
+                    *sum += sigmoid(gate) * activation / streams as f32;
+                }
+            }
+            let inject: Vec<_> = inject
+                .iter()
+                .map(|v| 2. * sigmoid(v / streams as f32))
+                .collect();
+            let mixed_error = max_abs_difference(y_buffer.host_bytes()?, &mixed);
+            let injection_error = max_abs_difference(injection.host_bytes()?, &inject);
+            eprintln!(
+                "stream mixer mixed_max_abs={mixed_error:.8} injection_max_abs={injection_error:.8}"
+            );
+            mixed_error.max(injection_error)
+        } else {
+            let expected: Vec<_> = down
+                .into_iter()
+                .zip(b)
+                .map(|(dot, bias)| dot + bias)
+                .collect();
+            max_abs_difference(y_buffer.host_bytes()?, &expected)
+        };
+    anyhow::ensure!(
+        max_abs <= 2e-4,
+        "Q8_0 graph disagrees with scalar GGUF dot products by {max_abs}"
+    );
+    println!(
+        "gguf-q8-graph result tensor={name} rows={columns} depth={depth} elapsed_ms={wall_ms:.6} max_abs={max_abs:.8}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_decoder_cache_feeds_next_whole_graph_dispatch() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let width = 16usize;
+    let window = 4usize;
+    let mut graph = ir();
+    let query = graph.create_named_value("query", DataType::Float32, static_shape([1, width]));
+    let token = [1, 1, 1, width as i32];
+    let cache = [1, 1, window as i32, width as i32];
+    let remaining = [1, 1, window as i32 - 1, width as i32];
+    let past_key = value(&mut graph, 1, cache);
+    let past_value = value(&mut graph, 2, cache);
+    let key = value(&mut graph, 3, token);
+    let val = value(&mut graph, 4, token);
+    let output = value(&mut graph, 5, token);
+    let present_key = value(&mut graph, 6, cache);
+    let present_value = value(&mut graph, 7, cache);
+    let reshaped_query = value(&mut graph, 8, token);
+    let prefix_key = value(&mut graph, 9, remaining);
+    let prefix_value = value(&mut graph, 10, remaining);
+    let transposed = value(&mut graph, 11, [1, 1, width as i32, window as i32]);
+    let scores = value(&mut graph, 12, [1, 1, 1, window as i32]);
+    let prob = value(&mut graph, 13, [1, 1, 1, window as i32]);
+    for id in [query, past_key, past_value, key, val] {
+        graph.add_input(id);
+    }
+    for id in [output, present_key, present_value] {
+        graph.add_output(id);
+    }
+    let parameter = |graph: &mut onnx_runtime_ir::Graph, name, values: &[i64]| {
+        let id = graph.create_named_value(name, DataType::Int64, static_shape([values.len()]));
+        let bytes = values.iter().flat_map(|p| p.to_le_bytes()).collect();
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![values.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+    let shape = parameter(&mut graph, "reshape_shape", &[1, 1, -1, width as i64]);
+    let starts = parameter(&mut graph, "slice_starts", &[1]);
+    let ends = parameter(&mut graph, "slice_ends", &[i64::MAX]);
+    let axes = parameter(&mut graph, "slice_axes", &[-2]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(query), Some(shape)],
+        vec![reshaped_query],
+    ));
+    for (index, (past, prefix, new, present)) in [
+        (past_key, prefix_key, key, present_key),
+        (past_value, prefix_value, val, present_value),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slice = Node::new(
+            NodeId(1 + index as u32 * 2),
+            "Slice",
+            vec![Some(past), Some(starts), Some(ends), Some(axes), None],
+            vec![prefix],
+        );
+        graph.insert_node(slice);
+        graph.insert_node(Op::ConcatRows.node(2 + index * 2, vec![prefix, new], present));
+    }
+    graph.insert_node(Op::TransposeMatrix.node(5, vec![present_key], transposed));
+    graph.insert_node(Op::MatMul.node(6, vec![reshaped_query, transposed], scores));
+    graph.insert_node(Op::Softmax.node(7, vec![scores], prob));
+    graph.insert_node(Op::MatMul.node(8, vec![prob, present_value], output));
+    assert!(
+        graph
+            .nodes
+            .values()
+            .filter(|n| n.op_type == "Slice")
+            .all(|n| !n.attributes.contains_key("axis"))
+    );
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+
+    let make = |seed: usize, len: usize| {
+        (0..len)
+            .map(|i| ((seed + i * 17) % 61) as f32 / 64.)
+            .collect::<Vec<_>>()
+    };
+    let initial_k = make(7, width * window);
+    let initial_v = make(13, width * window);
+    let past_k = shared(&device, &initial_k)?;
+    let past_v = shared(&device, &initial_v)?;
+    let mut states = (0..2)
+        .map(|_| {
+            [width, width * window, width * window]
+                .map(|n| device.allocate(n * 4, true))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut reference = vec![
+        vec![0.; width],
+        initial_k,
+        initial_v,
+        vec![0.; width],
+        vec![0.; width],
+        vec![0.; width],
+        vec![0.; width * window],
+        vec![0.; width * window],
+    ];
+    let mut expected_states = Vec::new();
+    for iteration in 0..2 {
+        let q = make(2 + iteration, width);
+        let k = make(21 + iteration, width);
+        let v = make(41 + iteration, width);
+        reference[0].copy_from_slice(&q);
+        reference[3].copy_from_slice(&k);
+        reference[4].copy_from_slice(&v);
+        let (next_q, next_k, next_v) = (
+            shared(&device, &q)?,
+            shared(&device, &k)?,
+            shared(&device, &v)?,
+        );
+        let (previous_k, previous_v) = if iteration == 0 {
+            (&past_k, &past_v)
+        } else {
+            (&states[iteration - 1][1], &states[iteration - 1][2])
+        };
+        eprintln!("decoder-resident-cache step={iteration}");
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                next_q.span(0..width * 4)?,
+                previous_k.span(0..width * window * 4)?,
+                previous_v.span(0..width * window * 4)?,
+                next_k.span(0..width * 4)?,
+                next_v.span(0..width * 4)?,
+            ],
+            outputs: &[
+                states[iteration][0].span(0..width * 4)?,
+                states[iteration][1].span(0..width * window * 4)?,
+                states[iteration][2].span(0..width * window * 4)?,
+            ],
+        }])?;
+        eprintln!("decoder-host-reference step={iteration}");
+        host_run(&executable, &mut reference, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+        assert_eq!(
+            &reference[6][..width * (window - 1)],
+            &reference[1][width..]
+        );
+        assert_eq!(&reference[6][width * (window - 1)..], k);
+        assert_eq!(
+            &reference[7][..width * (window - 1)],
+            &reference[2][width..]
+        );
+        assert_eq!(&reference[7][width * (window - 1)..], v);
+        expected_states.push([5, 6, 7].map(|slot| super::f32_bytes(&reference[slot])));
+        (reference[1], reference[6]) = (
+            std::mem::take(&mut reference[6]),
+            std::mem::take(&mut reference[1]),
+        );
+        (reference[2], reference[7]) = (
+            std::mem::take(&mut reference[7]),
+            std::mem::take(&mut reference[2]),
+        );
+    }
+    // Check both steps only after the second dispatch has consumed the first
+    // cache directly from the device-owned buffer allocations.
+    for (step, (actual, expected)) in states.iter_mut().zip(expected_states).enumerate() {
+        for (buffer, bytes) in actual.iter_mut().zip(expected) {
+            assert_eq!(buffer.host_bytes()?, bytes.as_slice(), "decode step {step}");
+        }
+    }
+    println!("decoder-resident-cache result steps=2 output_and_kv=exact");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_onnx_attention() -> anyhow::Result<()> {
+    check_whole_graph_onnx_attention(3)?;
+    check_whole_graph_onnx_attention(0)
+}
+
+fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, Node, NodeId};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let (batch, heads, kv_heads, queries, depth, vd) = (2, 4, 2, 2, 8, 4);
+    let total = past + queries;
+    let shapes: [Shape; 10] = [
+        [batch, heads, queries, depth],
+        [batch, kv_heads, queries, depth],
+        [batch, kv_heads, queries, vd],
+        [1, 1, queries, total],
+        [batch, kv_heads, past, depth],
+        [batch, kv_heads, past, vd],
+        [batch, heads, queries, vd],
+        [batch, kv_heads, total, depth],
+        [batch, kv_heads, total, vd],
+        [batch, heads, queries, vd],
+    ];
+    let ids = shapes
+        .iter()
+        .enumerate()
+        .map(|(i, &shape)| value(&mut graph, i, shape))
+        .collect::<Vec<_>>();
+    for &id in &ids[..6] {
+        graph.add_input(id);
+    }
+    for slot in [9, 7, 8] {
+        graph.add_output(ids[slot]);
+    }
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        ids[..6].iter().copied().map(Some).collect(),
+        ids[6..9].to_vec(),
+    );
+    node.attributes
+        .insert("is_causal".into(), Attribute::Int(1));
+    graph.insert_node(node);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Neg",
+        vec![Some(ids[6])],
+        vec![ids[9]],
+    ));
+    // Include a consumer after Attention so Y and both cache tensors share a graph.
+    let mut values: Vec<Vec<f32>> = shapes
+        .iter()
+        .enumerate()
+        .map(|(slot, shape)| {
+            let len = shape.iter().product::<i32>() as usize;
+            (0..len)
+                .map(|i| (((slot * 19 + i * 11) % 73) as f32 - 36.) / 64.)
+                .collect()
+        })
+        .collect();
+    values[3].fill(0.);
+    values[3][1] = -0.75;
+    values[3][total as usize..].fill(f32::NEG_INFINITY);
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    eprintln!("decoder-block-probe mode=onnx-grouped-attention sample=1");
+    let inputs = if past == 0 {
+        &[0, 1, 2, 3][..]
+    } else {
+        &[0, 1, 2, 3, 4, 5][..]
+    };
+    host_run(&executable, &mut values, inputs, &[9, 7, 8])?;
+
+    let (batch, heads, kv_heads, queries, past, depth, vd, total) = (
+        batch as usize,
+        heads as usize,
+        kv_heads as usize,
+        queries as usize,
+        past as usize,
+        depth as usize,
+        vd as usize,
+        total as usize,
+    );
+    for b in 0..batch {
+        for h in 0..kv_heads {
+            let group = b * kv_heads + h;
+            for (current, prior, updated, width) in [(1, 4, 7, depth), (2, 5, 8, vd)] {
+                let base = group * total * width;
+                assert_eq!(
+                    &values[updated][base..base + past * width],
+                    &values[prior][group * past * width..(group + 1) * past * width]
+                );
+                assert_eq!(
+                    &values[updated][base + past * width..base + total * width],
+                    &values[current][group * queries * width..(group + 1) * queries * width]
+                );
+            }
+        }
+        for h in 0..heads {
+            let group = b * kv_heads + h / (heads / kv_heads);
+            let query_head = b * heads + h;
+            for q in 0..queries {
+                let query = &values[0]
+                    [(query_head * queries + q) * depth..(query_head * queries + q + 1) * depth];
+                let logits: Vec<_> = (0..total)
+                    .map(|k| {
+                        if k > past + q {
+                            return f32::NEG_INFINITY;
+                        }
+                        let key = &values[7]
+                            [(group * total + k) * depth..(group * total + k + 1) * depth];
+                        query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>()
+                            / (depth as f32).sqrt()
+                            + values[3][q * total + k]
+                    })
+                    .collect();
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp: Vec<_> = logits
+                    .iter()
+                    .map(|&score| {
+                        if max.is_finite() {
+                            (score - max).exp()
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect();
+                let sum = exp.iter().sum::<f32>();
+                for channel in 0..vd {
+                    let want = if sum > 0. {
+                        -exp.iter()
+                            .enumerate()
+                            .map(|(k, weight)| {
+                                weight * values[8][(group * total + k) * vd + channel]
+                            })
+                            .sum::<f32>()
+                            / sum
+                    } else {
+                        0.
+                    };
+                    let actual = values[9][(query_head * queries + q) * vd + channel];
+                    assert!(
+                        (actual - want).abs() <= 1e-5,
+                        "batch {b}, head {h}, query {q}, channel {channel}: {actual} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+    println!("whole-graph ONNX Attention matches masked GQA reference and exact K/V update");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_rms_before_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, Node, NodeId};
+    let device = metal_device()?;
+    for (axis, channels) in [(-1, 4), (-2, 4), (-1, 67)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 23);
+        let shapes = [
+            [1, 1, 2, channels],
+            [1, 1, 1, channels],
+            [1, 1, channels, 2],
+            [1, 1, 2, channels],
+            [1, 1, 2, 2],
+        ];
+        let ids: Vec<_> = shapes
+            .into_iter()
+            .enumerate()
+            .map(|(i, shape)| value(&mut graph, i, shape))
+            .collect();
+        for &id in &ids[..3] {
+            graph.add_input(id);
+        }
+        graph.add_output(ids[4]);
+        let mut rms = Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(ids[0]), Some(ids[1])],
+            vec![ids[3]],
+        );
+        rms.attributes.insert("axis".into(), Attribute::Int(axis));
+        rms.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        graph.insert_node(rms);
+        let shape = graph.create_value(
+            onnx_runtime_ir::DataType::Int64,
+            onnx_runtime_ir::static_shape([4]),
+        );
+        let reshaped = value(&mut graph, 5, [1, 1, 2, channels]);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Shape",
+            vec![Some(ids[0])],
+            vec![shape],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Reshape",
+            vec![Some(ids[3]), Some(shape)],
+            vec![reshaped],
+        ));
+        graph.insert_node(Op::MatMul.node(3, vec![reshaped, ids[2]], ids[4]));
+        let exe = crate::drift::graph::compile(&device, &graph)?;
+        let channels = channels as usize;
+        let mut values = vec![
+            (0..2 * channels)
+                .map(|i| ((i * 13) % 19) as f32 / 4. - 2.0)
+                .collect(),
+            (0..channels)
+                .map(|i| ((i * 7) % 11) as f32 / 8. - 0.25)
+                .collect(),
+            (0..2 * channels)
+                .map(|i| ((i * 3) % 17) as f32 / 32. - 0.25)
+                .collect(),
+            vec![0.; 2 * channels],
+            vec![0.; 4],
+        ];
+        host_run(&exe, &mut values, &[0, 1, 2], &[4])?;
+        for row in 0..2 {
+            let group = if axis == -1 {
+                &values[0][row * channels..(row + 1) * channels]
+            } else {
+                &values[0][..]
+            };
+            let rms = (group.iter().map(|x| x * x).sum::<f32>() / group.len() as f32 + 0.25).sqrt();
+            for col in 0..2 {
+                let want = (0..channels)
+                    .map(|i| {
+                        values[0][row * channels + i] / rms * values[1][i] * values[2][i * 2 + col]
+                    })
+                    .sum::<f32>();
+                assert!(
+                    (values[4][row * 2 + col] - want).abs() < 1e-5,
+                    "RMS axis {axis}, row {row}, col {col}"
+                );
+            }
+        }
+    }
+    println!("RMSNormalization and projection share an executable and agree with the reference");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_swish_reduce_and_flatten() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let x = value(&mut graph, 0, [1, 1, 2, 4]);
+    let gate = value(&mut graph, 1, [1, 1, 2, 4]);
+    let axes = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        axes,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            (-2_i64).to_le_bytes().to_vec(),
+        ))),
+    );
+    let mean = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    let y = graph.create_value(DataType::Float32, static_shape([1, 4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut swish = Node::new(NodeId(0), "Swish", vec![Some(x)], vec![gate]);
+    swish
+        .attributes
+        .insert("alpha".into(), Attribute::Float(0.5));
+    graph.insert_node(swish);
+    let mut reduce = Node::new(
+        NodeId(1),
+        "ReduceMean",
+        vec![Some(gate), Some(axes)],
+        vec![mean],
+    );
+    reduce
+        .attributes
+        .insert("keepdims".into(), Attribute::Int(0));
+    graph.insert_node(reduce);
+    let mut flatten = Node::new(NodeId(2), "Flatten", vec![Some(mean)], vec![y]);
+    flatten.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(flatten);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![-2., 1., 3., -4., 7., -1., 3., 0.5], vec![0.; 4]];
+    host_run(&executable, &mut values, &[0], &[1])?;
+    let swish = |x: f32| x / (1. + (-0.5 * x).exp());
+    for (col, &actual) in values[1].iter().enumerate() {
+        let expected = (swish(values[0][col]) + swish(values[0][4 + col])) * 0.5;
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "column {col}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+fn load_gguf_projection_norm(
+    index: &onnx_runtime_loader::GgufGroupIndex<'_>,
+    files: &mut [std::fs::File],
+    name: &str,
+    depth: usize,
+) -> anyhow::Result<(usize, f32, Vec<f32>)> {
+    use onnx_runtime_loader::GgufMetadataValue::{Float32, Float64, String, Uint32};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = &index.index.metadata;
+    let Some(String(arch)) = meta.get("general.architecture") else {
+        anyhow::bail!("GGUF has no general.architecture");
+    };
+    let Some(Uint32(width)) = meta.get(format!("{arch}.embedding_length").as_str()) else {
+        anyhow::bail!("GGUF has no unsigned {arch}.embedding_length");
+    };
+    let width = *width as usize;
+    anyhow::ensure!(
+        width > 0 && depth.is_multiple_of(width),
+        "invalid grouped RMS width {width} for {depth} channels"
+    );
+    let epsilon = match meta.get(format!("{arch}.attention.layer_norm_rms_epsilon").as_str()) {
+        Some(Float32(epsilon)) => *epsilon,
+        Some(Float64(epsilon)) => *epsilon as f32,
+        _ => anyhow::bail!("GGUF has no {arch}.attention.layer_norm_rms_epsilon"),
+    };
+    let storage = &index
+        .index
+        .tensors
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("GGUF has no RMS scale {name}"))?
+        .storage;
+    anyhow::ensure!(
+        storage.dtype == onnx_runtime_ir::DataType::Float32 && storage.shape == [depth],
+        "GGUF RMS scale {name} must have {depth} FP32 entries"
+    );
+    let file = &mut files[index.tensor_sources[name]];
+    let mut bytes = vec![0; storage.bytes];
+    file.seek(SeekFrom::Start(storage.offset as u64))?;
+    file.read_exact(&mut bytes)?;
+    let scale = bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    Ok((width, epsilon, scale))
+}
+
+fn gguf_grouped_norm(
+    graph: &mut onnx_runtime_ir::Graph,
+    input: onnx_runtime_ir::ValueId,
+    width: usize,
+    epsilon: f32,
+    scale: &[f32],
+) -> anyhow::Result<onnx_runtime_ir::ValueId> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let depth = scale.len();
+    let groups = depth / width;
+    let mut initializer = |dtype, shape: Vec<usize>, bytes| {
+        let value = graph.create_value(dtype, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
+        );
+        value
+    };
+    let scale = initializer(
+        DataType::Float32,
+        vec![depth],
+        scale.iter().flat_map(|n| n.to_le_bytes()).collect(),
+    );
+    let mut shape = |dims: &[i64]| {
+        initializer(
+            DataType::Int64,
+            vec![dims.len()],
+            dims.iter().flat_map(|n| n.to_le_bytes()).collect(),
+        )
+    };
+    let input_shape = shape(&[0, 0, groups as i64, width as i64]);
+    let scale_shape = shape(&[groups as i64, width as i64]);
+    let flat = shape(&[0, 0, depth as i64]);
+    let grouped = graph.create_value(DataType::Float32, static_shape([1, 1, groups, width]));
+    let grouped_scale = graph.create_value(DataType::Float32, static_shape([groups, width]));
+    let normalized = graph.create_value(DataType::Float32, static_shape([1, 1, groups, width]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    graph.insert_node(Node::new(
+        NodeId(20),
+        "Reshape",
+        vec![Some(input), Some(input_shape)],
+        vec![grouped],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(21),
+        "Reshape",
+        vec![Some(scale), Some(scale_shape)],
+        vec![grouped_scale],
+    ));
+    let mut rms = Node::new(
+        NodeId(22),
+        "RMSNormalization",
+        vec![Some(grouped), Some(grouped_scale)],
+        vec![normalized],
+    );
+    rms.attributes.insert("axis".into(), Attribute::Int(-1));
+    rms.attributes
+        .insert("epsilon".into(), Attribute::Float(epsilon));
+    graph.insert_node(rms);
+    graph.insert_node(Node::new(
+        NodeId(23),
+        "Reshape",
+        vec![Some(normalized), Some(flat)],
+        vec![output],
+    ));
+    Ok(output)
+}
+
+fn q8_reference(bytes: &[u8], input: &[f32]) -> Vec<f32> {
+    bytes
+        .chunks_exact(input.len() / 32 * 34)
+        .map(|row| {
+            row.chunks_exact(34)
+                .zip(input.chunks_exact(32))
+                .map(|(block, input)| {
+                    let scale =
+                        half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                    scale
+                        * block[2..]
+                            .iter()
+                            .zip(input)
+                            .map(|(&q, x)| (q as i8 as f32) * x)
+                            .sum::<f32>()
+                })
+                .sum()
+        })
+        .collect()
+}
+
+fn max_abs_difference(actual: &[u8], expected: &[f32]) -> f32 {
+    assert_eq!(actual.len(), expected.len() * 4);
+    actual
+        .chunks_exact(4)
+        .zip(expected)
+        .map(|(actual, &expected)| {
+            let actual = f32::from_ne_bytes(actual.try_into().unwrap());
+            assert!(actual.is_finite() && expected.is_finite());
+            (actual - expected).abs()
+        })
+        .fold(0., f32::max)
+}
+
+fn add_gguf_mixer(
+    graph: &mut onnx_runtime_ir::Graph,
+    normalized: onnx_runtime_ir::ValueId,
+    projected: onnx_runtime_ir::ValueId,
+    up_name: &str,
+    up_bytes: usize,
+    streams: usize,
+    width: usize,
+    lowrank: usize,
+) {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let depth = width * streams;
+    let weights = graph.create_named_value(up_name, DataType::Uint8, static_shape([up_bytes]));
+    graph.add_input(weights);
+    let mut id = 40;
+    let mut emit = |op: &str,
+                    inputs: &[onnx_runtime_ir::ValueId],
+                    dims: &[usize],
+                    attributes: &[(&str, Attribute)]| {
+        let output = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
+        let mut node = Node::new(
+            NodeId(id),
+            op,
+            inputs.iter().copied().map(Some).collect(),
+            vec![output],
+        );
+        id += 1;
+        node.attributes
+            .extend(attributes.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        graph.insert_node(node);
+        output
+    };
+    let decoded = emit(
+        "DequantizePacked",
+        &[weights],
+        &[depth, lowrank],
+        &[
+            ("format", Attribute::String(b"gguf:q8_0".to_vec())),
+            ("shape", Attribute::Ints(vec![depth as i64, lowrank as i64])),
+        ],
+    );
+    let transposed = emit("Transpose", &[decoded], &[lowrank, depth], &[]);
+
+    let mut initializer = |dtype, shape: Vec<usize>, data| {
+        let value = graph.create_value(dtype, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, data))),
+        );
+        value
+    };
+    let divisor = initializer(
+        DataType::Float32,
+        vec![],
+        (streams as f32).to_le_bytes().to_vec(),
+    );
+    let two = initializer(DataType::Float32, vec![], 2_f32.to_le_bytes().to_vec());
+    let mut vector = |ints: &[i64]| {
+        initializer(
+            DataType::Int64,
+            vec![ints.len()],
+            ints.iter().flat_map(|i| i.to_le_bytes()).collect(),
+        )
+    };
+    let zero = vector(&[0]);
+    let middle = vector(&[lowrank as i64]);
+    let end = vector(&[(lowrank + streams) as i64]);
+    let last = vector(&[-1]);
+    let reduce_axis = vector(&[-2]);
+    let grouped_shape = vector(&[0, 0, streams as i64, width as i64]);
+
+    let mut emit = |op: &str,
+                    inputs: &[onnx_runtime_ir::ValueId],
+                    dims: &[usize],
+                    attributes: &[(&str, Attribute)]| {
+        let output = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
+        let mut node = Node::new(
+            NodeId(id),
+            op,
+            inputs.iter().copied().map(Some).collect(),
+            vec![output],
+        );
+        id += 1;
+        node.attributes
+            .extend(attributes.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        graph.insert_node(node);
+        output
+    };
+    let narrow = [1, 1, lowrank];
+    let full = [1, 1, depth];
+    let inject = [1, 1, streams];
+    let down = emit("Slice", &[projected, zero, middle, last], &narrow, &[]);
+    let down = emit("Div", &[down, divisor], &narrow, &[]);
+    let down = emit("Swish", &[down], &narrow, &[]);
+    let up = emit("MatMul", &[down, transposed], &full, &[]);
+    let gate = emit("Sigmoid", &[up], &full, &[]);
+    let product = emit("Mul", &[gate, normalized], &full, &[]);
+    let shaped = emit(
+        "Reshape",
+        &[product, grouped_shape],
+        &[1, 1, streams, width],
+        &[],
+    );
+    let mixed = emit(
+        "ReduceMean",
+        &[shaped, reduce_axis],
+        &[1, 1, width],
+        &[("keepdims", Attribute::Int(0))],
+    );
+    let injection = emit("Slice", &[projected, middle, end, last], &inject, &[]);
+    let injection = emit("Div", &[injection, divisor], &inject, &[]);
+    let injection = emit("Sigmoid", &[injection], &inject, &[]);
+    let injection = emit("Mul", &[injection, two], &inject, &[]);
+    graph.add_output(mixed);
+    graph.add_output(injection);
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_bf16_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let (depth, columns) = (2048, 12);
+    let weights: Vec<_> = (0..columns * depth)
+        .map(|i| half::bf16::from_f32(((i * 11 % 37) as f32 - 18.) / 16.))
+        .collect();
+    let weight_bytes: Vec<_> = weights
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    let mut weight_buffer = device.allocate(weight_bytes.len(), true)?;
+    weight_buffer.host_bytes()?.copy_from_slice(&weight_bytes);
+
+    for rows in [1, 3, 17] {
+        let mut graph = ir();
+        let x = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+        let w = graph.create_value(DataType::BFloat16, static_shape([columns, depth]));
+        let cast = graph.create_value(DataType::Float32, static_shape([columns, depth]));
+        let rhs = graph.create_value(DataType::Float32, static_shape([depth, columns]));
+        let projection = graph.create_value(DataType::Float32, static_shape([1, rows, columns]));
+        let y = graph.create_value(DataType::Float32, static_shape([1, rows, columns]));
+        graph.add_input(x);
+        graph.add_input(w);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(w)], vec![cast]);
+        node.attributes.insert("to".into(), Attribute::Int(1));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Transpose",
+            vec![Some(cast)],
+            vec![rhs],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "MatMul",
+            vec![Some(x), Some(rhs)],
+            vec![projection],
+        ));
+        graph.insert_node(Node::new(NodeId(3), "Neg", vec![Some(projection)], vec![y]));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+
+        let input: Vec<_> = (0..rows * depth)
+            .map(|i| ((i * 13 % 23) as f32 - 11.) / 64.)
+            .collect();
+        let x_buffer = shared(&device, &input)?;
+        let mut output = device.allocate(rows * columns * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                x_buffer.span(0..input.len() * 4)?,
+                weight_buffer.span(0..weight_bytes.len())?,
+            ],
+            outputs: &[output.span(0..rows * columns * 4)?],
+        }])?;
+        let expected: Vec<_> = input
+            .chunks_exact(depth)
+            .flat_map(|x| {
+                weights
+                    .chunks_exact(depth)
+                    .map(move |row| -x.iter().zip(row).map(|(a, b)| a * b.to_f32()).sum::<f32>())
+            })
+            .collect();
+        assert!(
+            max_abs_difference(output.host_bytes()?, &expected) < 1e-5,
+            "BF16 projection differs for {rows} input rows"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_expand_and_bidirectional_broadcast() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let a = graph.create_value(DataType::Float32, static_shape([1, 2, 1]));
+    let b = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    let target = graph.create_value(DataType::Int64, static_shape([3]));
+    graph.set_initializer(
+        target,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![3],
+            [1_i64, 2, 4]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        ))),
+    );
+    let expanded = graph.create_value(DataType::Float32, static_shape([1, 2, 4]));
+    let difference = graph.create_value(DataType::Float32, static_shape([1, 2, 4]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 2, 4]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(b), Some(target)],
+        vec![expanded],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Sub",
+        vec![Some(a), Some(b)],
+        vec![difference],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Mul",
+        vec![Some(difference), Some(expanded)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![6., 12.], vec![1., 2., 4., 8.], vec![0.; 8]];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    assert_eq!(values[2], [5., 8., 8., -16., 11., 20., 32., 32.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_index_arithmetic() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let input = graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let scalar = graph.create_value(DataType::Int64, static_shape([]));
+    let quotient = graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let difference = graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 4]));
+    let output = graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let joined = graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let reversed = graph.create_value(DataType::Int64, static_shape([1, 2]));
+    let contiguous = graph.create_value(DataType::Int64, static_shape([1, 2]));
+    let mut scalar_vector = |value: i64| {
+        let id = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                value.to_le_bytes().to_vec(),
+            ))),
+        );
+        id
+    };
+    let axis = scalar_vector(-1);
+    let start = scalar_vector(3);
+    let end = scalar_vector(i64::MIN);
+    let step = scalar_vector(-2);
+    let zero = scalar_vector(0);
+    let two = scalar_vector(2);
+    graph.add_input(input);
+    graph.add_input(scalar);
+    graph.add_output(joined);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Div",
+        vec![Some(input), Some(scalar)],
+        vec![quotient],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Sub",
+        vec![Some(quotient), Some(scalar)],
+        vec![difference],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Greater",
+        vec![Some(quotient), Some(scalar)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Where",
+        vec![Some(mask), Some(difference), Some(input)],
+        vec![output],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(4),
+        "Slice",
+        vec![Some(output), Some(start), Some(end), Some(axis), Some(step)],
+        vec![reversed],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(5),
+        "Slice",
+        vec![Some(output), Some(zero), Some(two), Some(axis)],
+        vec![contiguous],
+    ));
+    let mut concat = Node::new(
+        NodeId(6),
+        "Concat",
+        vec![Some(reversed), Some(contiguous)],
+        vec![joined],
+    );
+    concat.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(concat);
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+
+    let values = [-(1_i64 << 50) - 7, -1, 0, (1_i64 << 54) + 31];
+    let divisor = 7_i64;
+    let mut x = device.allocate(32, true)?;
+    let mut d = device.allocate(8, true)?;
+    let mut y = device.allocate(32, true)?;
+    for (bytes, value) in x.host_bytes()?.chunks_exact_mut(8).zip(values) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    d.host_bytes()?.copy_from_slice(&divisor.to_le_bytes());
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[x.span(0..32)?, d.span(0..8)?],
+        outputs: &[y.span(0..32)?],
+    }])?;
+    for (actual, index) in y.host_bytes()?.chunks_exact(8).zip([3, 1, 0, 1]) {
+        let value = values[index];
+        assert_eq!(
+            i64::from_le_bytes(actual.try_into().unwrap()),
+            if value / divisor > divisor {
+                value / divisor - divisor
+            } else {
+                value
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_checked_gather_elements() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    let data = graph.create_value(DataType::Float32, static_shape([1, 3, 2]));
+    let indices = graph.create_value(DataType::Int64, static_shape([1, 2, 2]));
+    let updates = graph.create_value(DataType::Float32, static_shape([1, 2, 2]));
+    let next_state = graph.create_value(DataType::Float32, static_shape([1, 3, 2]));
+    let gathered = graph.create_value(DataType::Float32, static_shape([1, 2, 2]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 2, 2]));
+    graph.add_input(data);
+    graph.add_input(indices);
+    graph.add_input(updates);
+    graph.add_output(output);
+    let mut scatter = Node::new(
+        NodeId(3),
+        "ScatterElements",
+        vec![Some(data), Some(indices), Some(updates)],
+        vec![next_state],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(scatter);
+    let mut gather = Node::new(
+        NodeId(0),
+        "GatherElements",
+        vec![Some(next_state), Some(indices)],
+        vec![gathered],
+    );
+    gather.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(gather);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Neg",
+        vec![Some(gathered)],
+        vec![output],
+    ));
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+    let x = [1_f32, 2., 3., 4., 5., 6.];
+    let update_values = [10_f32, 20., 30., 40.];
+    let run = |positions: &[i64; 4], result: *mut f32| {
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(x.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 3, 2],
+                    &[6, 2, 1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(positions.as_ptr().cast()),
+                    DataType::Int64,
+                    &[1, 2, 2],
+                    &[4, 2, 1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(update_values.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 2, 2],
+                    &[4, 2, 1],
+                    DeviceId::cpu(),
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(result.cast()),
+                DataType::Float32,
+                &[1, 2, 2],
+                &[4, 2, 1],
+                DeviceId::cpu(),
+            )],
+        )
+    };
+    let mut result = [0.; 4];
+    for invalid in [i64::MAX, 3, -4] {
+        let error = run(&[2, -2, 0, invalid], result.as_mut_ptr()).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the selected axis"),
+            "{error}"
+        );
+        assert_eq!(
+            result, [0.; 4],
+            "invalid indices must not publish model outputs"
+        );
+    }
+    run(&[2, -2, 0, -3], result.as_mut_ptr())?;
+    assert_eq!(result, [-10., -20., -30., -40.]);
+    // SAFETY: the same configured backend implements the shared Metal allocator.
+    let shared = unsafe { crate::shared_tensor::SharedBackend::load(std::path::Path::new(&path)) }?;
+    let allocation = shared.allocate(vec![1, 2, 2])?;
+    let address = allocation.as_ptr();
+    let _scratch = crate::shared_tensor::SharedScratch::new(allocation);
+    run(&[2, -2, 0, -3], address)?;
+    // SAFETY: the synchronous execution initialized all four elements.
+    assert_eq!(unsafe { std::slice::from_raw_parts(address, 4) }, result);
+    assert!(run(&[2, -2, 0, 3], address).is_err());
+    run(&[2, -2, 0, -3], address)?;
+    // SAFETY: the successful retry initialized the complete scratch buffer again.
+    assert_eq!(unsafe { std::slice::from_raw_parts(address, 4) }, result);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_rank_five_singletons() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let x = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 3, 4]));
+    let y = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 1, 4]));
+    let scale = graph.create_value(DataType::Float32, static_shape([4]));
+    let normalized = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 3, 4]));
+    let product = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 3, 4]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 3, 1, 2, 4]));
+    graph.add_input(x);
+    graph.add_input(y);
+    graph.add_input(scale);
+    graph.opset_imports.insert(String::new(), 23);
+    let mut rms = Node::new(
+        NodeId(2),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![normalized],
+    );
+    rms.attributes.insert("axis".into(), Attribute::Int(-2));
+    rms.attributes
+        .insert("epsilon".into(), Attribute::Float(0.25));
+    graph.insert_node(rms);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(normalized), Some(y)],
+        vec![product],
+    ));
+    let mut transpose = Node::new(NodeId(1), "Transpose", vec![Some(product)], vec![output]);
+    transpose
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 3, 2, 1, 4]));
+    graph.insert_node(transpose);
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        (1..=24).map(|v| v as f32).collect(),
+        vec![1., 2., 3., 4., 5., 6., 7., 8.],
+        vec![1., 2., 1., 2.],
+        vec![0.; 24],
+    ];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3])?;
+    for row in 0..3 {
+        for batch in 0..2 {
+            for channel in 0..4 {
+                let block = &values[0][batch * 12..(batch + 1) * 12];
+                let rms = (block.iter().map(|x| x * x).sum::<f32>() / 12. + 0.25).sqrt();
+                let expected = block[row * 4 + channel] / rms
+                    * values[2][channel]
+                    * values[1][batch * 4 + channel];
+                let actual = values[3][(row * 2 + batch) * 4 + channel];
+                assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_casts_internal_bool_mask() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+    let device = metal_device()?;
+    let mut graph = ir();
+    let x = graph.create_value(DataType::Int64, static_shape([5]));
+    let zero = graph.create_value(DataType::Int64, static_shape([]));
+    let positive = graph.create_value(DataType::Bool, static_shape([5]));
+    let nonnegative = graph.create_value(DataType::Bool, static_shape([5]));
+    let mask = graph.create_value(DataType::Bool, static_shape([5]));
+    let counts = graph.create_value(DataType::Int64, static_shape([5]));
+    let float_mask = graph.create_value(DataType::Float32, static_shape([5]));
+    graph.add_input(x);
+    graph.add_input(zero);
+    graph.add_output(counts);
+    graph.add_output(float_mask);
+    let index = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        index,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            (-1_i64).to_le_bytes().to_vec(),
+        ))),
+    );
+    let last_count = graph.create_value(DataType::Int64, static_shape([]));
+    graph.insert_node(Node::new(
+        NodeId(5),
+        "GatherND",
+        vec![Some(counts), Some(index)],
+        vec![last_count],
+    ));
+    graph.add_output(last_count);
+    for (id, op, out) in [(0, "Greater", positive), (1, "GreaterOrEqual", nonnegative)] {
+        graph.insert_node(Node::new(
+            NodeId(id),
+            op,
+            vec![Some(x), Some(zero)],
+            vec![out],
+        ));
+    }
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "And",
+        vec![Some(positive), Some(nonnegative)],
+        vec![mask],
+    ));
+    for (id, (out, dtype)) in [(counts, DataType::Int64), (float_mask, DataType::Float32)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut cast = Node::new(NodeId(id as u32 + 3), "Cast", vec![Some(mask)], vec![out]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        graph.insert_node(cast);
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut words = device.allocate(40, true)?;
+    for (bytes, value) in words
+        .host_bytes()?
+        .chunks_exact_mut(8)
+        .zip([-5_i64, 9, 0, -1, 1 << 48])
+    {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    let mut threshold = device.allocate(8, true)?;
+    threshold
+        .host_bytes()?
+        .copy_from_slice(&0_i64.to_le_bytes());
+    let mut counts = device.allocate(40, true)?;
+    let mut floats = device.allocate(20, true)?;
+    let mut last = device.allocate(8, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[words.span(0..40)?, threshold.span(0..8)?],
+        outputs: &[counts.span(0..40)?, floats.span(0..20)?, last.span(0..8)?],
+    }])?;
+    assert_eq!(
+        i64::from_le_bytes(last.host_bytes()?.try_into().unwrap()),
+        1
+    );
+    for (slot, want) in [0_i64, 1, 0, 0, 1].into_iter().enumerate() {
+        let actual = i64::from_le_bytes(
+            counts.host_bytes()?[slot * 8..slot * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let float = f32::from_le_bytes(
+            floats.host_bytes()?[slot * 4..slot * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(actual, want);
+        assert_eq!(float, want as f32);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_constant_pad() -> anyhow::Result<()> {
+    check_whole_graph_constant_pad(2)?;
+    check_whole_graph_constant_pad(0)
+}
+
+fn check_whole_graph_constant_pad(width: usize) -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+    let device = metal_device()?;
+    let mut graph = ir();
+    let input = graph.create_value(DataType::Float32, static_shape([2, width]));
+    let padded = graph.create_value(DataType::Float32, static_shape([2, width + 3]));
+    let output = graph.create_value(DataType::Float32, static_shape([2, width + 3]));
+    let pads = graph.create_value(DataType::Int64, static_shape([4]));
+    let fill = graph.create_value(DataType::Float32, static_shape([]));
+    graph.set_initializer(
+        pads,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![4],
+            [0_i64, 1, 0, 2]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        ))),
+    );
+    graph.set_initializer(
+        fill,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            f32::NEG_INFINITY.to_le_bytes().to_vec(),
+        ))),
+    );
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(input), Some(pads), Some(fill)],
+        vec![padded],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Neg",
+        vec![Some(padded)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![1., 2., 3., 4.], vec![0.; 2 * (width + 3)]];
+    let inputs = if width == 0 { &[][..] } else { &[0][..] };
+    host_run(&executable, &mut values, inputs, &[1])?;
+    let inf = f32::INFINITY;
+    if width == 0 {
+        assert_eq!(values[1], [inf; 6]);
+    } else {
+        assert_eq!(
+            values[1],
+            [inf, -1., -2., inf, inf, inf, -3., -4., inf, inf]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_relu_topk() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let scores = graph.create_value(DataType::Float32, static_shape([1, 8]));
+    let activated = graph.create_value(DataType::Float32, static_shape([1, 8]));
+    let k = graph.create_value(DataType::Int64, static_shape([1]));
+    let selected = graph.create_value(DataType::Float32, static_shape([1, 5]));
+    let indices = graph.create_value(DataType::Int64, static_shape([1, 5]));
+    graph.set_initializer(
+        k,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            5_i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    graph.add_input(scores);
+    graph.add_output(selected);
+    graph.add_output(indices);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(scores)],
+        vec![activated],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "TopK",
+        vec![Some(activated), Some(k)],
+        vec![selected, indices],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let x = shared(&device, &[-2., 3., 3., -4., 6., 0., 2., -8.])?;
+    let mut selected = device.allocate(20, true)?;
+    let mut indices = device.allocate(40, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[x.span(0..32)?],
+        outputs: &[selected.span(0..20)?, indices.span(0..40)?],
+    }])?;
+    assert_eq!(
+        max_abs_difference(selected.host_bytes()?, &[6., 3., 3., 2., 0.]),
+        0.
+    );
+    for (actual, expected) in indices.host_bytes()?.chunks_exact(8).zip([4, 1, 2, 6, 0]) {
+        assert_eq!(i64::from_le_bytes(actual.try_into().unwrap()), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    for (channels, count, pad) in [(256, 9, 0), (1030, 65, 0), (1030, 65, 37)] {
+        let mut samples = vec![0_f32; channels];
+        if channels > 256 {
+            for (index, score) in samples.iter_mut().enumerate() {
+                *score = ((index * 73 % 101) as f32 - 50.0) / 32.0;
+            }
+        }
+        samples[1] = -0.0;
+        samples[31] = f32::INFINITY;
+        samples[41] = f32::NEG_INFINITY;
+        samples[129] = f32::from_bits(0x7fc00003);
+        samples[130] = f32::from_bits(0xffc00003);
+        samples[131] = f32::INFINITY;
+        samples[159] = f32::from_bits(0x7fc00003);
+        samples[channels - 1] = f32::from_bits(u32::MAX);
+        if pad != 0 {
+            samples.fill(f32::NEG_INFINITY);
+            samples[5] = f32::from_bits(0xffc00003);
+            samples[7] = 1.0;
+            samples[31] = 1.0;
+        }
+        let input_buffer = shared(&device, &samples)?;
+        samples.resize(channels + pad, f32::NEG_INFINITY);
+
+        for largest in [false, true] {
+            let mut graph = ir();
+            let scores = graph.create_value(DataType::Float32, static_shape([1, channels]));
+            let k = graph.create_value(DataType::Int64, static_shape([1]));
+            let selected = graph.create_value(DataType::Float32, static_shape([1, count]));
+            let indices = graph.create_value(DataType::Int64, static_shape([1, count]));
+            graph.set_initializer(
+                k,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (count as i64).to_le_bytes().to_vec(),
+                ))),
+            );
+            graph.add_input(scores);
+            let scores = if pad == 0 {
+                scores
+            } else {
+                let pads = graph.create_value(DataType::Int64, static_shape([4]));
+                let fill = graph.create_value(DataType::Float32, static_shape([]));
+                let padded =
+                    graph.create_value(DataType::Float32, static_shape([1, channels + pad]));
+                graph.set_initializer(
+                    pads,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int64,
+                        vec![4],
+                        [0i64, 0, 0, pad as i64]
+                            .into_iter()
+                            .flat_map(i64::to_le_bytes)
+                            .collect(),
+                    ))),
+                );
+                graph.set_initializer(
+                    fill,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![],
+                        f32::NEG_INFINITY.to_le_bytes().to_vec(),
+                    ))),
+                );
+                graph.insert_node(Node::new(
+                    NodeId(1),
+                    "Pad",
+                    vec![Some(scores), Some(pads), Some(fill)],
+                    vec![padded],
+                ));
+                padded
+            };
+            graph.add_output(selected);
+            graph.add_output(indices);
+            let mut topk = Node::new(
+                NodeId(0),
+                "TopK",
+                vec![Some(scores), Some(k)],
+                vec![selected, indices],
+            );
+            topk.attributes
+                .insert("largest".into(), Attribute::Int(i64::from(largest)));
+            graph.insert_node(topk);
+
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let mut selected = device.allocate(count * 4, true)?;
+            let mut indices = device.allocate(count * 8, true)?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[input_buffer.span(0..channels * 4)?],
+                outputs: &[selected.span(0..count * 4)?, indices.span(0..count * 8)?],
+            }])?;
+            let mut expected: Vec<_> = (0..samples.len()).collect();
+            expected.sort_by(|&a, &b| {
+                let order = samples[a].total_cmp(&samples[b]);
+                (if largest { order.reverse() } else { order }).then(a.cmp(&b))
+            });
+            for ((value, index), expected) in selected
+                .host_bytes()?
+                .chunks_exact(4)
+                .zip(indices.host_bytes()?.chunks_exact(8))
+                .zip(expected)
+            {
+                assert_eq!(
+                    i64::from_le_bytes(index.try_into().unwrap()),
+                    expected as i64
+                );
+                assert_eq!(
+                    u32::from_le_bytes(value.try_into().unwrap()),
+                    samples[expected].to_bits()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_extrema() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+    let device = metal_device()?;
+    let mut graph = ir();
+    let input = graph.create_value(DataType::Int64, static_shape([2, 3]));
+    let axis = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        axis,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            (-1_i64).to_le_bytes().to_vec(),
+        ))),
+    );
+    let maximum = graph.create_value(DataType::Int64, static_shape([2]));
+    let minimum = graph.create_value(DataType::Int64, static_shape([2]));
+    graph.add_input(input);
+    for (id, op, out) in [(0, "ReduceMax", maximum), (1, "ReduceMin", minimum)] {
+        let mut node = Node::new(NodeId(id), op, vec![Some(input), Some(axis)], vec![out]);
+        node.attributes.insert("keepdims".into(), Attribute::Int(0));
+        graph.insert_node(node);
+        graph.add_output(out);
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let samples = [i64::MIN, 1_i64 << 45, (1_i64 << 45) + 7, -1, -5, i64::MAX];
+    let mut input = device.allocate(48, true)?;
+    let mut maximum = device.allocate(16, true)?;
+    let mut minimum = device.allocate(16, true)?;
+    for (bytes, value) in input.host_bytes()?.chunks_exact_mut(8).zip(samples) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[input.span(0..48)?],
+        outputs: &[maximum.span(0..16)?, minimum.span(0..16)?],
+    }])?;
+    for (output, expected) in [
+        (&mut maximum, [samples[2], samples[5]]),
+        (&mut minimum, [samples[0], samples[4]]),
+    ] {
+        for (bytes, value) in output.host_bytes()?.chunks_exact(8).zip(expected) {
+            assert_eq!(i64::from_le_bytes(bytes.try_into().unwrap()), value);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_prefix_sum() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+    let device = metal_device()?;
+    let mut graph = ir();
+    let input = graph.create_value(DataType::Int64, static_shape([2, 4]));
+    let axis = graph.create_value(DataType::Int64, static_shape([]));
+    graph.set_initializer(
+        axis,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![],
+            (-1_i64).to_le_bytes().to_vec(),
+        ))),
+    );
+    let sums = graph.create_value(DataType::Int64, static_shape([2, 4]));
+    let result = graph.create_value(DataType::Int64, static_shape([2, 4]));
+    graph.add_input(input);
+    graph.add_output(result);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "CumSum",
+        vec![Some(input), Some(axis)],
+        vec![sums],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Add",
+        vec![Some(input), Some(sums)],
+        vec![result],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let samples = [(1_i64 << 32) - 1, 1, -3, 8, -3, -4, 0, 2];
+    let mut input = device.allocate(64, true)?;
+    let mut output = device.allocate(64, true)?;
+    for (bytes, value) in input.host_bytes()?.chunks_exact_mut(8).zip(samples) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[input.span(0..64)?],
+        outputs: &[output.span(0..64)?],
+    }])?;
+    for (row, actual) in samples
+        .chunks_exact(4)
+        .zip(output.host_bytes()?.chunks_exact(32))
+    {
+        let mut sum = 0;
+        for (&value, actual) in row.iter().zip(actual.chunks_exact(8)) {
+            sum += value;
+            assert_eq!(i64::from_le_bytes(actual.try_into().unwrap()), sum + value);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_scatter_add_and_gather() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    let mut value = || graph.create_value(DataType::Int64, static_shape([1, 4]));
+    let (data, positions, updates, state, result) = (value(), value(), value(), value(), value());
+    for id in [data, positions, updates] {
+        graph.add_input(id);
+    }
+    graph.add_output(state);
+    graph.add_output(result);
+    let mut scatter = Node::new(
+        NodeId(0),
+        "ScatterElements",
+        vec![Some(data), Some(positions), Some(updates)],
+        vec![state],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(-1));
+    scatter
+        .attributes
+        .insert("reduction".into(), Attribute::String(b"add".to_vec()));
+    graph.insert_node(scatter);
+    let mut gather = Node::new(
+        NodeId(1),
+        "GatherElements",
+        vec![Some(state), Some(positions)],
+        vec![result],
+    );
+    gather.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(gather);
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    let data = [121_i64, (1 << 32) - 1, 2, -5];
+    let updates = [1_i64, -7, 9, 3];
+    let run = |positions: [i64; 4], state: &mut [i64; 4], result: &mut [i64; 4]| {
+        let input = |data: &[i64; 4]| {
+            TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Int64,
+                &[1, 4],
+                &[4, 1],
+                DeviceId::cpu(),
+            )
+        };
+        let output = |data: &mut [i64; 4]| {
+            TensorMut::new(
+                DevicePtrMut(data.as_mut_ptr().cast()),
+                DataType::Int64,
+                &[1, 4],
+                &[4, 1],
+                DeviceId::cpu(),
+            )
+        };
+        kernel.execute(
+            &[input(&data), input(&positions), input(&updates)],
+            &mut [output(state), output(result)],
+        )
+    };
+    let mut state = [0; 4];
+    let mut result = [0; 4];
+    assert!(run([1, -1, i64::MAX, 2], &mut state, &mut result).is_err());
+    assert_eq!(state, [0; 4]);
+    assert_eq!(result, [0; 4]);
+    run([1, -1, 1, 2], &mut state, &mut result)?;
+    assert_eq!(state, [121, (1 << 32) + 9, 5, -12]);
+    assert_eq!(result, [(1 << 32) + 9, -12, (1 << 32) + 9, 5]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_scatter_compact_status() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
+
+    let device = metal_device()?;
+    for index_channels in [1, 4] {
+        let mut builder = device.builder()?;
+        let data = Tensor::new([1, 2, 3, 4], Scalar::F32)?;
+        let indices = Tensor::new([1, 1, 1, 4 * index_channels as i32], Scalar::I32)?;
+        let updates = Tensor::new([1, 2, 1, 4], Scalar::F32)?;
+        let inputs = [
+            builder.input(data)?,
+            builder.input(indices)?,
+            builder.input(updates)?,
+        ];
+        let mut scatter = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        let shapes = [
+            vec![1, 2, 3, 4],
+            vec![1, 2, 1, index_channels],
+            vec![1, 2, 1, 4],
+        ];
+        let (output, status) = crate::scatter::emit_checked(
+            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, true,
+        )?;
+        let (shared_check_output, shared_check_status) = crate::scatter::emit_checked(
+            &mut builder, &scatter, 18, &inputs, &shapes, DataType::Float32, data, false,
+        )?;
+        assert!(shared_check_status.is_none());
+        let executable = builder.compile(&[
+            output,
+            status.expect("checked Scatter reports status"),
+            shared_check_output,
+        ])?;
+        let mut values = vec![
+            vec![0.0; 24],
+            vec![0.0; 4 * index_channels],
+            vec![7.0; 8],
+            vec![0.0; 24],
+            vec![0.0; 1],
+            vec![0.0; 24],
+        ];
+        for (index, pair) in values[1].chunks_exact_mut(2).enumerate() {
+            let bits = if index < index_channels { 1 } else { u32::MAX };
+            pair[0] = f32::from_bits(bits);
+            pair[1] = f32::from_bits(if index < index_channels { 0 } else { u32::MAX });
+        }
+        let high_word = values[1].len() - 1;
+        values[1][high_word] = f32::from_bits(1);
+        host_run(&executable, &mut values, &[0, 1, 2], &[3, 4, 5])?;
+        assert_eq!(values[4], [1.0]);
+        assert_eq!(values[3], values[5]);
+        values[1][high_word] = f32::from_bits(u32::MAX);
+        host_run(&executable, &mut values, &[0, 1, 2], &[3, 4, 5])?;
+        let mut expected = [0.0; 24];
+        expected[4..8].fill(7.0);
+        expected[20..24].fill(7.0);
+        assert_eq!(values[3], expected);
+        assert_eq!(values[5], expected);
+        assert_eq!(values[4], [0.0]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_float_equal_where() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let scores = graph.create_value(DataType::Float32, static_shape([4]));
+    let masked_value = graph.create_value(DataType::Float32, static_shape([]));
+    let fallback = graph.create_value(DataType::Float32, static_shape([]));
+    let mask = graph.create_value(DataType::Bool, static_shape([4]));
+    let output = graph.create_value(DataType::Float32, static_shape([4]));
+    for id in [scores, masked_value, fallback] {
+        graph.add_input(id);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Equal",
+        vec![Some(scores), Some(masked_value)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Where",
+        vec![Some(mask), Some(fallback), Some(scores)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![-0., f32::NAN, 1., 0.],
+        vec![0.],
+        vec![-8.],
+        vec![0.; 4],
+    ];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3])?;
+    assert_eq!(values[3][0], -8.);
+    assert!(values[3][1].is_nan());
+    assert_eq!(&values[3][2..], [1., -8.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_rank_lookup() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
+    use onnx_runtime_optimizer::rank_histogram::OP;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let counts = graph.create_value(DataType::Int64, static_shape([2, 5]));
+    let ranks = graph.create_value(DataType::Int64, static_shape([2, 5]));
+    let output = graph.create_value(DataType::Int64, static_shape([2, 5]));
+    graph.add_input(counts);
+    graph.add_input(ranks);
+    graph.add_output(output);
+    let mut node = Node::new(NodeId(0), OP, vec![Some(counts), Some(ranks)], vec![output]);
+    node.domain = RUNTIME_DOMAIN.into();
+    node.version = Some(1);
+    graph.insert_node(node);
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+
+    let counts = [-2_i64, -1, -1, 4, 1 << 35, 9, 3, 7, 3, 0];
+    let ranks = [i64::MIN, -1, 0, 5, i64::MAX, i64::MIN, 3, 6, 7, i64::MAX];
+    let mut count_buffer = device.allocate(80, true)?;
+    let mut rank_buffer = device.allocate(80, true)?;
+    let mut result = device.allocate(80, true)?;
+    for (buffer, values) in [(&mut count_buffer, counts), (&mut rank_buffer, ranks)] {
+        for (bytes, value) in buffer.host_bytes()?.chunks_exact_mut(8).zip(values) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[count_buffer.span(0..80)?, rank_buffer.span(0..80)?],
+        outputs: &[result.span(0..80)?],
+    }])?;
+    for (i, (rank, bytes)) in ranks
+        .into_iter()
+        .zip(result.host_bytes()?.chunks_exact(8))
+        .enumerate()
+    {
+        let row = i / 5;
+        let expected = counts[row * 5..(row + 1) * 5]
+            .iter()
+            .filter(|&&count| count <= rank)
+            .count();
+        assert_eq!(
+            i64::from_le_bytes(bytes.try_into().unwrap()),
+            expected as i64
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_boolean_attention() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let q = value(&mut graph, 0, [1, 1, 2, 4]);
+    let k = value(&mut graph, 1, [1, 1, 2, 4]);
+    let v = value(&mut graph, 2, [1, 1, 2, 4]);
+    let visibility = value(&mut graph, 3, [1, 1, 2, 2]);
+    let zero = graph.create_value(DataType::Float32, static_shape([]));
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 2, 2]));
+    let output = value(&mut graph, 5, [1, 1, 2, 4]);
+    for id in [q, k, v, visibility, zero] {
+        graph.add_input(id);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(visibility), Some(zero)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![1.; 8],
+        vec![0.; 8],
+        vec![2., 3., 5., 7., 11., 13., 17., 19.],
+        vec![0., 1., 0., 0.],
+        vec![0.],
+        vec![0.; 8],
+    ];
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5])?;
+    assert_eq!(values[5], [11., 13., 17., 19., 0., 0., 0., 0.]);
+    values[1][0] = f32::NAN;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5])?;
+    assert_eq!(values[5], [11., 13., 17., 19., 0., 0., 0., 0.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let q = value(&mut graph, 0, [1, 1, 1, 4]);
+    let k = value(&mut graph, 1, [1, 1, 1025, 4]);
+    let v = value(&mut graph, 2, [1, 1, 1025, 4]);
+    let visibility = value(&mut graph, 3, [1, 1, 1, 1025]);
+    let zero = graph.create_value(DataType::Float32, static_shape([]));
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, 1025]));
+    for id in [q, k, v, visibility, zero] {
+        graph.add_input(id);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0), "Greater", vec![Some(visibility), Some(zero)], vec![mask],
+    ));
+    for layer in 0..2 {
+        let output = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(layer + 1), "Attention",
+            vec![Some(q), Some(k), Some(v), Some(mask)], vec![output],
+        ));
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![1.; 4], vec![0.; 1025 * 4], vec![0.; 1025 * 4],
+        vec![0.; 1025], vec![0.], vec![0.; 4], vec![0.; 4],
+    ];
+    values[2][..4].fill(2.);
+    values[2][32..36].fill(6.);
+    values[1][1024 * 4] = f32::NAN;
+    values[3][0] = 1.;
+    values[3][8] = 1.;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+    assert_eq!(values[5], [4.; 4]);
+    assert_eq!(values[6], [4.; 4]);
+    values[3][8] = 0.;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+    assert_eq!(values[5], [2.; 4]);
+    assert_eq!(values[6], [2.; 4]);
+    values[3][0] = 0.;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+    assert_eq!(values[5], [0.; 4]);
+    assert_eq!(values[6], [0.; 4]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_clip_upper_bound_only() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    let mut graph = ir();
+    let data = graph.create_value(DataType::Float32, static_shape([4]));
+    let upper = graph.create_value(DataType::Float32, static_shape([]));
+    let output = graph.create_value(DataType::Float32, static_shape([4]));
+    graph.add_input(data);
+    graph.add_input(upper);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Clip",
+        vec![Some(data), None, Some(upper)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![f32::NEG_INFINITY, -1., f32::NAN, 8.],
+        vec![2.],
+        vec![0.; 4],
+    ];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    assert_eq!(&values[2][..2], [f32::NEG_INFINITY, -1.]);
+    assert!(values[2][2].is_nan());
+    assert_eq!(values[2][3], 2.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_packed_expert_routes() -> anyhow::Result<()> {
+    for tokens in [1, 2] {
+        check_whole_graph_packed_expert_routes(tokens, false)?;
+        check_whole_graph_packed_expert_routes(tokens, true)?;
+    }
+    Ok(())
+}
+
+fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let selections = 4 / tokens;
+    let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
+    let bank = graph.create_value(DataType::Uint8, static_shape([576]));
+    let routes = graph.create_value(DataType::Int64, static_shape([tokens, selections]));
+    let decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
+    let output = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+    for id in [x, bank, routes] {
+        graph.add_input(id);
+    }
+    graph.add_output(output);
+    let gate = if swiglu {
+        graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]))
+    } else {
+        output
+    };
+    let mut decode = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(bank)],
+        vec![decoded],
+    );
+    decode.attributes.insert(
+        "format".into(),
+        Attribute::String(
+            onnx_runtime_ir::dequantize_packed::Format::Q4K
+                .name()
+                .into(),
+        ),
+    );
+    decode
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 2, 256]));
+    graph.insert_node(decode.clone());
+    let mut project = Node::new(
+        NodeId(1),
+        "GroupedMatMul",
+        vec![Some(x), Some(decoded), Some(routes)],
+        vec![gate],
+    );
+    project
+        .attributes
+        .insert("transB".into(), Attribute::Int(1));
+    graph.insert_node(project.clone());
+    if swiglu {
+        let up_bank = graph.create_value(DataType::Uint8, static_shape([576]));
+        let up_decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
+        let up = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+        let activated = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+        graph.add_input(up_bank);
+        decode.id = NodeId(2);
+        decode.inputs = vec![Some(up_bank)];
+        decode.outputs = vec![Some(up_decoded)];
+        graph.insert_node(decode);
+        project.id = NodeId(3);
+        project.inputs = vec![Some(x), Some(up_decoded), Some(routes)];
+        project.outputs = vec![Some(up)];
+        graph.insert_node(project);
+        graph.insert_node(Node::new(
+            NodeId(4),
+            "Swish",
+            vec![Some(gate)],
+            vec![activated],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(5),
+            "Mul",
+            vec![Some(activated), Some(up)],
+            vec![output],
+        ));
+    }
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+    let mut packed = [0u8; 576];
+    for (block, first_code) in packed.chunks_exact_mut(144).zip([2, 3, 5, 7]) {
+        block[..2].copy_from_slice(&[0, 0x3c]); // FP16 delta = 1.
+        block[2..4].copy_from_slice(&[0, 0x3c]); // FP16 minimum = 1.
+        block[4] = 1; // First sub-block scale.
+        block[12] = 0x13; // Sub-block four has scale 3 and offset 1.
+        block[16] = first_code;
+        block[80] = first_code;
+    }
+    let mut up_weights = packed;
+    for block in up_weights.chunks_exact_mut(144) {
+        block[16] = 1;
+        block[80] = 1;
+    }
+    let mut activation = [0_f32; 512];
+    activation[0] = 1.0;
+    activation[128] = 1.0;
+    activation[256] = 2.0;
+    activation[384] = 2.0;
+    let activation_shape = [tokens, 256];
+    let route_shape = [tokens, selections];
+    let route_strides = [selections as i64, 1];
+    let run = |indices: &[i64; 4], result: &mut [f32; 8]| {
+        let cpu = DeviceId::cpu();
+        let mut inputs = vec![
+            TensorView::new(
+                DevicePtr(activation.as_ptr().cast()),
+                DataType::Float32,
+                &activation_shape,
+                &[256, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(packed.as_ptr().cast()),
+                DataType::Uint8,
+                &[576],
+                &[1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(indices.as_ptr().cast()),
+                DataType::Int64,
+                &route_shape,
+                &route_strides,
+                cpu,
+            ),
+        ];
+        if swiglu {
+            inputs.push(TensorView::new(
+                DevicePtr(up_weights.as_ptr().cast()),
+                DataType::Uint8,
+                &[576],
+                &[1],
+                cpu,
+            ));
+        }
+        kernel.execute(
+            &inputs,
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[tokens, selections, 2],
+                &[(selections * 2) as i64, 2, 1],
+                cpu,
+            )],
+        )
+    };
+    let mut result = [0_f32; 8];
+    for invalid in [2, -1, 1_i64 << 32] {
+        let error = run(&[1, 0, 0, invalid], &mut result).unwrap_err();
+        assert!(error.to_string().contains("packed expert bank"), "{error}");
+        assert_eq!(result, [0.; 8]);
+    }
+    run(&[1, 0, 0, 1], &mut result)?;
+    for (i, (actual, gate)) in result
+        .into_iter()
+        .zip([5_f32, 7., 2., 3., 2., 3., 5., 7.])
+        .enumerate()
+    {
+        let input = (1 + i / (2 * selections)) as f32;
+        let gate = (4. * gate - 1.) * input;
+        let expected = if swiglu {
+            gate / (1. + (-gate).exp()) * (3. * input)
+        } else {
+            gate
+        };
+        assert!(
+            (actual - expected).abs() < 2e-5,
+            "SwiGLU={swiglu}, lane {i}: {actual} != {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{
+        Attribute, DataType, DeviceId, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
+        static_shape,
+    };
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let bank = graph.create_value(DataType::Uint8, static_shape([288]));
+    let indices = graph.create_value(DataType::Int64, static_shape([2]));
+    graph.value_mut(indices).name = Some("row_indices".into());
+    let rows = graph.create_value(DataType::Float32, static_shape([2, 32]));
+    let repeated = graph.create_value(DataType::Float32, static_shape([4, 32]));
+    let output = graph.create_value(DataType::Float32, static_shape([4, 32]));
+    let repeats = graph.create_value(DataType::Int64, static_shape([2]));
+    graph.initializers.insert(
+        repeats,
+        onnx_runtime_ir::WeightRef::Inline(std::sync::Arc::new(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [2_i64, 1].into_iter().flat_map(i64::to_le_bytes).collect(),
+            ),
+        )),
+    );
+    graph.add_input(bank);
+    graph.add_input(indices);
+    graph.add_output(output);
+    let mut gather = Node::new(
+        NodeId(0),
+        "DequantizePackedGather",
+        vec![Some(bank), Some(indices)],
+        vec![rows],
+    );
+    gather.domain = RUNTIME_DOMAIN.into();
+    gather.version = Some(1);
+    gather.attributes.insert(
+        "format".into(),
+        Attribute::String(
+            onnx_runtime_ir::dequantize_packed::Format::Q4_0
+                .name()
+                .into(),
+        ),
+    );
+    gather
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![16, 32]));
+    graph.insert_node(gather);
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Tile",
+        vec![Some(rows), Some(repeats)],
+        vec![repeated],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Neg",
+        vec![Some(repeated)],
+        vec![output],
+    ));
+    let kernel = crate::drift::graph::prepare_concrete_with_chunk_limit(
+        backend.primitive_api.clone(),
+        &graph,
+        144,
+    )?;
+
+    let mut packed = [0u8; 288];
+    for (row, code) in packed
+        .chunks_exact_mut(18)
+        .zip([0x99; 15].into_iter().chain([0xBB]))
+    {
+        row[..2].copy_from_slice(&[0, 0x3c]); // FP16 scale = 1.
+        row[2..].fill(code);
+    }
+    let cpu = DeviceId::cpu();
+    let run = |routes: &[i64; 2], result: &mut [f32; 128]| {
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(packed.as_ptr().cast()),
+                    DataType::Uint8,
+                    &[288],
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(routes.as_ptr().cast()),
+                    DataType::Int64,
+                    &[2],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[4, 32],
+                &[32, 1],
+                cpu,
+            )],
+        )
+    };
+    let mut result = [0.; 128];
+    for invalid in [-17, 16, 1_i64 << 32] {
+        let error = run(&[0, invalid], &mut result).unwrap_err();
+        assert!(error.to_string().contains("packed row table"), "{error}");
+        assert_eq!(result, [0.; 128]);
+    }
+    run(&[-1, 0], &mut result)?;
+    assert_eq!(&result[..32], &[-3.; 32]);
+    assert_eq!(&result[32..64], &[-1.; 32]);
+    assert_eq!(&result[..64], &result[64..]);
+    run(&[0, -1], &mut result)?;
+    assert_eq!(&result[..32], &[-1.; 32]);
+    assert_eq!(&result[32..64], &[-3.; 32]);
+    assert_eq!(&result[..64], &result[64..]);
+    graph.remove_input(1);
+    graph.initializers.insert(
+        indices,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [-1_i64, 14]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
+    );
+    assert_eq!(
+        crate::drift::graph::static_packed_gather_window(&graph, bank, 144),
+        Some((144..288, 8))
+    );
+    let static_kernel = crate::drift::graph::prepare_concrete_with_chunk_limit(
+        backend.primitive_api.clone(),
+        &graph,
+        144,
+    )?;
+    result.fill(0.);
+    static_kernel.execute(
+        &[TensorView::new(
+            DevicePtr(packed.as_ptr().cast()),
+            DataType::Uint8,
+            &[288],
+            &[1],
+            cpu,
+        )],
+        &mut [TensorMut::new(
+            DevicePtrMut(result.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4, 32],
+            &[32, 1],
+            cpu,
+        )],
+    )?;
+    assert_eq!(&result[..32], &[-3.; 32]);
+    assert_eq!(&result[32..64], &[-1.; 32]);
+    assert_eq!(&result[..64], &result[64..]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    for (length, has_initial_state) in [(1, false), (1, true), (2, false), (2, true)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
+        let next = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
+        let weight = graph.create_value(DataType::Float32, static_shape([1, 1, 3]));
+        let with_prefix = length == 1 && has_initial_state;
+        let x_input = if with_prefix {
+            let wide = graph.create_value(DataType::Float32, static_shape([1, 1, 3]));
+            let sliced = graph.create_value(DataType::Float32, static_shape([1, 1, 1]));
+            let mut inputs = vec![Some(wide)];
+            for item in [0_i64, 1, -1] {
+                let id = graph.create_value(DataType::Int64, static_shape([1]));
+                graph.initializers.insert(id, WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64, vec![1], item.to_le_bytes().to_vec(),
+                ))));
+                inputs.push(Some(id));
+            }
+            graph.insert_node(Node::new(NodeId(2), "Slice", inputs, vec![sliced]));
+            let mut transpose = Node::new(NodeId(3), "Transpose", vec![Some(sliced)], vec![x]);
+            transpose.attributes.insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+            graph.insert_node(transpose);
+            wide
+        } else {
+            x
+        };
+        for id in [x_input, next, weight] {
+            graph.add_input(id);
+        }
+        let past = has_initial_state.then(|| {
+            let id = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+            graph.add_input(id);
+            id
+        });
+        let y = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
+        let state = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+        let y_next = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
+        let state_next = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+        for (index, (chunk, prior, output, present)) in
+            [(x, past, y, state), (next, Some(state), y_next, state_next)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut node = Node::new(
+                NodeId(index as u32),
+                "CausalConvWithState",
+                vec![Some(chunk), Some(weight), None, prior],
+                vec![output, present],
+            );
+            node.attributes.insert("dilation".into(), Attribute::Int(2));
+            graph.insert_node(node);
+        }
+        for id in [y, y_next, state_next] {
+            graph.add_output(id);
+        }
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut values = vec![
+            if with_prefix { vec![1., 1000., -1000.] } else { [1., 2.][..length].to_vec() },
+            [3., 4.][..length].to_vec(),
+            vec![1., 2., 3.],
+            vec![10., 20., 30., 40.],
+            vec![0.; length],
+            vec![0.; length],
+            vec![0.; 4],
+        ];
+        let inputs = if has_initial_state {
+            &[0, 1, 2, 3][..]
+        } else {
+            &[0, 1, 2][..]
+        };
+        host_run(&executable, &mut values, inputs, &[4, 5, 6])?;
+        let (first, second, history): (&[f32], &[f32], [f32; 4]) =
+            match (length, has_initial_state) {
+                (1, false) => (&[3.], &[9.], [0., 0., 1., 3.]),
+                (1, true) => (&[73.], &[109.], [30., 40., 1., 3.]),
+                (2, false) => (&[3., 6.], &[11., 16.], [1., 2., 3., 4.]),
+                (2, true) => (&[73., 106.], &[41., 56.], [1., 2., 3., 4.]),
+                _ => unreachable!(),
+            };
+        assert_eq!(values[4], first);
+        assert_eq!(values[5], second);
+        assert_eq!(values[6], history);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_softplus() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Node, NodeId};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let x = value(&mut graph, 0, [1, 1, 1, 5]);
+    let y = value(&mut graph, 1, [1, 1, 1, 5]);
+    let root = value(&mut graph, 2, [1, 1, 1, 5]);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(root);
+    graph.insert_node(Node::new(NodeId(0), "Softplus", vec![Some(x)], vec![y]));
+    graph.insert_node(Node::new(NodeId(1), "Sqrt", vec![Some(y)], vec![root]));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![-100., -20., 0., 20., 100.], vec![0.; 5], vec![0.; 5]];
+    host_run(&executable, &mut values, &[0], &[1, 2])?;
+    for (&x, &actual) in values[0].iter().zip(&values[1]) {
+        let expected = x.max(0.) + (-x.abs()).exp().ln_1p();
+        let tolerance = 1e-6 * expected.abs().max(1e-20);
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "Softplus({x}): {actual} vs {expected}"
+        );
+    }
+    for (&input, &actual) in values[1].iter().zip(&values[2]) {
+        assert!((actual - input.sqrt()).abs() <= 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    for (width, key_width) in [(3, 1), (4, 1), (4, 4)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 29);
+        let scalar = |graph: &mut onnx_runtime_ir::Graph| {
+            graph.create_value(DataType::Float32, static_shape([1, 1, 1]))
+        };
+        let vector = |graph: &mut onnx_runtime_ir::Graph| {
+            graph.create_value(DataType::Float32, static_shape([1, 1, width]))
+        };
+        let state = |graph: &mut onnx_runtime_ir::Graph| {
+            graph.create_value(DataType::Float32, static_shape([1, 1, key_width, width]))
+        };
+        let qk = graph.create_value(DataType::Float32, static_shape([1, 1, key_width]));
+        let v = vector(&mut graph);
+        let past = state(&mut graph);
+        let decay = scalar(&mut graph);
+        let beta = scalar(&mut graph);
+        for id in [qk, v, past, decay, beta] {
+            graph.add_input(id);
+        }
+        let y = vector(&mut graph);
+        let middle = state(&mut graph);
+        let next_y = vector(&mut graph);
+        let next_state = state(&mut graph);
+        for (index, (prior, output, present)) in [(past, y, middle), (middle, next_y, next_state)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut node = Node::new(
+                NodeId(index as u32),
+                "LinearAttention",
+                vec![
+                    Some(qk),
+                    Some(qk),
+                    Some(v),
+                    Some(prior),
+                    Some(decay),
+                    Some(beta),
+                ],
+                vec![output, present],
+            );
+            for head in ["q_num_heads", "kv_num_heads"] {
+                node.attributes.insert(head.into(), Attribute::Int(1));
+            }
+            node.attributes.insert("scale".into(), Attribute::Float(1.0));
+            node.attributes.insert(
+                "update_rule".into(),
+                Attribute::String(b"gated_delta".to_vec()),
+            );
+            graph.insert_node(node);
+        }
+        for id in [y, next_y, next_state] {
+            graph.add_output(id);
+        }
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut qk_values = vec![0.0; key_width];
+        qk_values[key_width - 1] = 1.0;
+        let mut values = vec![
+            qk_values,
+            vec![2., 4., 6., 8.][..width].to_vec(),
+            vec![4.; width * key_width],
+            vec![0.5_f32.ln()],
+            vec![0.5],
+            vec![0.; width],
+            vec![0.; width],
+            vec![0.; width * key_width],
+        ];
+        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+        for lane in 0..width {
+            let first = 1. + values[1][lane] * 0.5;
+            let second = first * 0.25 + values[1][lane] * 0.5;
+            assert!((values[5][lane] - first).abs() < 1e-6);
+            assert!((values[6][lane] - second).abs() < 1e-6);
+            assert!((values[7][(key_width - 1) * width + lane] - second).abs() < 1e-6);
+        }
+        assert!(values[7][..(key_width - 1) * width].iter().all(|value| *value == 1.0));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_xor_and_mod() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    let x = graph.create_value(DataType::Int64, static_shape([3]));
+    let salt = graph.create_value(DataType::Int64, static_shape([1]));
+    let divisor = graph.create_value(DataType::Int64, static_shape([1]));
+    let mixed = graph.create_value(DataType::Int64, static_shape([3]));
+    let output = graph.create_value(DataType::Int64, static_shape([3]));
+    for id in [x, salt, divisor] {
+        graph.add_input(id);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "BitwiseXor",
+        vec![Some(x), Some(salt)],
+        vec![mixed],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Mod",
+        vec![Some(mixed), Some(divisor)],
+        vec![output],
+    ));
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+    let ids = [i64::MIN + 5, -65, (1_i64 << 50) + 123];
+    let salt = [(1_i64 << 42) + 13];
+    let divisor = [31_i64];
+    let mut actual = [0_i64; 3];
+    let bind = |data: &[i64], shape: &'static [usize]| {
+        TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Int64,
+            shape,
+            &[1],
+            DeviceId::cpu(),
+        )
+    };
+    kernel.execute(
+        &[bind(&ids, &[3]), bind(&salt, &[1]), bind(&divisor, &[1])],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Int64,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        )],
+    )?;
+    assert_eq!(actual, ids.map(|id| (id ^ salt[0]).rem_euclid(divisor[0])));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_cast_rounds_once() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut values = vec![
+        i64::MIN,
+        i64::MAX,
+        i32::MIN as i64,
+        i32::MAX as i64,
+        -1,
+        0,
+        1,
+    ];
+    for shift in 1..40 {
+        let midpoint = (0x800000_i64 << shift) + (1 << (shift - 1));
+        for center in [midpoint, midpoint + (1 << shift)] {
+            for nearby in [center - 1, center, center + 1] {
+                values.extend([nearby, -nearby]);
+            }
+        }
+    }
+    let shape = [values.len()];
+    let mut graph = ir();
+    let x = graph.create_value(DataType::Int64, static_shape(shape));
+    let output = graph.create_value(DataType::Float32, static_shape(shape));
+    graph.add_input(x);
+    graph.add_output(output);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![output]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(cast);
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    let mut actual = vec![0_f32; values.len()];
+    kernel.execute(
+        &[TensorView::new(
+            DevicePtr(values.as_ptr().cast()),
+            DataType::Int64,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        )],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        )],
+    )?;
+    for (x, y) in values.into_iter().zip(actual) {
+        assert_eq!(y.to_bits(), (x as f32).to_bits(), "INT64 Cast for {x}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_rotary_trigonometry() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Node, NodeId};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let data = value(&mut graph, 0, [1, 1, 1, 5]);
+    graph.add_input(data);
+    for (index, op) in ["Sin", "Cos"].into_iter().enumerate() {
+        let output = value(&mut graph, index + 1, [1, 1, 1, 5]);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(index as u32),
+            op,
+            vec![Some(data)],
+            vec![output],
+        ));
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![0., 0.25, 1., -2., 8192.], vec![0.; 5], vec![0.; 5]];
+    host_run(&executable, &mut values, &[0], &[1, 2])?;
+    for (&x, (&sin, &cos)) in values[0].iter().zip(values[1].iter().zip(&values[2])) {
+        assert!((sin - x.sin()).abs() < 2e-6, "sin({x}) = {sin}");
+        assert!((cos - x.cos()).abs() < 2e-6, "cos({x}) = {cos}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_folds_shape_after_inference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Dim, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let reference = graph.create_value(DataType::Float32, static_shape([2, 3]));
+    let data = graph.create_value(DataType::Float32, static_shape([6]));
+    let requested = graph.create_value(DataType::Int64, static_shape([2]));
+    let actual = graph.create_value(DataType::Int64, static_shape([2]));
+    let rows = graph.intern_symbol("reshaped_rows");
+    let cols = graph.intern_symbol("reshaped_cols");
+    let reshaped = graph.create_value(
+        DataType::Float32,
+        vec![Dim::Symbolic(rows), Dim::Symbolic(cols)],
+    );
+    let output = graph.create_value(DataType::Float32, static_shape([2, 3]));
+    graph.add_input(reference);
+    graph.add_input(data);
+    graph.add_output(output);
+    for (index, (op, ids, out)) in [
+        ("Shape", vec![reference], requested),
+        ("Reshape", vec![data, requested], reshaped),
+        ("Shape", vec![reshaped], actual),
+        ("ConstantOfShape", vec![actual], output),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        graph.insert_node(Node::new(
+            NodeId(index as u32),
+            op,
+            ids.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![vec![1.; 6], vec![2.; 6], vec![-1.; 6]];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    assert_eq!(values[2], [0.; 6]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_half_cast_and_normalized_sign() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for (dtype, half) in [
+        (DataType::BFloat16, [0xc080_u16, 0xbe80, 0x3f80, 0x4080]),
+        (DataType::Float16, [0xc400_u16, 0xb400, 0x3c00, 0x4400]),
+    ] {
+        let mut graph = ir();
+        let input = graph.create_value(dtype, static_shape([4]));
+        let floor = graph.create_value(DataType::Float32, static_shape([1]));
+        let x = graph.create_value(DataType::Float32, static_shape([4]));
+        let mag = graph.create_value(DataType::Float32, static_shape([4]));
+        let clamped = graph.create_value(DataType::Float32, static_shape([4]));
+        let sign = graph.create_value(DataType::Float32, static_shape([4]));
+        let output = graph.create_value(DataType::Float32, static_shape([4]));
+        graph.add_input(input);
+        graph.add_input(floor);
+        graph.add_output(output);
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![x]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cast);
+        for (i, (op, inputs, out)) in [
+            ("Abs", vec![x], mag),
+            ("Max", vec![mag, floor], clamped),
+            ("Sign", vec![x], sign),
+            ("Mul", vec![clamped, sign], output),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph.insert_node(Node::new(
+                NodeId(i as u32 + 1),
+                op,
+                inputs.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+        let floor = [0.5_f32];
+        let mut actual = [0_f32; 4];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(half.as_ptr().cast()),
+                    dtype,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(floor.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )?;
+        assert_eq!(actual, [-4., -0.5, 1., 4.]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_layout_reuse_preserves_real_transposes() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let input = builder.input(Tensor::new([1, 2, 1, 3], Scalar::F32)?)?;
+    let moved_singleton = builder.transpose(&input, [0, 2, 1, 3])?;
+    let flat = builder.reshape(&moved_singleton, [1, 1, 1, 6])?;
+    let original = builder.reshape(&flat, input.shape())?;
+    let unchanged = builder.slice(&original, [0; 4], input.shape(), [1; 4])?;
+    let unchanged = builder.concat(&[unchanged], 3)?;
+    let transposed = builder.transpose(&original, [0, 3, 2, 1])?;
+    let executable = builder.compile(&[unchanged, transposed])?;
+    let mut data = vec![vec![1., 2., 3., 4., 5., 6.], vec![0.; 6], vec![0.; 6]];
+    host_run(&executable, &mut data, &[0], &[1, 2])?;
+    assert_eq!(data[1], data[0]);
+    assert_eq!(data[2], [1., 4., 2., 5., 3., 6.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    for (rows, depth) in [(1, 64), (3, 64), (3, 512), (17, 64)] {
+        let columns = 6;
+        let mut packed = vec![0_u8; columns * (depth / 32) * 34];
+        for (i, block) in packed.chunks_exact_mut(34).enumerate() {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.125).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() {
+                *q = ((i + 2 * j) % 17) as u8;
+            }
+        }
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_value(DataType::Float32, static_shape([rows, depth]));
+        let p = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
+        let w = graph.create_value(DataType::Float32, static_shape([columns, depth]));
+        let rhs = graph.create_value(DataType::Float32, static_shape([depth, columns]));
+        let y = graph.create_value(DataType::Float32, static_shape([rows, columns]));
+        for id in [x, p] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut decode = Node::new(NodeId(0), "DequantizePacked", vec![Some(p)], vec![w]);
+        decode.attributes.insert(
+            "format".into(),
+            Attribute::String(
+                onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                    .name()
+                    .into(),
+            ),
+        );
+        decode.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![columns as i64, depth as i64]),
+        );
+        graph.insert_node(decode);
+        graph.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(w)], vec![rhs]));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "MatMul",
+            vec![Some(x), Some(rhs)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let input: Vec<_> = (0..rows * depth)
+            .map(|i| ((i * 13 % 23) as f32 - 11.) / 64.)
+            .collect();
+        let activation = shared(&device, &input)?;
+        let mut weights = device.allocate(packed.len(), true)?;
+        weights.host_bytes()?.copy_from_slice(&packed);
+        let mut result = device.allocate(rows * columns * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                activation.span(0..input.len() * 4)?,
+                weights.span(0..packed.len())?,
+            ],
+            outputs: &[result.span(0..rows * columns * 4)?],
+        }])?;
+        let expected: Vec<_> = input
+            .chunks_exact(depth)
+            .flat_map(|row| q8_reference(&packed, row))
+            .collect();
+        assert!(
+            max_abs_difference(result.host_bytes()?, &expected) < 1e-5,
+            "rows={rows}, depth={depth}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
+    use crate::drift::builder::Unary;
+
+    let device = metal_device()?;
+    let elements = 16_384;
+    let bytes = elements * size_of::<f32>();
+    let mut builder = device.builder()?;
+    let input = builder.input(Tensor::new([1, 1, 1, elements as i32], Scalar::F32)?)?;
+    let negative = builder.unary(Unary::Neg, &input)?;
+    let executable = builder.compile(&[negative])?;
+    let first = shared(&device, &vec![7.; elements])?;
+    let second = shared(&device, &vec![-3.; elements])?;
+    let mut output = device.allocate(bytes, true)?;
+    for (input, expected) in [(&first, -7.), (&second, 3.), (&first, -7.)] {
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[input.span(0..bytes)?],
+            outputs: &[output.span(0..bytes)?],
+        }])?;
+        assert_eq!(
+            max_abs_difference(output.host_bytes()?, &vec![expected; elements]),
+            0.
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_whole_graph_groups_index_statuses() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let tensor = Tensor::new([1; 4], Scalar::F32)?;
+    let slots = (0..17).collect::<Vec<_>>();
+    let flags = slots
+        .iter()
+        .map(|_| builder.input(tensor))
+        .collect::<crate::drift::Result<Vec<_>>>()?;
+    // Force multiple groups and a one-flag remainder independently of the GPU.
+    let result = crate::drift::graph::combine_index_status(&mut builder, flags, 5)?
+        .expect("the graph produces an index status");
+    let executable = builder.compile(&[result])?;
+    let mut words = vec![vec![0.0]; 18];
+    host_run(&executable, &mut words, &slots, &[17])?;
+    assert_eq!(words[17], [0.0]);
+    for invalid in [0, 4, 16] {
+        words[invalid][0] = 1.0;
+        host_run(&executable, &mut words, &slots, &[17])?;
+        assert_eq!(words[17], [1.0]);
+        words[invalid][0] = 0.0;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_transpose_reads_pending_row_view() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let input = builder.input(Tensor::new([1, 1, 2, 6], Scalar::F32)?)?;
+    let view = builder.reshape(&input, [1, 2, 2, 3])?;
+    let output = builder.transpose(&view, [0, 1, 3, 2])?;
+    let executable = builder.compile(&[output])?;
+    let mut words = vec![(0..12).map(|word| word as f32).collect(), vec![0.; 12]];
+    host_run(&executable, &mut words, &[0], &[1])?;
+    assert_eq!(words[1], [0., 3., 1., 4., 2., 5., 6., 9., 7., 10., 8., 11.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_visibility_bitmap_handles_duplicate_invalid_and_padded_ranks() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let indices = builder.input(Tensor::new([1, 1, 2, 14], Scalar::I32)?)?;
+    let output = crate::drift::visibility::emit(
+        &mut builder,
+        &indices,
+        Tensor::new([1, 1, 2, 35], Scalar::I32)?,
+    )?;
+    let executable = builder.compile(&[output])?;
+    let ranks = [
+        0_i64, 31, 32, 34, 34, -1, (1 << 32) + 2, // First row
+        -1, -5, 35, i64::MAX, i64::MIN, 36, 99,   // Second row
+    ];
+    let indices = ranks
+        .into_iter()
+        .flat_map(|index| [f32::from_bits(index as u32), f32::from_bits((index >> 32) as u32)])
+        .collect();
+    let mut values = vec![indices, vec![0.0; 70]];
+    host_run(&executable, &mut values, &[0], &[1])?;
+    let present: Vec<_> = values[1]
+        .iter()
+        .enumerate()
+        .filter_map(|(position, mask)| (mask.to_bits() != 0).then_some(position))
+        .collect();
+    assert_eq!(present, [0, 31, 32, 34]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_scalar_scatter_updates_each_row_and_checks_signed_index() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
+
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let data = Tensor::new([1, 2, 3, 4], Scalar::F32)?;
+    let inputs = [
+        builder.input(data)?,
+        builder.input(Tensor::new([1, 1, 1, 2], Scalar::I32)?)?,
+        builder.input(Tensor::new([1, 2, 1, 4], Scalar::F32)?)?,
+    ];
+    let mut scatter = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+    scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    let (updated, status) = crate::scatter::emit_checked(
+        &mut builder,
+        &scatter,
+        18,
+        &inputs,
+        &[vec![1, 2, 3, 4], vec![1, 1, 1, 1], vec![1, 2, 1, 4]],
+        DataType::Float32,
+        data,
+        true,
+    )?;
+    let executable = builder.compile(&[updated, status.expect("checked scatter reports status")])?;
+    let mut values = vec![
+        vec![5.0; 24],
+        vec![f32::from_bits(u32::MAX); 2],
+        vec![1.0, 2.0, 3.0, 4.0, 6.0, 7.0, 8.0, 9.0],
+        vec![0.0; 24],
+        vec![0.0],
+    ];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
+    let mut expected = values[0].clone();
+    expected[8..12].copy_from_slice(&values[2][..4]);
+    expected[20..24].copy_from_slice(&values[2][4..]);
+    assert_eq!(values[3], expected);
+    assert_eq!(values[4], [0.0]);
+
+    values[1] = vec![0.0, f32::from_bits(1)];
+    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
+    assert_eq!(values[3], values[0]);
+    assert_eq!(values[4], [1.0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_static_fill_preserves_signed_words_and_batch_geometry() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let shape = [2_i64, 3, 2, 3];
+    let literal = -4_294_967_293_i64;
+    let shape_id = graph.create_value(DataType::Int64, static_shape([4]));
+    graph.initializers.insert(
+        shape_id,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![4],
+                shape
+                    .iter()
+                    .flat_map(|extent| extent.to_le_bytes())
+                    .collect(),
+            )
+            .into(),
+        ),
+    );
+    for (id, dtype) in [(0, DataType::Int64), (1, DataType::Float32)] {
+        let output = graph.create_value(dtype, static_shape(shape.map(|extent| extent as usize)));
+        let mut node = Node::new(
+            NodeId(id),
+            "ConstantOfShape",
+            vec![Some(shape_id)],
+            vec![output],
+        );
+        if dtype == DataType::Int64 {
+            node.attributes.insert(
+                "value".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    dtype,
+                    vec![1],
+                    literal.to_le_bytes().to_vec(),
+                )),
+            );
+        }
+        graph.insert_node(node);
+        graph.add_output(output);
+    }
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let low = literal as u32;
+    let high = (literal >> 32) as u32;
+    let mut values = vec![vec![0.0; 72], vec![1.0; 36]];
+    host_run(&executable, &mut values, &[], &[0, 1])?;
+    assert!(
+        values[0]
+            .chunks_exact(2)
+            .all(|words| { [words[0].to_bits(), words[1].to_bits()] == [low, high] })
+    );
+    assert_eq!(values[1], vec![0.0; 36]);
+    Ok(())
+}

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
-    DataType, Node, checked_numel, compute_contiguous_strides,
+    DataType, Node, Shape, checked_numel, compute_contiguous_strides,
     scatter::{ScatterReduction, validate_nd_index_type},
 };
 
@@ -30,6 +30,363 @@ enum Indexing {
         slice_len: usize,
         opset: u64,
     },
+}
+
+pub(super) fn is_scatter_elements(node: &Node, opset: u64) -> bool {
+    node.is_default_domain() && node.op_type == "ScatterElements" && opset >= 11
+}
+
+pub(crate) fn elements_axis(node: &Node, rank: usize) -> Option<usize> {
+    let raw_axis = match node.attr("axis") {
+        Some(axis) => axis.as_int()?,
+        None => 0,
+    };
+    Some(onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], rank).ok()?[0])
+}
+
+pub(super) fn supports_elements(
+    node: &Node,
+    opset: u64,
+    shapes: &[Shape],
+    dtypes: &[DataType],
+) -> bool {
+    let ([source, indices, updates], [data, DataType::Int32 | DataType::Int64, update]) =
+        (shapes, dtypes)
+    else {
+        return false;
+    };
+    if data != update
+        || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
+        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || node
+            .attributes
+            .keys()
+            .any(|attr| !matches!(attr.as_str(), "axis" | "reduction"))
+        || source.len() != indices.len()
+        || indices.len() != updates.len()
+    {
+        return false;
+    }
+    let Some(axis) = elements_axis(node, source.len()) else {
+        return false;
+    };
+    let width = ScatterReduction::parse(node, opset)
+        .ok()
+        .and_then(|reduction| scatter_word_width(reduction, *data));
+    let Some(width) = width else {
+        return false;
+    };
+    let fits = |shape: &Shape| {
+        shape
+            .iter()
+            .filter_map(|dim| dim.as_static())
+            .try_fold(width as usize, |words, extent| {
+                words
+                    .checked_mul(extent)
+                    .filter(|&words| words <= (i32::MAX - 3) as usize)
+            })
+            .is_some()
+    };
+    indices
+        .iter()
+        .zip(updates)
+        .all(|(i, u)| i.as_static().zip(u.as_static()).is_none_or(|(i, u)| i == u))
+        && source.iter().zip(indices).enumerate().all(|(dim, (s, i))| {
+            dim == axis || s.as_static().zip(i.as_static()).is_none_or(|(s, i)| i <= s)
+        })
+        && fits(source)
+        && fits(updates)
+}
+
+pub(crate) fn emit_checked(
+    graph: &mut crate::drift::builder::Builder,
+    node: &Node,
+    opset: u64,
+    inputs: &[crate::drift::builder::Value],
+    shapes: &[Vec<usize>],
+    dtype: DataType,
+    output: crate::drift::builder::Tensor,
+    report_invalid: bool,
+) -> Result<(crate::drift::builder::Value, Option<crate::drift::builder::Value>)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+
+    let invalid = || {
+        EpError::KernelFailed("Drift ScatterElements requires matching nonempty FP32/INT64 data and updates, INT64 indices, a valid axis, and bounded geometry".into())
+    };
+    let ([data, indices, updates], [shape, index_shape, update_shape]) = (inputs, shapes) else {
+        return Err(invalid());
+    };
+    let axis = elements_axis(node, shape.len()).ok_or_else(invalid)?;
+    if shape.len() != index_shape.len()
+        || index_shape.len() != update_shape.len()
+        || index_shape.iter().zip(update_shape).any(|(&i, &u)| i != 1 && i != u)
+        || shape
+            .iter()
+            .zip(update_shape)
+            .enumerate()
+            .any(|(dim, (&extent, &index))| dim != axis && index > extent)
+        || node
+            .attributes
+            .keys()
+            .any(|attr| !matches!(attr.as_str(), "axis" | "reduction"))
+    {
+        return Err(invalid());
+    }
+    let reduction = ScatterReduction::parse(node, opset)
+        .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+    let (word_width, scalar, ty) = match dtype {
+        DataType::Float32 => (1, Scalar::F32, "float4"),
+        DataType::Int64 => (2, Scalar::I32, "int4"),
+        _ => return Err(invalid()),
+    };
+    // A channel-broadcast index selects the same destination for all four
+    // words of an aligned FP32 slice.
+    let vector_update = dtype == DataType::Float32
+        && reduction == ScatterReduction::None
+        && axis + 1 < shape.len()
+        && shape
+            .last()
+            .is_some_and(|channels| channels.is_multiple_of(4))
+        && shape.last() == update_shape.last()
+        && index_shape.last() == Some(&1);
+    let update = match (dtype, reduction) {
+        (DataType::Float32, ScatterReduction::None) if vector_update => {
+            "result = args.values.Read(0, 0, element / 4);".to_owned()
+        }
+        (DataType::Float32, ScatterReduction::None) => {
+            "result[lane] = args.values.Read(0, 0, element / 4)[element % 4];".to_owned()
+        }
+        (DataType::Float32, ScatterReduction::Add) => {
+            "result[lane] += args.values.Read(0, 0, element / 4)[element % 4];".to_owned()
+        }
+        (DataType::Float32, ScatterReduction::Mul) => {
+            "result[lane] *= args.values.Read(0, 0, element / 4)[element % 4];".to_owned()
+        }
+        (DataType::Int64, ScatterReduction::None) => [
+            READ_INT64_UPDATE,
+            "result[lane] = update[low_lane]; result[lane + 1] = update[low_lane + 1];",
+        ]
+        .concat(),
+        (DataType::Int64, ScatterReduction::Add) => [READ_INT64_UPDATE, ADD_INT64_UPDATE].concat(),
+        _ => {
+            return Err(EpError::KernelFailed(format!(
+                "whole-graph ScatterElements reduction is unsupported for {dtype:?}; use none or add for INT64, or none, add or mul for FP32"
+            )));
+        }
+    };
+    let source_shape = super::bhwc(shape).ok_or_else(invalid)?;
+    let index_wire = super::bhwc(index_shape).ok_or_else(invalid)?;
+    let update_wire = super::bhwc(update_shape).ok_or_else(invalid)?;
+    let axis = axis + 4 - shape.len();
+    let extent = source_shape[axis];
+    let length = update_wire[axis];
+    let count = |shape: &[usize], limit| {
+        checked_numel(shape)
+            .filter(|&n| n > 0 && n <= limit)
+            .map(|n| n as i32)
+            .ok_or_else(invalid)
+    };
+    let output_count = count(shape, (i32::MAX - 3) as usize / word_width as usize)?;
+    let index_count = count(index_shape, (i32::MAX - 3) as usize / 2)?;
+    let update_count = count(update_shape, (i32::MAX - 3) as usize / word_width as usize)?;
+    let flat = Tensor::new([1, 1, 1, output_count * word_width], scalar)?;
+    let stride_words = source_shape[axis + 1..].iter().product::<i32>() * word_width;
+    if vector_update
+        && index_count == 1
+        && length == 1
+        && shape
+            .iter()
+            .zip(update_shape)
+            .enumerate()
+            .all(|(dim, (extent, updates))| dim + 4 - shape.len() == axis || extent == updates)
+    {
+        let data = graph.reshape(data, flat.shape())?;
+        let indices = graph.reshape(indices, [1, 1, 1, 2])?;
+        let updates = graph.reshape(updates, [1, 1, 1, update_count])?;
+        let grid = super::region::builder::word_grid(output_count as usize);
+        let [gx, gy, _] = grid;
+        let stride = stride_words / 4;
+        let write_status = if report_invalid {
+            "if (slice == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, 0);"
+        } else {
+            ""
+        };
+        let shader = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  int4 index = args.indices.Read(0, 0, 0);
+  int selected = index.x;
+  bool valid = index.y == (selected < 0 ? -1 : 0)
+      && selected >= -{extent} && selected < {extent};
+  if (valid && selected < 0) selected += {extent};
+  float4 replacement;
+  if (valid && (slice / {stride}) % {extent} == selected) {{
+    int row = slice / ({stride} * {extent});
+    replacement = args.values.Read(0, 0, row * {stride} + slice % {stride});
+  }} else {{
+    replacement = args.data.Read(0, 0, slice);
+  }}
+  args.output.Write(replacement, 0, 0, slice);
+  {write_status}
+}}
+"#
+        );
+        let mut outputs = vec![(c"output", flat)];
+        if report_invalid {
+            outputs.push((c"failed", Tensor::new([1, 1, 1, 1], Scalar::F32)?));
+        }
+        // SAFETY: every invocation owns one aligned output slice. The
+        // replacement read removes exactly the indexed axis from that slice.
+        let mut values = unsafe {
+            graph.shader(
+                &shader,
+                &[
+                    (c"data", &data),
+                    (c"indices", &indices),
+                    (c"values", &updates),
+                ],
+                &outputs,
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        let failed = values.pop_if(|_| report_invalid);
+        return Ok((graph.reshape(&values[0], output.shape())?, failed));
+    }
+    // Every position on the scatter axis checks the same list of indices.
+    // If a four-word invocation cannot straddle that axis, only the first
+    // position needs to materialize its flags.
+    let (status_words, write_status) = if extent > 1 && stride_words % 4 == 0 {
+        let stride_slices = stride_words / 4;
+        (
+            output_count * word_width / extent,
+            format!(
+                "if ((slice / {stride_slices}) % {extent} == 0) {{\n                   int flag_slice = slice / ({stride_slices} * {extent}) * {stride_slices} + slice % {stride_slices};\n                   args.failed.Write(failed, 0, 0, flag_slice);\n}}"
+            ),
+        )
+    } else {
+        (
+            output_count * word_width,
+            "args.failed.Write(failed, 0, 0, slice);".to_owned(),
+        )
+    };
+    let mut outputs = vec![(c"output", flat)];
+    if report_invalid {
+        outputs.push((c"failed", Tensor::new([1, 1, 1, status_words], Scalar::F32)?));
+    }
+    let data = graph.reshape(data, flat.shape())?;
+    let indices = graph.reshape(indices, [1, 1, 1, index_count * 2])?;
+    let updates = graph.reshape(updates, [1, 1, 1, update_count * word_width])?;
+    let grid = super::region::builder::word_grid((output_count * word_width) as usize);
+    let [gx, gy, _] = grid;
+    let [_, h, w, c] = source_shape;
+    let [ib, ih, iw, ic] = update_wire;
+    let checked_index = super::gather_elements::CHECKED_INDEX;
+    let read_index = if index_shape == update_shape {
+        checked_index.to_owned()
+    } else {
+        let [_, h, w, c] = index_wire;
+        format!(
+            "int index_element = (((index_b % {} * {h} + index_y % {h}) * {w} + index_x % {w}) * {c}) + index_c % {c};\n{}",
+            index_wire[0],
+            checked_index.replace("element * 2", "index_element * 2"),
+        )
+    };
+    let mut shader = SCATTER_CHECKED
+        .replace("READ_INDEX", &read_index)
+        .replace("UPDATE_VALUE", &update)
+        .replace("WRITE_STATUS", if report_invalid { &write_status } else { "" })
+        .replace("RESULT_TYPE", ty)
+        .replace("WORD_WIDTH", &word_width.to_string())
+        .replace(
+            "LANE_STEP",
+            &(if vector_update { 4 } else { word_width }).to_string(),
+        );
+    for (name, value) in [
+        ("GRID_X", gx),
+        ("GRID_Y", gy),
+        ("DATA_H", h),
+        ("DATA_W", w),
+        ("DATA_C", c),
+        ("INDEX_B", ib),
+        ("INDEX_H", ih),
+        ("INDEX_W", iw),
+        ("INDEX_C", ic),
+        ("SCATTER_AXIS", axis as i32),
+        ("AXIS_LENGTH", length),
+        ("AXIS_EXTENT", extent),
+    ] {
+        shader = shader.replace(name, &value.to_string());
+    }
+    // SAFETY: flat tensor sizes and geometry are validated above. One thread
+    // owns each output word, and only validated destinations are matched.
+    let values = unsafe {
+        graph.shader(
+            &shader,
+            &[
+                (c"data", &data),
+                (c"indices", &indices),
+                (c"values", &updates),
+            ],
+            &outputs,
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    let result = graph.reshape(&values[0], output.shape())?;
+    let failed = values
+        .get(1)
+        .map(|status| graph.reduce(Reduction::Max, status, 1 << 3))
+        .transpose()?;
+    Ok((result, failed))
+}
+
+pub(super) fn prepare_elements(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(DynamicElements {
+        node: node.clone(),
+        opset,
+        backend,
+        compiled: Mutex::new(None),
+    })
+}
+
+struct DynamicElements {
+    node: Node,
+    opset: u64,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<ScatterKernel>>,
+}
+
+impl Kernel for DynamicElements {
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift ScatterElements specialization lock is poisoned".into())
+        })?;
+        if let Some(kernel) = compiled.as_ref().filter(|kernel| {
+            kernel
+                .spec
+                .shapes
+                .iter()
+                .map(Vec::as_slice)
+                .eq(inputs.iter().map(|input| input.shape))
+        }) {
+            return kernel.execute(inputs, outputs);
+        }
+        let shapes: Vec<_> = inputs.iter().map(|input| input.shape.to_vec()).collect();
+        let spec = Scatter::parse(&self.node, self.opset, &shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift ScatterElements cannot bind actual input shapes {shapes:?}; check axis, index and update dimensions"
+            ))
+        })?;
+        compiled
+            .insert(spec.kernel(Arc::clone(&self.backend)))
+            .execute(inputs, outputs)
+    }
 }
 
 pub(super) struct Scatter {
@@ -71,11 +428,7 @@ impl Scatter {
             return None;
         }
         let indexing = if name != "ScatterND" {
-            let raw_axis = match node.attr("axis") {
-                Some(axis) => axis.as_int()?,
-                None => 0,
-            };
-            let axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], data.len()).ok()?[0];
+            let axis = elements_axis(node, data.len())?;
             if indices != updates
                 || indices.len() != data.len()
                 || indices
@@ -204,13 +557,7 @@ impl Scatter {
     }
 
     fn word_counts(&self, dtype: DataType) -> Option<[i32; 2]> {
-        let width = if self.reduction == ScatterReduction::None {
-            words_per_element(dtype)?
-        } else if dtype == DataType::Float32 {
-            1
-        } else {
-            return None;
-        };
+        let width = scatter_word_width(self.reduction, dtype)?;
         let [data, updates] = self.counts;
         let counts = [data.checked_mul(width)?, updates.checked_mul(width)?];
         counts
@@ -236,18 +583,22 @@ impl Scatter {
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
-        Box::new(ScatterKernel {
+        Box::new(self.kernel(backend))
+    }
+
+    fn kernel(self, backend: Arc<Backend>) -> ScatterKernel {
+        ScatterKernel {
             spec: self,
             backend,
             graph: Mutex::new(None),
-        })
+        }
     }
 }
 
 struct ScatterKernel {
     spec: Scatter,
     backend: Arc<Backend>,
-    graph: Mutex<Option<(i32, DeviceGraph)>>,
+    graph: Mutex<Option<([i32; 2], DataType, DeviceGraph)>>,
 }
 
 impl Kernel for ScatterKernel {
@@ -419,11 +770,15 @@ impl Kernel for ScatterKernel {
             .map_err(|_| failure("graph cache lock is poisoned"))?;
         let mut error = [0; 1024];
         let graph = match graph.as_ref() {
-            Some((cached_count, graph)) if *cached_count == count => graph,
+            Some((cached, dtype, graph))
+                if *cached == [count, update_count] && *dtype == data.dtype =>
+            {
+                graph
+            }
             _ => {
                 let shape = [1, 1, 1, count];
                 let updates = [1, 1, 1, update_count.max(1)];
-                let source = scatter_source(self.spec.reduction)?;
+                let source = scatter_source(self.spec.reduction, data.dtype)?;
                 let handle = word_shader(
                     &self.backend.builder_api,
                     [
@@ -437,13 +792,14 @@ impl Kernel for ScatterKernel {
                 )?;
                 &graph
                     .insert((
-                        count,
+                        [count, update_count],
+                        data.dtype,
                         DeviceGraph {
                             handle,
                             backend: Arc::clone(&self.backend),
                         },
                     ))
-                    .1
+                    .2
             }
         };
         let dummy = 0u32;
@@ -472,7 +828,20 @@ impl Kernel for ScatterKernel {
     }
 }
 
-fn scatter_source(reduction: ScatterReduction) -> Result<String> {
+fn scatter_word_width(reduction: ScatterReduction, dtype: DataType) -> Option<i32> {
+    match (reduction, dtype) {
+        (ScatterReduction::None, _) => words_per_element(dtype),
+        (ScatterReduction::Mean, _) => None,
+        (ScatterReduction::Add, DataType::Int64) => Some(2),
+        (_, DataType::Float32) => Some(1),
+        _ => None,
+    }
+}
+
+fn scatter_source(reduction: ScatterReduction, dtype: DataType) -> Result<String> {
+    if reduction == ScatterReduction::Add && dtype == DataType::Int64 {
+        return Ok(ADD_INT64.to_owned());
+    }
     let mut source = START.to_owned();
     match reduction {
         ScatterReduction::None => source.push_str("        bits = update;\n"),
@@ -506,6 +875,35 @@ fn scatter_source(reduction: ScatterReduction) -> Result<String> {
     source.push_str(END);
     Ok(source)
 }
+
+// Drift word buffers carry INT64 as adjacent low/high 32-bit lanes. Follow
+// the low lane's update chain and propagate carry without converting to float.
+const ADD_INT64: &str = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = args.data.Read(0, 0, slice);
+  int4 starts = args.heads.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; lane += 2) {
+    if (slice * 4 + lane >= args.output.Channels()) break;
+    int index = starts[lane];
+    uint low = ucl::Reinterpret<int, uint>(result[lane]);
+    uint high = ucl::Reinterpret<int, uint>(result[lane + 1]);
+    while (index >= 0) {
+      int position = index % 4;
+      int4 update = args.values.Read(0, 0, index / 4);
+      uint sum = low + ucl::Reinterpret<int, uint>(update[position]);
+      uint carry = sum < low ? 1u : 0u;
+      high += ucl::Reinterpret<int, uint>(update[position + 1]) + carry;
+      low = sum;
+      index = args.next.Read(0, 0, index / 4)[position];
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(low);
+    result[lane + 1] = ucl::Reinterpret<uint, int>(high);
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
 
 const START: &str = r#"
 MAIN_FUNCTION($0) {
@@ -541,4 +939,56 @@ const END: &str = r#"
   }
   args.output.Write(result, 0, 0, slice);
 }
+"#;
+
+const SCATTER_CHECKED: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  RESULT_TYPE result = args.data.Read(0, 0, slice);
+  float4 failed = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; lane += LANE_STEP) {
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) break;
+    int offset = word / WORD_WIDTH;
+    int c = offset % DATA_C;
+    int x = (offset / DATA_C) % DATA_W;
+    int y = (offset / DATA_C / DATA_W) % DATA_H;
+    int b = offset / DATA_C / DATA_W / DATA_H;
+    if ((SCATTER_AXIS != 0 && b >= INDEX_B) || (SCATTER_AXIS != 1 && y >= INDEX_H) ||
+        (SCATTER_AXIS != 2 && x >= INDEX_W) || (SCATTER_AXIS != 3 && c >= INDEX_C)) continue;
+    int target = SCATTER_AXIS == 0 ? b : (SCATTER_AXIS == 1 ? y : (SCATTER_AXIS == 2 ? x : c));
+    for (int i = 0; i < AXIS_LENGTH; ++i) {
+      int index_b = SCATTER_AXIS == 0 ? i : b;
+      int index_y = SCATTER_AXIS == 1 ? i : y;
+      int index_x = SCATTER_AXIS == 2 ? i : x;
+      int index_c = SCATTER_AXIS == 3 ? i : c;
+      int element = ((index_b * INDEX_H + index_y) * INDEX_W + index_x) * INDEX_C + index_c;
+      READ_INDEX
+      if (selected == target) {
+        UPDATE_VALUE
+      }
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+  WRITE_STATUS
+}
+"#;
+
+const READ_INT64_UPDATE: &str = r#"
+        int packed_word = element * 2;
+        int low_lane = packed_word % 4;
+        int4 update = args.values.Read(0, 0, packed_word / 4);
+"#;
+
+const ADD_INT64_UPDATE: &str = r#"
+        uint low = ucl::Reinterpret<int, uint>(result[lane]);
+        uint high = ucl::Reinterpret<int, uint>(result[lane + 1]);
+        uint sum = low + ucl::Reinterpret<int, uint>(update[low_lane]);
+        high += ucl::Reinterpret<int, uint>(update[low_lane + 1]) + (sum < low ? 1u : 0u);
+        result[lane] = ucl::Reinterpret<uint, int>(sum);
+        result[lane + 1] = ucl::Reinterpret<uint, int>(high);
 "#;

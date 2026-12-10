@@ -1,10 +1,11 @@
 //! Ownership of backend-allocated tensors for zero-copy external-memory bindings.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::io::Error;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mldrift_sys::v5::NxrtDriftSharedTensor;
 use onnx_runtime_ir::{DataType, checked_expected_bytes};
@@ -223,6 +224,43 @@ pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
     })
 }
 
+// Native scoped external bindings borrow caller-owned scratch. Ordinary
+// outputs, including ORT-owned buffers, never acquire this permission.
+static SHARED_SCRATCH: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn scratch_outputs(outputs: &mut [onnx_runtime_ep_api::TensorMut<'_>]) -> Vec<bool> {
+    let scratch = SHARED_SCRATCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    outputs
+        .iter_mut()
+        .map(|output| {
+            scratch.get(&(output.data_ptr_mut::<u8>() as usize)) == Some(&output.byte_size())
+        })
+        .collect()
+}
+
+pub(crate) struct SharedScratch(SharedTensor);
+
+impl SharedScratch {
+    pub(crate) fn new(tensor: SharedTensor) -> Self {
+        let mut scratch = SHARED_SCRATCH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        scratch.insert(tensor.as_ptr() as usize, tensor.bytes);
+        Self(tensor)
+    }
+}
+
+impl Drop for SharedScratch {
+    fn drop(&mut self) {
+        let mut scratch = SHARED_SCRATCH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        scratch.remove(&(self.0.as_ptr() as usize));
+    }
+}
+
 unsafe extern "C" fn allocate_shared(
     context: *mut c_void,
     dtype: i32,
@@ -252,7 +290,7 @@ unsafe extern "C" fn allocate_shared(
         let address = tensor.as_ptr().cast();
         // SAFETY: the ABI caller supplies these writable output slots.
         unsafe {
-            owner.write(Box::into_raw(Box::new(tensor)).cast());
+            owner.write(Box::into_raw(Box::new(SharedScratch::new(tensor))).cast());
             data.write(address);
         }
         Ok(0)
@@ -262,7 +300,7 @@ unsafe extern "C" fn allocate_shared(
 unsafe extern "C" fn release_tensor(owner: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the caller releases the unique owner of a successful allocation exactly once.
-        unsafe { drop(Box::from_raw(owner.cast::<SharedTensor>())) };
+        unsafe { drop(Box::from_raw(owner.cast::<SharedScratch>())) };
     });
 }
 

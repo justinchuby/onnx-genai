@@ -175,12 +175,19 @@ impl Drop for PluginSharedTensorAllocator {
     }
 }
 
+/// A uniquely owned scratch allocation. An external output binding may
+/// overwrite it before returning an execution error; commit it only on success.
 pub struct PluginSharedTensor {
     allocator: Arc<PluginSharedTensorAllocator>,
     owner: NonNull<c_void>,
     data: NonNull<c_void>,
     bytes: usize,
 }
+
+// SAFETY: the owner may travel with its allocator, which is thread-safe.
+// Writes require an exclusive loan and completion before subsequent reads.
+unsafe impl Send for PluginSharedTensor {}
+unsafe impl Sync for PluginSharedTensor {}
 
 // SAFETY: each ABI allocation has a distinct owner and a stable address until release.
 unsafe impl crate::ExternalDeviceAllocation for PluginSharedTensor {

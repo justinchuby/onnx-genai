@@ -690,13 +690,21 @@ impl PreparedImport {
         let module = gguf::resolve(&group, options, model_config.as_ref())
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
+        let logits_indices = (matches!(device, crate::NativeDecodeDevice::Plugin { .. })
+            && module.supports_logits_indices())
+        .then_some("logits_indices");
+        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { provider_name, .. } if provider_name == "metal")
+            && std::env::var_os("NXRT_DRIFT_FIXED_QSA_CACHE").is_none_or(|value| value != "0");
         let mut product = module
-            .build(
+            .build_with_qsa_profiles(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
+                logits_indices,
+                fixed_qsa,
+                fixed_qsa && std::env::var_os("NXRT_DRIFT_FIXED_SPARSE_QSA").is_some(),
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;

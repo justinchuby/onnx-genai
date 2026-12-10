@@ -63,6 +63,10 @@ impl ProjectionStage {
 }
 
 impl ParallelMetadata {
+    pub fn weight_count(&self) -> usize {
+        self.banks.len() + usize::from(self.stage.is_some())
+    }
+
     pub fn output_widths(&self) -> impl Iterator<Item = usize> + '_ {
         self.banks
             .iter()
@@ -79,14 +83,53 @@ impl ParallelMetadata {
 
 /// Depth and output widths for projections sharing one activation.
 pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> {
+    let metadata = parse_parallel_metadata(|name| node.attr(name))?;
+    let successor = parallel_successor(node, &metadata)?;
+    let input_count =
+        1 + metadata.weight_count() + successor.as_ref().map_or(0, ParallelMetadata::weight_count);
+    let output_count = metadata.output_widths().count()
+        + successor
+            .as_ref()
+            .map_or(0, |successor| successor.output_widths().count());
+    if node.inputs.len() != input_count
+        || node.outputs.len() != output_count
+        || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
+    {
+        return Err("parallel projection ports do not match its banks and dependent stages");
+    }
+    Ok(metadata)
+}
+
+/// The optional projection consuming the retained mean output of a Slice-Swish stage.
+pub fn parallel_successor(
+    node: &Node,
+    producer: &ParallelMetadata,
+) -> Result<Option<ParallelMetadata>, &'static str> {
+    if node.attr("successor_depth").is_none() {
+        return Ok(None);
+    }
+    let Some(ProjectionStage::SliceSwish(stage)) = &producer.stage else {
+        return Err("a successor projection requires a Slice-Swish producer");
+    };
+    let successor = parse_parallel_metadata(|name| node.attr(&format!("successor_{name}")))?;
+    if matches!(successor.stage, Some(ProjectionStage::SliceSwish(_))) {
+        return Err("successor projection requires one joined output group");
+    }
+    if stage.mean_groups <= 1 || successor.depth != stage.down_width / stage.mean_groups {
+        return Err("successor projection depth must match the Slice-Swish mean output");
+    }
+    Ok(Some(successor))
+}
+
+fn parse_parallel_metadata<'a>(
+    attr: impl Fn(&str) -> Option<&'a Attribute>,
+) -> Result<ParallelMetadata, &'static str> {
     let positive = |value: i64| usize::try_from(value).ok().filter(|&value| value != 0);
-    let depth = node
-        .attr("depth")
+    let depth = attr("depth")
         .and_then(Attribute::as_int)
         .and_then(positive)
         .ok_or("parallel projection requires a positive depth")?;
-    let widths = node
-        .attr("widths")
+    let widths = attr("widths")
         .and_then(Attribute::as_ints)
         .and_then(|values| {
             values
@@ -96,7 +139,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or("parallel projection requires positive output widths")?;
-    let stage = match (node.attr("swiglu"), node.attr("slice_swish")) {
+    let stage = match (attr("swiglu"), attr("slice_swish")) {
         (None, None) => None,
         (Some(Attribute::Ints(values)), None) => {
             let [gate, up, down_width] = values.as_slice() else {
@@ -129,7 +172,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
                 _ => return Err("Slice-Swish requires Q8, FLOAT16 or BFLOAT16 down weights"),
             };
-            let Some(Attribute::Float(divisor)) = node.attr("divisor") else {
+            let Some(Attribute::Float(divisor)) = attr("divisor") else {
                 return Err("Slice-Swish requires a floating-point divisor");
             };
             if !matches!(widths.as_slice(), [first] if start.checked_add(width).is_some_and(|end| end <= *first))
@@ -140,7 +183,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                     "Slice-Swish requires a slice within one projection and a positive finite divisor",
                 );
             }
-            let mean_groups = match node.attr("sigmoid_mean_groups") {
+            let mean_groups = match attr("sigmoid_mean_groups") {
                 None => 1,
                 Some(attr) => attr.as_int().and_then(positive)
                     .filter(|&n| n > 1 && down_width == depth && depth.is_multiple_of(n))
@@ -162,23 +205,10 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
     } else {
         2
     };
-    let chained = usize::from(stage.is_some());
-    let consumed = if matches!(stage, Some(ProjectionStage::SwiGlu(_))) {
-        2
-    } else {
-        0
-    };
-    if widths.len() < minimum_banks
-        || widths.len() + chained - consumed != node.outputs.len()
-        || node.inputs.len() != widths.len() + 1 + chained
-        || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
-    {
-        return Err(
-            "parallel projection ports do not match its banks and optional dependent stage",
-        );
+    if widths.len() < minimum_banks {
+        return Err("parallel projection has too few banks");
     }
-    let dtypes = node
-        .attr("weight_dtypes")
+    let dtypes = attr("weight_dtypes")
         .and_then(Attribute::as_ints)
         .ok_or("parallel projection requires one weight dtype per bank")?;
     if dtypes.len() != widths.len() {

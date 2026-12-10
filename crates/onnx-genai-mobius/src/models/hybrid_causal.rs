@@ -27,6 +27,9 @@ impl HybridCausalLMTask {
         module: &HybridBackbone,
         task: crate::models::decoder::TaskOptions,
         limits: Limits,
+        logits_indices_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
     ) -> Result<BuiltModel> {
         if task.sequence_source != SequenceInputKind::TokenIds {
             return Err(invalid(
@@ -35,6 +38,13 @@ impl HybridCausalLMTask {
         }
         let g = facts.geometry();
         let context = task.effective_context(g.context);
+        let fixed_qsa = prefer_fixed_qsa
+            && module.fixed_qsa_eligible(context)
+            && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
+        let fixed_sparse_qsa = prefer_fixed_sparse_qsa
+            && !fixed_qsa
+            && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
+        let fixed_kv = fixed_qsa || fixed_sparse_qsa;
         if g.context == 0 || i64::try_from(g.context).is_err() {
             return Err(invalid(
                 "declared maximum context must be positive and fit INT64 state bounds",
@@ -53,6 +63,12 @@ impl HybridCausalLMTask {
         let sequence = graph.symbol("tokens")?;
         let ids = graph.input("input_ids", DataType::Int64, vec![1.into(), sequence])?;
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), sequence])?;
+        let logits_indices = if let Some(name) = logits_indices_input {
+            let rows = graph.symbol("logits_rows")?;
+            Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
         let mut states = Vec::new();
         let mut groups = Vec::new();
         let mut first_key = None;
@@ -86,6 +102,80 @@ impl HybridCausalLMTask {
                     MixerState::GatedDelta(GatedDeltaState {
                         convolution,
                         recurrent,
+                    })
+                }
+                MixerRoles::Qsa { .. } if fixed_kv => {
+                    let capacity = i64::try_from(context)
+                        .map_err(|_| invalid("fixed KV capacity exceeds INT64"))?;
+                    let (key, mut k) = port(
+                        &mut graph, i, "fixed_key",
+                        &[1, g.kv_heads as i64, capacity, g.key_width as i64],
+                        DataType::Float32, PortMode::Fixed(0),
+                    )?;
+                    let (value, mut v) = port(
+                        &mut graph, i, "fixed_value",
+                        &[1, g.kv_heads as i64, capacity, g.value_width as i64],
+                        DataType::Float32, PortMode::Fixed(0),
+                    )?;
+                    k.role = Some(StatePortRole::Key);
+                    v.role = Some(StatePortRole::Value);
+                    let mut cache = group(format!("hybrid.{i}.fixed_kv"), vec![k, v], false);
+                    cache.kind = onnx_genai_metadata::StateKind::FullAttention;
+                    cache.layout = "head_major_bnsh".into();
+                    groups.push(cache);
+                    let (pooled_keys, tail) = if fixed_sparse_qsa {
+                        let (pooled_keys, pooled_port) = port(
+                            &mut graph,
+                            i,
+                            "pooled",
+                            &[
+                                1,
+                                context.div_ceil(g.compression) as i64,
+                                g.index_width as i64,
+                            ],
+                            DataType::Float32,
+                            PortMode::Fixed(0),
+                        )?;
+                        let (tail, tail_port) = port(
+                            &mut graph,
+                            i,
+                            "tail",
+                            &[
+                                1,
+                                g.compression as i64,
+                                (g.index_width + 2 * g.rope_width) as i64,
+                            ],
+                            DataType::Float32,
+                            PortMode::Fixed(0),
+                        )?;
+                        groups.push(group(
+                            format!("hybrid.{i}.pooled"),
+                            vec![pooled_port],
+                            false,
+                        ));
+                        groups.push(group(format!("hybrid.{i}.tail"), vec![tail_port], false));
+                        (pooled_keys, tail)
+                    } else {
+                        // The all-visible profile has no live indexer state.
+                        // These shape witnesses are pruned from the executable.
+                        let pooled_keys = graph.ops().constant(&TensorData::from_raw(
+                            DataType::Float32,
+                            vec![1, 0, g.index_width],
+                            vec![],
+                        ))?;
+                        let tail_width = g.index_width + 2 * g.rope_width;
+                        let tail = graph.ops().constant(&TensorData::from_raw(
+                            DataType::Float32,
+                            vec![1, g.compression, tail_width],
+                            vec![0; g.compression * tail_width * 4],
+                        ))?;
+                        (pooled_keys, tail)
+                    };
+                    MixerState::Indexed(IndexedState {
+                        key,
+                        value,
+                        pooled_keys,
+                        tail,
                     })
                 }
                 MixerRoles::Qsa { .. } => {
@@ -218,21 +308,42 @@ impl HybridCausalLMTask {
             &[(&shape).into(), Input::I64(1)],
             &[("axis", Attribute::Int(0))],
         )?;
-        let total = if let Some(key) = first_key {
+        let start = if fixed_sparse_qsa {
+            let start = op.onnx(
+                "Gather",
+                &[(&positions).into(), Input::I64(0)],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
+        } else if let Some(key) = first_key {
             let shape = op.shape(&key)?;
-            let past = op.onnx(
+            op.onnx(
                 "Gather",
                 &[(&shape).into(), Input::I64(2)],
                 &[("axis", Attribute::Int(0))],
-            )?;
-            op.add(&past, &length)?
+            )?
         } else {
-            length
+            op.onnx("Identity", &[Input::I64(0)], &[])?
         };
+        let total = op.add(&start, &length)?;
         let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
-        let counts = op.onnx("Range", &[Input::I64(0), (&end).into(), Input::I64(1)], &[])?;
+        let counts = if fixed_sparse_qsa {
+            let extent = op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?;
+            let local = op.onnx(
+                "Range",
+                &[Input::I64(0), (&extent).into(), Input::I64(1)],
+                &[],
+            )?;
+            op.add(&local, &start)?
+        } else {
+            op.onnx(
+                "Range",
+                &[(&start).into(), (&end).into(), Input::I64(1)],
+                &[],
+            )?
+        };
         let counts = op.onnx("Unsqueeze", &[(&counts).into(), Input::Ints(&[0])], &[])?;
-        let result = module.forward(
+        let result = module.forward_with_context(
             &mut op,
             HybridInputs {
                 token_ids: ids,
@@ -241,13 +352,24 @@ impl HybridCausalLMTask {
                 boundary_counts: counts,
                 states,
             },
+            Some((context, &total)),
+            fixed_kv.then_some(&positions),
         )?;
         let output = Linear::new(
             Parameter::new(facts.output().source().binding().clone()),
             None,
             DataType::Float32,
         )?;
-        let logits = output.forward(&mut op, result.hidden.clone())?;
+        let logits_hidden = if let Some(indices) = &logits_indices {
+            op.onnx(
+                "Gather",
+                &[(&result.hidden).into(), indices.into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            result.hidden.clone()
+        };
+        let logits = output.forward(&mut op, logits_hidden)?;
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
         for (i, state) in result.states.into_iter().enumerate() {
@@ -256,6 +378,16 @@ impl HybridCausalLMTask {
                 MixerState::GatedDelta(s) => outputs.extend([
                     (format!("present_state.{i}.gdn_conv"), s.convolution),
                     (format!("present_state.{i}.gdn_recurrent"), s.recurrent),
+                ]),
+                MixerState::Indexed(s) if fixed_sparse_qsa => outputs.extend([
+                    (format!("present_state.{i}.fixed_key"), s.key),
+                    (format!("present_state.{i}.fixed_value"), s.value),
+                    (format!("present_state.{i}.pooled"), s.pooled_keys),
+                    (format!("present_state.{i}.tail"), s.tail),
+                ]),
+                MixerState::Indexed(s) if fixed_qsa => outputs.extend([
+                    (format!("present_state.{i}.fixed_key"), s.key),
+                    (format!("present_state.{i}.fixed_value"), s.value),
                 ]),
                 MixerState::Indexed(s) => outputs.extend([
                     (format!("present.{i}.key"), s.key),
@@ -308,11 +440,12 @@ impl HybridCausalLMTask {
             sequence_source: Some(SequenceInputKind::TokenIds),
             token_input: Some("input_ids".into()),
             position_ids_input: Some("position_ids".into()),
+            logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
-            kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
-            kv_inputs: Some(kv_inputs),
-            kv_outputs: Some(kv_outputs),
+            kv_layout: (!kv_inputs.is_empty()).then_some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
+            kv_inputs: (!kv_inputs.is_empty()).then_some(kv_inputs),
+            kv_outputs: (!kv_outputs.is_empty()).then_some(kv_outputs),
             state_pairs: Some(state_pairs),
             state_groups: groups,
             aliasing: Some(StateAliasing::Forbidden),

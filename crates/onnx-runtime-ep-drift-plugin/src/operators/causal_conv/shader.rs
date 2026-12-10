@@ -49,22 +49,101 @@ pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<crate::drift::
     }
     let mut output = port(c"dst", count);
     output.transform = (activation == 2).then_some(SILU);
-    let bias = if bias != 0 {
+    let source = convolution(
+        [channels, length, taps, history, dilation],
+        bias != 0,
+        past != 0,
+        activation == 1,
+        false,
+        false,
+        None,
+        [1 + (count - 1) / 4, 1, 1],
+    );
+    builder::fixed_shader_graph(
+        api,
+        &inputs,
+        &[output],
+        [1 + (count - 1) / 4, 1, 1],
+        &source,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+pub(super) fn convolution(
+    [channels, length, taps, history, dilation]: [i32; 5],
+    bias: bool,
+    past: bool,
+    silu: bool,
+    present: bool,
+    channel_weights: bool,
+    parts: Option<[i32; 3]>,
+    [grid_x, grid_y, _]: [i32; 3],
+) -> String {
+    let bias = if bias {
         "args.bias.Read(0, 0, channel / 4)[channel % 4]"
     } else {
         "0.0f"
     };
-    let prior = if past != 0 {
+    let prior = if past {
         "int index = row * history + position; value = args.past.Read(0, 0, index / 4)[index % 4];"
     } else {
         ""
     };
-    let activate = if activation == 1 {
+    let save_history = if present {
+        format!(
+            r#"
+  if (slice < args.present.Slices()) {{
+    float4 saved = ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int index = slice * 4 + lane;
+      if (index >= args.present.Channels()) continue;
+      int row = index / history;
+      int position = length + index % history;
+      float value = 0.0f;
+      if (position >= history) {{
+        int current = row * length + position - history;
+        value = args.x.Read(0, 0, current / 4)[current % 4];
+      }} else {{
+        {prior}
+      }}
+      saved[lane] = value;
+    }}
+    args.present.Write(saved, 0, 0, slice);
+  }}
+"#
+        )
+    } else {
+        String::new()
+    };
+    let (output_slices, output_channels, write) = if let Some([first, second, _]) = parts {
+        let first = first / 4;
+        let second = first + second / 4;
+        (
+            (channels / 4).to_string(),
+            channels.to_string(),
+            format!("if (slice < {first}) args.part0.Write(result, 0, 0, slice); \
+                     else if (slice < {second}) args.part1.Write(result, 0, 0, slice - {first}); \
+                     else args.part2.Write(result, 0, 0, slice - {second});"),
+        )
+    } else {
+        ("args.dst.Slices()".into(), "args.dst.Channels()".into(),
+         "args.dst.Write(result, 0, 0, slice);".into())
+    };
+    let activate = if silu {
         "total / (1.0f + exp(-total))"
     } else {
         "total"
     };
-    let source = format!(
+    let coefficient = if channel_weights {
+        "float coefficient = args.w.Read(channel, 0, tap / 4)[tap % 4];"
+    } else {
+        "int weight = channel * taps + tap; float coefficient = args.w.Read(0, 0, weight / 4)[weight % 4];"
+    };
+    format!(
         r#"
 MAIN_FUNCTION($0) {{
   const int length = {length};
@@ -72,12 +151,16 @@ MAIN_FUNCTION($0) {{
   const int history = {history};
   const int taps = {taps};
   const int dilation = {dilation};
-  int slice = ucl::GetGlobalId<0>();
-  if (slice >= args.dst.Slices()) return;
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= {grid_x} || gy >= {grid_y}) return;
+  int slice = (ucl::GetGlobalId<2>() * {grid_y} + gy) * {grid_x} + gx;
+  {save_history}
+  if (slice >= {output_slices}) return;
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int index = slice * 4 + lane;
-    if (index >= args.dst.Channels()) continue;
+    if (index >= {output_channels}) continue;
     int row = index / length;
     int channel = row % channels;
     int time = index % length;
@@ -91,26 +174,13 @@ MAIN_FUNCTION($0) {{
       }} else {{
         {prior}
       }}
-      int weight = channel * taps + tap;
-      float coefficient = args.w.Read(0, 0, weight / 4)[weight % 4];
+      {coefficient}
       total += coefficient * value;
     }}
     result[lane] = {activate};
   }}
-  args.dst.Write(result, 0, 0, slice);
+  {write}
 }}
 "#
-    );
-    builder::fixed_shader_graph(
-        api,
-        &inputs,
-        &[output],
-        [1 + (count - 1) / 4, 1, 1],
-        &source,
-        None,
-        None,
-        None,
-        None,
-        None,
     )
 }

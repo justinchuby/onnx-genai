@@ -55,6 +55,41 @@ impl WordLayout {
         matches!(self, Self::Unsqueeze | Self::Squeeze | Self::Reshape { .. })
     }
 
+    pub(super) fn supports(self, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+        let data = match (self.has_parameters(), shapes, dtypes) {
+            (false, [data], [DataType::Float32 | DataType::Int64 | DataType::Bool]) => data,
+            (
+                true,
+                [data, params],
+                [
+                    DataType::Float32 | DataType::Int64 | DataType::Bool,
+                    DataType::Int64,
+                ],
+            ) if params.len() == 1
+                && (!matches!(self, Self::Unsqueeze) || params[0].as_static() != Some(0)) =>
+            {
+                data
+            }
+            _ => return false,
+        };
+        if let Self::Flatten { axis } = self {
+            let Ok(rank) = i64::try_from(data.len()) else {
+                return false;
+            };
+            if !(-rank..=rank).contains(&axis) {
+                return false;
+            }
+        }
+        data.iter()
+            .filter_map(|dim| dim.as_static())
+            .try_fold(1usize, usize::checked_mul)
+            .is_some_and(|elements| {
+                elements == 0
+                    || dtypes[0] == DataType::Bool
+                    || layout_words(elements, dtypes[0]).is_some()
+            })
+    }
+
     pub(super) fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
         layout_words(self.elements(shapes)?, dtype)
     }
@@ -137,7 +172,7 @@ impl WordLayout {
                 )
             }
             Self::Reshape { allow_zero } => {
-                let elements = input.iter().product::<usize>();
+                let elements = onnx_runtime_ir::checked_numel(input)?;
                 let mut inferred = None;
                 let mut output = Vec::with_capacity(params.len());
                 for (axis, &dim) in params.iter().enumerate() {
@@ -155,7 +190,7 @@ impl WordLayout {
                 if let Some(axis) = inferred {
                     output[axis] = elements.checked_div(known)?;
                 }
-                (output.iter().product::<usize>() == elements).then_some(output)
+                (onnx_runtime_ir::checked_numel(&output)? == elements).then_some(output)
             }
         }
     }
@@ -173,34 +208,32 @@ pub(super) fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
 pub(super) struct WordLayoutKernel {
     pub(super) backend: Arc<Backend>,
     pub(super) compiled: Mutex<Option<(i32, DeviceGraph)>>,
-    pub(super) elements: usize,
     pub(super) layout: WordLayout,
-    pub(super) input_shape: Vec<usize>,
-    pub(super) parameter_count: Option<usize>,
 }
 
-impl Kernel for WordLayoutKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let valid = |input: &TensorView| {
-            input.device.device_type.is_host_accessible()
-                && input.is_contiguous()
-                && !input.is_absent()
-        };
+fn layout_input_valid(input: &TensorView<'_>) -> bool {
+    input.device.device_type.is_host_accessible() && input.is_contiguous() && !input.is_absent()
+}
+
+impl WordLayoutKernel {
+    fn operands<'a>(&self, inputs: &[TensorView<'a>]) -> Result<(TensorView<'a>, &'a [i64])> {
         let arity_error = || {
             EpError::KernelFailed(
                 "ML Drift layout copy input count does not match the compiled operator".into(),
             )
         };
-        let [output] = outputs else {
-            return Err(arity_error());
-        };
-        let (data, values) = match (self.parameter_count, inputs) {
-            (None, [data]) => (data, &[][..]),
-            (Some(count), [data, params]) => {
+        let (data, values) = match (self.layout.has_parameters(), inputs) {
+            (false, [data]) => (data, &[][..]),
+            (true, [data, params]) => {
+                let &[count] = params.shape else {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift layout requires a rank-one INT64 parameter tensor".into(),
+                    ));
+                };
+                params.validate()?;
                 let pointer = params.data_ptr::<i64>();
-                if !valid(params)
+                if !layout_input_valid(params)
                     || params.dtype != DataType::Int64
-                    || params.shape != [count]
                     || (count > 0 && (pointer.is_null() || !pointer.is_aligned()))
                 {
                     return Err(EpError::KernelFailed(format!(
@@ -217,18 +250,42 @@ impl Kernel for WordLayoutKernel {
             }
             _ => return Err(arity_error()),
         };
-        let source = data.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
-        if !valid(data)
-            || data.shape != self.input_shape
+        Ok((*data, values))
+    }
+}
+
+impl Kernel for WordLayoutKernel {
+    fn forwarded_input(
+        &self,
+        inputs: &[TensorView<'_>],
+        output_shape: &[usize],
+    ) -> Option<(usize, usize)> {
+        let (data, params) = self.operands(inputs).ok()?;
+        if !layout_input_valid(&data)
+            || !matches!(
+                data.dtype,
+                DataType::Float32 | DataType::Int64 | DataType::Bool
+            )
+            || data.validate().is_err()
+            || self.layout.output_shape(data.shape, params)? != output_shape
+        {
+            return None;
+        }
+        Some((0, 0))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift layout requires one output".into(),
+            ));
+        };
+        let (data, values) = self.operands(inputs)?;
+        if !layout_input_valid(&data)
             || output.dtype != data.dtype
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
-            || source.is_null()
-            || !source.is_aligned()
-            || destination.is_null()
-            || !destination.is_aligned()
         {
             return Err(EpError::KernelFailed(
                 "ML Drift layout copy requires dense host tensors".into(),
@@ -236,7 +293,7 @@ impl Kernel for WordLayoutKernel {
         }
         let expected = self
             .layout
-            .output_shape(&self.input_shape, values)
+            .output_shape(data.shape, values)
             .ok_or_else(|| {
                 EpError::KernelFailed(
                     "ML Drift layout copy parameters describe an invalid output shape".into(),
@@ -248,14 +305,56 @@ impl Kernel for WordLayoutKernel {
                 output.shape
             )));
         }
-        let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift layout copy requires FP32 or INT64 data".into())
+        data.validate()?;
+        output.validate()?;
+        let elements = onnx_runtime_ir::checked_numel(data.shape)
+            .filter(|_| {
+                matches!(
+                    data.dtype,
+                    DataType::Float32 | DataType::Int64 | DataType::Bool
+                )
+            })
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift layout copy cannot represent {:?} {:?}",
+                    data.dtype, data.shape
+                ))
+            })?;
+        if elements == 0 {
+            return Ok(());
+        }
+        if data.dtype == DataType::Bool {
+            let source = data.data_ptr::<u8>();
+            let destination = output.data_ptr_mut::<u8>();
+            if source.is_null() || destination.is_null() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift BOOL layout needs live buffers".into(),
+                ));
+            }
+            // SAFETY: validation proved the two dense byte spans and equal element counts.
+            unsafe { std::ptr::copy(source, destination, elements) };
+            return Ok(());
+        }
+        let words = layout_words(elements, data.dtype).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift layout copy shape {:?} exceeds the backend word limit",
+                data.shape
+            ))
         })?;
+        let source = data.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if source.is_null()
+            || !source.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift layout copy requires aligned nonempty buffers".into(),
+            ));
+        }
         // Both ends of a layout-only copy are host-accessible. For a short
         // span, copying the preserved words avoids a synchronous GPU round trip.
         if words as usize <= MAX_HOST_LAYOUT_BYTES / size_of::<u32>() {
-            data.validate()?;
-            output.validate()?;
             // SAFETY: validation and the shape check above establish each
             // dense span. Copy permits aliased source/output views.
             unsafe { std::ptr::copy(source, destination, words as usize) };
