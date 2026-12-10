@@ -128,7 +128,9 @@ separate placement check with `GGML_SCHED_DEBUG=2` when the device lacks
 expected capabilities. The Native probe writes the compiled graph and plugin
 partitions. Check both before attributing a result
 to GPU execution. Record the source revisions and build settings of the loaded
-Drift libraries alongside the result directory.
+Drift libraries alongside the result directory. The standalone `llama_checkpoint_probe` accepts
+`--ubatch-size N` to cap the physical prefill microbatch. Benchmark output
+records the resolved `ubatch_size`, so comparisons can verify the batch setting.
 
 The driver alternates process order across pairs and excludes warmups from the
 reported prefill and steady-state cached decode rates. Both probes use the same

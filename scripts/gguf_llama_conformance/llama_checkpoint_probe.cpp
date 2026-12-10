@@ -69,7 +69,7 @@ void write_row(std::ostream &out, const float *row, int width) {
 
 int main(int argc, char **argv) try {
     const auto load_begin = std::chrono::steady_clock::now();
-    int warmups = 0, runs = 0, steps = 1, gpu_layers = 0;
+    int warmups = 0, runs = 0, steps = 1, gpu_layers = 0, ubatch_size = 0;
     while (argc > 1) {
         const std::string_view option = argv[1];
         if (option == "--benchmark" && argc >= 5 && runs == 0) {
@@ -85,15 +85,19 @@ int main(int argc, char **argv) try {
             gpu_layers = parse_int(argv[2], "GPU_LAYERS", 1);
             argv += 2;
             argc -= 2;
+        } else if (option == "--ubatch-size" && argc >= 3 && ubatch_size == 0) {
+            ubatch_size = parse_int(argv[2], "UBATCH_SIZE", 1);
+            argv += 2;
+            argc -= 2;
         } else if (!option.empty() && option.front() != '-') {
             break;
         } else {
             throw std::runtime_error("invalid or duplicate option " + std::string(option) +
-                "; use --benchmark WARMUPS RUNS DECODE_STEPS or --gpu-layers GPU_LAYERS");
+                "; use --benchmark WARMUPS RUNS DECODE_STEPS, --gpu-layers GPU_LAYERS, or --ubatch-size UBATCH_SIZE");
         }
     }
     if (argc < 6 || (gpu_layers != 0 && runs == 0)) {
-        throw std::runtime_error("usage: llama_checkpoint_probe [--benchmark WARMUPS RUNS DECODE_STEPS] [--gpu-layers GPU_LAYERS] MODEL OUTPUT CONTEXT THREADS TOKEN_ID [TOKEN_ID ...]");
+        throw std::runtime_error("usage: llama_checkpoint_probe [--benchmark WARMUPS RUNS DECODE_STEPS] [--gpu-layers GPU_LAYERS] [--ubatch-size UBATCH_SIZE] MODEL OUTPUT CONTEXT THREADS TOKEN_ID [TOKEN_ID ...]");
     }
     const int max_context = parse_int(argv[3], "CONTEXT", 2);
     const int threads = parse_int(argv[4], "THREADS", 1);
@@ -130,7 +134,8 @@ int main(int argc, char **argv) try {
 
     auto params = llama_context_default_params();
     params.n_ctx = max_context;
-    params.n_batch = params.n_ubatch = prompt_len;
+    params.n_batch = prompt_len;
+    params.n_ubatch = ubatch_size == 0 ? prompt_len : std::min(ubatch_size, prompt_len);
     params.n_seq_max = 1;
     params.n_threads = params.n_threads_batch = threads;
     params.type_k = params.type_v = GGML_TYPE_F32;
@@ -198,6 +203,7 @@ int main(int argc, char **argv) try {
         std::cout << std::setprecision(17);
         std::cout << "{\"scope\":\"llama_cpp_checkpoint_benchmark\",\"width\":" << width
                   << ",\"context_capacity\":" << llama_n_ctx_seq(ctx.get())
+                  << ",\"ubatch_size\":" << llama_n_ubatch(ctx.get())
                   << ",\"gpu_layers_requested\":" << gpu_layers << ",\"threads\":" << threads
                   << ",\"load_wall_s\":" << load_s << ",\"teacher_forced_id\":" << prompt.back()
                   << ",\"prompt_ids\":[";
