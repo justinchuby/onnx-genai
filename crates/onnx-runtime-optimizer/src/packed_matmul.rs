@@ -1169,4 +1169,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn packed_matmul_declines_declared_integer_arithmetic_and_strips_float32() {
+        for (arithmetic, layout, fused) in [("float32", 1, true), ("q8_0", 2, false)] {
+            let mut graph = projection(None, false);
+            let decode = graph
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (node.op_type == "DequantizePacked").then_some(id))
+                .unwrap();
+            let attributes = &mut graph.node_mut(decode).attributes;
+            attributes.insert(
+                "activation_arithmetic".into(),
+                Attribute::String(arithmetic.as_bytes().to_vec()),
+            );
+            attributes.insert("block_layout_version".into(), Attribute::Int(layout));
+            PackedMatMulFusion::selecting(|_| true)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let replacement = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == packed_matmul::OP);
+            assert_eq!(replacement.is_some(), fused, "{arithmetic}");
+            if let Some(node) = replacement {
+                assert!(
+                    !node
+                        .attributes
+                        .keys()
+                        .any(|name| onnx_runtime_ir::packed_arithmetic::is_attribute(name)),
+                    "runtime PackedMatMul must not carry projection arithmetic tags"
+                );
+            } else {
+                assert!(
+                    graph
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked")
+                );
+            }
+        }
+    }
 }
