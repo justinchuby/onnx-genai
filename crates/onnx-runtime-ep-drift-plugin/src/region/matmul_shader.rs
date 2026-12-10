@@ -129,6 +129,7 @@ MAIN_FUNCTION($0) {
 pub(crate) const TRANSPOSED_RHS_ORDERED_PAIR: &str = r#"
 MAIN_FUNCTION($0) {
   int lane = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   bool is_scalar = slice == args.output.Slices();
   int column = is_scalar ? lane / 8 : slice * 4 + lane / 8;
@@ -141,7 +142,7 @@ MAIN_FUNCTION($0) {
     if (column < (is_scalar ? 1 : args.output.Channels()) && k < inner_slices) {
       float4 weight = is_scalar ? args.scalar_weights.Read(0, 0, k)
                                 : args.right.Read(column, 0, k);
-      float4 x = args.left.Read(0, 0, k);
+      float4 x = args.left.Read(row, 0, k);
       partial = dot(weight, x);
     }
     float p1 = ucl::SubGroupShuffleDown(partial, 1u);
@@ -166,9 +167,9 @@ MAIN_FUNCTION($0) {
   if (lane == 0) {
     if (is_scalar) {
       float4 gate = 1.0f / (ucl::Init<float4>(1.0f) + exp(-result));
-      args.scalar.Write(gate, 0, 0, 0);
+      args.scalar.Write(gate, row, 0, 0);
     } else {
-      args.output.Write(result, 0, 0, slice);
+      args.output.Write(result, row, 0, slice);
     }
   }
 }

@@ -247,7 +247,7 @@ fn recurrent_boundary_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
 
 // The GEMV reads original [N,K] rows. The transpose can be omitted only
 // when this MatMul exclusively consumes it and its wire shapes match the shader.
-fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, ValueId)> {
+fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, ValueId, i32)> {
     let plain = |node: &Node, op| {
         node.is_default_domain()
             && node.op_type == op
@@ -287,16 +287,18 @@ fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, Valu
     {
         return None;
     }
-    let [1, 1, 1, inner] = tensor(graph, *left).ok()?.shape() else {
+    let [1, 1, rows, inner] = tensor(graph, *left).ok()?.shape() else {
         return None;
     };
     let [1, 1, columns, rhs_inner] = tensor(graph, *right).ok()?.shape() else {
         return None;
     };
-    (inner == rhs_inner
+    const SHORT_PREFILL_ROWS: i32 = 16;
+    (rows <= SHORT_PREFILL_ROWS
+        && inner == rhs_inner
         && inner <= i32::MAX - 128
-        && tensor(graph, *output).ok()?.shape() == [1, 1, 1, columns])
-    .then_some((*consumer, *right))
+        && tensor(graph, *output).ok()?.shape() == [1, 1, rows, columns])
+    .then_some((*consumer, *right, rows))
 }
 
 #[derive(Clone, Copy)]
@@ -357,8 +359,11 @@ fn pair_ordered_matmuls(
         let [(wid, wide), (gid, gate)] = group.as_slice() else {
             continue;
         };
-        if tensor(graph, wide.output)?.shape()[3] < 4
-            || tensor(graph, gate.output)?.shape() != [1, 1, 1, 1]
+        let [1, 1, rows, columns] = tensor(graph, wide.output)?.shape() else {
+            continue;
+        };
+        if columns < 4
+            || tensor(graph, gate.output)?.shape() != [1, 1, rows, 1]
             || graph.outputs.contains(&gate.output)
         {
             continue;
@@ -378,7 +383,7 @@ fn pair_ordered_matmuls(
             || !node.attributes.is_empty()
             || node.inputs.as_slice() != [Some(gate.output)]
             || graph.value(*output).dtype != DataType::Float32
-            || tensor(graph, *output)?.shape() != [1, 1, 1, 1]
+            || tensor(graph, *output)?.shape() != [1, 1, rows, 1]
         {
             continue;
         }
@@ -860,6 +865,7 @@ fn compile_graph(
     let mut skipped_views = std::collections::HashSet::new();
     let mut l2_normalizations = HashMap::new();
     let mut direct_matmuls = HashMap::new();
+    let mut prefill_transposes = Vec::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for add in graph.nodes.values() {
             if let Some(([square, reduce], input)) = l2_square_reduction(graph, add) {
@@ -868,14 +874,23 @@ fn compile_graph(
             }
         }
         for transpose in graph.nodes.values() {
-            if let Some((matmul, right)) = direct_matmul_source(graph, transpose) {
+            if let Some((matmul, right, rows)) = direct_matmul_source(graph, transpose) {
                 direct_matmuls.insert(matmul, right);
                 skipped_views.insert(transpose.id);
+                if rows > 1 {
+                    prefill_transposes.push((matmul, transpose.id));
+                }
             }
         }
     }
     let mut paired_matmuls =
         pair_ordered_matmuls(graph, &order, &mut direct_matmuls, &mut skipped_views)?;
+    // Keep unmatched prefill projections on the native matrix path.
+    for (matmul, transpose) in prefill_transposes {
+        if direct_matmuls.remove(&matmul).is_some() {
+            skipped_views.remove(&transpose);
+        }
+    }
     let mut ordered_weight_layouts = HashMap::new();
     for [wide, _] in paired_matmuls.values() {
         let [1, 1, _, inner] = wide.layout.shape() else {
@@ -1051,7 +1066,7 @@ fn compile_graph(
                     source,
                     &[(c"left", &left), (c"right", &right), (c"scalar_weights", &scalar)],
                     &[(c"output", output_wire), (c"scalar", gate_wire)],
-                    Some([32, 1, columns.div_ceil(4) + 1]),
+                    Some([32, output_wire.shape()[2] as u32, columns.div_ceil(4) + 1]),
                     Some([32, 1, 1]),
                 )
             }

@@ -3191,48 +3191,53 @@ fn metal_v5_paired_projection_reads_flat_weight_rows() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    let mut graph = ir();
-    let x = graph.create_value(DataType::Float32, static_shape([1, 8]));
-    let wide = graph.create_value(DataType::Float32, static_shape([4, 8]));
-    let gate = graph.create_value(DataType::Float32, static_shape([1, 8]));
-    for input in [x, wide, gate] {
-        graph.add_input(input);
+    for rows in [1, 3] {
+        let mut graph = ir();
+        let x = graph.create_value(DataType::Float32, static_shape([rows, 8]));
+        let wide = graph.create_value(DataType::Float32, static_shape([4, 8]));
+        let gate = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        for input in [x, wide, gate] {
+            graph.add_input(input);
+        }
+        let wide_t = graph.create_value(DataType::Float32, static_shape([8, 4]));
+        let gate_t = graph.create_value(DataType::Float32, static_shape([8, 1]));
+        let wide_out = graph.create_value(DataType::Float32, static_shape([rows, 4]));
+        let gate_raw = graph.create_value(DataType::Float32, static_shape([rows, 1]));
+        let gate_out = graph.create_value(DataType::Float32, static_shape([rows, 1]));
+        for node in [
+            Node::new(NodeId(0), "Transpose", vec![Some(wide)], vec![wide_t]),
+            Node::new(NodeId(1), "Transpose", vec![Some(gate)], vec![gate_t]),
+            Node::new(
+                NodeId(2), "MatMul", vec![Some(x), Some(wide_t)], vec![wide_out],
+            ),
+            Node::new(
+                NodeId(3), "MatMul", vec![Some(x), Some(gate_t)], vec![gate_raw],
+            ),
+            Node::new(NodeId(4), "Sigmoid", vec![Some(gate_raw)], vec![gate_out]),
+        ] {
+            graph.insert_node(node);
+        }
+        graph.add_output(wide_out);
+        graph.add_output(gate_out);
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut weights = vec![0.0; 32];
+        for row in 0..4 {
+            weights[row * 8 + row * 2] = 1.0;
+        }
+        let mut values = vec![
+            (1..=rows * 8).map(|value| value as f32).collect(),
+            weights,
+            vec![0.0; 8],
+            vec![0.0; rows * 4],
+            vec![0.0; rows],
+        ];
+        host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
+        let expected: Vec<_> = (0..rows).flat_map(|row| {
+            [1, 3, 5, 7].map(|value| (row * 8 + value) as f32)
+        }).collect();
+        assert_eq!(values[3], expected);
+        assert_eq!(values[4], vec![0.5; rows]);
     }
-    let wide_t = graph.create_value(DataType::Float32, static_shape([8, 4]));
-    let gate_t = graph.create_value(DataType::Float32, static_shape([8, 1]));
-    let wide_out = graph.create_value(DataType::Float32, static_shape([1, 4]));
-    let gate_raw = graph.create_value(DataType::Float32, static_shape([1, 1]));
-    let gate_out = graph.create_value(DataType::Float32, static_shape([1, 1]));
-    for node in [
-        Node::new(NodeId(0), "Transpose", vec![Some(wide)], vec![wide_t]),
-        Node::new(NodeId(1), "Transpose", vec![Some(gate)], vec![gate_t]),
-        Node::new(
-            NodeId(2), "MatMul", vec![Some(x), Some(wide_t)], vec![wide_out],
-        ),
-        Node::new(
-            NodeId(3), "MatMul", vec![Some(x), Some(gate_t)], vec![gate_raw],
-        ),
-        Node::new(NodeId(4), "Sigmoid", vec![Some(gate_raw)], vec![gate_out]),
-    ] {
-        graph.insert_node(node);
-    }
-    graph.add_output(wide_out);
-    graph.add_output(gate_out);
-    let executable = crate::drift::graph::compile(&device, &graph)?;
-    let mut weights = vec![0.0; 32];
-    for row in 0..4 {
-        weights[row * 8 + row * 2] = 1.0;
-    }
-    let mut values = vec![
-        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        weights,
-        vec![0.0; 8],
-        vec![0.0; 4],
-        vec![0.0],
-    ];
-    host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
-    assert_eq!(values[3], [1.0, 3.0, 5.0, 7.0]);
-    assert_eq!(values[4], [0.5]);
     Ok(())
 }
 
