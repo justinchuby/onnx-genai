@@ -4363,7 +4363,7 @@ impl Kernel for GraphKernel {
                 .host_bytes()?;
             if status != 0_f32.to_ne_bytes() {
                 return Err(invalid(
-                    "whole graph index is outside the selected axis or packed table, or Range limits disagree with its output shape",
+                    "whole graph index is outside the selected axis, packed row table, or packed expert bank, or Range limits disagree with its output shape",
                 ));
             }
         }
