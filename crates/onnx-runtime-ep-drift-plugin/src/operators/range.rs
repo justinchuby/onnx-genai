@@ -161,6 +161,62 @@ impl Kernel for RangeKernel {
     }
 }
 
+/// Lower a nonempty, statically sized INT64 range with immutable unit delta.
+pub(crate) fn emit_unit_i64_graph(
+    builder: &mut crate::drift::builder::Builder,
+    start: &crate::drift::builder::Value,
+    limit: &crate::drift::builder::Value,
+    target: crate::drift::builder::Tensor,
+    count: i32,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Scalar, Tensor};
+
+    let [x, y, z] = crate::region::builder::word_grid(2 * count as usize);
+    let source = format!(r#"
+MAIN_FUNCTION($0) {{
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= {x} || gy >= {y}) return;
+  int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
+  if (slice >= args.output.Slices()) return;
+  int4 first = args.start.Read(0, 0, 0);
+  uint lo = ucl::Reinterpret<int, uint>(first.x);
+  uint hi = ucl::Reinterpret<int, uint>(first.y);
+  int4 output = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 2; ++lane) {{
+    int index = slice * 2 + lane;
+    if (index >= {count}) break;
+    uint next_lo = lo + ucl::Convert<uint>(index);
+    uint next_hi = hi + (next_lo < lo ? 1u : 0u);
+    output[lane * 2] = ucl::Reinterpret<uint, int>(next_lo);
+    output[lane * 2 + 1] = ucl::Reinterpret<uint, int>(next_hi);
+  }}
+  args.output.Write(output, 0, 0, slice);
+  if (slice == 0) {{
+    int4 end = args.limit.Read(0, 0, 0);
+    uint limit_lo = lo + {count}u;
+    uint limit_hi = hi + (limit_lo < lo ? 1u : 0u);
+    bool overflow = first.y >= 0 && ucl::Reinterpret<uint, int>(limit_hi) < 0;
+    bool bad = overflow || end.x != ucl::Reinterpret<uint, int>(limit_lo) ||
+        end.y != ucl::Reinterpret<uint, int>(limit_hi);
+    args.failed.Write(ucl::Init<float4>(bad ? 1.0f : 0.0f), 0, 0, 0);
+  }}
+}}
+"#);
+    // SAFETY: every invocation owns a distinct pair of INT64 output
+    // lanes. Slice zero also publishes the scalar shape check.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"start", start), (c"limit", limit)],
+            &[(c"output", target), (c"failed", Tensor::new([1; 4], Scalar::F32)?)],
+            Some([x as u32, y as u32, z as u32]),
+            None,
+        )
+    }?;
+    Ok((result[0].clone(), result[1].clone()))
+}
+
 fn compile(api: &builder::Api, [count, mode]: Geometry) -> Result<crate::drift::HostExecutable> {
     let params_shape = [1, 1, 1, 4];
     let shape = [1, 1, 1, count * mode.max(1)];

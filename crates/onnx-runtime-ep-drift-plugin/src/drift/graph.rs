@@ -1452,6 +1452,36 @@ fn compile_graph(
             continue;
         }
         if node.is_default_domain()
+            && node.op_type == "Range"
+            && opset >= 11
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && node.attributes.is_empty()
+            && let ([Some(start), Some(limit), Some(delta)], [Some(output)]) =
+                (node.inputs.as_slice(), node.outputs.as_slice())
+            && [*start, *limit, *delta, *output]
+                .into_iter()
+                .all(|value| graph.value(value).dtype == DataType::Int64)
+            && [*start, *limit, *delta].into_iter().all(|value| {
+                logical_shape(graph, value).is_ok_and(|shape| shape.is_empty())
+            })
+            && constant_i64_tensor(graph, node, 2, 0).is_ok_and(|delta| delta == [1])
+            && let [count] = logical_shape(graph, *output)?.as_slice()
+            && let Ok(count) = i32::try_from(*count)
+            && (1..=(i32::MAX - 3) / 2).contains(&count)
+        {
+            let start = bind_value(graph, &mut builder, &mut values, *start)?;
+            let limit = bind_value(graph, &mut builder, &mut values, *limit)?;
+            let target = tensor(graph, *output)?;
+            let (value, status) = crate::range::emit_unit_i64_graph(
+                &mut builder, &start, &limit, target, count,
+            )
+            .map_err(|error| unsupported(node, error))?;
+            values.insert(*output, value);
+            failed.push(status);
+            continue;
+        }
+        if node.is_default_domain()
             && node.op_type == "TopK"
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
@@ -4330,7 +4360,7 @@ impl Kernel for GraphKernel {
                 .host_bytes()?;
             if status != 0_f32.to_ne_bytes() {
                 return Err(invalid(
-                    "whole graph index is outside the selected axis, packed row table, or packed expert bank",
+                    "whole graph index is outside the selected axis or packed table, or Range limits disagree with its output shape",
                 ));
             }
         }

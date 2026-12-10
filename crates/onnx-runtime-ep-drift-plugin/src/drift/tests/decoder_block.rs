@@ -3361,6 +3361,51 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_int64_unit_range_checks_extent() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{DataType, DeviceId, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = ir();
+    let start = graph.create_value(DataType::Int64, static_shape([]));
+    let end = graph.create_value(DataType::Int64, static_shape([]));
+    let delta = graph.create_value(DataType::Int64, static_shape([]));
+    graph.initializers.insert(delta, WeightRef::Inline(Arc::new(TensorData::from_raw(
+        DataType::Int64, vec![], 1_i64.to_le_bytes().to_vec(),
+    ))));
+    let output = graph.create_value(DataType::Int64, static_shape([3]));
+    graph.add_input(start);
+    graph.add_input(end);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0), "Range", vec![Some(start), Some(end), Some(delta)], vec![output],
+    ));
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    for lower in [-1_i64, (1_i64 << 32) - 1] {
+        let mut actual = [0_i64; 3];
+        let step = |end, actual: &mut [i64; 3]| {
+            let scalar = |value: &i64| TensorView::new(
+                DevicePtr(std::ptr::from_ref(value).cast()),
+                DataType::Int64, &[], &[], DeviceId::cpu(),
+            );
+            kernel.execute(
+                &[scalar(&lower), scalar(&end)],
+                &mut [TensorMut::new(
+                    DevicePtrMut(actual.as_mut_ptr().cast()), DataType::Int64, &[3], &[1], DeviceId::cpu(),
+                )],
+            )
+        };
+        step(lower + 3, &mut actual)?;
+        assert_eq!(actual, [lower, lower + 1, lower + 2]);
+        assert!(step(lower + 2, &mut actual).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_int64_xor_and_mod() -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use onnx_runtime_ir::{DataType, DeviceId, Node, NodeId, static_shape};
