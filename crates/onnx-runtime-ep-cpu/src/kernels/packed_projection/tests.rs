@@ -365,6 +365,69 @@ fn q8_0_dispatch_block_dots_are_bit_identical_to_scalar_at_byte_extremes() {
                 dispatched.to_bits(),
                 "{format:?} blocks={blocks}"
             );
+            let tile: Vec<Vec<u8>> = (0..TILE_ROWS)
+                .map(|lane| {
+                    let mut row = activations.clone();
+                    for activation in row.chunks_exact_mut(ACTIVATION_BYTES) {
+                        activation[..2].copy_from_slice(
+                            &half::f16::from_f32(0.25 + lane as f32).to_le_bytes(),
+                        );
+                        activation[2..].rotate_left(lane * 7);
+                    }
+                    row
+                })
+                .collect();
+            let dots = q8_0_rows4_dot(
+                format,
+                0,
+                &weights,
+                std::array::from_fn(|lane| tile[lane].as_slice()),
+            )
+            .unwrap();
+            for (lane, dot) in dots.iter().enumerate() {
+                let expected = q8_0_row_dot_scalar(format, 0, &weights, &tile[lane]).unwrap();
+                assert_eq!(
+                    dot.to_bits(),
+                    expected.to_bits(),
+                    "{format:?} blocks={blocks} tile lane={lane}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn q8_0_row_tiles_and_tails_are_bit_identical_to_single_row_projections() {
+    for format in [BlockFormat::Q8_0, BlockFormat::Onnx(Format::Q4_0)] {
+        let (k, n) = (96usize, 11usize);
+        let packed = weights(format, k, n);
+        let bias: Vec<_> = (0..n).map(|i| i as f32 * 0.5 - 2.).collect();
+        let plan = PackedProjectionPlan::for_current_pool(ActivationArithmetic::Q8_0);
+        let run = |x: &[f32], m: usize| {
+            let layout = plan.layout(m, k, n).unwrap();
+            let mut backing = vec![0f32; layout.bytes() / 4];
+            let mut scratch = ProjectionScratch::test_binding(&mut backing);
+            let mut output = vec![f32::NAN; m * n];
+            plan.project(
+                format,
+                &packed,
+                x,
+                m,
+                k,
+                n,
+                Some(&bias),
+                &mut scratch,
+                &mut output,
+            )
+            .unwrap();
+            output.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        for m in [TILE_ROWS, TILE_ROWS + 1, 2 * TILE_ROWS + 3] {
+            let x: Vec<_> = (0..m * k)
+                .map(|i| ((i * 31 % 89) as f32 - 44.) / 17.)
+                .collect();
+            let rows: Vec<_> = x.chunks_exact(k).flat_map(|row| run(row, 1)).collect();
+            assert_eq!(run(&x, m), rows, "{format:?} m={m}");
         }
     }
 }

@@ -268,6 +268,28 @@ fn q8_0_row_dot(
     q8_0_row_dot_scalar(format, feature, weights, activations)
 }
 
+/// Activation rows per Q8_0/Q4_0 weight-row tile (tinyBLAS-style GEMM reuse).
+const TILE_ROWS: usize = 4;
+
+/// [`TILE_ROWS`] outputs for one weight row, each bit-identical to
+/// [`q8_0_row_dot`] on the same activation row.
+fn q8_0_rows4_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: [&[u8]; TILE_ROWS],
+) -> Result<[f32; TILE_ROWS]> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { q8_0_avx2::rows4_dot(format, feature, weights, activations) };
+    }
+    let mut sums = [0f32; TILE_ROWS];
+    for (sum, activation) in sums.iter_mut().zip(activations) {
+        *sum = q8_0_row_dot_scalar(format, feature, weights, activation)?;
+    }
+    Ok(sums)
+}
 fn q8_0_row_dot_scalar(
     format: DotFormat,
     feature: usize,
@@ -403,11 +425,25 @@ fn project_q8(
         for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
             let feature = first + local;
             let weights = &packed[feature * stride..(feature + 1) * stride];
-            for (row, value) in values.iter_mut().enumerate() {
-                let activation =
-                    &activations[row * activation_stride..(row + 1) * activation_stride];
-                *value = q8_0_row_dot(format, feature, weights, activation)?
-                    + bias.map_or(0., |bias| bias[feature]);
+            let bias = bias.map_or(0., |bias| bias[feature]);
+            let activation =
+                |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+            let mut tiles = values.chunks_exact_mut(TILE_ROWS);
+            for (tile, values) in (&mut tiles).enumerate() {
+                let first = tile * TILE_ROWS;
+                let dots = q8_0_rows4_dot(
+                    format,
+                    feature,
+                    weights,
+                    std::array::from_fn(|lane| activation(first + lane)),
+                )?;
+                for (value, dot) in values.iter_mut().zip(dots) {
+                    *value = dot + bias;
+                }
+            }
+            let first = rows - rows % TILE_ROWS;
+            for row in first..rows {
+                values[row] = q8_0_row_dot(format, feature, weights, activation(row))? + bias;
             }
         }
         Ok(())
@@ -421,7 +457,7 @@ fn project_q8(
     }
     onnx_runtime_ep_api::record_kernel_variant!(
         "packed_projection.q8_0",
-        "grouped Q8 activation integer dots: rows={rows}, K={k}, N={n}"
+        "grouped Q8 activation integer dots (4-row weight-reuse tiles, row tails): rows={rows}, K={k}, N={n}"
     );
     Ok(())
 }

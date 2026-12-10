@@ -91,3 +91,55 @@ pub(super) unsafe fn row_dot(
     }
     Ok(sum)
 }
+
+/// Four activation rows against one weight row: each weight block is loaded,
+/// unpacked and scale-checked once, then dotted with every activation row.
+/// Per output, block integers and the f32 combine order equal [`row_dot`].
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn rows4_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: [&[u8]; super::TILE_ROWS],
+) -> Result<[f32; super::TILE_ROWS]> {
+    let mut sums = [0f32; super::TILE_ROWS];
+    for (block, weight) in weights.chunks_exact(format.bytes()).enumerate() {
+        let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
+        if !scale.is_finite() {
+            return Err(error(format!(
+                "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        // SAFETY: AVX2 is enabled on this function; `weight` is a complete
+        // block and every activation row holds `blocks` complete blocks.
+        unsafe {
+            let codes = match format {
+                DotFormat::Q8_0 => _mm256_loadu_si256(weight.as_ptr().add(2).cast()),
+                DotFormat::Q4_0 => {
+                    let packed = _mm_loadu_si128(weight.as_ptr().add(2).cast());
+                    let nibbles = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+                    _mm256_and_si256(nibbles, _mm256_set1_epi8(0x0f))
+                }
+            };
+            for (sum, activation) in sums.iter_mut().zip(activations) {
+                let activation =
+                    &activation[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES];
+                let a = _mm256_loadu_si256(activation.as_ptr().add(2).cast());
+                let dot = match format {
+                    DotFormat::Q8_0 => horizontal_sum(signed_dot(codes, a)),
+                    DotFormat::Q4_0 => {
+                        let ones = _mm256_set1_epi16(1);
+                        let products = _mm256_madd_epi16(_mm256_maddubs_epi16(codes, a), ones);
+                        let total =
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), a), ones);
+                        horizontal_sum(products) - 8 * horizontal_sum(total)
+                    }
+                };
+                let activation_scale =
+                    half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
+                *sum += dot as f32 * (scale * activation_scale);
+            }
+        }
+    }
+    Ok(sums)
+}
