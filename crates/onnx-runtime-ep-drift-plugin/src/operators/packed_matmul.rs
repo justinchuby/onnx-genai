@@ -265,7 +265,13 @@ pub(crate) fn emit_graph(
     // block accumulation order within each column.
     let ordered_rows = subgroup && (2..=ROW_TILE).contains(&rows);
     let subgroup = subgroup && rows == 1;
-    let dot = q8_bank(block_bytes, matrix.row_bytes, 0, "column");
+    let dot = if subgroup {
+        // The 32-lane capability is provided by Metal. Its buffer handle
+        // lets the shader read the original, half-aligned Q8_0 blocks.
+        metal_q8_dot(blocks)
+    } else {
+        q8_bank(block_bytes, matrix.row_bytes, 0, "column")
+    };
     let dot = if let Some([groups, channels, head_width]) = head_view {
         let slices = head_width / 4;
         dot.replace(
@@ -834,6 +840,31 @@ MAIN_FUNCTION($0) {{
   }}
   if (part == 0) args.output.Write(result, row, 0, slice);
 }}
+"#
+    )
+}
+
+fn metal_q8_dot(blocks: usize) -> String {
+    format!(
+        r#"
+    struct Q8Block {{ half scale; char values[32]; }};
+    device const Q8Block* weights =
+        reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+    for (int block = first_block; block < last_block; block += step) {{
+      device const Q8Block& packed = weights[column * {blocks} + block];
+      float dot = 0.0f;
+      for (int word = 0; word < 8; ++word) {{
+        float4 x = args.x.Read(row, 0, block * 8 + word);
+        float4 q;
+        q.x = packed.values[4 * word];
+        q.y = packed.values[4 * word + 1];
+        q.z = packed.values[4 * word + 2];
+        q.w = packed.values[4 * word + 3];
+        float4 product = x * q;
+        dot += product.x + product.y + product.z + product.w;
+      }}
+      total += float(packed.scale) * dot;
+    }}
 "#
     )
 }
