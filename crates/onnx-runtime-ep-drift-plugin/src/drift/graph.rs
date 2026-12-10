@@ -931,6 +931,13 @@ fn compile_graph(
             }
         }
     }
+    if graph_timer().is_some() {
+        eprintln!(
+            "drift-packed-f16-cache attention_reads={} rhs_matmuls={}",
+            packed_cache_casts.len(),
+            packed_rhs_matmuls.len()
+        );
+    }
     let mut prefill_transposes = Vec::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for add in graph.nodes.values() {
