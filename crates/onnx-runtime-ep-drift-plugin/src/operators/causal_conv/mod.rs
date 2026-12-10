@@ -234,7 +234,7 @@ impl Spec {
         builder: &mut crate::drift::builder::Builder,
         inputs: &[Option<crate::drift::builder::Value>],
         shapes: &[Vec<usize>],
-        parts: Option<[i32; 3]>,
+        parts: Option<[[i32; 2]; 3]>,
         x_is_prefix: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -258,8 +258,8 @@ impl Spec {
             ));
         }
         if let Some(parts) = parts
-            && (batch != 1 || length != 1 || parts.iter().sum::<i32>() != channels
-                || parts.iter().any(|&width| width <= 0 || width % 4 != 0))
+            && (batch != 1 || length != 1 || parts.iter().map(|[columns, width]| columns * width).sum::<i32>() != channels
+                || parts.iter().any(|&[columns, width]| columns <= 0 || width <= 0 || width % 4 != 0))
         {
             return Err(error("convolution output parts must cover one aligned channel row"));
         }
@@ -317,8 +317,8 @@ impl Spec {
         );
         let mut targets = Vec::new();
         if let Some(parts) = parts {
-            for (name, width) in [c"part0", c"part1", c"part2"].into_iter().zip(parts) {
-                targets.push((name, Tensor::new(flat(width), Scalar::F32)?));
+            for (name, [columns, width]) in [c"part0", c"part1", c"part2"].into_iter().zip(parts) {
+                targets.push((name, Tensor::new([1, 1, columns, width], Scalar::F32)?));
             }
         } else {
             targets.push((c"dst", Tensor::new(flat(count), Scalar::F32)?));

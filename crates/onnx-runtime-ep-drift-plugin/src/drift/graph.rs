@@ -603,6 +603,28 @@ fn conv_channel_parts(
     (a == b && c == d && e == channels).then_some((*transpose, [first, second, third]))
 }
 
+// A sole static reshape can consume the convolution directly in head layout.
+fn conv_part_reshape(graph: &Graph, part: ValueId, width: i32) -> Option<(NodeId, ValueId, [i32; 2])> {
+    if graph.outputs.contains(&part) {
+        return None;
+    }
+    let uses = graph.uses(part);
+    let [(id, 0)] = uses.as_slice() else { return None };
+    let reshape = graph.node(*id);
+    let ([Some(_), Some(shape)], [Some(output)]) =
+        (reshape.inputs.as_slice(), reshape.outputs.as_slice()) else { return None };
+    if !reshape.is_default_domain() || reshape.op_type != "Reshape"
+        || !reshape.overload.is_empty() || reshape.has_runtime_artifact()
+        || !reshape.attributes.is_empty() || !graph.is_constant_initializer(*shape)
+        || graph.value(*output).dtype != DataType::Float32
+    {
+        return None;
+    }
+    let [1, 1, heads, depth] = tensor(graph, *output).ok()?.shape() else { return None };
+    (heads > 1 && depth > 0 && depth % 4 == 0 && heads.checked_mul(depth) == Some(width))
+        .then_some((*id, *output, [heads, depth]))
+}
+
 // Track the permutation separately when a scalar gate transpose feeds
 // only a shape view and that view feeds only recurrence.
 fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId, [i32; 2])>> {
@@ -1255,22 +1277,34 @@ fn compile_graph(
             } else {
                 None
             };
+            let part_views = parts.map(|(_, slots)| slots.map(|(_, part, width)| {
+                conv_part_reshape(graph, part, width).filter(|&(_, output, _)| {
+                    l2_normalizations.values().any(|&input| input == output)
+                })
+            }));
+            let part_layouts = parts.zip(part_views).map(|((_, slots), views)| {
+                std::array::from_fn(|i| views[i].map_or([1, slots[i].2], |(_, _, layout)| layout))
+            });
             let mut results = spec
                 .emit_graph(
                     &mut builder,
                     &inputs,
                     &shapes,
-                    parts.map(|(_, slots)| slots.map(|(_, _, width)| width)),
+                    part_layouts,
                     prefix.is_some(),
                 )
                 .map_err(|error| unsupported(node, error))?
                 .into_iter();
             let mut outputs = node.output_values();
-            if let Some((transpose, parts)) = parts {
+            if let Some(((transpose, parts), views)) = parts.zip(part_views) {
                 skipped_views.insert(transpose);
                 outputs.next();
-                for (slice, value, _) in parts {
+                for ((slice, mut value, _), view) in parts.into_iter().zip(views) {
                     skipped_views.insert(slice);
+                    if let Some((reshape, output, _)) = view {
+                        skipped_views.insert(reshape);
+                        value = output;
+                    }
                     values.insert(
                         value,
                         results.next().expect("three convolution channel outputs"),

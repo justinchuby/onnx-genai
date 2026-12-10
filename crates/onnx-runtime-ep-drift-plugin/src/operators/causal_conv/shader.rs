@@ -80,7 +80,7 @@ pub(super) fn convolution(
     silu: bool,
     present: bool,
     channel_weights: bool,
-    parts: Option<[i32; 3]>,
+    parts: Option<[[i32; 2]; 3]>,
     [grid_x, grid_y, _]: [i32; 3],
 ) -> String {
     let bias = if bias {
@@ -119,16 +119,20 @@ pub(super) fn convolution(
     } else {
         String::new()
     };
-    let (output_slices, output_channels, write) = if let Some([first, second, _]) = parts {
-        let first = first / 4;
-        let second = first + second / 4;
-        (
-            (channels / 4).to_string(),
-            channels.to_string(),
-            format!("if (slice < {first}) args.part0.Write(result, 0, 0, slice); \
-                     else if (slice < {second}) args.part1.Write(result, 0, 0, slice - {first}); \
-                     else args.part2.Write(result, 0, 0, slice - {second});"),
-        )
+    let (output_slices, output_channels, write) = if let Some(parts) = parts {
+        let mut start = 0;
+        let mut write = String::new();
+        for (i, [columns, width]) in parts.into_iter().enumerate() {
+            let slices = width / 4;
+            let end = start + columns * slices;
+            let local = format!("(slice - {start})");
+            let prefix = if i == 0 { "" } else { "else " };
+            write.push_str(&format!(
+                "{prefix}if (slice < {end}) args.part{i}.Write(result, {local} / {slices}, 0, {local} % {slices}); "
+            ));
+            start = end;
+        }
+        ((channels / 4).to_string(), channels.to_string(), write)
     } else {
         ("args.dst.Slices()".into(), "args.dst.Channels()".into(),
          "args.dst.Write(result, 0, 0, slice);".into())
