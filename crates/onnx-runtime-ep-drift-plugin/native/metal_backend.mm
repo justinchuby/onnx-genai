@@ -612,17 +612,14 @@ public:
       }
       auto compile_options = options;
       if (device_->device.hasUnifiedMemory && model.subgraphs.empty()) {
-        const auto register_flat_port = [&](ml_drift::ValueId id, size_t min_bytes) {
+        const auto register_flat_port = [&](ml_drift::ValueId id, size_t min_bytes, bool allow_dense_shape) {
           const auto found = model.tensors.find(id);
           if (found == model.tensors.end()) return;
           const auto &descriptor = found->second;
           const auto shape = descriptor.GetBHWDCShape();
-          if ((descriptor.GetDataType() != ml_drift::DataType::kInt32 &&
-               descriptor.GetDataType() != ml_drift::DataType::kFloat32) ||
-              descriptor.GetStorageType() != ml_drift::TensorStorageType::kBuffer ||
-              shape.b != 1 || shape.h != 1 || shape.w != 1 || shape.d != 1 ||
-              shape.c <= 0 || shape.c % 4 != 0 ||
-              size_t(shape.c) * sizeof(uint32_t) < min_bytes)
+          if (FlatPortBytes(descriptor) < min_bytes ||
+              (!allow_dense_shape &&
+               (shape.b != 1 || shape.h != 1 || shape.w != 1)))
             return;
           compile_options.external_mutable_tensors.emplace(id, descriptor);
         };
@@ -646,12 +643,12 @@ public:
         for (const auto &[id, ref] : model.input_ids_and_refs) {
           if (!written.contains(id) && !output_ids.contains(id) &&
               !output_refs.contains(ref))
-            register_flat_port(id, kMinBorrowableInputBytes);
+            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/true);
         }
         for (const auto &[id, ref] : model.output_ids_and_refs) {
           if (!input_ids.contains(id) && !input_refs.contains(ref) &&
               output_ids.at(id) == 1 && output_refs.at(ref) == 1)
-            register_flat_port(id, kMinStagedBytes);
+            register_flat_port(id, kMinStagedBytes, /*allow_dense_shape=*/false);
         }
       }
       std::vector<bool> known_dispatches;
