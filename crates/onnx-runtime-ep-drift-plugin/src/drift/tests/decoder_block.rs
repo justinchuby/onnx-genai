@@ -2744,15 +2744,17 @@ fn metal_v5_whole_graph_clip_upper_bound_only() -> anyhow::Result<()> {
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_packed_expert_routes() -> anyhow::Result<()> {
     for tokens in [1, 2] {
-        check_whole_graph_packed_expert_routes(tokens, false)?;
-        check_whole_graph_packed_expert_routes(tokens, true)?;
+        check_whole_graph_packed_expert_routes(tokens, false, false)?;
+        check_whole_graph_packed_expert_routes(tokens, true, false)?;
     }
+    check_whole_graph_packed_expert_routes(2, false, true)?;
+    check_whole_graph_packed_expert_routes(2, true, true)?;
     Ok(())
 }
 
-fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow::Result<()> {
+fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool, local_topk: bool) -> anyhow::Result<()> {
     use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
-    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
@@ -2764,9 +2766,25 @@ fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow
     let routes = graph.create_value(DataType::Int64, static_shape([tokens, selections]));
     let decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
     let output = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
-    for id in [x, bank, routes] {
+    for id in [x, bank] {
         graph.add_input(id);
     }
+    let route_input = if local_topk {
+        assert_eq!((tokens, selections), (2, 2));
+        let scores = graph.create_value(DataType::Float32, static_shape([tokens, 2]));
+        let selected = graph.create_value(DataType::Float32, static_shape([tokens, selections]));
+        let k = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.initializers.insert(k, WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], (selections as i64).to_le_bytes().to_vec()).into(),
+        ));
+        graph.insert_node(Node::new(
+            NodeId(6), "TopK", vec![Some(scores), Some(k)], vec![selected, routes],
+        ));
+        scores
+    } else {
+        routes
+    };
+    graph.add_input(route_input);
     graph.add_output(output);
     let gate = if swiglu {
         graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]))
@@ -2852,6 +2870,7 @@ fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow
     let activation_shape = [tokens, 256];
     let route_shape = [tokens, selections];
     let route_strides = [selections as i64, 1];
+    let scores = [0_f32, 1., 1., 0.];
     let run = |indices: &[i64; 4], result: &mut [f32; 8]| {
         let cpu = DeviceId::cpu();
         let mut inputs = vec![
@@ -2870,8 +2889,8 @@ fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow
                 cpu,
             ),
             TensorView::new(
-                DevicePtr(indices.as_ptr().cast()),
-                DataType::Int64,
+                if local_topk { DevicePtr(scores.as_ptr().cast()) } else { DevicePtr(indices.as_ptr().cast()) },
+                if local_topk { DataType::Float32 } else { DataType::Int64 },
                 &route_shape,
                 &route_strides,
                 cpu,
@@ -2898,10 +2917,12 @@ fn check_whole_graph_packed_expert_routes(tokens: usize, swiglu: bool) -> anyhow
         )
     };
     let mut result = [0_f32; 8];
-    for invalid in [2, -1, 1_i64 << 32] {
-        let error = run(&[1, 0, 0, invalid], &mut result).unwrap_err();
-        assert!(error.to_string().contains("packed expert bank"), "{error}");
-        assert_eq!(result, [0.; 8]);
+    if !local_topk {
+        for invalid in [2, -1, 1_i64 << 32] {
+            let error = run(&[1, 0, 0, invalid], &mut result).unwrap_err();
+            assert!(error.to_string().contains("packed expert bank"), "{error}");
+            assert_eq!(result, [0.; 8]);
+        }
     }
     run(&[1, 0, 0, 1], &mut result)?;
     for (i, (actual, gate)) in result

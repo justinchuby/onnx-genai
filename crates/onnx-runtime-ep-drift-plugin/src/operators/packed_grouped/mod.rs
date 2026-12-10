@@ -303,12 +303,12 @@ pub(crate) fn emit_graph(
     )?;
     let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
     let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
-    let (routes, failed) = if tokens == 1
-        && index_words == 2
-        && topk_index_limit.is_some_and(|limit| limit <= layout.groups)
-    {
-        // A local TopK writes (expert id, zero) i64 words. For one token
-        // that is also the exact (expert id, token row) table.
+    let local_topk = index_words == 2
+        && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
+    let (routes, failed) = if local_topk {
+        // Local TopK already bounds every expert index and emits the same
+        // paired words; its high word is zero. The projection derives token
+        // rows from the selection count instead of materializing them.
         (indices, None)
     } else {
         let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
@@ -394,6 +394,11 @@ pub(crate) fn emit_graph(
         };
         (routes[0].clone(), Some(failed))
     };
+    let route_row = if local_topk && tokens > 1 {
+        shader::RouteRow::Selected(layout.selections)
+    } else {
+        shader::RouteRow::Encoded
+    };
     let bytes = expert_bytes(&metadata);
     let source = if let Some((up, _)) = &up {
         shader::separate_swiglu(
@@ -401,6 +406,7 @@ pub(crate) fn emit_graph(
             (up.format(), expert_bytes(up)),
             layout.n,
             layout.k,
+            route_row,
             subgroup,
         )
     } else {
@@ -412,6 +418,7 @@ pub(crate) fn emit_graph(
             bytes,
             bytes,
             None,
+            route_row,
             subgroup,
         )
     };
@@ -495,6 +502,7 @@ pub(crate) fn emit_graph(
             bytes,
             bytes,
             Some(0),
+            shader::RouteRow::Output,
             subgroup,
         );
         let slices = (width as u32).div_ceil(4);
@@ -597,6 +605,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         gate_bytes,
         expert_bytes,
         None,
+        shader::RouteRow::Encoded,
         subgroup,
     );
     let down_shader = down.as_ref().map(|down| {
@@ -608,6 +617,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             0,
             expert_bytes,
             Some(gate_bytes + up_bytes),
+            shader::RouteRow::Output,
             subgroup,
         )
     });

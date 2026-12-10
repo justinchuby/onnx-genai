@@ -25,6 +25,23 @@ MAIN_FUNCTION($0) {
     .replace("${lane}", SWIGLU_LANE)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RouteRow {
+    Encoded,
+    Selected(usize),
+    Output,
+}
+
+impl RouteRow {
+    fn expression(self) -> String {
+        match self {
+            Self::Encoded => "route[slot + 1]".into(),
+            Self::Selected(selections) => format!("row / {selections}"),
+            Self::Output => "row".into(),
+        }
+    }
+}
+
 pub(super) fn projection(
     format: Format,
     up: Option<(Format, usize)>,
@@ -33,6 +50,7 @@ pub(super) fn projection(
     gate_bytes: usize,
     expert_bytes: usize,
     down_offset: Option<usize>,
+    route_row: RouteRow,
     subgroup: bool,
 ) -> String {
     let segments = up.map_or(1, |(_, segments)| segments);
@@ -65,7 +83,7 @@ pub(super) fn projection(
         segments,
         n,
         k,
-        down_offset.is_some(),
+        route_row,
         subgroup,
     )
 }
@@ -75,6 +93,7 @@ pub(super) fn separate_swiglu(
     up: (Format, usize),
     n: usize,
     k: usize,
+    route_row: RouteRow,
     subgroup: bool,
 ) -> String {
     let (gate_format, gate_bytes) = gate;
@@ -105,7 +124,7 @@ pub(super) fn separate_swiglu(
             .replace("args.weights.", "args.up_weights.");
         format!("{gate}\n{up}")
     };
-    projection_source(&projections, true, 1, n, k, false, subgroup)
+    projection_source(&projections, true, 1, n, k, route_row, subgroup)
 }
 
 // Preserve a four-lane multiply-add per selection, as in the separate mixture shader.
@@ -201,7 +220,7 @@ fn projection_source(
     segments: usize,
     n: usize,
     k: usize,
-    down: bool,
+    route_row: RouteRow,
     subgroup: bool,
 ) -> String {
     let combine = if segments > 1 {
@@ -211,7 +230,7 @@ fn projection_source(
     } else {
         "result[lane] = gate;"
     };
-    let token = if down { "row" } else { "route[slot + 1]" };
+    let token = route_row.expression();
     let (segment, second, write) = if segments > 1 {
         (
             format!("int part = ucl::GetGlobalId<1>(); if (part >= {segments}) return;"),
