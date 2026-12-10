@@ -219,18 +219,24 @@ pub(crate) fn emit_graph(
     if matrix.weights != DataType::Uint8 {
         let result = if rows == 1 && depth.is_multiple_of(4) {
             let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
-            let partial_shape = [1, partials as i32, 1, columns as i32];
+            // The native sum combines sixteen partials in increasing order.
+            // Keep those partials local for narrow, otherwise dispatch-bound projections.
+            let fused = partials == 16 && columns.div_ceil(4) <= 32
+                && subgroup && builder.supports_x_workgroup(16)?;
+            let partial_shape = [1, if fused { 1 } else { partials as i32 }, 1, columns as i32];
+            let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
+            let group = fused.then_some([16, 1, 1]);
             // SAFETY: half_dot reads one row and indexes only validated packed words.
             let partial = unsafe {
                 builder.shader(
-                    &half_dot(matrix.weights, columns, depth, partials),
+                    &half_dot(matrix.weights, columns, depth, partials, fused),
                     &[(c"x", &activation), (c"weights", weights)],
                     &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
-                    None,
-                    None,
+                    launch,
+                    group,
                 )
             }?;
-            if partials == 1 {
+            if fused || partials == 1 {
                 partial[0].clone()
             } else {
                 builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
@@ -516,7 +522,7 @@ impl Kernel for PackedMatMul {
                             words,
                             output,
                             half_partials as i32,
-                            &half_dot(self.matrix.weights, columns, k, half_partials),
+                            &half_dot(self.matrix.weights, columns, k, half_partials, false),
                         )?
                     } else {
                         builder::transposed_half_matrix(
@@ -981,7 +987,7 @@ fn widen_weight(dtype: DataType, name: &str, bits: &str) -> String {
 
 // Decode reuses each packed weight once. Read four consecutive FP16/BF16
 // values together and accumulate directly, avoiding a widened RHS tensor.
-fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize) -> String {
+fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize, fused: bool) -> String {
     let vectors = k / 4;
     let vectors_per_partial = vectors.div_ceil(partials);
     let decode = [
@@ -992,13 +998,30 @@ fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize) -> Strin
     ]
     .map(|(name, bits)| widen_weight(dtype, name, bits))
     .join("\n");
+    let (geometry, write) = if fused {
+        (
+            "__local float4 sums[16]; int part = ucl::GetLocalId<0>(); int slice = ucl::GetGroupId<2>();",
+            r#"sums[part] = result;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0) {
+    float4 total = ucl::Init<float4>(0.0f);
+    for (int p = 0; p < 16; ++p) total += sums[p];
+    args.output.Write(total, 0, 0, slice);
+  }"#,
+        )
+    } else {
+        (
+            r#"int part = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<0>() >= args.output.Width() ||
+      part >= args.output.Height() || slice >= args.output.Slices()) return;"#,
+            "args.output.Write(result, 0, part, slice);",
+        )
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int part = ucl::GetGlobalId<1>();
-  int slice = ucl::GetGlobalId<2>();
-  if (ucl::GetGlobalId<0>() >= args.output.Width() ||
-      part >= args.output.Height() || slice >= args.output.Slices()) return;
+  {geometry}
   int first = part * {vectors_per_partial};
   int last = min(first + {vectors_per_partial}, {vectors});
   float4 result = ucl::Init<float4>(0.0f);
@@ -1021,7 +1044,7 @@ MAIN_FUNCTION($0) {{
     }}
     result[lane] = accum.x + accum.y + accum.z + accum.w;
   }}
-  args.output.Write(result, 0, part, slice);
+  {write}
 }}
 "#
     )
