@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -543,6 +544,8 @@ std::optional<ImportedInput> ImportFlatInput(
 struct ScopedTensorBinding {
   ScopedTensorBinding(ml_drift::metal::InferenceContext &inference, bool &valid)
       : inference(inference), valid(valid) {}
+  ScopedTensorBinding(const ScopedTensorBinding &) = delete;
+  ScopedTensorBinding &operator=(const ScopedTensorBinding &) = delete;
 
   ml_drift::metal::InferenceContext &inference;
   bool &valid;
@@ -841,8 +844,8 @@ public:
       std::vector<bool> has_staged_output(output_ids.size(), false);
       std::vector<std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter>>
           flat_outputs(output_ids.size());
-      std::vector<std::unique_ptr<ScopedTensorBinding>> borrowed_ports;
-      borrowed_ports.reserve(mappings.size());
+      // Bindings hold tensor addresses until the command buffer completes.
+      std::deque<ScopedTensorBinding> borrowed_ports;
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
       for (size_t i = 0; i < output_ids.size(); ++i) {
@@ -854,8 +857,7 @@ public:
           auto &idle = *external->second;
           if (shared && shared->device.get() == device_.get() &&
               shared->buffer.length == bytes) {
-            auto &binding = *borrowed_ports.emplace_back(
-                std::make_unique<ScopedTensorBinding>(inference_, bindings_valid_));
+            auto &binding = borrowed_ports.emplace_back(inference_, bindings_valid_);
             Check("Create borrowed ML Drift Metal output",
                   ml_drift::metal::CreateTensorSharedBuffer(
                       shared->buffer, idle.GetDescriptor(), &binding.borrowed));
@@ -922,8 +924,7 @@ public:
             }
           }
           if (imported) {
-            auto &binding = *borrowed_ports.emplace_back(
-                std::make_unique<ScopedTensorBinding>(inference_, bindings_valid_));
+            auto &binding = borrowed_ports.emplace_back(inference_, bindings_valid_);
             Check("Create borrowed ML Drift Metal input",
                   ml_drift::metal::CreateTensorSharedBuffer(
                       imported->buffer, descriptor, &binding.borrowed, imported->offset));
@@ -1248,7 +1249,7 @@ public:
         }
       }
       for (auto &binding : borrowed_ports) {
-        Check("Restore ML Drift Metal port after borrowed run", binding->Restore());
+        Check("Restore ML Drift Metal port after borrowed run", binding.Restore());
       }
       size_t released_input_staging_bytes = 0;
       for (const auto &[slot, copied] : pending_stable_imports) {
