@@ -886,13 +886,15 @@ fn compile_graph(
 
     let mut skipped_views = std::collections::HashSet::new();
     let mut l2_normalizations = HashMap::new();
+    let mut l2_divides = std::collections::HashSet::new();
     let mut direct_matmuls = HashMap::new();
     let mut prefill_transposes = Vec::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for add in graph.nodes.values() {
-            if let Some(([square, reduce], input)) = l2_square_reduction(graph, add) {
+            if let Some(([square, reduce, divide], input)) = l2_square_reduction(graph, add) {
                 skipped_views.insert(square);
                 l2_normalizations.insert(reduce, input);
+                l2_divides.insert(divide);
             }
         }
         for transpose in graph.nodes.values() {
@@ -905,6 +907,47 @@ fn compile_graph(
             }
         }
     }
+    let paired_recurrent_l2: HashMap<_, _> = graph.nodes.values().filter_map(|node| {
+        if !crate::linear_attention::matches(node, graph.effective_opset(node)?)
+            || !node.overload.is_empty() || node.has_runtime_artifact()
+        {
+            return None;
+        }
+        let pair = |slot: u32| {
+            let output = node.inputs.get(slot as usize).copied().flatten()?;
+            let reshape = graph.node(graph.value(output).producer?);
+            let [Some(divided), Some(shape)] = reshape.inputs.as_slice() else {
+                return None;
+            };
+            if !reshape.is_default_domain() || reshape.op_type != "Reshape"
+                || !reshape.overload.is_empty() || reshape.has_runtime_artifact()
+                || !reshape.attributes.is_empty() || !graph.is_constant_initializer(*shape)
+                || graph.outputs.contains(&output)
+                || graph.uses(output).as_slice() != [(node.id, slot)]
+                || graph.outputs.contains(divided)
+                || graph.uses(*divided).as_slice() != [(reshape.id, 0)]
+            {
+                return None;
+            }
+            let divide = graph.value(*divided).producer?;
+            if !l2_divides.contains(&divide) {
+                return None;
+            }
+            let [Some(input), Some(norm)] = graph.node(divide).inputs.as_slice() else {
+                return None;
+            };
+            Some((divide, reshape.id, *input, *norm, output))
+        };
+        let q = pair(0)?;
+        let k = pair(1)?;
+        if logical_shape(graph, q.2).ok()? != logical_shape(graph, k.2).ok()?
+            || device_info.max_buffer_arguments < 6
+        {
+            return None;
+        }
+        skipped_views.extend([q.0, q.1, k.0, k.1]);
+        Some((node.id, [q, k]))
+    }).collect();
     let mut paired_matmuls =
         pair_ordered_matmuls(graph, &order, &mut direct_matmuls, &mut skipped_views)?;
     // Keep unmatched prefill projections on the native matrix path.
@@ -1342,6 +1385,31 @@ fn compile_graph(
                     node,
                     "whole-graph recurrence requires FP32 ports",
                 ));
+            }
+            if let Some(&[(_, _, q, q_norm, q_out), (_, _, k, k_norm, k_out)]) =
+                paired_recurrent_l2.get(&node.id)
+            {
+                let target = tensor(graph, q)?;
+                let q = bind_value(graph, &mut builder, &mut values, q)?;
+                let k = bind_value(graph, &mut builder, &mut values, k)?;
+                let q_norm = bind_value(graph, &mut builder, &mut values, q_norm)?;
+                let k_norm = bind_value(graph, &mut builder, &mut values, k_norm)?;
+                let [_, _, heads, width] = target.shape();
+                // SAFETY: each invocation covers an aligned vector within one
+                // head and exactly one of the equally shaped output tensors.
+                let mut normalized = unsafe {
+                    builder.shader(
+                        PAIRED_L2_DIVIDE,
+                        &[(c"q", &q), (c"k", &k), (c"q_norm", &q_norm), (c"k_norm", &k_norm)],
+                        &[(c"q_out", target), (c"k_out", target)],
+                        Some([heads as u32, (width / 4) as u32, 2]),
+                        None,
+                    )
+                }?.into_iter();
+                for (output, normalized) in [q_out, k_out].into_iter().zip(&mut normalized) {
+                    let logical = tensor(graph, output)?.shape();
+                    values.insert(output, builder.reshape(&normalized, logical)?);
+                }
             }
             let inputs = node
                 .inputs
@@ -2162,8 +2230,24 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
+const PAIRED_L2_DIVIDE: &str = r#"
+MAIN_FUNCTION($0) {
+  int head = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<1>();
+  int port = ucl::GetGlobalId<2>();
+  if (head >= args.q_out.Width() || slice >= args.q_out.Slices() || port >= 2) return;
+  if (port == 0) {
+    float4 norm = ucl::Init<float4>(args.q_norm.Read(head, 0, 0).x);
+    args.q_out.Write(args.q.Read(head, 0, slice) / norm, head, 0, slice);
+  } else {
+    float4 norm = ucl::Init<float4>(args.k_norm.Read(head, 0, 0).x);
+    args.k_out.Write(args.k.Read(head, 0, slice) / norm, head, 0, slice);
+  }
+}
+"#;
+
 // Recognize the exclusive square and sum in a per-head L2 normalization.
-fn l2_square_reduction(graph: &Graph, add: &Node) -> Option<([NodeId; 2], ValueId)> {
+fn l2_square_reduction(graph: &Graph, add: &Node) -> Option<([NodeId; 3], ValueId)> {
     let standard = |node: &Node, op, version| {
         node.is_default_domain()
             && node.op_type == op
@@ -2249,7 +2333,7 @@ fn l2_square_reduction(graph: &Graph, add: &Node) -> Option<([NodeId; 2], ValueI
     {
         return None;
     }
-    Some(([square.id, reduction.id], *x))
+    Some(([square.id, reduction.id, divide.id], *x))
 }
 
 fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduction> {
