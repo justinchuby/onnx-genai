@@ -217,6 +217,29 @@ class RealtimeDemo(unittest.TestCase):
         self.assertIn("total 0.70 s", metrics)
         self.assertIn("Prefill is not separately timed", metrics)
 
+    def test_word_timing_requires_a_lexical_boundary_not_done_or_opening_punctuation(self):
+        self.connect()
+        self.page.evaluate("window.tick = 100; performance.now = () => tick")
+        self.begin("word")
+        self.page.evaluate("tick = 200")
+        self.emit({"type": "response.output_text.delta", "response_id": "word", "delta": "   "})
+        self.assertIn("first text none yet", self.page.locator("#metrics").inner_text())
+        self.emit({"type": "response.output_text.delta", "response_id": "word", "delta": "( "})
+        self.assertIn("first complete word none yet", self.page.locator("#metrics").inner_text())
+        self.page.evaluate("tick = 400")
+        self.emit({"type": "response.output_text.delta", "response_id": "word", "delta": "Four."})
+        self.assertIn("first complete word 0.30 s", self.page.locator("#metrics").inner_text())
+        self.page.evaluate("tick = 900")
+        self.emit({"type": "response.done", "response": {
+            "id": "word", "status": "completed", "stop_reason": "model"}})
+        self.assertIn("first complete word 0.30 s", self.page.locator("#metrics").inner_text())
+        self.begin("undelimited")
+        self.emit({"type": "response.output_text.delta", "response_id": "undelimited", "delta": "Four"})
+        self.page.evaluate("tick = 1200")
+        self.emit({"type": "response.done", "response": {
+            "id": "undelimited", "status": "completed", "stop_reason": "model"}})
+        self.assertIn("first complete word none yet", self.page.locator("#metrics").inner_text())
+
     def test_incomplete_response_discards_audio_and_stop_retains_completed_clip(self):
         self.connect()
         self.begin()

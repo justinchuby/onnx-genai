@@ -60,8 +60,9 @@ seconds. New turns, cancellation and disconnect reset the buffer indicators.
 Timing distinguishes submission-to-input-acknowledgement, first text fragment,
 first complete word, first PCM, and response-processing/total time. These include
 transport and orchestration; they are **not isolated prefill measurements**.
-The first-word marker requires a word boundary (or response end), not merely the
-first token fragment. Audio playback deliberately waits until generation ends;
+The first-word marker requires a lexical word followed by whitespace or terminal
+punctuation, not merely a token fragment or response end. Undelimited output
+leaves this marker unavailable. Audio playback deliberately waits until generation ends;
 this buffering wait is not a cache reload or time to first generated PCM.
 
 Successive text and recorded-audio turns use the **same WebSocket/model session**.

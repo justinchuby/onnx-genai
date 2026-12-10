@@ -447,8 +447,8 @@ async function receive(event) {
       if (response && event.response_id === responseAudio.id && !responseAudio.cancelled) {
         activeTurn.text.textContent += event.delta;
         generatedCharacters += [...event.delta].length; updateBuffer();
-        if (event.delta && firstText === null) firstText = (performance.now() - submitted) / 1000;
-        if (firstWord === null && /\S+(?:\s|[.!?;:,])/u.test(activeTurn.text.textContent)) {
+        if (/\S/u.test(event.delta) && firstText === null) firstText = (performance.now() - submitted) / 1000;
+        if (firstWord === null && /[\p{L}\p{N}]+(?:['\u2019-][\p{L}\p{N}]+)*(?:\s|[.!?;:,])/u.test(activeTurn.text.textContent)) {
           firstWord = (performance.now() - submitted) / 1000;
         }
         updateTiming();
@@ -477,7 +477,6 @@ async function receive(event) {
       const bytes = responseAudio.finish(event.response.id, state, reason);
       activeTurn.state.textContent = note;
       response = false; pending = false;
-      if (!cancelled && firstWord === null && activeTurn.text.textContent.trim()) firstWord = (performance.now() - submitted) / 1000;
       updateTiming(true);
       $("metrics").textContent += ` Stop: ${note}.`;
       if (bytes?.length) {
