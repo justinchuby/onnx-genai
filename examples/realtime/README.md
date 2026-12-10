@@ -45,6 +45,21 @@ discards it, including any late chunks for that response. Starting another turn
 stops old playback. Output slots limit both text tokens and audio frames, not
 seconds; the default 64 is suitable for a short mixed response.
 
+The connection badge stays visible independently of generation/playback state.
+The response panel counts actual received text characters and buffered PCM
+duration at the negotiated output rate. Generation progress is indeterminate
+because the final response length is unknown; playback shows elapsed/total
+seconds. New turns, cancellation and disconnect reset the buffer indicators.
+
+Successive text and recorded-audio turns use the **same WebSocket/model session**.
+The chronological transcript keeps each user message and assistant response,
+with per-turn audio replay; audio inputs are labeled as recordings, not invented
+transcriptions. **New conversation** or Disconnect clears local history and ends
+server context. Click Connect to begin again. The demo retains up to 20 turns
+and 32 MiB of decoded history audio; older replay buffers are explicitly marked
+as released if the audio limit is reached. Local form, microphone-permission and
+playback errors do not reset a healthy model conversation.
+
 ## Limitations and troubleshooting
 
 - Use localhost HTTP or HTTPS for microphone access, and allow the browser's
@@ -80,4 +95,7 @@ Set `REALTIME_DEMO_BROWSER` to an existing Chromium/Edge executable to avoid a
 browser download. Tests exercise PCM encoding/chunk joins, declared-rate playback,
 response cancellation and stale events, text/error handling, microphone
 start/stop/commit with a synthetic browser input device, and resource cleanup.
+They also cover same-socket multi-turn history/replay, generation/playback
+indicators, recoverable form/permission/playback errors, connection races,
+snapshotted response options and bounded history audio eviction.
 Synthetic-device testing is not a physical microphone or listening-quality test.

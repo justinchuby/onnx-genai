@@ -18,6 +18,14 @@
   #status { font-weight: 600; }
   #error { color: light-dark(#a30d16, #ff9492); white-space: pre-wrap; }
   #answer { white-space: pre-wrap; min-height: 50px; overflow-wrap: anywhere; }
+  #connection { display: inline-block; border: 1px solid; border-radius: 20px; padding: 3px 12px; }
+  #connection[data-state="connected"] { color: light-dark(#176a30, #7ee787); }
+  #connection[data-state="error"] { color: light-dark(#a30d16, #ff9492); }
+  progress { display: block; width: 100%; height: 20px; margin: 8px 0; }
+  .turn { padding: 12px; margin: 12px 0; border-left: 3px solid #8886; }
+  .turn[data-role="user"] { background: #8881; }
+  .turnText { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .turnState { font-size: .85rem; margin-left: 10px; }
   small, #metrics { color: light-dark(#555, #bbb); }
 </style>
 <h1>Native realtime demo</h1>
@@ -31,6 +39,10 @@
   <small>Model is the server's <code>--model-id</code>, not a GGUF file path.
     With one model worker, connect only one browser tab at a time.</small>
   <button id="connect">Connect</button><button id="disconnect" disabled>Disconnect</button>
+  <button id="reset">New conversation</button>
+  <p><small>Successive turns share one model session. Disconnect or New conversation clears
+    the displayed history and ends server context; click Connect to start again.</small></p>
+  <p>Connection: <span id="connection" data-state="disconnected" role="status">Disconnected</span></p>
   <p id="status" role="status" aria-live="polite">Disconnected</p>
   <small id="rates">Microphone: mono PCM16, resampled to 16000 Hz. Output rate comes from the session.</small>
   <p id="error" role="alert"></p>
@@ -53,12 +65,16 @@
     No API keys are stored or accepted: use a local, loopback-only server without API-key authentication.</small>
 </fieldset>
 <fieldset>
-  <legend>Assistant</legend>
+  <legend>Conversation</legend>
+  <p>Phase: <strong id="phase" role="status">Idle</strong></p>
+  <label id="progressLabel" for="progress">Response progress</label>
+  <progress id="progress" max="1" value="0" aria-describedby="buffer"></progress>
+  <output id="buffer" aria-live="polite">0.00 s audio buffered; 0 text characters received.</output>
   <button id="cancel" disabled>Cancel response</button>
   <button id="stopPlayback" disabled>Stop playback</button>
   <button id="replay" disabled>Replay audio</button>
   <p id="metrics">No response yet.</p>
-  <div id="answer" aria-live="polite"></div>
+  <div id="conversation" role="log" aria-label="User and assistant conversation" aria-live="polite"></div>
 </fieldset>
 <script>
 "use strict";
@@ -66,6 +82,8 @@ const $ = id => document.getElementById(id);
 const INPUT_RATE = 16000;
 const MAX_RECORD_SECONDS = 30;
 const MAX_RESPONSE_SECONDS = 120;
+const MAX_TURNS = 20;
+const MAX_HISTORY_AUDIO_BYTES = 32 * 1024 * 1024;
 
 function joinChunks(chunks, Type = Uint8Array) {
   const result = new Type(chunks.reduce((n, chunk) => n + chunk.length, 0));
@@ -134,17 +152,87 @@ class ResponseAudio {
 }
 
 let socket = null, ready = false, pending = false, pendingInput = null, response = false;
+let connecting = false, connectionEpoch = 0, pendingOptions = null;
 let outputRate = null, responseRate = null, started = 0, firstPcm = null;
 let playbackContext = null, playback = null, playable = null, playbackEpoch = 0;
+let playbackTimer = null, playbackStarted = 0;
+let generatedBytes = 0, generatedCharacters = 0;
+let turns = [], activeTurn = null;
 let capture = null, captureEpoch = 0, recordingBusy = false, recorded = null;
 const responseAudio = new ResponseAudio();
 const status = text => { $("status").textContent = text; };
+function connection(state) {
+  $("connection").dataset.state = state;
+  $("connection").textContent = state[0].toUpperCase() + state.slice(1);
+}
+function phase(text, indeterminate = false) {
+  $("phase").textContent = text;
+  $("progressLabel").textContent = indeterminate ? `${text} (final length unknown)` : "Response progress";
+  if (indeterminate) $("progress").removeAttribute("value");
+  else { $("progress").max = 1; $("progress").value = 0; }
+}
+function updateBuffer() {
+  const seconds = responseRate ? Math.floor(generatedBytes / 2) / responseRate : 0;
+  $("buffer").textContent = `${seconds.toFixed(2)} s audio buffered; ${generatedCharacters} text characters received.`;
+}
+function resetProgress(label = "Idle") {
+  generatedBytes = 0; generatedCharacters = 0;
+  updateBuffer(); phase(label);
+}
+function addUserTurn(text) {
+  const article = document.createElement("article");
+  article.className = "turn"; article.dataset.role = "user";
+  const title = document.createElement("strong"); title.textContent = "You";
+  const body = document.createElement("p"); body.className = "turnText"; body.textContent = text;
+  article.append(title, body); $("conversation").append(article);
+}
+function addAssistantTurn() {
+  $("answer")?.removeAttribute("id");
+  const article = document.createElement("article");
+  article.className = "turn"; article.dataset.role = "assistant";
+  const title = document.createElement("strong"); title.textContent = "Assistant";
+  const state = document.createElement("span"); state.className = "turnState"; state.textContent = "Generating";
+  const text = document.createElement("p"); text.id = "answer"; text.className = "turnText";
+  const replay = document.createElement("button"); replay.className = "turnReplay";
+  replay.textContent = "Replay this turn"; replay.disabled = true;
+  const turn = { article, state, text, replay, clip: null };
+  replay.onclick = action(async () => {
+    if (!turn.clip) return;
+    stopPlayback(); playable = turn.clip;
+    generatedBytes = turn.clip.samples.length * 2;
+    generatedCharacters = [...turn.text.textContent].length;
+    responseRate = turn.clip.rate; updateBuffer();
+    await play();
+  });
+  article.append(title, state, text, replay); $("conversation").append(article);
+  turns.push(turn); activeTurn = turn;
+}
+function retainClip(clip) {
+  if (clip.samples.byteLength > MAX_HISTORY_AUDIO_BYTES) {
+    throw new Error("Response exceeds the 32 MiB decoded-audio history limit; reduce output slots and reconnect.");
+  }
+  let retained = turns.reduce((n, turn) => n + (turn.clip?.samples.byteLength || 0), 0);
+  for (const turn of turns) {
+    if (retained + clip.samples.byteLength <= MAX_HISTORY_AUDIO_BYTES) break;
+    if (!turn.clip) continue;
+    retained -= turn.clip.samples.byteLength;
+    turn.clip = null; turn.replay.disabled = true;
+    turn.replay.textContent = "Audio released (32 MiB history limit)";
+  }
+  activeTurn.clip = clip;
+}
+function playbackProgress(elapsed, duration) {
+  $("progress").max = duration;
+  $("progress").value = Math.min(elapsed, duration);
+  $("progressLabel").textContent = `Playback ${Math.min(elapsed, duration).toFixed(2)} / ${duration.toFixed(2)} s`;
+}
 function controls() {
-  const connected = socket !== null;
+  const connected = socket !== null || connecting;
   const busy = pending || response || recordingBusy || !!capture;
   $("connect").disabled = connected;
   $("disconnect").disabled = !connected;
   $("url").disabled = connected; $("model").disabled = connected;
+  $("mode").disabled = busy; $("budget").disabled = busy;
   $("send").disabled = !ready || busy || !!recorded;
   $("record").disabled = !ready || busy || !!recorded;
   $("stop").disabled = !capture || recordingBusy;
@@ -153,14 +241,24 @@ function controls() {
   $("cancel").disabled = !response || responseAudio.cancelled;
   $("stopPlayback").disabled = !playback;
   $("replay").disabled = !playable || !!playback || busy;
+  for (const turn of turns) turn.replay.disabled = !turn.clip || busy;
 }
+class TransportError extends Error {}
 function send(event) {
-  if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("Socket is not open; reconnect before sending.");
-  socket.send(JSON.stringify(event));
+  if (!socket || socket.readyState !== WebSocket.OPEN) throw new TransportError("Socket is not open; reconnect before sending.");
+  try { socket.send(JSON.stringify(event)); } catch (error) {
+    throw new TransportError(`Sending failed: ${error.message}. Reconnect to reset any partially submitted turn.`);
+  }
 }
 function stopPlayback() {
   playbackEpoch++;
-  if (playback) { playback.onended = null; playback.stop(); playback.disconnect(); playback = null; }
+  clearInterval(playbackTimer); playbackTimer = null;
+  if (playback) {
+    const duration = playback.buffer.duration;
+    const elapsed = playbackContext.currentTime - playbackStarted;
+    playback.onended = null; playback.stop(); playback.disconnect(); playback = null;
+    phase("Ready"); playbackProgress(elapsed, duration);
+  }
   controls();
 }
 async function play() {
@@ -184,9 +282,16 @@ async function play() {
   node.onended = () => {
     node.disconnect();
     if (playback !== node) return;
-    playback = null; status("Playback finished. Ready for another turn."); controls();
+    clearInterval(playbackTimer); playbackTimer = null;
+    playback = null; phase("Ready"); playbackProgress(buffer.duration, buffer.duration);
+    status("Playback finished. Ready for another turn."); controls();
   };
+  playbackStarted = context.currentTime;
   node.start();
+  phase("Playing"); playbackProgress(0, buffer.duration);
+  playbackTimer = setInterval(() => {
+    if (playback === node) playbackProgress(context.currentTime - playbackStarted, buffer.duration);
+  }, 100);
   status("Playing buffered response (generation completed)");
   controls();
 }
@@ -196,13 +301,19 @@ function releaseCapture(current) {
   current.node.port.onmessage = null;
   current.source.disconnect(); current.node.disconnect();
   current.stream.getTracks().forEach(track => track.stop());
-  void current.context.close();
+  if (current.context.state !== "closed") void current.context.close();
 }
 function disconnect() {
+  connectionEpoch++; connecting = false; pendingOptions = null;
   ready = false; pending = false; pendingInput = null; response = false;
   responseAudio.reset(); recorded = null; captureEpoch++;
   releaseCapture(capture); capture = null; recordingBusy = false;
   stopPlayback(); playable = null;
+  turns = []; activeTurn = null; $("conversation").replaceChildren();
+  outputRate = null; responseRate = null;
+  $("metrics").textContent = "No response yet.";
+  $("error").textContent = "";
+  resetProgress(); connection("disconnected");
   if (playbackContext) { void playbackContext.close(); playbackContext = null; }
   const old = socket; socket = null;
   if (old) { old.onopen = old.onmessage = old.onerror = old.onclose = null; old.close(); }
@@ -211,10 +322,17 @@ function disconnect() {
 }
 function fail(error) {
   disconnect();
+  connection("error"); phase("Error");
   $("error").textContent = error.message || String(error);
 }
 function action(fn) {
-  return () => { $("error").textContent = ""; Promise.resolve().then(fn).catch(fail); };
+  return () => {
+    $("error").textContent = "";
+    Promise.resolve().then(fn).catch(error => {
+      if (error instanceof TransportError) fail(error);
+      else { $("error").textContent = error.message || String(error); controls(); }
+    });
+  };
 }
 function requestOptions() {
   const budget = Number($("budget").value);
@@ -226,11 +344,15 @@ function requestOptions() {
   return { output_modalities: modes, max_output_tokens: budget };
 }
 function beginResponse() {
-  const options = requestOptions();
+  const options = pendingOptions;
+  if (!options) throw new Error("Pending turn lost its validated response options; reconnect.");
+  pendingOptions = null;
   pendingInput = null; response = true;
   responseRate = outputRate; responseAudio.reset();
   started = performance.now(); firstPcm = null;
-  $("answer").textContent = ""; $("metrics").textContent = "Generating; buffering audio until response.done...";
+  resetProgress(); phase("Generating / buffering", true);
+  addAssistantTurn();
+  $("metrics").textContent = "Generating; buffering audio until response.done...";
   send({ type: "response.create", response: options });
   status("Generating (not playing)"); controls();
 }
@@ -258,7 +380,7 @@ async function receive(event) {
       } } } });
       break;
     case "session.updated":
-      readSession(event.session); ready = true; status("Connected. Ready."); controls(); break;
+      readSession(event.session); ready = true; connection("connected"); status("Connected. Ready."); controls(); break;
     case "conversation.item.done":
       if (pendingInput === "text" && event.item?.role === "user") beginResponse();
       break;
@@ -267,10 +389,13 @@ async function receive(event) {
       break;
     case "response.created":
       if (!response) throw new Error("Unexpected response; reconnect to reset conversation state.");
-      responseAudio.begin(event.response?.id); break;
+      responseAudio.begin(event.response?.id);
+      activeTurn.article.dataset.responseId = event.response.id;
+      break;
     case "response.output_text.delta":
       if (response && event.response_id === responseAudio.id && !responseAudio.cancelled) {
-        $("answer").textContent += event.delta;
+        activeTurn.text.textContent += event.delta;
+        generatedCharacters += [...event.delta].length; updateBuffer();
       }
       break;
     case "response.output_audio.delta":
@@ -278,6 +403,7 @@ async function receive(event) {
         if (!responseRate) throw new Error("Audio arrived without a declared output rate; reconnect.");
         const bytes = unbase64(event.delta);
         responseAudio.append(event.response_id, bytes, responseRate);
+        generatedBytes = responseAudio.bytes; updateBuffer();
         if (bytes.length && firstPcm === null) firstPcm = (performance.now() - started) / 1000;
         $("metrics").textContent = `Generating; ${(responseAudio.bytes / 2 / responseRate).toFixed(2)} s buffered. Not playing yet.`;
       }
@@ -285,34 +411,64 @@ async function receive(event) {
     case "response.done": {
       if (!response || event.response?.id !== responseAudio.id) break;
       const state = event.response.status;
+      const cancelled = responseAudio.cancelled;
       const bytes = responseAudio.finish(event.response.id, state);
+      activeTurn.state.textContent = cancelled ? "Cancelled" : state;
       response = false; pending = false;
       const elapsed = (performance.now() - started) / 1000;
       $("metrics").textContent = `Response ${state}; generation ${elapsed.toFixed(2)} s; first PCM ${firstPcm === null ? "none" : `${firstPcm.toFixed(2)} s`}.`;
       if (bytes?.length) {
         playable = { samples: decodePcm16(bytes), rate: responseRate };
+        retainClip(playable);
         $("metrics").textContent += ` Audio ${(playable.samples.length / playable.rate).toFixed(2)} s at ${playable.rate} Hz.`;
         try { await play(); } catch (error) {
           $("error").textContent = `${error.message} Click Replay to try again.`;
+          phase("Ready"); $("progress").value = 1;
           status("Generation complete. Playback needs a user gesture."); controls();
         }
       } else {
-        playable = null; status(state === "completed" ? "Response complete. Ready." : "Response cancelled or incomplete; audio discarded.");
+        playable = null;
+        if (state === "completed" && bytes !== null) {
+          phase("Ready"); $("progress").value = 1;
+        } else {
+          resetProgress("Cancelled / incomplete");
+        }
+        status(state === "completed" && bytes !== null ? "Response complete. Ready." : "Response cancelled or incomplete; audio discarded.");
       }
       controls(); break;
     }
   }
 }
 async function connect() {
+  if (connecting || socket) return;
   const url = new URL($("url").value);
   if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error("Use a ws:// or wss:// endpoint without credentials, query or fragment; enter the model separately.");
   }
   if (location.protocol === "https:" && url.protocol !== "wss:") throw new Error("HTTPS pages require a wss:// server; use localhost HTTP for local ws:// testing.");
   url.searchParams.set("model", $("model").value.trim());
-  playbackContext = new AudioContext();
-  await playbackContext.resume();
-  const current = new WebSocket(url, ["realtime"]);
+  const epoch = ++connectionEpoch;
+  connecting = true;
+  connection("connecting");
+  controls();
+  let context, current;
+  try {
+    context = new AudioContext();
+    playbackContext = context;
+    await context.resume();
+    if (epoch !== connectionEpoch) {
+      if (context.state !== "closed") await context.close();
+      return;
+    }
+    current = new WebSocket(url, ["realtime"]);
+  } catch (error) {
+    if (context && context.state !== "closed") await context.close();
+    if (epoch !== connectionEpoch) return;
+    connecting = false; playbackContext = null;
+    connection("error"); controls();
+    throw new Error(`Could not connect: ${error.message}. Check browser audio permission and the WebSocket URL.`);
+  }
+  connecting = false;
   socket = current;
   status("Connecting; model initialization may take a while..."); controls();
   current.onerror = () => fail(new Error("WebSocket connection failed. Check URL/model, server logs, and firewall; disconnect other tabs if the single model worker is reserved. Browser WebSockets cannot send Authorization headers: use a loopback-only server without API-key authentication, or an authenticated same-origin proxy."));
@@ -327,7 +483,7 @@ async function startRecording() {
     throw new Error("Microphone needs a secure context; serve this page at http://localhost or use HTTPS.");
   }
   requestOptions();
-  stopPlayback(); playable = null;
+  stopPlayback();
   const epoch = ++captureEpoch;
   recordingBusy = true; controls();
   let stream, context, moduleUrl;
@@ -362,8 +518,9 @@ async function startRecording() {
     };
     source.connect(node); node.connect(context.destination);
     await context.resume();
+    if (epoch !== captureEpoch || capture !== current) { releaseCapture(current); return; }
     current.timer = setTimeout(action(stopRecording), MAX_RECORD_SECONDS * 1000);
-    status("Recording microphone");
+    resetProgress("Recording"); status("Recording microphone");
   } catch (error) {
     stream?.getTracks().forEach(t => t.stop());
     if (context && context.state !== "closed") await context.close();
@@ -382,25 +539,39 @@ async function stopRecording() {
   capture = null; recordingBusy = true;
   releaseCapture(current); controls();
   const epoch = captureEpoch;
-  const samples = await resample(joinChunks(current.chunks, Float32Array), current.context.sampleRate, INPUT_RATE);
-  if (epoch !== captureEpoch || !ready) return;
-  recorded = encodePcm16(samples);
-  recordingBusy = false;
-  $("recording").textContent = `${(samples.length / INPUT_RATE).toFixed(2)} s recorded at ${INPUT_RATE} Hz. Commit to send, or discard.`;
-  status("Recording stopped; not sent"); controls();
+  try {
+    const samples = await resample(joinChunks(current.chunks, Float32Array), current.context.sampleRate, INPUT_RATE);
+    if (epoch !== captureEpoch || !ready) return;
+    recorded = encodePcm16(samples);
+    $("recording").textContent = `${(samples.length / INPUT_RATE).toFixed(2)} s recorded at ${INPUT_RATE} Hz. Commit to send, or discard.`;
+    phase("Recording ready"); status("Recording stopped; not sent");
+  } catch (error) {
+    if (epoch !== captureEpoch) return;
+    phase("Ready");
+    throw error;
+  } finally {
+    if (epoch === captureEpoch) recordingBusy = false;
+    controls();
+  }
 }
-function startTurn(kind) {
-  requestOptions(); stopPlayback(); playable = null;
+function startTurn(kind, label) {
+  if (turns.length >= MAX_TURNS) throw new Error("This demo keeps up to 20 turns. Select New conversation, then Connect to reset model context.");
+  const options = requestOptions();
+  stopPlayback(); playable = null;
+  pendingOptions = options;
+  addUserTurn(label);
   pending = true; pendingInput = kind;
+  resetProgress(); phase("Waiting for server", true);
   status(kind === "audio" ? "Committing audio; waiting for server..." : "Sending text; waiting for server...");
   controls();
 }
 $("connect").onclick = action(connect);
 $("disconnect").onclick = disconnect;
+$("reset").onclick = () => { disconnect(); status("Conversation cleared. Click Connect to start a new model session."); };
 $("send").onclick = action(() => {
   const text = $("message").value.trim();
   if (!text) throw new Error("Enter a text message before sending.");
-  startTurn("text");
+  startTurn("text", text);
   send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
 });
 $("record").onclick = action(startRecording);
@@ -408,7 +579,7 @@ $("stop").onclick = action(stopRecording);
 $("discard").onclick = () => { recorded = null; $("recording").textContent = "Recording discarded."; controls(); };
 $("commit").onclick = action(() => {
   if (!recorded?.length) throw new Error("No PCM recording; start and stop the microphone first.");
-  startTurn("audio");
+  startTurn("audio", `Recorded audio: ${(recorded.length / 2 / INPUT_RATE).toFixed(2)} s (no transcription).`);
   for (let i = 0; i < recorded.length; i += 8192) {
     send({ type: "input_audio_buffer.append", audio: base64(recorded.subarray(i, i + 8192)) });
   }
@@ -417,6 +588,8 @@ $("commit").onclick = action(() => {
 });
 $("cancel").onclick = action(() => {
   responseAudio.cancel(); playable = null; stopPlayback();
+  if (activeTurn) activeTurn.state.textContent = "Cancelled";
+  resetProgress("Cancelling");
   send({ type: "response.cancel" }); status("Cancelling; buffered audio discarded..."); controls();
 });
 $("stopPlayback").onclick = () => { stopPlayback(); status("Playback stopped. Replay is available."); };
