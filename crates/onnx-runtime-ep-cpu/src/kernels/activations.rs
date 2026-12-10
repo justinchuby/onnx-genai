@@ -1839,23 +1839,15 @@ mod gated {
                     .transpose()?;
                 let b_slice: &[f32] = b.as_deref().unwrap_or(&[]);
                 let read_ranges = [slice_byte_range(&a), slice_byte_range(b_slice)];
-                let direct = output_direct_write_eligible(&outputs[0], a.len(), &read_ranges);
-                let mut owned;
-                let dst: &mut [f32] = if direct {
+                let kind = self.0;
+                if output_direct_write_eligible(&outputs[0], a.len(), &read_ranges) {
                     // SAFETY: `output_direct_write_eligible` verified host-accessible,
                     // aligned, contiguous Float32 storage of `a.len()` elements disjoint
                     // from both `a` and `b_slice`.
-                    unsafe {
+                    let dst = unsafe {
                         std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), a.len())
-                    }
-                } else {
-                    owned = a.into_owned();
-                    &mut owned
-                };
-
-                let kind = self.0;
-                let eval_pair = |a_in: &[f32], b_in: &[f32], out: &mut [f32]| {
-                    match kind {
+                    };
+                    let eval_pair = |a_in: &[f32], b_in: &[f32], out: &mut [f32]| match kind {
                         Math::SwiGlu { alpha } => {
                             let alpha = alpha as f32;
                             for ((o, &av), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
@@ -1878,10 +1870,7 @@ mod gated {
                             }
                         }
                         _ => unreachable!("registered gated activation"),
-                    }
-                };
-
-                if direct {
+                    };
                     if dst.len() >= 16 * 1024 {
                         crate::task_runtime::chunks_mut(dst, 4096, 4, |chunk, out_chunk| {
                             let start = chunk * 4096;
@@ -1891,19 +1880,20 @@ mod gated {
                     } else {
                         eval_pair(&a, b_slice, dst);
                     }
-                    Ok(())
-                } else {
-                    if dst.len() >= 16 * 1024 {
-                        crate::task_runtime::chunks_mut(dst, 4096, 4, |chunk, out_chunk| {
-                            let start = chunk * 4096;
-                            let end = start + out_chunk.len();
-                            eval_f32(kind, out_chunk, &b_slice[start..end], |v| v);
-                        });
-                    } else {
-                        eval_f32(kind, dst, b_slice, |v| v);
-                    }
-                    write_dense_f32_narrow(op, &mut outputs[0], dst)
+                    return Ok(());
                 }
+
+                let mut owned = a.into_owned();
+                if owned.len() >= 16 * 1024 {
+                    crate::task_runtime::chunks_mut(&mut owned, 4096, 4, |chunk, out_chunk| {
+                        let start = chunk * 4096;
+                        let end = start + out_chunk.len();
+                        eval_f32(kind, out_chunk, &b_slice[start..end], |v| v);
+                    });
+                } else {
+                    eval_f32(kind, &mut owned, b_slice, |v| v);
+                }
+                write_dense_f32_narrow(op, &mut outputs[0], &owned)
             } else {
                 let mut a = to_dense_f32_widen(op, x)?.into_owned();
                 let b = inputs
