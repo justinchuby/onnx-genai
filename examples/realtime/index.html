@@ -75,8 +75,11 @@
   <legend>Your turn</legend>
   <div class="options">
     <label>Reply <select id="mode"><option value="both">Text + audio</option><option value="text">Text only</option><option value="audio">Audio only</option></select></label>
-    <label>Output slots <input id="budget" type="number" min="1" max="512" value="64"></label>
+    <label>Output slots <input id="budget" type="number" min="1" max="1024" value="1024" aria-describedby="budgetHint"></label>
   </div>
+  <p id="budgetHint" class="hint">Shared text-token/audio-frame allowance, not seconds or just text tokens.
+    A small limit can cut speech off mid-sentence. Up to 1024 slots; audio is also bounded to 120 seconds.
+    CPU speech generation can take longer than playback.</p>
   <div class="voice">
     <button id="record" aria-pressed="false" aria-describedby="micHint recording" disabled>Start talking</button>
     <h2>Speak, or send a message.</h2>
@@ -176,9 +179,10 @@ class ResponseAudio {
     this.bytes += bytes.length;
   }
   cancel() { this.cancelled = true; this.chunks = []; this.bytes = 0; }
-  finish(id, status) {
+  finish(id, status, reason) {
     if (id !== this.id) return null;
-    const bytes = !this.cancelled && status === "completed" ? joinChunks(this.chunks) : null;
+    const valid = status === "completed" || (status === "incomplete" && reason === "max_output_tokens");
+    const bytes = !this.cancelled && valid ? joinChunks(this.chunks) : null;
     this.reset();
     return bytes;
   }
@@ -186,7 +190,8 @@ class ResponseAudio {
 
 let socket = null, ready = false, pending = false, pendingInput = null, response = false;
 let connecting = false, connectionEpoch = 0, pendingOptions = null;
-let outputRate = null, responseRate = null, started = 0, firstPcm = null;
+let outputRate = null, responseRate = null, submitted = 0, started = 0;
+let firstText = null, firstWord = null, firstPcm = null;
 let playbackContext = null, playback = null, playable = null, playbackEpoch = 0;
 let playbackTimer = null, playbackStarted = 0;
 let generatedBytes = 0, generatedCharacters = 0;
@@ -207,6 +212,14 @@ function phase(text, indeterminate = false) {
 function updateBuffer() {
   const seconds = responseRate ? Math.floor(generatedBytes / 2) / responseRate : 0;
   $("buffer").textContent = `${seconds.toFixed(2)} s audio buffered; ${generatedCharacters} text characters received.`;
+}
+function updateTiming(done = false) {
+  const now = performance.now();
+  const seconds = value => value === null ? "none yet" : `${value.toFixed(2)} s`;
+  $("metrics").textContent = `From submission: first text ${seconds(firstText)}; first complete word ${seconds(firstWord)}; first PCM ${seconds(firstPcm)}. ` +
+    `Input acknowledgement ${((started - submitted) / 1000).toFixed(2)} s; response processing ${((now - started) / 1000).toFixed(2)} s; ` +
+    `${done ? "total" : "elapsed"} ${((now - submitted) / 1000).toFixed(2)} s. ` +
+    "Prefill is not separately timed by the server. Audio waits for the full response before playback.";
 }
 function resetProgress(label = "Idle") {
   generatedBytes = 0; generatedCharacters = 0;
@@ -373,8 +386,8 @@ function action(fn) {
 }
 function requestOptions() {
   const budget = Number($("budget").value);
-  if (!Number.isInteger(budget) || budget < 1 || budget > 512) {
-    throw new Error("Output slots must be an integer from 1 to 512; use 64 for a short response.");
+  if (!Number.isInteger(budget) || budget < 1 || budget > 1024) {
+    throw new Error("Output slots must be an integer from 1 to 1024; small shared text/audio allowances may truncate the reply.");
   }
   const modes = $("mode").value === "both" ? ["text", "audio"] : [$("mode").value];
   if (modes.includes("audio") && !outputRate) throw new Error("This session has no audio output; choose Text only and reconnect.");
@@ -386,9 +399,10 @@ function beginResponse() {
   pendingOptions = null;
   pendingInput = null; response = true;
   responseRate = outputRate; responseAudio.reset();
-  started = performance.now(); firstPcm = null;
+  started = performance.now(); firstText = null; firstWord = null; firstPcm = null;
   resetProgress(); phase("Generating / buffering", true);
   addAssistantTurn();
+  activeTurn.options = options;
   $("metrics").textContent = "Generating; buffering audio until response.done...";
   send({ type: "response.create", response: options });
   status("Generating (not playing)"); controls();
@@ -433,6 +447,11 @@ async function receive(event) {
       if (response && event.response_id === responseAudio.id && !responseAudio.cancelled) {
         activeTurn.text.textContent += event.delta;
         generatedCharacters += [...event.delta].length; updateBuffer();
+        if (event.delta && firstText === null) firstText = (performance.now() - submitted) / 1000;
+        if (firstWord === null && /\S+(?:\s|[.!?;:,])/u.test(activeTurn.text.textContent)) {
+          firstWord = (performance.now() - submitted) / 1000;
+        }
+        updateTiming();
       }
       break;
     case "response.output_audio.delta":
@@ -441,19 +460,26 @@ async function receive(event) {
         const bytes = unbase64(event.delta);
         responseAudio.append(event.response_id, bytes, responseRate);
         generatedBytes = responseAudio.bytes; updateBuffer();
-        if (bytes.length && firstPcm === null) firstPcm = (performance.now() - started) / 1000;
-        $("metrics").textContent = `Generating; ${(responseAudio.bytes / 2 / responseRate).toFixed(2)} s buffered. Not playing yet.`;
+        if (bytes.length && firstPcm === null) firstPcm = (performance.now() - submitted) / 1000;
+        updateTiming();
       }
       break;
     case "response.done": {
       if (!response || event.response?.id !== responseAudio.id) break;
       const state = event.response.status;
       const cancelled = responseAudio.cancelled;
-      const bytes = responseAudio.finish(event.response.id, state);
-      activeTurn.state.textContent = cancelled ? "Cancelled" : state;
+      const reason = event.response.stop_reason || event.response.status_details?.reason;
+      const limited = reason === "max_output_tokens";
+      const ambiguous = reason === "output_limit_reached" ||
+        (!reason && state === "completed" && event.response.usage?.output_tokens >= activeTurn.options.max_output_tokens);
+      const note = cancelled ? "Cancelled" : limited ? "Output limit reached: reply truncated. Increase output slots for a longer reply." :
+        ambiguous ? "Output allowance reached; this server did not distinguish natural completion from truncation." : state;
+      const bytes = responseAudio.finish(event.response.id, state, reason);
+      activeTurn.state.textContent = note;
       response = false; pending = false;
-      const elapsed = (performance.now() - started) / 1000;
-      $("metrics").textContent = `Response ${state}; generation ${elapsed.toFixed(2)} s; first PCM ${firstPcm === null ? "none" : `${firstPcm.toFixed(2)} s`}.`;
+      if (!cancelled && firstWord === null && activeTurn.text.textContent.trim()) firstWord = (performance.now() - submitted) / 1000;
+      updateTiming(true);
+      $("metrics").textContent += ` Stop: ${note}.`;
       if (bytes?.length) {
         playable = { samples: decodePcm16(bytes), rate: responseRate };
         retainClip(playable);
@@ -465,12 +491,12 @@ async function receive(event) {
         }
       } else {
         playable = null;
-        if (state === "completed" && bytes !== null) {
+        if (bytes !== null) {
           phase("Ready"); $("progress").value = 1;
         } else {
           resetProgress("Cancelled / incomplete");
         }
-        status(state === "completed" && bytes !== null ? "Response complete. Ready." : "Response cancelled or incomplete; audio discarded.");
+        status(bytes !== null ? `${limited || ambiguous ? note : "Response complete."} Ready.` : "Response cancelled or incomplete; audio discarded.");
       }
       controls(); break;
     }
@@ -596,9 +622,11 @@ function startTurn(kind, label) {
   const options = requestOptions();
   stopPlayback(); playable = null;
   pendingOptions = options;
+  submitted = performance.now();
   addUserTurn(label);
   pending = true; pendingInput = kind;
   resetProgress(); phase("Waiting for server", true);
+  $("metrics").textContent = "Waiting for input acknowledgement on the existing model session; server prefill timing is unavailable.";
   status(kind === "audio" ? "Committing audio; waiting for server..." : "Sending text; waiting for server...");
   controls();
 }

@@ -39,18 +39,30 @@ ordered `input_audio_buffer.append` events followed by an explicit commit.
 It does not send WebM, WAV headers or microphone data before Commit.
 
 Text streams immediately. All response PCM chunks are joined byte-for-byte and
-played only after `response.done` with `completed` status, using the session's
+played only after `response.done` with `completed` status (or an explicitly
+output-limited `incomplete` response), using the session's
 declared output sample rate. This avoids gaps when CPU generation is slower
 than realtime. **Stop playback** keeps audio for **Replay**; **Cancel response**
 discards it, including any late chunks for that response. Starting another turn
 stops old playback. Output slots limit both text tokens and audio frames, not
-seconds; the default 64 is suitable for a short mixed response.
+seconds. The default/maximal allowance is 1024 shared slots: 64 can cut an
+ordinary explanatory answer off mid-sentence. The UI identifies explicit
+`max_output_tokens` truncation and keeps the valid partial audio replayable.
+For older servers that report only a usage counter at the limit, it warns that
+natural completion versus truncation is unknown. It never silently continues
+in a new assistant turn.
 
 The connection badge stays visible independently of generation/playback state.
 The response panel counts actual received text characters and buffered PCM
 duration at the negotiated output rate. Generation progress is indeterminate
 because the final response length is unknown; playback shows elapsed/total
 seconds. New turns, cancellation and disconnect reset the buffer indicators.
+Timing distinguishes submission-to-input-acknowledgement, first text fragment,
+first complete word, first PCM, and response-processing/total time. These include
+transport and orchestration; they are **not isolated prefill measurements**.
+The first-word marker requires a word boundary (or response end), not merely the
+first token fragment. Audio playback deliberately waits until generation ends;
+this buffering wait is not a cache reload or time to first generated PCM.
 
 Successive text and recorded-audio turns use the **same WebSocket/model session**.
 The chronological transcript keeps each user message and assistant response,
@@ -60,6 +72,10 @@ server context. Click Connect to begin again. The demo retains up to 20 turns
 and 32 MiB of decoded history audio; older replay buffers are explicitly marked
 as released if the audio limit is reached. Local form, microphone-permission and
 playback errors do not reset a healthy model conversation.
+The native original-GGUF workflow retains backbone KV/recurrent state on ordinary
+new turns; it submits only the new input and trained framing, not the transcript
+again. It resets input encoder state per utterance and synthesis state per reply.
+An explicit new conversation starts a fresh model context.
 
 The voice-first input layout takes general interaction inspiration from
 [LiquidAI's WebGPU demo](https://huggingface.co/spaces/LiquidAI/LFM3-Omni-2B-WebGPU),
@@ -106,6 +122,8 @@ start/stop/commit with a synthetic browser input device, and resource cleanup.
 They also cover same-socket multi-turn history/replay, generation/playback
 indicators, recoverable form/permission/playback errors, connection races,
 snapshotted response options and bounded history audio eviction.
+They cover limited-response audio retention, exact-boundary natural completion,
+legacy stop-reason ambiguity and observable latency accounting.
 Composer keyboard/IME behavior, microphone toggle state and transcript visibility
 are exercised without using the model worker.
 Synthetic-device testing is not a physical microphone or listening-quality test.

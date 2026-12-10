@@ -166,6 +166,57 @@ class RealtimeDemo(unittest.TestCase):
         self.assertEqual(self.page.locator("#answer").inner_text(), "Next.")
         self.assertTrue(self.page.locator("#send").is_enabled())
 
+    def test_limit_feedback_keeps_valid_audio_and_distinguishes_exact_boundary_eos(self):
+        self.connect()
+        self.assertEqual(self.page.locator("#budget").input_value(), "1024")
+        for index, (reason, state, expected) in enumerate([
+            ("max_output_tokens", "completed", "reply truncated"),
+            ("max_output_tokens", "incomplete", "reply truncated"),
+            ("output_limit_reached", "completed", "did not distinguish"),
+            (None, "completed", "did not distinguish"),
+            ("model", "completed", "completed"),
+        ]):
+            with self.subTest(reason=reason, status=state):
+                response_id = f"limit{index}"
+                self.begin(response_id)
+                self.emit({"type": "response.output_audio.delta", "response_id": response_id,
+                           "delta": "AIAAQA=="})
+                self.emit({"type": "response.done", "response": {
+                    "id": response_id, "status": state, "stop_reason": reason,
+                    "usage": {"output_tokens": 1024}}})
+                self.page.wait_for_function(f"plays.length === {index + 1}")
+                label = self.page.locator(".turnState").last.inner_text()
+                self.assertIn(expected, label)
+                if reason == "model":
+                    self.assertNotIn("truncated", label)
+                self.assertTrue(self.page.locator(".turnReplay").last.is_enabled())
+                self.assertEqual(self.page.evaluate("socketCount"), 1)
+
+    def test_observable_latency_separates_input_ack_from_response_processing(self):
+        self.connect()
+        self.page.locator("#mode").select_option("text")
+        self.page.evaluate("window.tick = 100; performance.now = () => window.tick")
+        self.page.locator("#message").fill("Explain a large language model.")
+        self.page.locator("#send").click()
+        self.page.evaluate("tick = 200")
+        self.emit({"type": "conversation.item.done", "item": {"role": "user"}})
+        self.emit({"type": "response.created", "response": {"id": "timed"}})
+        self.page.evaluate("tick = 400")
+        self.emit({"type": "response.output_text.delta", "response_id": "timed", "delta": "A"})
+        self.assertIn("first text 0.30 s", self.page.locator("#metrics").inner_text())
+        self.assertIn("first complete word none yet", self.page.locator("#metrics").inner_text())
+        self.page.evaluate("tick = 500")
+        self.emit({"type": "response.output_text.delta", "response_id": "timed", "delta": " language"})
+        self.page.evaluate("tick = 800")
+        self.emit({"type": "response.done", "response": {
+            "id": "timed", "status": "completed", "stop_reason": "model"}})
+        metrics = self.page.locator("#metrics").inner_text()
+        self.assertIn("first complete word 0.40 s", metrics)
+        self.assertIn("Input acknowledgement 0.10 s", metrics)
+        self.assertIn("response processing 0.60 s", metrics)
+        self.assertIn("total 0.70 s", metrics)
+        self.assertIn("Prefill is not separately timed", metrics)
+
     def test_incomplete_response_discards_audio_and_stop_retains_completed_clip(self):
         self.connect()
         self.begin()
@@ -356,7 +407,7 @@ class RealtimeDemo(unittest.TestCase):
         self.page.evaluate("document.querySelector('#mode').value = 'audio'; document.querySelector('#budget').value = '0'")
         self.emit({"type": "conversation.item.done", "item": {"role": "user"}})
         self.assertEqual(self.page.evaluate("sent.at(-1).response"),
-                         {"output_modalities": ["text", "audio"], "max_output_tokens": 64})
+                         {"output_modalities": ["text", "audio"], "max_output_tokens": 1024})
         self.assertEqual(self.page.evaluate("testSocket.readyState"), 1)
 
     def test_history_audio_eviction_preserves_recent_replay_and_turn_limit_is_recoverable(self):
