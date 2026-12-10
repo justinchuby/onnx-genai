@@ -53,6 +53,57 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 
 const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
+/// Explicit opt-in packed activation arithmetic for lowered GGUF projections.
+/// Unset or float32 keeps the default float32 arithmetic. q8_k lowers
+/// Q4_K/Q6_K projections to ggml Q8_K integer activation dots and can change
+/// outputs; other formats keep float32.
+pub const PACKED_ACTIVATION_ARITHMETIC_ENV: &str = "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC";
+
+fn packed_arithmetic_policy(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<onnx_runtime_optimizer::quantized_matmul::PackedArithmeticPolicy>, String> {
+    use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let arithmetic = value
+        .to_str()
+        .and_then(ActivationArithmetic::parse)
+        .ok_or_else(|| {
+            format!(
+                "{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not a packed activation arithmetic; set 'float32' (default) or 'q8_k', or unset it"
+            )
+        })?;
+    if arithmetic == ActivationArithmetic::Float32 {
+        return Ok(None);
+    }
+    if arithmetic != ActivationArithmetic::Q8K {
+        return Err(format!(
+            "{PACKED_ACTIVATION_ARITHMETIC_ENV}='{}' is not a CPU lowering policy; set 'float32' (default) or 'q8_k', or unset it",
+            arithmetic.name()
+        ));
+    }
+    Ok(Some(
+        onnx_runtime_optimizer::quantized_matmul::PackedArithmeticPolicy {
+            arithmetic,
+            implements: crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+        },
+    ))
+}
+
+/// Fails optimization when a CPU policy environment value is invalid, so a
+/// misspelled opt-in cannot silently run the default arithmetic.
+struct InvalidCpuPolicy(String);
+
+impl OptimizationPass for InvalidCpuPolicy {
+    fn name(&self) -> &str {
+        "InvalidCpuPolicy"
+    }
+
+    fn run(&self, _graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+        Err(OptimizerError::Fusion(self.0.clone()))
+    }
+}
 
 /// CPU-only gate/up `MatMulNBits` fusion.
 ///
@@ -116,11 +167,20 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
+    let packed_arithmetic =
+        match packed_arithmetic_policy(std::env::var_os(PACKED_ACTIVATION_ARITHMETIC_ENV)) {
+            Ok(policy) => policy,
+            Err(message) => {
+                passes.push(Box::new(InvalidCpuPolicy(message)));
+                None
+            }
+        };
     passes.push(Box::new(
         onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
+            packed_arithmetic,
         },
     ));
     // The generic fusion machinery emits contrib/private fused ops that the CPU
@@ -1400,6 +1460,34 @@ mod tests {
 
     use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
+    #[test]
+    fn packed_arithmetic_policy_is_explicit_and_format_scoped() {
+        use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+        let policy = |value: &str| super::packed_arithmetic_policy(Some(value.into()));
+        assert!(super::packed_arithmetic_policy(None).unwrap().is_none());
+        assert!(policy("float32").unwrap().is_none());
+        let q8_k = policy("q8_k").unwrap().unwrap();
+        assert_eq!(q8_k.arithmetic, ActivationArithmetic::Q8K);
+        for (format, implemented) in [
+            ("gguf:q4_k", true),
+            ("gguf:q6_k", true),
+            ("gguf:q4_0", false),
+            ("gguf:q5_k", false),
+        ] {
+            assert_eq!(
+                (q8_k.implements)(q8_k.arithmetic, format),
+                implemented,
+                "{format}"
+            );
+        }
+        for invalid in ["q8_0", "Q8_K", "fast"] {
+            let error = policy(invalid).unwrap_err();
+            assert!(
+                error.contains(super::PACKED_ACTIVATION_ARITHMETIC_ENV) && error.contains("q8_k"),
+                "{error}"
+            );
+        }
+    }
     #[test]
     fn fused_initializer_capacity_rejects_overflow_and_isize_excess() {
         assert_eq!(checked_combined_initializer_len(usize::MAX, 1), None);

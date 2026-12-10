@@ -107,6 +107,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                             assert!(values[1] > 0.);
                             assert_eq!(kernel.node_state.cache.activity(), (0, 0));
                         }
+                        ActivationArithmetic::Q8K => unreachable!("Q8_0 weights only"),
                     }
                 }
             }

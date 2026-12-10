@@ -463,6 +463,15 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     ) {
         eprintln!("spec-type resolved: none; automatic canonical MTP loading is disabled");
     }
+    // Mirrors onnx_runtime_ep_cpu::optimizer::PACKED_ACTIVATION_ARITHMETIC_ENV,
+    // which the CPU EP reads when it builds its pass list. Selected nodes also
+    // carry activation_arithmetic attributes and record the
+    // packed_projection.q8_k kernel variant in profiles.
+    if let Some(value) = std::env::var_os("ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC") {
+        eprintln!(
+            "cpu packed activation arithmetic: {value:?} (explicit opt-in; 'q8_k' quantizes Q4_K/Q6_K projection activations to ggml Q8_K and changes outputs relative to float32)"
+        );
+    }
     engine_config.kv_cache_dtype = args.kv_cache_dtype;
     // #1064: `--max-batch N` is what *requests* the native persistent decode
     // batch extent. Previously the extent could only be turned on by

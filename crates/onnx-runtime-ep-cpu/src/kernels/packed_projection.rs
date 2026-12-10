@@ -14,22 +14,28 @@ fn error(message: impl Into<String>) -> EpError {
 pub(super) enum PackedProjectionPlan {
     Float32(DecodedProjectionPlan),
     Q8_0,
+    Q8K,
 }
 impl PackedProjectionPlan {
     pub(super) fn for_current_pool(arithmetic: ActivationArithmetic) -> Self {
         match arithmetic {
             ActivationArithmetic::Float32 => Self::Float32(projection_plan()),
             ActivationArithmetic::Q8_0 => Self::Q8_0,
+            ActivationArithmetic::Q8K => Self::Q8K,
         }
     }
     pub(super) fn layout(self, rows: usize, k: usize, n: usize) -> Result<WorkspaceLayout<2>> {
         match self {
             Self::Float32(plan) => plan.layout(rows, k, n),
-            Self::Q8_0 => {
-                let (columns, bytes) = q8_geometry(rows, k, n)?;
+            Self::Q8_0 | Self::Q8K => {
+                let (columns, bytes) = if matches!(self, Self::Q8K) {
+                    q8_k::geometry(rows, k, n)?
+                } else {
+                    q8_geometry(rows, k, n)?
+                };
                 let invalid = || {
                     error(format!(
-                        "q8_0 projection workspace exceeds addressable capacity for rows={rows} K={k} N={n}; reduce projection dimensions"
+                        "packed integer projection workspace exceeds addressable capacity for rows={rows} K={k} N={n}; reduce projection dimensions"
                     ))
                 };
                 WorkspaceLayout::new([
@@ -46,7 +52,7 @@ impl PackedProjectionPlan {
     ) -> Result<std::alloc::Layout> {
         match self {
             Self::Float32(plan) => plan.maximum_layout(rows, projections),
-            Self::Q8_0 => {
+            Self::Q8_0 | Self::Q8K => {
                 let mut bytes = 0;
                 let mut alignment = 1;
                 for (k, n) in projections {
@@ -54,7 +60,7 @@ impl PackedProjectionPlan {
                     bytes = bytes.max(layout.bytes());
                     alignment = alignment.max(layout.alignment());
                 }
-                std::alloc::Layout::from_size_align(bytes,alignment).map_err(|_|error("q8_0 serial projection workspace exceeds addressable capacity; reduce batch dimensions"))
+                std::alloc::Layout::from_size_align(bytes,alignment).map_err(|_|error("packed integer serial projection workspace exceeds addressable capacity; reduce batch dimensions"))
             }
         }
     }
@@ -76,6 +82,7 @@ impl PackedProjectionPlan {
                 format, packed, input, rows, k, n, bias, plan, scratch, output,
             ),
             Self::Q8_0 => project_q8(format, packed, input, rows, k, n, bias, scratch, output),
+            Self::Q8K => q8_k::project(format, packed, input, rows, k, n, bias, scratch, output),
         }
     }
 }
@@ -121,8 +128,14 @@ impl DotFormat {
     }
 }
 pub(super) fn validate_format(arithmetic: ActivationArithmetic, format: BlockFormat) -> Result<()> {
-    if arithmetic == ActivationArithmetic::Q8_0 {
-        DotFormat::from_format(format)?;
+    match arithmetic {
+        ActivationArithmetic::Float32 => {}
+        ActivationArithmetic::Q8_0 => {
+            DotFormat::from_format(format)?;
+        }
+        ActivationArithmetic::Q8K => {
+            q8_k::KFormat::from_format(format)?;
+        }
     }
     Ok(())
 }
@@ -272,6 +285,8 @@ fn project_q8(
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+mod q8_k;
+
 #[cfg(test)]
 mod tests;
 

@@ -329,6 +329,13 @@ pub(crate) fn packed_matmul_layout(name: &str) -> Option<(usize, usize)> {
     Some((format.qk(), format.block_bytes()))
 }
 
+/// Whether this CPU kernel implements explicit `arithmetic` for a projection
+/// weight format string.
+pub(crate) fn implements_packed_arithmetic(arithmetic: ActivationArithmetic, name: &str) -> bool {
+    BlockFormat::parse_projection(name)
+        .is_ok_and(|format| validate_format(arithmetic, format).is_ok())
+}
+
 impl BlockQuantizedMatMulFactory {
     pub(super) fn new(
         memory: crate::DerivedWeightMemory,
