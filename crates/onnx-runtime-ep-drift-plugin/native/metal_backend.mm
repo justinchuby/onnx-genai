@@ -581,6 +581,40 @@ struct ScopedTensorBinding {
   }
 };
 
+// A registered host import can keep a read-only external port bound across
+// synchronous executions. Releasing the import invalidates every linked port
+// before the caller can unmap its backing bytes.
+struct MappedTensorBinding final : HostImportBinding {
+  MappedTensorBinding(ml_drift::metal::InferenceContext &inference, bool &valid,
+                      const std::shared_ptr<HostImportCache> &owner,
+                      const void *address, size_t bytes)
+      : binding(inference, valid), owner(owner), address(address), bytes(bytes) {}
+
+  bool Matches(const MappedInput *mapping, const void *data, size_t size) const {
+    return binding.idle && mapping && mapping->cache && address == data &&
+           bytes == size && !owner.owner_before(*mapping->cache) &&
+           !mapping->cache->owner_before(owner);
+  }
+
+  void Invalidate() noexcept override {
+    if (auto cache = owner.lock()) cache->bindings.erase(this);
+    owner.reset();
+    try {
+      (void)binding.Restore();
+    } catch (...) {
+      binding.valid = false;
+    }
+    binding.borrowed = ml_drift::metal::MetalSpatialTensor{};
+  }
+
+  ~MappedTensorBinding() override { Invalidate(); }
+
+  ScopedTensorBinding binding;
+  std::weak_ptr<HostImportCache> owner;
+  const void *address;
+  size_t bytes;
+};
+
 constexpr size_t kMinStagedBytes = 64 * 1024;
 // Borrowed flat inputs can avoid repeated copies below the staging threshold.
 constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
@@ -760,6 +794,7 @@ public:
                 external != graph->external_ports_.end()) {
                 // Use stable graph-owned storage even if this executable
                 // appears again with different logical buffers.
+                graph->ForgetMappedBinding(ids[i]);
                 graph->copied_imports_.erase(ids[i]);
                 graph->EnsureOwnedPort(ids[i], *external->second, ports[i],
                                        shared->buffer.length);
@@ -826,6 +861,7 @@ public:
       const auto found = external_ports_.find(id);
       if (found == external_ports_.end() || bytes < kMinStagedBytes)
         return nullptr;
+      ForgetMappedBinding(id);
       copied_imports_.erase(id);
       auto target = EnsureOwnedPort(id, *found->second, port, bytes);
       return static_cast<uint8_t *>(target.handle.contents) + target.offset;
@@ -927,6 +963,15 @@ public:
         if (auto external = external_ports_.find(input_ids[i]);
             external != external_ports_.end()) {
           auto &idle = *external->second;
+          const auto id = input_ids[i];
+          if (auto previous = mapped_bindings_.find(id);
+              previous != mapped_bindings_.end()) {
+            if (previous->second->Matches(mapping, inputs[i], bytes)) {
+              ++mapped_inputs;
+              continue;
+            }
+            ForgetMappedBinding(id);
+          }
           auto descriptor = idle.GetDescriptor();
           auto imported = mapping ? ImportFlatInput(device_->device, *mapping,
                                                     inputs[i], bytes)
@@ -940,7 +985,15 @@ public:
             }
           }
           if (imported) {
-            auto &binding = borrowed_ports.emplace_back(inference_, bindings_valid_);
+            std::shared_ptr<MappedTensorBinding> persistent;
+            if (mapping && mapping->cache) {
+              persistent = std::make_shared<MappedTensorBinding>(
+                  inference_, bindings_valid_, *mapping->cache, inputs[i], bytes);
+              (*mapping->cache)->bindings.emplace(persistent.get(), persistent);
+            }
+            auto &binding = persistent
+                                ? persistent->binding
+                                : borrowed_ports.emplace_back(inference_, bindings_valid_);
             Check("Create borrowed ML Drift Metal input",
                   ml_drift::metal::CreateTensorSharedBuffer(
                       imported->buffer, descriptor, &binding.borrowed, imported->offset));
@@ -952,6 +1005,16 @@ public:
             input_staging_[i].reset();
             Check("Bind borrowed ML Drift Metal input",
                   inference_.SetTensor(binding.id, &binding.borrowed));
+            if (persistent) {
+              if (binding.release_owned_buffer) {
+                // The active tensor has its own backing. The idle descriptor
+                // can drop its fallback buffer without rebinding the graph.
+                Check("Release owned ML Drift Metal input buffer",
+                      ml_drift::metal::CreateTensorSharedBuffer(
+                          nil, descriptor, &idle));
+              }
+              mapped_bindings_.emplace(id, std::move(persistent));
+            }
             mapped_inputs += mapping != nullptr;
             continue;
           }
@@ -1533,6 +1596,12 @@ private:
     return *target;
   }
 
+  void ForgetMappedBinding(ml_drift::ValueId id) {
+    mapped_bindings_.erase(id);
+    if (!bindings_valid_)
+      throw std::runtime_error("ML Drift Metal port binding is invalid; recreate the graph");
+  }
+
   void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
     if (staging && staging->buffer.length == bytes) return;
     staging.reset();
@@ -1578,6 +1647,8 @@ private:
   std::unordered_map<ml_drift::ValueId, CopiedImport> stable_imports_;
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
+  std::unordered_map<ml_drift::ValueId, std::shared_ptr<MappedTensorBinding>>
+      mapped_bindings_;
   size_t timing_graph_nodes_ = 0;
   std::string timing_first_op_, timing_last_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;

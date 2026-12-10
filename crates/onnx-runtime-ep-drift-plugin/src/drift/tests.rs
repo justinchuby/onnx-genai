@@ -423,7 +423,9 @@ MAIN_FUNCTION($0) {
         // Word-aligned spans that cannot be borrowed by the Metal vector
         // kernel use the graph-owned fallback. Reusing the executable with
         // a different view must replace the copied bytes.
-        for offset in [4, 4, 8] {
+        // Aligned spans stay bound across calls. Exercise reuse and a switch
+        // between borrowed and copied views of the same immutable mapping.
+        for offset in [4, 4, 16, 16, 32, 8, 0] {
             device.execute(&[Dispatch {
                 executable: &graph,
                 inputs: &[

@@ -52,7 +52,8 @@ NXRT_DRIFT_INTERNAL const char *BackendName(void);
 // permits moving the device and its children under exclusive ownership.
 struct DeviceState {
   std::unique_ptr<nxrt_drift::Backend> backend;
-  std::mutex mutex;
+  // A synchronous host fill callback can invoke a different graph.
+  std::recursive_mutex mutex;
 };
 
 class Unavailable : public std::runtime_error {

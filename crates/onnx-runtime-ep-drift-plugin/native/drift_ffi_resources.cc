@@ -382,7 +382,20 @@ NxrtDriftStatus ImportHostBuffer(NxrtDriftDevice *device, const void *data,
   });
 }
 
-void ReleaseBuffer(NxrtDriftBuffer *buffer) { delete buffer; }
+void ReleaseBuffer(NxrtDriftBuffer *buffer) {
+  if (buffer && buffer->imported_cache) {
+    auto device = buffer->device;
+    auto lock = std::lock_guard(device->mutex);
+    auto &bindings = buffer->imported_cache->bindings;
+    while (!bindings.empty()) {
+      auto entry = bindings.extract(bindings.begin());
+      if (auto binding = entry.mapped().lock()) binding->Invalidate();
+    }
+    delete buffer;
+    return;
+  }
+  delete buffer;
+}
 
 NxrtDriftStatus BufferHostAddress(NxrtDriftBuffer *buffer, void **out,
                                  NxrtDriftError error) {
@@ -422,7 +435,12 @@ NxrtDriftStatus ReadBuffer(NxrtDriftBufferSpan span, void *dst,
   });
 }
 
-void ReleaseExecutable(NxrtDriftExecutable *executable) { delete executable; }
+void ReleaseExecutable(NxrtDriftExecutable *executable) {
+  if (!executable) return;
+  auto device = executable->device;
+  auto lock = std::lock_guard(device->mutex);
+  delete executable;
+}
 
 NxrtDriftStatus Execute(NxrtDriftDevice *device, const NxrtDriftDispatch *commands,
                        size_t count, NxrtDriftError error) {

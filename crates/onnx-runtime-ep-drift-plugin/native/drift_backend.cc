@@ -126,7 +126,7 @@ static int RunGraph(
       if (!outputs[i])
         throw std::invalid_argument("Null ML Drift output");
     }
-    std::lock_guard<std::mutex> guard(graph->run_lock);
+    std::lock_guard guard(graph->device->mutex);
     if (mapping && (mapping->input_index >= graph->inputs.size() ||
                     !mapping->base || !mapping->bytes)) {
       throw std::invalid_argument("Invalid immutable ML Drift input mapping");

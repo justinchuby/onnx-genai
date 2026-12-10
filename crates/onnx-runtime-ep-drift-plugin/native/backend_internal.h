@@ -33,10 +33,18 @@ public:
   virtual uint64_t DeviceWrites() const = 0;
 };
 
+class HostImportBinding {
+public:
+  virtual ~HostImportBinding() = default;
+  virtual void Invalidate() noexcept = 0;
+};
+
 // Device-specific imported handles are owned by the immutable host buffer.
 struct HostImportCache {
   std::mutex mutex;
   std::map<std::pair<size_t, size_t>, std::shared_ptr<void>> ranges;
+  // Access is serialized by the owning FFI device.
+  std::map<HostImportBinding *, std::weak_ptr<HostImportBinding>> bindings;
 };
 
 struct MappedInput {
@@ -120,7 +128,6 @@ struct DeviceState;
 
 struct NxrtDriftExecutable {
   std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
-  std::mutex run_lock;
   std::unique_ptr<nxrt_drift::Backend> backend;
   std::vector<nxrt_drift::TensorPort> input_ports;
   std::vector<nxrt_drift::TensorPort> output_ports;
