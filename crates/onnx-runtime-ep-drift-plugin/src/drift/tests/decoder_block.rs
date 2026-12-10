@@ -3763,6 +3763,71 @@ fn metal_v5_layout_reuse_preserves_real_transposes() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_paired_projection_preserves_small_accumulated_terms() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let depth = 2048;
+    let columns = 4;
+    let mut graph = ir();
+    let x = graph.create_value(DataType::Float32, static_shape([1, depth]));
+    let w = graph.create_value(DataType::Float32, static_shape([columns, depth]));
+    let wt = graph.create_value(DataType::Float32, static_shape([depth, columns]));
+    let y = graph.create_value(DataType::Float32, static_shape([1, columns]));
+    let gate = graph.create_value(DataType::Float32, static_shape([1, depth]));
+    let gate_t = graph.create_value(DataType::Float32, static_shape([depth, 1]));
+    let gate_logit = graph.create_value(DataType::Float32, static_shape([1, 1]));
+    let gate_out = graph.create_value(DataType::Float32, static_shape([1, 1]));
+    for input in [x, w, gate] {
+        graph.add_input(input);
+    }
+    for output in [y, gate_out] {
+        graph.add_output(output);
+    }
+    for (i, (op, inputs, output)) in [
+        ("Transpose", vec![Some(w)], wt),
+        ("MatMul", vec![Some(x), Some(wt)], y),
+        ("Transpose", vec![Some(gate)], gate_t),
+        ("MatMul", vec![Some(x), Some(gate_t)], gate_logit),
+        ("Sigmoid", vec![Some(gate_logit)], gate_out),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        graph.insert_node(Node::new(NodeId(i as u32), op, inputs, vec![output]));
+    }
+
+    // Each nonzero small slice contributes half an ulp at 1.0. Adding
+    // these slices serially after the leading 1.0 rounds each one away.
+    let small = 2_f32.powi(-26);
+    let mut weights: Vec<_> = (0..depth)
+        .map(|i| if i / 4 % 8 == 0 { 0.0 } else { small })
+        .collect();
+    weights[0] = 1.0;
+    let expected = weights.iter().map(|&weight| f64::from(weight)).sum::<f64>() as f32;
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let activation = shared(&device, &vec![1.0; depth])?;
+    let wide = shared(&device, &weights.repeat(columns))?;
+    let scalar = shared(&device, &vec![0.0; depth])?;
+    let mut output = device.allocate(columns * 4, true)?;
+    let mut emitted_gate = device.allocate(4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            activation.span(0..depth * 4)?,
+            wide.span(0..columns * depth * 4)?,
+            scalar.span(0..depth * 4)?,
+        ],
+        outputs: &[output.span(0..columns * 4)?, emitted_gate.span(0..4)?],
+    }])?;
+    assert_eq!(max_abs_difference(output.host_bytes()?, &[expected; 4]), 0.0);
+    assert_eq!(emitted_gate.host_bytes()?, 0.5_f32.to_ne_bytes());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
 

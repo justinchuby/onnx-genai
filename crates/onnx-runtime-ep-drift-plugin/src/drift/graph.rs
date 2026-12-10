@@ -1110,7 +1110,7 @@ fn compile_graph(
             let left = bind_value(graph, &mut builder, &mut values, left)?;
             let right = bind_value(graph, &mut builder, &mut values, wide.weights)?;
             let scalar = bind_value(graph, &mut builder, &mut values, gate.weights)?;
-            let source = crate::region::matmul_shader::TRANSPOSED_RHS_ORDERED_PAIR;
+            let source = crate::region::matmul_shader::TRANSPOSED_RHS_SUBGROUP_PAIR;
             let flat_rhs;
             let (right, source) = if ordered_weight_layouts.contains_key(&wide.weights) {
                 flat_rhs = source.replace(

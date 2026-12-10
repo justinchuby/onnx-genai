@@ -126,7 +126,7 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-pub(crate) const TRANSPOSED_RHS_ORDERED_PAIR: &str = r#"
+pub(crate) const TRANSPOSED_RHS_SUBGROUP_PAIR: &str = r#"
 MAIN_FUNCTION($0) {
   int lane = ucl::GetGlobalId<0>();
   int row = ucl::GetGlobalId<1>();
@@ -136,30 +136,43 @@ MAIN_FUNCTION($0) {
   int tile_lane = lane % 8;
   int inner_slices = args.left.Slices();
   float sum = 0.0f;
-  for (int first = 0; first < inner_slices; first += 8) {
-    int k = first + tile_lane;
-    float partial = 0.0f;
-    if (column < (is_scalar ? 1 : args.output.Channels()) && k < inner_slices) {
-      float4 weight = is_scalar ? args.scalar_weights.Read(0, 0, k)
-                                : args.right.Read(column, 0, k);
-      float4 x = args.left.Read(row, 0, k);
-      partial = dot(weight, x);
+  if (is_scalar) {
+    for (int first = 0; first < inner_slices; first += 8) {
+      int k = first + tile_lane;
+      float partial = 0.0f;
+      if (column == 0 && k < inner_slices) {
+        float4 weight = args.scalar_weights.Read(0, 0, k);
+        float4 x = args.left.Read(row, 0, k);
+        partial = dot(weight, x);
+      }
+      float p1 = ucl::SubGroupShuffleDown(partial, 1u);
+      float p2 = ucl::SubGroupShuffleDown(partial, 2u);
+      float p3 = ucl::SubGroupShuffleDown(partial, 3u);
+      float p4 = ucl::SubGroupShuffleDown(partial, 4u);
+      float p5 = ucl::SubGroupShuffleDown(partial, 5u);
+      float p6 = ucl::SubGroupShuffleDown(partial, 6u);
+      float p7 = ucl::SubGroupShuffleDown(partial, 7u);
+      sum += partial;
+      sum += p1;
+      sum += p2;
+      sum += p3;
+      sum += p4;
+      sum += p5;
+      sum += p6;
+      sum += p7;
     }
-    float p1 = ucl::SubGroupShuffleDown(partial, 1u);
-    float p2 = ucl::SubGroupShuffleDown(partial, 2u);
-    float p3 = ucl::SubGroupShuffleDown(partial, 3u);
-    float p4 = ucl::SubGroupShuffleDown(partial, 4u);
-    float p5 = ucl::SubGroupShuffleDown(partial, 5u);
-    float p6 = ucl::SubGroupShuffleDown(partial, 6u);
-    float p7 = ucl::SubGroupShuffleDown(partial, 7u);
-    sum += partial;
-    sum += p1;
-    sum += p2;
-    sum += p3;
-    sum += p4;
-    sum += p5;
-    sum += p6;
-    sum += p7;
+  } else {
+    // Accumulate lane-local partials before one subgroup reduction.
+    if (column < args.output.Channels()) {
+      for (int k = tile_lane; k < inner_slices; k += 8) {
+        float4 weight = args.right.Read(column, 0, k);
+        float4 x = args.left.Read(row, 0, k);
+        sum += dot(weight, x);
+      }
+    }
+    sum += ucl::SubGroupShuffleDown(sum, 4u);
+    sum += ucl::SubGroupShuffleDown(sum, 2u);
+    sum += ucl::SubGroupShuffleDown(sum, 1u);
   }
   float4 result = ucl::Init<float4>(
       ucl::SubGroupBroadcast(sum, 0u), ucl::SubGroupBroadcast(sum, 8u),
