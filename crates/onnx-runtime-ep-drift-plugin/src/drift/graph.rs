@@ -3559,8 +3559,8 @@ fn same_geometry<'a>(saved: &[Vec<usize>], shapes: impl Iterator<Item = &'a [usi
 
 struct Specialization {
     inputs: Vec<Vec<usize>>,
-    // A populated value certifies a single-query Attention geometry and
-    // records its maximum past length for the bounded cache policy.
+    // A populated value certifies a single-query attention or recurrent
+    // geometry and records the maximum growing past length, if any.
     decode_past: Option<usize>,
     kernel: GraphKernel,
 }
@@ -3607,12 +3607,22 @@ impl Specializations {
 fn single_query_past(graph: &Graph) -> Option<usize> {
     let mut greatest = None;
     for node in graph.nodes.values() {
-        if crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0))
-            .is_none()
-        {
+        let opset = graph.effective_opset(node).unwrap_or(0);
+        let attention = crate::attention::AttentionSpec::parse(node, opset).is_some();
+        let recurrent = crate::linear_attention::matches(node, opset);
+        if !attention && !recurrent {
             continue;
         }
         let q = logical_shape(graph, node.inputs.first().copied().flatten()?).ok()?;
+        if recurrent {
+            if !matches!(q.as_slice(), [_, 1, _]) {
+                return None;
+            }
+            // Recurrent state has no growing token axis. It can still
+            // identify decode when sparse attention is expressed as primitives.
+            greatest.get_or_insert(0);
+            continue;
+        }
         if !matches!(q.as_slice(), [_, 1, _] | [_, _, 1, _]) {
             return None;
         }
@@ -4431,6 +4441,30 @@ impl Kernel for GraphKernel {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recurrent_query_geometry_uses_decode_cache_only_for_one_row() {
+    use onnx_runtime_ir::{Attribute, NodeId, static_shape};
+
+    for rows in [1, 3] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let input = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
+        let mut recurrent = Node::new(
+            NodeId(0),
+            "LinearAttention",
+            vec![Some(input); 3],
+            vec![output],
+        );
+        for name in ["q_num_heads", "kv_num_heads"] {
+            recurrent.attributes.insert(name.into(), Attribute::Int(1));
+        }
+        graph.insert_node(recurrent);
+        assert_eq!(single_query_past(&graph), (rows == 1).then_some(0));
     }
 }
 
