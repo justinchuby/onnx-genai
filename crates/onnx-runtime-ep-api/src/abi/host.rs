@@ -3846,7 +3846,10 @@ mod tests {
                 let fixed = fixed.expect("original external initializer is a fixed compute input");
                 let view = fixed.view();
                 assert_eq!(view.data.0 as usize, pointer);
-                assert_eq!(view.backing, crate::TensorBacking::ExternalMmap(fixed.region));
+                assert_eq!(
+                    view.backing,
+                    crate::TensorBacking::ExternalMmap(fixed.region)
+                );
                 assert_eq!(fixed.region.offset, 2);
                 assert_eq!(fixed.region.len, 4);
                 let resources = crate::resources::ExecutionResources::new(domain, vec![])

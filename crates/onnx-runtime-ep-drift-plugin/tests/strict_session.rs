@@ -14561,7 +14561,16 @@ fn check_ml_features(
     anyhow::ensure!(
         result[0].to_vec_f32()
             == [
-                1., 2., (halfway + 1) as f32, 0., 0., 4., 5., i64::MIN as f32, 0., 0.,
+                1.,
+                2.,
+                (halfway + 1) as f32,
+                0.,
+                0.,
+                4.,
+                5.,
+                i64::MIN as f32,
+                0.,
+                0.,
             ],
         "FeatureVectorizer must truncate and zero-pad each block: {:?}",
         result[0].to_vec_f32()
