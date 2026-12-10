@@ -10,29 +10,40 @@ use onnx_genai_metadata::RealtimeMode;
 use onnx_genai_model_io::TokenizationOptions;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-#[test]
-#[ignore = "requires paired original GGUFs and four explicitly selected JSON sources"]
-fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow::Result<()> {
-    let path = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .with_context(|| format!("set {name} to the original local source file"))
-    };
+fn source_path(name: &str) -> anyhow::Result<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .with_context(|| format!("set {name} to the original local source file"))
+}
+
+fn original_config(context: usize) -> anyhow::Result<EngineConfig> {
     let mut config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
-        mmproj: Some(GgufSourceSelection::Discover(path("LFM3_OMNI_MMPROJ")?)),
-        context_limit: std::num::NonZeroUsize::new(128),
+        mmproj: Some(GgufSourceSelection::Discover(source_path(
+            "LFM3_OMNI_MMPROJ",
+        )?)),
+        context_limit: std::num::NonZeroUsize::new(context),
         ..EngineConfig::default()
     };
-    config.gguf_import.hf_config = Some(path("LFM3_OMNI_CONFIG")?);
+    config.gguf_import.hf_config = Some(source_path("LFM3_OMNI_CONFIG")?);
     config.gguf_import.auxiliary_configs = BTreeMap::from([
-        ("processor".into(), path("LFM3_OMNI_PROCESSOR")?),
-        ("audio_codec".into(), path("LFM3_OMNI_CODEC")?),
-        ("audio_codec_math".into(), path("LFM3_OMNI_CODEC_MATH")?),
+        ("processor".into(), source_path("LFM3_OMNI_PROCESSOR")?),
+        ("audio_codec".into(), source_path("LFM3_OMNI_CODEC")?),
+        (
+            "audio_codec_math".into(),
+            source_path("LFM3_OMNI_CODEC_MATH")?,
+        ),
     ]);
+    Ok(config)
+}
+
+#[test]
+#[ignore = "requires paired original GGUFs and four explicitly selected JSON sources"]
+fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow::Result<()> {
+    let config = original_config(128)?;
     let prepared = Engine::prepare_model_source(
-        &path("LFM3_OMNI_GGUF")?,
+        &source_path("LFM3_OMNI_GGUF")?,
         &config,
         None,
         ModelLoadControl::uncancelled(),
@@ -119,6 +130,7 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         let decoded = prepared.tokenizer()?.decode(&answer.tokens)?;
         eprintln!("original native text answer: {decoded:?}");
         assert_eq!(decoded.trim(), "4");
+        assert_eq!(answer.output_limit_reached, Some(true));
     }
     let (mut session, initial) = engine.open_realtime_session(
         RealtimeMode::Realtime,
@@ -253,5 +265,273 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         engine.workflow_performance_diagnostic()
     );
     eprintln!("native source resources: {:?}", engine.resource_snapshot());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires paired original GGUFs and four explicitly selected JSON sources"]
+fn original_realtime_explanation_reports_budget_cutoff_and_natural_completion() -> anyhow::Result<()>
+{
+    let config = original_config(2048)?;
+    let prepared = Engine::prepare_model_source(
+        &source_path("LFM3_OMNI_GGUF")?,
+        &config,
+        None,
+        ModelLoadControl::uncancelled(),
+    )?;
+    let bos = prepared
+        .inference_metadata()
+        .and_then(|metadata| metadata.package.as_ref())
+        .and_then(|package| package.tokenizer.as_ref())
+        .and_then(|tokenizer| tokenizer.special_tokens.as_ref())
+        .and_then(|tokens| tokens.bos_token_id)
+        .context("admit original BOS")?;
+    let tokenizer = prepared.tokenizer()?;
+    let encode = |text| {
+        tokenizer.encode_with_options(
+            text,
+            TokenizationOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        )
+    };
+    let prompt = encode(
+        "<|im_start|>user\nWhat is a large language model, and what are some recent architectures? Explain them.<|im_end|>\n",
+    )?;
+    let prefix = encode("<|im_start|>assistant\n<think></think>")?;
+    let mut engine = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    let mut short = Vec::new();
+    for allowance in [64, 1024] {
+        let (mut session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[bos],
+            TextResources::default(),
+            GenerationControl::default(),
+        )?;
+        session.step(
+            RealtimeInput::Text(&prompt),
+            RealtimeTokenBudget::Unlimited,
+            GenerationControl::default(),
+        )?;
+        let mut tokens = Vec::new();
+        let mut terminal = None;
+        for used in 0..allowance {
+            let output = session.step(
+                if used == 0 {
+                    RealtimeInput::Generate(&prefix)
+                } else {
+                    RealtimeInput::Poll
+                },
+                RealtimeTokenBudget::Remaining(allowance - used),
+                GenerationControl::default(),
+            )?;
+            assert_eq!(output.output_tokens, 1);
+            assert!(output.audio.is_empty());
+            tokens.extend(output.tokens);
+            if output.done {
+                terminal = Some((used + 1, output.output_limit_reached));
+                break;
+            }
+        }
+        let (used, limited) =
+            terminal.context("original response must terminate within its allowance")?;
+        let text = tokenizer.decode(&tokens)?;
+        eprintln!(
+            "explanation allowance={allowance}, shared_slots={used}, limited={limited:?}, text={text:?}"
+        );
+        assert_eq!(limited, Some(allowance == 64));
+        if allowance == 64 {
+            assert_eq!(used, allowance);
+            short = tokens;
+        } else {
+            assert!(used > 64 && used < allowance);
+            assert!(
+                tokens.starts_with(&short),
+                "larger allowance must extend the identical greedy answer, not change its prefix"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires paired original GGUFs and four explicitly selected JSON sources"]
+fn original_realtime_retains_backbone_context_and_prefills_only_the_new_turn() -> anyhow::Result<()>
+{
+    fn reply(
+        session: &mut onnx_genai_engine::realtime::RealtimeSession<'_>,
+        prefix: &[u32],
+    ) -> anyhow::Result<(Vec<u32>, bool)> {
+        let mut tokens = Vec::new();
+        for remaining in (1..=64).rev() {
+            let output = session.step(
+                if remaining == 64 {
+                    RealtimeInput::Generate(prefix)
+                } else {
+                    RealtimeInput::Poll
+                },
+                RealtimeTokenBudget::Remaining(remaining),
+                GenerationControl::default(),
+            )?;
+            assert_eq!(
+                output.output_tokens, 1,
+                "original source counts one shared slot per generated quantum"
+            );
+            tokens.extend(output.tokens);
+            assert!(output.audio.is_empty());
+            if output.done {
+                return Ok((
+                    tokens,
+                    output
+                        .output_limit_reached
+                        .context("original source must publish terminal provenance")?,
+                ));
+            }
+        }
+        anyhow::bail!("original realtime workflow failed to end at its explicit 64-slot allowance")
+    }
+
+    let config = original_config(2048)?;
+    let prepared = Engine::prepare_model_source(
+        &source_path("LFM3_OMNI_GGUF")?,
+        &config,
+        None,
+        ModelLoadControl::uncancelled(),
+    )?;
+    let bos = prepared
+        .inference_metadata()
+        .and_then(|m| m.package.as_ref())
+        .and_then(|p| p.tokenizer.as_ref())
+        .and_then(|t| t.special_tokens.as_ref())
+        .and_then(|t| t.bos_token_id)
+        .context("admit original BOS")?;
+    let tokenizer = prepared.tokenizer()?;
+    let encode = |text| {
+        tokenizer.encode_with_options(
+            text,
+            TokenizationOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        )
+    };
+    let prefix = encode("<|im_start|>assistant\n<think></think>")?;
+    let remember =
+        encode("<|im_start|>user\nRemember my secret code 39187. Reply only Noted.<|im_end|>\n")?;
+    let question = encode(
+        "<|im_start|>user\nWhat is my secret code? Reply only with the five digits.<|im_end|>\n",
+    )?;
+    let mut engine = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    let workflow = engine
+        .package_workflow()
+        .context("original source has an executable workflow")?;
+    let onnx_genai_metadata::WorkflowStep::Loop { steps, .. } = &workflow.steps[0] else {
+        anyhow::bail!("original quantum must carry its committed session state");
+    };
+    let control = steps
+        .iter()
+        .find_map(|step| match step {
+            onnx_genai_metadata::WorkflowStep::Branch { cases, outputs, .. }
+                if cases.contains_key("6") =>
+            {
+                Some(outputs)
+            }
+            _ => None,
+        })
+        .context("original source must declare its Generate control branch")?;
+    assert!(
+        control.values().any(|output| output.cases.get("6")
+            == Some(&workflow.state["rng"].initializer)
+            && output.cases.get("7").is_some_and(|cell| cell == "rng")),
+        "Generate must reset response-local sampling, while Poll carries the evolving RNG"
+    );
+    let backbone = workflow
+        .state
+        .iter()
+        .filter(|(cell, _)| cell.starts_with("decoder."))
+        .collect::<Vec<_>>();
+    assert!(
+        !backbone.is_empty(),
+        "cache-preservation check requires actual backbone state"
+    );
+    for (cell, state) in backbone {
+        assert!(
+            !control
+                .values()
+                .any(|output| output.cases.get("6") == Some(&state.initializer)),
+            "Generate must retain backbone state {cell}, not reset its cache to the initializer"
+        );
+    }
+    {
+        let (mut session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[bos],
+            TextResources::default(),
+            GenerationControl::default(),
+        )?;
+        let input = session.step(
+            RealtimeInput::Text(&remember),
+            RealtimeTokenBudget::Unlimited,
+            GenerationControl::default(),
+        )?;
+        assert_eq!(input.prompt_tokens, remember.len());
+        eprintln!(
+            "first new-input stages: {:?}",
+            session
+                .workflow_performance_diagnostic()
+                .last_stage_elapsed_ns
+        );
+        let (_, limited) = reply(&mut session, &prefix)?;
+        let footer = encode(if limited { "<|im_end|>\n" } else { "\n" })?;
+        let next = session.step(
+            RealtimeInput::Text(&question),
+            RealtimeTokenBudget::Unlimited,
+            GenerationControl::default(),
+        )?;
+        assert_eq!(
+            next.prompt_tokens,
+            question.len() + footer.len(),
+            "new-turn prefill must contain only the new message and trained previous-turn closure, never replay the transcript"
+        );
+        eprintln!(
+            "retained new-input stages: {:?}",
+            session
+                .workflow_performance_diagnostic()
+                .last_stage_elapsed_ns
+        );
+        let (tokens, limited) = reply(&mut session, &prefix)?;
+        let answer = tokenizer.decode(&tokens)?;
+        eprintln!(
+            "retained-context answer={answer:?}, new_prompt_tokens={}, limited={limited}",
+            next.prompt_tokens
+        );
+        assert!(
+            answer.contains("39187"),
+            "backbone must retain the previous turn's code: {answer:?}"
+        );
+        assert!(
+            !limited,
+            "a five-digit answer must finish naturally within the explicit allowance"
+        );
+    }
+    let (mut fresh, _) = engine.open_realtime_session(
+        RealtimeMode::Realtime,
+        &[bos],
+        TextResources::default(),
+        GenerationControl::default(),
+    )?;
+    fresh.step(
+        RealtimeInput::Text(&question),
+        RealtimeTokenBudget::Unlimited,
+        GenerationControl::default(),
+    )?;
+    let (tokens, _) = reply(&mut fresh, &prefix)?;
+    let control = tokenizer.decode(&tokens)?;
+    eprintln!("fresh-context control={control:?}");
+    assert!(
+        !control.contains("39187"),
+        "fresh-session control must not know the prior session's secret"
+    );
     Ok(())
 }

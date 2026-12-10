@@ -236,6 +236,7 @@ pub fn realtime_contract(metadata: &InferenceMetadata) -> Result<Option<Realtime
                 spec.output_sample_rate_hz.is_some(),
             ),
             ("done", "bool", true, true),
+            ("output_limit_reached", "bool", true, false),
             ("needs_input", "bool", true, true),
             ("prompt_tokens", "int64", true, true),
             ("output_tokens", "int64", true, true),
@@ -280,11 +281,17 @@ pub fn realtime_contract(metadata: &InferenceMetadata) -> Result<Option<Realtime
         if profile.outputs.keys().any(|role| {
             !matches!(
                 role.as_str(),
-                "tokens" | "audio" | "done" | "needs_input" | "prompt_tokens" | "output_tokens"
+                "tokens"
+                    | "audio"
+                    | "done"
+                    | "needs_input"
+                    | "prompt_tokens"
+                    | "output_tokens"
+                    | "output_limit_reached"
             )
         }) {
             return Err(fail(
-                "contains an unknown output role; use tokens, audio, done, needs_input, prompt_tokens or output_tokens",
+                "contains an unknown output role; use tokens, audio, done, needs_input, prompt_tokens, output_tokens or output_limit_reached",
             ));
         }
         resolved = Some(RealtimeContract {
@@ -311,6 +318,36 @@ mod tests {
             "../../../tests/fixtures/onnx_genai_workflows/realtime/inference_metadata.yaml"
         ))
         .unwrap()
+    }
+    #[test]
+    fn optional_limit_provenance_requires_an_independent_boolean_scalar() {
+        let mut doc = fixture();
+        let workflow = &mut doc.pipeline.as_mut().unwrap().workflow;
+        workflow
+            .outputs
+            .insert("limited".into(), workflow.outputs["done"].clone());
+        doc.profiles
+            .get_mut("live")
+            .unwrap()
+            .outputs
+            .insert("output_limit_reached".into(), "limited".into());
+        assert_eq!(
+            realtime_contract(&doc)
+                .unwrap()
+                .unwrap()
+                .output("output_limit_reached"),
+            Some("limited")
+        );
+        doc.pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .outputs
+            .get_mut("limited")
+            .unwrap()
+            .contract
+            .dtype = "int64".into();
+        assert!(realtime_contract(&doc).unwrap_err().contains("bool scalar"));
     }
     #[test]
     fn channel_output_requires_explicit_framing_and_native_mask_without_guessing() {

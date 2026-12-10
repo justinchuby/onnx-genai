@@ -1315,8 +1315,10 @@ impl Runner {
         }
         let end = if cancelled {
             ResponseEnd::Cancelled
-        } else if active.budget.exhausted(active.used) {
+        } else if cancelling || output.output_limit_reached == Some(true) {
             ResponseEnd::TokenLimit
+        } else if output.output_limit_reached.is_none() && active.budget.exhausted(active.used) {
+            ResponseEnd::LimitReached
         } else {
             ResponseEnd::Model
         };
@@ -2705,6 +2707,7 @@ node { input: "starting" input: "operation""#);
             }
             if result["type"] == "response.done" {
                 assert_eq!(result["response"]["usage"]["output_tokens"], 1);
+                assert_eq!(result["response"]["stop_reason"], "output_limit_reached");
                 break;
             }
         }
@@ -3360,12 +3363,14 @@ node { input: "starting" input: "operation""#);
             let call = &done["response"]["output"][0];
             if limit == 1 {
                 assert_eq!(done["response"]["usage"]["output_tokens"], 1);
+                assert_eq!(done["response"]["stop_reason"], "max_output_tokens");
                 assert_eq!(call["status"], "incomplete");
                 assert_eq!(call["arguments"], r#"{"city":""#);
                 send(&mut client,json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":call["call_id"],"output":"not admitted"}})).await;
                 assert_eq!(event(&mut client).await["type"], "error");
             } else {
                 assert_eq!(done["response"]["usage"]["output_tokens"], 3);
+                assert_eq!(done["response"]["stop_reason"], "model");
                 assert_eq!(call["status"], "completed");
                 assert_eq!(call["arguments"], r#"{"city":"Paris"}"#);
             }

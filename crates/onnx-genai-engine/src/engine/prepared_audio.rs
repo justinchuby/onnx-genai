@@ -180,6 +180,7 @@ fn profile(bos: &str, mel: omni::PcmMel, output_rate: u32) -> anyhow::Result<Tas
             "needs_input",
             "prompt_tokens",
             "output_tokens",
+            "output_limit_reached",
         ]
         .into_iter()
         .map(|name| (name.into(), name.into()))

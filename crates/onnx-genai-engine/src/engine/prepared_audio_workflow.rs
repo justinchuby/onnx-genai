@@ -1148,6 +1148,7 @@ pub(super) fn build(
                 p.interleave("begin", "request.tokens", "empty.codes")?;
                 p.reset("codec.");
                 p.reset("output.");
+                p.reset("rng");
                 p.current.insert("speech_closed".into(), "true".into());
                 p.current.insert("assistant.open".into(), "true".into());
                 p.current.insert("assistant.ended".into(), "false".into());
@@ -1252,6 +1253,7 @@ pub(super) fn build(
             ("needs_input", scalar("bool")),
             ("output_tokens", scalar("int64")),
             ("flush", scalar("bool")),
+            ("output_limit_reached", scalar("bool")),
         ],
         &[],
     )?;
@@ -1268,7 +1270,12 @@ pub(super) fn build(
             WorkflowEmitMode::Replace,
         );
     }
-    for role in ["done", "needs_input", "output_tokens"] {
+    for role in [
+        "done",
+        "needs_input",
+        "output_tokens",
+        "output_limit_reached",
+    ] {
         p.publish(&result[role], role, WorkflowEmitMode::Replace);
     }
     p.publish(
@@ -1296,7 +1303,7 @@ pub(super) fn build(
     }];
     let outputs=[
         ("tokens",tensor("int64",&[-1])),("audio",tensor("float32",&[-1])),
-        ("done",scalar("bool")),("needs_input",scalar("bool")),("prompt_tokens",scalar("int64")),("output_tokens",scalar("int64")),
+        ("done",scalar("bool")),("needs_input",scalar("bool")),("prompt_tokens",scalar("int64")),("output_tokens",scalar("int64")),("output_limit_reached",scalar("bool")),
     ].into_iter().map(|(name,mut contract)| {
         if matches!(name,"tokens"|"audio") {
             contract.shape=vec![TensorDimension::Symbol(format!("{name}_samples"))];

@@ -706,6 +706,10 @@ fn finish(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Value>>
     Ok(BTreeMap::from([
         ("active", boolean(active)?),
         ("done", boolean(done)?),
+        (
+            "output_limit_reached",
+            boolean(exhausted && phase != Phase::Done && op != 8)?,
+        ),
         ("needs_input", boolean(!active)?),
         ("output_tokens", integer(i64::from(generated))?),
         (
@@ -843,6 +847,7 @@ mod tests {
             "mask_sample" => mask_sample(&args),
             "text_sample" => text_sample(&args),
             "append" => append(&args),
+            "finish" => finish(&args),
             "begin" | "cancel" | "audio" | "text" => interleave(&args),
             _ => anyhow::bail!("test action {action} has no test executor"),
         }
@@ -1064,6 +1069,35 @@ mod tests {
         }
         let cancelled = transition("cancel", vec![4, 0, 1], vec![], vec![], vec![]);
         assert_eq!(cancelled["state"].to_vec_i64().unwrap(), [5, 0, 0]);
+    }
+    #[test]
+    fn terminal_quantum_distinguishes_eos_at_exact_budget_from_forced_limit() {
+        for (phase, op, budget, generated, limited, done) in [
+            (5, 7, 1, true, false, true),
+            (2, 7, 1, true, true, true),
+            (2, 7, 2, true, false, false),
+            (5, 8, 0, false, false, true),
+        ] {
+            let output = run(
+                "finish",
+                &[],
+                BTreeMap::from([
+                    ("state", integers(vec![phase, 0, 0]).unwrap()),
+                    ("operation", integer(op).unwrap()),
+                    ("budget", integer(budget).unwrap()),
+                    ("generated", boolean(generated).unwrap()),
+                    ("active", boolean(true).unwrap()),
+                    ("speech_open", boolean(true).unwrap()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(
+                output["output_limit_reached"].to_vec_bool().unwrap(),
+                [limited]
+            );
+            assert_eq!(output["done"].to_vec_bool().unwrap(), [done]);
+            assert_eq!(output["flush"].to_vec_bool().unwrap(), [done && op != 8]);
+        }
     }
     #[test]
     fn text_sampling_suppresses_source_control_ids_without_overriding_request_mask() {

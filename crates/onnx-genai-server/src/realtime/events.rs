@@ -14,6 +14,7 @@ pub(super) enum ResponseEnd {
     Model,
     Cancelled,
     TokenLimit,
+    LimitReached,
 }
 impl ResponseEnd {
     pub(super) fn permits_unfinished_tools(self) -> bool {
@@ -22,7 +23,15 @@ impl ResponseEnd {
     fn status(self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
-            Self::Model | Self::TokenLimit => "completed",
+            Self::Model | Self::TokenLimit | Self::LimitReached => "completed",
+        }
+    }
+    fn stop_reason(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Cancelled => "cancelled",
+            Self::TokenLimit => "max_output_tokens",
+            Self::LimitReached => "output_limit_reached",
         }
     }
 }
@@ -324,7 +333,7 @@ impl ResponseEvents {
             });
             events.push(json!({"type":"response.output_item.done","response_id":self.id,"output_index":index,"item":item}));
         }
-        events.push(json!({"type":"response.done","response":{"id":self.id,"object":"realtime.response","status":status,"output":self.output,"usage":{"output_tokens":self.output_tokens}}}));
+        events.push(json!({"type":"response.done","response":{"id":self.id,"object":"realtime.response","status":status,"stop_reason":end.stop_reason(),"output":self.output,"usage":{"output_tokens":self.output_tokens}}}));
         events
     }
 }
@@ -455,7 +464,11 @@ mod tests {
             envelope_complete: false,
         }];
         let admitted = tools.admit_fragments(&fragments).unwrap();
-        for end in [ResponseEnd::TokenLimit, ResponseEnd::Cancelled] {
+        for end in [
+            ResponseEnd::TokenLimit,
+            ResponseEnd::LimitReached,
+            ResponseEnd::Cancelled,
+        ] {
             let mut response = response(4096);
             response
                 .tool_fragment(&admitted[0], "wire_call", "item_call")
@@ -485,6 +498,20 @@ mod tests {
             small.finish(ResponseEnd::TokenLimit).last().unwrap()["response"]["output"],
             json!([])
         );
+    }
+
+    #[test]
+    fn terminal_stop_reason_preserves_model_limit_and_legacy_boundary_provenance() {
+        for (end, reason) in [
+            (ResponseEnd::Model, "model"),
+            (ResponseEnd::TokenLimit, "max_output_tokens"),
+            (ResponseEnd::LimitReached, "output_limit_reached"),
+            (ResponseEnd::Cancelled, "cancelled"),
+        ] {
+            let terminal = response(4096).finish(end);
+            assert_eq!(terminal.last().unwrap()["response"]["stop_reason"], reason);
+            assert_eq!(terminal.last().unwrap()["response"]["status"], end.status());
+        }
     }
 
     fn response(limit: usize) -> ResponseEvents {
