@@ -114,6 +114,242 @@ pub(super) fn linear_packed_prepared_fused(
     }
 }
 
+#[cfg(test)]
+pub(crate) struct ShardObserver {
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    shards_entered: std::sync::atomic::AtomicUsize,
+    tiles_claimed: std::sync::atomic::AtomicUsize,
+    hold_ms: u64,
+}
+
+#[cfg(test)]
+pub(crate) struct ShardGuard<'a>(&'a ShardObserver);
+
+#[cfg(test)]
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+impl ShardObserver {
+    pub(crate) fn new(hold_ms: u64) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            shards_entered: std::sync::atomic::AtomicUsize::new(0),
+            tiles_claimed: std::sync::atomic::AtomicUsize::new(0),
+            hold_ms,
+        }
+    }
+
+    fn enter_shard(&self) -> ShardGuard<'_> {
+        let cur = self
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.peak.fetch_max(cur, std::sync::atomic::Ordering::AcqRel);
+        self.shards_entered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.hold_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.hold_ms));
+        }
+        ShardGuard(self)
+    }
+
+    fn record_tile(&self) {
+        self.tiles_claimed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn peak_active(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn shards_entered(&self) -> usize {
+        self.shards_entered
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn tiles_claimed(&self) -> usize {
+        self.tiles_claimed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHARD_OBSERVER: std::cell::Cell<Option<*const ShardObserver>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shard_observer<R>(obs: &ShardObserver, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<*const ShardObserver>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHARD_OBSERVER.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_SHARD_OBSERVER.with(|cell| {
+        let prev = cell.get();
+        cell.set(Some(std::ptr::from_ref(obs)));
+        prev
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Execute `0..num_tiles` independent work tiles using at most `shard_limit`
+/// concurrently active logical shards, while allowing each active shard to
+/// dynamically claim multiple tiles via `AtomicUsize::fetch_add`.
+///
+/// Preserves `DecodedProjectionPlan`'s admission/concurrency contract even when
+/// the enclosing Rayon pool has more threads than `shard_limit`.
+pub(crate) fn run_bounded_tiles<F>(shard_limit: usize, num_tiles: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
+    if num_tiles == 0 {
+        return;
+    }
+    let active_shards = rayon::current_num_threads()
+        .min(shard_limit.max(1))
+        .min(num_tiles);
+    if active_shards <= 1 {
+        for tile_idx in 0..num_tiles {
+            f(tile_idx);
+        }
+        return;
+    }
+    let next_tile = std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(test)]
+    let observer_addr = TEST_SHARD_OBSERVER.with(|cell| cell.get().map(|p| p as usize));
+    use rayon::prelude::*;
+    (0..active_shards).into_par_iter().for_each(|_shard| {
+        #[cfg(test)]
+        let _guard = observer_addr.map(|addr| {
+            // SAFETY: `with_shard_observer` keeps `ShardObserver` alive across the
+            // synchronous `into_par_iter().for_each(...)` scope.
+            unsafe { (*(addr as *const ShardObserver)).enter_shard() }
+        });
+        loop {
+            let tile_idx = next_tile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tile_idx >= num_tiles {
+                break;
+            }
+            #[cfg(test)]
+            if let Some(ref g) = _guard {
+                g.record_tile();
+            }
+            f(tile_idx);
+        }
+    });
+}
+
+/// Choose a 16-column-aligned (64-byte cache-line) work-stealing column chunk size
+/// when `fused_fp32::available()` and total MAC work warrants parallel dispatch.
+#[inline]
+pub(super) fn choose_col_chunk(
+    out_features: usize,
+    rows: usize,
+    in_features: usize,
+    shard_limit: usize,
+) -> Option<usize> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        avx2::choose_col_chunk_pub(out_features, rows, in_features, shard_limit)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let _ = (out_features, rows, in_features, shard_limit);
+        None
+    }
+}
+
+/// Project columns `col_start..col_start + col_len` for `rows` tokens into a
+/// caller-owned destination buffer (`dst_ptr`) with row stride `dst_stride`
+/// starting at column `dst_col_offset`, on the current thread without nested
+/// Rayon dispatch.
+///
+/// # Safety
+/// - `fused_fp32::available()` must be `true`.
+/// - `dst_ptr` must be valid for exclusive writes at
+///   `row * dst_stride + (dst_col_offset..dst_col_offset + col_len)` for every
+///   `row in 0..rows`, with `dst_col_offset + col_len <= dst_stride`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn project_col_strip_avx2(
+    format: BlockFormat,
+    rows_meta: PackedProjectionRows<'_>,
+    input: &[f32],
+    rows: usize,
+    force_multirow: bool,
+    in_features: usize,
+    bias: Option<&[f32]>,
+    col_start: usize,
+    col_len: usize,
+    dst_stride: usize,
+    dst_col_offset: usize,
+    dst_ptr: *mut f32,
+) {
+    if rows == 0 || col_len == 0 {
+        return;
+    }
+    if in_features == 0 {
+        for r in 0..rows {
+            // SAFETY: caller guarantees `dst_ptr` owns `dst_col_offset..+col_len` per row.
+            let dst_row = unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr.add(r * dst_stride + dst_col_offset), col_len)
+            };
+            if let Some(b) = bias {
+                dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
+            } else {
+                dst_row.fill(0.0);
+            }
+        }
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // SAFETY: caller verified `fused_fp32::available()` and `dst_ptr` bounds.
+        unsafe {
+            avx2::project_col_strip(
+                format,
+                rows_meta,
+                input,
+                rows,
+                force_multirow,
+                in_features,
+                bias,
+                col_start,
+                col_len,
+                dst_stride,
+                dst_col_offset,
+                dst_ptr,
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let _ = (
+            format,
+            rows_meta,
+            input,
+            force_multirow,
+            bias,
+            col_start,
+            dst_stride,
+            dst_col_offset,
+            dst_ptr,
+        );
+        unreachable!("fused_fp32::available() is false on non-x86 targets")
+    }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2 {
     #[cfg(target_arch = "x86")]
@@ -122,7 +358,6 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     use onnx_runtime_ir::dequantize_packed::Format;
-    use rayon::prelude::*;
 
     use super::{BlockFormat, IQ_SUPER_QK, PackedProjectionRows};
 
@@ -173,6 +408,16 @@ mod avx2 {
 
     /// Choose 16-column-aligned work-stealing chunk size so SMT-contended workers
     /// never stall the entire barrier while keeping scheduling overhead negligible.
+    #[inline]
+    pub(super) fn choose_col_chunk_pub(
+        out_features: usize,
+        rows: usize,
+        in_features: usize,
+        shard_limit: usize,
+    ) -> Option<usize> {
+        choose_col_chunk(out_features, rows, in_features, shard_limit)
+    }
+
     #[inline]
     fn choose_col_chunk(out_features: usize, rows: usize, in_features: usize, shard_limit: usize) -> Option<usize> {
         let pool_threads = rayon::current_num_threads().min(shard_limit);
@@ -1277,12 +1522,14 @@ mod avx2 {
     // ─── Two-Row (`rows == 2`): Fused `2x1` Sharing Unpacked Weights ─────────
 
     #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn project_2rows_range(
         fast: FastFormat,
         rows_meta: PackedProjectionRows<'_>,
         input: &[f32],
         in_features: usize,
-        out_features: usize,
+        dst_stride: usize,
+        dst_col_offset: usize,
         bias: Option<&[f32]>,
         col_start: usize,
         col_len: usize,
@@ -1489,23 +1736,24 @@ mod avx2 {
                 }
 
                 let b_val = bias.map_or(0.0, |b| b[col]);
+                let dst_c = dst_col_offset + (col - col_start);
                 if tail_len == 0 {
-                    *out_ptr.add(col) = reduce_4acc(acc_r0) + b_val;
-                    *out_ptr.add(out_features + col) = reduce_4acc(acc_r1) + b_val;
+                    *out_ptr.add(dst_c) = reduce_4acc(acc_r0) + b_val;
+                    *out_ptr.add(dst_stride + dst_c) = reduce_4acc(acc_r1) + b_val;
                 } else {
                     let tail_off = full_blocks * block_bytes;
                     (rows_meta.decode)(
                         &w[tail_off..tail_off + block_bytes],
                         &mut block_buf[..qk],
                     );
-                    *out_ptr.add(col) = finish_tail_1m(
+                    *out_ptr.add(dst_c) = finish_tail_1m(
                         acc_r0,
                         a0.add(full_k),
                         &block_buf[..tail_len],
                         tail_len,
                         b_val,
                     );
-                    *out_ptr.add(out_features + col) = finish_tail_1m(
+                    *out_ptr.add(dst_stride + dst_c) = finish_tail_1m(
                         acc_r1,
                         a1.add(full_k),
                         &block_buf[..tail_len],
@@ -1590,7 +1838,8 @@ mod avx2 {
         input: &[f32],
         rows: usize,
         in_features: usize,
-        out_features: usize,
+        dst_stride: usize,
+        dst_col_offset: usize,
         bias: Option<&[f32]>,
         col_start: usize,
         col_len: usize,
@@ -1649,10 +1898,11 @@ mod avx2 {
                         p_base += KC;
                     }
 
+                    let dst_col_base = dst_col_offset + (col_base - col_start);
                     let rem = in_features - p_base;
                     if rem == 0 {
                         for (r, row_accs) in accs.iter().take(mr).enumerate() {
-                            let out_row = out_ptr.add((row_base + r) * out_features + col_base);
+                            let out_row = out_ptr.add((row_base + r) * dst_stride + dst_col_base);
                             for (c, acc_rc) in row_accs.iter().take(nc).enumerate() {
                                 let b_val = bias.map_or(0.0, |b| b[col_base + c]);
                                 *out_row.add(c) = reduce_4acc(*acc_rc) + b_val;
@@ -1664,7 +1914,7 @@ mod avx2 {
                         }
                         for (r, row_accs) in accs.iter().take(mr).enumerate() {
                             let a_tail = a_base_ptr.add((row_base + r) * in_features + p_base);
-                            let out_row = out_ptr.add((row_base + r) * out_features + col_base);
+                            let out_row = out_ptr.add((row_base + r) * dst_stride + dst_col_base);
                             for (c, acc_rc) in row_accs.iter().take(nc).enumerate() {
                                 let b_val = bias.map_or(0.0, |b| b[col_base + c]);
                                 *out_row.add(c) = finish_tail_1m(
@@ -1686,6 +1936,59 @@ mod avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn project_col_strip(
+        format: BlockFormat,
+        rows_meta: PackedProjectionRows<'_>,
+        input: &[f32],
+        rows: usize,
+        force_multirow: bool,
+        in_features: usize,
+        bias: Option<&[f32]>,
+        col_start: usize,
+        col_len: usize,
+        dst_stride: usize,
+        dst_col_offset: usize,
+        dst_ptr: *mut f32,
+    ) {
+        let fast = FastFormat::classify(format);
+        unsafe {
+            if !force_multirow && rows == 1 {
+                let out_slice =
+                    std::slice::from_raw_parts_mut(dst_ptr.add(dst_col_offset), col_len);
+                project_1row_range(fast, rows_meta, input, in_features, bias, col_start, out_slice);
+            } else if !force_multirow && rows == 2 {
+                project_2rows_range(
+                    fast,
+                    rows_meta,
+                    input,
+                    in_features,
+                    dst_stride,
+                    dst_col_offset,
+                    bias,
+                    col_start,
+                    col_len,
+                    dst_ptr,
+                );
+            } else {
+                project_multirow_l1_tiled_range(
+                    fast,
+                    rows_meta,
+                    input,
+                    rows,
+                    in_features,
+                    dst_stride,
+                    dst_col_offset,
+                    bias,
+                    col_start,
+                    col_len,
+                    dst_ptr,
+                );
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn dispatch_projection(
         format: BlockFormat,
         rows_meta: PackedProjectionRows<'_>,
@@ -1697,102 +2000,51 @@ mod avx2 {
         shard_limit: usize,
         output: &mut [f32],
     ) {
-        let fast = FastFormat::classify(format);
         let par_chunk = choose_col_chunk(out_features, rows, in_features, shard_limit);
-
-        if rows == 1 {
-            if let Some(chunk_cols) = par_chunk {
-                output
-                    .par_chunks_mut(chunk_cols)
-                    .enumerate()
-                    .for_each(|(idx, out_chunk)| {
-                        // SAFETY: `available()` verified `avx2` + `fma` on this x86 host.
-                        unsafe {
-                            project_1row_range(
-                                fast,
-                                rows_meta,
-                                input,
-                                in_features,
-                                bias,
-                                idx * chunk_cols,
-                                out_chunk,
-                            );
-                        }
-                    });
-            } else {
-                unsafe {
-                    project_1row_range(fast, rows_meta, input, in_features, bias, 0, output);
-                }
-            }
-            return;
-        }
 
         if let Some(chunk_cols) = par_chunk {
             let num_chunks = out_features.div_ceil(chunk_cols);
             let out_send = SendMutPtr(output.as_mut_ptr());
-            (0..num_chunks).into_par_iter().for_each(|idx| {
+            super::run_bounded_tiles(shard_limit, num_chunks, |idx| {
                 let ptr = out_send;
                 let col_start = idx * chunk_cols;
                 let col_len = (out_features - col_start).min(chunk_cols);
                 // SAFETY: Each `idx` owns disjoint column strip `col_start..col_start + col_len`
-                // across `0..rows`, with interior strips 64-byte aligned (`COL_ALIGN = 16`).
+                // across `0..rows`, with interior strips 64-byte aligned (`COL_ALIGN = 16`),
+                // and `run_bounded_tiles` caps active logical shards to `shard_limit`.
                 unsafe {
-                    if rows == 2 {
-                        project_2rows_range(
-                            fast,
-                            rows_meta,
-                            input,
-                            in_features,
-                            out_features,
-                            bias,
-                            col_start,
-                            col_len,
-                            ptr.0,
-                        );
-                    } else {
-                        project_multirow_l1_tiled_range(
-                            fast,
-                            rows_meta,
-                            input,
-                            rows,
-                            in_features,
-                            out_features,
-                            bias,
-                            col_start,
-                            col_len,
-                            ptr.0,
-                        );
-                    }
+                    project_col_strip(
+                        format,
+                        rows_meta,
+                        input,
+                        rows,
+                        false,
+                        in_features,
+                        bias,
+                        col_start,
+                        col_len,
+                        out_features,
+                        col_start,
+                        ptr.0,
+                    );
                 }
             });
         } else {
             unsafe {
-                if rows == 2 {
-                    project_2rows_range(
-                        fast,
-                        rows_meta,
-                        input,
-                        in_features,
-                        out_features,
-                        bias,
-                        0,
-                        out_features,
-                        output.as_mut_ptr(),
-                    );
-                } else {
-                    project_multirow_l1_tiled_range(
-                        fast,
-                        rows_meta,
-                        input,
-                        rows,
-                        in_features,
-                        out_features,
-                        bias,
-                        0,
-                        out_features,
-                        output.as_mut_ptr(),
-                    );
-                }
+                project_col_strip(
+                    format,
+                    rows_meta,
+                    input,
+                    rows,
+                    false,
+                    in_features,
+                    bias,
+                    0,
+                    out_features,
+                    out_features,
+                    0,
+                    output.as_mut_ptr(),
+                );
             }
         }
     }
@@ -2017,6 +2269,96 @@ mod tests {
         ] {
             for &(rows, k, n) in &[(1, 512, 67), (2, 512, 51), (19, 520, 53)] {
                 assert_bit_identical(format, rows, k, n, true, 4);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_shard_limit_caps_peak_active_workers_in_larger_pool() {
+        if !available() {
+            return;
+        }
+        // Construct a 12-thread Rayon pool strictly larger than the plan's
+        // logical concurrency cap (`shard_limit = 2` and `shard_limit = 3`) so
+        // an unbounded `par_iter` over `4x`/`8x` tiles would wake up to 12
+        // concurrent workers and fail deterministically.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(12)
+            .build()
+            .expect("12-thread test pool");
+
+        let format = BlockFormat::Onnx(Format::Q4K);
+        let k = 512usize;
+        let n = 512usize;
+        let packed = make_packed_bytes(format, k, n, 0x9E37_79B9_7F4A_7C15);
+
+        for &(rows, cap) in &[(1usize, 2usize), (2usize, 2usize), (5usize, 3usize)] {
+            let input = make_f32(rows * k, 0xA24B_AED4_963E_E407 ^ (rows as u64));
+            let bias = make_f32(n, 0x9FB2_1C65_1E98_DF25);
+            let plan = DecodedProjectionPlan::for_concurrency(NonZeroUsize::new(cap).unwrap());
+            let [cols, dec] = plan.workspace_elements(rows, k, n).expect("workspace");
+            let mut ref_backing = vec![0.0f32; cols + dec];
+            let mut fused_backing = vec![0.0f32; cols + dec];
+            let ref_scratch = ProjectionScratch::test_binding(&mut ref_backing);
+            let fused_scratch = ProjectionScratch::test_binding(&mut fused_backing);
+
+            let mut expected = vec![0.0f32; rows * n];
+            let mut actual = vec![-1.0f32; rows * n];
+
+            let observer = ShardObserver::new(15);
+            pool.install(|| {
+                linear_packed_prepared_tiled::<1>(
+                    format,
+                    &packed,
+                    &input,
+                    rows,
+                    k,
+                    n,
+                    Some(&bias),
+                    plan,
+                    &ref_scratch,
+                    &mut expected,
+                )
+                .expect("reference projection");
+                with_shard_observer(&observer, || {
+                    linear_packed_prepared_fused(
+                        format,
+                        &packed,
+                        &input,
+                        rows,
+                        k,
+                        n,
+                        Some(&bias),
+                        plan,
+                        &fused_scratch,
+                        &mut actual,
+                    )
+                    .expect("fused projection");
+                });
+            });
+
+            assert_eq!(
+                observer.peak_active(),
+                cap,
+                "rows={rows}: peak active shards ({}) must equal bounded shard_limit={cap} in 12-thread pool",
+                observer.peak_active()
+            );
+            assert_eq!(
+                observer.shards_entered(),
+                cap,
+                "rows={rows}: exactly {cap} logical shards may enter"
+            );
+            assert!(
+                observer.tiles_claimed() > cap,
+                "rows={rows}: bounded shards must dynamically process multiple tiles ({} <= {cap})",
+                observer.tiles_claimed()
+            );
+            for (idx, (&exp, &got)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(
+                    exp.to_bits(),
+                    got.to_bits(),
+                    "rows={rows} idx={idx}: bit mismatch under bounded shard_limit={cap}"
+                );
             }
         }
     }

@@ -235,6 +235,19 @@ pub fn input_dtype_constraints_for_op(
     ];
     // Native packed projections use byte storage independently of activation arithmetic.
     static BLOCK_MATMUL_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY)];
+    static BLOCK_MULTI_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
+        (1, U8_ONLY),
+        (3, U8_ONLY),
+        (5, U8_ONLY),
+        (7, U8_ONLY),
+        (9, U8_ONLY),
+        (11, U8_ONLY),
+        (13, U8_ONLY),
+        (15, U8_ONLY),
+    ];
+    static BLOCK_SWIGLU_SLOTS: &[(usize, &[DataType])] =
+        &[(1, U8_ONLY), (2, U8_ONLY), (3, U8_ONLY)];
+    static BLOCK_SHORTCONV_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY), (4, U8_ONLY)];
     static BLOCK_MOE_SLOTS: &[(usize, &[DataType])] = &[(2, U8_ONLY), (4, U8_ONLY), (6, U8_ONLY)];
     // a, a_scale, a_zero_point, b, b_scale, b_zero_point, y_scale, y_zp.
     static QLINEAR_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
@@ -312,6 +325,9 @@ pub fn input_dtype_constraints_for_op(
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::INPUT_DTYPES,
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
+        ("BlockQuantizedMultiMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MULTI_MATMUL_SLOTS,
+        ("BlockQuantizedSwiGLU", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_SWIGLU_SLOTS,
+        ("BlockQuantizedShortConv", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_SHORTCONV_SLOTS,
         ("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
@@ -677,6 +693,7 @@ mod bit_packing;
 pub mod bitshift;
 pub mod bitwise;
 pub mod block_dequant;
+pub mod block_quantized_fused;
 pub mod block_quantized_matmul;
 pub mod block_quantized_moe;
 pub mod cast;
@@ -1350,6 +1367,33 @@ pub(crate) fn build_cpu_registry_with_resources(
             dense_weight_cache_bytes,
             backend,
         )),
+    );
+    rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_MULTI,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(block_quantized_fused::BlockQuantizedMultiMatMulFactory),
+    );
+    rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_SWIGLU,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(block_quantized_fused::BlockQuantizedSwiGluFactory),
+    );
+    rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_SHORTCONV,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(block_quantized_fused::BlockQuantizedShortConvFactory),
     );
     rec.register(
         OpKey::new("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN, 1),
@@ -4034,7 +4078,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 153
+                + 156
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()
@@ -4102,6 +4146,30 @@ mod tests {
         assert!(
             reg.lookup("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_MULTI,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_SWIGLU,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_SHORTCONV,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
         );
         assert!(
             reg.lookup("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN, 1)

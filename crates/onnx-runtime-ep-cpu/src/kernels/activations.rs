@@ -556,6 +556,13 @@ pub(crate) fn silu_f32_slice(input: &[f32], output: &mut [f32]) {
     crate::kernels::simd_activations::run_chunked_fn(input, output, silu_native_chunk);
 }
 
+/// Evaluate SiLU on a single worker-owned slice without spawning nested Rayon tasks.
+/// Preserves bit-identical results with [`silu_f32_slice`].
+#[inline]
+pub(crate) fn silu_f32_chunk(input: &[f32], output: &mut [f32]) {
+    silu_native_chunk(input, output);
+}
+
 fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     for (xs, ys) in input
