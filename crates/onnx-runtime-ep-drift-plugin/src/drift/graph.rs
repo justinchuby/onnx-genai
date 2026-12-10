@@ -922,6 +922,15 @@ fn compile_graph(
     let mut l2_normalizations = HashMap::new();
     let mut l2_divides = std::collections::HashSet::new();
     let mut direct_matmuls = HashMap::new();
+    let mut packed_rhs_matmuls = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for node in graph.nodes.values() {
+            if let Some(pattern) = super::packed_rhs_matmul::Match::recognize(graph, node) {
+                skipped_views.extend(pattern.views);
+                packed_rhs_matmuls.insert(node.id, pattern);
+            }
+        }
+    }
     let mut prefill_transposes = Vec::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for add in graph.nodes.values() {
@@ -1172,6 +1181,16 @@ fn compile_graph(
             .map_err(|error| unsupported(node, error))?;
             values.insert(wide.output, result[0].clone());
             values.insert(gate.output, result[1].clone());
+            continue;
+        }
+        if let Some(pattern) = packed_rhs_matmuls.remove(&id) {
+            let output = node.output_values().next().expect("validated MatMul output");
+            let left = bind_value(graph, &mut builder, &mut values, pattern.left)?;
+            let right = bind_value(graph, &mut builder, &mut values, pattern.right)?;
+            let result = super::packed_rhs_matmul::emit(
+                &mut builder, &left, &right, tensor(graph, output)?,
+            ).map_err(|error| unsupported(node, error))?;
+            values.insert(output, result);
             continue;
         }
         if let Some(right) = direct_matmuls.remove(&id) {
@@ -2075,7 +2094,7 @@ fn shape_dependencies(graph: &Graph, value: ValueId) -> String {
     detail
 }
 
-fn logical_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
+pub(super) fn logical_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
     let value = graph.value(id);
     value
         .tensor_shape()

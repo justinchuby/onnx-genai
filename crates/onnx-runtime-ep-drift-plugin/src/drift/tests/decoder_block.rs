@@ -4042,6 +4042,35 @@ fn metal_visibility_bitmap_handles_duplicate_invalid_and_padded_ranks() -> anyho
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let left = builder.input(Tensor::new([1, 2, 3, 16], Scalar::F32)?)?;
+    let right = builder.input(Tensor::new([1, 1, 1, 72], Scalar::I32)?)?;
+    let output = crate::drift::packed_rhs_matmul::emit(
+        &mut builder, &left, &right, Tensor::new([1, 2, 3, 9], Scalar::F32)?,
+    )?;
+    let executable = builder.compile(&[output])?;
+    let queries: Vec<f32> = (0..96).map(|index| (index % 13) as f32 - 6.).collect();
+    let keys: Vec<_> = (0..144)
+        .map(|index| [(0x3c00_u16, 1.), (0x4000, 2.), (0xbc00, -1.), (0x3800, 0.5), (0, 0.)][(3 * index + index / 16) % 5])
+        .collect();
+    let packed = keys.chunks_exact(2)
+        .map(|pair| f32::from_bits(u32::from(pair[0].0) | (u32::from(pair[1].0) << 16)))
+        .collect();
+    let expected: Vec<f32> = queries.chunks_exact(16).flat_map(|query| {
+        keys.chunks_exact(16).map(move |key| {
+            query.iter().zip(key).map(|(x, (_, y))| x * y).sum::<f32>()
+        })
+    }).collect();
+    let mut values = vec![queries, packed, vec![0.; 54]];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    assert_eq!(values[2], expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_attention_reads_packed_f16_cache() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
 

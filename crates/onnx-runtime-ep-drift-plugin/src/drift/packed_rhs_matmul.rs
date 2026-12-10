@@ -1,0 +1,218 @@
+//! Keep row-major FP16 operands packed through narrow broadcast MatMul.
+
+use onnx_runtime_ep_api::Result;
+use onnx_runtime_ir::{DataType, Graph, Node, NodeId, ValueId};
+
+use super::builder::{Builder, Tensor, Value};
+
+pub(super) struct Match {
+    pub(super) left: ValueId,
+    pub(super) right: ValueId,
+    pub(super) views: [NodeId; 3],
+}
+
+impl Match {
+    pub(super) fn recognize(graph: &Graph, matmul: &Node) -> Option<Self> {
+        if !plain(matmul, "MatMul") || !matmul.attributes.is_empty() {
+            return None;
+        }
+        let ([Some(left), Some(rhs)], [Some(output)]) =
+            (matmul.inputs.as_slice(), matmul.outputs.as_slice())
+        else {
+            return None;
+        };
+        let shape = |id| super::graph::logical_shape(graph, id).ok();
+        let [1, queries, heads, depth] = *shape(*left)?.as_slice() else {
+            return None;
+        };
+        let [1, 1, rhs_depth, keys] = *shape(*rhs)?.as_slice() else {
+            return None;
+        };
+        if !(1..=16).contains(&queries)
+            || heads == 0
+            || keys == 0
+            || depth == 0
+            || !depth.is_multiple_of(8)
+            || rhs_depth != depth
+            || shape(*output)?.as_slice() != [1, queries, heads, keys]
+            || [left, rhs, output]
+                .into_iter()
+                .any(|&id| graph.value(id).dtype != DataType::Float32)
+        {
+            return None;
+        }
+        let expand = private_producer(graph, *rhs, matmul.id, 1, "Unsqueeze")?;
+        let [Some(transposed), ..] = expand.inputs.as_slice() else {
+            return None;
+        };
+        if shape(*transposed)?.as_slice() != [1, depth, keys] {
+            return None;
+        }
+        // Moving a singleton across another singleton preserves the wire order.
+        let transpose = private_producer(graph, *transposed, expand.id, 0, "Transpose")?;
+        if transpose.attributes.len() != 1
+            || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
+        {
+            return None;
+        }
+        let [Some(widened)] = transpose.inputs.as_slice() else {
+            return None;
+        };
+        let cast = private_producer(graph, *widened, transpose.id, 0, "Cast")?;
+        let [Some(right)] = cast.inputs.as_slice() else {
+            return None;
+        };
+        if crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
+            || graph.value(*right).dtype != DataType::Float16
+            || shape(*right)?.as_slice() != [1, keys, depth]
+            || shape(*widened)?.as_slice() != [1, keys, depth]
+        {
+            return None;
+        }
+
+        Some(Self {
+            left: *left,
+            right: *right,
+            views: [cast.id, transpose.id, expand.id],
+        })
+    }
+}
+
+fn plain(node: &Node, op: &str) -> bool {
+    node.is_default_domain()
+        && node.op_type == op
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+}
+
+fn private_producer<'a>(
+    graph: &'a Graph,
+    output: ValueId,
+    consumer: NodeId,
+    slot: u32,
+    op: &str,
+) -> Option<&'a Node> {
+    let producer = graph.node(graph.value(output).producer?);
+    (plain(producer, op)
+        && producer.outputs.as_slice() == [Some(output)]
+        && !graph.outputs.contains(&output)
+        && graph.uses(output).as_slice() == [(consumer, slot)])
+    .then_some(producer)
+}
+
+pub(super) fn emit(
+    builder: &mut Builder,
+    left: &Value,
+    right: &Value,
+    output: Tensor,
+) -> Result<Value> {
+    let [1, queries, heads, keys] = output.shape() else {
+        return Err(super::invalid("packed broadcast MatMul requires batch one"));
+    };
+    let depth = left.shape()[3];
+    let rows = u32::try_from(i64::from(queries) * i64::from(heads))
+        .map_err(|_| super::invalid("packed broadcast MatMul row count exceeds GPU indexing"))?;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  uint row = ucl::GetGroupId<1>();
+  int query = int(row / {heads}u);
+  int head = int(row % {heads}u);
+  int slice = ucl::GetGroupId<2>();
+  int key = slice * 4 + lane / 8;
+  float partial = 0.0f;
+  if (key < {keys}) {{
+    for (int channel = lane % 8; channel < {depth} / 4; channel += 8) {{
+      int4 words = args.right.Read(0, 0, key * ({depth} / 8) + channel / 2);
+      int2 pair = (channel & 1) == 0 ? words.xy : words.zw;
+      float4 k = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+      partial += dot(args.left.Read(head, query, channel), k);
+    }}
+  }}
+  partial += ucl::SubGroupShuffleDown(partial, 4u);
+  partial += ucl::SubGroupShuffleDown(partial, 2u);
+  partial += ucl::SubGroupShuffleDown(partial, 1u);
+  float4 result = ucl::Init<float4>(
+      ucl::SubGroupBroadcast(partial, 0u), ucl::SubGroupBroadcast(partial, 8u),
+      ucl::SubGroupBroadcast(partial, 16u), ucl::SubGroupBroadcast(partial, 24u));
+  if (lane == 0) args.output.Write(result, head, query, slice);
+}}
+"#
+    );
+    // SAFETY: the matcher validates aligned rows and matching depth. Each
+    // workgroup writes one output vector and all lanes obey the shuffle order.
+    let mut result = unsafe {
+        builder.shader(
+            &source,
+            &[(c"left", left), (c"right", right)],
+            &[(c"output", output)],
+            Some([32, rows, (keys as u32).div_ceil(4)]),
+            Some([32, 1, 1]),
+        )
+    }?;
+    Ok(result.remove(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, TensorData, WeightRef, static_shape};
+
+    #[test]
+    fn matches_only_private_narrow_packed_rhs_views() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let q = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 128]));
+        let pool = graph.create_value(DataType::Float16, static_shape([1, 9, 128]));
+        let widened = graph.create_value(DataType::Float32, static_shape([1, 9, 128]));
+        let transposed = graph.create_value(DataType::Float32, static_shape([1, 128, 9]));
+        let rhs = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 9]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 9]));
+        let axes = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.initializers.insert(
+            axes,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 1_i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        graph.add_input(q);
+        graph.add_input(pool);
+        graph.add_output(output);
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(pool)], vec![widened]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cast);
+        let mut transpose = Node::new(
+            NodeId(1),
+            "Transpose",
+            vec![Some(widened)],
+            vec![transposed],
+        );
+        transpose
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+        graph.insert_node(transpose);
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Unsqueeze",
+            vec![Some(transposed), Some(axes)],
+            vec![rhs],
+        ));
+        let matmul = NodeId(3);
+        graph.insert_node(Node::new(
+            matmul,
+            "MatMul",
+            vec![Some(q), Some(rhs)],
+            vec![output],
+        ));
+
+        let pattern = Match::recognize(&graph, graph.node(matmul)).unwrap();
+        assert_eq!(pattern.left, q);
+        assert_eq!(pattern.right, pool);
+        assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)]);
+
+        graph.add_output(widened);
+        assert!(Match::recognize(&graph, graph.node(matmul)).is_none());
+    }
+}
