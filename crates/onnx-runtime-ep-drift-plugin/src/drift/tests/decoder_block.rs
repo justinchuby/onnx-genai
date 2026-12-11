@@ -3836,6 +3836,82 @@ fn metal_v5_whole_graph_rotary_trigonometry() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_rotary_read_preserves_partial_tail_and_row_broadcast() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    fn scalar(graph: &mut Graph, value: i64) -> onnx_runtime_ir::ValueId {
+        let id = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64, vec![1], value.to_le_bytes().to_vec(),
+            ))),
+        );
+        id
+    }
+
+    let device = metal_device()?;
+    for width in [8, 12] {
+        let mut graph = ir();
+        let data = graph.create_value(DataType::Float32, static_shape([1, 2, 2, width]));
+        let cos = graph.create_value(DataType::Float32, static_shape([1, 2, 8]));
+        let sin = graph.create_value(DataType::Float32, static_shape([1, 2, 8]));
+        for input in [data, cos, sin] { graph.add_input(input); }
+        let axis = scalar(&mut graph, -1);
+        let expand = scalar(&mut graph, 2);
+        let zero = scalar(&mut graph, 0);
+        let half = scalar(&mut graph, 4);
+        let rotary = scalar(&mut graph, 8);
+        let end = scalar(&mut graph, width as i64);
+        let mut op = |name, inputs: &[onnx_runtime_ir::ValueId], shape: &[usize]| {
+            let output = graph.create_value(DataType::Float32, static_shape(shape.iter().copied()));
+            let mut node = Node::new(NodeId(0), name, inputs.iter().copied().map(Some).collect(), vec![output]);
+            if name == "Concat" {
+                node.attributes.insert("axis".into(), Attribute::Int(-1));
+            }
+            graph.insert_node(node);
+            output
+        };
+        let full = [1, 2, 2, 8];
+        let a = op("Slice", &[data, zero, rotary, axis], &full);
+        let front = op("Slice", &[a, zero, half, axis], &[1, 2, 2, 4]);
+        let back = op("Slice", &[a, half, rotary, axis], &[1, 2, 2, 4]);
+        let neg = op("Neg", &[back], &[1, 2, 2, 4]);
+        let swap = op("Concat", &[neg, front], &full);
+        let c = op("Unsqueeze", &[cos, expand], &[1, 2, 1, 8]);
+        let s = op("Unsqueeze", &[sin, expand], &[1, 2, 1, 8]);
+        let same = op("Mul", &[a, c], &full);
+        let cross = op("Mul", &[swap, s], &full);
+        let rotation = op("Add", &[same, cross], &full);
+        let output = if width == 8 { rotation } else {
+            let tail = op("Slice", &[data, rotary, end, axis], &[1, 2, 2, width - 8]);
+            op("Concat", &[rotation, tail], &[1, 2, 2, width])
+        };
+        graph.add_output(output);
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut values = vec![
+            (1..=4 * width).map(|v| v as f32).collect(),
+            [vec![0.0; 8], vec![1.0; 8]].concat(),
+            [vec![1.0; 8], vec![0.0; 8]].concat(),
+            vec![0.0; 4 * width],
+        ];
+        host_run(&executable, &mut values, &[0, 1, 2], &[3])?;
+        let mut expected = values[0].clone();
+        for head in 0..2 {
+            let start = head * width;
+            for lane in 0..4 {
+                expected[start + lane] = -values[0][start + 4 + lane];
+                expected[start + 4 + lane] = values[0][start + lane];
+            }
+        }
+        assert_eq!(values[3], expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_folds_shape_after_inference() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, Dim, Node, NodeId, static_shape};
 

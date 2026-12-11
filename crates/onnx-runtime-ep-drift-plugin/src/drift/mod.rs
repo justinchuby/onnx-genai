@@ -19,6 +19,7 @@ mod packed_rhs_matmul;
 mod visibility;
 mod stream_writeback;
 mod row_binding;
+mod rotary_layout;
 pub(crate) mod session_graph;
 use builder::{Executable, Tensor};
 

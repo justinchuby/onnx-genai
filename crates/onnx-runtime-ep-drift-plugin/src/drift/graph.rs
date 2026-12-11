@@ -1241,8 +1241,27 @@ fn compile_graph(
             }
         }
     }
+    let mut rotary_layouts = HashMap::new();
+    let matcher = onnx_runtime_ir::pattern::MatchSession::new(graph)
+        .map_err(|error| invalid(format!("indexing rotary layout patterns: {error}")))?;
+    for node in graph.nodes.values().filter(|node| matches!(node.op_type.as_str(), "Concat" | "Add")) {
+        if let Some(layout) = super::rotary_layout::recognize(graph, node, &matcher) {
+            skipped_views.extend(layout.removed.iter().copied());
+            rotary_layouts.insert(node.id, layout);
+        }
+    }
     for id in order {
         let node = graph.node(id);
+        if let Some(layout) = rotary_layouts.remove(&id) {
+            let input = bind_value(graph, &mut builder, &mut values, layout.input)?;
+            let cos = bind_value(graph, &mut builder, &mut values, layout.cos)?;
+            let sin = bind_value(graph, &mut builder, &mut values, layout.sin)?;
+            let output = tensor(graph, layout.output)?;
+            let result = super::rotary_layout::emit(&mut builder, &layout, &input, &cos, &sin, output)
+                .map_err(|error| unsupported(node, error))?;
+            values.insert(layout.output, result);
+            continue;
+        }
         if let Some(router) = routers.remove(&id) {
             let scores = bind_value(graph, &mut builder, &mut values, router.scores)?;
             let pair = crate::top_k::emit_router(&mut builder, &scores, router.channels, router.k, router.floor)?;
