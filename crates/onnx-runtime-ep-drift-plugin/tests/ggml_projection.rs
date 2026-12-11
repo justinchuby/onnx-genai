@@ -5072,3 +5072,114 @@ fn check_relative_position(
     );
     Ok(())
 }
+
+#[test]
+fn ggml_softmax_cpu() -> anyhow::Result<()> {
+    check_ggml_softmax(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_softmax_metal() -> anyhow::Result<()> {
+    check_ggml_softmax(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_softmax(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::f16;
+
+    let x_shape = [2, 6, 2, 3];
+    let mask_shape = [1, 2, 3, 3];
+    let mask_data = [
+        -1.,
+        0.,
+        f32::NEG_INFINITY,
+        0.,
+        -2.,
+        0.,
+        10.,
+        20.,
+        30.,
+        -2.,
+        0.,
+        -1.,
+        f32::NEG_INFINITY,
+        -1.,
+        -2.,
+        60.,
+        50.,
+        40.,
+    ];
+    let sinks = [0., 0.25, 0.5, 1., 1.5, 2.];
+    let input_data: Vec<_> = [0., 2., 4.].repeat(24);
+    for dtype in [DataType::Float32, DataType::Float16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
+        let mask = graph.create_named_value("mask", dtype, static_shape(mask_shape));
+        let sink = graph.create_named_value("sinks", DataType::Float32, static_shape([6]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(x_shape));
+        for id in [x, mask, sink] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::SOFT_MAX,
+            vec![Some(x), Some(mask), Some(sink)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("scale".into(), Attribute::Float(0.5));
+        node.attributes
+            .insert("max_bias".into(), Attribute::Float(4.));
+        let mut invalid = node.clone();
+        invalid.inputs[1] = None;
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &invalid)
+                .unwrap_err()
+                .contains("mask")
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let x = Tensor::from_f32(&x_shape, &input_data)?;
+        let mask = if dtype == DataType::Float32 {
+            Tensor::from_f32(&mask_shape, &mask_data)?
+        } else {
+            let bytes: Vec<_> = mask_data
+                .iter()
+                .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+                .collect();
+            Tensor::from_raw(dtype, mask_shape.to_vec(), &bytes)?
+        };
+        let sink = Tensor::from_f32(&[6], &sinks)?;
+        let outputs = session.run(&[("x", &x), ("mask", &mask), ("sinks", &sink)])?;
+        let values = outputs[0].to_vec_f32();
+        assert_eq!(outputs[0].shape, x_shape);
+        for (row, probabilities) in values.chunks_exact(3).enumerate() {
+            let head = row / 2 % 6;
+            let query = row % 2;
+            let slope = if head < 4 {
+                0.5f32.powi(head as i32 + 1)
+            } else {
+                0.5f32.sqrt().powi(2 * (head as i32 - 4) + 1)
+            };
+            let offset = (head % 2 * 3 + query) * 3;
+            let weights = [0, 1, 2].map(|key| (key as f32 + slope * mask_data[offset + key]).exp());
+            let sum = sinks[head].exp() + weights.iter().sum::<f32>();
+            for (&actual, weight) in probabilities.iter().zip(weights) {
+                assert!(
+                    (actual - weight / sum).abs() < 2e-6,
+                    "SoftMax {dtype:?}, row {row}: {actual} vs {}",
+                    weight / sum
+                );
+            }
+        }
+    }
+    Ok(())
+}

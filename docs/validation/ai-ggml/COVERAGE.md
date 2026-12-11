@@ -25,6 +25,7 @@ not infer model support from a standalone operator fixture.
 | Registered | `GGML_OP_IM2COL`, `GGML_OP_COL2IM_1D` | `Im2Col` and `Col2Im1d`. The fixtures cover static geometries. |
 | Registered | `GGML_OP_POOL_1D`, `GGML_OP_POOL_2D` | `Pool1d` and `Pool2d`. Fractional 2D padding and ordered CPU max-pool NaN behavior still need coverage. |
 | Registered | `GGML_OP_PAD_REFLECT_1D`, `GGML_OP_ROLL`, `GGML_OP_TIMESTEP_EMBEDDING`, `GGML_OP_TRI` | `PadReflect1d`, `Roll`, `TimestepEmbedding`, and `Tri`. Static-shape fixtures cover both Native CPU and strict Metal. |
+| Registered | `GGML_OP_SOFT_MAX` | `SoftMax` covers scale, periodically repeated additive masks, per-head slopes, and sinks. |
 | Registered | `GGML_OP_FLASH_ATTN_EXT`, `GGML_OP_LIGHTNING_INDEXER`, `GGML_OP_TOP_K_MASK` | `FlashAttnExt` and indexed forms, `LightningIndexer`, and `TopKMask`. Consult the attention fixtures for masks, grouping, bias, sinks, and max-bias cases. |
 | Registered | `GGML_OP_SSM_CONV`, `GGML_OP_SSM_SCAN`, `GGML_OP_RWKV_WKV6`, `GGML_OP_RWKV_WKV7`, `GGML_OP_GATED_LINEAR_ATTN`, `GGML_OP_SOLVE_TRI`, `GGML_OP_GATED_DELTA_NET` | Corresponding recurrent and triangular-solve operators. See the fixtures for state, broadcast, replay, and snapshot cases. |
 | Registered | `GGML_OP_DSV4_HC_COMB`, `GGML_OP_DSV4_HC_PRE`, `GGML_OP_DSV4_HC_POST` | The hyper-connection family. Tests exercise separate and composed variants. |
@@ -32,7 +33,7 @@ not infer model support from a standalone operator fixture.
 | Standard ONNX candidate | `GGML_OP_ADD`, `GGML_OP_SUB`, `GGML_OP_MUL`, `GGML_OP_DIV`, `GGML_OP_SQR`, `GGML_OP_SQRT`, `GGML_OP_LOG`, `GGML_OP_SIN`, `GGML_OP_COS`, `GGML_OP_SCALE`, `GGML_OP_CLAMP`, `GGML_OP_LEAKY_RELU` | Elementwise arithmetic or a short composition. Verify ggml's repeated-axis broadcast, supported dtypes, and scalar or in-place forms. |
 | Standard ONNX candidate | `GGML_OP_SUM`, `GGML_OP_SUM_ROWS`, `GGML_OP_CUMSUM`, `GGML_OP_MEAN`, `GGML_OP_ARGMAX`, `GGML_OP_COUNT_EQUAL`, `GGML_OP_TOP_K`, `GGML_OP_ARGSORT` | Reduction, comparison, and selection. Verify axes, ties, sorting direction, and output types. |
 | Standard ONNX candidate | `GGML_OP_DUP`, `GGML_OP_REPEAT`, `GGML_OP_CONCAT`, `GGML_OP_CPY`, `GGML_OP_CONT`, `GGML_OP_RESHAPE`, `GGML_OP_VIEW`, `GGML_OP_PERMUTE`, `GGML_OP_TRANSPOSE` | Tensor movement. Verify repetition and layouts. Copies, contiguous materialization, and arbitrary views also require storage and alias decisions. |
-| Standard ONNX candidate | `GGML_OP_NORM`, `GGML_OP_RMS_NORM`, `GGML_OP_GROUP_NORM`, `GGML_OP_L2_NORM`, `GGML_OP_SOFT_MAX`, `GGML_OP_ROPE` | Normalization and position operators. Verify axis, precision, GGUF RoPE variants, and ggml softmax masking or scaling. |
+| Standard ONNX candidate | `GGML_OP_NORM`, `GGML_OP_RMS_NORM`, `GGML_OP_GROUP_NORM`, `GGML_OP_L2_NORM`, `GGML_OP_ROPE` | Normalization and position operators. Verify axis, precision, and GGUF RoPE variants. |
 | Standard ONNX candidate | `GGML_OP_DIAG`, `GGML_OP_UPSCALE`, `GGML_OP_PAD`, `GGML_OP_ARANGE`, `GGML_OP_FILL` | Geometry, sequence, and fill operators. Verify resize coordinates, range rounding, padding modes, and in-place fill semantics. |
 | Registered | `GGML_OP_ADD_ID` | `AddId` checks expert IDs and preserves skipped routes bit-for-bit. See the independent indexed expert bias fixture. |
 | Registered | `GGML_OP_ACC`, `GGML_OP_SET` | `Acc` and `Set` preserve functional results for disjoint in-bounds element ranges. Physical aliasing requires separate execution evidence. |
@@ -71,7 +72,7 @@ scalar layouts. Removed IDs are excluded.
 
 - Exercise `AddId` within full MoE graph exports for the gate, up, and down
   expert biases in [llama-graph.cpp](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/src/llama-graph.cpp).
-- The remaining softmax and RoPE parameter
+- The remaining RoPE parameter
   forms need a graph export and execution fixture before a coverage claim.
 - Once the wire paths are available, validate complete GGUF models with the
   [llama.cpp comparison tooling](../../../scripts/gguf_llama_conformance/README.md).

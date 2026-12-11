@@ -19,6 +19,7 @@ mod pooling;
 mod quantized;
 mod recurrent;
 mod relative_position;
+mod softmax;
 mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
@@ -47,6 +48,7 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const SOFT_MAX: &str = "SoftMax";
 pub const GET_REL_POS: &str = "GetRelPos";
 pub const ADD_REL_POS: &str = "AddRelPos";
 pub const WIN_PART: &str = "WinPart";
@@ -112,6 +114,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        SOFT_MAX => return softmax::lower(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),
         ADD_REL_POS => return relative_position::add(graph, node),
         WIN_PART | WIN_UNPART => return windows::lower(graph, node),
@@ -1201,6 +1204,17 @@ fn apply_attention_max_bias(
         .and_then(|dim| dim.as_static())
         .filter(|&heads| heads > 0 && heads <= i32::MAX as usize)
         .ok_or("declare a positive static query head count when using FlashAttnExt max_bias")?;
+    let slopes = attention_bias_slopes(graph, heads, max_bias);
+    attention.inputs[3] = Some(emit_float_node(
+        graph,
+        "Mul",
+        14,
+        vec![Some(mask), Some(slopes)],
+    ));
+    Ok(())
+}
+
+fn attention_bias_slopes(graph: &mut Graph, heads: usize, max_bias: f32) -> ValueId {
     let power = 1usize << heads.ilog2();
     let m0 = 2.0_f32.powf(-max_bias / power as f32);
     let m1 = 2.0_f32.powf(-0.5 * max_bias / power as f32);
@@ -1214,14 +1228,7 @@ fn apply_attention_max_bias(
             .to_le_bytes()
         })
         .collect();
-    let slopes = inline_constant(graph, DataType::Float32, vec![1, heads, 1, 1], slopes);
-    attention.inputs[3] = Some(emit_float_node(
-        graph,
-        "Mul",
-        14,
-        vec![Some(mask), Some(slopes)],
-    ));
-    Ok(())
+    inline_constant(graph, DataType::Float32, vec![1, heads, 1, 1], slopes)
 }
 
 fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, String> {

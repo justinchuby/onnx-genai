@@ -124,6 +124,21 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## SoftMax (version 1)
+
+The FLOAT input has one to four static axes, right-aligned to
+`[B,H,Q,K]`. Output has the original shape. The optional FLOAT or
+FLOAT16 additive mask follows the same axis convention. Its key
+extent matches K, the query extent is at least Q, and its batch and
+head extents divide those of X. The mask repeats by modulo on batch
+and head axes, and extra query rows are ignored.
+
+`scale` defaults to one and multiplies logits before masking.
+Positive `max_bias` applies ggml's per-head slopes to the mask.
+Optional FLOAT sinks `[H]` contribute to the denominator without
+adding output columns. For sink-only inputs, leave the mask slot
+empty. The lowering normalizes through standard ONNX Softmax.
+
 ## GetRelPos and AddRelPos (version 1)
 
 `GetRelPos` takes a static FLOAT16 table `[2*L-1,C]` for equal query

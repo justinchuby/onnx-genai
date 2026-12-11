@@ -470,3 +470,11 @@ with an odd number of channels, FP16 NaN payloads, negative zero and
 infinity. It also checks two score planes and FP32 bias additions
 whose order affects rounding. Native and strict Metal fixtures
 add a UINT8 Gather with odd byte extents and negative indices.
+
+
+### Standalone softmax
+
+Run `"$FIXTURE/ggml_projection" --softmax` for the pinned ggml CPU
+reference. It verifies 144 probabilities across FLOAT and FLOAT16
+masks, mask repetition across batches and heads, extra mask query
+rows, head slopes for a non-power-of-two count, and per-head sinks.

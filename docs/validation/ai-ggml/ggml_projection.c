@@ -733,7 +733,55 @@ static void relative_position_reference(void) {
     ggml_free(ctx);
 }
 
+static void softmax_reference(void) {
+    const float mask_values[] = {
+        -1, 0, -INFINITY, 0, -2, 0, 10, 20, 30,
+        -2, 0, -1, -INFINITY, -1, -2, 60, 50, 40,
+    };
+    const float sink_values[] = { 0, .25f, .5f, 1, 1.5f, 2 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize softmax graph");
+    struct ggml_tensor *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 2, 6, 2);
+    struct ggml_tensor *sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6);
+    memcpy(sinks->data, sink_values, sizeof(sink_values));
+    for (int i = 0; i < 72; ++i) ((float *) x->data)[i] = (float) (2 * (i % 3));
+    for (int half = 0; half <= 1; ++half) {
+        struct ggml_tensor *mask = ggml_new_tensor_4d(ctx, half ? GGML_TYPE_F16 : GGML_TYPE_F32, 3, 3, 2, 1);
+        for (int i = 0; i < 18; ++i) {
+            if (half) ((ggml_fp16_t *) mask->data)[i] = ggml_fp32_to_fp16(mask_values[i]);
+            else ((float *) mask->data)[i] = mask_values[i];
+        }
+        struct ggml_tensor *y = ggml_soft_max_ext(ctx, x, mask, .5f, 4.f);
+        ggml_soft_max_add_sinks(y, sinks);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU standalone SoftMax failed");
+        for (int row = 0; row < 24; ++row) {
+            const int h = row / 2 % 6;
+            const float slope = h < 4 ? powf(.5f, h + 1) : powf(sqrtf(.5f), 2 * (h - 4) + 1);
+            const int offset = (h % 2 * 3 + row % 2) * 3;
+            float mass[3], denominator = expf(sink_values[h]);
+            for (int j = 0; j < 3; ++j) {
+                mass[j] = expf((float) j + slope * mask_values[offset + j]);
+                denominator += mass[j];
+            }
+            for (int j = 0; j < 3; ++j) {
+                const float actual = ((const float *) y->data)[row * 3 + j];
+                require(fabsf(actual - mass[j] / denominator) < 2e-6f,
+                        "ggml SoftMax mask, head slope, or sink normalization differed");
+            }
+        }
+    }
+    puts("ggml SoftMax matched all 144 outputs with repeated masks and sinks");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--softmax") == 0) {
+        softmax_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--relative-position") == 0) {
         relative_position_reference();
         return 0;
