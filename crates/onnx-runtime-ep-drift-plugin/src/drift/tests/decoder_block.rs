@@ -2163,16 +2163,21 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
     use std::sync::Arc;
 
     let device = metal_device()?;
-    for (floor, expected_weight) in [(0.125_f32, 0.0625), (0.015625_f32, 0.25)] {
+    for (rows, floor, expected_weight) in [
+        (1, 0.125_f32, 0.0625),
+        (1, 0.015625_f32, 0.25),
+        (2, 0.125_f32, 0.0625),
+        (2, 0.015625_f32, 0.25),
+    ] {
         let mut graph = ir();
         graph.opset_imports.insert(String::new(), 29);
-        let scores = graph.create_value(DataType::Float32, static_shape([1, 128]));
-        let probs = graph.create_value(DataType::Float32, static_shape([1, 128]));
-        let selected = graph.create_value(DataType::Float32, static_shape([1, 4]));
-        let indices = graph.create_value(DataType::Int64, static_shape([1, 4]));
-        let sum = graph.create_value(DataType::Float32, static_shape([1, 1]));
-        let denominator = graph.create_value(DataType::Float32, static_shape([1, 1]));
-        let weights = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let scores = graph.create_value(DataType::Float32, static_shape([rows, 128]));
+        let probs = graph.create_value(DataType::Float32, static_shape([rows, 128]));
+        let selected = graph.create_value(DataType::Float32, static_shape([rows, 4]));
+        let indices = graph.create_value(DataType::Int64, static_shape([rows, 4]));
+        let sum = graph.create_value(DataType::Float32, static_shape([rows, 1]));
+        let denominator = graph.create_value(DataType::Float32, static_shape([rows, 1]));
+        let weights = graph.create_value(DataType::Float32, static_shape([rows, 4]));
         let mut scalar = |dtype, dims: Vec<usize>, data: Vec<u8>| {
             let value = graph.create_value(dtype, static_shape(dims.iter().copied()));
             graph.set_initializer(value, WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims, data))));
@@ -2198,17 +2203,29 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
             graph.insert_node(node);
         }
         let executable = crate::drift::graph::compile(&device, &graph)?;
-        let x = shared(&device, &[0.; 128])?;
-        let mut weights = device.allocate(16, true)?;
-        let mut indices = device.allocate(32, true)?;
+        let mut samples = vec![0.0; rows * 128];
+        let mut expected_weights = vec![expected_weight; 4];
+        let mut expected_indices = vec![0, 1, 2, 3];
+        if rows == 2 {
+            samples[128..].fill(f32::NEG_INFINITY);
+            let other_indices = [17, 34, 89, 123];
+            for index in other_indices {
+                samples[128 + index] = 0.0;
+            }
+            expected_weights.extend([0.25; 4]);
+            expected_indices.extend(other_indices);
+        }
+        let x = shared(&device, &samples)?;
+        let mut weights = device.allocate(rows * 16, true)?;
+        let mut indices = device.allocate(rows * 32, true)?;
         device.execute(&[Dispatch {
             executable: &executable,
-            inputs: &[x.span(0..512)?],
-            outputs: &[weights.span(0..16)?, indices.span(0..32)?],
+            inputs: &[x.span(0..rows * 512)?],
+            outputs: &[weights.span(0..rows * 16)?, indices.span(0..rows * 32)?],
         }])?;
-        assert_eq!(max_abs_difference(weights.host_bytes()?, &[expected_weight; 4]), 0.0);
-        for (bytes, expected) in indices.host_bytes()?.chunks_exact(8).zip([0, 1, 2, 3]) {
-            assert_eq!(i64::from_le_bytes(bytes.try_into().unwrap()), expected);
+        assert_eq!(max_abs_difference(weights.host_bytes()?, &expected_weights), 0.0);
+        for (bytes, expected) in indices.host_bytes()?.chunks_exact(8).zip(expected_indices) {
+            assert_eq!(i64::from_le_bytes(bytes.try_into().unwrap()), expected as i64);
         }
     }
     Ok(())

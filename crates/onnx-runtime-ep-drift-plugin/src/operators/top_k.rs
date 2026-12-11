@@ -932,7 +932,7 @@ fn selection_source(dtype: DataType, largest: bool) -> String {
     code.replace("args.infinity_payload", &infinity.to_string())
 }
 
-/// Decode the private Softmax/TopK/normalization chain in one SIMD group.
+/// Evaluate the private Softmax/TopK/normalization chain with one SIMD group per row.
 pub(crate) fn emit_router(
     builder: &mut crate::drift::builder::Builder,
     scores: &crate::drift::builder::Value,
@@ -941,22 +941,29 @@ pub(crate) fn emit_router(
     floor: f32,
 ) -> Result<Vec<crate::drift::builder::Value>> {
     use crate::drift::builder::{Scalar, Tensor};
-    if scores.shape() != [1, 1, 1, channels as i32] {
+    let [batch, height, rows, width] = scores.shape();
+    if batch != 1 || height != 1 || rows <= 0 || width != channels as i32 {
         return Err(EpError::KernelFailed(
-            "Drift router requires one dense FP32 row of expert scores".into(),
+            "Drift router requires dense FP32 rows of expert scores".into(),
         ));
     }
     let groups = channels / 128;
     let parts = groups * 4;
     let floor = floor.to_bits();
+    let decode_row = if rows == 1 {
+        "int row_id = 0;"
+    } else {
+        "int row_id = ucl::GetGlobalId<1>(); if (row_id >= args.src.Width()) return;"
+    };
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int lane = ucl::GetLocalId<0>();
+  {decode_row}
   float4 probs[{groups}];
   float largest = -INFINITY;
   for (int j = 0; j < {groups}; ++j) {{
-    float4 x = args.src.Read(0, 0, lane + 32 * j);
+    float4 x = args.src.Read(row_id, 0, lane + 32 * j);
     probs[j] = x;
     largest = max(largest, max(max(x.x, x.y), max(x.z, x.w)));
   }}
@@ -1007,25 +1014,25 @@ MAIN_FUNCTION($0) {{
       float4 weights = row / denom;
       int4 low = ucl::Init<int4>(indices[j], 0, indices[j + 1], 0);
       int4 high = ucl::Init<int4>(indices[j + 2], 0, indices[j + 3], 0);
-      args.weights.Write(weights, 0, 0, j / 4);
-      args.indices.Write(low, 0, 0, j / 2);
-      args.indices.Write(high, 0, 0, j / 2 + 1);
+      args.weights.Write(weights, row_id, 0, j / 4);
+      args.indices.Write(low, row_id, 0, j / 2);
+      args.indices.Write(high, row_id, 0, j / 2 + 1);
     }}
   }}
 }}
 "#
     );
-    // SAFETY: a subgroup covers the checked score width and writes every
-    // selected lane once. The indices use the existing INT64 wire layout.
+    // SAFETY: each subgroup covers one checked score row and writes only
+    // that row. The indices use the existing INT64 wire layout.
     unsafe {
         builder.shader(
             &code,
             &[(c"src", scores)],
             &[
-                (c"weights", Tensor::new([1, 1, 1, k as i32], Scalar::F32)?),
-                (c"indices", Tensor::new([1, 1, 1, k as i32 * 2], Scalar::I32)?),
+                (c"weights", Tensor::new([1, 1, rows, k as i32], Scalar::F32)?),
+                (c"indices", Tensor::new([1, 1, rows, k as i32 * 2], Scalar::I32)?),
             ],
-            Some([32, 1, 1]), Some([32, 1, 1]),
+            Some([32, rows as u32, 1]), Some([32, 1, 1]),
         )
     }
 }

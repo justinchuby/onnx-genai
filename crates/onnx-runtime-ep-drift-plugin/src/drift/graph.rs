@@ -3379,10 +3379,11 @@ fn router_projection(graph: &Graph, top: &Node) -> Option<RouterProjection> {
     let [Some(selected), Some(indices)] = top.outputs.as_slice() else { return None };
     let softmax = producer(*soft)?;
     let [Some(scores)] = softmax.inputs.as_slice() else { return None };
-    let [1, channels] = *logical_shape(graph, *scores).ok()?.as_slice() else { return None };
+    let [rows, channels] = *logical_shape(graph, *scores).ok()?.as_slice() else { return None };
     let [k] = *constant_i64(graph, top, 1).ok()?.as_slice() else { return None };
     let k = usize::try_from(k).ok()?;
     if !plain(top, "TopK", 11) || !plain(softmax, "Softmax", 13)
+        || rows == 0
         || !(128..=1024).contains(&channels) || !channels.is_multiple_of(128)
         || !(4..=16).contains(&k) || !k.is_multiple_of(4)
         || !top.attributes.iter().all(|(key, value)| match key.as_str() {
@@ -3419,12 +3420,12 @@ fn router_projection(graph: &Graph, top: &Node) -> Option<RouterProjection> {
     if !floor.is_finite() || floor <= 0.0
         || [*scores, *soft, *selected, *sum, *clamped, *weights].into_iter()
             .any(|v| graph.value(v).dtype != DataType::Float32)
-        || logical_shape(graph, *soft).ok()? != [1, channels]
-        || logical_shape(graph, *selected).ok()? != [1, k]
-        || logical_shape(graph, *sum).ok()? != [1, 1]
-        || logical_shape(graph, *clamped).ok()? != [1, 1]
-        || logical_shape(graph, *indices).ok()? != [1, k]
-        || logical_shape(graph, *weights).ok()? != [1, k]
+        || logical_shape(graph, *soft).ok()? != [rows, channels]
+        || logical_shape(graph, *selected).ok()? != [rows, k]
+        || logical_shape(graph, *sum).ok()? != [rows, 1]
+        || logical_shape(graph, *clamped).ok()? != [rows, 1]
+        || logical_shape(graph, *indices).ok()? != [rows, k]
+        || logical_shape(graph, *weights).ok()? != [rows, k]
     {
         return None;
     }
