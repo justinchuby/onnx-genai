@@ -4613,3 +4613,83 @@ fn check_ggml_signal(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_add_id_cpu() -> anyhow::Result<()> {
+    check_ggml_add_id(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_add_id_metal() -> anyhow::Result<()> {
+    check_ggml_add_id(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_add_id(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let nan = f32::from_bits(0x7fc0_0180);
+    let input = [
+        -0., nan, 3., 4., 5., 6., 7., 8., -0., nan, 11., 12., 13., 14., 15., 16.,
+    ];
+    let expected = [
+        -0., nan, 13., 24., 6., 8., 17., 28., -0., nan, 21., 32., 14., 16., 25., 36.,
+    ];
+    let expected_bytes: Vec<_> = expected.into_iter().flat_map(f32::to_le_bytes).collect();
+    for shape in [vec![2, 2, 2], vec![2, 2, 2, 2]] {
+        let dtype = DataType::Int32;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x =
+            graph.create_named_value("x", DataType::Float32, static_shape(shape.iter().copied()));
+        let bank = graph.create_named_value("bias", DataType::Float32, static_shape([2, 2]));
+        let ids = graph.create_named_value("ids", dtype, static_shape([2, 2]));
+        let y =
+            graph.create_named_value("y", DataType::Float32, static_shape(shape.iter().copied()));
+        for id in [x, bank, ids] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::ADD_ID,
+            vec![Some(x), Some(bank), Some(ids)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+        let build = || {
+            InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()
+        };
+        let mut session = build()?;
+        let count = shape.iter().product::<usize>();
+        let x = Tensor::from_f32(&shape, &input[..count])?;
+        let bank = Tensor::from_f32(&[2, 2], &[1., 2., 10., 20.])?;
+        let route = |first: i32| {
+            let ids = [first, 1, 0, 1];
+            let bytes: Vec<_> = ids.into_iter().flat_map(i32::to_le_bytes).collect();
+            Tensor::from_raw(dtype, vec![2, 2], &bytes)
+        };
+        let ids = route(-1)?;
+        let results = session.run(&[("x", &x), ("bias", &bank), ("ids", &ids)])?;
+        assert_eq!(results[0].shape, shape);
+        assert_eq!(results[0].as_bytes(), &expected_bytes[..4 * count]);
+        for invalid in [-2, 2] {
+            // A failed fused plugin execution can retire this session's lane.
+            let mut session = build()?;
+            let ids = route(invalid)?;
+            let error = session
+                .run(&[("x", &x), ("bias", &bank), ("ids", &ids)])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("index") || error.contains("route IDs"),
+                "unexpected AddId error for {invalid}: {error}"
+            );
+        }
+    }
+    Ok(())
+}

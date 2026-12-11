@@ -427,3 +427,12 @@ Run `"$FIXTURE/ggml_projection" --signal` for the pinned ggml CPU
 reference. It checks 30 embedding values across even, odd, and unit
 widths, and 96 Tri elements across four modes and three precisions,
 including signed zero and infinity.
+
+
+### Indexed expert bias
+
+Run `"$FIXTURE/ggml_projection" --add-id` for the pinned ggml CPU
+reference. It verifies 16 values with repeated routes and shared
+route IDs across batches, including bitwise checks for negative zero
+and a NaN payload on skipped routes. Native and strict Metal fixtures
+also check both route ranks and rejection of invalid negative and positive IDs.

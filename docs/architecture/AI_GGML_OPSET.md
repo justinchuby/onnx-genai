@@ -39,6 +39,18 @@ existing typed packed grouped projection with the same input and output values.
 Metal and CPU use their existing packed kernels. A future version can add other
 operators after their layout, state, and numerical contracts have been tested.
 
+## AddId (version 1)
+
+`AddId(X, bias, ids)` adds the FLOAT expert bias selected independently
+for each route. X has shape `[M,S,N]` or `[B,M,S,N]`, bias has shape
+`[E,N]`, and INT32 IDs have shape `[M,S]`. A leading batch
+dimension shares the route IDs across batches. The FLOAT output
+preserves X's shape.
+
+IDs in `[0,E)` select a bias row, and ID `-1` copies the corresponding
+X row without changing its bits. Other IDs fail at execution time.
+The lowering uses checked Gather with a masked Add.
+
 ## MulMatIdExt (version 1)
 
 Takes the three `MulMatId` operands followed by a required FLOAT weight

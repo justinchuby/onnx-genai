@@ -537,7 +537,42 @@ static void signal_reference(void) {
     ggml_free(ctx);
 }
 
+static void add_id_reference(void) {
+    const uint32_t payload = 0x7fc00180;
+    float nan;
+    memcpy(&nan, &payload, sizeof(nan));
+    const float values[] = {
+        -0.f, nan, 3, 4, 5, 6, 7, 8, -0.f, nan, 11, 12, 13, 14, 15, 16,
+    };
+    const float bank[] = { 1, 2, 10, 20 };
+    const int32_t routes[] = { -1, 1, 0, 1 };
+    const float expected[] = {
+        -0.f, nan, 13, 24, 6, 8, 17, 28, -0.f, nan, 21, 32, 14, 16, 25, 36,
+    };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize AddId graph");
+    struct ggml_tensor *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 2, 2);
+    struct ggml_tensor *bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
+    struct ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 2);
+    memcpy(x->data, values, sizeof(values));
+    memcpy(bias->data, bank, sizeof(bank));
+    memcpy(ids->data, routes, sizeof(routes));
+    struct ggml_tensor *y = ggml_add_id(ctx, x, bias, ids);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU AddId failed");
+    require(ggml_nbytes(y) == sizeof(expected) && memcmp(y->data, expected, sizeof(expected)) == 0,
+            "ggml AddId output or skipped-route bits differed");
+    puts("ggml AddId matched all 16 outputs, including skipped-route bits");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--add-id") == 0) {
+        add_id_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--signal") == 0) {
         signal_reference();
         return 0;

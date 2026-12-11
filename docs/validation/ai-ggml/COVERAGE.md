@@ -34,7 +34,8 @@ not infer model support from a standalone operator fixture.
 | Standard ONNX candidate | `GGML_OP_DUP`, `GGML_OP_REPEAT`, `GGML_OP_CONCAT`, `GGML_OP_CPY`, `GGML_OP_CONT`, `GGML_OP_RESHAPE`, `GGML_OP_VIEW`, `GGML_OP_PERMUTE`, `GGML_OP_TRANSPOSE` | Tensor movement. Verify repetition and layouts. Copies, contiguous materialization, and arbitrary views also require storage and alias decisions. |
 | Standard ONNX candidate | `GGML_OP_NORM`, `GGML_OP_RMS_NORM`, `GGML_OP_GROUP_NORM`, `GGML_OP_L2_NORM`, `GGML_OP_SOFT_MAX`, `GGML_OP_ROPE` | Normalization and position operators. Verify axis, precision, GGUF RoPE variants, and ggml softmax masking or scaling. |
 | Standard ONNX candidate | `GGML_OP_DIAG`, `GGML_OP_UPSCALE`, `GGML_OP_PAD`, `GGML_OP_ARANGE`, `GGML_OP_FILL` | Geometry, sequence, and fill operators. Verify resize coordinates, range rounding, padding modes, and in-place fill semantics. |
-| Open inference work | `GGML_OP_ADD_ID`, `GGML_OP_ACC`, `GGML_OP_SET` | Indexed expert bias and offset-based tensor updates need explicit contracts. Attention's indexed-bias fixture does not exercise standalone expert `ADD_ID`. |
+| Registered | `GGML_OP_ADD_ID` | `AddId` checks expert IDs and preserves skipped routes bit-for-bit. See the independent indexed expert bias fixture. |
+| Open inference work | `GGML_OP_ACC`, `GGML_OP_SET` | Offset-based tensor updates need explicit contracts. |
 | Open inference work | `GGML_OP_IM2COL_3D`, `GGML_OP_CONV_3D`, `GGML_OP_WIN_PART`, `GGML_OP_WIN_UNPART`, `GGML_OP_GET_REL_POS`, `GGML_OP_ADD_REL_POS` | Volumetric convolution or vision-specific geometry and relative position. No dedicated ai.ggml wire coverage. |
 | Mixed unary coverage | `GGML_OP_UNARY` | Some subtypes have standard ONNX candidates. See subtype inventory below. |
 | Backward and training inventory | `GGML_OP_REPEAT_BACK`, `GGML_OP_SILU_BACK`, `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_ROPE_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD`, `GGML_OP_SIGMOID_BACK` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
@@ -60,14 +61,14 @@ scalar layouts. Removed IDs are excluded.
 | --- | --- | --- |
 | `Dequantize` and `GetRows` | The registry and Drift codec admission cover 28 encodings. Tests include independent ggml dequantization references, row selection, and an all-code F8_E4M3 check. | Test the full dtype and layout combinations. Drift's decode admits FLOAT, FLOAT16, and BFLOAT16. DOUBLE is defined by the wire contract. |
 | `MulMat` | Packed block metadata and Metal per-codec projection tests. | Verify additional activation ranks and dtypes, and complete GGUF model parity. |
-| `MulMatId` and fused expert operators | Grouped per-codec tests, route-slot and skipped-route tests, mixed bank formats, and explicit fused expert fixtures. | Verify fused shapes, codec combinations, scales, and end-to-end model paths. Standalone expert indexed bias remains open. |
+| `MulMatId` and fused expert operators | Grouped per-codec tests, route-slot and skipped-route tests, mixed bank formats, and explicit fused expert fixtures. | Verify fused shapes, codec combinations, scales, and end-to-end model paths. Verify how `AddId` composes with packed projections in whole-model graphs. |
 | `OutProd` | The Q4_0 contraction fixture covers equal batches. | Test the other admitted codecs and multi-batch geometry. Q8_1 and Q8_K are excluded by the pinned ggml OutProd implementation. |
 | `SetRows` | Functional row updates and device execution are tested. | Prove physical in-place Metal cache updates separately. |
 
 ## Source-backed priorities
 
-- `ADD_ID` remains open for the expert bias applied to gate, up, and down banks
-  in [llama-graph.cpp](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/src/llama-graph.cpp).
+- Exercise `AddId` within full MoE graph exports for the gate, up, and down
+  expert biases in [llama-graph.cpp](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/src/llama-graph.cpp).
 - The remaining 3D geometry, relative position, and softmax or RoPE parameter
   forms need a graph export and execution fixture before a coverage claim.
 - Once the wire paths are available, validate complete GGUF models with the
