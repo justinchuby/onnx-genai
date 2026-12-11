@@ -931,3 +931,101 @@ fn selection_source(dtype: DataType, largest: bool) -> String {
     code.push_str("  }\n}\n");
     code.replace("args.infinity_payload", &infinity.to_string())
 }
+
+/// Decode the private Softmax/TopK/normalization chain in one SIMD group.
+pub(crate) fn emit_router(
+    builder: &mut crate::drift::builder::Builder,
+    scores: &crate::drift::builder::Value,
+    channels: usize,
+    k: usize,
+    floor: f32,
+) -> Result<Vec<crate::drift::builder::Value>> {
+    use crate::drift::builder::{Scalar, Tensor};
+    if scores.shape() != [1, 1, 1, channels as i32] {
+        return Err(EpError::KernelFailed(
+            "Drift router requires one dense FP32 row of expert scores".into(),
+        ));
+    }
+    let groups = channels / 128;
+    let parts = groups * 4;
+    let floor = floor.to_bits();
+    let code = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  float4 probs[{groups}];
+  float largest = -INFINITY;
+  for (int j = 0; j < {groups}; ++j) {{
+    float4 x = args.src.Read(0, 0, lane + 32 * j);
+    probs[j] = x;
+    largest = max(largest, max(max(x.x, x.y), max(x.z, x.w)));
+  }}
+  largest = simd_max(largest);
+  float sum = 0.0f;
+  for (int j = 0; j < {groups}; ++j) {{
+    probs[j] = exp(probs[j] - largest);
+    sum += dot(probs[j], ucl::Init<float4>(1.0f));
+  }}
+  float inv = 1.0f / ucl::SubGroupReduceAdd(sum);
+  for (int j = 0; j < {groups}; ++j) probs[j] *= inv;
+  float chosen[{k}];
+  int indices[{k}];
+  int previous = -1;
+  uint previous_key = 0u;
+  for (int rank = 0; rank < {k}; ++rank) {{
+    uint best = 0u;
+    int id = {channels};
+    for (int part = 0; part < {parts}; ++part) {{
+      int index = (part / 4 * 32 + lane) * 4 + part % 4;
+      float prob = probs[part / 4][part % 4];
+      uint order_bits = ucl::Reinterpret<float, uint>(prob);
+      uint key;
+      {FLOAT_ORDER}
+      if ((previous < 0 || key < previous_key || (key == previous_key && index > previous))
+          && (key > best || (key == best && index < id))) {{
+        best = key;
+        id = index;
+      }}
+    }}
+    uint group_best = simd_max(best);
+    int winner = simd_min(best == group_best ? id : {channels});
+    previous = winner;
+    previous_key = group_best;
+    uint bits = (group_best & 0x80000000u) != 0u ? group_best ^ 0x80000000u : ~group_best;
+    chosen[rank] = ucl::Reinterpret<uint, float>(bits);
+    indices[rank] = winner;
+  }}
+  if (lane == 0) {{
+    float total = 0.0f;
+    for (int j = 0; j < {k}; j += 4) {{
+      float4 row = ucl::Init<float4>(chosen[j], chosen[j + 1], chosen[j + 2], chosen[j + 3]);
+      total += dot(row, ucl::Init<float4>(1.0f));
+    }}
+    float denom = max(total, ucl::Reinterpret<uint, float>({floor}u));
+    for (int j = 0; j < {k}; j += 4) {{
+      float4 row = ucl::Init<float4>(chosen[j], chosen[j + 1], chosen[j + 2], chosen[j + 3]);
+      float4 weights = row / denom;
+      int4 low = ucl::Init<int4>(indices[j], 0, indices[j + 1], 0);
+      int4 high = ucl::Init<int4>(indices[j + 2], 0, indices[j + 3], 0);
+      args.weights.Write(weights, 0, 0, j / 4);
+      args.indices.Write(low, 0, 0, j / 2);
+      args.indices.Write(high, 0, 0, j / 2 + 1);
+    }}
+  }}
+}}
+"#
+    );
+    // SAFETY: a subgroup covers the checked score width and writes every
+    // selected lane once. The indices use the existing INT64 wire layout.
+    unsafe {
+        builder.shader(
+            &code,
+            &[(c"src", scores)],
+            &[
+                (c"weights", Tensor::new([1, 1, 1, k as i32], Scalar::F32)?),
+                (c"indices", Tensor::new([1, 1, 1, k as i32 * 2], Scalar::I32)?),
+            ],
+            Some([32, 1, 1]), Some([32, 1, 1]),
+        )
+    }
+}

@@ -2158,6 +2158,64 @@ fn metal_v5_whole_graph_relu_topk() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    for (floor, expected_weight) in [(0.125_f32, 0.0625), (0.015625_f32, 0.25)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 29);
+        let scores = graph.create_value(DataType::Float32, static_shape([1, 128]));
+        let probs = graph.create_value(DataType::Float32, static_shape([1, 128]));
+        let selected = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let indices = graph.create_value(DataType::Int64, static_shape([1, 4]));
+        let sum = graph.create_value(DataType::Float32, static_shape([1, 1]));
+        let denominator = graph.create_value(DataType::Float32, static_shape([1, 1]));
+        let weights = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let mut scalar = |dtype, dims: Vec<usize>, data: Vec<u8>| {
+            let value = graph.create_value(dtype, static_shape(dims.iter().copied()));
+            graph.set_initializer(value, WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims, data))));
+            value
+        };
+        let k = scalar(DataType::Int64, vec![1], 4_i64.to_le_bytes().to_vec());
+        let axis = scalar(DataType::Int64, vec![1], 1_i64.to_le_bytes().to_vec());
+        let min = scalar(DataType::Float32, vec![], floor.to_le_bytes().to_vec());
+        graph.add_input(scores);
+        graph.add_output(weights);
+        graph.add_output(indices);
+        for (op, inputs, outputs) in [
+            ("Softmax", vec![Some(scores)], vec![probs]),
+            ("TopK", vec![Some(probs), Some(k)], vec![selected, indices]),
+            ("ReduceSum", vec![Some(selected), Some(axis)], vec![sum]),
+            ("Clip", vec![Some(sum), Some(min)], vec![denominator]),
+            ("Div", vec![Some(selected), Some(denominator)], vec![weights]),
+        ] {
+            let mut node = Node::new(NodeId(0), op, inputs, outputs);
+            if op == "ReduceSum" {
+                node.attributes.insert("keepdims".into(), Attribute::Int(1));
+            }
+            graph.insert_node(node);
+        }
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let x = shared(&device, &[0.; 128])?;
+        let mut weights = device.allocate(16, true)?;
+        let mut indices = device.allocate(32, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[x.span(0..512)?],
+            outputs: &[weights.span(0..16)?, indices.span(0..32)?],
+        }])?;
+        assert_eq!(max_abs_difference(weights.host_bytes()?, &[expected_weight; 4]), 0.0);
+        for (bytes, expected) in indices.host_bytes()?.chunks_exact(8).zip([0, 1, 2, 3]) {
+            assert_eq!(i64::from_le_bytes(bytes.try_into().unwrap()), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;

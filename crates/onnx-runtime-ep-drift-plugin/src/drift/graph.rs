@@ -1225,8 +1225,25 @@ fn compile_graph(
             permuted_gates.insert(node.id, pattern);
         }
     }
+    let mut routers = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for node in graph.nodes.values().filter(|node| node.op_type == "TopK") {
+            if let Some(router) = router_projection(graph, node) {
+                skipped_views.extend(router.skipped);
+                routers.insert(node.id, router);
+            }
+        }
+    }
     for id in order {
         let node = graph.node(id);
+        if let Some(router) = routers.remove(&id) {
+            let scores = bind_value(graph, &mut builder, &mut values, router.scores)?;
+            let pair = crate::top_k::emit_router(&mut builder, &scores, router.channels, router.k, router.floor)?;
+            values.insert(router.weights, pair[0].clone());
+            values.insert(router.indices, pair[1].clone());
+            topk_index_limits.insert(router.indices, router.channels);
+            continue;
+        }
         if let Some((source, data, output, [groups, channels, width], _)) = permuted_gates.remove(&id) {
             let data = bind_value(graph, &mut builder, &mut values, data)?;
             let gate = bind_value(graph, &mut builder, &mut values, source)?.storage_view()?;
@@ -3310,6 +3327,89 @@ fn permuted_sigmoid_gate(
             return None;
         }
         Some((source, data, *output, geometry, [transpose.id, flatten.id, reshape.id, sigmoid.id]))
+    })
+}
+
+struct RouterProjection {
+    scores: ValueId,
+    weights: ValueId,
+    indices: ValueId,
+    channels: usize,
+    k: usize,
+    floor: f32,
+    skipped: [NodeId; 4],
+}
+
+fn router_projection(graph: &Graph, top: &Node) -> Option<RouterProjection> {
+    let plain = |node: &Node, op: &str, version| {
+        node.is_default_domain() && node.op_type == op && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && graph.effective_opset(node).is_some_and(|v| v >= version)
+    };
+    let private = |value| !graph.outputs.contains(&value)
+        && !graph.value(value).is_graph_input;
+    let producer = |value| graph.value(value).producer.and_then(|id| graph.try_node(id));
+    let [Some(soft), Some(_)] = top.inputs.as_slice() else { return None };
+    let [Some(selected), Some(indices)] = top.outputs.as_slice() else { return None };
+    let softmax = producer(*soft)?;
+    let [Some(scores)] = softmax.inputs.as_slice() else { return None };
+    let [1, channels] = *logical_shape(graph, *scores).ok()?.as_slice() else { return None };
+    let [k] = *constant_i64(graph, top, 1).ok()?.as_slice() else { return None };
+    let k = usize::try_from(k).ok()?;
+    if !plain(top, "TopK", 11) || !plain(softmax, "Softmax", 13)
+        || !(128..=1024).contains(&channels) || !channels.is_multiple_of(128)
+        || !(4..=16).contains(&k) || !k.is_multiple_of(4)
+        || !top.attributes.iter().all(|(key, value)| match key.as_str() {
+            "axis" => matches!(value.as_int(), Some(-1 | 1)),
+            "largest" | "sorted" => value.as_int() == Some(1),
+            _ => false,
+        })
+        || !softmax.attributes.iter().all(|(key, value)| key == "axis"
+            && matches!(value.as_int(), Some(-1 | 1)))
+        || !private(*soft) || graph.uses(*soft) != [(top.id, 0)] || !private(*selected)
+        || graph.value(*indices).dtype != DataType::Int64
+    {
+        return None;
+    }
+    let uses = graph.uses(*selected);
+    if uses.len() != 2 || uses.iter().any(|&(_, slot)| slot != 0) { return None; }
+    let reduction = uses.iter().map(|&(id, _)| graph.node(id)).find(|n| plain(n, "ReduceSum", 13))?;
+    let divide = uses.iter().map(|&(id, _)| graph.node(id)).find(|n| plain(n, "Div", 7))?;
+    if !reduction.attributes.iter().all(|(key, val)| key == "keepdims" && val.as_int() == Some(1))
+        || !matches!(constant_i64(graph, reduction, 1).ok()?.as_slice(), [-1] | [1])
+        || !divide.attributes.is_empty() { return None; }
+    let [Some(sum)] = reduction.outputs.as_slice() else { return None };
+    let [Some(_), Some(clamped)] = divide.inputs.as_slice() else { return None };
+    let [Some(weights)] = divide.outputs.as_slice() else { return None };
+    let clip = producer(*clamped)?;
+    let [Some(clip_input), Some(minimum)] = clip.inputs.as_slice() else { return None };
+    if *clip_input != *sum || !plain(clip, "Clip", 11) || !clip.attributes.is_empty()
+        || !private(*sum) || graph.uses(*sum) != [(clip.id, 0)]
+        || !private(*clamped) || graph.uses(*clamped) != [(divide.id, 1)]
+        || !graph.is_constant_initializer(*minimum) { return None; }
+    let WeightRef::Inline(floor) = graph.initializers.get(minimum)? else { return None; };
+    if floor.dtype != DataType::Float32 { return None; }
+    let [floor] = *onnx_runtime_ir::read_vec_le::<f32>(&floor.data).ok()?.as_slice() else { return None; };
+    if !floor.is_finite() || floor <= 0.0
+        || [*scores, *soft, *selected, *sum, *clamped, *weights].into_iter()
+            .any(|v| graph.value(v).dtype != DataType::Float32)
+        || logical_shape(graph, *soft).ok()? != [1, channels]
+        || logical_shape(graph, *selected).ok()? != [1, k]
+        || logical_shape(graph, *sum).ok()? != [1, 1]
+        || logical_shape(graph, *clamped).ok()? != [1, 1]
+        || logical_shape(graph, *indices).ok()? != [1, k]
+        || logical_shape(graph, *weights).ok()? != [1, k]
+    {
+        return None;
+    }
+    Some(RouterProjection {
+        scores: *scores,
+        weights: *weights,
+        indices: *indices,
+        channels,
+        k,
+        floor,
+        skipped: [softmax.id, reduction.id, clip.id, divide.id],
     })
 }
 
