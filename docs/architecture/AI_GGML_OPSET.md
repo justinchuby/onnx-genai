@@ -910,6 +910,15 @@ then reads selected blocks and emits decoded rows in one Metal shader.
 The packed bank enters the shader through the existing host-buffer
 binding.
 
+Dense `GetRows(W, ids)` uses no attributes. W has shape
+`[...,rows,width]` with zero to two leading batch axes. INT32 or INT64
+IDs have the same batch axes and a trailing selection axis. The result
+has shape `[...,selections,width]`. Each ID selects a row within its own
+batch, including repeated IDs and ONNX-style negative indices. FLOAT
+and INT32 rows preserve their values and storage type. FLOAT16 and
+BFLOAT16 rows widen to FLOAT after selection. Metal GatherND can copy
+the narrow rows directly before the conversion.
+
 The packed metadata table admits 28 encodings across the Q, IQ, TQ,
 MXFP4, NVFP4, and F8_E4M3 families. The ai.ggml profile
 `gguf:f8_e4m3` stores one OCP E4M3FN code per byte. It preserves signed

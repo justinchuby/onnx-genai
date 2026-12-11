@@ -1978,7 +1978,42 @@ static void optimizer_step_reference(void) {
     ggml_free(ctx);
 }
 
+static void dense_get_rows_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize dense GetRows graph");
+    const int32_t selections[] = {2, 0, 1, 1, 0, 2, 2, 1};
+    struct ggml_tensor *ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 2, 2, 2);
+    memcpy(ids->data, selections, sizeof(selections));
+    const enum ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32};
+    for (int t = 0; t < 4; ++t) {
+        struct ggml_tensor *bank = ggml_new_tensor_4d(ctx, types[t], 2, 3, 2, 2);
+        if (t == 3) {
+            for (int i = 0; i < 24; ++i) ((int32_t *)bank->data)[i] = 16777216 + i;
+        } else {
+            float values[24];
+            for (int i = 0; i < 24; ++i) values[i] = (i - 11) * .125f;
+            if (t == 0) memcpy(bank->data, values, sizeof(values));
+            else ggml_get_type_traits(types[t])->from_float_ref(values, bank->data, 24);
+        }
+        struct ggml_tensor *out = ggml_get_rows(ctx, bank, ids);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU dense GetRows failed");
+        for (int i = 0; i < 16; ++i) {
+            if (t == 3) printf("%d, ", ((const int32_t *)out->data)[i]);
+            else printf("%.9g, ", ((const float *)out->data)[i]);
+        }
+        puts("");
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--dense-get-rows") == 0) {
+        dense_get_rows_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--optimizer-step") == 0) {
         optimizer_step_reference();
         return 0;

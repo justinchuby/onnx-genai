@@ -26,6 +26,7 @@ mod recurrent;
 pub mod reduction;
 mod relative_position;
 mod rope;
+mod rows;
 pub mod selection;
 mod signal;
 mod softmax;
@@ -185,6 +186,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         | movement::CPY => return movement::lower(graph, node),
         geometry::UPSCALE | geometry::PAD => return geometry::lower(graph, node),
         selection::TOP_K | selection::ARG_SORT => return selection::lower(graph, node),
+        GET_ROWS if node.attr("format").is_none() => return rows::lower_dense(graph, node),
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
             return quantized::lower(graph, node);
         }

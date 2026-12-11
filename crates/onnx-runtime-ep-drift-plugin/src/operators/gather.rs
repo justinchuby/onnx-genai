@@ -127,15 +127,18 @@ impl GatherNd {
         })
     }
 
-    pub(super) fn columns_in_words(&self, dtype: DataType) -> Option<i32> {
-        let width = words_per_element(dtype)?;
-        let columns = self.columns.checked_mul(width)?;
+    pub(super) fn copy_columns(&self, dtype: DataType) -> Option<i32> {
+        let columns = if cfg!(target_endian = "little") && matches!(dtype.bit_size(), 8 | 16) {
+            self.columns
+        } else {
+            self.columns.checked_mul(words_per_element(dtype)?)?
+        };
         let rows = i64::from(self.rows).max(self.tuples as i64);
         (rows * i64::from(columns) <= i64::from(i32::MAX - 3)).then_some(columns)
     }
 
     pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
-        matches!(dtypes, [data, indices] if self.columns_in_words(*data).is_some()
+        matches!(dtypes, [data, indices] if self.copy_columns(*data).is_some()
             && onnx_runtime_ir::scatter::validate_nd_index_type("GatherND", self.opset, *indices).is_ok())
     }
 
@@ -155,7 +158,7 @@ impl GatherNd {
 
 pub(super) struct GatherNdKernel {
     pub(super) backend: Arc<Backend>,
-    pub(super) graph: Mutex<Option<(i32, DeviceGraph)>>,
+    pub(super) graph: Mutex<Option<((i32, usize), DeviceGraph)>>,
     pub(super) spec: GatherNd,
     pub(super) shapes: Vec<Vec<usize>>,
 }
@@ -184,16 +187,21 @@ impl Kernel for GatherNdKernel {
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(
-                "ML Drift GatherND requires dense whole-word data and supported integer tuple indices"
-                    .into(),
+                "ML Drift GatherND requires dense data and supported integer tuple indices".into(),
             ));
         }
         data.validate()?;
         indices.validate()?;
         output.validate()?;
-        let source = data.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
-        if !source.is_aligned() || !destination.is_aligned() {
+        let bits = data.dtype.bit_size();
+        let packed = matches!(bits, 8 | 16);
+        let source = data.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
+        if source.is_null()
+            || destination.is_null()
+            || (!packed
+                && (!source.cast::<u32>().is_aligned() || !destination.cast::<u32>().is_aligned()))
+        {
             return Err(EpError::KernelFailed(
                 "ML Drift GatherND received a null or unaligned tensor buffer".into(),
             ));
@@ -225,21 +233,26 @@ impl Kernel for GatherNdKernel {
             let batch = tuple / self.spec.tuples_per_batch;
             rows.push((batch * self.spec.rows_per_batch + row) as i32);
         }
-        let columns = self.spec.columns_in_words(data.dtype).ok_or_else(|| {
+        let columns = self.spec.copy_columns(data.dtype).ok_or_else(|| {
             EpError::KernelFailed("ML Drift GatherND exceeds backend word capacity".into())
         })?;
+        let key = (columns, bits);
         let mut cache = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift GatherND graph cache lock is poisoned".into())
         })?;
         let mut error = [0; 1024];
         let graph = match cache.as_ref() {
-            Some((cached, graph)) if *cached == columns => graph,
+            Some((cached, graph)) if *cached == key => graph,
             _ => {
                 let geometry = [1, self.spec.rows, columns, self.spec.tuples as i32];
-                let handle = compress::compile_indexed_copy(&self.backend.builder_api, geometry)?;
+                let handle = if packed {
+                    compile_packed_copy(&self.backend.builder_api, geometry, bits)?
+                } else {
+                    compress::compile_indexed_copy(&self.backend.builder_api, geometry)?
+                };
                 &cache
                     .insert((
-                        columns,
+                        key,
                         DeviceGraph {
                             handle,
                             backend: Arc::clone(&self.backend),
@@ -248,18 +261,35 @@ impl Kernel for GatherNdKernel {
                     .1
             }
         };
-        // SAFETY: source, resolved row indices and output span the compiled dense matrices.
-        let status = unsafe {
-            graph.handle.run(
-                &[source.cast(), rows.as_ptr().cast()],
-                &[destination.cast()],
-                &mut error,
-            )
+        let mut execute = |src: *const u8, dst: *mut u8| {
+            // SAFETY: the live aligned buffers and resolved indices match the compiled matrices.
+            let status = unsafe {
+                graph.handle.run(
+                    &[src.cast(), rows.as_ptr().cast()],
+                    &[dst.cast()],
+                    &mut error,
+                )
+            };
+            if status != 0 {
+                return Err(diagnostic("execute GatherND", &error));
+            }
+            Ok(())
         };
-        if status != 0 {
-            return Err(diagnostic("execute GatherND", &error));
+        if packed {
+            let input_bytes = data.byte_size();
+            let output_bytes = output.byte_size();
+            validate_disjoint_buffers("GatherND", source, input_bytes, destination, output_bytes)?;
+            // SAFETY: the validated disjoint buffers are live and partial words
+            // are staged for the synchronous copy.
+            unsafe {
+                let input = std::slice::from_raw_parts(source, input_bytes);
+                word_buffer::with_word_buffers(input, destination, output_bytes, |src, dst| {
+                    execute(src.cast(), dst.cast())
+                })
+            }
+        } else {
+            execute(source, destination)
         }
-        Ok(())
     }
 }
 

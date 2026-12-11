@@ -20,7 +20,7 @@ not infer model support from a standalone operator fixture.
 | Status | Upstream entries | Mapping or remaining work |
 | --- | --- | --- |
 | Registered | `GGML_OP_MUL_MAT`, `GGML_OP_MUL_MAT_ID`, `GGML_OP_OUT_PROD` | Packed `MulMat` and `MulMatId`, and `OutProd`. Dense `MUL_MAT` has a standard ONNX candidate. The `MulMatIdExt` wire form omits activation scales. |
-| Registered | `GGML_OP_GET_ROWS`, `GGML_OP_SET_ROWS` | Packed `GetRows` and functional `SetRows`. Verify dense forms and physical cache-write behavior separately. |
+| Registered | `GGML_OP_GET_ROWS`, `GGML_OP_SET_ROWS` | Packed rank-two and dense rank-two through rank-four `GetRows`, plus functional `SetRows`. Packed batch layouts and physical cache-write behavior remain separate. |
 | Registered | `GGML_OP_CONV_TRANSPOSE_1D`, `GGML_OP_CONV_TRANSPOSE_2D`, `GGML_OP_CONV_2D`, `GGML_OP_CONV_2D_DW` | `ConvTranspose1d`, `ConvTranspose2d`, `Conv2d`, `Conv2dDw`. See direct-convolution fixtures for covered geometries. |
 | Registered | `GGML_OP_IM2COL`, `GGML_OP_COL2IM_1D` | `Im2Col` and `Col2Im1d`. The fixtures cover static geometries. |
 | Registered | `GGML_OP_POOL_1D`, `GGML_OP_POOL_2D` | `Pool1d` and `Pool2d`. Fractional 2D padding and ordered CPU max-pool NaN behavior still need coverage. |

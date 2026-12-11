@@ -8288,3 +8288,112 @@ fn check_optimizer_steps(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_dense_get_rows_cpu() -> anyhow::Result<()> {
+    check_dense_get_rows(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_dense_get_rows_metal() -> anyhow::Result<()> {
+    check_dense_get_rows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_dense_get_rows(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let floats = [
+        -0.875_f32, -0.75, -1.375, -1.25, -0.375, -0.25, -0.375, -0.25, 0.125, 0.25, 0.625, 0.75,
+        1.375, 1.5, 1.125, 1.25,
+    ];
+    let int_offsets = [4, 5, 0, 1, 8, 9, 8, 9, 12, 13, 16, 17, 22, 23, 20, 21];
+    for rank in 2..=4 {
+        let bank_shape = &[2, 2, 3, 2][4 - rank..];
+        let output_shape = &[2, 2, 2, 2][4 - rank..];
+        let ids_shape = &output_shape[..rank - 1];
+        let selection_count = ids_shape.iter().product::<usize>();
+        let index_bytes: Vec<_> = [2_i32, 0, 1, 1, 0, 2, 2, 1][..selection_count]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let ids = Tensor::from_raw(DataType::Int32, ids_shape.to_vec(), &index_bytes)?;
+        for dtype in [
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Int32,
+        ] {
+            let out_type = if dtype == DataType::Int32 {
+                dtype
+            } else {
+                DataType::Float32
+            };
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let bank =
+                graph.create_named_value("w", dtype, static_shape(bank_shape.iter().copied()));
+            let rows = graph.create_named_value(
+                "ids",
+                DataType::Int32,
+                static_shape(ids_shape.iter().copied()),
+            );
+            let out =
+                graph.create_named_value("y", out_type, static_shape(output_shape.iter().copied()));
+            graph.add_input(bank);
+            graph.add_input(rows);
+            graph.add_output(out);
+            let mut node = Node::new(
+                NodeId(0),
+                ai_ggml::GET_ROWS,
+                vec![Some(bank), Some(rows)],
+                vec![out],
+            );
+            node.domain = ai_ggml::DOMAIN.into();
+            if rank == 4 {
+                let wrong = graph.create_value(DataType::Int32, static_shape([1, 2, 2]));
+                node.inputs[1] = Some(wrong);
+                let error =
+                    ai_ggml::lower(&mut graph, &node).expect_err("reject mismatched batch axes");
+                assert!(error.contains("followed by a selection axis"), "{error}");
+                node.inputs[1] = Some(rows);
+            }
+            graph.insert_node(node);
+            let elements = bank_shape.iter().product::<usize>();
+            let bytes: Vec<_> = (0..elements)
+                .flat_map(|i| {
+                    let x = (i as f32 - 11.0) * 0.125;
+                    match dtype {
+                        DataType::Float16 => half::f16::from_f32(x).to_le_bytes().to_vec(),
+                        DataType::BFloat16 => half::bf16::from_f32(x).to_le_bytes().to_vec(),
+                        DataType::Int32 => (16_777_216 + i as i32).to_le_bytes().to_vec(),
+                        _ => x.to_le_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            let w = Tensor::from_raw(dtype, bank_shape.to_vec(), &bytes)?;
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()
+                .with_context(|| format!("compile rank-{rank} dense GetRows with {dtype:?} W"))?;
+            let outputs = session
+                .run(&[("w", &w), ("ids", &ids)])
+                .with_context(|| format!("execute rank-{rank} dense GetRows with {dtype:?} W"))?;
+            assert_eq!(outputs[0].shape, output_shape);
+            assert_eq!(outputs[0].dtype, out_type);
+            // ggml_projection --dense-get-rows, truncated to the active batches.
+            let count = 2 * selection_count;
+            if dtype == DataType::Int32 {
+                let expected: Vec<_> = int_offsets[..count]
+                    .iter()
+                    .flat_map(|&offset| (16_777_216_i32 + offset).to_le_bytes())
+                    .collect();
+                assert_eq!(outputs[0].as_bytes(), expected);
+            } else {
+                assert_eq!(outputs[0].to_vec_f32(), floats[..count]);
+            }
+        }
+    }
+    Ok(())
+}
