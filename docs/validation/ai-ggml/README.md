@@ -678,6 +678,12 @@ Run `"$FIXTURE/ggml_projection" --repeat-back` for six FLOAT sums.
 The reference folds input shape `[2, 4, 6]` to `[2, 3]` in slowest-to-fastest
 dimension order. The first lane includes cancellation-sensitive values.
 
+Run `"$FIXTURE/ggml_projection" --split-glu-low-precision` for the
+raw FLOAT16 and BFLOAT16 result bits of all seven GLU variants.
+The two-row inputs cover both sides of the clamp, distinct up values,
+and FP16 activations that distinguish the rounded gate from an
+unrounded FLOAT intermediate.
+
 Run `"$FIXTURE/ggml_projection" --flash-attn-back` for unmasked and
 causally masked FLOAT gradients with four query heads, two KV heads,
 two query tokens and four key tokens. The generator reproduces the

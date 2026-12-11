@@ -999,14 +999,17 @@ built from several ggml operations.
 
 ## Split gated activations (version 1)
 
-All variants take separate, equal-shaped FLOAT `gate` and `up`
-operands and return one FLOAT tensor of that shape. Exporters split
+All variants take separate, equal-shaped `gate` and `up` operands of
+the same FLOAT, FLOAT16, or BFLOAT16 type. The output keeps that shape
+and type. Low-precision inputs use FLOAT arithmetic followed by a cast
+to the input type. FLOAT16 `GeGLU` and `GeGLUQuick` also round the
+activated gate before multiplying, as in the ggml FP16 lookup tables. Exporters split
 ggml's concatenated forms and account for swapped halves before emitting
 these signatures.
 
 | Operator | Result | Attributes |
 |---|---|---|
-| `ReGLU` | `relu(gate) * up` | None |
+| `ReGLU` | `gate * up` for positive gate, positive zero otherwise | None |
 | `SwiGLU` | `silu(gate) * up` | None |
 | `GeGLU` | `gelu_tanh(gate) * up` | None |
 | `GeGLUErf` | `gelu_erf(gate) * up` | None |

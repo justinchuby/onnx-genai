@@ -579,7 +579,7 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     else {
         return Err("provide separate gate and up inputs and one output".into());
     };
-    let (gate_id, up_id) = (*gate, *up);
+    let (mut gate_id, mut up_id) = (*gate, *up);
     let allowed: &[&str] = match node.op_type.as_str() {
         SWIGLU_CLAMP => &["limit"],
         SWIGLU_OAI => &["alpha", "limit"],
@@ -607,13 +607,20 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         .then(|| positive_float("alpha"))
         .transpose()?;
     let gate = graph.value(gate_id);
+    let dtype = gate.dtype;
+    if !matches!(
+        dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) {
+        return Err("bind FLOAT, FLOAT16, or BFLOAT16 gate and up".into());
+    }
     for (name, value) in [
         ("gate", gate),
         ("up", graph.value(*up)),
         ("output", graph.value(*output)),
     ] {
-        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
-            return Err(format!("{name} has type {:?}; bind FLOAT", value.dtype));
+        if value.dtype != dtype && !(name == "output" && value.dtype == DataType::Undefined) {
+            return Err(format!("{name} has type {:?}; bind {dtype:?}", value.dtype));
         }
         if let (Some(expected), Some(actual)) = (gate.tensor_shape(), value.tensor_shape())
             && (expected.len() != actual.len()
@@ -626,12 +633,76 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             ));
         }
     }
+    let cast = |graph: &mut Graph, value, to: DataType| {
+        emit_node(
+            graph,
+            "Cast",
+            19,
+            vec![Some(value)],
+            to,
+            [("to", Attribute::Int(to as i64))],
+        )
+    };
+    if dtype != DataType::Float32 {
+        gate_id = cast(graph, gate_id, DataType::Float32);
+        up_id = cast(graph, up_id, DataType::Float32);
+    }
     let mut lowered = node.clone();
     lowered.domain.clear();
     lowered.attributes.clear();
+    lowered.inputs = vec![Some(gate_id), Some(up_id)];
     if node.op_type == REGLU {
-        let activated = emit_float_node(graph, "Relu", 14, vec![Some(gate_id)]);
-        lowered.inputs[0] = Some(activated);
+        let zero = glu_scalar(graph, 0.);
+        let positive = emit_node(
+            graph,
+            "Greater",
+            13,
+            vec![Some(gate_id), Some(zero)],
+            DataType::Bool,
+            [],
+        );
+        let product = emit_float_node(graph, "Mul", 14, vec![Some(gate_id), Some(up_id)]);
+        lowered.inputs = vec![Some(positive), Some(product), Some(zero)];
+        lowered.op_type = "Where".into();
+        lowered.version = Some(16);
+    } else if matches!(node.op_type.as_str(), GEGLU | GEGLU_ERF)
+        || (dtype == DataType::Float16 && node.op_type == GEGLU_QUICK)
+    {
+        let activated = if node.op_type == GEGLU_QUICK {
+            emit_node(
+                graph,
+                "Swish",
+                24,
+                vec![Some(gate_id)],
+                DataType::Float32,
+                [("alpha", Attribute::Float(1.702))],
+            )
+        } else {
+            let approximate = if node.op_type == GEGLU {
+                "tanh"
+            } else {
+                "none"
+            };
+            emit_node(
+                graph,
+                "Gelu",
+                20,
+                vec![Some(gate_id)],
+                DataType::Float32,
+                [(
+                    "approximate",
+                    Attribute::String(approximate.as_bytes().to_vec()),
+                )],
+            )
+        };
+        // The CPU ggml lookup tables store the activation itself in FP16.
+        let activated = if dtype == DataType::Float16 && node.op_type != GEGLU_ERF {
+            let rounded = cast(graph, activated, DataType::Float16);
+            cast(graph, rounded, DataType::Float32)
+        } else {
+            activated
+        };
+        lowered.inputs = vec![Some(activated), Some(up_id)];
         lowered.op_type = "Mul".into();
         lowered.version = Some(14);
     } else if let Some(limit) = limit {
@@ -651,7 +722,7 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         lowered.inputs = vec![Some(gate), Some(up)];
         lowered.op_type = SWIGLU.into();
         lowered.version = Some(28);
-    } else if matches!(node.op_type.as_str(), SWIGLU | GEGLU_QUICK) {
+    } else {
         lowered.op_type = SWIGLU.into();
         lowered.version = Some(28);
         if node.op_type == GEGLU_QUICK {
@@ -659,16 +730,24 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 .attributes
                 .insert("alpha".into(), Attribute::Float(1.702));
         }
-    } else {
-        lowered.op_type = GEGLU.into();
-        lowered.version = Some(29);
-        if node.op_type == GEGLU {
-            lowered
-                .attributes
-                .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
-        }
     }
-    Ok(lowered)
+    if dtype == DataType::Float32 {
+        return Ok(lowered);
+    }
+    let float_output = graph.create_value(DataType::Float32, vec![]);
+    graph.mark_value_shape_unknown(float_output);
+    lowered.outputs = vec![Some(float_output)];
+    graph.insert_node(lowered);
+    let mut conversion = node.clone();
+    conversion.domain.clear();
+    conversion.op_type = "Cast".into();
+    conversion.version = Some(19);
+    conversion.inputs = vec![Some(float_output)];
+    conversion.attributes.clear();
+    conversion
+        .attributes
+        .insert("to".into(), Attribute::Int(dtype as i64));
+    Ok(conversion)
 }
 
 fn emit_float_node(

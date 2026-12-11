@@ -2170,7 +2170,55 @@ static int flash_attn_back_reference(void) {
     return 0;
 }
 
+static int split_glu_low_precision_reference(void) {
+    const float gate[] = { -3.25f, -1.75f, -0.3125f, 0.625f, 1.375f, 3.75f };
+    const float up[] = { 1.75f, -0.9375f, -3.125f, 1.625f, -2.75f, 0.3125f };
+    const enum ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_BF16 };
+    struct ggml_init_params params = { .mem_size = 2 * 1024 * 1024 };
+    struct ggml_context *ctx = ggml_init(params);
+    require(ctx != NULL, "allocate GLU fixture");
+    for (int dtype = 0; dtype < 2; ++dtype) {
+        struct ggml_tensor *x = ggml_new_tensor_2d(ctx, types[dtype], 3, 2);
+        struct ggml_tensor *g = ggml_dup_tensor(ctx, x);
+        if (types[dtype] == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(gate, x->data, 6);
+            ggml_fp32_to_fp16_row(up, g->data, 6);
+        } else {
+            ggml_fp32_to_bf16_row(gate, x->data, 6);
+            ggml_fp32_to_bf16_row(up, g->data, 6);
+        }
+        struct ggml_tensor *outputs[] = {
+            ggml_reglu_split(ctx, x, g),
+            ggml_geglu_split(ctx, x, g),
+            ggml_swiglu_split(ctx, x, g),
+            ggml_geglu_erf_split(ctx, x, g),
+            ggml_geglu_quick_split(ctx, x, g),
+            ggml_swiglu_oai(ctx, x, g, 1.702f, 0.5f),
+            ggml_swiglu_clamp(ctx, x, g, 0.5f),
+        };
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        for (int op = 0; op < 7; ++op) {
+            ggml_build_forward_expand(graph, outputs[op]);
+        }
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "compute split GLU");
+        for (int op = 0; op < 7; ++op) {
+            for (int i = 0; i < 6; ++i) {
+                uint16_t bits;
+                memcpy(&bits, (const uint8_t *) outputs[op]->data + i * sizeof(bits), sizeof(bits));
+                printf("0x%04x, ", (unsigned) bits);
+            }
+            putchar('\n');
+        }
+    }
+    ggml_free(ctx);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--split-glu-low-precision") == 0) {
+        return split_glu_low_precision_reference();
+    }
     if (argc == 2 && strcmp(argv[1], "--flash-attn-back") == 0) {
         return flash_attn_back_reference();
     }

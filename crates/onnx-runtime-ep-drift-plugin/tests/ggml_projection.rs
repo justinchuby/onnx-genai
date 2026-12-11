@@ -1054,6 +1054,108 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
 }
 
 #[test]
+fn ggml_split_glu_low_precision_cpu() -> anyhow::Result<()> {
+    check_split_glu_low_precision(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_split_glu_low_precision_metal() -> anyhow::Result<()> {
+    check_split_glu_low_precision(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_split_glu_low_precision(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    // ggml_projection --split-glu-low-precision.
+    let expected: [[[u16; 6]; 7]; 2] = [
+        [
+            [0x0000, 0x0000, 0x0000, 0x3c10, 0xc390, 0x3cb0],
+            [0x999f, 0x2c36, 0x35e5, 0x39f7, 0xc2ec, 0x3cb0],
+            [0xb2cb, 0x33c6, 0x369a, 0x394b, 0xc209, 0x3c94],
+            [0x9ab9, 0x2c35, 0x35e5, 0x39f7, 0xc2ec, 0x3cb0],
+            [0xa5be, 0x2d15, 0x35c8, 0x3a0a, 0xc2e6, 0x3cae],
+            [0xa4ec, 0xa96c, 0xab67, 0x3834, 0x319b, 0x375c],
+            [0xabc4, 0x3025, 0x2c3a, 0x30fb, 0xb0fb, 0x2e39],
+        ],
+        [
+            [0x0000, 0x0000, 0x0000, 0x3f82, 0xc072, 0x3f96],
+            [0xbb34, 0x3d87, 0x3ebd, 0x3f3f, 0xc05d, 0x3f96],
+            [0xbe59, 0x3e79, 0x3ed3, 0x3f29, 0xc041, 0x3f93],
+            [0xbb57, 0x3d87, 0x3ebd, 0x3f3f, 0xc05e, 0x3f96],
+            [0xbcb8, 0x3da3, 0x3eb9, 0x3f41, 0xc05d, 0x3f96],
+            [0xbc9e, 0xbd2d, 0xbd6d, 0x3f07, 0x3e33, 0x3eeb],
+            [0xbd78, 0x3e05, 0x3d87, 0x3e1f, 0xbe1f, 0x3dc7],
+        ],
+    ];
+    let ops = [
+        ai_ggml::REGLU,
+        ai_ggml::GEGLU,
+        ai_ggml::SWIGLU,
+        ai_ggml::GEGLU_ERF,
+        ai_ggml::GEGLU_QUICK,
+        ai_ggml::SWIGLU_OAI,
+        ai_ggml::SWIGLU_CLAMP,
+    ];
+    for (dtype, expected) in [DataType::Float16, DataType::BFloat16]
+        .into_iter()
+        .zip(expected)
+    {
+        let input = |values: [f32; 6]| {
+            let bytes = values
+                .into_iter()
+                .flat_map(|value| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(value).to_le_bytes()
+                    } else {
+                        half::bf16::from_f32(value).to_le_bytes()
+                    }
+                })
+                .collect::<Vec<_>>();
+            Tensor::from_raw(dtype, vec![2, 3], &bytes)
+        };
+        let gate = input([-3.25, -1.75, -0.3125, 0.625, 1.375, 3.75])?;
+        let up = input([1.75, -0.9375, -3.125, 1.625, -2.75, 0.3125])?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let a = graph.create_named_value("gate", dtype, static_shape([2, 3]));
+        let b = graph.create_named_value("up", dtype, static_shape([2, 3]));
+        graph.add_input(a);
+        graph.add_input(b);
+        for op in ops {
+            let output = graph.create_named_value(op, dtype, static_shape([2, 3]));
+            graph.add_output(output);
+            let mut node = Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![output]);
+            node.domain = ai_ggml::DOMAIN.into();
+            if matches!(op, ai_ggml::SWIGLU_OAI | ai_ggml::SWIGLU_CLAMP) {
+                node.attributes
+                    .insert("limit".into(), Attribute::Float(0.5));
+            }
+            if op == ai_ggml::SWIGLU_OAI {
+                node.attributes
+                    .insert("alpha".into(), Attribute::Float(1.702));
+            }
+            graph.insert_node(node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let results = session.run(&[("gate", &gate), ("up", &up)])?;
+        assert_eq!(results.len(), expected.len());
+        for ((result, expected), op) in results.iter().zip(expected).zip(ops) {
+            let bits = result
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect::<Vec<_>>();
+            assert_eq!(bits, expected, "{op} {dtype:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
     let weights: Vec<u8> = [1, 2, 3, 4]
         .into_iter()

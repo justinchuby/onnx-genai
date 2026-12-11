@@ -63,7 +63,7 @@ not infer model support from a standalone operator fixture.
 
 | Status | Upstream entries | Mapping or remaining work |
 | --- | --- | --- |
-| GLU wire names | `GGML_GLU_OP_REGLU`, `GGML_GLU_OP_GEGLU`, `GGML_GLU_OP_SWIGLU`, `GGML_GLU_OP_SWIGLU_OAI`, `GGML_GLU_OP_GEGLU_ERF`, `GGML_GLU_OP_GEGLU_QUICK`, `GGML_GLU_OP_SWIGLU_CLAMP` | `ReGLU`, `GeGLU`, `SwiGLU`, `SwiGLUOai`, `GeGLUErf`, `GeGLUQuick`, `SwiGLUClamp`. Verify each signature and provider independently of fused expert MLPs. |
+| GLU wire names | `GGML_GLU_OP_REGLU`, `GGML_GLU_OP_GEGLU`, `GGML_GLU_OP_SWIGLU`, `GGML_GLU_OP_SWIGLU_OAI`, `GGML_GLU_OP_GEGLU_ERF`, `GGML_GLU_OP_GEGLU_QUICK`, `GGML_GLU_OP_SWIGLU_CLAMP` | `ReGLU`, `GeGLU`, `SwiGLU`, `SwiGLUOai`, `GeGLUErf`, `GeGLUQuick`, `SwiGLUClamp`. All seven have FLOAT Native CPU coverage and bit-exact FLOAT16 and BFLOAT16 fixtures against pinned ggml on Native CPU and strict Metal. |
 | Registered | `GGML_UNARY_OP_ABS`, `GGML_UNARY_OP_SGN`, `GGML_UNARY_OP_NEG`, `GGML_UNARY_OP_TANH`, `GGML_UNARY_OP_ELU`, `GGML_UNARY_OP_RELU`, `GGML_UNARY_OP_SIGMOID`, `GGML_UNARY_OP_SILU`, `GGML_UNARY_OP_HARDSWISH`, `GGML_UNARY_OP_HARDSIGMOID`, `GGML_UNARY_OP_EXP`, `GGML_UNARY_OP_SOFTPLUS`, `GGML_UNARY_OP_FLOOR`, `GGML_UNARY_OP_CEIL`, `GGML_UNARY_OP_ROUND`, `GGML_UNARY_OP_TRUNC` | Standalone wire operations with ggml rounding and constants. Six direct operations also have strict Metal coverage. |
 | Registered | `GGML_UNARY_OP_STEP`, `GGML_UNARY_OP_GELU`, `GGML_UNARY_OP_GELU_QUICK`, `GGML_UNARY_OP_EXPM1`, `GGML_UNARY_OP_GELU_ERF`, `GGML_UNARY_OP_XIELU` | Standalone CPU formulas. The fixture also checks XiELU parameter preprocessing. |
 
