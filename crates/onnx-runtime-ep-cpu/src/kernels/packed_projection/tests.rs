@@ -422,12 +422,58 @@ fn q8_0_row_tiles_and_tails_are_bit_identical_to_single_row_projections() {
             .unwrap();
             output.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         };
-        for m in [TILE_ROWS, TILE_ROWS + 1, 2 * TILE_ROWS + 3] {
+        for m in [TILE_ROWS, TILE_ROWS + 1, 2 * TILE_ROWS + 3, 3 * TILE_ROWS] {
             let x: Vec<_> = (0..m * k)
                 .map(|i| ((i * 31 % 89) as f32 - 44.) / 17.)
                 .collect();
             let rows: Vec<_> = x.chunks_exact(k).flat_map(|row| run(row, 1)).collect();
             assert_eq!(run(&x, m), rows, "{format:?} m={m}");
+        }
+    }
+}
+
+#[test]
+fn q8_0_row_tiles_preserve_block_order_and_extreme_scales() {
+    let scales = [
+        0x0000u16, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x7bff, 0xfbff,
+    ];
+    for format in [DotFormat::Q8_0, DotFormat::Q4_0] {
+        for blocks in [0, 1, 7, 33] {
+            let mut weights = vec![0u8; blocks * format.bytes()];
+            let mut activations =
+                std::array::from_fn::<_, TILE_ROWS, _>(|_| vec![0u8; blocks * ACTIVATION_BYTES]);
+            for block in 0..blocks {
+                let weight = &mut weights[block * format.bytes()..(block + 1) * format.bytes()];
+                weight[..2].copy_from_slice(&scales[block % scales.len()].to_le_bytes());
+                for (lane, code) in weight[2..].iter_mut().enumerate() {
+                    *code = [128, 127, 0, 255, 1][(block + lane) % 5];
+                }
+                for (row, activation) in activations.iter_mut().enumerate() {
+                    let activation =
+                        &mut activation[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES];
+                    activation[..2].copy_from_slice(
+                        &scales[(block * 3 + row + 2) % scales.len()].to_le_bytes(),
+                    );
+                    for (lane, code) in activation[2..].iter_mut().enumerate() {
+                        *code = [127i8, -127, 0, -1, 1][(lane * 3 + row + block) % 5] as u8;
+                    }
+                }
+            }
+            let dots = q8_0_rows4_dot(
+                format,
+                7,
+                &weights,
+                std::array::from_fn(|row| activations[row].as_slice()),
+            )
+            .unwrap();
+            for (row, dot) in dots.iter().enumerate() {
+                let scalar = q8_0_row_dot_scalar(format, 7, &weights, &activations[row]).unwrap();
+                assert_eq!(
+                    dot.to_bits(),
+                    scalar.to_bits(),
+                    "{format:?}, blocks={blocks}, row={row}"
+                );
+            }
         }
     }
 }

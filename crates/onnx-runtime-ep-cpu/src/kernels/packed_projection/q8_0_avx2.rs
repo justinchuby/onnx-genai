@@ -102,7 +102,7 @@ pub(super) unsafe fn rows4_dot(
     weights: &[u8],
     activations: [&[u8]; super::TILE_ROWS],
 ) -> Result<[f32; super::TILE_ROWS]> {
-    let mut sums = [0f32; super::TILE_ROWS];
+    let mut sums = _mm_setzero_ps();
     for (block, weight) in weights.chunks_exact(format.bytes()).enumerate() {
         let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
         if !scale.is_finite() {
@@ -121,25 +121,40 @@ pub(super) unsafe fn rows4_dot(
                     _mm256_and_si256(nibbles, _mm256_set1_epi8(0x0f))
                 }
             };
-            for (sum, activation) in sums.iter_mut().zip(activations) {
-                let activation =
-                    &activation[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES];
+            let activation_blocks = activations.map(|activation| {
+                &activation[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
+            });
+            let partials: [__m256i; super::TILE_ROWS] = std::array::from_fn(|row| {
+                let activation = activation_blocks[row];
                 let a = _mm256_loadu_si256(activation.as_ptr().add(2).cast());
-                let dot = match format {
-                    DotFormat::Q8_0 => horizontal_sum(signed_dot(codes, a)),
+                match format {
+                    DotFormat::Q8_0 => signed_dot(codes, a),
                     DotFormat::Q4_0 => {
                         let ones = _mm256_set1_epi16(1);
                         let products = _mm256_madd_epi16(_mm256_maddubs_epi16(codes, a), ones);
                         let total =
                             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), a), ones);
-                        horizontal_sum(products) - 8 * horizontal_sum(total)
+                        _mm256_sub_epi32(products, _mm256_slli_epi32::<3>(total))
                     }
-                };
-                let activation_scale =
-                    half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-                *sum += dot as f32 * (scale * activation_scale);
-            }
+                }
+            });
+            // Each 128-bit half holds one partial sum per activation row.
+            // Merge halves before the unchanged, independent per-row f32 combine.
+            let [a0, a1, a2, a3] = partials;
+            let halves = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+            let dots = _mm_add_epi32(
+                _mm256_castsi256_si128(halves),
+                _mm256_extracti128_si256::<1>(halves),
+            );
+            let scales = activation_blocks.map(|activation| {
+                half::f16::from_le_bytes([activation[0], activation[1]]).to_f32()
+            });
+            let scales = _mm_mul_ps(_mm_set1_ps(scale), _mm_loadu_ps(scales.as_ptr()));
+            sums = _mm_add_ps(sums, _mm_mul_ps(_mm_cvtepi32_ps(dots), scales));
         }
     }
-    Ok(sums)
+    let mut output = [0.; super::TILE_ROWS];
+    // SAFETY: output holds four writable f32 values; AVX2 includes SSE.
+    unsafe { _mm_storeu_ps(output.as_mut_ptr(), sums) };
+    Ok(output)
 }
