@@ -468,6 +468,81 @@ MAIN_FUNCTION($0) {{
         let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
         let beta_read = read_gate("beta", beta_head, beta_storage);
         let decay_read = read_gate("decay", &decay_head, decay_storage);
+        // Keep each value tile's prior state in registers and reduce the
+        // key axis within one SIMD group.
+        if key_width % TILED_KEY_PARTS == 0 && key_width / TILED_KEY_PARTS <= 16 {
+            let parts = TILED_KEY_PARTS;
+            let value_slices = 32 / parts;
+            let key_tiles = key_width / parts;
+            let tiles = (slices + value_slices - 1) / value_slices;
+            let workgroups = (tiles + 3) / 4;
+            let reduce = |value: &str| {
+                (0..parts.ilog2())
+                    .map(|bit| {
+                        let shift = value_slices << bit;
+                        format!("{value} += ucl::SubGroupShuffleDown({value}, {shift}u);\n")
+                    })
+                    .collect::<String>()
+            };
+            let retrieved_reduce = reduce("retrieved");
+            let readout_reduce = reduce("readout");
+            let source = format!(r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>() % 32;
+  int part = lane / {value_slices};
+  int value_lane = lane % {value_slices};
+  int slice = (ucl::GetGlobalId<0>() / 32) * {value_slices} + value_lane;
+  int row = ucl::GetGlobalId<1>();
+  int token_row = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float4 state[{key_tiles}];
+  float factor = exp({decay_read});
+  float4 retrieved = float4(0.0f);
+  #pragma unroll
+  for (int tile = 0; tile < {key_tiles}; ++tile) {{
+    int dim = part + tile * {parts};
+    float4 prior = float4(0.0f);
+    if (slice < {slices}) {{
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      prior = args.past.Read(0, 0, offset) * factor;
+    }}
+    state[tile] = prior;
+    float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+    retrieved += prior * key;
+  }}
+  {retrieved_reduce}
+  retrieved = simd_shuffle(retrieved, ushort(value_lane));
+  float4 readout = float4(0.0f);
+  if (slice < {slices}) {{
+    float4 update = ({value_read} - retrieved) * {beta_read};
+    #pragma unroll
+    for (int tile = 0; tile < {key_tiles}; ++tile) {{
+      int dim = part + tile * {parts};
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+      float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+      float4 next = state[tile] + update * key;
+      readout += next * query;
+      args.present.Write(next, 0, 0, offset);
+    }}
+  }}
+  {readout_reduce}
+  if (part == 0 && slice < {slices}) {{
+    float4 result = readout * {scale:e}f;
+    args.dst.Write(result, head, token_row, slice);
+  }}
+}}
+"#);
+            return Ok(RecurrentProgram {
+                inputs,
+                outputs,
+                grid: [product(workgroups, group)?, rows, 1],
+                workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+                source,
+            });
+        }
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
