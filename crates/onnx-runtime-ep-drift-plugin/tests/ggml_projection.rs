@@ -3365,6 +3365,31 @@ fn check_sparse_attention(
         }
         let y = graph.create_named_value("y", dtype, static_shape([1, 1, 4, 5]));
         graph.add_output(y);
+        let pick_width = if with_blocks { 8 } else { 4 };
+        let capacity = pick_width + if with_extra { 2 } else { 0 } + 1;
+        for (op, name, dtype) in [
+            (ai_ggml::TOP_K_ROWS, "rows", DataType::Int32),
+            (ai_ggml::TOP_K_ROWS_MASK, "visibility", dtype),
+        ] {
+            let out = graph.create_named_value(name, dtype, static_shape([1, 1, 4, capacity]));
+            let mut node = Node::new(NodeId(0), op, inputs[1..].to_vec(), vec![out]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("num_cells".into(), Attribute::Int(5));
+            node.attributes
+                .insert("capacity".into(), Attribute::Int(capacity as i64));
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("capacity".into(), Attribute::Int(1));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("must be at least")
+            );
+            graph.insert_node(node);
+            graph.add_output(out);
+        }
         let mut node = Node::new(NodeId(0), ai_ggml::TOP_K_MASK, inputs, vec![y]);
         node.domain = ai_ggml::DOMAIN.into();
         let mask_id = node.inputs[0].unwrap();
@@ -3410,6 +3435,57 @@ fn check_sparse_attention(
                     keep(cell);
                 }
             }
+        }
+        let mut expected_rows = vec![-1; 4 * capacity];
+        for row in 0..4 {
+            let mut sorted = picks[4 * row..4 * (row + 1)].to_vec();
+            sorted.sort_unstable();
+            let block_width = if with_blocks { 2 } else { 1 };
+            for (slot, pick) in sorted.into_iter().enumerate() {
+                if !(0..if with_scores { 3 } else { 5 }).contains(&pick)
+                    || (with_scores
+                        && scores[row * 3 + pick as usize].partial_cmp(&f32::NEG_INFINITY)
+                            != Some(std::cmp::Ordering::Greater))
+                {
+                    continue;
+                }
+                for offset in 0..block_width {
+                    let cell = if with_blocks {
+                        blocks[2 * pick as usize + offset]
+                    } else {
+                        pick
+                    };
+                    if (0..5).contains(&cell) {
+                        expected_rows[row * capacity + slot * block_width + offset] = cell;
+                    }
+                }
+            }
+            if with_extra {
+                for slot in 0..2 {
+                    let cell = extra[2 * row + slot];
+                    if (0..5).contains(&cell) {
+                        expected_rows[row * capacity + pick_width + slot] = cell;
+                    }
+                }
+            }
+        }
+        let expected_rows_bytes: Vec<_> = expected_rows
+            .iter()
+            .flat_map(|&v: &i32| v.to_le_bytes())
+            .collect();
+        assert_eq!(output[1].as_bytes(), expected_rows_bytes);
+        if with_blocks {
+            let bits: Vec<_> = expected_rows
+                .iter()
+                .flat_map(|&cell| (if cell < 0 { 0xfc00u16 } else { 0 }).to_le_bytes())
+                .collect();
+            assert_eq!(output[2].as_bytes(), bits);
+        } else {
+            let mask: Vec<_> = expected_rows
+                .iter()
+                .map(|&cell| if cell < 0 { f32::NEG_INFINITY } else { 0. })
+                .collect();
+            assert_eq!(output[2].to_vec_f32(), mask);
         }
         if with_blocks {
             let bytes: Vec<_> = expected

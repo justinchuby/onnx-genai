@@ -1,6 +1,6 @@
 use super::*;
 use crate::kernels::testutil::{Owned, PreparedTestKernel, Repacked};
-use onnx_runtime_ep_api::{DevicePtrMut, WorkspaceRequirement};
+use onnx_runtime_ep_api::{DevicePtrMut, WorkspaceRequirement, packed_routed::packed_group_layout};
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, dequantize_packed::Format};
 fn kernel(format: Format, shape: [usize; 3]) -> Packed {
     let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);

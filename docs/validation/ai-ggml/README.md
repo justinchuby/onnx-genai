@@ -326,3 +326,11 @@ duplicate picks, invalid picks and member cells, NaN and negative
 infinity scores, extra cells, and cyclic mask rows. The pinned ggml
 CPU operators independently matched both indexer cases and all three
 mask configurations.
+
+### TopK row lists
+
+The sparse attention fixture checks ascending pick order, repeated
+picks, filtered and invalid slots, block members and extras, and
+trailing capacity. An independent CPU probe invoked the pinned ggml
+internal TopK row operator for both INT32 row lists and FLOAT or FLOAT16
+visibility tensors and matched all three fixture configurations.

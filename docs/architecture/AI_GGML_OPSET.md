@@ -228,6 +228,25 @@ retains its mask value. Other cells become negative infinity.
 The lowering uses static shapes and scatter-max over binary indicators,
 so repeated picks and overlapping block memberships remain idempotent.
 
+## TopKRows and TopKRowsMask (version 1)
+
+These signatures expose the per-query form of ggml's internal TopK row
+operation. Inputs are picks, optional scores, optional blocks, and
+optional extra cells, with the same static shapes as TopKMask without
+the original mask input. The attributes are positive INT32-sized
+`num_cells` and optional `capacity`. Capacity defaults to the number
+of picks times the block width plus the number of extra cells, and must
+at least cover that extent.
+
+The importer sorts picks in ascending order before checking scores
+or expanding blocks. Duplicate picks and duplicate block cells keep
+their slots. Invalid picks, invalid cells and trailing capacity produce
+`-1` in the INT32 list. Extra cells follow the entire pick region, with
+their original order. TopKRowsMask returns FLOAT or FLOAT16 zero for a
+valid cell and negative infinity elsewhere. Both outputs have shape
+`[B,H,T,capacity]`. The grouped ggml form that unions multiple query
+rows into one list has no wire signature yet.
+
 ## FlashAttnExt (version 1)
 
 Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V

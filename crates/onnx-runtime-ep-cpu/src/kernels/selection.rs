@@ -680,7 +680,6 @@ impl Kernel for TopKKernel {
                 outputs[0].dtype, inputs[0].dtype
             )));
         }
-        let x = to_dense_f32_widen("TopK", &inputs[0])?;
         let k_values = to_dense_i64(&inputs[1])?;
         if k_values.len() != 1 || k_values[0] < 0 {
             return Err(EpError::KernelFailed(
@@ -696,50 +695,23 @@ impl Kernel for TopKKernel {
             ));
         }
         let inner = numel(&inputs[0].shape[axis + 1..]);
-        // TopK output shares the input shape with `shape[axis] = k`, so the
-        // reduced axis stays in place: the rank-`r` winner for a given
-        // (outer, inner) slot lands at `(outer * k + r) * inner + i`, NOT at the
-        // sequential push position. These differ whenever `inner > 1` (a
-        // non-final axis), so writing to the strided destination is required to
-        // match the ONNX (and CUDA-EP) k-major layout `[outer][k][inner]`.
-        let out_len = numel(outputs[0].shape);
-        let mut values = vec![0f32; out_len];
-        let mut indices = vec![0i64; out_len];
-        for outer in 0..numel(&inputs[0].shape[..axis]) {
-            for i in 0..inner {
-                if k == 0 {
-                    continue;
-                }
-                let mut candidates: Vec<usize> = (0..width).collect();
-                // `topk_order` is a total order (ties broken by index), so we do
-                // not need to fully sort the whole axis. Partition once to move
-                // the k winners to the front in O(width) average (introselect,
-                // the same `select_nth_unstable_by` technique the sampler's
-                // `top_k_threshold` uses), then sort only those k in O(k log k).
-                // For k << width (e.g. k=40 over a 152k-wide vocab axis) this is
-                // an order-of-magnitude fewer comparisons than a full sort.
-                let cmp = |&a: &usize, &b: &usize| {
-                    topk_order(
-                        x[(outer * width + a) * inner + i],
-                        x[(outer * width + b) * inner + i],
-                        a,
-                        b,
-                        self.largest,
-                    )
-                };
-                if k < width {
-                    candidates.select_nth_unstable_by(k - 1, &cmp);
-                    candidates.truncate(k);
-                }
-                candidates.sort_by(&cmp);
-                for (rank, d) in candidates.into_iter().enumerate() {
-                    let dst = (outer * k + rank) * inner + i;
-                    values[dst] = x[(outer * width + d) * inner + i];
-                    indices[dst] = d as i64;
-                }
-            }
-        }
-        write_dense_f32_narrow("TopK", &mut outputs[0], &values)?;
+        let outer = numel(&inputs[0].shape[..axis]);
+        let indices = if inputs[0].dtype == DataType::Int32 {
+            let x = to_dense::<i32>(&inputs[0])?;
+            let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
+                let order = if self.largest { b.cmp(&a) } else { a.cmp(&b) };
+                order.then_with(|| ia.cmp(&ib))
+            });
+            write_dense(&mut outputs[0], &values)?;
+            indices
+        } else {
+            let x = to_dense_f32_widen("TopK", &inputs[0])?;
+            let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
+                topk_order(a, b, ia, ib, self.largest)
+            });
+            write_dense_f32_narrow("TopK", &mut outputs[0], &values)?;
+            indices
+        };
         write_dense_bytes(
             &mut outputs[1],
             &indices
@@ -751,6 +723,40 @@ impl Kernel for TopKKernel {
     fn supports_strided_input(&self, _: usize) -> bool {
         true
     }
+}
+// A non-final selected axis retains its position in the output layout.
+fn select_top_k<T: Copy + Default>(
+    input: &[T],
+    outer: usize,
+    width: usize,
+    inner: usize,
+    k: usize,
+    cmp: impl Fn(T, T, usize, usize) -> Ordering,
+) -> (Vec<T>, Vec<i64>) {
+    let len = outer * k * inner;
+    let mut values = vec![T::default(); len];
+    let mut indices = vec![0; len];
+    if k == 0 {
+        return (values, indices);
+    }
+    for group in 0..outer {
+        for i in 0..inner {
+            let mut candidates: Vec<_> = (0..width).collect();
+            let at = |axis_index| input[(group * width + axis_index) * inner + i];
+            let compare = |&a: &usize, &b: &usize| cmp(at(a), at(b), a, b);
+            if k < width {
+                candidates.select_nth_unstable_by(k - 1, &compare);
+                candidates.truncate(k);
+            }
+            candidates.sort_by(compare);
+            for (rank, selected) in candidates.into_iter().enumerate() {
+                let dst = (group * k + rank) * inner + i;
+                values[dst] = at(selected);
+                indices[dst] = selected as i64;
+            }
+        }
+    }
+    (values, indices)
 }
 pub(super) fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
     let order = if largest {
@@ -1482,6 +1488,25 @@ mod tests {
         .execute(&[input.view()], &mut [minimum.view_mut()])
         .unwrap();
         assert_eq!(minimum.to_i64(), vec![3, 0]);
+    }
+
+    #[test]
+    fn topk_int32_orders_adjacent_integers_above_float_precision() {
+        let input = [16_777_217i32, 16_777_216, -16_777_216, -16_777_217];
+        let input = Owned::i32(&[4], &input);
+        let count = Owned::i64(&[1], &[4]);
+        let mut values = Owned::zeros(DataType::Int32, &[4]);
+        let mut indices = Owned::zeros(DataType::Int64, &[4]);
+        TopKKernel {
+            axis: -1,
+            largest: false,
+        }
+        .execute(
+            &[input.view(), count.view()],
+            &mut [values.view_mut(), indices.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(indices.to_i64(), [3, 2, 1, 0]);
     }
 
     #[test]
