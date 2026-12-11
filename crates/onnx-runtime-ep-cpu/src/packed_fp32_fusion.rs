@@ -1623,7 +1623,8 @@ mod tests {
         assert_eq!(dyn_graph.nodes.len(), 2);
     }
 
-    /// LFM3 ShortConv chain (`[B|C|X]` Q8_0 in_proj + 3x Slice + Mul +
+    /// LFM3 ShortConv chain (H=32, so every projection K is Q8_0
+    /// block-aligned): `[B|C|X]` Q8_0 in_proj + 3x Slice + Mul +
     /// Transpose + Reshape + CausalConvWithState + Transpose + Mul + Q8_0
     /// out_proj) with optional per-projection arithmetic declarations.
     fn shortconv_graph(
@@ -1633,28 +1634,28 @@ mod tests {
         let mut sc_graph = Graph::new();
         sc_graph.opset_imports.insert(String::new(), 27);
         let sx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
-        let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 2]));
+        let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         sc_graph.add_input(sx);
         sc_graph.add_input(spast);
-        let w_in = add_packed_init(&mut sc_graph, 48, 32, b"gguf:q8_0");
-        let w_out = add_packed_init(&mut sc_graph, 32, 16, b"gguf:q8_0");
+        let w_in = add_packed_init(&mut sc_graph, 96, 32, b"gguf:q8_0");
+        let w_out = add_packed_init(&mut sc_graph, 32, 32, b"gguf:q8_0");
         let bcx = emit_bqmm(
             &mut sc_graph,
             sx,
             w_in,
             32,
-            48,
+            96,
             b"gguf:q8_0",
             in_arith,
-            static_shape([1, 5, 48]),
+            static_shape([1, 5, 96]),
         );
 
         let axis_m1 = add_i64_init(&mut sc_graph, &[-1]);
         let mut slice_outs = Vec::new();
-        for (s, e) in [(0, 16), (16, 32), (32, 48)] {
+        for (s, e) in [(0, 32), (32, 64), (64, 96)] {
             let st = add_i64_init(&mut sc_graph, &[s]);
             let en = add_i64_init(&mut sc_graph, &[e]);
-            let piece = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+            let piece = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
             sc_graph.insert_node(Node::new(
                 NodeId(0),
                 "Slice",
@@ -1663,23 +1664,23 @@ mod tests {
             ));
             slice_outs.push(piece);
         }
-        let bx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let bx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
             vec![Some(slice_outs[0]), Some(slice_outs[2])],
             vec![bx],
         ));
-        let bx_t = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 5]));
+        let bx_t = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 5]));
         let mut pre_tr = Node::new(NodeId(0), "Transpose", vec![Some(bx)], vec![bx_t]);
         pre_tr
             .attributes
             .insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
         sc_graph.insert_node(pre_tr);
 
-        let raw_conv_w = add_f32_init(&mut sc_graph, &[16, 3]);
-        let shape_3d = add_i64_init(&mut sc_graph, &[16, 1, 3]);
-        let conv_w_3d = sc_graph.create_value(DataType::Float32, static_shape([16, 1, 3]));
+        let raw_conv_w = add_f32_init(&mut sc_graph, &[32, 3]);
+        let shape_3d = add_i64_init(&mut sc_graph, &[32, 1, 3]);
+        let conv_w_3d = sc_graph.create_value(DataType::Float32, static_shape([32, 1, 3]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Reshape",
@@ -1687,8 +1688,8 @@ mod tests {
             vec![conv_w_3d],
         ));
 
-        let conv_raw = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 5]));
-        let spresent = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 2]));
+        let conv_raw = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 5]));
+        let spresent = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         let mut conv = Node::new(
             NodeId(0),
             "CausalConvWithState",
@@ -1703,14 +1704,14 @@ mod tests {
         );
         sc_graph.insert_node(conv);
 
-        let conv_t = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let conv_t = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         let mut post_tr = Node::new(NodeId(0), "Transpose", vec![Some(conv_raw)], vec![conv_t]);
         post_tr
             .attributes
             .insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
         sc_graph.insert_node(post_tr);
 
-        let gated = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let gated = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
@@ -1721,7 +1722,7 @@ mod tests {
             &mut sc_graph,
             gated,
             w_out,
-            16,
+            32,
             32,
             b"gguf:q8_0",
             out_arith,
@@ -1946,6 +1947,10 @@ mod tests {
         );
         assert!(bank_arithmetic_names(node).is_none());
         assert!(node.attr("_nxrt_stream_decoded_rows").is_none());
+        assert!(
+            matches!(node.attr("formats"), Some(Attribute::Strings(f)) if f.len() == 2),
+            "out_proj bank must be folded"
+        );
 
         // Mixed banks: float32 base with explicit per-bank choices.
         let (mut mixed, _, _, _) = shortconv_graph(Some(b"q8_0"), None);
