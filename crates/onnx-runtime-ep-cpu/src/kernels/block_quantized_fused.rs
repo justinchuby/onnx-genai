@@ -2965,7 +2965,7 @@ mod tests {
         attrs.insert("ns".into(), Attribute::Ints(vec![64, 64]));
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+            Attribute::Strings(vec![b"gguf:q4_k".to_vec(), b"gguf:q8_0".to_vec()]),
         );
         attrs.insert(
             "activation_arithmetic".into(),
@@ -2994,7 +2994,11 @@ mod tests {
         comp_attrs.insert("has_down".into(), Attribute::Int(1));
         comp_attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+            Attribute::Strings(vec![
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q6_k".to_vec(),
+            ]),
         );
         comp_attrs.insert(
             "activation_arithmetic".into(),
@@ -3034,10 +3038,10 @@ mod tests {
         attrs.insert(
             "formats".into(),
             Attribute::Strings(vec![
-                b"Q4_K".to_vec(),
-                b"Q6_K".to_vec(),
-                b"Q8_0".to_vec(),
-                b"Q4_K".to_vec(),
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q6_k".to_vec(),
+                b"gguf:q8_0".to_vec(),
+                b"gguf:q4_k".to_vec(),
             ]),
         );
         attrs.insert(
@@ -3172,10 +3176,10 @@ mod tests {
             attrs.insert(
                 "formats".into(),
                 Attribute::Strings(vec![
-                    b"Q4_K".to_vec(),
-                    b"Q6_K".to_vec(),
-                    b"Q8_0".to_vec(),
-                    b"Q4_K".to_vec(),
+                    b"gguf:q4_k".to_vec(),
+                    b"gguf:q6_k".to_vec(),
+                    b"gguf:q8_0".to_vec(),
+                    b"gguf:q4_k".to_vec(),
                 ]),
             );
             attrs.insert(
@@ -3305,7 +3309,11 @@ mod tests {
         attrs.insert("has_down".into(), Attribute::Int(1));
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+            Attribute::Strings(vec![
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q6_k".to_vec(),
+            ]),
         );
         attrs.insert(
             "activation_arithmetic".into(),
@@ -3542,7 +3550,11 @@ mod tests {
         );
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q6_K".to_vec(), b"Q4_K".to_vec()]),
+            Attribute::Strings(vec![
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q6_k".to_vec(),
+                b"gguf:q4_k".to_vec(),
+            ]),
         );
         let node = make_node(OP_MULTI, attrs);
         let weights: Vec<Vec<u8>> = formats
@@ -3670,7 +3682,7 @@ mod tests {
         );
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+            Attribute::Strings(vec![b"gguf:q4_k".to_vec(), b"gguf:q8_0".to_vec()]),
         );
         let node = make_node(OP_MULTI, attrs);
         let kernel = BlockQuantizedMultiMatMulFactory::default()
@@ -3977,7 +3989,11 @@ mod tests {
         attrs.insert("has_down".into(), Attribute::Int(1));
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+            Attribute::Strings(vec![
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q4_k".to_vec(),
+                b"gguf:q6_k".to_vec(),
+            ]),
         );
         let node = make_node(OP_SWIGLU, attrs);
         assert_eq!(
@@ -4104,9 +4120,9 @@ mod tests {
             attrs.insert("conv_kernel".into(), Attribute::Int(k_conv as i64));
             attrs.insert("has_out_proj".into(), Attribute::Int(i64::from(has_out)));
             let formats = if has_out {
-                vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]
+                vec![b"gguf:q4_k".to_vec(), b"gguf:q8_0".to_vec()]
             } else {
-                vec![b"Q4_K".to_vec()]
+                vec![b"gguf:q4_k".to_vec()]
             };
             attrs.insert("formats".into(), Attribute::Strings(formats));
             make_node(OP_SHORTCONV, attrs)
@@ -4300,7 +4316,7 @@ mod tests {
         attrs.insert("piece_order".into(), Attribute::Ints(vec![0, 2, 1]));
         attrs.insert(
             "formats".into(),
-            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+            Attribute::Strings(vec![b"gguf:q4_k".to_vec(), b"gguf:q8_0".to_vec()]),
         );
         attrs.insert(
             "activation_arithmetic".into(),
