@@ -383,7 +383,7 @@ covers all D/2 channel pairs.
 `RopeBack` has the same signatures and negates the sine term,
 matching ggml's transposed rotation.
 
-## SoftMax (version 1)
+## SoftMax and SoftMaxBack (version 1)
 
 The FLOAT input has one to four static axes, right-aligned to
 `[B,H,Q,K]`. Output has the original shape. The optional FLOAT or
@@ -397,6 +397,16 @@ Positive `max_bias` applies ggml's per-head slopes to the mask.
 Optional FLOAT sinks `[H]` contribute to the denominator without
 adding output columns. For sink-only inputs, leave the mask slot
 empty. The lowering normalizes through standard ONNX Softmax.
+
+`SoftMaxBack(DY, Y)` computes the logits gradient from the upstream
+gradient DY and forward probabilities Y. Both are FLOAT with identical
+static shapes of rank one through four. The FLOAT result has the same
+shape. Each row computes `scale * (DY - sum(Y * DY)) * Y`, with the sum
+taken over the innermost axis. Optional FLOAT `scale` defaults to 1 and
+must be finite. Optional FLOAT `max_bias` defaults to 0 and accepts only
+zero, as in the pinned ggml CPU implementation. The dot reduction follows
+the provider's FLOAT arithmetic, so rounding can differ from ggml's SIMD
+dot kernel.
 
 ## GetRelPos and AddRelPos (version 1)
 

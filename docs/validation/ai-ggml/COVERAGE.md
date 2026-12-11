@@ -49,7 +49,8 @@ not infer model support from a standalone operator fixture.
 | Registered | `GGML_OP_UNARY` | All 22 subtypes have standalone wire names. See subtype inventory below. |
 | Activation gradients | `GGML_OP_SILU_BACK`, `GGML_OP_SIGMOID_BACK` | `SiluBack` and `SigmoidBack` lower to standard ONNX arithmetic with FLOAT intermediates. FLOAT and FLOAT16 projection vectors follow the pinned ggml CPU operand order (DY, X). |
 | Periodic reduction | `GGML_OP_REPEAT_BACK` | `RepeatBack` has Native CPU coverage for right-aligned rank reduction and FLOAT accumulation order. |
-| Backward and training inventory | `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
+| Softmax gradient | `GGML_OP_SOFT_MAX_BACK` | `SoftMaxBack` lowers the last-axis FLOAT Jacobian-vector product with explicit scale and zero-only max_bias. The reference uses two independent rows. |
+| Backward and training inventory | `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
 ## Subtypes

@@ -7674,3 +7674,57 @@ fn ggml_repeat_back_cpu() -> anyhow::Result<()> {
     assert_eq!(output[0].as_bytes(), expected.as_bytes());
     Ok(())
 }
+
+#[test]
+fn ggml_softmax_back_cpu() -> anyhow::Result<()> {
+    check_softmax_back(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_softmax_back_metal() -> anyhow::Result<()> {
+    check_softmax_back(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_softmax_back(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    let dx = graph.create_named_value("dx", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(dy);
+    graph.add_input(y);
+    graph.add_output(dx);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::SOFT_MAX_BACK,
+        vec![Some(dy), Some(y)],
+        vec![dx],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("scale".into(), Attribute::Float(0.625));
+    node.attributes
+        .insert("max_bias".into(), Attribute::Float(1.0));
+    let error = ai_ggml::lower(&mut graph, &node).expect_err("reject nonzero max_bias");
+    assert!(error.contains("max_bias to FLOAT zero"), "{error}");
+    node.attributes
+        .insert("max_bias".into(), Attribute::Float(0.0));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let dy = Tensor::from_f32(&[2, 3], &[2., -4., 6., -1., 3., 7.])?;
+    let y = Tensor::from_f32(&[2, 3], &[0.25, 0.5, 0.25, 0.125, 0.125, 0.75])?;
+    let outputs = session.run(&[("dy", &dy), ("y", &y)])?;
+    // ggml_projection --softmax-back.
+    let expected = Tensor::from_f32(
+        &[2, 3],
+        &[0.3125, -1.25, 0.9375, -0.5078125, -0.1953125, 0.703125],
+    )?;
+    assert_eq!(outputs[0].as_bytes(), expected.as_bytes());
+    Ok(())
+}

@@ -1766,7 +1766,32 @@ static void repeat_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void softmax_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize SoftMaxBack graph");
+    const float dy[] = {2, -4, 6, -1, 3, 7};
+    const float y[] = {.25f, .5f, .25f, .125f, .125f, .75f};
+    struct ggml_tensor *grad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 2);
+    struct ggml_tensor *prob = ggml_dup_tensor(ctx, grad);
+    memcpy(grad->data, dy, sizeof(dy));
+    memcpy(prob->data, y, sizeof(y));
+    struct ggml_tensor *out = ggml_soft_max_ext_back(ctx, grad, prob, .625f, 0.f);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU SoftMaxBack graph failed");
+    const float *dx = out->data;
+    for (int row = 0; row < 2; ++row) {
+        printf("%.9g, %.9g, %.9g\n", dx[3*row], dx[3*row + 1], dx[3*row + 2]);
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--softmax-back") == 0) {
+        softmax_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--repeat-back") == 0) {
         repeat_back_reference();
         return 0;

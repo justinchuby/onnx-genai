@@ -197,3 +197,57 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     result.name.clone_from(&node.name);
     Ok(result)
 }
+
+pub(super) fn lower_back(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(dy), Some(y)], [Some(dx)]) = (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return Err("provide SoftMaxBack inputs DY and Y and one output DX".into());
+    };
+    if node
+        .attributes
+        .keys()
+        .any(|key| !matches!(key.as_str(), "scale" | "max_bias"))
+    {
+        return Err("SoftMaxBack supports only scale and max_bias attributes".into());
+    }
+    let scale = match node.attr("scale") {
+        None => 1.0,
+        Some(Attribute::Float(scale)) if scale.is_finite() => *scale,
+        _ => return Err("set SoftMaxBack scale to a finite FLOAT".into()),
+    };
+    match node.attr("max_bias") {
+        None => (),
+        Some(Attribute::Float(value)) if *value == 0.0 => (),
+        _ => return Err("set SoftMaxBack max_bias to FLOAT zero".into()),
+    }
+    let dims = super::arithmetic::shape(graph, *dy, "SoftMaxBack DY")?;
+    if graph.value(*dy).dtype != DataType::Float32
+        || graph.value(*y).dtype != DataType::Float32
+        || super::arithmetic::shape(graph, *y, "SoftMaxBack Y")? != dims
+    {
+        return Err("SoftMaxBack requires FLOAT DY and Y of identical shape".into());
+    }
+    super::arithmetic::validate_output(graph, *dx, super::SOFT_MAX_BACK, DataType::Float32, &dims)?;
+
+    let product = emit_float_node(graph, "Mul", 13, vec![Some(*y), Some(*dy)]);
+    let axes = int64_vector(graph, &[-1]);
+    let dot = emit_node(
+        graph,
+        "ReduceSum",
+        13,
+        vec![Some(product), Some(axes)],
+        DataType::Float32,
+        [("keepdims", Attribute::Int(1))],
+    );
+    let centered = emit_float_node(graph, "Sub", 13, vec![Some(*dy), Some(dot)]);
+    let scaled = if scale == 1.0 {
+        centered
+    } else {
+        let scale = glu_scalar(graph, scale);
+        emit_float_node(graph, "Mul", 13, vec![Some(scale), Some(centered)])
+    };
+    let mut result = Node::new(node.id, "Mul", vec![Some(scaled), Some(*y)], vec![*dx]);
+    result.version = Some(13);
+    result.name.clone_from(&node.name);
+    Ok(result)
+}

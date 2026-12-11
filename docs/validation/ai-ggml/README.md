@@ -656,3 +656,6 @@ Sigmoid. The upstream invocation uses `(DY, X)` with distinct inputs.
 Run `"$FIXTURE/ggml_projection" --repeat-back` for six FLOAT sums.
 The reference folds input shape `[2, 4, 6]` to `[2, 3]` in slowest-to-fastest
 dimension order. The first lane includes cancellation-sensitive values.
+
+Run `"$FIXTURE/ggml_projection" --softmax-back` for two rows of three
+FLOAT gradients with `scale = 0.625` and `max_bias = 0`.

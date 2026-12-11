@@ -106,6 +106,7 @@ pub const SIGMOID_BACK: &str = "SigmoidBack";
 pub const LEAKY_RELU: &str = "LeakyRelu";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
+pub const SOFT_MAX_BACK: &str = "SoftMaxBack";
 pub const SOFT_MAX: &str = "SoftMax";
 pub const GET_REL_POS: &str = "GetRelPos";
 pub const ADD_REL_POS: &str = "AddRelPos";
@@ -199,6 +200,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         ROPE | ROPE_BACK => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
+        SOFT_MAX_BACK => return softmax::lower_back(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),
         ADD_REL_POS => return relative_position::add(graph, node),
         WIN_PART | WIN_UNPART => return windows::lower(graph, node),
