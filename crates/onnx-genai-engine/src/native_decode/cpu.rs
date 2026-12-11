@@ -16,6 +16,7 @@ fn scoped_native_host_inputs<'input>(
 #[derive(Clone, Copy)]
 pub(super) enum NativeCpuForwardPurpose<'a> {
     Generation,
+    NextToken,
     HistoricalReplay(&'a onnx_runtime_session::HostArenaTicket),
 }
 
@@ -773,6 +774,7 @@ impl NativeDecodeSession {
         past_len: usize,
         total_len: usize,
         supplied_inputs: &[(String, Tensor)],
+        last_logits: bool,
     ) -> anyhow::Result<Vec<(String, Tensor)>> {
         self.ensure_request_binding_scope()?;
         let allocator = tensor::host_tensors_for_session(&self.session)?;
@@ -819,6 +821,12 @@ impl NativeDecodeSession {
                         Some(source) => self.build_routed_positions(source, total_len - past_len),
                         None => self.build_step_positions(past_len, total_len),
                     }.with_context(|| format!("construct native CPU position input '{}'", binding.name))?
+                }
+                NativeStepInputSource::LogitsIndices => {
+                    let rows = if last_logits { 1 } else { total_len - past_len };
+                    tensor::i64_tensor_with(&allocator, vec![rows], |index| {
+                        if last_logits { -1 } else { index as i64 }
+                    }).with_context(|| format!("construct native CPU logits-indices input '{}'", binding.name))?
                 }
                 NativeStepInputSource::InputsEmbeds => supplied
                     .remove(binding.name.as_str())
@@ -906,11 +914,13 @@ impl NativeDecodeSession {
             }).collect::<anyhow::Result<Vec<_>>>()?;
             let allocator = self.session.host_tensor_allocator()?;
             Some(match purpose {
-                NativeCpuForwardPurpose::Generation => NativeConditioningOutputs::from_cpu_tensors(
-                    self.conditioning_outputs.clone(),
-                    &tensors,
-                    &allocator,
-                )?,
+                NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken => {
+                    NativeConditioningOutputs::from_cpu_tensors(
+                        self.conditioning_outputs.clone(),
+                        &tensors,
+                        &allocator,
+                    )?
+                }
                 NativeCpuForwardPurpose::HistoricalReplay(_) => {
                     NativeConditioningOutputs::from_historical_cpu_tensors(
                         self.conditioning_outputs.clone(),
@@ -953,7 +963,7 @@ impl NativeDecodeSession {
             "hidden-state output '{name}' must be floating point, got {:?}",
             output.dtype
         );
-        let mut owned = self.prepare_cpu_step_inputs(token_ids, 0, token_ids.len(), &[])?;
+        let mut owned = self.prepare_cpu_step_inputs(token_ids, 0, token_ids.len(), &[], false)?;
         for past in &self.kv_inputs {
             owned.push((past.clone(), self.make_empty_past(past)?));
         }
@@ -1111,7 +1121,7 @@ impl NativeDecodeSession {
             outputs.len()
         );
 
-        let mut owned = self.prepare_cpu_step_inputs(token_ids, past_len, total_len, &[])?;
+        let mut owned = self.prepare_cpu_step_inputs(token_ids, past_len, total_len, &[], false)?;
         if past_len == 0 {
             for name in &self.kv_inputs {
                 owned.push((name.clone(), self.make_empty_past(name)?));
@@ -1157,6 +1167,75 @@ impl NativeDecodeSession {
         }
     }
 
+    fn run_with_shared_state(
+        session: &mut InferenceSession,
+        bindings: &[(&str, &Tensor)],
+        allocator: &Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+        scope: &crate::ProcessorAllocationScope,
+        present_to_past: &HashMap<String, String>,
+        state_bindings: &state_bindings::NativeStateBindings,
+        total_len: usize,
+        pool: Option<&shared_state_pool::Pool>,
+    ) -> anyhow::Result<Vec<Tensor>> {
+        let mut scratch = Vec::new();
+        for (slot, output) in session.outputs().iter().enumerate() {
+            let Some(state) = present_to_past
+                .get(&output.name)
+                .and_then(|past| state_bindings.get(past))
+            else {
+                continue;
+            };
+            let Some((dtype, shape)) = state.shared_output_shape(total_len, allocator) else {
+                continue;
+            };
+            let Some(bytes) =
+                onnx_runtime_ir::checked_expected_bytes(dtype, &shape).filter(|&bytes| bytes > 0)
+            else {
+                continue;
+            };
+            let fixed = matches!(state.update, onnx_genai_metadata::StateUpdate::Replace);
+            let buffer =
+                shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
+                    let funding = scope.reserve_external(
+                        u64::try_from(bytes)?,
+                        crate::ProcessorAllocationRole::SemanticState,
+                    )?;
+                    Ok((allocator.allocate(dtype, &shape)?, funding))
+                })?;
+            scratch.push((slot, output.name.clone(), dtype, shape, buffer));
+        }
+        if scratch.is_empty() {
+            return Ok(session.run(bindings)?);
+        }
+        let mut external: Vec<_> = scratch
+            .iter_mut()
+            .map(|(_, name, dtype, shape, buffer)| {
+                onnx_runtime_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
+            })
+            .collect();
+        // SAFETY: the selected plugin owns these fresh allocations and executes
+        // synchronously. The scratch loans are exclusively writable until return.
+        let (mut outputs, _) =
+            unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
+        drop(external);
+        let host = session.host_tensor_allocator()?;
+        for (slot, name, dtype, shape, buffer) in scratch {
+            let output = outputs
+                .get_mut(slot)
+                .with_context(|| format!("missing bound state slot '{name}'"))?;
+            anyhow::ensure!(
+                output.is_none(),
+                "bound state '{name}' returned an owned output"
+            );
+            // SAFETY: successful execution initialized the whole scratch tensor.
+            *output = Some(unsafe { host.adopt_plugin_output(dtype, shape, buffer, ()) }?);
+        }
+        outputs
+            .into_iter()
+            .map(|output| output.context("Native forward omitted an unbound output"))
+            .collect()
+    }
+
     pub(super) fn decode_cpu(
         &mut self,
         token_ids: &[TokenId],
@@ -1178,8 +1257,13 @@ impl NativeDecodeSession {
             }),
         )?;
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
-        let mut owned =
-            self.prepare_cpu_step_inputs(token_ids, past_len, total_len, supplied_inputs)?;
+        let mut owned = self.prepare_cpu_step_inputs(
+            token_ids,
+            past_len,
+            total_len,
+            supplied_inputs,
+            greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken),
+        )?;
         owned.reserve(self.kv_inputs.len());
         for name in &self.kv_inputs {
             if !self.past.contains_key(name) {
@@ -1221,6 +1305,11 @@ impl NativeDecodeSession {
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
         .transpose()?;
+        let shared_pool = (scoped_inputs.is_none()
+            && self.has_plugin_fused
+            && self.shared_state_allocator.is_some()
+            && self.semantic_payload_scope.is_some())
+        .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
             let mut run = || match (purpose, &scoped_inputs) {
@@ -1231,13 +1320,31 @@ impl NativeDecodeSession {
                 (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
                     "historical Native target input has no complete Host loan set; abort its owning arena"
                 ),
-                (NativeCpuForwardPurpose::Generation, Some(inputs)) => self
+                (
+                    NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken,
+                    Some(inputs),
+                ) => self
                     .session
                     .run_host_inputs(inputs)
                     .map_err(anyhow::Error::from),
-                (NativeCpuForwardPurpose::Generation, None) => {
-                    self.session.run(&bindings).map_err(anyhow::Error::from)
-                }
+                (
+                    NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken,
+                    None,
+                ) => match (&self.shared_state_allocator, &self.semantic_payload_scope) {
+                    (Some(allocator), Some(scope)) if self.has_plugin_fused => {
+                        Self::run_with_shared_state(
+                            &mut self.session,
+                            &bindings,
+                            allocator,
+                            scope,
+                            &self.present_to_past,
+                            &self.state_bindings,
+                            total_len,
+                            shared_pool,
+                        )
+                    }
+                    _ => self.session.run(&bindings).map_err(anyhow::Error::from),
+                },
             };
             if sequence_rows == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
@@ -1450,8 +1557,13 @@ impl NativeDecodeSession {
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
         // The KV ports are device-bound (present==past), so only the generated
         // and routed non-KV step inputs are fed as fresh host tensors here.
-        let mut owned =
-            self.prepare_cpu_step_inputs(token_ids, past_len, total_len, supplied_inputs)?;
+        let mut owned = self.prepare_cpu_step_inputs(
+            token_ids,
+            past_len,
+            total_len,
+            supplied_inputs,
+            greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken),
+        )?;
         let pending_token = self.pending_historical_token(&mut owned, purpose);
         let mut bindings = owned
             .iter()

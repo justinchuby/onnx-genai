@@ -7,7 +7,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
     dequantize_packed::{self, Format, Metadata},
-    dequantize_packed_gather,
+    dequantize_packed_gather, dequantize_packed_gather as packed_gather,
 };
 
 use super::{
@@ -48,7 +48,7 @@ pub(super) fn supports_format(format: Format) -> bool {
         )
 }
 
-fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
+fn dequantize_geometry(metadata: &Metadata, elements: usize) -> Option<[i32; 5]> {
     if !supports_format(metadata.format()) {
         return None;
     }
@@ -59,10 +59,11 @@ fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
         _ => return None,
     };
     let (block, bytes) = metadata.format().block();
-    checked_dims(&[metadata.elements().max(1)])?;
-    checked_dims(&[metadata.packed_bytes().max(1)])?;
+    let packed_bytes = elements.checked_div(block)?.checked_mul(bytes)?;
+    checked_dims(&[elements.max(1)])?;
+    checked_dims(&[packed_bytes.max(1)])?;
     Some([
-        metadata.elements() as i32,
+        elements as i32,
         metadata.format() as i32,
         block as i32,
         bytes as i32,
@@ -74,12 +75,12 @@ pub(super) fn dequantize_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType
     dequantize_packed::validate_claim(node, shapes, dtypes).is_ok()
         && Metadata::from_node(node)
             .ok()
-            .is_some_and(|metadata| dequantize_geometry(&metadata).is_some())
+            .is_some_and(|metadata| dequantize_geometry(&metadata, metadata.elements()).is_some())
 }
 
 pub(super) fn prepare_dequantize(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
-    let geometry = dequantize_geometry(&metadata).ok_or_else(|| {
+    let geometry = dequantize_geometry(&metadata, metadata.elements()).ok_or_else(|| {
         EpError::KernelFailed("ML Drift DequantizePacked codec is unavailable".into())
     })?;
     Ok(Box::new(Dequantize {
@@ -94,7 +95,7 @@ struct Dequantize {
     metadata: Metadata,
     geometry: [i32; 5],
     backend: Arc<Backend>,
-    graph: Mutex<Option<DeviceGraph>>,
+    graph: Mutex<Option<([i32; 5], DeviceGraph)>>,
 }
 
 impl Kernel for Dequantize {
@@ -127,57 +128,389 @@ impl Kernel for Dequantize {
         if self.metadata.elements() == 0 {
             return Ok(());
         }
-        let mut error = [0; 1024];
-        let mut cache = self.graph.lock().map_err(|_| invalid())?;
-        if cache.is_none() {
-            let [count, format, block, bytes, storage] = self.geometry;
-            let mut builder = Builder::new(&self.backend.builder_api)?;
-            let input = builder.word_input([1, 1, 1, (count / block * bytes + 3) / 4])?;
-            let grid = word_grid(count as usize);
-            let source = flat_program(grid, &[DECODE_START, &decode_program(format), DECODE_END])
-                .replace("args.block", &block.to_string())
-                .replace("args.bytes", &bytes.to_string());
-            let mut inputs = vec![(c"src", input)];
-            if iq::needs_grid(self.metadata.format()) {
-                inputs.push((c"iq_table", iq::bind(&mut builder)?));
-            }
-            let result =
-                builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
-            let packed = match storage {
-                1 => Some(WordFormat::Float16),
-                2 => Some(WordFormat::BFloat16),
-                _ => None,
-            };
-            let handle = builder.finish_flat_float(result, count, packed)?;
-            *cache = Some(DeviceGraph {
-                handle,
-                backend: Arc::clone(&self.backend),
-            });
-        }
-        let graph = cache.as_ref().ok_or_else(invalid)?;
         // SAFETY: the validated contiguous host input covers the complete packed payload.
         let source =
             unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) };
-        let source = WordInput::new(source);
-        // SAFETY: the graph writes its exclusive contiguous host output synchronously.
-        unsafe {
-            with_word_output(
-                output.data_ptr_mut::<u8>(),
-                output.byte_size(),
-                |destination| {
-                    let code = graph.handle.run(
-                        &[source.as_ptr().cast()],
-                        &[destination.cast()],
-                        &mut error,
-                    );
-                    if code == 0 {
-                        Ok(())
-                    } else {
-                        Err(diagnostic("execute DequantizePacked", &error))
-                    }
-                },
-            )
+        run_decode(&self.backend, &self.graph, self.geometry, source, output)
+    }
+}
+
+fn run_decode(
+    backend: &Arc<Backend>,
+    cache: &Mutex<Option<([i32; 5], DeviceGraph)>>,
+    geometry: [i32; 5],
+    source: &[u8],
+    output: &mut TensorMut<'_>,
+) -> Result<()> {
+    let mut cache = cache
+        .lock()
+        .map_err(|_| EpError::KernelFailed("ML Drift packed decode cache is poisoned".into()))?;
+    if cache.as_ref().is_none_or(|(cached, _)| *cached != geometry) {
+        let [count, format, block, bytes, storage] = geometry;
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let input = builder.word_input([1, 1, 1, (count / block * bytes + 3) / 4])?;
+        let grid = word_grid(count as usize);
+        let source = flat_program(grid, &[DECODE_START, &decode_program(format), DECODE_END])
+            .replace("args.block", &block.to_string())
+            .replace("args.bytes", &bytes.to_string());
+        let mut inputs = vec![(c"src", input)];
+        if Format::ALL
+            .iter()
+            .copied()
+            .any(|codec| codec as i32 == format && iq::needs_grid(codec))
+        {
+            inputs.push((c"iq_table", iq::bind(&mut builder)?));
         }
+        let result = builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
+        let packed = match storage {
+            1 => Some(WordFormat::Float16),
+            2 => Some(WordFormat::BFloat16),
+            _ => None,
+        };
+        let handle = builder.finish_flat_float(result, count, packed)?;
+        *cache = Some((
+            geometry,
+            DeviceGraph {
+                handle,
+                backend: Arc::clone(backend),
+            },
+        ));
+    }
+    let (_, graph) = cache.as_ref().ok_or_else(|| {
+        EpError::KernelFailed("ML Drift packed decode graph is unavailable".into())
+    })?;
+    let source = WordInput::new(source);
+    let mut error = [0; 1024];
+    // SAFETY: callers provide the validated exclusive contiguous output and
+    // a separate compressed source which outlives the synchronous call.
+    unsafe {
+        with_word_output(
+            output.data_ptr_mut::<u8>(),
+            output.byte_size(),
+            |destination| {
+                let code =
+                    graph
+                        .handle
+                        .run(&[source.as_ptr().cast()], &[destination.cast()], &mut error);
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(diagnostic("execute packed decode", &error))
+                }
+            },
+        )
+    }
+}
+
+pub(super) fn is_dequantize_gather(node: &Node, opset: u64) -> bool {
+    node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && node.op_type == packed_gather::OP
+        && node
+            .attr("batch_dims")
+            .and_then(onnx_runtime_ir::Attribute::as_int)
+            .unwrap_or(0)
+            == 0
+        && opset == 1
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && matches!(node.outputs.as_slice(), [Some(_)])
+}
+
+pub(super) fn dequantize_gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    let ([packed, _], [dtype, DataType::Int32 | DataType::Int64]) = (shapes, dtypes) else {
+        return false;
+    };
+    Metadata::from_node(node).is_ok_and(|metadata| {
+        matches!(packed.as_slice(), [length] if length.as_static().is_none_or(|n| n == metadata.packed_bytes()))
+            && metadata.validate_input_dtype(*dtype).is_ok()
+            && packed_gather::row_geometry(&metadata).is_ok_and(|(_, elements)| {
+                dequantize_geometry(&metadata, elements).is_some()
+            })
+    })
+}
+
+/// Keep every chunk on a complete quantized row and a 16-byte tensor slice.
+pub(crate) fn packed_row_chunks(node: &Node, limit: usize) -> Result<(usize, Vec<usize>)> {
+    let fail = |message: String| EpError::KernelFailed(format!("packed row gather: {message}"));
+    let metadata = Metadata::from_node(node).map_err(fail)?;
+    let (rows, elements) = packed_gather::row_geometry(&metadata).map_err(fail)?;
+    let (block, bytes) = metadata.format().block();
+    let row_bytes = elements / block * bytes;
+    if row_bytes == 0 || rows == 0 || !metadata.packed_bytes().is_multiple_of(4) {
+        return Err(fail(
+            "requires positive rows and a word-aligned packed table".into(),
+        ));
+    }
+    if metadata.packed_bytes() <= limit {
+        return Ok((rows, vec![metadata.packed_bytes()]));
+    }
+    let alignment_rows = 16 / (1 << row_bytes.trailing_zeros().min(4));
+    let chunk_rows = limit / row_bytes / alignment_rows * alignment_rows;
+    if chunk_rows == 0 {
+        return Err(fail(format!(
+            "row size {row_bytes} exceeds the aligned GPU chunk limit {limit}"
+        )));
+    }
+    let chunks = (0..rows)
+        .step_by(chunk_rows)
+        .map(|start| (rows - start).min(chunk_rows) * row_bytes)
+        .collect();
+    Ok((chunk_rows, chunks))
+}
+
+pub(crate) const PACKED_ROW_CHUNK_LIMIT: usize = (i32::MAX - 3) as usize;
+
+/// Decode only the selected rows of a compressed table in the enclosing graph.
+pub(crate) fn emit_graph_gather(
+    builder: &mut crate::drift::builder::Builder,
+    node: &Node,
+    packed: &[crate::drift::builder::Value],
+    indices: &crate::drift::builder::Value,
+    chunk_limit: usize,
+    first_row: Option<usize>,
+    compact_identities: Option<&crate::drift::builder::Value>,
+    facts: &[onnx_runtime_ep_api::TensorMetadata<'_>; 2],
+    output_dtype: DataType,
+    output_shape: &[usize],
+    output: crate::drift::builder::Tensor,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+    let fail = |message: String| EpError::KernelFailed(format!("packed row gather: {message}"));
+    let metadata = Metadata::from_node(node).map_err(fail)?;
+    let [bank, routes] = facts;
+    let layout = packed_gather::layout(
+        &metadata,
+        0,
+        bank.dtype,
+        bank.shape,
+        routes.dtype,
+        routes.shape,
+        output_dtype,
+        output_shape,
+    )
+    .map_err(fail)?;
+    let [count, format, block, bytes, storage] = dequantize_geometry(&metadata, layout.lanes)
+        .ok_or_else(|| {
+            fail("output exceeds Metal decode geometry or uses an unsupported codec".into())
+        })?;
+    let row_bytes = layout.row_elements / block as usize * bytes as usize;
+    let (chunk_rows, chunk_bytes) = if let (Some(_), [window]) = (compact_identities, packed) {
+        (layout.indices, vec![window.shape()[3] as usize * 4])
+    } else if let (Some(_), [window]) = (first_row, packed) {
+        let bytes = window.shape()[3] as usize * 4;
+        (bytes / row_bytes, vec![bytes])
+    } else {
+        packed_row_chunks(node, chunk_limit)?
+    };
+    let window_check = if compact_identities.is_some() {
+        format!(
+            "int requested = index / {}; int4 ids = args.row_ids.Read(0, 0, requested / 4); if (row != ids[requested % 4]) {{ failed[lane] = 1.0f; continue; }} row = requested;",
+            layout.row_elements
+        )
+    } else {
+        first_row.map_or_else(String::new, |first_row| {
+        format!(
+            "row -= {first_row}; if (row < 0 || row >= {chunk_rows}) {{ failed[lane] = 1.0f; continue; }}"
+        )
+    })
+    };
+    if packed.len() != chunk_bytes.len() {
+        return Err(fail(
+            "compiled packed row chunks disagree with the bank layout".into(),
+        ));
+    }
+    let index_words = if routes.dtype == DataType::Int64 {
+        2
+    } else {
+        1
+    };
+    if storage != 0
+        || count == 0
+        || count > i32::MAX - 3
+        || layout.rows > i32::MAX as usize
+        || layout.indices > (i32::MAX - 3) as usize / index_words
+    {
+        return Err(fail(
+            "requires nonempty FP32 output and word-aligned signed Metal buffer extents".into(),
+        ));
+    }
+    let packed = packed
+        .iter()
+        .zip(chunk_bytes)
+        .map(|(value, bytes)| builder.reshape(value, [1, 1, 1, (bytes / 4) as i32]))
+        .collect::<Result<Vec<_>>>()?;
+    let indices = builder.reshape(indices, [1, 1, 1, (layout.indices * index_words) as i32])?;
+    let rows = layout.rows;
+    let row_elements = layout.row_elements;
+    let grid = word_grid(count as usize);
+    let gather = format!(
+        r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  float4 failed = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int index = slice * 4 + lane;
+    if (index >= {count}) break;
+    int word = (index / {row_elements}) * {index_words};
+    int4 packed_index = args.indices.Read(0, 0, word / 4);
+    int row = packed_index[word % 4];
+    bool valid = row >= -{rows} && row < {rows};
+    if ({index_words} == 2) valid = valid && packed_index[(word + 1) % 4] == (row < 0 ? -1 : 0);
+    if (!valid) {{
+      failed[lane] = 1.0f;
+      continue;
+    }}
+    if (row < 0) row += {rows};
+    {window_check}
+    int column = index % {row_elements};
+    int i = column % {block};
+    int bank = row / {chunk_rows};
+    int base = (row % {chunk_rows}) * {row_bytes} + (column / {block}) * {bytes};
+"#
+    );
+    let names = (0..packed.len())
+        .map(|slot| std::ffi::CString::new(format!("bank{slot}")).expect("ASCII port name"))
+        .collect::<Vec<_>>();
+    let decode = decode_program(format);
+    let mut selected = String::new();
+    for (slot, name) in names.iter().enumerate() {
+        use std::fmt::Write;
+        writeln!(selected, "if (bank == {slot}) {{").unwrap();
+        selected
+            .push_str(&decode.replace("args.src.", &format!("args.{}.", name.to_string_lossy())));
+        selected.push_str("} else ");
+    }
+    selected.push_str("{}\n");
+    let mut ports = names
+        .iter()
+        .zip(&packed)
+        .map(|(name, value)| (name.as_c_str(), value))
+        .collect::<Vec<_>>();
+    ports.push((c"indices", &indices));
+    if let Some(ids) = compact_identities {
+        ports.push((c"row_ids", ids));
+    }
+    let source = flat_program(
+        grid,
+        &[
+            &gather,
+            &selected,
+            r#"
+  }
+  args.output.Write(result, 0, 0, slice);
+  args.failed.Write(failed, 0, 0, slice);
+}
+"#,
+        ],
+    );
+    let flat = Tensor::new([1, 1, 1, count], Scalar::F32)?;
+    // SAFETY: the checked route addresses a complete compressed row and the
+    // codec reads only its blocks. Each thread writes one slice within both outputs.
+    let values = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(c"output", flat), (c"failed", flat)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    Ok((
+        builder.reshape(&values[0], output.shape())?,
+        builder.reduce(Reduction::Max, &values[1], 1 << 3)?,
+    ))
+}
+
+pub(super) fn prepare_dequantize_gather(
+    node: &Node,
+    backend: Arc<Backend>,
+) -> Result<Box<dyn Kernel>> {
+    let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
+    Ok(Box::new(DequantizeGather {
+        metadata,
+        backend,
+        graph: Mutex::new(None),
+    }))
+}
+
+struct DequantizeGather {
+    metadata: Metadata,
+    backend: Arc<Backend>,
+    graph: Mutex<Option<([i32; 5], DeviceGraph)>>,
+}
+
+impl Kernel for DequantizeGather {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let fail = |message: String| {
+            EpError::KernelFailed(format!("ML Drift DequantizePackedGather: {message}"))
+        };
+        let ([packed, indices], [output]) = (inputs, outputs) else {
+            return Err(fail(
+                "expected compressed rows, indices, and one output".into(),
+            ));
+        };
+        for input in inputs {
+            if input.is_absent() || !input.is_contiguous() || !input.device.is_host_accessible() {
+                return Err(fail("bind contiguous host inputs".into()));
+            }
+            input.validate()?;
+        }
+        if output.is_absent() || !output.is_contiguous() || !output.device.is_host_accessible() {
+            return Err(fail("bind a contiguous host output".into()));
+        }
+        output.validate()?;
+        let layout = packed_gather::layout(
+            &self.metadata,
+            0,
+            packed.dtype,
+            packed.shape,
+            indices.dtype,
+            indices.shape,
+            output.dtype,
+            output.shape,
+        )
+        .map_err(fail)?;
+        let geometry = dequantize_geometry(&self.metadata, layout.lanes).ok_or_else(|| {
+            fail(format!(
+                "selected output {:?} exceeds GPU decode capacity",
+                output.shape
+            ))
+        })?;
+        let rows = i64::try_from(layout.rows)
+            .map_err(|_| fail("packed row count exceeds signed indices".into()))?;
+        let (block, bytes) = self.metadata.format().block();
+        let row_bytes = layout.row_elements / block * bytes;
+        let mut staged = Vec::with_capacity(layout.indices * row_bytes);
+        for position in 0..layout.indices {
+            // SAFETY: dense validated index input covers this logical index.
+            let row = unsafe {
+                if indices.dtype == DataType::Int64 {
+                    indices.data_ptr::<i64>().add(position).read_unaligned()
+                } else {
+                    i64::from(indices.data_ptr::<i32>().add(position).read_unaligned())
+                }
+            };
+            if !(-rows..rows).contains(&row) {
+                return Err(fail(format!(
+                    "row index {row} at position {position} is outside [{}, {rows})",
+                    -rows
+                )));
+            }
+            let row = if row < 0 { row + rows } else { row } as usize;
+            if row_bytes != 0 {
+                // SAFETY: metadata validates the complete compressed table, and
+                // the normalized index addresses a full row within that table.
+                let data = unsafe {
+                    std::slice::from_raw_parts(
+                        packed.data_ptr::<u8>().add(row * row_bytes),
+                        row_bytes,
+                    )
+                };
+                staged.extend_from_slice(data);
+            }
+        }
+        if layout.lanes == 0 {
+            return Ok(());
+        }
+        run_decode(&self.backend, &self.graph, geometry, &staged, output)
     }
 }
 
@@ -200,12 +533,12 @@ pub(super) fn gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -
             && indices[..batch_dims].iter().zip(metadata.shape()).all(|(dim, &n)| dim.as_static().is_none_or(|v| v == n)))
         && metadata.shape().len() == batch_dims + 2
         && dequantize_packed_gather::geometry(&metadata, batch_dims).is_ok()
-        && dequantize_geometry(&metadata).is_some()
+        && dequantize_geometry(&metadata, metadata.elements()).is_some()
 }
 
 pub(super) fn prepare_gather(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
-    let geometry = dequantize_geometry(&metadata).ok_or_else(|| {
+    let geometry = dequantize_geometry(&metadata, metadata.elements()).ok_or_else(|| {
         EpError::KernelFailed("ML Drift packed row gather requires a supported GGUF codec".into())
     })?;
     let batch_dims =

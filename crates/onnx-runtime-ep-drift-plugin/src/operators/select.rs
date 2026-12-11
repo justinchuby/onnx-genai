@@ -84,17 +84,33 @@ impl SelectOp {
         }
     }
 
-    pub(super) fn accepts(self, inputs: &[DataType]) -> bool {
-        if inputs == self.inputs() {
-            return true;
-        }
-        match self {
-            Self::Where => inputs == [DataType::Bool, DataType::Int32, DataType::Int32],
-            Self::Equal | Self::Less | Self::LessOrEqual | Self::Greater | Self::GreaterOrEqual => {
-                inputs == [DataType::Int32; 2]
-            }
-            _ => false,
-        }
+    pub(super) fn supports_types(self, types: &[DataType]) -> bool {
+        types == self.inputs()
+            || (cfg!(target_endian = "little")
+                && match self {
+                    Self::Where => matches!(types, [DataType::Bool, DataType::Int64, DataType::Int64] | [DataType::Bool, DataType::Int32, DataType::Int32]),
+                    Self::Equal
+                    | Self::Less
+                    | Self::LessOrEqual
+                    | Self::Greater
+                    | Self::GreaterOrEqual => matches!(types, [DataType::Int64, DataType::Int64] | [DataType::Int32, DataType::Int32]),
+                    _ => false,
+                })
+    }
+
+    pub(super) fn supports(self, shapes: &[Shape], types: &[DataType]) -> bool {
+        self.supports_types(types)
+            && shapes.len() == types.len()
+            && shapes.iter().all(|shape| shape.len() <= 4)
+            && shapes.iter().enumerate().all(|(index, left)| {
+                shapes[index + 1..].iter().all(|right| {
+                    left.iter().rev().zip(right.iter().rev()).all(|(a, b)| {
+                        a.as_static()
+                            .zip(b.as_static())
+                            .is_none_or(|(a, b)| a == b || a == 1 || b == 1)
+                    })
+                })
+            })
     }
 
     pub(super) fn output(self) -> DataType {
@@ -120,11 +136,9 @@ pub(super) fn select_shape(shapes: &[Vec<usize>]) -> Option<SelectShape> {
 }
 
 pub(super) struct SelectKernel {
-    pub(super) graph: std::sync::Mutex<Option<(bool, DeviceGraph)>>,
-    pub(super) backend: Arc<Backend>,
-    pub(super) select: SelectOp,
-    pub(super) input_dims: Vec<[i32; 4]>,
-    pub(super) output_dims: [i32; 4],
+    pub(super) graph: DeviceGraph,
+    input_dtypes: Vec<DataType>,
+    output_dtype: DataType,
     pub(super) input_shapes: Vec<Vec<usize>>,
     pub(super) output_shape: Vec<usize>,
 }
@@ -136,22 +150,19 @@ impl Kernel for SelectKernel {
                 "ML Drift comparison or selection needs one output".into(),
             ));
         };
-        let dtypes: Vec<_> = inputs.iter().map(|input| input.dtype).collect();
-        let integer = dtypes.contains(&DataType::Int32);
-        let output_dtype = if integer && self.select == SelectOp::Where {
-            DataType::Int32
-        } else {
-            self.select.output()
-        };
-        if !self.select.accepts(&dtypes)
-            || inputs.len() != self.input_shapes.len()
-            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
-                input.shape != shape
-                    || !input.is_contiguous()
-                    || input.is_absent()
-                    || !input.device.device_type.is_host_accessible()
-            })
-            || output.dtype != output_dtype
+        if inputs.len() != self.input_shapes.len()
+            || inputs
+                .iter()
+                .zip(&self.input_shapes)
+                .zip(&self.input_dtypes)
+                .any(|((input, shape), dtype)| {
+                    input.shape != shape
+                        || input.dtype != *dtype
+                        || !input.is_contiguous()
+                        || input.is_absent()
+                        || !input.device.device_type.is_host_accessible()
+                })
+            || output.dtype != self.output_dtype
             || output.shape != self.output_shape
             || !output.is_contiguous()
             || output.is_absent()
@@ -164,8 +175,8 @@ impl Kernel for SelectKernel {
         }
         let mut predicates = Vec::new();
         let mut source = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            if input.dtype == DataType::Bool {
+        for (input, dtype) in inputs.iter().zip(&self.input_dtypes) {
+            if *dtype == DataType::Bool {
                 let data = input.data_ptr::<u8>();
                 if data.is_null() {
                     return Err(EpError::KernelFailed(
@@ -179,7 +190,7 @@ impl Kernel for SelectKernel {
                 source.push(lanes.as_ptr().cast::<c_void>());
                 predicates.push(lanes);
             } else {
-                let ptr = input.data_ptr::<f32>();
+                let ptr = input.data_ptr::<u32>();
                 if ptr.is_null() || !ptr.is_aligned() {
                     return Err(EpError::KernelFailed(
                         "ML Drift comparison or selection input is null or unaligned".into(),
@@ -189,11 +200,11 @@ impl Kernel for SelectKernel {
             }
         }
         let mut bool_lanes = Vec::new();
-        let destination = if output_dtype == DataType::Bool {
+        let destination = if self.output_dtype == DataType::Bool {
             bool_lanes.resize(self.output_shape.iter().product(), 0i32);
             bool_lanes.as_mut_ptr().cast::<c_void>()
         } else {
-            let ptr = output.data_ptr_mut::<f32>();
+            let ptr = output.data_ptr_mut::<u32>();
             if ptr.is_null() || !ptr.is_aligned() {
                 return Err(EpError::KernelFailed(
                     "ML Drift Where output is null or unaligned".into(),
@@ -201,34 +212,13 @@ impl Kernel for SelectKernel {
             }
             ptr.cast::<c_void>()
         };
-        let mut cache = self.graph.lock().map_err(|_| {
-            EpError::KernelFailed(
-                "ML Drift selection graph cache failed; recreate the session".into(),
-            )
-        })?;
-        if cache.as_ref().is_none_or(|(kind, _)| *kind != integer) {
-            let handle = select_shader::compile(
-                &self.backend.builder_api,
-                select_shader::Operation::Predicate(self.select, integer),
-                &self.input_dims,
-                self.output_dims,
-            )?;
-            *cache = Some((
-                integer,
-                DeviceGraph {
-                    handle,
-                    backend: Arc::clone(&self.backend),
-                },
-            ));
-        }
-        let (_, graph) = cache.as_ref().expect("selection graph was compiled");
         let mut error = [0; 1024];
         // SAFETY: all storage covers the compiled shapes and remains alive for this call.
-        let status = unsafe { graph.handle.run(&source, &[destination], &mut error) };
+        let status = unsafe { self.graph.handle.run(&source, &[destination], &mut error) };
         if status != 0 {
             return Err(diagnostic("execute comparison or selection", &error));
         }
-        if output_dtype == DataType::Bool {
+        if self.output_dtype == DataType::Bool {
             let ptr = output.data_ptr_mut::<u8>();
             if ptr.is_null() {
                 return Err(EpError::KernelFailed(
@@ -242,5 +232,97 @@ impl Kernel for SelectKernel {
             }
         }
         Ok(())
+    }
+}
+
+pub(super) fn prepare(select: SelectOp, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(DynamicSelect {
+        select,
+        backend,
+        compiled: Mutex::new(None),
+    })
+}
+
+struct DynamicSelect {
+    select: SelectOp,
+    backend: Arc<Backend>,
+    compiled: Mutex<Option<SelectKernel>>,
+}
+
+impl Kernel for DynamicSelect {
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let [output] = outputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift comparison or Where needs one output".into(),
+            ));
+        };
+        let types: Vec<_> = inputs.iter().map(|input| input.dtype).collect();
+        let dtype = if self.select == SelectOp::Where {
+            types.get(1).copied().unwrap_or(DataType::Undefined)
+        } else {
+            self.select.output()
+        };
+        let shape = inputs
+            .iter()
+            .try_fold(Vec::new(), |shape, input| {
+                onnx_runtime_ir::broadcast_shapes(&shape, input.shape)
+            })
+            .map_err(|error| {
+                EpError::KernelFailed(format!("ML Drift comparison or Where: {error}"))
+            })?;
+        if !self.select.supports_types(&types)
+            || output.dtype != dtype
+            || output.shape != shape
+            || output.is_absent()
+            || inputs.iter().any(TensorView::is_absent)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift comparison or Where requires supported inputs and output {dtype:?} {shape:?}"
+            )));
+        }
+        if shape.contains(&0) {
+            return Ok(());
+        }
+        let mut compiled = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift comparison or Where specialization lock is poisoned".into(),
+            )
+        })?;
+        if let Some(kernel) = compiled.as_ref().filter(|kernel| {
+            kernel.input_dtypes == types
+                && kernel
+                    .input_shapes
+                    .iter()
+                    .map(Vec::as_slice)
+                    .eq(inputs.iter().map(|input| input.shape))
+        }) {
+            return kernel.execute(inputs, outputs);
+        }
+        let input_shapes = inputs
+            .iter()
+            .map(|input| input.shape.to_vec())
+            .collect::<Vec<_>>();
+        let (_, dims, output_dims) = select_shape(&input_shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!("ML Drift cannot broadcast {input_shapes:?}"))
+        })?;
+        let function = if types.contains(&DataType::Int64) {
+            select_shader::Operation::Int64Predicate(self.select)
+        } else {
+            select_shader::Operation::Predicate(self.select, types.contains(&DataType::Int32))
+        };
+        let handle =
+            select_shader::compile(&self.backend.builder_api, function, &dims, output_dims)?;
+        compiled
+            .insert(SelectKernel {
+                graph: DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+                input_dtypes: types,
+                output_dtype: dtype,
+                input_shapes,
+                output_shape: shape,
+            })
+            .execute(inputs, outputs)
     }
 }

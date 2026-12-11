@@ -3374,6 +3374,9 @@ impl NativeDecodeSession {
                             binding.name
                         )
                     })?,
+                NativeStepInputSource::LogitsIndices => {
+                    bail!("Native CUDA does not admit the host-bound logits-indices role");
+                }
                 NativeStepInputSource::Routed => supplied_map
                     .remove(binding.name.as_str())
                     .cloned()

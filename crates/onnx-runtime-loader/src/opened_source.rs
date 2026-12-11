@@ -195,8 +195,8 @@ impl OpenedWeightSource {
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, detail.into()).into(),
         }
     }
-    /// Admit/map this exact file once, then hash actual mapped bytes with one
-    /// caller-controlled checkpoint before every bounded hash block and at EOF.
+    /// Admit and map this exact file once, then hash every byte of the pinned
+    /// file with a caller checkpoint before every bounded block and at EOF.
     pub fn admit_and_map(
         &self,
         admission: Arc<dyn ExternalMappingAdmission>,
@@ -212,7 +212,29 @@ impl OpenedWeightSource {
         self.verify_unchanged()?;
         let mapping = RetainedExternalMapping::map_opened(self.clone(), admission)?;
         let mut hash = Sha256::new();
-        for block in mapping.bytes().chunks(64 * 1024) {
+        const HASH_BLOCK_BYTES: usize = 64 * 1024;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::FileExt;
+
+            // Hash through the same pinned descriptor so identity validation
+            // does not fault cold weight pages into the long-lived mapping.
+            let length = mapping.bytes().len();
+            let mut buffer = vec![0; length.min(HASH_BLOCK_BYTES)];
+            for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
+                check(&mut checkpoint)?;
+                let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
+                self.file()
+                    .read_exact_at(block, offset as u64)
+                    .map_err(|source| LoaderError::OpenedSourceValidation {
+                        label: self.logical_label().into(),
+                        source: Box::new(source),
+                    })?;
+                hash.update(block);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        for block in mapping.bytes().chunks(HASH_BLOCK_BYTES) {
             check(&mut checkpoint)?;
             hash.update(block);
         }

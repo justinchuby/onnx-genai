@@ -1008,17 +1008,56 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
-            let result = kernel.execute_kernel_sized(
-                &views,
-                &requested,
-                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                    workspace.view(),
-                    ctx.execution_resources.map(Arc::as_ref),
-                ),
-            )?;
+            let execution = onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                workspace.view(),
+                ctx.execution_resources.map(Arc::as_ref),
+            );
+            let mut owned = requested.clone();
+            let bound_outputs: Vec<_> = node
+                .outputs
+                .iter()
+                .map(|slot| {
+                    let binding = external.outputs.get(&(*slot)?)?;
+                    if external.lifetime != RunBindingLifetime::Scoped
+                        || !kernel.supports_bound_kernel_sized_outputs()
+                        || !binding.device.is_host_accessible()
+                        || binding.accepts_subshape
+                        || binding.strides.as_ref().is_some_and(|strides| {
+                            !onnx_runtime_ir::is_contiguous(&binding.shape, strides)
+                        })
+                    {
+                        return None;
+                    }
+                    Some((
+                        binding,
+                        onnx_runtime_ir::compute_contiguous_strides(&binding.shape).ok()?,
+                    ))
+                })
+                .collect();
+            let result = if bound_outputs.iter().any(Option::is_some) {
+                let mut bound: Vec<_> = bound_outputs
+                    .iter()
+                    .zip(&mut owned)
+                    .map(|(entry, owned)| {
+                        entry.as_ref().map(|(binding, strides)| {
+                            *owned = false;
+                            TensorMut::new(
+                                DevicePtrMut(binding.ptr as *mut std::ffi::c_void),
+                                binding.dtype,
+                                &binding.shape,
+                                strides,
+                                binding.device,
+                            )
+                        })
+                    })
+                    .collect();
+                kernel.execute_bound_kernel_sized(&views, &requested, &mut bound, execution)?
+            } else {
+                kernel.execute_kernel_sized(&views, &requested, execution)?
+            };
             validate_kernel_sized_outputs(
                 &result,
-                &requested,
+                &owned,
                 &declared,
                 &format!(
                     "provider '{}' graph node #{} ('{}')",
@@ -1056,6 +1095,11 @@ impl Executor {
             self.scratch_input_infos = in_infos;
             self.scratch_materialized_inputs = materialized;
             self.scratch_output_shapes = output_shapes;
+            for (value, binding) in output_ids.iter().zip(&bound_outputs) {
+                if let (Some(value), Some((binding, _))) = (value, binding) {
+                    resolved.insert(*value, binding.shape.clone());
+                }
+            }
             for (value, output) in output_ids.into_iter().zip(result) {
                 if let (Some(value), Some(output)) = (value, output) {
                     self.store_output_bytes(

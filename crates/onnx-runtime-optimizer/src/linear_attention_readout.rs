@@ -1238,7 +1238,8 @@ impl OptimizationPass for StreamAttentionFusion {
         use crate::packed_matmul::ParallelPackedMatMulFusion;
         use onnx_runtime_ir::packed_matmul::{ProjectionStage, parallel_metadata};
 
-        let streams = ParallelPackedMatMulFusion::selecting(|_| true).closed_replacements(graph)?;
+        let streams =
+            ParallelPackedMatMulFusion::selecting(|_| true).independent_replacements(graph)?;
         let streams: std::collections::HashMap<_, _> = streams
             .iter()
             .filter_map(|stream| {

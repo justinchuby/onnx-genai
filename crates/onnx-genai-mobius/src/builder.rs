@@ -2,8 +2,8 @@
 //! Value-oriented modeling, with task-only named ports and source parameters.
 use crate::{MobiusError, Result, component::TensorBinding};
 use onnx_runtime_ir::{
-    Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints, TensorData, ValueId,
-    WeightRef,
+    AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
+    TensorData, ValueId, WeightRef,
 };
 use onnx_runtime_shape_inference::{
     DimExpr, InferenceRegistry, MergePolicy, NodeIo, ShapeData, SymbolInterner, TypeInfo,
@@ -17,6 +17,7 @@ use std::{
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("model graph construction: {detail}"))
 }
+const ONNX_OPSET: u64 = 29;
 const INFERENCE_FLOOR: u32 = 0x8000_0000;
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -66,11 +67,11 @@ pub struct Operator<'a> {
     pub outputs: usize,
 }
 impl<'a> Operator<'a> {
-    pub fn onnx(name: &'a str, version: u64) -> Self {
+    pub fn onnx(name: &'a str) -> Self {
         Self {
             domain: "",
             name,
-            version,
+            version: ONNX_OPSET,
             outputs: 1,
         }
     }
@@ -119,7 +120,6 @@ pub struct GraphBuilder {
     serial: usize,
     inline_bytes: usize,
     next_symbol: u32,
-    default_onnx_opset: u64,
 }
 impl GraphBuilder {
     pub fn new(limits: Limits) -> Self {
@@ -128,7 +128,7 @@ impl GraphBuilder {
     pub fn with_registry(limits: Limits, registry: InferenceRegistry) -> Self {
         let mut graph = Graph::new();
         graph.ir_version = Some(11);
-        graph.opset_imports.insert(String::new(), 29);
+        graph.opset_imports.insert(String::new(), ONNX_OPSET);
         Self {
             graph,
             origin: Arc::new(()),
@@ -141,18 +141,7 @@ impl GraphBuilder {
             serial: 0,
             inline_bytes: 0,
             next_symbol: INFERENCE_FLOOR,
-            default_onnx_opset: 29,
         }
-    }
-    pub fn set_onnx_opset(&mut self, version: u64) -> Result<()> {
-        if version == 0 || self.graph.num_nodes() != 0 {
-            return Err(invalid(
-                "set the task's positive ONNX opset before constructing operations",
-            ));
-        }
-        self.default_onnx_opset = version;
-        self.graph.opset_imports.insert(String::new(), version);
-        Ok(())
     }
     /// Intern a named dimension in this graph's canonical IR namespace.
     /// Returned Dim/SymbolId values are local IR facts, not graph-owned Value
@@ -507,10 +496,19 @@ impl OpBuilder<'_> {
     }
     pub fn op_multi(
         &mut self,
-        operator: Operator<'_>,
+        mut operator: Operator<'_>,
         inputs: &[Input<'_>],
         attributes: &[(&str, Attribute)],
     ) -> Result<Vec<Value>> {
+        if matches!(operator.domain, "" | AI_ONNX_DOMAIN) {
+            if operator.version != ONNX_OPSET {
+                return Err(invalid(format!(
+                    "Mobius emits ONNX opset {ONNX_OPSET}; use Operator::onnx for {} instead of requesting opset {}",
+                    operator.name, operator.version
+                )));
+            }
+            operator.domain = "";
+        }
         // Trailing absent operands have the same ONNX meaning as omission.
         // Keep interior holes, whose positions distinguish optional inputs.
         let present = inputs
@@ -676,11 +674,7 @@ impl OpBuilder<'_> {
         inputs: &[Input<'_>],
         attributes: &[(&str, Attribute)],
     ) -> Result<Value> {
-        self.op(
-            Operator::onnx(name, self.builder.default_onnx_opset),
-            inputs,
-            attributes,
-        )
+        self.op(Operator::onnx(name), inputs, attributes)
     }
     pub fn onnx_multi(
         &mut self,
@@ -693,7 +687,7 @@ impl OpBuilder<'_> {
             Operator {
                 domain: "",
                 name,
-                version: self.builder.default_onnx_opset,
+                version: ONNX_OPSET,
                 outputs,
             },
             inputs,
@@ -701,64 +695,45 @@ impl OpBuilder<'_> {
         )
     }
     pub fn unary(&mut self, name: &str, x: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx(name, self.builder.default_onnx_opset),
-            &[x.into()],
-            &[],
-        )
+        self.op(Operator::onnx(name), &[x.into()], &[])
     }
     pub fn add(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Add", self.builder.default_onnx_opset),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Add"), &[x.into(), y.into()], &[])
     }
     pub fn sub(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Sub", self.builder.default_onnx_opset),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Sub"), &[x.into(), y.into()], &[])
     }
     pub fn mul(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Mul", self.builder.default_onnx_opset),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Mul"), &[x.into(), y.into()], &[])
     }
     pub fn div(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Div", self.builder.default_onnx_opset),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Div"), &[x.into(), y.into()], &[])
     }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
+        self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
+    }
+    /// Project through a matrix stored as [output, input].
+    pub fn matmul_transposed_rhs(&mut self, x: &Value, weight: &Value) -> Result<Value> {
         self.op(
-            Operator::onnx("MatMul", self.builder.default_onnx_opset),
-            &[x.into(), y.into()],
-            &[],
+            Operator::onnx("Gemm"),
+            &[x.into(), weight.into()],
+            &[("transB", Attribute::Int(1))],
         )
     }
+
     pub fn transpose(&mut self, x: &Value, permutation: &[i64]) -> Result<Value> {
         self.op(
-            Operator::onnx("Transpose", self.builder.default_onnx_opset),
+            Operator::onnx("Transpose"),
             &[x.into()],
             &[("perm", Attribute::Ints(permutation.into()))],
         )
     }
     pub fn reshape(&mut self, x: &Value, shape: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Reshape", self.builder.default_onnx_opset),
-            &[x.into(), shape.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Reshape"), &[x.into(), shape.into()], &[])
     }
     pub fn reshape_to(&mut self, x: &Value, shape: &[i64]) -> Result<Value> {
         self.op(
-            Operator::onnx("Reshape", self.builder.default_onnx_opset),
+            Operator::onnx("Reshape"),
             &[x.into(), Input::Ints(shape)],
             &[],
         )
@@ -769,7 +744,7 @@ impl OpBuilder<'_> {
             return Ok(x.clone());
         }
         self.op(
-            Operator::onnx("Cast", self.builder.default_onnx_opset),
+            Operator::onnx("Cast"),
             &[x.into()],
             &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
         )
@@ -1022,6 +997,31 @@ mod tests {
         assert_eq!(graph.initializers.len(), 3);
         Ok(())
     }
+    #[test]
+    fn standard_operators_use_the_fixed_onnx_opset() -> Result<()> {
+        let mut builder = GraphBuilder::new(Limits {
+            max_nodes: 1,
+            max_inline_bytes: 0,
+        });
+        let x = builder.input("x", DataType::Float32, vec![2.into()])?;
+        let wrong = Operator {
+            domain: AI_ONNX_DOMAIN,
+            version: ONNX_OPSET - 1,
+            ..Operator::onnx("Neg")
+        };
+        assert!(builder.ops().op(wrong, &[(&x).into()], &[]).is_err());
+        let y = builder.ops().onnx("Neg", &[(&x).into()], &[])?;
+        builder.output("y", &y)?;
+        let graph = builder.finish()?;
+        assert_eq!(graph.opset_imports.len(), 1);
+        assert_eq!(graph.opset_imports.get(""), Some(&ONNX_OPSET));
+        assert_eq!(
+            graph.nodes.values().next().unwrap().version,
+            Some(ONNX_OPSET as i64)
+        );
+        Ok(())
+    }
+
     #[test]
     fn foreign_values_and_unknown_ops_refuse_before_promotion_then_healthy_retry() -> Result<()> {
         let mut first = builder();

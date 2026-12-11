@@ -26,6 +26,7 @@ pub type Allocate = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type SupportsDtype = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 pub type Release = unsafe extern "C" fn(*mut c_void);
 type Get =
     unsafe extern "C" fn(u32, *const c_char, *mut SharedTensorApi, *mut c_char, usize) -> i32;
@@ -48,6 +49,7 @@ pub struct PluginSharedTensorAllocator {
     allocate: Allocate,
     release_tensor: Release,
     release_allocator: Release,
+    supports_float16: bool,
     _image: Arc<super::code::NativeCodeImage>,
 }
 
@@ -100,13 +102,26 @@ impl PluginSharedTensorAllocator {
             }
             return Err(EpError::KernelFailed("shared tensor plugin returned an incomplete allocator; install a matching plugin build".into()));
         };
+        // SAFETY: the optional callback takes the live, discovered allocator
+        // context. No allocations can race with capability discovery.
+        let supports_float16 = unsafe {
+            image
+                .library()
+                .get::<SupportsDtype>(b"nxrt_shared_tensor_supports_dtype\0")
+                .is_ok_and(|supports| supports(context.as_ptr(), DataType::Float16.to_onnx()) == 1)
+        };
         Ok(Some(Arc::new(Self {
             context: Mutex::new(context),
             allocate,
             release_tensor,
             release_allocator,
+            supports_float16,
             _image: Arc::clone(image),
         })))
+    }
+
+    pub fn supports_dtype(&self, dtype: DataType) -> bool {
+        dtype == DataType::Float32 || (dtype == DataType::Float16 && self.supports_float16)
     }
 
     pub fn allocate(
@@ -175,12 +190,19 @@ impl Drop for PluginSharedTensorAllocator {
     }
 }
 
+/// A uniquely owned scratch allocation. An external output binding may
+/// overwrite it before returning an execution error; commit it only on success.
 pub struct PluginSharedTensor {
     allocator: Arc<PluginSharedTensorAllocator>,
     owner: NonNull<c_void>,
     data: NonNull<c_void>,
     bytes: usize,
 }
+
+// SAFETY: the owner may travel with its allocator, which is thread-safe.
+// Writes require an exclusive loan and completion before subsequent reads.
+unsafe impl Send for PluginSharedTensor {}
+unsafe impl Sync for PluginSharedTensor {}
 
 // SAFETY: each ABI allocation has a distinct owner and a stable address until release.
 unsafe impl crate::ExternalDeviceAllocation for PluginSharedTensor {

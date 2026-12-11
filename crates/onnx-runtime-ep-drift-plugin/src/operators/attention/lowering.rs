@@ -128,7 +128,7 @@ const SCORE_CAP: &str = r#"
         score = args.softcap * tanh(score / args.softcap);
 "#;
 
-const MASK_START: &str = r#"
+const MASK_COORDINATES: &str = r#"
         int mb = batch;
         int mh = head % args.query_heads;
         int mq = qpos;
@@ -137,7 +137,25 @@ const MASK_START: &str = r#"
         if (args.mask_heads == 1) { mh = 0; }
         if (args.mask.Width() == 1) { mq = 0; }
         if (args.scalar_mask != 0) { mk = 0; }
+"#;
+
+const MASK_BOOLEAN_EARLY: &str = r#"
         if (mk >= args.mask.Channels()) {
+          result[lane] = negative_infinity;
+          continue;
+        }
+        int4 visible = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+        if (visible[mk % 4] == 0) {
+          result[lane] = negative_infinity;
+          continue;
+        }
+"#;
+
+const MASK_BOOLEAN_END: &str = r#"
+        } else {
+          int4 visible = args.mask.Read(mq, mb * args.mask_heads + mh, mk / 4, 0);
+          if (visible[mk % 4] == 0) score = negative_infinity;
+        }
 "#;
 
 const MASK_END: &str = r#"
@@ -405,32 +423,99 @@ const VALUES_END: &str = r#"
 }
 "#;
 
+// Both builders send the same validated attention shaders to ML Drift.
+pub(crate) trait AttentionBuilder {
+    type Port;
+    fn shape(port: &Self::Port) -> [i32; 4];
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Self::Port)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Self::Port>;
+}
+
+impl AttentionBuilder for Builder<'_> {
+    type Port = Value;
+
+    fn shape(port: &Value) -> [i32; 4] {
+        port.shape()
+    }
+
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Value)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Value> {
+        self.named_shader_grid(inputs, output, grid, source)
+    }
+}
+
+impl AttentionBuilder for crate::drift::builder::Builder {
+    type Port = crate::drift::builder::Value;
+
+    fn shape(port: &Self::Port) -> [i32; 4] {
+        port.shape()
+    }
+
+    fn emit_attention(
+        &mut self,
+        inputs: &[(&std::ffi::CStr, Self::Port)],
+        output: [i32; 4],
+        grid: Option<[i32; 3]>,
+        source: &str,
+    ) -> Result<Self::Port> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let inputs = inputs
+            .iter()
+            .map(|(name, port)| (*name, port))
+            .collect::<Vec<_>>();
+        let output = Tensor::new(output, Scalar::F32)?;
+        // SAFETY: the only callers below generate the in-tree attention shaders.
+        // The graph caller supplies the same verified Q/K/V and mask shapes.
+        let mut ports = unsafe {
+            self.shader(
+                source,
+                &inputs,
+                &[(c"output", output)],
+                grid.map(|grid| grid.map(|n| n as u32)),
+                None,
+            )?
+        };
+        Ok(ports.remove(0))
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct Padding {
-    pub tensor: Value,
+pub(crate) struct Padding<V = Value> {
+    pub tensor: V,
     pub mode: i32,
     pub words: i32,
     pub filter: f32,
 }
 
-pub(crate) struct Bias {
-    pub tensor: Value,
+pub(crate) struct Bias<V = Value> {
+    pub tensor: V,
     pub batches: i32,
     pub heads: i32,
     pub scalar: bool,
+    pub boolean: bool,
 }
 
-pub(crate) struct ScoreOptions {
+pub(crate) struct ScoreOptions<V = Value> {
     pub query_heads: i32,
-    pub lengths: Option<Value>,
-    pub mask: Option<Bias>,
+    pub lengths: Option<V>,
+    pub mask: Option<Bias<V>>,
     pub causal: bool,
     pub causal_offset: i32,
     pub scale: f32,
     pub softcap: f32,
     pub split_scale: bool,
     pub window: i32,
-    pub padding: Option<Padding>,
+    pub padding: Option<Padding<V>>,
     pub finite_causal_fill: bool,
     pub bfloat: bool,
     pub exporter_bias: bool,
@@ -448,16 +533,133 @@ fn specialize(mut code: String, constants: &[(&str, i32)]) -> String {
     code
 }
 
-pub(crate) fn scores(
-    builder: &mut Builder<'_>,
-    query: Value,
-    key: Value,
-    o: ScoreOptions,
-) -> Result<Value> {
-    let [b, h, q, _] = query.shape();
-    let [_, kh, k, _] = key.shape();
+pub(crate) fn scores<B: AttentionBuilder>(
+    builder: &mut B,
+    query: B::Port,
+    key: B::Port,
+    o: ScoreOptions<B::Port>,
+) -> Result<B::Port> {
+    scores_with_flat_key(builder, query, key, o, None, None)
+}
+
+fn flat_cache_read(
+    tensor: &str,
+    row: &str,
+    slice: &str,
+    channels: i32,
+    storage: super::FlatCache,
+) -> String {
+    match storage {
+        super::FlatCache::Float32 => {
+            format!(
+                "args.{tensor}.Read(0, 0, ({row}) * {} + {slice}, 0)",
+                channels / 4
+            )
+        }
+        super::FlatCache::PackedF16 => {
+            let words = format!(
+                "args.{tensor}.Read(0, 0, ({row}) * {} + {slice} / 2, 0)",
+                channels / 8
+            );
+            format!(
+                "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({slice} & 1) == 0) ? {words}.xy : {words}.zw))"
+            )
+        }
+    }
+}
+
+pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
+    builder: &mut B,
+    query: B::Port,
+    key: B::Port,
+    o: ScoreOptions<B::Port>,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
+    mask_limit: Option<B::Port>,
+) -> Result<B::Port> {
+    let [b, h, q, _] = B::shape(&query);
+    let [_, kh, k, key_width] = flat_key.map_or_else(|| B::shape(&key), |(shape, _)| shape);
+    // A score slice covers four keys. Reuse the query read across valid
+    // lanes while retaining the order of the depth reduction for each key.
+    let reuse_query = q == 1
+        && key_width % 4 == 0
+        && k % 4 == 0
+        && o.lengths.is_none()
+        && !o.causal
+        && !o.bfloat
+        && !o.exporter_bias
+        && !o.empty_external_bias
+        && o.padding.is_none()
+        && o.window <= 0
+        && o.softcap == 0.0;
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let mut code = String::from(SCORE_START);
+    if let Some(limit) = mask_limit {
+        inputs.push((c"limit", limit));
+        code.push_str("if (slice >= args.limit.Read(0, 0, 0, 0).x) return;\n");
+    }
+    if reuse_query
+        && o.mask
+            .as_ref()
+            .is_some_and(|mask| mask.boolean && !mask.scalar && B::shape(&mask.tensor)[3] == k)
+    {
+        let mask = o.mask.expect("reuse query requires a boolean mask");
+        inputs.push((c"mask", mask.tensor));
+        let scale = literal(if o.split_scale { o.scale.sqrt() } else { 1.0 });
+        let score_scale = literal(if o.split_scale { 1.0 } else { o.scale });
+        let neg_inf = literal(f32::NEG_INFINITY);
+        let mb = if mask.batches == 1 { "0" } else { "batch" };
+        let mh = if mask.heads == 1 {
+            "0"
+        } else {
+            "head % args.query_heads"
+        };
+        let read_key = flat_key.map_or_else(
+            || "args.key.Read(kpos, key_head, d, 0)".to_owned(),
+            |(_, storage)| {
+                flat_cache_read(
+                    "key",
+                    &format!("key_head * {k} + kpos"),
+                    "d",
+                    key_width,
+                    storage,
+                )
+            },
+        );
+        code.push_str(&format!(
+            r#"
+  int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);
+  float4 result = ucl::Init<float4>(0.0f);
+  if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
+    for (int d = 0; d < args.query.Slices(); ++d) {{
+      float4 q = args.query.Read(qpos, head, d, 0) * {scale};
+      #pragma unroll
+      for (int lane = 0; lane < 4; ++lane) {{
+        if (visible[lane] != 0) {{
+          int kpos = slice * 4 + lane;
+          float4 key = {read_key} * {scale};
+          result[lane] += dot(q, key);
+        }}
+      }}
+    }}
+  }}
+  for (int lane = 0; lane < 4; ++lane) {{
+    result[lane] = visible[lane] == 0 ? {neg_inf} : result[lane] * {score_scale};
+  }}
+  args.output.Write(result, qpos, head, slice, 0);
+}}
+"#
+        ));
+        code = specialize(
+            code,
+            &[
+                ("query_heads", o.query_heads),
+                ("head_group", h / kh),
+                ("causal_offset", 0),
+                ("mask_heads", mask.heads),
+            ],
+        );
+        return builder.emit_attention(&inputs, [b, h, q, k], None, &code);
+    }
     if let Some(lengths) = o.lengths {
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
@@ -471,6 +673,16 @@ pub(crate) fn scores(
     } else {
         code.push_str(SCORE_BLOCKED);
     }
+    // A plain boolean mask replaces the score rather than modifying it.
+    // Masked positions therefore need neither a query read nor a key dot.
+    let early_boolean = o.mask.as_ref().is_some_and(|mask| mask.boolean)
+        && !o.exporter_bias
+        && !o.empty_external_bias
+        && o.padding.is_none();
+    if early_boolean {
+        code.push_str(MASK_COORDINATES);
+        code.push_str(MASK_BOOLEAN_EARLY);
+    }
     code.push_str(SCORE_DOT);
     code.push_str(if o.bfloat { SCORE_BF16 } else { SCORE_FP32 });
     code.push_str(SCORE_DOT_END);
@@ -482,13 +694,20 @@ pub(crate) fn scores(
     }
     if let Some(mask) = o.mask {
         inputs.push((c"mask", mask.tensor));
-        code.push_str(MASK_START);
-        code.push_str(if o.exporter_bias {
-            ADD_NEGATIVE_INFINITY
-        } else {
-            "score = negative_infinity;\n"
-        });
-        code.push_str(MASK_END);
+        if !early_boolean {
+            code.push_str(MASK_COORDINATES);
+            code.push_str("if (mk >= args.mask.Channels()) {\n");
+            code.push_str(if o.exporter_bias {
+                ADD_NEGATIVE_INFINITY
+            } else {
+                "score = negative_infinity;\n"
+            });
+            code.push_str(if mask.boolean {
+                MASK_BOOLEAN_END
+            } else {
+                MASK_END
+            });
+        }
         code = specialize(
             code,
             &[
@@ -547,50 +766,303 @@ pub(crate) fn scores(
     )
     .replace("args.score_scale", &literal(o.scale))
     .replace("args.softcap", &literal(o.softcap));
-    builder.named_shader(&inputs, [b, h, q, k], &code)
+    if let Some((_, storage)) = flat_key {
+        code = code.replace(
+            "args.key.Read(kpos, key_head, d, 0)",
+            &flat_cache_read(
+                "key",
+                &format!("key_head * {k} + kpos"),
+                "d",
+                key_width,
+                storage,
+            ),
+        );
+    }
+    builder.emit_attention(&inputs, [b, h, q, k], None, &code)
 }
 
-pub(crate) fn softmax(
-    builder: &mut Builder<'_>,
-    scores: Value,
-    sink: Option<Value>,
+pub(crate) fn softmax<B: AttentionBuilder>(
+    builder: &mut B,
+    scores: B::Port,
+    sink: Option<B::Port>,
     exporter: bool,
-) -> Result<Value> {
+) -> Result<B::Port> {
+    softmax_with_bound(builder, scores, sink, exporter, false, None)
+}
+
+pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
+    builder: &mut B,
+    scores: B::Port,
+    sink: Option<B::Port>,
+    exporter: bool,
+    bound: bool,
+    mask_limit: Option<B::Port>,
+) -> Result<B::Port> {
+    let shape @ [_, heads, queries, _] = B::shape(&scores);
+    let has_sink = sink.is_some();
     let mut inputs = vec![(c"scores", scores)];
     if let Some(sink) = sink {
         inputs.push((c"sink", sink));
     }
+    // Only the paired values kernel can consume a partially written probability row.
+    // Preserve a full row on NaN so its propagation remains unchanged.
+    let mut max_code = if bound {
+        SOFTMAX_MAX.replace(
+            "          any = true;",
+            "          any = true;\n          last_score_block = slice + 1;",
+        )
+    } else {
+        SOFTMAX_MAX.to_owned()
+    };
+    if let Some(limit) = mask_limit {
+        inputs.push((c"limit", limit));
+        max_code = max_code.replace(
+            "slice < args.scores.Slices()",
+            "slice < args.limit.Read(0, 0, 0, 0).x",
+        );
+    }
+    let end_code = if bound {
+        SOFTMAX_END.replace("slice < args.scores.Slices()", "slice < last_score_block")
+    } else {
+        SOFTMAX_END.to_owned()
+    };
     let code = [
         SOFTMAX_START,
-        if sink.is_some() { SOFTMAX_SINK } else { "" },
-        SOFTMAX_MAX,
-        if exporter { SOFTMAX_EXPORTER } else { "" },
-        SOFTMAX_TOTAL,
-        if sink.is_some() {
-            SOFTMAX_SINK_TOTAL
+        if has_sink { SOFTMAX_SINK } else { "" },
+        if bound {
+            "  int last_score_block = 0;\n"
         } else {
             ""
         },
-        SOFTMAX_END,
+        &max_code,
+        if exporter { SOFTMAX_EXPORTER } else { "" },
+        if bound {
+            "  if (nonfinite) last_score_block = args.scores.Slices();\n"
+        } else {
+            ""
+        },
+        SOFTMAX_TOTAL,
+        if has_sink { SOFTMAX_SINK_TOTAL } else { "" },
+        &end_code,
     ]
     .concat()
     .replace(
         "ucl::Reinterpret<int, float>(args.exporter_nan_bits)",
         &literal(f32::NAN),
     );
-    let shape @ [_, heads, queries, _] = scores.shape();
-    builder.named_shader_grid(&inputs, shape, Some([queries, heads, 1]), &code)
+    let (shape, code) = if bound {
+        // Reserve a separate vector for the count of probability blocks that
+        // the paired value pass must visit. Holes within that range remain zero.
+        let mut padded = shape;
+        let blocks = shape[3].div_euclid(4) + i32::from(shape[3] % 4 != 0);
+        padded[3] = (blocks + 1) * 4;
+        let loop_start =
+            "  for (int slice = 0; slice < last_score_block; ++slice) {\n    float4 result";
+        let record_start = format!("  int used_blocks = 0;\n{loop_start}");
+        let code = code
+            .replace(loop_start, &record_start)
+            .replace(
+                "    args.output.Write(result, x, y, slice, 0);\n  }",
+                "    if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = slice + 1;\n    args.output.Write(result, x, y, slice, 0);\n  }\n  args.output.Write(ucl::Init<float4>(ucl::Convert<float>(used_blocks)), x, y, args.scores.Slices(), 0);",
+            );
+        (padded, code)
+    } else {
+        (shape, code)
+    };
+    builder.emit_attention(&inputs, shape, Some([queries, heads, 1]), &code)
 }
 
-pub(crate) fn values(
-    builder: &mut Builder<'_>,
-    probabilities: Value,
-    value: Value,
+/// Single-query attention with scores and probabilities in workgroup storage.
+pub(crate) fn score_softmax_value_decode(
+    builder: &mut crate::drift::builder::Builder,
+    query: crate::drift::builder::Value,
+    key: crate::drift::builder::Value,
+    mask: crate::drift::builder::Value,
+    scale: f32,
+    mask_limit: Option<crate::drift::builder::Value>,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
+    value: crate::drift::builder::Value,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [b, heads, q, depth] = query.shape();
+    let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
+    let root_scale = literal(scale.sqrt());
+    let negative_infinity = literal(f32::NEG_INFINITY);
+    let read_key = flat_key.map_or_else(
+        || "args.key.Read(token, value_head, d, 0)".to_owned(),
+        |(_, storage)| {
+            flat_cache_read(
+                "key",
+                &format!("value_head * {keys} + token"),
+                "d",
+                depth,
+                storage,
+            )
+        },
+    );
+    let head_group = heads / kh;
+    let group = ((width / 4 + 31) / 32) * 32;
+    let blocks = keys / 4;
+    let active = if mask_limit.is_some() {
+        "args.limit.Read(0, 0, 0, 0).x".to_owned()
+    } else {
+        blocks.to_string()
+    };
+    let max_pass = SOFTMAX_MAX.replace("args.scores.Slices()", "active_blocks");
+    let start = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 probabilities[{blocks}];
+  threadgroup int used_blocks;
+  int x = 0;
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetLocalId<0>();
+  int value_head = y / {head_group};
+  int active_blocks = {active};
+  for (int block = slice; block < active_blocks; block += {group}) {{
+    int4 visible = args.mask.Read(0, 0, block, 0);
+    float4 score = float4(0.0f);
+    if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
+      for (int d = 0; d < args.query.Slices(); ++d) {{
+        float4 q = args.query.Read(0, y, d, 0) * {root_scale};
+        #pragma unroll
+        for (int lane = 0; lane < 4; ++lane) {{
+          if (visible[lane] != 0) {{
+            int token = block * 4 + lane;
+            float4 k = {read_key} * {root_scale};
+            score[lane] += dot(q, k);
+          }}
+        }}
+      }}
+    }}
+    for (int lane = 0; lane < 4; ++lane) {{
+      if (visible[lane] == 0) score[lane] = {negative_infinity};
+    }}
+    probabilities[block] = score;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice == 0) {{
+    used_blocks = 0;
+    float maximum = 0.0f;
+    bool any = false;
+    bool nonfinite = false;
+    float nan_value = 0.0f;
+"#
+    );
+    // Keep each exponential in the shared row for the normalization pass.
+    let softmax_end = format!(
+        r#"
+    for (int block = 0; block < active_blocks; ++block) {{
+      float4 scores = probabilities[block];
+      float4 factors = float4(0.0f);
+      for (int lane = 0; lane < 4; ++lane) {{
+        factors[lane] = maximum_infinite ? (scores[lane] == maximum ? 1.0f : 0.0f)
+                                        : exp(scores[lane] - maximum);
+        total += factors[lane];
+      }}
+      probabilities[block] = factors;
+    }}
+  }}
+  int output_blocks = nonfinite ? {blocks} : active_blocks;
+  for (int block = 0; block < output_blocks; ++block) {{
+    float4 result = float4(0.0f);
+    if (nonfinite) {{
+      result = float4(nan_value);
+    }} else if (total > 0.0f) {{
+      float4 factors = probabilities[block];
+      for (int lane = 0; lane < 4; ++lane) result[lane] = factors[lane] / total;
+    }}
+    probabilities[block] = result;
+    if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = block + 1;
+  }}
+}}
+"#
+    );
+    let read_value = flat_value.map_or_else(
+        || "args.values.Read(token, value_head, slice, 0)".to_owned(),
+        |(_, storage)| {
+            flat_cache_read(
+                "values",
+                &format!("value_head * {keys} + token"),
+                "slice",
+                width,
+                storage,
+            )
+        },
+    );
+    let end = format!(
+        r#"
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice >= {width} / 4) return;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int block = 0; block < used_blocks; ++block) {{
+    float4 prob = probabilities[block];
+    for (int lane = 0; lane < 4; ++lane) {{
+      int token = block * 4 + lane;
+      if (prob[lane] != 0.0f) sum += prob[lane] * {read_value};
+    }}
+  }}
+  args.output.Write(sum, x, y, slice, 0);
+}}
+"#
+    );
+    let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end]
+        .concat()
+        .replace("args.scores.Channels()", &keys.to_string())
+        .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
+    let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
+    // One workgroup owns one head, and each active lane writes one output slice.
+    let mut inputs = vec![
+        (c"query", &query),
+        (c"key", &key),
+        (c"mask", &mask),
+        (c"values", &value),
+    ];
+    if let Some(limit) = &mask_limit {
+        inputs.push((c"limit", limit));
+    }
+    let outputs = unsafe {
+        builder.shader(
+            &source,
+            &inputs,
+            &[(c"output", output)],
+            Some([group as u32, heads as u32, 1]),
+            Some([group as u32, 1, 1]),
+        )?
+    };
+    Ok(outputs[0].clone())
+}
+
+pub(crate) fn values<B: AttentionBuilder>(
+    builder: &mut B,
+    probabilities: B::Port,
+    value: B::Port,
     bfloat: bool,
     pullback_root: Option<f32>,
-) -> Result<Value> {
-    let [b, heads, q, _] = probabilities.shape();
-    let [_, kh, _, width] = value.shape();
+) -> Result<B::Port> {
+    values_with_bound(
+        builder,
+        probabilities,
+        value,
+        bfloat,
+        pullback_root,
+        false,
+        None,
+    )
+}
+
+pub(crate) fn values_with_bound<B: AttentionBuilder>(
+    builder: &mut B,
+    probabilities: B::Port,
+    value: B::Port,
+    bfloat: bool,
+    pullback_root: Option<f32>,
+    bound: bool,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
+) -> Result<B::Port> {
+    let [b, heads, q, _] = B::shape(&probabilities);
+    let [_, kh, keys, width] = flat_value.map_or_else(|| B::shape(&value), |(shape, _)| shape);
     let mut parts = vec![VALUES_START];
     if pullback_root.is_some() {
         parts.push(VALUES_PULLBACK);
@@ -604,9 +1076,33 @@ pub(crate) fn values(
         .concat()
         .replace("args.head_group", &(heads / kh).to_string())
         .replace("args.pullback_root", &literal(pullback_root.unwrap_or(1.0)));
-    builder.named_shader(
-        [(c"probabilities", probabilities), (c"values", value)],
+    let code = if bound {
+        code.replace(
+            "  for (int block = 0; block < args.probabilities.Slices(); ++block) {",
+            "  int used_blocks = ucl::Convert<int>(args.probabilities.Read(qpos, head, args.probabilities.Slices() - 1, 0).x);\n  for (int block = 0; block < used_blocks; ++block) {",
+        )
+    } else {
+        code
+    };
+    let code = if let Some((_, storage)) = flat_value {
+        code.replace("args.values.Width()", &keys.to_string())
+            .replace(
+                "args.values.Read(token, value_head, slice, 0)",
+                &flat_cache_read(
+                    "values",
+                    &format!("value_head * {keys} + token"),
+                    "slice",
+                    width,
+                    storage,
+                ),
+            )
+    } else {
+        code
+    };
+    builder.emit_attention(
+        &[(c"probabilities", probabilities), (c"values", value)],
         [b, heads, q, width],
+        None,
         &code,
     )
 }
@@ -719,6 +1215,7 @@ pub(crate) fn compile(
             batches,
             heads,
             scalar: scalar != 0,
+            boolean: false,
         })
     } else {
         None
@@ -889,6 +1386,7 @@ pub(crate) fn compile_multi_head(
             batches,
             heads,
             scalar: false,
+            boolean: false,
         })
     } else {
         None
@@ -1056,6 +1554,7 @@ pub(crate) fn compile_packed(
                 batches: 1,
                 heads: mask_heads,
                 scalar: false,
+                boolean: false,
             })
         } else {
             None

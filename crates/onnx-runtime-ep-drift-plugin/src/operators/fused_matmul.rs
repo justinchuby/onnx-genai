@@ -391,9 +391,10 @@ impl Kernel for FusedMatMul {
         // SAFETY: the dense output is exclusively borrowed for the synchronous backend call.
         unsafe {
             with_word_output(y.data_ptr_mut::<u8>(), y.byte_size(), |destination| {
-                let status = graph
-                    .handle
-                    .run(&sources[..input_count], &[destination.cast()], &mut error);
+                let status =
+                    graph
+                        .handle
+                        .run(&sources[..input_count], &[destination.cast()], &mut error);
                 if status != 0 {
                     return Err(diagnostic("execute FusedMatMul", &error));
                 }

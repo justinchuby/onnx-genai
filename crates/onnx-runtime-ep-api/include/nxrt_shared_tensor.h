@@ -31,6 +31,11 @@ int32_t nxrt_get_shared_tensor_allocator(uint32_t version,
                                         NxrtSharedTensorApi *out, char *error,
                                         size_t error_capacity);
 
+/* Optional query on a live allocator context, serialized with allocation.
+ * Return 1 if allocate supports the ONNX dtype and 0 otherwise.
+ * Legacy allocators without this symbol only advertise FP32. */
+int32_t nxrt_shared_tensor_supports_dtype(void *context, int32_t dtype);
+
 #ifdef __cplusplus
 }
 #endif

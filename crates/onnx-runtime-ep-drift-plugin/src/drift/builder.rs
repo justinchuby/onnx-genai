@@ -15,6 +15,7 @@ impl Device {
             device: self.clone(),
             identity: Rc::new(()),
             inputs: Vec::new(),
+            reshapes: std::collections::HashMap::new(),
             poisoned: false,
         })
     }
@@ -61,6 +62,10 @@ impl Tensor {
             bytes,
             scalar,
         })
+    }
+
+    pub(crate) fn shape(self) -> [i32; 4] {
+        self.raw.bhwc
     }
 
     pub(super) fn element_bytes(self) -> usize {
@@ -116,7 +121,22 @@ pub(crate) enum Reduction {
 pub(crate) struct Value {
     builder: Rc<()>,
     id: ffi::NxrtDriftValue,
+    source_shape: [i32; 4],
     tensor: Tensor,
+}
+
+impl Value {
+    pub(crate) fn shape(&self) -> [i32; 4] {
+        self.tensor.shape()
+    }
+
+    /// Expose the actual stored axes of a pending logical reshape.
+    pub(crate) fn storage_view(&self) -> Result<Self> {
+        Ok(Self {
+            tensor: Tensor::new(self.source_shape, self.tensor.scalar)?,
+            ..self.clone()
+        })
+    }
 }
 
 pub(crate) struct Builder {
@@ -124,10 +144,16 @@ pub(crate) struct Builder {
     device: Device,
     identity: Rc<()>,
     inputs: Vec<Tensor>,
+    reshapes: std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4]), ffi::NxrtDriftValue>,
     poisoned: bool,
 }
 
 impl Builder {
+    pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
+        let info = self.device.info()?;
+        Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])
+    }
+
     fn check_open(&self) -> Result<()> {
         if self.poisoned {
             Err(invalid(
@@ -160,6 +186,7 @@ impl Builder {
         Value {
             builder: self.identity.clone(),
             id,
+            source_shape: tensor.shape(),
             tensor,
         }
     }
@@ -203,17 +230,39 @@ impl Builder {
 
     pub(crate) fn reshape(&mut self, input: &Value, shape: [i32; 4]) -> Result<Value> {
         self.check_value(input)?;
+        if input.shape() == shape {
+            return Ok(input.clone());
+        }
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
         if tensor.bytes != input.tensor.bytes {
             return Err(invalid("reshape must preserve the tensor element count"));
         }
+        // Reshape preserves logical element order. Keep the original value
+        // until an operation consumes this exact layout.
+        Ok(Value {
+            tensor,
+            ..input.clone()
+        })
+    }
+
+    fn materialize(&mut self, value: &Value) -> Result<ffi::NxrtDriftValue> {
+        self.check_value(value)?;
+        let shape = value.shape();
+        if shape == value.source_shape {
+            return Ok(value.id);
+        }
+        let key = (value.id, shape);
+        if let Some(&id) = self.reshapes.get(&key) {
+            return Ok(id);
+        }
         let reshape = entry(self.device.table().reshape, "reshape")?;
         let mut id = 0;
         self.mutate("reshape graph value", |handle, error| {
-            // SAFETY: the input belongs to this builder and the shape and result are live.
-            unsafe { reshape(handle, input.id, shape.as_ptr(), &mut id, error) }
+            // SAFETY: the value belongs to this builder and the descriptor is live.
+            unsafe { reshape(handle, value.id, shape.as_ptr(), &mut id, error) }
         })?;
-        Ok(self.value(id, tensor))
+        self.reshapes.insert(key, id);
+        Ok(id)
     }
 
     pub(crate) fn transpose(&mut self, input: &Value, axes: [u32; 4]) -> Result<Value> {
@@ -225,13 +274,65 @@ impl Builder {
                 "transpose axes {axes:?} must permute all four BHWC axes"
             )));
         }
-        let shape = axes.map(|axis| input.tensor.raw.bhwc[axis as usize]);
+        let previous = input.shape();
+        let shape = axes.map(|axis| previous[axis as usize]);
+        let non_unit = |axis: &u32| previous[*axis as usize] > 1;
+        if axes
+            .iter()
+            .filter(|axis| non_unit(axis))
+            .eq(sorted.iter().filter(|axis| non_unit(axis)))
+        {
+            // Moving only unit axes preserves element order. A logical view
+            // can flow into the next reshape without emitting a transpose.
+            return self.reshape(input, shape);
+        }
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
+        if axes == [0, 1, 3, 2]
+            && matches!(input.tensor.scalar, Scalar::F32)
+            && let [1, rows, width, channels] = previous
+            && width
+                .checked_mul(channels)
+                .is_some_and(|flat| input.source_shape == [1, 1, rows, flat])
+            && input.source_shape != previous
+        {
+            let source = input.storage_view()?;
+            let shader = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() ||
+      slice >= args.output.Slices()) return;
+  float4 result = args.output::zero_value;
+  for (int lane = 0; lane < 4; ++lane) {
+    int channel = slice * 4 + lane;
+    if (channel < args.output.Channels()) {
+      int index = channel * args.output.Width() + x;
+      result[lane] = args.input.Read(y, 0, index / 4)[index % 4];
+    }
+  }
+  args.output.Write(result, x, y, slice);
+}
+"#;
+            // SAFETY: the matched storage view contains every logical row
+            // contiguously, and each invocation owns one output slice.
+            let mut values = unsafe {
+                self.shader(
+                    shader,
+                    &[(c"input", &source)],
+                    &[(c"output", tensor)],
+                    None,
+                    None,
+                )
+            }?;
+            return Ok(values.remove(0));
+        }
+        let input_id = self.materialize(input)?;
         let transpose = entry(self.device.table().transpose, "transpose")?;
         let mut id = 0;
         self.mutate("transpose graph value", |handle, error| {
             // SAFETY: the input belongs to this builder and the permutation and result are live.
-            unsafe { transpose(handle, input.id, axes.as_ptr(), &mut id, error) }
+            unsafe { transpose(handle, input_id, axes.as_ptr(), &mut id, error) }
         })?;
         Ok(self.value(id, tensor))
     }
@@ -259,10 +360,11 @@ impl Builder {
                 "tile requires each output extent to be a multiple of the input",
             ));
         }
+        let input_id = self.materialize(input)?;
         let op = entry(self.device.table().tile, "tile")?;
         self.emit("tile graph value", tensor, |builder, id, error| {
             // SAFETY: validated inputs and the target descriptor remain live for the call.
-            unsafe { op(builder, input.id, shape.as_ptr(), id, error) }
+            unsafe { op(builder, input_id, shape.as_ptr(), id, error) }
         })
     }
 
@@ -271,9 +373,12 @@ impl Builder {
             .first()
             .filter(|_| axis < 4)
             .ok_or_else(|| invalid("concat requires at least one input and an axis in 0..4"))?;
+        if inputs.len() == 1 {
+            self.check_value(first)?;
+            return Ok(first.clone());
+        }
         let mut shape = first.tensor.raw.bhwc;
         shape[axis] = 0;
-        let mut ids = Vec::with_capacity(inputs.len());
         for input in inputs {
             self.check_value(input)?;
             let other = input.tensor.raw.bhwc;
@@ -287,9 +392,12 @@ impl Builder {
             shape[axis] = shape[axis]
                 .checked_add(other[axis])
                 .ok_or_else(|| invalid("concat axis extent exceeds i32"))?;
-            ids.push(input.id);
         }
         let tensor = Tensor::new(shape, first.tensor.scalar)?;
+        let ids = inputs
+            .iter()
+            .map(|input| self.materialize(input))
+            .collect::<Result<Vec<_>>>()?;
         let op = entry(self.device.table().concat, "concat")?;
         self.emit("concatenate graph values", tensor, |builder, id, error| {
             // SAFETY: the value IDs belong to this builder and the descriptor array is borrowed.
@@ -299,13 +407,14 @@ impl Builder {
 
     pub(crate) fn unary(&mut self, op: Unary, input: &Value) -> Result<Value> {
         self.check_value(input)?;
+        let input_id = self.materialize(input)?;
         let native = entry(self.device.table().unary, "unary")?;
         self.emit(
             "apply unary primitive",
             input.tensor,
             |builder, id, error| {
                 // SAFETY: the input and primitive have been validated and the result is writable.
-                unsafe { native(builder, op as u32, input.id, id, error) }
+                unsafe { native(builder, op as u32, input_id, id, error) }
             },
         )
     }
@@ -326,13 +435,72 @@ impl Builder {
                 "binary expects equal storage and a right operand that broadcasts to the left",
             ));
         }
+        if matches!(op, Binary::Mul)
+            && matches!(left.tensor.scalar, Scalar::F32)
+            && left.shape() == right.shape()
+            && let [1, 1, width, channels] = left.shape()
+            && (2..=8).contains(&width)
+            && channels % 4 == 0
+            && let Some(flat_channels) = width.checked_mul(channels)
+            && (left.source_shape == [1, 1, 1, flat_channels]
+                || right.source_shape == [1, 1, 1, flat_channels])
+            && [left, right]
+                .iter()
+                .all(|v| v.source_shape == [1, 1, 1, flat_channels] || v.source_shape == v.shape())
+            && self.device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0
+        {
+            let port = |v: &Value| -> Result<Value> {
+                Ok(Value {
+                    tensor: Tensor::new(v.source_shape, Scalar::F32)?,
+                    ..v.clone()
+                })
+            };
+            let left_port = port(left)?;
+            let right_port = port(right)?;
+            let coordinate = |v: &Value| {
+                if v.source_shape == v.shape() {
+                    "x, 0, slice"
+                } else {
+                    "index"
+                }
+            };
+            let lhs = coordinate(left);
+            let rhs = coordinate(right);
+            let shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int index = ucl::GetGlobalId<0>();
+  int slices = args.output.Slices();
+  if (index >= {width} * slices) return;
+  int x = index / slices;
+  int slice = index % slices;
+  float4 result = args.lhs.Read({lhs}) * args.rhs.Read({rhs});
+  args.output.Write(result, x, 0, slice);
+}}
+"#
+            );
+            // Flat and shaped buffers can have different physical strides.
+            // SAFETY: each coordinate resolves to the same in-bounds logical vector.
+            let mut results = unsafe {
+                self.shader(
+                    &shader,
+                    &[(c"lhs", &left_port), (c"rhs", &right_port)],
+                    &[(c"output", left.tensor)],
+                    Some([(flat_channels / 4) as u32, 1, 1]),
+                    Some([32, 1, 1]),
+                )
+            }?;
+            return Ok(results.remove(0));
+        }
+        let left_id = self.materialize(left)?;
+        let right_id = self.materialize(right)?;
         let native = entry(self.device.table().binary, "binary")?;
         self.emit(
             "apply binary primitive",
             left.tensor,
             |builder, id, error| {
                 // SAFETY: both values belong to this builder and have a valid broadcast.
-                unsafe { native(builder, op as u32, left.id, right.id, id, error) }
+                unsafe { native(builder, op as u32, left_id, right_id, id, error) }
             },
         )
     }
@@ -351,22 +519,70 @@ impl Builder {
             }
         }
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
+        if matches!(op, Reduction::Mean)
+            && axes == 1 << 2
+            && matches!(input.tensor.scalar, Scalar::F32)
+            && let [1, 1, width, channels] = input.shape()
+            && (2..=8).contains(&width)
+            && channels % 4 == 0
+            && let Some(flat_channels) = width.checked_mul(channels)
+            && input.source_shape == [1, 1, 1, flat_channels]
+            && self.device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0
+        {
+            let source = Tensor::new(input.source_shape, Scalar::F32)?;
+            let flat = Value {
+                tensor: source,
+                ..input.clone()
+            };
+            // Emit explicit vector reads in width order. The Metal UCL
+            // path can miscompile the corresponding dynamic read loop.
+            let reads = (0..width)
+                .map(|row| format!("result += args.input.Read({} + slice);", row * channels / 4))
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            let shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  int slices = args.output.Slices();
+  if (slice >= slices) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  {reads}
+  result *= 1.0f / {width}.0f;
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+            );
+            // SAFETY: each output slice reads one in-bounds vector per source row.
+            let mut outputs = unsafe {
+                self.shader(
+                    &shader,
+                    &[(c"input", &flat)],
+                    &[(c"output", tensor)],
+                    Some([(channels / 4) as u32, 1, 1]),
+                    Some([32, 1, 1]),
+                )
+            }?;
+            return Ok(outputs.remove(0));
+        }
+        let input_id = self.materialize(input)?;
         let native = entry(self.device.table().reduce, "reduce")?;
         self.emit("apply reduction primitive", tensor, |builder, id, error| {
             // SAFETY: the input is live, the mask selects valid axes and the result is writable.
-            unsafe { native(builder, op as u32, input.id, axes, id, error) }
+            unsafe { native(builder, op as u32, input_id, axes, id, error) }
         })
     }
 
     pub(crate) fn softmax(&mut self, input: &Value) -> Result<Value> {
         self.check_value(input)?;
+        let input_id = self.materialize(input)?;
         let native = entry(self.device.table().softmax, "softmax")?;
         self.emit(
             "apply channel softmax",
             input.tensor,
             |builder, id, error| {
                 // SAFETY: the input belongs to this builder and the result is writable.
-                unsafe { native(builder, input.id, id, error) }
+                unsafe { native(builder, input_id, id, error) }
             },
         )
     }
@@ -379,6 +595,9 @@ impl Builder {
         step: [i32; 4],
     ) -> Result<Value> {
         self.check_value(input)?;
+        if start == [0; 4] && end == input.shape() && step == [1; 4] {
+            return Ok(input.clone());
+        }
         let mut shape = input.tensor.raw.bhwc;
         for (axis, dim) in shape.iter_mut().enumerate() {
             let (start, end, step) = (start[axis], end[axis], step[axis]);
@@ -409,13 +628,14 @@ impl Builder {
         };
         let [start, end, step, shape] = ranges;
         let tensor = Tensor::new(shape, input.tensor.scalar)?;
+        let input_id = self.materialize(input)?;
         let native = entry(self.device.table().slice, "slice")?;
         let sliced = self.emit("slice graph value", tensor, |builder, id, error| {
             // SAFETY: all ranges are normalized and the descriptor arrays remain live.
             unsafe {
                 native(
                     builder,
-                    input.id,
+                    input_id,
                     start.as_ptr(),
                     end.as_ptr(),
                     step.as_ptr(),
@@ -473,13 +693,14 @@ impl Builder {
                 .next()
                 .ok_or_else(|| invalid("pad shader returned no output"));
         }
+        let input_id = self.materialize(input)?;
         let native = entry(self.device.table().pad, "pad")?;
         self.emit("pad graph value", tensor, |builder, id, error| {
             // SAFETY: padding and resulting extents are checked; arrays remain live.
             unsafe {
                 native(
                     builder,
-                    input.id,
+                    input_id,
                     before.as_ptr(),
                     after.as_ptr(),
                     0,
@@ -506,13 +727,15 @@ impl Builder {
             ));
         }
         let tensor = Tensor::new([1, batch, rows, cols], left.tensor.scalar)?;
+        let left_id = self.materialize(left)?;
+        let right_id = self.materialize(right)?;
         let native = entry(self.device.table().matmul, "matmul")?;
         self.emit(
             "apply batched matrix product",
             tensor,
             |builder, id, error| {
                 // SAFETY: both values belong to the builder and satisfy the matrix geometry.
-                unsafe { native(builder, left.id, right.id, id, error) }
+                unsafe { native(builder, left_id, right_id, id, error) }
             },
         )
     }
@@ -552,10 +775,9 @@ impl Builder {
         let inputs = inputs
             .iter()
             .map(|&(name, value)| {
-                self.check_value(value)?;
                 Ok(ffi::NxrtDriftShaderInputV1 {
                     name: name.as_ptr(),
-                    value: value.id,
+                    value: self.materialize(value)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -589,15 +811,15 @@ impl Builder {
             .collect())
     }
 
-    pub(crate) fn compile(self, outputs: &[Value]) -> Result<Executable> {
+    pub(crate) fn compile(mut self, outputs: &[Value]) -> Result<Executable> {
         self.check_open()?;
         if outputs.is_empty() {
             return Err(invalid("compilation needs at least one graph output"));
         }
-        for value in outputs {
-            self.check_value(value)?;
-        }
-        let ids: Vec<_> = outputs.iter().map(|value| value.id).collect();
+        let ids = outputs
+            .iter()
+            .map(|value| self.materialize(value))
+            .collect::<Result<Vec<_>>>()?;
         let compile = entry(self.device.table().compile, "compile")?;
         let release = entry(self.device.table().release_executable, "release_executable")?;
         let handle = Owned::new("compile GPU graph", release, |out, error| {

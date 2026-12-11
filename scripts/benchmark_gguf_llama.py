@@ -61,8 +61,8 @@ def validate(args):
         raise ValueError("--context must fit the prompt and all decode steps")
     if not (math.isfinite(args.atol) and args.atol > 0 and math.isfinite(args.rtol) and args.rtol >= 0):
         raise ValueError("require finite --atol > 0 and --rtol >= 0")
-    if any(flag in {"--benchmark", "--plan-only"} for flag in args.native_arg):
-        raise ValueError("benchmark mode is set by the driver, rather than --native-arg")
+    if any(flag in {"--benchmark", "--plan-only", "--kv-storage"} for flag in args.native_arg):
+        raise ValueError("benchmark mode and cache precision are set by the driver, rather than --native-arg")
     if args.gpu_layers and not {"--plugin", "--hybrid-experts"}.intersection(args.native_arg):
         raise ValueError("GPU comparisons require explicit Native placement via --plugin or --hybrid-experts")
 
@@ -83,10 +83,11 @@ def probe_commands(args, model, native, llama, pair_dir):
     mode = ["--benchmark", *map(str, (args.warmups, args.runs, args.decode_steps))]
     tokens = list(map(str, args.tokens))
     gpu = ["--gpu-layers", str(args.gpu_layers)] if args.gpu_layers else []
+    storage = ["--kv-storage", args.kv_storage] if args.kv_storage else []
     return {
-        "native": [str(native), *mode, *args.native_arg, str(model), str(pair_dir / "native"),
+        "native": [str(native), *mode, *storage, *args.native_arg, str(model), str(pair_dir / "native"),
                    str(args.host_bytes), str(args.context), *tokens],
-        "llama": [str(llama), *mode, *gpu, str(model), str(pair_dir / "llama"),
+        "llama": [str(llama), *mode, *storage, *gpu, str(model), str(pair_dir / "llama"),
                   str(args.context), str(args.threads), *tokens],
     }
 
@@ -219,6 +220,7 @@ def run(args):
         "platform": platform.platform(), "machine": platform.machine(), "cwd": os.getcwd(),
         "warmups": args.warmups, "runs": args.runs, "decode_steps": args.decode_steps,
         "host_bytes": args.host_bytes, "context": args.context, "threads": args.threads,
+        "kv_storage": args.kv_storage,
         "llama_gpu_layers_requested": args.gpu_layers, "thread_env": threads, "native_env": native_env,
         "prompt_ids": args.tokens, "teacher_forced_id": args.tokens[-1],
         "atol": args.atol, "rtol": args.rtol, "pairs": pairs,
@@ -234,6 +236,8 @@ def run(args):
             log = pair_dir / f"{kind}.stdout"
             execute(pair["commands"][kind], log, {**env, **native_env} if kind == "native" else env)
             header, steps[kind], digest = read_probe(log, kind, args)
+            if kind == "llama" and args.kv_storage and header.get("kv_storage") != args.kv_storage:
+                raise ValueError(f"{log}: llama.cpp KV storage disagrees with the benchmark request")
             samples = rates(steps[kind], args)
             for metric, values in samples.items():
                 all_rates[kind].setdefault(metric, []).extend(values)
@@ -255,6 +259,7 @@ def run(args):
                     or declaration.get("planned_teacher_forced_id") != args.tokens[-1]
                     or declaration.get("context_ceiling") != args.context
                     or declaration.get("benchmark") != [args.warmups, args.runs, args.decode_steps]
+                    or (args.kv_storage and declaration.get("gguf_kv_storage") != args.kv_storage)
                 ):
                     raise ValueError(f"{plan}: compiled Native plan disagrees with the benchmark request")
                 if args.gpu_layers and "--plugin" in args.native_arg and not declaration.get("plugin_partitions"):
@@ -299,6 +304,8 @@ def parser():
     cli.add_argument("--context", type=int, default=64)
     cli.add_argument("--threads", type=int, default=1)
     cli.add_argument("--gpu-layers", type=int, required=True, help="llama.cpp GPU layers; use 0 for CPU")
+    cli.add_argument("--kv-storage", choices=("float32", "float16"),
+                     help="require this GGUF K/V storage in both probes")
     cli.add_argument("--atol", type=float, required=True)
     cli.add_argument("--rtol", type=float, required=True)
     cli.add_argument("--pairs", type=int, default=2)

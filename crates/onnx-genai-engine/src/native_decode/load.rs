@@ -350,6 +350,7 @@ impl NativeDecodeSession {
                 .context("initialize native CUDA execution provider")?;
             builder = builder.execution_provider(Arc::new(ep));
         }
+        let mut shared_state_allocator = None;
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
@@ -367,6 +368,11 @@ impl NativeDecodeSession {
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
+            // The Metal allocator exposes MTLStorageModeShared addresses.
+            let host_shared_state = provider_name == "metal"
+                && registration_name
+                    .as_deref()
+                    .is_none_or(|name| name == "ml_drift:metal");
             let ep = crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,
@@ -376,6 +382,9 @@ impl NativeDecodeSession {
                 session_options.clone(),
             )
             .context("initialize native plugin execution provider")?;
+            if host_shared_state {
+                shared_state_allocator = ep.shared_tensor_allocator()?;
+            }
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
@@ -429,6 +438,7 @@ impl NativeDecodeSession {
         )?;
         native.program_context = Some(program_context);
         native.parameter_inputs = parameter_inputs;
+        native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
         Ok(native)
     }
@@ -1045,6 +1055,22 @@ impl NativeDecodeSession {
             );
         }
 
+        let logits_indices = io.and_then(|io| io.logits_indices_input.as_deref());
+        if let Some(name) = logits_indices {
+            let info = session.inputs().iter().find(|input| input.name == name)
+                .with_context(|| format!("declared Native logits-indices input '{name}' is missing; correct the decoder ABI"))?;
+            anyhow::ensure!(
+                info.dtype == DataType::Int64
+                    && info.shape.len() == 1
+                    && !kv_inputs.iter().any(|input| input == name),
+                "Native logits-indices input '{name}' must be a rank-one INT64 non-state tensor"
+            );
+            anyhow::ensure!(
+                session.device_id().is_host_accessible(),
+                "Native logits-indices input '{name}' requires the host-bound execution path"
+            );
+        }
+
         let mut declared_sources = HashMap::new();
         for (name, source) in [
             (token_input.as_deref(), NativeStepInputSource::TokenIds),
@@ -1057,6 +1083,7 @@ impl NativeDecodeSession {
                 NativeStepInputSource::AttentionMask,
             ),
             (position_ids.as_deref(), NativeStepInputSource::PositionIds),
+            (logits_indices, NativeStepInputSource::LogitsIndices),
         ] {
             let Some(name) = name else {
                 continue;
@@ -1321,6 +1348,8 @@ impl NativeDecodeSession {
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
             semantic_payload_scope: state_scope,
+            shared_state_allocator: None,
+            shared_state_pool: None,
             snapshot_funding: None,
             session,
             step_inputs,

@@ -498,7 +498,33 @@ pub(super) struct HostKernelContext<'a> {
     inputs: Vec<Option<HostOrtValue>>,
     outputs: Vec<HostOrtValue>,
     requested_outputs: Option<Vec<bool>>,
+    acquired_bound_outputs: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
+}
+
+fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
+    if !output.device.is_host_accessible() {
+        return Err(EpError::KernelFailed(format!(
+            "plugin fused-subgraph output is on non-host-accessible device {:?}; fix by selecting a host-accessible plugin device or adding copy-out support",
+            output.device
+        )));
+    }
+    if !onnx_runtime_ir::is_contiguous(output.shape, output.strides) {
+        return Err(EpError::KernelFailed(
+            "plugin fused-subgraph output is strided; fix by allocating contiguous plugin outputs"
+                .into(),
+        ));
+    }
+    Ok(HostOrtValue {
+        tensor: HostTensorTypeAndShapeInfo::concrete(output.dtype, output.shape)
+            .map_err(EpError::KernelFailed)?,
+        storage: HostOrtValueStorage::Borrowed {
+            ptr: (output.data.0 as *mut u8)
+                .wrapping_add(output.byte_offset)
+                .cast(),
+            len: output.byte_size(),
+        },
+    })
 }
 
 impl<'a> HostKernelContext<'a> {
@@ -555,33 +581,14 @@ impl<'a> HostKernelContext<'a> {
         let inputs = inputs.iter().map(caller).collect::<Result<Vec<_>>>()?;
         let outputs = outputs
             .iter_mut()
-            .map(|output| {
-                if !output.device.is_host_accessible() {
-                    return Err(EpError::KernelFailed(format!(
-                        "plugin fused-subgraph output is on non-host-accessible device {:?}; fix by selecting a host-accessible plugin device or adding copy-out support",
-                        output.device
-                    )));
-                }
-                if !onnx_runtime_ir::is_contiguous(output.shape, output.strides) {
-                    return Err(EpError::KernelFailed(
-                        "plugin fused-subgraph output is strided; fix by allocating contiguous plugin outputs".into(),
-                    ));
-                }
-                Ok(HostOrtValue {
-                    tensor: HostTensorTypeAndShapeInfo::concrete(output.dtype, output.shape).map_err(EpError::KernelFailed)?,
-                    storage: HostOrtValueStorage::Borrowed {
-                        ptr: (output.data.0 as *mut u8)
-                            .wrapping_add(output.byte_offset).cast(),
-                        len: output.byte_size(),
-                    },
-                })
-            })
+            .map(borrowed_output)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             input_views,
             inputs,
             outputs,
             requested_outputs: None,
+            acquired_bound_outputs: None,
             scratch: None,
             resources: None,
             native_code: None,
@@ -624,16 +631,49 @@ impl<'a> HostKernelContext<'a> {
         Ok(context)
     }
 
+    pub(super) fn bind_dynamic_outputs(
+        &mut self,
+        bound: &mut [Option<TensorMut<'_>>],
+    ) -> Result<()> {
+        if bound.len() != self.outputs.len() {
+            return Err(EpError::KernelFailed(
+                "plugin bound output count mismatch".into(),
+            ));
+        }
+        for (slot, output) in bound.iter_mut().enumerate() {
+            if let Some(output) = output {
+                let requested = self
+                    .requested_outputs
+                    .as_ref()
+                    .is_some_and(|mask| mask[slot]);
+                if !requested || self.outputs[slot].tensor.dtype != dtype_to_ort(output.dtype) {
+                    return Err(EpError::KernelFailed(format!(
+                        "invalid plugin bound output slot {slot}"
+                    )));
+                }
+                self.outputs[slot] = borrowed_output(output)?;
+            }
+        }
+        self.acquired_bound_outputs = Some(vec![false; bound.len()]);
+        Ok(())
+    }
+
     pub(super) fn into_dynamic_outputs(self) -> Result<Vec<Option<crate::KernelSizedOutput>>> {
         let requested = self.requested_outputs.ok_or_else(|| {
             EpError::KernelFailed("plugin context was not allocated for dynamic outputs".into())
         })?;
+        let acquired = self.acquired_bound_outputs;
         self.outputs.into_iter().zip(requested).enumerate().map(|(index, (value, requested))| {
             if !requested { return Ok(None); }
             let dims = value.tensor.dims.ok_or_else(|| EpError::KernelFailed(format!("plugin did not allocate requested dynamic output {index}; call KernelContext_GetOutput during Compute")))?;
             let shape = dims.into_iter().map(|dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
             let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| EpError::KernelFailed(format!("plugin output {index} has unknown dtype {}", value.tensor.dtype)))?;
-            let HostOrtValueStorage::Owned(bytes) = value.storage else { return Err(EpError::KernelFailed(format!("plugin dynamic output {index} does not own its payload"))); };
+            let HostOrtValueStorage::Owned(bytes) = value.storage else {
+                if acquired.as_ref().is_some_and(|mask| mask[index]) {
+                    return Ok(None);
+                }
+                return Err(EpError::KernelFailed(format!("plugin did not acquire requested bound output {index}")));
+            };
             Ok(Some(crate::KernelSizedOutput { shape, dtype, bytes: bytes.into() }))
         }).collect()
     }
@@ -3092,6 +3132,9 @@ unsafe extern "C" fn host_kernel_context_get_output(
             "KernelContext_GetOutput: requested shape differs from the existing output allocation; resolve output geometry before writing",
         );
     }
+    if let Some(acquired) = &mut context.acquired_bound_outputs {
+        acquired[index] = true;
+    }
     unsafe {
         *out = (value as *mut HostOrtValue).cast::<ort::OrtValue>();
     }
@@ -4537,6 +4580,65 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("did not allocate")
+        );
+    }
+
+    #[test]
+    fn dynamic_plugin_outputs_honor_bound_storage_and_validate_both_kinds() {
+        let mut buffer = [0.0_f32; 2];
+        let address = buffer.as_mut_ptr().cast();
+        let mut bound = [
+            Some(TensorMut::new(
+                crate::DevicePtrMut(address),
+                DataType::Float32,
+                &[2],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            )),
+            None,
+        ];
+        let mut context =
+            HostKernelContext::dynamic(&[], &[DataType::Float32, DataType::Float32], &[true, true])
+                .unwrap();
+        context.bind_dynamic_outputs(&mut bound).unwrap();
+        let context_ptr = (&raw mut context).cast::<ort::OrtKernelContext>();
+        let mut value = ptr::null_mut();
+        // SAFETY: each call receives a live context and the stated number of dimensions.
+        let wrong = unsafe {
+            host_kernel_context_get_output(context_ptr, 0, [3_i64].as_ptr(), 1, &mut value)
+        };
+        assert!(!wrong.is_null());
+        release_status(wrong);
+        assert!(
+            unsafe {
+                host_kernel_context_get_output(context_ptr, 0, [2_i64].as_ptr(), 1, &mut value)
+            }
+            .is_null()
+        );
+        assert!(matches!(
+            context.outputs[0].storage,
+            HostOrtValueStorage::Borrowed { ptr, len: 8 } if ptr == address
+        ));
+        assert!(
+            unsafe {
+                host_kernel_context_get_output(context_ptr, 1, [1_i64].as_ptr(), 1, &mut value)
+            }
+            .is_null()
+        );
+        let outputs = context.into_dynamic_outputs().unwrap();
+        assert!(outputs[0].is_none());
+        assert_eq!(outputs[1].as_ref().unwrap().bytes.len(), 4);
+
+        let mut missing =
+            HostKernelContext::dynamic(&[], &[DataType::Float32, DataType::Float32], &[true, true])
+                .unwrap();
+        missing.bind_dynamic_outputs(&mut bound).unwrap();
+        assert!(
+            missing
+                .into_dynamic_outputs()
+                .unwrap_err()
+                .to_string()
+                .contains("did not acquire")
         );
     }
 

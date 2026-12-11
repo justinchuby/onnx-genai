@@ -61,6 +61,8 @@ pub struct ConvSpatialAxis {
 pub enum ShapeInference {
     /// A graph compiler's fixed, declared output geometry.
     StaticOutputs(Vec<Vec<usize>>),
+    /// Resolve partition output shapes from kernel input metadata.
+    PartitionMetadata,
     /// The kernel computes data-dependent extents and owned host bytes in one
     /// pass; Compute validates them before allocating final ORT outputs.
     KernelSizedOutputs,
@@ -444,6 +446,10 @@ impl ShapeInference {
                     ),
                 },
             };
+        }
+
+        if domain == "nxrt.ml_drift" && op == "SigmoidMul" && opset == 1 {
+            return Self::ElementwiseBroadcast;
         }
 
         if let Some(shape_operands) = native_shape_operands(node) {
@@ -1298,6 +1304,7 @@ impl IntermediateStorage {
 /// are released or recycled only after their last consumer finishes.
 pub(crate) struct IntermediateBuf {
     pub(crate) storage: IntermediateStorage,
+    byte_offset: usize,
     /// Inline rather than `Vec` because every buffer-sink output built one of
     /// each per node, and a rank that fits inline needs no allocator at all.
     /// The struct is wider as a result and is moved twice on the routed path
@@ -1316,12 +1323,13 @@ impl IntermediateBuf {
             IntermediateStorage::Returned(bytes) => bytes.as_ptr(),
             IntermediateStorage::Scratch(pointer) => pointer.cast_const(),
         }
+        .wrapping_add(self.byte_offset)
     }
 
     fn ptr_mut(&mut self) -> Result<*mut u8, String> {
         match &mut self.storage {
-            IntermediateStorage::Host(bytes) => Ok(bytes.as_mut_ptr()),
-            IntermediateStorage::Scratch(pointer) => Ok(*pointer),
+            IntermediateStorage::Host(bytes) => Ok(bytes.as_mut_ptr().wrapping_add(self.byte_offset)),
+            IntermediateStorage::Scratch(pointer) => Ok(pointer.wrapping_add(self.byte_offset)),
             IntermediateStorage::Returned(_) => Err("routed kernel output owns immutable host storage; allocate a distinct writable output instead of overwriting a prior node's payload".into()),
         }
     }
@@ -1687,6 +1695,8 @@ pub struct ExportedComputeInfo {
     /// Optional routing table for multi-node fused subgraphs.
     routing: Option<SubgraphRouting>,
     routed_output_slots: std::collections::HashMap<usize, usize>,
+    // Buffer slots retired after each routed node, indexed by prefix offsets.
+    routed_retirements: (Vec<usize>, Vec<usize>),
     pub(crate) weights: crate::weights::BoundWeights,
     /// One [`WorkspacePlanCache`] per entry in `entries`, same index. Built in
     /// [`ExportedComputeInfo::new`] so it is always exactly as long as
@@ -1805,6 +1815,7 @@ impl ExportedComputeInfo {
             workspace_context,
             routing: None,
             routed_output_slots: std::collections::HashMap::new(),
+            routed_retirements: (Vec::new(), Vec::new()),
             weights: crate::weights::BoundWeights::default(),
             workspace_plans,
             device_staging: None,
@@ -1853,6 +1864,8 @@ impl ExportedComputeInfo {
                 self.routed_output_slots.entry(*index).or_insert(slot);
             }
         }
+        self.routed_retirements =
+            retirements_per_node(&routing.input_sources, routing.num_intermediate_buffers);
         self.routing = Some(routing);
     }
 
@@ -3132,8 +3145,7 @@ unsafe extern "C" fn compute_execute(
                 // last reader has run is dead and its storage can be handed
                 // straight back to the next allocation, so a chain of N nodes
                 // cycles a couple of buffers instead of touching N fresh ones.
-                let (retire_starts, retire_items) =
-                    retirements_per_node(&routing.input_sources, routing.num_intermediate_buffers);
+                let (retire_starts, retire_items) = &exported.routed_retirements;
 
                 // Per-node scratch, hoisted so each node reuses the previous
                 // node's capacity instead of allocating its own. These were the
@@ -3160,6 +3172,8 @@ unsafe extern "C" fn compute_execute(
                 let mut slot_kinds: Vec<RoutedSlotKind> = Vec::new();
                 let mut new_bufs: Vec<(usize, IntermediateBuf)> = Vec::new();
                 let mut node_ort_operands: Vec<usize> = Vec::new();
+
+                let mapped_sources = std::cell::OnceCell::new();
 
                 for (node_idx, entry) in exported.entries.iter().enumerate() {
                     let node_probe = crate::dispatch_probe::Phase::TensorBind.enter();
@@ -3218,6 +3232,32 @@ unsafe extern "C" fn compute_execute(
                                 // sentinel TensorView so the kernel can detect it
                                 // via `view.is_absent()`.
                                 kernel_inputs.push(TensorView::absent(DataType::Undefined));
+                            }
+                        }
+                    }
+
+                    let mapped_slots = entry.kernel.mapped_input_slots();
+                    if !mapped_slots.is_empty()
+                        && let Some(mapped) = mapped_sources.get_or_init(|| {
+                            // SAFETY: the API and context are live for this Compute.
+                            unsafe {
+                                onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
+                                    api_ref,
+                                    kernel_context,
+                                )
+                            }
+                        })
+                    {
+                        for &position in mapped_slots {
+                            if let Some(NodeInputSource::Ort(slot)) = sources.get(position) {
+                                match mapped.attach(*slot, kernel_inputs[position]) {
+                                    Ok(input) => kernel_inputs[position] = input,
+                                    Err(error) => {
+                                        return fail_status(&format!(
+                                            "Compute: node {node_idx}: {error}"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3426,6 +3466,7 @@ unsafe extern "C" fn compute_execute(
                                         new_bufs.push((
                                             *buffer_index,
                                             IntermediateBuf {
+                                                byte_offset: 0,
                                                 storage: IntermediateStorage::Scratch(scratch),
                                                 shape: crate::dim_vec::DimVec::from_slice(
                                                     &output.shape,
@@ -3633,6 +3674,7 @@ unsafe extern "C" fn compute_execute(
                                     new_bufs.push((
                                         *buf_idx,
                                         IntermediateBuf {
+                                            byte_offset: 0,
                                             storage: IntermediateStorage::returned(output.bytes),
                                             shape: crate::dim_vec::DimVec::from_slice(
                                                 &output.shape,
@@ -3686,13 +3728,68 @@ unsafe extern "C" fn compute_execute(
 
                     // Infer output shapes.
                     let shape_probe = crate::dispatch_probe::Phase::DispatchLookup.enter();
-                    if let Err(e) =
-                        infer_shapes_into(&entry.shape_inference, &kernel_inputs, shapes)
-                    {
+                    if let Err(e) = infer_entry_shapes(entry, &kernel_inputs, shapes) {
                         return fail_status(&format!("Compute: shape inference failed: {e}"));
                     }
                     let output_shapes = &*shapes;
                     shape_probe.end();
+
+                    // A metadata-only view can take ownership of a contiguous
+                    // intermediate when the input has no remaining readers.
+                    if let ([NodeOutputSink::Buffer(destination)], [output_shape], [dtype]) = (
+                        sinks.as_slice(),
+                        output_shapes.as_slice(),
+                        entry.output_dtypes.as_slice(),
+                    ) && let Some((port, offset)) =
+                        entry.kernel.forwarded_input(&kernel_inputs, output_shape)
+                        && let (Some(NodeInputSource::Buffer(source)), Some(input)) =
+                            (sources.get(port), kernel_inputs.get(port))
+                        && source != destination
+                        && retire_items[retire_starts[node_idx]..retire_starts[node_idx + 1]]
+                            .contains(source)
+                        && input.dtype == *dtype
+                        && input.is_contiguous()
+                        && offset.is_multiple_of(dtype.byte_size().max(1))
+                        && input.checked_byte_size().is_some_and(|bytes| {
+                            onnx_runtime_ir::checked_expected_bytes(*dtype, output_shape)
+                                .and_then(|extent| offset.checked_add(extent))
+                                .is_some_and(|end| end <= bytes)
+                        })
+                    {
+                        let strides = match contiguous_strides(output_shape) {
+                            Ok(strides) => strides,
+                            Err(error) => {
+                                return fail_status(&format!(
+                                    "Compute: cannot forward view at node {node_idx}: {error}"
+                                ));
+                            }
+                        };
+                        drop(kernel_inputs);
+                        let Some(mut buffer) = intermediates[*source].take() else {
+                            return fail_status(&format!(
+                                "Compute: view at node {node_idx} has no source buffer {source}"
+                            ));
+                        };
+                        let Some(origin) = buffer.byte_offset.checked_add(offset) else {
+                            return fail_status(&format!(
+                                "Compute: view offset at node {node_idx} overflows"
+                            ));
+                        };
+                        buffer.byte_offset = origin;
+                        buffer.shape = output_shape.clone();
+                        buffer.strides = strides;
+                        if let Some(stale) = intermediates[*destination].replace(buffer) {
+                            host_pool.recycle_storage(stale.storage);
+                        }
+                        for &retired in
+                            &retire_items[retire_starts[node_idx]..retire_starts[node_idx + 1]]
+                        {
+                            if let Some(dead) = intermediates[retired].take() {
+                                host_pool.recycle_storage(dead.storage);
+                            }
+                        }
+                        continue;
+                    }
 
                     // Execute — dispatch based on sinks.
                     // For outputs going to ORT we allocate via ORT API;
@@ -3879,6 +3976,7 @@ unsafe extern "C" fn compute_execute(
                         new_bufs.push((
                             buf_idx,
                             IntermediateBuf {
+                                byte_offset: 0,
                                 storage,
                                 // `shape` is borrowed from the reusable buffer,
                                 // which the next node overwrites, so the buf
@@ -4350,7 +4448,7 @@ unsafe extern "C" fn compute_execute(
                     return ok_status();
                 }
                 let lookup_probe = crate::dispatch_probe::Phase::DispatchLookup.enter();
-                if let Err(e) = infer_shapes_into(&entry.shape_inference, kernel_inputs, shapes) {
+                if let Err(e) = infer_entry_shapes(entry, kernel_inputs, shapes) {
                     return fail_status(&format!("Compute: shape inference failed: {e}"));
                 }
                 let output_shapes = &*shapes;
@@ -5457,6 +5555,38 @@ pub fn shared_native_rule_names_for_test() -> Vec<&'static str> {
 /// copy, small enough to audit by eye — with
 /// `infer_shapes_into_matches_infer_shapes` standing behind them as a
 /// differential oracle so the two paths cannot drift apart silently.
+fn infer_entry_shapes(
+    entry: &CompiledKernelEntry,
+    inputs: &[TensorView<'_>],
+    out: &mut Vec<crate::dim_vec::DimVec<usize>>,
+) -> Result<(), String> {
+    use crate::dim_vec::DimVec;
+    if !matches!(entry.shape_inference, ShapeInference::PartitionMetadata) {
+        return infer_shapes_into(&entry.shape_inference, inputs, out);
+    }
+    let metadata: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            onnx_runtime_ep_api::TensorMetadata::new(input.dtype, input.shape, !input.is_absent())
+        })
+        .collect();
+    let shapes = entry
+        .kernel
+        .resolve_output_shapes(&metadata)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "claimed partition kernel did not resolve output shapes".to_owned())?;
+    if shapes.len() != entry.num_outputs {
+        return Err(format!(
+            "claimed partition resolved {} outputs, expected {}",
+            shapes.len(),
+            entry.num_outputs
+        ));
+    }
+    out.clear();
+    out.extend(shapes.iter().map(|shape| DimVec::from_slice(shape)));
+    Ok(())
+}
+
 fn infer_shapes_into(
     strategy: &ShapeInference,
     inputs: &[TensorView<'_>],
@@ -5517,6 +5647,9 @@ fn infer_shapes(
 ) -> Result<Vec<Vec<usize>>, String> {
     match strategy {
         ShapeInference::StaticOutputs(shapes) => Ok(shapes.clone()),
+        ShapeInference::PartitionMetadata => {
+            Err("partition output metadata requires its kernel".into())
+        }
         ShapeInference::KernelSizedOutputs => Err(
             "kernel-sized outputs must execute before allocation; infer_shapes is not applicable"
                 .into(),
@@ -9553,6 +9686,7 @@ fn after() {}
         let strides = onnx_runtime_ir::compute_contiguous_strides(&shape)
             .expect("fixture shape has representable contiguous strides");
         let buf = IntermediateBuf {
+            byte_offset: 0,
             storage: IntermediateStorage::Host(data),
             shape: crate::dim_vec::DimVec::from_slice(&shape),
             strides: crate::dim_vec::DimVec::from_slice(&strides),
@@ -9591,6 +9725,7 @@ fn after() {}
         });
         let clone = payload.clone();
         let mut buffer = IntermediateBuf {
+            byte_offset: 0,
             storage: IntermediateStorage::returned(payload),
             shape: crate::dim_vec::DimVec::from_slice(&[1]),
             strides: crate::dim_vec::DimVec::from_slice(&[1]),
@@ -9616,6 +9751,7 @@ fn after() {}
     #[test]
     fn device_intermediate_view_preserves_residency() {
         let buf = IntermediateBuf {
+            byte_offset: 0,
             storage: IntermediateStorage::Scratch(std::ptr::dangling_mut()),
             shape: crate::dim_vec::DimVec::new(),
             strides: crate::dim_vec::DimVec::new(),
@@ -10324,6 +10460,7 @@ fn after() {}
             .expect("fixture shape has representable contiguous strides");
         let numel: usize = dims.iter().product();
         let buf = IntermediateBuf {
+            byte_offset: 0,
             storage: IntermediateStorage::Host(vec![0u8; numel * 4]),
             shape: crate::dim_vec::DimVec::from_slice(&dims),
             strides,

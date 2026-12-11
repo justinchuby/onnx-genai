@@ -151,13 +151,17 @@ impl Module for GroupedCausalSelection {
                 ],
                 &[],
             )?;
-            // A fixed output width also covers an empty candidate axis. Padded
-            // entries are masked -infinity and never become valid selections.
+            // Keep TopK legal even for an empty candidate axis. With a
+            // known width, retain at least one constant suffix entry so a
+            // backend can recognize masked scores without padding by K.
+            let padding = scores.shape[2]
+                .as_const()
+                .map_or(group_budget, |width| (group_budget - width).max(1));
             let padded = op.onnx(
                 "Pad",
                 &[
                     (&masked).into(),
-                    Input::Ints(&[0, 0, 0, 0, 0, group_budget]),
+                    Input::Ints(&[0, 0, 0, 0, 0, padding]),
                     Input::F32(f32::NEG_INFINITY),
                 ],
                 &[],

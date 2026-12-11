@@ -1656,6 +1656,47 @@ impl HostTensorAllocator {
         }
         Ok(Self { allocator })
     }
+    /// Wrap a completed plugin output while retaining its storage and funding.
+    ///
+    /// # Safety
+    /// The allocation must be host-accessible, initialized for this geometry,
+    /// and free of outstanding device accesses.
+    pub unsafe fn adopt_plugin_output(
+        &self,
+        dtype: DataType,
+        shape: Vec<usize>,
+        allocation: impl ExternalDeviceAllocation + core::any::Any + Send + Sync,
+        funding: impl core::any::Any + Send + Sync,
+    ) -> Result<Tensor> {
+        let layout = TensorLayout::contiguous();
+        let address = allocation.address();
+        let size = allocation.byte_len();
+        if onnx_runtime_ir::checked_expected_bytes(dtype, &shape) != Some(size)
+            || !(address.as_ptr() as usize).is_multiple_of(layout.alignment)
+        {
+            return Err(SessionError::Internal(
+                "invalid shared output geometry or alignment".into(),
+            ));
+        }
+        // SAFETY: the guard owns the allocation until the borrowed handle drops.
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                address.as_ptr(),
+                self.allocator.device_id(),
+                size,
+                layout.alignment,
+            )
+        };
+        Ok(Tensor::from_borrowed_parts_with_guard(
+            Arc::clone(&self.allocator),
+            dtype,
+            shape,
+            layout,
+            buffer,
+            Box::new((allocation, funding)),
+        ))
+    }
+
     /// Ordinary-buffer proof supplied by the actual immutable provider.
     pub fn host_payload_funding(&self) -> Option<onnx_runtime_ep_api::HostPayloadFunding> {
         self.allocator.host_payload_funding()

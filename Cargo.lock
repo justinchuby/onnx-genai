@@ -3283,6 +3283,7 @@ dependencies = [
  "onnx-runtime-optimizer",
  "onnx-runtime-quantization",
  "onnx-runtime-session",
+ "onnx-runtime-shape-inference",
  "prost",
  "rustfft",
  "tempfile",

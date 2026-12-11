@@ -690,13 +690,27 @@ impl PreparedImport {
         let module = gguf::resolve(&group, options, model_config.as_ref())
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
+        let logits_indices = (matches!(device, crate::NativeDecodeDevice::Plugin { .. })
+            && module.supports_logits_indices())
+        .then_some("logits_indices");
+        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { provider_name, .. } if provider_name == "metal")
+            && std::env::var_os("NXRT_DRIFT_FIXED_QSA_CACHE").is_none_or(|value| value != "0");
+        let profile_context = options
+            .context_limit
+            .map_or(source_context, |limit| source_context.min(limit.get()));
+        let sparse_override = std::env::var_os("NXRT_DRIFT_FIXED_SPARSE_QSA");
+        let fixed_sparse_qsa =
+            fixed_qsa && prefer_fixed_sparse_qsa(profile_context, sparse_override.as_deref());
         let mut product = module
-            .build(
+            .build_with_qsa_profiles(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
+                logits_indices,
+                fixed_qsa,
+                fixed_sparse_qsa,
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;
@@ -866,4 +880,10 @@ fn absolute_model_config_selection(path: &Path) -> anyhow::Result<std::path::Pat
     } else {
         Ok(std::env::current_dir().context("resolve explicitly selected relative model configuration from the current directory")?.join(path))
     }
+}
+
+// Fixed sparse state reserves its full context on session start. Limit the
+// default to the validated Metal decode capacity.
+fn prefer_fixed_sparse_qsa(context: usize, override_value: Option<&std::ffi::OsStr>) -> bool {
+    override_value.map_or((1..=4096).contains(&context), |value| value != "0")
 }

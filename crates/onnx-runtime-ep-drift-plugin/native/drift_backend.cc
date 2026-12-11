@@ -126,7 +126,7 @@ static int RunGraph(
       if (!outputs[i])
         throw std::invalid_argument("Null ML Drift output");
     }
-    std::lock_guard<std::mutex> guard(graph->run_lock);
+    std::lock_guard guard(graph->device->mutex);
     if (mapping && (mapping->input_index >= graph->inputs.size() ||
                     !mapping->base || !mapping->bytes)) {
       throw std::invalid_argument("Invalid immutable ML Drift input mapping");
@@ -145,9 +145,13 @@ static int RunGraph(
       filled_inputs[fill_index] = storage;
       inputs = filled_inputs.data();
     }
+    nxrt_drift::MappedInput view{};
+    if (mapping) {
+      view = {mapping->input_index, mapping->base, mapping->bytes};
+    }
     graph->backend->RunMapped(graph->input_ports, graph->output_ports,
                               graph->inputs, graph->outputs, inputs, outputs,
-                              std::span(mapping, mapping ? 1 : 0));
+                              std::span(&view, mapping ? 1 : 0));
     return 0;
   } catch (const std::exception &failure) {
     SetError(error, error_size, failure.what());

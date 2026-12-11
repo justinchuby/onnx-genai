@@ -220,3 +220,211 @@ MAIN_FUNCTION($0) {{
     let output = builder.named_shader_grid([(c"src", input)], shape, Some(grid), &source)?;
     builder.finish(&[output])
 }
+
+/// Parallel doubling scan over flat INT64 words. Each stage reads a separate
+/// value from the preceding stage so device threads never race across lanes.
+pub(super) fn scan_int64(
+    api: &Api,
+    shape: &[usize],
+    axis: usize,
+    scan: super::Scan,
+) -> Result<crate::drift::HostExecutable> {
+    let (port, grid, stages) = scan_int64_sources(shape, axis, scan)?;
+    let mut builder = Builder::new(api)?;
+    let mut value = builder.word_input(port)?;
+    for shader in stages {
+        value = builder.named_word_shader([(c"source", value)], port, Some(grid), &shader)?;
+    }
+    builder.finish(&[value])
+}
+
+pub(super) fn scan_int64_sources(
+    shape: &[usize],
+    axis: usize,
+    scan: super::Scan,
+) -> Result<([i32; 4], [i32; 3], Vec<String>)> {
+    let invalid = || {
+        onnx_runtime_ep_api::EpError::KernelFailed(format!(
+            "ML Drift INT64 CumSum cannot bind shape {shape:?} and axis {axis}"
+        ))
+    };
+    let words = onnx_runtime_ir::checked_numel(shape)
+        .and_then(|n| n.checked_mul(2))
+        .filter(|&n| n <= (i32::MAX - 3) as usize && n > 0)
+        .ok_or_else(invalid)?;
+    let length = *shape.get(axis).ok_or_else(invalid)?;
+    let inner = onnx_runtime_ir::checked_numel(&shape[axis + 1..]).ok_or_else(invalid)?;
+    let port = [1, 1, 1, words as i32];
+    let grid = crate::region::builder::word_grid(words);
+    let mut stages = Vec::new();
+    let mut step = 1;
+    while step < length {
+        let body = format!(
+            r#"
+    uint low = ucl::Reinterpret<int, uint>(packed[lane]);
+    uint high = ucl::Reinterpret<int, uint>(packed[lane + 1]);
+    int previous = coord {direction} {step};
+    if (previous >= 0 && previous < {length}) {{
+      int word = (element + (previous - coord) * {inner}) * 2;
+      int4 bits = args.source.Read(0, 0, word / 4);
+      uint sum = low + ucl::Reinterpret<int, uint>(bits[word % 4]);
+      uint carry = sum < low ? 1u : 0u;
+      high += ucl::Reinterpret<int, uint>(bits[word % 4 + 1]) + carry;
+      low = sum;
+    }}
+    result[lane] = ucl::Reinterpret<uint, int>(low);
+    result[lane + 1] = ucl::Reinterpret<uint, int>(high);"#,
+            direction = if scan.reverse { '+' } else { '-' },
+        );
+        stages.push(int64_scan_shader(grid, length, inner, &body));
+        step *= 2;
+    }
+    if scan.exclusive {
+        let body = format!(
+            r#"
+    int previous = coord {direction} 1;
+    if (previous >= 0 && previous < {length}) {{
+      int word = (element + (previous - coord) * {inner}) * 2;
+      int4 bits = args.source.Read(0, 0, word / 4);
+      result[lane] = bits[word % 4];
+      result[lane + 1] = bits[word % 4 + 1];
+    }}"#,
+            direction = if scan.reverse { '+' } else { '-' },
+        );
+        stages.push(int64_scan_shader(grid, length, inner, &body));
+    }
+    Ok((port, grid, stages))
+}
+
+fn int64_scan_shader([gx, gy, _]: [i32; 3], length: usize, inner: usize, body: &str) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = (ucl::GetGlobalId<2>() * {gy} + ucl::GetGlobalId<1>()) * {gx} + ucl::GetGlobalId<0>();
+  if (slice >= args.output.Slices()) return;
+  int4 packed = args.source.Read(0, 0, slice);
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; lane += 2) {{
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) break;
+    int element = word / 2;
+    int coord = (element / {inner}) % {length};
+    {body}
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+    )
+}
+
+pub(super) fn extreme_int64(
+    api: &Api,
+    input: &[usize],
+    output: &[usize],
+    mask: u32,
+    largest: bool,
+) -> Result<crate::drift::HostExecutable> {
+    let (source, output, grid, shader) = extreme_int64_source(input, output, mask, largest)?;
+    crate::region::builder::word_shader_grid(
+        api,
+        [(c"source", source)],
+        output,
+        Some(grid),
+        &shader,
+    )
+}
+
+pub(super) fn extreme_int64_source(
+    input: &[usize],
+    output: &[usize],
+    mask: u32,
+    largest: bool,
+) -> Result<([i32; 4], [i32; 4], [i32; 3], String)> {
+    use std::fmt::Write;
+
+    let invalid = || {
+        onnx_runtime_ep_api::EpError::KernelFailed(format!(
+            "ML Drift INT64 extrema cannot bind shape {input:?} and axes mask {mask:#x}"
+        ))
+    };
+    if input.len() > 4 {
+        return Err(invalid());
+    }
+    let words = |shape| {
+        onnx_runtime_ir::checked_numel(shape)
+            .and_then(|count| count.checked_mul(2))
+            .filter(|&count| count > 0 && count <= (i32::MAX - 3) as usize)
+            .ok_or_else(invalid)
+    };
+    let input_words = words(input)?;
+    let output_words = words(output)?;
+    let grid = crate::region::builder::word_grid(output_words);
+    let [gx, gy, _] = grid;
+    let strides = onnx_runtime_ir::compute_contiguous_strides(input).map_err(|_| invalid())?;
+    let mut kept_axes = String::new();
+    let mut reduced_axes = String::new();
+    let mut count = 1;
+    for (axis, (&extent, stride)) in input.iter().zip(strides).enumerate().rev() {
+        if mask & (1 << (4 - input.len() + axis)) == 0 {
+            writeln!(
+                kept_axes,
+                "    base += (element % {extent}) * {stride}; element /= {extent};"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                reduced_axes,
+                "      source += (position % {extent}) * {stride}; position /= {extent};"
+            )
+            .unwrap();
+            count *= extent;
+        }
+    }
+    let comparison = if largest { '>' } else { '<' };
+    let (initial_high, initial_low) = if largest {
+        ("-2147483647 - 1", "0u")
+    } else {
+        ("2147483647", "0xffffffffu")
+    };
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = (ucl::GetGlobalId<2>() * {gy} + ucl::GetGlobalId<1>()) * {gx} + ucl::GetGlobalId<0>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; lane += 2) {{
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) break;
+    int element = word / 2;
+    int base = 0;
+    {kept_axes}
+    int high = {initial_high};
+    uint low = {initial_low};
+    for (int item = 0; item < {count}; ++item) {{
+      int position = item;
+      int source = base;
+      {reduced_axes}
+      int src = source * 2;
+      int4 pair = args.source.Read(0, 0, src / 4);
+      uint lo = ucl::Reinterpret<int, uint>(pair[src % 4]);
+      int hi = pair[src % 4 + 1];
+      bool better = hi == high ? lo {comparison} low : hi {comparison} high;
+      if (better) {{
+        low = lo;
+        high = hi;
+      }}
+    }}
+    result[lane] = ucl::Reinterpret<uint, int>(low);
+    result[lane + 1] = high;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+    );
+    Ok((
+        [1, 1, 1, input_words as i32],
+        [1, 1, 1, output_words as i32],
+        grid,
+        shader,
+    ))
+}

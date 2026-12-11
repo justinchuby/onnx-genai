@@ -34,6 +34,9 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(command[1:5], ["--benchmark", "1", "2", "2"])
         self.assertEqual(env["ONNX_GENAI_CPU_DECODE_THREADS"], "2")
         self.assertNotIn("--gpu-layers", command)
+        if self.args.kv_storage:
+            position = command.index("--kv-storage")
+            self.assertEqual(command[position + 1], self.args.kv_storage)
         if native:
             header = {
                 "phase": "load", "provider": "native-cpu", "placement": "Cpu",
@@ -44,12 +47,14 @@ class BenchmarkTests(unittest.TestCase):
                 "placement": "Cpu", "provider": "native-cpu", "context_ceiling": 8,
                 "planned_prompt_ids": [1, 3], "planned_teacher_forced_id": 3,
                 "benchmark": [1, 2, 2],
+                "gguf_kv_storage": self.args.kv_storage,
             }))
         else:
             header = {
                 "scope": "llama_cpp_checkpoint_benchmark", "width": 4,
                 "context_capacity": 8, "threads": 2, "gpu_layers_requested": 0,
                 "prompt_ids": [1, 3], "teacher_forced_id": 3,
+                "kv_storage": self.args.kv_storage,
             }
         events = [header]
         for run_index in range(3):
@@ -90,6 +95,25 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(set(manifest["artifacts"]), {str(self.model), str(self.native.resolve()), str(self.llama.resolve())})
         with self.assertRaises(FileExistsError):
             run(self.args)
+
+    def test_uses_same_kv_storage_and_checks_reference_report(self):
+        self.args.kv_storage = "float16"
+        with patch("benchmark_gguf_llama.execute", side_effect=self.fake_probe):
+            self.assertEqual(run(self.args)["status"], "passed")
+
+        self.args.out = self.root / "mismatched-storage"
+        def mismatched(command, log, env):
+            self.fake_probe(command, log, env)
+            if log.stem == "llama":
+                lines = log.read_text().splitlines()
+                header = json.loads(lines[0])
+                header["kv_storage"] = "float32"
+                lines[0] = json.dumps(header)
+                log.write_text("\n".join(lines) + "\n")
+
+        with patch("benchmark_gguf_llama.execute", side_effect=mismatched):
+            with self.assertRaisesRegex(ValueError, "KV storage disagrees"):
+                run(self.args)
 
     def test_compares_logits_outside_the_top_token(self):
         def changed(command, log, env):

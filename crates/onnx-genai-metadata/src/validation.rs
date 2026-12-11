@@ -9395,6 +9395,7 @@ fn port_role_name(role: crate::schema::PortRole) -> &'static str {
         crate::schema::PortRole::InputsEmbeds => "inputs_embeds",
         crate::schema::PortRole::AttentionMask => "attention_mask",
         crate::schema::PortRole::PositionIds => "position_ids",
+        crate::schema::PortRole::LogitsIndices => "logits_indices",
         crate::schema::PortRole::Logits => "logits",
         crate::schema::PortRole::HiddenStates => "hidden_states",
         crate::schema::PortRole::EncoderHiddenStates => "encoder_hidden_states",
