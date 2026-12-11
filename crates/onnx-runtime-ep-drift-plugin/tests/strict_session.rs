@@ -20768,11 +20768,12 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .execution_provider(provider.clone())
             .build()?;
         assert_eq!(packed_session.graph().nodes.len(), 1);
+        let quant = |column, block, lane| ((column + 3 * block + 5 * lane) % 23) as i8 - 11;
         let mut bytes = Vec::new();
         for column in 0..columns {
-            for _ in 0..depth / 32 {
+            for block in 0..depth / 32 {
                 bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
-                bytes.extend(std::iter::repeat_n((column as i8 - 2) as u8, 32));
+                bytes.extend((0..32).map(|lane| quant(column, block, lane) as u8));
             }
         }
         let weights = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
@@ -20782,8 +20783,11 @@ fn strict_whole_partition() -> anyhow::Result<()> {
                 .collect();
             let expected: Vec<_> = (1..=rows)
                 .flat_map(|r| {
-                    let row_sum: usize = (0..depth).map(|k| r + k % 17).sum();
-                    (0..columns).map(move |c| row_sum as f32 * (c as f32 - 2.0))
+                    (0..columns).map(move |c| {
+                        (0..depth)
+                            .map(|k| (r + k % 17) as f32 * f32::from(quant(c, k / 32, k % 32)))
+                            .sum::<f32>()
+                    })
                 })
                 .collect();
             let outputs = packed_session.run(&[
