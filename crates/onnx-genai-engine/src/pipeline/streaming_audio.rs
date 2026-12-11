@@ -3,7 +3,7 @@
 use super::*;
 use onnx_genai_preprocess::audio::*;
 use rand::{Rng, SeedableRng, seq::SliceRandom};
-use std::num::NonZeroUsize;
+use std::{borrow::Cow, num::NonZeroUsize};
 
 struct Arguments<'a> {
     component: &'a str,
@@ -258,6 +258,16 @@ fn sample_row(
     };
     Ok(i64::from(token))
 }
+
+fn sampling_logits(value: &Value) -> anyhow::Result<Cow<'_, [f32]>> {
+    // The copy accessor also supports unaligned host buffers and remains the
+    // source of the existing dtype/device errors when borrowing is unavailable.
+    match value.as_slice_f32() {
+        Ok(logits) => Ok(Cow::Borrowed(logits)),
+        Err(_) => Ok(Cow::Owned(value.to_vec_f32()?)),
+    }
+}
+
 fn mask_sample(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Value>> {
     let books = args.positive("codebooks")?.get();
     let vocabulary = args.positive("vocabulary")?.get();
@@ -266,7 +276,7 @@ fn mask_sample(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Va
     let schedule = args.integers("schedule")?;
     let round = usize::try_from(args.integer("round")?)
         .context("MaskGIT round is negative; bind the zero-based reveal iteration")?;
-    let logits = args.floats("logits")?;
+    let logits = sampling_logits(args.value("logits")?)?;
     let history = args.integers("history")?;
     let history_limit = args.size("history_limit")?;
     let mut sorted = order.clone();
@@ -309,27 +319,35 @@ fn mask_sample(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Va
             "MaskGIT codebook {book} is inconsistent with round {round}; preserve prior reveals and mask all unrevealed books"
         );
     }
+    let mut row = Vec::with_capacity(vocabulary);
+    let mut repeated = vec![false; vocabulary];
+    let filter_top_k = top_k > 0 && top_k < vocabulary;
+    let mut ranked = Vec::with_capacity(if filter_top_k { vocabulary } else { 0 });
+    let frames = history.chunks_exact(books);
     for &book in &order[begin..end] {
         let book = book as usize;
-        let mut row = logits[book * vocabulary..(book + 1) * vocabulary].to_vec();
-        let mut repeated = vec![false; vocabulary];
-        for frame in history.chunks_exact(books) {
+        for frame in frames.clone() {
             repeated[frame[book] as usize] = true;
         }
-        for (score, repeat) in row.iter_mut().zip(repeated) {
+        let source = &logits[book * vocabulary..(book + 1) * vocabulary];
+        row.clear();
+        row.extend(source.iter().zip(&repeated).map(|(&score, &repeat)| {
+            let mut score = score;
             if repeat {
-                *score = if *score >= 0. {
-                    *score / penalty
+                score = if score >= 0. {
+                    score / penalty
                 } else {
-                    *score * penalty
+                    score * penalty
                 };
             }
             if temperature > 0. {
-                *score /= temperature;
+                score /= temperature;
             }
-        }
-        if top_k > 0 && top_k < vocabulary {
-            let mut ranked = row.clone();
+            score
+        }));
+        if filter_top_k {
+            ranked.clear();
+            ranked.extend_from_slice(&row);
             let (_, threshold, _) = ranked.select_nth_unstable_by(top_k - 1, |a, b| b.total_cmp(a));
             for value in &mut row {
                 if *value < *threshold {
@@ -338,6 +356,9 @@ fn mask_sample(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Va
             }
         }
         codes[book] = sample_row(&row, temperature, &mut rng)?;
+        for frame in frames.clone() {
+            repeated[frame[book] as usize] = false;
+        }
     }
     Ok(BTreeMap::from([
         (
@@ -356,7 +377,7 @@ fn text_sample(args: &Arguments<'_>) -> anyhow::Result<BTreeMap<&'static str, Va
         "text sampling requires logits [1,positions,vocabulary] with nonempty positions; prefill the actual prompt first"
     );
     let vocabulary = usize::try_from(shape[2])?;
-    let logits = value.to_vec_f32()?;
+    let logits = sampling_logits(value)?;
     let mut row = logits[logits.len() - vocabulary..].to_vec();
     let mask = args.value("mask")?;
     anyhow::ensure!(
@@ -939,6 +960,168 @@ mod tests {
                 .contains("permutation")
         );
     }
+
+    fn reference_speech_row(
+        source: &[f32],
+        history: &[i64],
+        temperature: f32,
+        penalty: f32,
+        top_k: usize,
+        rng: &mut rand::rngs::StdRng,
+    ) -> i64 {
+        let mut logits = source.to_vec();
+        for (token, score) in logits.iter_mut().enumerate() {
+            if history.contains(&(token as i64)) {
+                if *score >= 0. {
+                    *score /= penalty;
+                } else {
+                    *score *= penalty;
+                }
+            }
+            if temperature > 0. {
+                *score /= temperature;
+            }
+        }
+        if (1..logits.len()).contains(&top_k) {
+            let mut sorted = logits.clone();
+            sorted.sort_by(|left, right| right.total_cmp(left));
+            for score in &mut logits {
+                if *score < sorted[top_k - 1] {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+        }
+        i64::from(if temperature == 0. {
+            crate::sampling::sample_greedy(&logits)
+        } else {
+            crate::sampling::sample_categorical(&logits, rng.random::<f32>())
+        })
+    }
+
+    #[test]
+    fn maskgit_matches_seeded_reference_through_three_reveal_rounds() {
+        let order = [7, 0, 9, 3, 11, 1, 8, 4, 2, 10, 5, 6];
+        let pattern = [4., 2., 2., -1., -2., -0., 0., f32::NEG_INFINITY];
+        let logits = (0..12)
+            .flat_map(|book| (0..8).map(move |token| pattern[(token + 8 - book % 8) % 8]))
+            .collect::<Vec<_>>();
+        let history = [0, 0, 3]
+            .into_iter()
+            .flat_map(|offset| (0..12).map(move |book| (book + offset) % 8))
+            .collect::<Vec<i64>>();
+
+        for (temperature, penalty, top_k) in [
+            (0., 2., 1),
+            (0.75, 2., 1),
+            (1.25, 0.5, 0),
+            (0.75, 2., 8),
+        ] {
+            let params = [
+                ("codebooks", ScalarValue::Integer(12)),
+                ("vocabulary", ScalarValue::Integer(8)),
+                ("history_limit", ScalarValue::Integer(3)),
+                ("temperature", ScalarValue::Float(temperature)),
+                ("repetition_penalty", ScalarValue::Float(penalty)),
+                ("top_k", ScalarValue::Integer(top_k)),
+            ];
+            for seed in [0, 1, 42, -1] {
+                let mut codes = vec![-1; 12];
+                let mut expected = codes.clone();
+                let mut next_seed: i64 = seed;
+                for (round, books) in order.chunks_exact(4).enumerate() {
+                    let mut reference_rng = rand::rngs::StdRng::seed_from_u64(next_seed as u64);
+                    for &book in books {
+                        let book_history = [history[book], history[12 + book], history[24 + book]];
+                        expected[book] = reference_speech_row(
+                            &logits[8 * book..8 * (book + 1)],
+                            &book_history,
+                            temperature as f32,
+                            penalty as f32,
+                            top_k as usize,
+                            &mut reference_rng,
+                        );
+                    }
+                    let output = run(
+                        "mask_sample",
+                        &params,
+                        BTreeMap::from([
+                            ("codes", integers(codes).unwrap()),
+                            (
+                                "order",
+                                integers(order.iter().map(|&book| book as i64).collect()).unwrap(),
+                            ),
+                            ("schedule", integers(vec![4, 4, 4]).unwrap()),
+                            ("round", integer(round as i64).unwrap()),
+                            ("history", integers(history.clone()).unwrap()),
+                            (
+                                "logits",
+                                Value::from_vec_f32(logits.clone(), &[1, 12, 8]).unwrap(),
+                            ),
+                            ("rng", integer(next_seed).unwrap()),
+                        ]),
+                    )
+                    .unwrap();
+                    codes = output["codes"].to_vec_i64().unwrap();
+                    next_seed = output["rng"].to_vec_i64().unwrap()[0];
+                    assert_eq!(output["codes"].shape(), [1, 12]);
+                    assert_eq!(codes, expected, "seed={seed}, round={round}, top_k={top_k}");
+                    assert_eq!(next_seed, reference_rng.random::<u64>() as i64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maskgit_invalid_later_row_leaves_bound_inputs_unchanged() {
+        let mut params = speech_parameters();
+        params
+            .iter_mut()
+            .find(|(name, _)| *name == "temperature")
+            .unwrap()
+            .1 = ScalarValue::Float(0.75);
+        for scores in [
+            [f32::NEG_INFINITY; 4],
+            [1., f32::NAN, 2., 3.],
+            [1., f32::INFINITY, 2., 3.],
+        ] {
+            let codes = std::sync::Arc::new(integers(vec![-1; 3]).unwrap());
+            let seed = std::sync::Arc::new(integer(42).unwrap());
+            let mut source = vec![4., 3., 2., 1.];
+            source.extend(scores);
+            source.extend([1., 2., 3., 4.]);
+            let logits = std::sync::Arc::new(Value::from_slice_f32(&source, &[1, 3, 4]).unwrap());
+            let error = run(
+                "mask_sample",
+                &params,
+                BTreeMap::from([
+                    ("codes", Value::alias_with_shape(codes.clone(), &[3]).unwrap()),
+                    ("order", integers(vec![0, 1, 2]).unwrap()),
+                    ("schedule", integers(vec![2, 1]).unwrap()),
+                    ("round", integer(0).unwrap()),
+                    ("history", integers(vec![0, 1, 2]).unwrap()),
+                    (
+                        "logits",
+                        Value::alias_with_shape(logits.clone(), &[1, 3, 4]).unwrap(),
+                    ),
+                    ("rng", Value::alias_with_shape(seed.clone(), &[]).unwrap()),
+                ]),
+            )
+            .err()
+            .expect("second revealed row must reject invalid sampling logits");
+            assert!(error.to_string().contains("nonfinite or entirely masked"));
+            assert_eq!(codes.to_vec_i64().unwrap(), [-1; 3]);
+            assert_eq!(seed.to_vec_i64().unwrap(), [42]);
+            assert!(
+                logits
+                    .to_vec_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(source)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
     fn transition(
         action: &str,
         state: Vec<i64>,
@@ -1107,7 +1290,11 @@ mod tests {
             BTreeMap::from([
                 (
                     "logits",
-                    Value::from_vec_f32(vec![1., 8., 7., 9.], &[1, 1, 4]).unwrap(),
+                    Value::from_vec_f32(
+                        vec![f32::INFINITY, 100., 200., 300., 1., 8., 7., 9.],
+                        &[1, 2, 4],
+                    )
+                    .unwrap(),
                 ),
                 (
                     "mask",
