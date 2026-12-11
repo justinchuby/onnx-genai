@@ -8,12 +8,16 @@ ONNX arithmetic continues to use the standard ONNX domain.
 ## Portable GGUF model functions
 
 `onnx_runtime_loader::encode_gguf_model` emits supported top-level GGUF
-projection calls in `pkg.gguf` opset 1, with their standard ONNX
+calls in `pkg.gguf` opset 1, with their standard ONNX
 `FunctionProto` bodies bundled in the same model. The initial exports
 are packed FLOAT-arithmetic `MulMat` and weighted `PackedExpertMlp`
 with shared rank-two activation. The overload identifies the fixed
 bank formats, geometry, and routing count when applicable. Function
-bodies import ONNX opset 29.
+bodies import ONNX opset 29. The exporter also bundles existing
+standard lowerings whose body can retain every node's exact opset
+under a single ONNX import. Packed `GetRows` uses `DequantizePacked`
+with `Gather` or batched `GatherND`. These additional exports
+inline through the ordinary model-function path.
 
 The loader preserves candidates for a provider that recognizes their
 declarations. Drift verifies the exported declaration and its live

@@ -210,6 +210,7 @@ pub(super) fn is_dequantize_gather(node: &Node, opset: u64) -> bool {
             .and_then(onnx_runtime_ir::Attribute::as_int)
             .unwrap_or(0)
             == 0
+        && Metadata::from_node(node).is_ok_and(|metadata| !iq::needs_grid(metadata.format()))
         && opset == 1
         && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
         && matches!(node.outputs.as_slice(), [Some(_)])

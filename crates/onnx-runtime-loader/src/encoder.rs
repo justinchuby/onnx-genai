@@ -288,85 +288,98 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
             Some((value.name.as_str(), tensor.shape.as_ref()?.dim.len()))
         })
         .collect();
+    let mut names = ExportNames::new(model.graph)?;
+    let graph_names = GraphNames::new(model.graph, &mut names, "model graph", None)?;
+    let captures = names.captured_inputs(model.graph, &graph_names);
+    let order = model
+        .graph
+        .topological_order_with_captured_inputs(&captures)
+        .map_err(|error| LoaderError::GraphBuild(error.to_string()))?;
     let mut converted = false;
-    for node in &mut graph.node {
-        if node.domain != ai_ggml::DOMAIN || !node.overload.is_empty() || node.output.len() != 1 {
+    for (node, id) in graph.node.iter_mut().zip(order) {
+        if node.domain != ai_ggml::DOMAIN || !node.overload.is_empty() {
             continue;
         }
-        let attr = |name: &str| node.attribute.iter().find(|attr| attr.name == name);
-        if attr("activation_arithmetic").is_some_and(|attr| attr.s.as_slice() != b"float32") {
-            continue;
-        }
-        let format = |name| {
-            attr(name)
-                .and_then(|attr| std::str::from_utf8(&attr.s).ok())
-                .and_then(Format::parse)
-        };
-        let shape = |name| attr(name).map(|attr| attr.ints.as_slice());
-        let function = match node.op_type.as_str() {
-            ai_ggml::MUL_MAT
-                if node.input.len() == 2
-                    && node.attribute.iter().all(|attr| {
-                        matches!(
-                            attr.name.as_str(),
-                            "format" | "shape" | "activation_arithmetic"
-                        )
-                    }) =>
-            {
-                let (Some(format), Some([width, depth])) = (format("format"), shape("shape"))
-                else {
-                    continue;
-                };
-                gguf_functions::packed_mul_mat(format, *width, *depth)
+        let function = (|| {
+            if node.output.len() != 1 {
+                return None;
             }
-            ai_ggml::PACKED_EXPERT_MLP
-                if node.input.len() == 6
-                    && ranks.get(node.input[0].as_str()) == Some(&2)
-                    && node.attribute.iter().all(|attr| {
-                        matches!(
-                            attr.name.as_str(),
-                            "format"
-                                | "shape"
-                                | "up_format"
-                                | "down_format"
-                                | "down_shape"
-                                | "mixture_selections"
-                        )
-                    }) =>
-            {
-                let (
-                    Some(gate),
-                    Some(up),
-                    Some(down),
-                    Some([experts, hidden, depth]),
-                    Some([down_experts, width, down_hidden]),
-                    Some(selections),
-                ) = (
-                    format("format"),
-                    format("up_format"),
-                    format("down_format"),
-                    shape("shape"),
-                    shape("down_shape"),
-                    attr("mixture_selections"),
-                )
-                else {
-                    continue;
-                };
-                if experts != down_experts || hidden != down_hidden {
-                    continue;
-                }
-                gguf_functions::PackedExpertMlp {
-                    formats: [gate, up, down],
-                    experts: *experts,
-                    hidden: *hidden,
-                    depth: *depth,
-                    width: *width,
-                    selections: selections.i,
-                }
-                .function()
+            let attr = |name: &str| node.attribute.iter().find(|attr| attr.name == name);
+            if attr("activation_arithmetic").is_some_and(|attr| attr.s.as_slice() != b"float32") {
+                return None;
             }
-            _ => None,
-        };
+            let format = |name| {
+                attr(name)
+                    .and_then(|attr| std::str::from_utf8(&attr.s).ok())
+                    .and_then(Format::parse)
+            };
+            let shape = |name| attr(name).map(|attr| attr.ints.as_slice());
+            match node.op_type.as_str() {
+                ai_ggml::MUL_MAT
+                    if node.input.len() == 2
+                        && node.attribute.iter().all(|attr| {
+                            matches!(
+                                attr.name.as_str(),
+                                "format" | "shape" | "activation_arithmetic"
+                            )
+                        }) =>
+                {
+                    let (Some(format), Some([width, depth])) = (format("format"), shape("shape"))
+                    else {
+                        return None;
+                    };
+                    gguf_functions::packed_mul_mat(format, *width, *depth)
+                }
+                ai_ggml::PACKED_EXPERT_MLP
+                    if node.input.len() == 6
+                        && ranks.get(node.input[0].as_str()) == Some(&2)
+                        && node.attribute.iter().all(|attr| {
+                            matches!(
+                                attr.name.as_str(),
+                                "format"
+                                    | "shape"
+                                    | "up_format"
+                                    | "down_format"
+                                    | "down_shape"
+                                    | "mixture_selections"
+                            )
+                        }) =>
+                {
+                    let (
+                        Some(gate),
+                        Some(up),
+                        Some(down),
+                        Some([experts, hidden, depth]),
+                        Some([down_experts, width, down_hidden]),
+                        Some(selections),
+                    ) = (
+                        format("format"),
+                        format("up_format"),
+                        format("down_format"),
+                        shape("shape"),
+                        shape("down_shape"),
+                        attr("mixture_selections"),
+                    )
+                    else {
+                        return None;
+                    };
+                    if experts != down_experts || hidden != down_hidden {
+                        return None;
+                    }
+                    gguf_functions::PackedExpertMlp {
+                        formats: [gate, up, down],
+                        experts: *experts,
+                        hidden: *hidden,
+                        depth: *depth,
+                        width: *width,
+                        selections: selections.i,
+                    }
+                    .function()
+                }
+                _ => None,
+            }
+        })()
+        .or_else(|| standard_gguf_function(model.graph, model.graph.node(id)));
         let Some(function) = function else { continue };
         let key = onnx_runtime_ir::ModelFunctionKey::from_function(&function);
         match existing.get(&key) {
@@ -386,6 +399,8 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         node.op_type = function.name;
         node.overload = function.overload;
         node.attribute.clear();
+        node.input.retain(|name| !name.is_empty());
+        node.output.retain(|name| !name.is_empty());
         converted = true;
     }
     if converted {
@@ -408,6 +423,155 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         proto.ir_version = proto.ir_version.max(10);
     }
     Ok(proto.encode_to_vec())
+}
+
+/// Materialize existing standard lowerings as call-local functions. The body
+/// has one ONNX import, so only exact-version-compatible lowerings qualify.
+fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> {
+    use onnx_runtime_ir::{ai_ggml, gguf_functions};
+
+    let mut body = Graph::new();
+    body.opset_imports = source.opset_imports.clone();
+    let mut lowered = call.clone();
+    for (is_input, slots) in [(true, &mut lowered.inputs), (false, &mut lowered.outputs)] {
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let Some(original) = *slot else { continue };
+            let value = source.value(original);
+            let name = if is_input { "input" } else { "output" };
+            let id = body.create_named_value(
+                format!("{name}_{index}"),
+                value.dtype,
+                value.shape.clone(),
+            );
+            if !source.value_shape_is_known(original) {
+                body.mark_value_shape_unknown(id);
+            }
+            if !source.value_type_is_known(original) {
+                body.mark_value_type_unknown(id);
+            }
+            if is_input {
+                body.add_input(id);
+            } else {
+                body.add_output(id);
+            }
+            *slot = Some(id);
+        }
+    }
+    let mut last = ai_ggml::lower(&mut body, &lowered).ok()?;
+    if last.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && last.op_type == onnx_runtime_ir::dequantize_packed_gather::OP
+    {
+        let [Some(packed), Some(indices)] = last.inputs.as_slice() else {
+            return None;
+        };
+        let metadata = onnx_runtime_ir::dequantize_packed::Metadata::from_node(&last).ok()?;
+        let decoded = body.create_value(
+            metadata.dtype(),
+            metadata.shape().iter().copied().map(Dim::Static).collect(),
+        );
+        let mut decode = Node::new(
+            last.id,
+            "DequantizePacked",
+            vec![Some(*packed)],
+            vec![decoded],
+        );
+        let batch = last
+            .attributes
+            .remove("batch_dims")
+            .and_then(|attr| attr.as_int())
+            .unwrap_or(0);
+        decode.attributes = std::mem::take(&mut last.attributes);
+        decode.version = Some(29);
+        body.insert_node(decode);
+        last.domain.clear();
+        last.op_type = "Gather".into();
+        last.version = Some(29);
+        let mut indices = *indices;
+        if batch > 0 {
+            let mut index_shape = body.value(indices).tensor_shape()?.clone();
+            if body.value(indices).dtype != DataType::Int64 {
+                let cast_indices = body.create_value(DataType::Int64, index_shape.clone());
+                let mut cast = Node::new(last.id, "Cast", vec![Some(indices)], vec![cast_indices]);
+                cast.version = Some(29);
+                cast.attributes.insert(
+                    "to".into(),
+                    Attribute::Int(i64::from(DataType::Int64.to_onnx())),
+                );
+                body.insert_node(cast);
+                indices = cast_indices;
+            }
+            let axes = body.create_value(DataType::Int64, vec![Dim::Static(1)]);
+            body.initializers.insert(
+                axes,
+                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (-1_i64).to_le_bytes().to_vec(),
+                ))),
+            );
+            index_shape.push(Dim::Static(1));
+            let tuples = body.create_value(DataType::Int64, index_shape);
+            let mut unsqueeze = Node::new(
+                last.id,
+                "Unsqueeze",
+                vec![Some(indices), Some(axes)],
+                vec![tuples],
+            );
+            unsqueeze.version = Some(29);
+            body.insert_node(unsqueeze);
+            indices = tuples;
+            last.op_type = "GatherND".into();
+            last.attributes
+                .insert("batch_dims".into(), Attribute::Int(batch));
+        }
+        last.inputs = vec![Some(decoded), Some(indices)];
+    }
+    body.insert_node(last);
+    if !body.subgraphs.is_empty() || !body.sparse_initializers.is_empty() {
+        return None;
+    }
+    let mut versions = body.nodes.values().map(|node| {
+        if node.is_default_domain() && node.overload.is_empty() {
+            body.effective_opset(node)
+        } else {
+            None
+        }
+    });
+    let version = versions.next()??;
+    if !versions.all(|candidate| candidate == Some(version)) {
+        return None;
+    }
+    body.opset_imports.clear();
+    body.opset_imports.insert(String::new(), version);
+    let proto = encode_model_proto(&Model::new(&body)).ok()?.graph?;
+    let mut node = Vec::with_capacity(proto.initializer.len() + proto.node.len());
+    for tensor in proto.initializer {
+        node.push(NodeProto {
+            op_type: "Constant".into(),
+            output: vec![tensor.name.clone()],
+            attribute: vec![AttributeProto {
+                name: "value".into(),
+                r#type: AttributeType::Tensor as i32,
+                t: Some(tensor),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    node.extend(proto.node);
+    Some(FunctionProto {
+        domain: gguf_functions::DOMAIN.into(),
+        name: call.op_type.clone(),
+        overload: format!("lowered_{}", call.id.0),
+        input: proto.input.into_iter().map(|value| value.name).collect(),
+        output: proto.output.into_iter().map(|value| value.name).collect(),
+        node,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: version as i64,
+        }],
+        ..Default::default()
+    })
 }
 
 /// Encode `model` and write the serialized bytes to `path`.
