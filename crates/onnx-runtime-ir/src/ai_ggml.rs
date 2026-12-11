@@ -16,6 +16,7 @@ mod grouped_attention;
 mod hyper_connections;
 mod im2col;
 mod layout;
+pub mod normalization;
 mod out_prod;
 mod pooling;
 mod quantized;
@@ -148,6 +149,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     if let Some(op) = reduction::Reduction::parse(&node.op_type) {
         return reduction::lower(graph, node, op);
+    }
+    if normalization::Kind::parse(&node.op_type).is_some() {
+        return normalization::lower(graph, node);
     }
     match node.op_type.as_str() {
         geometry::UPSCALE | geometry::PAD => return geometry::lower(graph, node),

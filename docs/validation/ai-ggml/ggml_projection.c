@@ -1504,7 +1504,61 @@ static void pad_upscale_reference(void) {
     ggml_free(ctx);
 }
 
+static void normalization_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize normalization graph");
+    struct ggml_tensor *input = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 4, 3, 1);
+    struct ggml_tensor *weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
+    struct ggml_tensor *bf = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 2, 2);
+    const float weights[] = {2, -1, .5f, 3};
+    const float bf_values[] = {1, 2, 3, 4};
+    for (int i = 0; i < 24; ++i) ((float *) input->data)[i] = (float) i;
+    memcpy(weight->data, weights, sizeof(weights));
+    ggml_fp32_to_bf16_row(bf_values, bf->data, 4);
+    struct ggml_tensor *rms = ggml_rms_norm(ctx, input, .25f);
+    struct ggml_tensor *outputs[] = {
+        ggml_norm(ctx, input, .25f), ggml_rms_norm(ctx, input, .25f), ggml_mul(ctx, rms, weight),
+        ggml_group_norm(ctx, input, 2, .25f), ggml_l2_norm(ctx, input, 5.f),
+        ggml_rms_norm(ctx, bf, .25f),
+    };
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int op = 0; op < 6; ++op) ggml_build_forward_expand(graph, outputs[op]);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU normalization failed");
+    for (int i = 0; i < 24; ++i) {
+        const float x = (float) i;
+        const float row = (float) (i / 2 * 2);
+        const float energy = row * row + (row + 1.f) * (row + 1.f);
+        const float rms = x / sqrtf(energy / 2.f + .25f);
+        const float group_mean = i < 16 ? 7.5f : 19.5f;
+        const float group_var = i < 16 ? 21.25f : 5.25f;
+        const float expected[] = {
+            (x - (row + .5f)) / sqrtf(.5f), rms, rms * weights[i % 4],
+            (x - group_mean) / sqrtf(group_var + .25f), x / fmaxf(sqrtf(energy), 5.f),
+        };
+        for (int op = 0; op < 5; ++op) {
+            require(fabsf(((float *) outputs[op]->data)[i] - expected[op]) <= 2e-6f,
+                    "ggml FLOAT normalization result differed");
+        }
+    }
+    float bf_expected[4];
+    for (int i = 0; i < 4; ++i) {
+        const int row = i / 2 * 2;
+        const float a = bf_values[row], b = bf_values[row + 1];
+        bf_expected[i] = bf_values[i] * (1.f / sqrtf((a*a + b*b) / 2.f + .25f));
+    }
+    uint16_t rounded[4];
+    ggml_fp32_to_bf16_row(bf_expected, (ggml_bf16_t *) rounded, 4);
+    require(memcmp(outputs[5]->data, rounded, sizeof(rounded)) == 0, "ggml BFLOAT16 RMS output differed");
+    puts("ggml normalization matched all 124 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--normalization") == 0) {
+        normalization_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--pad-upscale") == 0) {
         pad_upscale_reference();
         return 0;

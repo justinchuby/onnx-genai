@@ -6698,3 +6698,132 @@ fn check_pad_upscale(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_normalization_cpu() -> anyhow::Result<()> {
+    use ai_ggml::normalization::Kind::*;
+    use half::bf16;
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let shape = [1, 3, 4, 2];
+    let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
+    let bf = graph.create_named_value("bf", DataType::BFloat16, static_shape([2, 2]));
+    for input in [x, w, bf] {
+        graph.add_input(input);
+    }
+    for (name, op, inputs, dtype, size, epsilon) in [
+        (
+            "norm",
+            Norm,
+            vec![Some(x)],
+            DataType::Float32,
+            shape.to_vec(),
+            0.25,
+        ),
+        (
+            "rms",
+            RmsNorm,
+            vec![Some(x)],
+            DataType::Float32,
+            shape.to_vec(),
+            0.25,
+        ),
+        (
+            "weighted",
+            RmsNormMul,
+            vec![Some(x), Some(w)],
+            DataType::Float32,
+            shape.to_vec(),
+            0.25,
+        ),
+        (
+            "group",
+            GroupNorm,
+            vec![Some(x)],
+            DataType::Float32,
+            shape.to_vec(),
+            0.25,
+        ),
+        (
+            "l2",
+            L2Norm,
+            vec![Some(x)],
+            DataType::Float32,
+            shape.to_vec(),
+            5.,
+        ),
+        (
+            "bf_rms",
+            RmsNorm,
+            vec![Some(bf)],
+            DataType::BFloat16,
+            vec![2, 2],
+            0.25,
+        ),
+    ] {
+        let output = graph.create_named_value(name, dtype, static_shape(size));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op.name(), inputs, vec![output]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(epsilon));
+        if op == GroupNorm {
+            node.attributes.insert("groups".into(), Attribute::Int(2));
+        }
+        if op == RmsNormMul {
+            let mut invalid = node.clone();
+            invalid.inputs[1] = Some(bf);
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("W must be FLOAT")
+            );
+        }
+        graph.insert_node(node);
+    }
+    let input: Vec<_> = (0..24).map(|i| i as f32).collect();
+    let weights = [2., -1., 0.5, 3.];
+    let bf_input = [1., 2., 3., 4.];
+    let bf_bytes: Vec<_> = bf_input
+        .into_iter()
+        .flat_map(|x| bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let x = Tensor::from_f32(&shape, &input)?;
+    let w = Tensor::from_f32(&[2, 2], &weights)?;
+    let bf = Tensor::from_raw(DataType::BFloat16, vec![2, 2], &bf_bytes)?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let out = session.run(&[("x", &x), ("w", &w), ("bf", &bf)])?;
+    let float: Vec<_> = out[..5].iter().map(Tensor::to_vec_f32).collect();
+    for (i, &x) in input.iter().enumerate() {
+        let row = i / 2 * 2;
+        let energy = input[row] * input[row] + input[row + 1] * input[row + 1];
+        let rms = x / (energy / 2. + 0.25).sqrt();
+        let group = if i < 16 { (7.5, 21.25) } else { (19.5, 5.25) };
+        let expected = [
+            (x - (row as f32 + 0.5)) / 0.5_f32.sqrt(),
+            rms,
+            rms * weights[i % 4],
+            (x - group.0) / (group.1 + 0.25_f32).sqrt(),
+            x / energy.sqrt().max(5.),
+        ];
+        for (op, want) in expected.into_iter().enumerate() {
+            assert!((float[op][i] - want).abs() <= 2e-6, "op {op}, lane {i}");
+        }
+    }
+    let bf_expected: Vec<_> = bf_input
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &x)| {
+            let row = i / 2 * 2;
+            let energy = bf_input[row] * bf_input[row] + bf_input[row + 1] * bf_input[row + 1];
+            bf16::from_f32(x * (energy / 2. + 0.25).sqrt().recip()).to_le_bytes()
+        })
+        .collect();
+    assert_eq!(out[5].as_bytes(), bf_expected);
+    Ok(())
+}

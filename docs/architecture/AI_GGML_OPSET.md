@@ -252,6 +252,25 @@ unless corner alignment is enabled. Bicubic uses coefficient −0.75.
 Nearest and both Pad modes run on Native CPU and Metal. Weighted
 Upscale runs on Native CPU.
 
+## Normalization (version 1)
+
+The Native CPU operators `Norm`, `RmsNorm`, `RmsNormMul`,
+`GroupNorm`, and `L2Norm` preserve the shape and dtype of FLOAT X
+with one to four positive static dimensions. Unfused `RmsNorm`
+also accepts BFLOAT16. Each takes a nonnegative FLOAT `epsilon`.
+
+`Norm` subtracts the row mean before scaling by
+`1 / sqrt(variance + epsilon)`. `RmsNorm` uses the mean square with
+no centering. `L2Norm` uses `1 / max(sqrt(sum(x²)), epsilon)`.
+`GroupNorm` accepts integer `groups` and groups the channel axis
+of right-aligned `[B,C,H,W]`. Each group spans the spatial axes and
+up to `ceil(C / groups)` consecutive channels. The last group may
+be shorter. These signatures use portable ggml CPU rounding stages.
+
+`RmsNormMul` takes FLOAT X and W, normalizes X, and multiplies by W
+during row writeout. W has X's row width. Its outer axes repeat modulo
+their extents, which must divide the corresponding right-aligned X axes.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

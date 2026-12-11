@@ -625,3 +625,8 @@ matrices, NaN payloads, signed zero and a subnormal diagonal entry.
 Run `"$FIXTURE/ggml_projection" --pad-upscale` for 95 reference results
 from signed zero-fill padding, circular padding, nearest interpolation with
 and without corner alignment, bilinear, bicubic, and antialiased downsampling.
+
+Run `"$FIXTURE/ggml_projection" --normalization` using
+`-DGGML_ACCELERATE=OFF` for 124 references. The fixture covers centered
+row normalization, RMS, uneven groups, L2 epsilon clamping, and the
+RMS-plus-multiply graph with periodic weights.

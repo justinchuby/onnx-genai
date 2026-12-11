@@ -89,6 +89,14 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         infer_ggml_upscale,
     );
+    for kind in onnx_runtime_ir::ai_ggml::normalization::Kind::ALL {
+        registry.register(
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            kind.name(),
+            1,
+            infer_ggml_normalization,
+        );
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -191,5 +199,15 @@ fn infer_ggml_upscale(
             .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
             .collect(),
     );
+    Ok(())
+}
+
+fn infer_ggml_normalization(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    ctx.set_output(0, dtype, shape.to_vec());
     Ok(())
 }
