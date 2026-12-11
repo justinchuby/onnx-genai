@@ -445,3 +445,11 @@ reference. It checks 48 outputs across FLOAT Acc, FLOAT Set, and INT32
 Set, including non-monotonic row addresses and INT32 values beyond
 FLOAT's exact integer range. Native and strict Metal tests also verify
 overlap rejection, bounds checks, and base preservation.
+
+
+### Volumetric patch extraction and convolution
+
+Run `"$FIXTURE/ggml_projection" --volume` for the pinned ggml CPU
+reference. It checks 96 values across two batches, two input channels,
+two filters, and nonunit depth stride with padding. The cases cover
+FLOAT and FLOAT16 patch outputs and convolution weights.

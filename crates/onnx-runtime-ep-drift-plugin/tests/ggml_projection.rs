@@ -4786,3 +4786,94 @@ fn check_strided_update(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_volume_cpu() -> anyhow::Result<()> {
+    check_ggml_volume(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_volume_metal() -> anyhow::Result<()> {
+    check_ggml_volume(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_volume(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::f16;
+
+    let columns = [
+        0., 1., 0., 5., 0., 2., 0., 6., 3., 0., 7., 0., 4., 0., 8., 0., 0., 9., 0., 13., 0., 10.,
+        0., 14., 11., 0., 15., 0., 12., 0., 16., 0.,
+    ];
+    let convolved = [
+        22., 28., 24., 28., -4., -4., 4., 4., 70., 76., 56., 60., -4., -4., 4., 4.,
+    ];
+    let weights = [1., 2., 3., 4., -1., 1., 1., -1.];
+    let half_bytes = |data: &[f32]| {
+        data.iter()
+            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let x_shape = [2, 2, 2, 1, 2];
+    let w_shape = [2, 2, 2, 1, 1];
+    let x_data: Vec<_> = (1..=16).map(|v| v as f32).collect();
+    let x_tensor = Tensor::from_f32(&x_shape, &x_data)?;
+    for (op, dtype) in [
+        (ai_ggml::IM2COL_3D, DataType::Float32),
+        (ai_ggml::IM2COL_3D, DataType::Float16),
+        (ai_ggml::CONV_3D, DataType::Float32),
+        (ai_ggml::CONV_3D, DataType::Float16),
+    ] {
+        let conv = op == ai_ggml::CONV_3D;
+        let out_type = if conv { DataType::Float32 } else { dtype };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
+        graph.add_input(x);
+        let mut inputs = vec![Some(x)];
+        let mut bindings = vec![("x", &x_tensor)];
+        let weights = if dtype == DataType::Float32 {
+            Tensor::from_f32(&w_shape, &weights)?
+        } else {
+            Tensor::from_raw(dtype, w_shape.to_vec(), &half_bytes(&weights))?
+        };
+        let output_shape = if conv {
+            let w = graph.create_named_value("w", dtype, static_shape(w_shape));
+            graph.add_input(w);
+            inputs.insert(0, Some(w));
+            bindings.push(("w", &weights));
+            [4, 2, 1, 2]
+        } else {
+            [4, 1, 2, 4]
+        };
+        let y = graph.create_named_value("y", out_type, static_shape(output_shape));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 0, 0]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 1, 1]));
+        if !conv {
+            node.attributes
+                .insert("kernel_shape".into(), Attribute::Ints(vec![2, 1, 1]));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let actual = session.run(&bindings)?;
+        assert_eq!(actual[0].shape, output_shape);
+        if conv {
+            assert_eq!(actual[0].to_vec_f32(), convolved);
+        } else if dtype == DataType::Float32 {
+            assert_eq!(actual[0].to_vec_f32(), columns);
+        } else {
+            assert_eq!(actual[0].as_bytes(), half_bytes(&columns));
+        }
+    }
+    Ok(())
+}

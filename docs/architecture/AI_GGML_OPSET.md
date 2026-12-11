@@ -182,6 +182,20 @@ kernel tensor's shape. This lowering accepts positive static dimensions
 and FLOAT input with FLOAT or FLOAT16 output. FLOAT16 input requires
 FLOAT16 output and passes through FLOAT during patch extraction.
 
+## Im2Col3d and Conv3d (version 1)
+
+Both take FLOAT activations in static `[N,C,D,H,W]` shape. Exporters
+split ggml's packed `N*C` axis into explicit batch and channel axes.
+The stride, symmetric padding, and dilation lists use depth-height-width
+order and default to one, zero, and one respectively.
+
+`Im2Col3d` takes a required `kernel_shape=[KD,KH,KW]` attribute and
+outputs FLOAT or FLOAT16 `[N*OD,OH,OW,C*KD*KH*KW]` in ggml patch order.
+`Conv3d` takes FLOAT or FLOAT16 weights `[O,C,KD,KH,KW]` before X and
+produces FLOAT `[N*O,OD,OH,OW]`, matching ggml's direct operator.
+For convolution the lowering extracts FLOAT patches and contracts
+them with the weights using MatMul.
+
 ## Col2Im1d (version 1)
 
 Input columns have shape `[frames,C*K]` and store K consecutive taps per

@@ -1,6 +1,7 @@
-use super::{emit_float_node, emit_node, int64_vector};
+use super::{CONV_3D, IM2COL, emit_float_node, emit_node, int64_vector};
 use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 
+#[derive(Clone, Copy)]
 struct Axis {
     input: i64,
     kernel: i64,
@@ -57,14 +58,56 @@ fn cast(graph: &mut Graph, src: ValueId, dtype: DataType) -> ValueId {
     )
 }
 
+fn shape(graph: &Graph, id: ValueId) -> Result<Vec<i64>, String> {
+    graph
+        .value(id)
+        .tensor_shape()
+        .and_then(|dims| {
+            dims.iter()
+                .map(|dim| {
+                    dim.as_static()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .map(i64::from)
+                })
+                .collect()
+        })
+        .ok_or_else(|| {
+            "declare patch input and weights with positive static INT32 dimensions".into()
+        })
+}
+
 pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
-    let ([Some(input)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-        return Err("provide Im2Col input X and one patch output".into());
+    let convolution = node.op_type == CONV_3D;
+    let volume = node.op_type != IM2COL;
+    let ([Some(output)], (input, weights)) = (
+        node.outputs.as_slice(),
+        match (convolution, node.inputs.as_slice()) {
+            (true, [Some(weights), Some(input)]) => (*input, Some(*weights)),
+            (false, [Some(input)]) => (*input, None),
+            _ => {
+                return Err(format!(
+                    "provide {} X and one output, with weights before X for Conv3d",
+                    node.op_type
+                ));
+            }
+        },
+    ) else {
+        return Err(format!("provide {} one output", node.op_type));
     };
-    let x = graph.value(*input);
-    let input_type = x.dtype;
+    let input_type = graph.value(input).dtype;
     let output_type = graph.value(*output).dtype;
-    if !matches!(
+    if volume {
+        let output_allowed = output_type == DataType::Float32
+            || (convolution && output_type == DataType::Undefined)
+            || (!convolution && output_type == DataType::Float16);
+        if input_type != DataType::Float32 || !output_allowed {
+            return Err(format!(
+                "{} requires FLOAT input and FLOAT output, or FLOAT16 output for Im2Col3d",
+                node.op_type
+            ));
+        }
+    } else if !matches!(
         (input_type, output_type),
         (DataType::Float32, DataType::Float32 | DataType::Float16)
             | (DataType::Float16, DataType::Float16)
@@ -74,31 +117,47 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 .into(),
         );
     }
-    let dims = x
-        .tensor_shape()
-        .and_then(|shape| {
-            shape
-                .iter()
-                .map(|dim| {
-                    dim.as_static()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .filter(|&n| n > 0)
-                        .map(i64::from)
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok_or("declare Im2Col X with positive static dimensions at most INT32")?;
-    let (batch, channels, height, width, rank) = match dims.as_slice() {
-        &[n, c, w] => (n, c, 1, w, 1),
-        &[n, c, h, w] => (n, c, h, w, 2),
-        _ => return Err("Im2Col X must have layout [N,C,W] or [N,C,H,W]".into()),
+    let dims = shape(graph, input)?;
+    let (batch, channels, depth, height, width, rank) = match (volume, dims.as_slice()) {
+        (false, &[n, c, w]) => (n, c, 1, 1, w, 1),
+        (false, &[n, c, h, w]) => (n, c, 1, h, w, 2),
+        (true, &[n, c, d, h, w]) => (n, c, d, h, w, 3),
+        _ => {
+            return Err(format!(
+                "{} expects [N,C,W] or [N,C,H,W] for Im2Col, or [N,C,D,H,W] for 3D operations",
+                node.op_type
+            ));
+        }
+    };
+    let filters = if let Some(weights) = weights {
+        let wdims = shape(graph, weights)?;
+        let &[filters, wc, kd, kh, kw] = wdims.as_slice() else {
+            return Err("Conv3d weights must have shape [O,C,KD,KH,KW]".into());
+        };
+        if wc != channels
+            || !matches!(
+                graph.value(weights).dtype,
+                DataType::Float32 | DataType::Float16
+            )
+        {
+            return Err(
+                "Conv3d requires FLOAT or FLOAT16 weights with the same input channel count as X"
+                    .into(),
+            );
+        }
+        Some((filters, [kd, kh, kw]))
+    } else {
+        None
     };
     for name in node.attributes.keys() {
         if !matches!(
             name.as_str(),
             "kernel_shape" | "strides" | "pads" | "dilations"
         ) {
-            return Err(format!("remove unsupported Im2Col attribute {name:?}"));
+            return Err(format!(
+                "remove unsupported {} attribute {name:?}",
+                node.op_type
+            ));
         }
     }
     let attribute = |name, default, min| match node.attr(name) {
@@ -113,7 +172,16 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             "declare Im2Col {name} with {rank} spatial INT32 values >= {min}"
         )),
     };
-    let kernel = attribute("kernel_shape", 1, 1)?;
+    let kernel = if let Some((_, kernel)) = filters {
+        if node.attr("kernel_shape").is_some() {
+            return Err(
+                "remove Conv3d kernel_shape; the weights specify the kernel geometry".into(),
+            );
+        }
+        kernel.to_vec()
+    } else {
+        attribute("kernel_shape", 1, 1)?
+    };
     let strides = attribute("strides", 1, 1)?;
     let pads = attribute("pads", 0, i64::from(i32::MIN))?;
     let dilations = attribute("dilations", 1, 1)?;
@@ -124,8 +192,20 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         pads[rank - 1],
         dilations[rank - 1],
     )?;
-    let h = if rank == 2 {
-        Axis::new(height, kernel[0], strides[0], pads[0], dilations[0])?
+    let h = if rank >= 2 {
+        let axis = rank - 2;
+        Axis::new(
+            height,
+            kernel[axis],
+            strides[axis],
+            pads[axis],
+            dilations[axis],
+        )?
+    } else {
+        Axis::new(1, 1, 1, 0, 1)?
+    };
+    let d = if volume {
+        Axis::new(depth, kernel[0], strides[0], pads[0], dilations[0])?
     } else {
         Axis::new(1, 1, 1, 0, 1)?
     };
@@ -135,14 +215,20 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             .filter(|&size| size <= (i64::from(i32::MAX) - 3))
             .ok_or("Im2Col tensor extent exceeds INT32; use smaller input or patch geometry")
     };
-    let pixels = product(&[height, width])?;
+    let pixels = product(&[depth, height, width])?;
     product(&[batch, channels, pixels + 1])?;
-    let positions = product(&[h.output, w.output])?;
-    let taps = product(&[h.kernel, w.kernel])?;
+    let positions = product(&[d.output, h.output, w.output])?;
+    let taps = product(&[d.kernel, h.kernel, w.kernel])?;
     let per_channel = product(&[positions, taps])?;
     let patch_size = product(&[channels, taps])?;
     product(&[batch, positions, patch_size])?;
-    let output_shape = if rank == 2 {
+    let output_shape = if let Some((filters, _)) = filters {
+        product(&[filters, patch_size])?;
+        product(&[batch, filters, positions])?;
+        vec![batch * filters, d.output, h.output, w.output]
+    } else if volume {
+        vec![batch * d.output, h.output, w.output, patch_size]
+    } else if rank == 2 {
         vec![batch, h.output, w.output, patch_size]
     } else {
         vec![batch, w.output, patch_size]
@@ -165,23 +251,28 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     table
         .try_reserve_exact(per_channel as usize)
         .map_err(|_| "cannot allocate Im2Col lookup table; use smaller patch geometry")?;
-    for oh in 0..h.output {
-        for ow in 0..w.output {
-            for kh in 0..h.kernel {
-                for kw in 0..w.kernel {
-                    let pixel = h
-                        .source(oh, kh)
-                        .zip(w.source(ow, kw))
-                        .map_or(pixels, |(y, x)| y * width + x);
-                    table.push(pixel);
+    for od in 0..d.output {
+        for oh in 0..h.output {
+            for ow in 0..w.output {
+                for kd in 0..d.kernel {
+                    for kh in 0..h.kernel {
+                        for kw in 0..w.kernel {
+                            let pixel = d
+                                .source(od, kd)
+                                .zip(h.source(oh, kh))
+                                .zip(w.source(ow, kw))
+                                .map_or(pixels, |((z, y), x)| (z * height + y) * width + x);
+                            table.push(pixel);
+                        }
+                    }
                 }
             }
         }
     }
     let src = if input_type == DataType::Float16 {
-        cast(graph, *input, DataType::Float32)
+        cast(graph, input, DataType::Float32)
     } else {
-        *input
+        input
     };
     let flattened = reshape(graph, src, &[batch, channels, pixels]);
     let sentinel = int64_vector(graph, &[0, 0, 0, 0, 0, 1]);
@@ -204,6 +295,35 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         DataType::Float32,
         [("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
     );
+    let patches = if let (Some(weights), Some((filters, _))) = (weights, filters) {
+        let weights = if graph.value(weights).dtype == DataType::Float16 {
+            cast(graph, weights, DataType::Float32)
+        } else {
+            weights
+        };
+        let weights = reshape(graph, weights, &[filters, patch_size]);
+        let weights = emit_node(
+            graph,
+            "Transpose",
+            13,
+            vec![Some(weights)],
+            DataType::Float32,
+            [("perm", Attribute::Ints(vec![1, 0]))],
+        );
+        let input = reshape(graph, patches, &[batch * positions, patch_size]);
+        let matrix = emit_float_node(graph, "MatMul", 13, vec![Some(input), Some(weights)]);
+        let matrix = reshape(graph, matrix, &[batch, positions, filters]);
+        emit_node(
+            graph,
+            "Transpose",
+            13,
+            vec![Some(matrix)],
+            DataType::Float32,
+            [("perm", Attribute::Ints(vec![0, 2, 1]))],
+        )
+    } else {
+        patches
+    };
     let mut result = if output_type == DataType::Float16 {
         let patches = reshape(graph, patches, &output_shape);
         let mut cast = Node::new(node.id, "Cast", vec![Some(patches)], vec![*output]);

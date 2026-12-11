@@ -610,7 +610,52 @@ static void strided_update_reference(void) {
     ggml_free(ctx);
 }
 
+static void volume_reference(void) {
+    const float columns[] = {
+        0, 1, 0, 5, 0, 2, 0, 6, 3, 0, 7, 0, 4, 0, 8, 0,
+        0, 9, 0, 13, 0, 10, 0, 14, 11, 0, 15, 0, 12, 0, 16, 0,
+    };
+    const float convolved[] = { 22, 28, 24, 28, -4, -4, 4, 4, 70, 76, 56, 60, -4, -4, 4, 4 };
+    const float weight_data[] = { 1, 2, 3, 4, -1, 1, 1, -1 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 64 << 20 });
+    require(ctx != NULL, "cannot initialize volumetric graph");
+    struct ggml_tensor *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 1, 2, 4);
+    for (int i = 0; i < 16; ++i) {
+        ((float *) x->data)[i] = (float) (i + 1);
+    }
+    for (int half = 0; half <= 1; ++half) {
+        const enum ggml_type type = half ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        struct ggml_tensor *w = ggml_new_tensor_4d(ctx, type, 1, 1, 2, 4);
+        for (int i = 0; i < 8; ++i) {
+            if (half) ((ggml_fp16_t *) w->data)[i] = ggml_fp32_to_fp16(weight_data[i]);
+            else ((float *) w->data)[i] = weight_data[i];
+        }
+        struct ggml_tensor *patch = ggml_im2col_3d(ctx, w, x, 2, 1, 1, 2, 0, 0, 1, 1, 1, 1, type);
+        struct ggml_tensor *y = ggml_conv_3d_direct(ctx, w, x, 1, 1, 2, 0, 0, 1, 1, 1, 1, 2, 2, 2);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, patch);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU volumetric graph failed");
+        require(ggml_nelements(patch) == 32 && ggml_nelements(y) == 16,
+                "ggml volumetric output size mismatch");
+        for (int i = 0; i < 32; ++i) {
+            const float value = half ? ggml_fp16_to_fp32(((const ggml_fp16_t *) patch->data)[i])
+                                     : ((const float *) patch->data)[i];
+            require(value == columns[i], "ggml Im2Col3d output order or value differed");
+        }
+        require(memcmp(y->data, convolved, sizeof(convolved)) == 0,
+                "ggml Conv3d output order or value differed");
+    }
+    puts("ggml Im2Col3d and Conv3d matched all 96 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--volume") == 0) {
+        volume_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--strided-update") == 0) {
         strided_update_reference();
         return 0;

@@ -60,6 +60,8 @@ pub const CONV_TRANSPOSE_2D: &str = "ConvTranspose2d";
 pub const CONV_2D: &str = "Conv2d";
 pub const CONV_2D_DW: &str = "Conv2dDw";
 pub const OUT_PROD: &str = "OutProd";
+pub const IM2COL_3D: &str = "Im2Col3d";
+pub const CONV_3D: &str = "Conv3d";
 pub const IM2COL: &str = "Im2Col";
 pub const SOLVE_TRI: &str = "SolveTri";
 pub const SET_ROWS: &str = "SetRows";
@@ -114,7 +116,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         CONV_TRANSPOSE_1D | CONV_TRANSPOSE_2D => return conv_transpose::lower(graph, node),
         CONV_2D | CONV_2D_DW => return conv2d::lower(graph, node),
         OUT_PROD => return out_prod::lower(graph, node),
-        IM2COL => return im2col::lower(graph, node),
+        IM2COL | IM2COL_3D | CONV_3D => return im2col::lower(graph, node),
         SOLVE_TRI => return solve_tri::lower(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),

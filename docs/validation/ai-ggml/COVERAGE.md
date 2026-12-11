@@ -36,7 +36,8 @@ not infer model support from a standalone operator fixture.
 | Standard ONNX candidate | `GGML_OP_DIAG`, `GGML_OP_UPSCALE`, `GGML_OP_PAD`, `GGML_OP_ARANGE`, `GGML_OP_FILL` | Geometry, sequence, and fill operators. Verify resize coordinates, range rounding, padding modes, and in-place fill semantics. |
 | Registered | `GGML_OP_ADD_ID` | `AddId` checks expert IDs and preserves skipped routes bit-for-bit. See the independent indexed expert bias fixture. |
 | Registered | `GGML_OP_ACC`, `GGML_OP_SET` | `Acc` and `Set` preserve functional results for disjoint in-bounds element ranges. Physical aliasing requires separate execution evidence. |
-| Open inference work | `GGML_OP_IM2COL_3D`, `GGML_OP_CONV_3D`, `GGML_OP_WIN_PART`, `GGML_OP_WIN_UNPART`, `GGML_OP_GET_REL_POS`, `GGML_OP_ADD_REL_POS` | Volumetric convolution or vision-specific geometry and relative position. No dedicated ai.ggml wire coverage. |
+| Registered | `GGML_OP_IM2COL_3D`, `GGML_OP_CONV_3D` | `Im2Col3d` and direct `Conv3d` with explicit batch and channel axes. See the volumetric fixtures. |
+| Open inference work | `GGML_OP_WIN_PART`, `GGML_OP_WIN_UNPART`, `GGML_OP_GET_REL_POS`, `GGML_OP_ADD_REL_POS` | Vision-specific window geometry and relative position. No dedicated ai.ggml wire coverage. |
 | Mixed unary coverage | `GGML_OP_UNARY` | Some subtypes have standard ONNX candidates. See subtype inventory below. |
 | Backward and training inventory | `GGML_OP_REPEAT_BACK`, `GGML_OP_SILU_BACK`, `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_ROPE_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD`, `GGML_OP_SIGMOID_BACK` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
@@ -69,7 +70,7 @@ scalar layouts. Removed IDs are excluded.
 
 - Exercise `AddId` within full MoE graph exports for the gate, up, and down
   expert biases in [llama-graph.cpp](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/src/llama-graph.cpp).
-- The remaining 3D geometry, relative position, and softmax or RoPE parameter
+- The remaining window geometry, relative position, and softmax or RoPE parameter
   forms need a graph export and execution fixture before a coverage claim.
 - Once the wire paths are available, validate complete GGUF models with the
   [llama.cpp comparison tooling](../../../scripts/gguf_llama_conformance/README.md).
