@@ -1,3 +1,6 @@
+#[path = "packed_codecs/iq.rs"]
+pub(crate) mod iq;
+
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
@@ -18,29 +21,30 @@ pub(super) fn is_dequantize(node: &Node, opset: u64) -> bool {
 }
 
 pub(super) fn supports_format(format: Format) -> bool {
-    matches!(
-        format,
-        Format::Q4_0
-            | Format::Q4_1
-            | Format::Q5_0
-            | Format::Q5_1
-            | Format::Q8_0
-            | Format::Q8_1
-            | Format::Q2K
-            | Format::Q3K
-            | Format::Q4K
-            | Format::Q5K
-            | Format::Q6K
-            | Format::Q8K
-            | Format::Iq4Nl
-            | Format::Iq4Xs
-            | Format::Tq1_0
-            | Format::Tq2_0
-            | Format::Mxfp4
-            | Format::Nvfp4
-            | Format::Q1_0
-            | Format::Q2_0
-    )
+    iq::needs_grid(format)
+        || matches!(
+            format,
+            Format::Q4_0
+                | Format::Q4_1
+                | Format::Q5_0
+                | Format::Q5_1
+                | Format::Q8_0
+                | Format::Q8_1
+                | Format::Q2K
+                | Format::Q3K
+                | Format::Q4K
+                | Format::Q5K
+                | Format::Q6K
+                | Format::Q8K
+                | Format::Iq4Nl
+                | Format::Iq4Xs
+                | Format::Tq1_0
+                | Format::Tq2_0
+                | Format::Mxfp4
+                | Format::Nvfp4
+                | Format::Q1_0
+                | Format::Q2_0
+        )
 }
 
 fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
@@ -132,12 +136,12 @@ impl Kernel for Dequantize {
             let source = flat_program(grid, &[DECODE_START, &decode_program(format), DECODE_END])
                 .replace("args.block", &block.to_string())
                 .replace("args.bytes", &bytes.to_string());
-            let result = builder.named_shader_grid(
-                [(c"src", input)],
-                [1, 1, 1, count],
-                Some(grid),
-                &source,
-            )?;
+            let mut inputs = vec![(c"src", input)];
+            if iq::needs_grid(self.metadata.format()) {
+                inputs.push((c"iq_table", iq::bind(&mut builder)?));
+            }
+            let result =
+                builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
             let packed = match storage {
                 1 => Some(WordFormat::Float16),
                 2 => Some(WordFormat::BFloat16),
@@ -270,12 +274,12 @@ impl Kernel for PackedGather {
             .replace("args.width", &layout.row_elements.to_string())
             .replace("args.block", &block.to_string())
             .replace("args.bytes", &bytes.to_string());
-            let result = builder.named_shader_grid(
-                [(c"src", bank), (c"indices", indices)],
-                [1, 1, 1, count],
-                Some(grid),
-                &source,
-            )?;
+            let mut inputs = vec![(c"src", bank), (c"indices", indices)];
+            if iq::needs_grid(self.metadata.format()) {
+                inputs.push((c"iq_table", iq::bind(&mut builder)?));
+            }
+            let result =
+                builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
             let packed = match storage {
                 1 => Some(WordFormat::Float16),
                 2 => Some(WordFormat::BFloat16),
@@ -658,6 +662,7 @@ pub(super) fn decode_program(format: i32) -> String {
             read(&mut code, "byte", "4 + i");
             code.push_str(Q8);
         }
+        16..=19 | 21 | 22 | 29 => iq::decode(&mut code, format),
         20 | 23 => {
             half(&mut code, "delta", 0);
             if format == 23 {

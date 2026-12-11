@@ -577,6 +577,16 @@ impl Kernel for PackedGrouped {
                         .map(|source| ([1, 1, rows, output_width as i32], source)),
                     self.mixture
                         .map(|count| [1, 1, token_count as i32, count as i32]),
+                    [
+                        packed_codecs::iq::needs_grid(self.metadata.format())
+                            || self
+                                .up
+                                .as_ref()
+                                .is_some_and(|bank| packed_codecs::iq::needs_grid(bank.format())),
+                        self.down
+                            .as_ref()
+                            .is_some_and(|bank| packed_codecs::iq::needs_grid(bank.format())),
+                    ],
                 )?;
                 *compiled = Some(ExpertGraph {
                     key,

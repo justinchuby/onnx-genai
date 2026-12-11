@@ -1119,28 +1119,7 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
     let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
     let ids = Tensor::from_i64(&[3], &[-1, 0, 1])?;
     let bad = Tensor::from_i64(&[3], &[-3, 0, 1])?;
-    for format in [
-        Format::Q4_0,
-        Format::Q4_1,
-        Format::Q5_0,
-        Format::Q5_1,
-        Format::Q8_0,
-        Format::Q8_1,
-        Format::Q2K,
-        Format::Q3K,
-        Format::Q4K,
-        Format::Q5K,
-        Format::Q6K,
-        Format::Q8K,
-        Format::Tq1_0,
-        Format::Tq2_0,
-        Format::Mxfp4,
-        Format::Nvfp4,
-        Format::Q1_0,
-        Format::Q2_0,
-        Format::Iq4Nl,
-        Format::Iq4Xs,
-    ] {
+    for &format in Format::ALL {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
         graph
@@ -1211,27 +1190,7 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
             .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
     );
     let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
-    for format in [
-        Format::Q4_0,
-        Format::Q4_1,
-        Format::Q5_0,
-        Format::Q5_1,
-        Format::Q8_1,
-        Format::Q2K,
-        Format::Q3K,
-        Format::Q4K,
-        Format::Q5K,
-        Format::Q6K,
-        Format::Q8K,
-        Format::Tq1_0,
-        Format::Tq2_0,
-        Format::Mxfp4,
-        Format::Nvfp4,
-        Format::Q1_0,
-        Format::Q2_0,
-        Format::Iq4Nl,
-        Format::Iq4Xs,
-    ] {
+    for &format in Format::ALL {
         let (width, bytes) = format.block();
         let depth = 2 * width;
         let mut graph = Graph::new();
@@ -1362,26 +1321,7 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
     );
     let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
     let ids = Tensor::from_i64(&[1, 3], &[1, 0, 1])?;
-    for format in [
-        Format::Q4_0,
-        Format::Q4_1,
-        Format::Q5_0,
-        Format::Q5_1,
-        Format::Q8_0,
-        Format::Q8_1,
-        Format::Q3K,
-        Format::Q5K,
-        Format::Q6K,
-        Format::Q8K,
-        Format::Tq1_0,
-        Format::Tq2_0,
-        Format::Mxfp4,
-        Format::Nvfp4,
-        Format::Q1_0,
-        Format::Q2_0,
-        Format::Iq4Nl,
-        Format::Iq4Xs,
-    ] {
+    for &format in Format::ALL {
         let depth = format.block().0;
         let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;
         let mut graph = graph(packed, true, [2, 1, depth], 3, format.name());
@@ -1423,6 +1363,20 @@ fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
         std::env::var_os("NXRT_GGML_PROJECTION_DIR")
             .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
     );
+    for (hidden, formats) in [
+        (32, [Format::Q4_0, Format::Q4K, Format::Q5_0]),
+        (256, [Format::Iq2Xs, Format::Q4K, Format::Iq3S]),
+    ] {
+        check_mixed_codec_expert_metal(&directory, hidden, formats)?;
+    }
+    Ok(())
+}
+
+fn check_mixed_codec_expert_metal(
+    directory: &std::path::Path,
+    hidden: usize,
+    [gate_format, up_format, down_format]: [onnx_runtime_ir::dequantize_packed::Format; 3],
+) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
         .opset_imports
@@ -1434,7 +1388,7 @@ fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
     graph.add_input(ids);
     graph.add_output(output);
     let mut bank = |format, rows, depth| -> anyhow::Result<_> {
-        let (packed, decoded) = codec_reference_bank(&directory, format, rows, depth)?;
+        let (packed, decoded) = codec_reference_bank(directory, format, rows, depth)?;
         let id = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
         graph.initializers.insert(
             id,
@@ -1446,9 +1400,9 @@ fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
         );
         Ok((id, decoded))
     };
-    let (gate, gate_ref) = bank(Format::Q4_0, 32, 256)?;
-    let (up, up_ref) = bank(Format::Q4K, 32, 256)?;
-    let (down, down_ref) = bank(Format::Q5_0, 1, 32)?;
+    let (gate, gate_ref) = bank(gate_format, hidden, 256)?;
+    let (up, up_ref) = bank(up_format, hidden, 256)?;
+    let (down, down_ref) = bank(down_format, 1, hidden)?;
     let mut node = Node::new(
         NodeId(0),
         ai_ggml::PACKED_EXPERT_MLP,
@@ -1457,13 +1411,15 @@ fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
     );
     node.domain = ai_ggml::DOMAIN.into();
     node.attributes
-        .insert("shape".into(), Attribute::Ints(vec![2, 32, 256]));
-    node.attributes
-        .insert("down_shape".into(), Attribute::Ints(vec![2, 1, 32]));
+        .insert("shape".into(), Attribute::Ints(vec![2, hidden as i64, 256]));
+    node.attributes.insert(
+        "down_shape".into(),
+        Attribute::Ints(vec![2, 1, hidden as i64]),
+    );
     for (key, format) in [
-        ("format", Format::Q4_0),
-        ("up_format", Format::Q4K),
-        ("down_format", Format::Q5_0),
+        ("format", gate_format),
+        ("up_format", up_format),
+        ("down_format", down_format),
     ] {
         node.attributes.insert(
             key.into(),

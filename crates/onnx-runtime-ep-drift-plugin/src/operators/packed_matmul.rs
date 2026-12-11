@@ -342,18 +342,15 @@ impl Kernel for PackedMatMul {
                                 &codec_dot(format, row_bytes),
                             )
                         };
-                        if subgroup {
-                            builder::subgroup_matrix(api, activation, words, output, &source)?
-                        } else {
-                            builder::packed_matrix(
-                                api,
-                                activation,
-                                words,
-                                output,
-                                partials as i32,
-                                &source,
-                            )?
-                        }
+                        builder::codec_matrix(
+                            api,
+                            activation,
+                            words,
+                            output,
+                            if subgroup { 0 } else { partials as i32 },
+                            &source,
+                            packed_codecs::iq::needs_grid(format),
+                        )?
                     } else if row_count == 1 && k >= HALF_VALUES_PER_PARTIAL && k.is_multiple_of(4)
                     {
                         let half_partials = k.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
