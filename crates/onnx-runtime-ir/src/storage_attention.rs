@@ -691,7 +691,9 @@ mod tests {
         let source = f
             .graph
             .create_value(DataType::Float32, f.graph.value(rounded).shape.clone());
-        f.graph.inputs.retain(|value| *value != rounded);
+        let mut inputs = f.graph.inputs.clone();
+        inputs.retain(|value| *value != rounded);
+        f.graph.set_inputs(inputs);
         f.graph.add_input(source);
         let mut rounding = Node::new(NodeId(0), "Cast", vec![Some(source)], vec![rounded]);
         rounding
@@ -740,7 +742,9 @@ mod tests {
             Recognition::Declined(reason) if reason.contains("itself published")
         ));
         drop(session);
-        f.graph.outputs.retain(|value| *value != f.wide_present);
+        let mut outputs = f.graph.outputs.clone();
+        outputs.retain(|value| *value != f.wide_present);
+        f.graph.set_outputs(outputs);
         f.graph.value_mut(f.past).dtype = DataType::BFloat16;
         let session = MatchSession::new(&f.graph).unwrap();
         assert!(matches!(
