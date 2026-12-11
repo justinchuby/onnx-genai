@@ -1252,7 +1252,59 @@ static void fp8_packed_add_reference(void) {
     ggml_free(ctx);
 }
 
+static void scalar_arithmetic_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize scalar arithmetic graph");
+    const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    const float x[] = { 0, -0.f, 1, -2, 2, NAN, INFINITY, -INFINITY };
+    const float expected[][8] = {
+        { .5f, .5f, 2.5f, -3.5f, 4.5f, NAN, INFINITY, -INFINITY },
+        { -0.f, -0.f, 1, -0.f, 1, 1, 1, -0.f },
+        { 2, 2, 2, 2, 2, 2, 2, 2 },
+    };
+    for (int t = 0; t < 3; ++t) {
+        struct ggml_tensor *input = ggml_new_tensor_1d(ctx, types[t], 8);
+        if (types[t] == GGML_TYPE_F32) {
+            memcpy(input->data, x, sizeof(x));
+        } else if (types[t] == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(x, input->data, 8);
+        } else {
+            ggml_fp32_to_bf16_row(x, input->data, 8);
+        }
+        struct ggml_tensor *outputs[] = {
+            ggml_scale_bias(ctx, input, 2.f, .5f),
+            ggml_clamp(ctx, input, -0.f, 1.f),
+            ggml_clamp(ctx, input, 2.f, 1.f),
+        };
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        for (int op = 0; op < 3; ++op) ggml_build_forward_expand(graph, outputs[op]);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU scalar arithmetic failed");
+        for (int op = 0; op < 3; ++op) {
+            float got[8];
+            if (types[t] == GGML_TYPE_F32) {
+                memcpy(got, outputs[op]->data, sizeof(got));
+            } else if (types[t] == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row(outputs[op]->data, got, 8);
+            } else {
+                ggml_bf16_to_fp32_row(outputs[op]->data, got, 8);
+            }
+            for (int lane = 0; lane < 8; ++lane) {
+                float want = expected[op][lane];
+                require(isnan(want) ? isnan(got[lane]) : memcmp(&got[lane], &want, sizeof(float)) == 0,
+                        "ggml Scale or Clamp output differed");
+            }
+        }
+    }
+    puts("ggml Scale and Clamp matched all 72 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--scalar-arithmetic") == 0) {
+        scalar_arithmetic_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--fp8-packed-add") == 0) {
         fp8_packed_add_reference();
         return 0;

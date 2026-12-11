@@ -598,3 +598,7 @@ checks that the runtime emits a zero payload for that block.
 Run `"$FIXTURE/ggml_projection" --fp8-packed-add` to check 12 F8_E4M3
 output bytes, including ties to even, subnormal carry, signed zero,
 infinity saturation, and canonical NaNs.
+
+Run `"$FIXTURE/ggml_projection" --scalar-arithmetic` for 72 reference
+outputs from Scale with bias and Clamp. The fixture checks three dtypes,
+NaN, signed zero, infinities, and inverted bounds.

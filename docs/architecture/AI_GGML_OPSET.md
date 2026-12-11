@@ -158,6 +158,20 @@ Native CPU emits a zero scale and zero payload. The pinned ggml CPU
 traits have no packed Add encoder for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 IQ2_S, IQ3_XXS or IQ3_S. Use FLOAT-output AddCast for those encodings.
 
+## Scalar arithmetic (version 1)
+
+`Scale(X)` takes a FLOAT `scale` and optional FLOAT `bias` with
+default zero. It multiplies then adds in FLOAT, with one final cast to
+the input type. A zero bias on FLOAT input uses multiplication alone.
+Upstream vector kernels that contract multiply-add can differ in the
+last bits.
+
+`Clamp(X)` takes FLOAT attributes `min` and `max`. It computes
+`upper = x < max ? x : max`, followed by
+`upper > min ? upper : min`. This preserves operand choice on ties,
+NaNs and inverted bounds. Both operators preserve X's dtype and shape
+and accept FLOAT, FLOAT16 or BFLOAT16 with one to four static dimensions.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

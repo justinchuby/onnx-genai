@@ -6069,3 +6069,100 @@ fn ggml_fp8_packed_add_cpu() -> anyhow::Result<()> {
     assert_eq!(out[0].as_bytes(), expected);
     Ok(())
 }
+
+#[test]
+fn ggml_scalar_arithmetic_cpu() -> anyhow::Result<()> {
+    check_scalar_arithmetic(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_scalar_arithmetic_metal() -> anyhow::Result<()> {
+    check_scalar_arithmetic(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_scalar_arithmetic(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+
+    let values = [
+        0.,
+        -0.,
+        1.,
+        -2.,
+        2.,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let encode = |value: f32| match dtype {
+            DataType::Float32 => value.to_le_bytes().to_vec(),
+            DataType::Float16 => f16::from_f32(value).to_le_bytes().to_vec(),
+            _ => bf16::from_f32(value).to_le_bytes().to_vec(),
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", dtype, static_shape([values.len()]));
+        graph.add_input(x);
+        for (name, op, attrs) in [
+            ("scaled", ai_ggml::SCALE, [("scale", 2.), ("bias", 0.5)]),
+            ("clamped", ai_ggml::CLAMP, [("min", -0.), ("max", 1.)]),
+            ("inverted", ai_ggml::CLAMP, [("min", 2.), ("max", 1.)]),
+        ] {
+            let out = graph.create_named_value(name, dtype, static_shape([values.len()]));
+            graph.add_output(out);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![out]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .extend(attrs.map(|(key, value)| (key.into(), Attribute::Float(value))));
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("unexpected".into(), Attribute::Int(0));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("requires FLOAT")
+            );
+            graph.insert_node(node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let raw: Vec<_> = values.into_iter().flat_map(encode).collect();
+        let input = Tensor::from_raw(dtype, vec![values.len()], &raw)?;
+        let output = session.run(&[("x", &input)])?;
+        for (out, expected) in output.iter().zip([
+            [
+                0.5,
+                0.5,
+                2.5,
+                -3.5,
+                4.5,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ],
+            [-0., -0., 1., -0., 1., 1., 1., -0.],
+            [2.; 8],
+        ]) {
+            assert_eq!(out.dtype, dtype);
+            for (actual, value) in out.as_bytes().chunks_exact(dtype.byte_size()).zip(expected) {
+                if value.is_nan() {
+                    let nan = match dtype {
+                        DataType::Float32 => f32::from_le_bytes(actual.try_into()?).is_nan(),
+                        DataType::Float16 => f16::from_le_bytes(actual.try_into()?).is_nan(),
+                        _ => bf16::from_le_bytes(actual.try_into()?).is_nan(),
+                    };
+                    assert!(nan);
+                } else {
+                    assert_eq!(actual, encode(value), "{dtype:?}, value {value:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
