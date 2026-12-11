@@ -478,3 +478,11 @@ Run `"$FIXTURE/ggml_projection" --softmax` for the pinned ggml CPU
 reference. It verifies 144 probabilities across FLOAT and FLOAT16
 masks, mask repetition across batches and heads, extra mask query
 rows, head slopes for a non-power-of-two count, and per-head sinks.
+
+
+### Scalar-position rotary embeddings
+
+Run `"$FIXTURE/ggml_projection" --rope` for the pinned ggml CPU reference.
+It verifies 72 outputs across adjacent and split-half layouts, negative
+positions, channel offsets, frequency divisors, and fractional YaRN
+correction bounds in FLOAT, FLOAT16, and BFLOAT16.

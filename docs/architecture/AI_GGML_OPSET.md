@@ -124,6 +124,23 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## Rope (version 1)
+
+Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions
+`[T]`, and optional FLOAT frequency factors. X and output share
+FLOAT, FLOAT16, or BFLOAT16. `mode` is `normal` for adjacent pairs
+or `neox` for split halves. An even `offset` defaults to zero.
+The positive even `rotary_dim` and offset select the rotated channels.
+The factor vector must cover at least `rotary_dim/2` pairs.
+
+`freq_base`, `freq_scale`, and `attn_factor` default to 10000, 1,
+and 1. For YaRN, set `ext_factor`, `n_ctx_orig`, `beta_fast`,
+and `beta_slow`. `truncate` defaults to one and controls correction
+bound rounding. Rotation uses FLOAT arithmetic. Lower-precision
+unrotated channels pass through FLOAT conversion, which can change
+NaN payload bits. Multi-stream, interleaved multimodal, vision, and
+backward variants still need separate parity coverage.
+
 ## SoftMax (version 1)
 
 The FLOAT input has one to four static axes, right-aligned to

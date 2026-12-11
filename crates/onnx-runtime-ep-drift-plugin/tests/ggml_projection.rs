@@ -5183,3 +5183,123 @@ fn check_ggml_softmax(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_rope_cpu() -> anyhow::Result<()> {
+    check_ggml_rope(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_rope_metal() -> anyhow::Result<()> {
+    check_ggml_rope(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_rope(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+
+    let input: Vec<_> = (1..=12).map(|v| v as f32).collect();
+    let expected = [
+        [
+            1.,
+            2.,
+            6.233488,
+            -0.45400453,
+            7.911232,
+            5.720568,
+            7.,
+            8.,
+            -11.672894,
+            12.106033,
+            7.3003907,
+            18.99386,
+        ],
+        [
+            1., 2., 4.4083123, 7.6983905, -6.427419, 5.7998977, 7., 8., -13.984301, 3.9237001,
+            -12.858293, 20.507044,
+        ],
+    ];
+    let encode = |dtype, data: &[f32]| {
+        data.iter()
+            .flat_map(|&v| {
+                let bits = if dtype == DataType::Float16 {
+                    f16::from_f32(v).to_bits()
+                } else {
+                    bf16::from_f32(v).to_bits()
+                };
+                bits.to_le_bytes()
+            })
+            .collect::<Vec<_>>()
+    };
+    for (layout, mode) in ["normal", "neox"].into_iter().enumerate() {
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let x = graph.create_named_value("x", dtype, static_shape([2, 1, 6]));
+            let pos = graph.create_named_value("positions", DataType::Int32, static_shape([2]));
+            let factors = graph.create_named_value("factors", DataType::Float32, static_shape([3]));
+            let y = graph.create_named_value("y", dtype, static_shape([2, 1, 6]));
+            for id in [x, pos, factors] {
+                graph.add_input(id);
+            }
+            graph.add_output(y);
+            let mut node = Node::new(
+                NodeId(0),
+                ai_ggml::ROPE,
+                vec![Some(x), Some(pos), Some(factors)],
+                vec![y],
+            );
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            for (key, v) in [
+                ("rotary_dim", 4),
+                ("offset", 2),
+                ("n_ctx_orig", 16),
+                ("truncate", 0),
+            ] {
+                node.attributes.insert(key.into(), Attribute::Int(v));
+            }
+            for (key, v) in [
+                ("freq_base", 4.),
+                ("freq_scale", 0.5),
+                ("ext_factor", layout as f32),
+                ("attn_factor", 1.25),
+                ("beta_fast", 2.),
+                ("beta_slow", 1.),
+            ] {
+                node.attributes.insert(key.into(), Attribute::Float(v));
+            }
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let x = if dtype == DataType::Float32 {
+                Tensor::from_f32(&[2, 1, 6], &input)?
+            } else {
+                Tensor::from_raw(dtype, vec![2, 1, 6], &encode(dtype, &input))?
+            };
+            let positions: Vec<_> = [-2i32, 3].into_iter().flat_map(i32::to_le_bytes).collect();
+            let positions = Tensor::from_raw(DataType::Int32, vec![2], &positions)?;
+            let factors = Tensor::from_f32(&[3], &[1., 2., 3.])?;
+            let outputs =
+                session.run(&[("x", &x), ("positions", &positions), ("factors", &factors)])?;
+            assert_eq!(outputs[0].shape, [2, 1, 6]);
+            if dtype == DataType::Float32 {
+                for (a, b) in outputs[0].to_vec_f32().into_iter().zip(expected[layout]) {
+                    assert!((a - b).abs() < 8e-6, "Rope {mode}: {a} vs {b}");
+                }
+            } else {
+                assert_eq!(
+                    outputs[0].as_bytes(),
+                    encode(dtype, &expected[layout]),
+                    "{mode} {dtype:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

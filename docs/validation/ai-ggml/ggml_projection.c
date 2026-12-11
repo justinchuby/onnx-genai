@@ -777,7 +777,60 @@ static void softmax_reference(void) {
     ggml_free(ctx);
 }
 
+static void rope_reference(void) {
+    const float expected[][12] = {
+        { 1, 2, 6.23348808f, -.454004526f, 7.91123199f, 5.72056818f,
+          7, 8, -11.6728935f, 12.1060333f, 7.30039072f, 18.9938602f },
+        { 1, 2, 4.40831232f, 7.69839048f, -6.42741919f, 5.79989767f,
+          7, 8, -13.9843006f, 3.92370009f, -12.8582926f, 20.5070438f },
+    };
+    const int32_t positions[] = { -2, 3 };
+    const float factors[] = { 1, 2, 3 };
+    const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize Rope graph");
+    struct ggml_tensor *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    struct ggml_tensor *freq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    memcpy(pos->data, positions, sizeof(positions));
+    memcpy(freq->data, factors, sizeof(factors));
+    for (int precision = 0; precision < 3; ++precision) {
+        struct ggml_tensor *x = ggml_new_tensor_3d(ctx, types[precision], 6, 1, 2);
+        for (int i = 0; i < 12; ++i) {
+            const float v = (float) (i + 1);
+            if (precision == 0) ((float *) x->data)[i] = v;
+            else if (precision == 1) ((ggml_fp16_t *) x->data)[i] = ggml_fp32_to_fp16(v);
+            else ((ggml_bf16_t *) x->data)[i] = ggml_fp32_to_bf16(v);
+        }
+        for (int mode = 0; mode < 2; ++mode) {
+            struct ggml_tensor *y = ggml_rope_ext(ctx, x, pos, freq, 4,
+                mode ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL,
+                16, 4.f, .5f, mode ? 1.f : 0.f, 1.25f, 2.f, 1.f);
+            ggml_rope_set_offset(y, 2);
+            ggml_rope_set_truncate(y, false);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU scalar-position Rope failed");
+            for (int i = 0; i < 12; ++i) {
+                const float want = expected[mode][i];
+                if (precision == 0)
+                    require(fabsf(((const float *) y->data)[i] - want) < 8e-6f, "ggml FP32 Rope differed");
+                else if (precision == 1)
+                    require(((const ggml_fp16_t *) y->data)[i] == ggml_fp32_to_fp16(want), "ggml FP16 Rope differed");
+                else
+                    require(((const ggml_bf16_t *) y->data)[i].bits == ggml_fp32_to_bf16(want).bits, "ggml BF16 Rope differed");
+            }
+        }
+    }
+    puts("ggml Rope matched all 72 outputs for scalar-position layouts and YaRN");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--rope") == 0) {
+        rope_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--softmax") == 0) {
         softmax_reference();
         return 0;

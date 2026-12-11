@@ -19,6 +19,7 @@ mod pooling;
 mod quantized;
 mod recurrent;
 mod relative_position;
+mod rope;
 mod softmax;
 mod solve_tri;
 mod sparse_attention;
@@ -48,6 +49,7 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const ROPE: &str = "Rope";
 pub const SOFT_MAX: &str = "SoftMax";
 pub const GET_REL_POS: &str = "GetRelPos";
 pub const ADD_REL_POS: &str = "AddRelPos";
@@ -114,6 +116,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        ROPE => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),
         ADD_REL_POS => return relative_position::add(graph, node),
