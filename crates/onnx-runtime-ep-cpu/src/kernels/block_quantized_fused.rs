@@ -2788,18 +2788,39 @@ mod tests {
     fn rand_packed(fmt: BlockFormat, k: usize, n: usize, seed: u64) -> Vec<u8> {
         let mut st = seed;
         let blocks = k.div_ceil(fmt.qk());
-        let mut out = vec![0u8; n * blocks * fmt.block_bytes()];
+        let bbytes = fmt.block_bytes();
+        let mut out = vec![0u8; n * blocks * bbytes];
         for b in 0..(n * blocks) {
-            let chunk = &mut out[b * fmt.block_bytes()..(b + 1) * fmt.block_bytes()];
+            let chunk = &mut out[b * bbytes..(b + 1) * bbytes];
             for byte in chunk.iter_mut() {
                 *byte = (splitmix64(&mut st) & 0xFF) as u8;
             }
-            // Finite f16 scales in header bytes `[0..4]`.
-            let h0 = 0x3400u16.wrapping_add((splitmix64(&mut st) & 0x07FF) as u16);
-            chunk[0..2].copy_from_slice(&h0.to_le_bytes());
-            if chunk.len() >= 4 {
-                let h1 = 0x3000u16.wrapping_add((splitmix64(&mut st) & 0x07FF) as u16);
-                chunk[2..4].copy_from_slice(&h1.to_le_bytes());
+            // Format-aware finite f16 scale headers around `0x2c00` (~0.03125) so all
+            // F32/F16/BF16 numerical outputs stay strictly finite without f16 overflow.
+            let h0 = 0x2C00u16.wrapping_add((splitmix64(&mut st) & 0x03FF) as u16);
+            let h1 = 0x2800u16.wrapping_add((splitmix64(&mut st) & 0x03FF) as u16);
+            match fmt {
+                BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K) => {
+                    chunk[208..210].copy_from_slice(&h0.to_le_bytes());
+                }
+                BlockFormat::Onnx(Format::Q4K)
+                | BlockFormat::Q5K
+                | BlockFormat::Onnx(Format::Q5K)
+                | BlockFormat::Onnx(Format::Q4_1)
+                | BlockFormat::Onnx(Format::Q5_1) => {
+                    chunk[0..2].copy_from_slice(&h0.to_le_bytes());
+                    chunk[2..4].copy_from_slice(&h1.to_le_bytes());
+                }
+                BlockFormat::Onnx(Format::Q2K) => {
+                    chunk[80..82].copy_from_slice(&h0.to_le_bytes());
+                    chunk[82..84].copy_from_slice(&h1.to_le_bytes());
+                }
+                BlockFormat::Onnx(Format::Q3K) => {
+                    chunk[108..110].copy_from_slice(&h0.to_le_bytes());
+                }
+                _ => {
+                    chunk[0..2].copy_from_slice(&h0.to_le_bytes());
+                }
             }
         }
         out
@@ -3003,6 +3024,7 @@ mod tests {
                 (&exp3, &out3),
             ] {
                 for (&e, &g) in exp.iter().zip(got.iter()) {
+                    assert!(e.is_finite(), "rows={rows}: nonfinite reference value {e}");
                     assert_eq!(e.to_bits(), g.to_bits(), "rows={rows}: 0-ULP mismatch");
                 }
             }
@@ -3235,6 +3257,10 @@ mod tests {
             kernel.execute(&inputs, &mut outputs).unwrap();
 
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
+                assert!(
+                    e.is_finite(),
+                    "SwiGLU rows={rows} idx={idx}: nonfinite expected {e}"
+                );
                 assert_eq!(
                     e.to_bits(),
                     g.to_bits(),
@@ -4229,6 +4255,7 @@ mod tests {
         // For `rows == 1` vs `rows == 18` (`B=2, S=9`), `Q4_K`/`Q8_0` accumulation order is
         // identical to within <= 1e-6 (in fact 0 ULP because both use `4x8` 32-wide K reduction!).
         for (idx, (&yc, &ys)) in y_chunk.iter().zip(&y_steps).enumerate() {
+            assert!(yc.is_finite(), "ShortConv nonfinite output at {idx}: {yc}");
             assert_eq!(
                 yc.to_bits(),
                 ys.to_bits(),
@@ -4377,6 +4404,20 @@ mod tests {
                     .execute_prepared(&inputs, &mut outputs)
                     .unwrap();
 
+                for (bi, want) in [&want0, &want1, &want2].into_iter().enumerate() {
+                    for pair in want.bytes.chunks_exact(2) {
+                        let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                        let finite = match dtype {
+                            DataType::Float16 => (bits & 0x7C00) != 0x7C00,
+                            DataType::BFloat16 => (bits & 0x7F80) != 0x7F80,
+                            _ => unreachable!(),
+                        };
+                        assert!(
+                            finite,
+                            "{dtype:?} rows={rows} bank{bi} produced nonfinite reference bits 0x{bits:04x}"
+                        );
+                    }
+                }
                 assert_eq!(
                     got0.bytes, want0.bytes,
                     "{dtype:?} rows={rows} bank0 bit mismatch"
