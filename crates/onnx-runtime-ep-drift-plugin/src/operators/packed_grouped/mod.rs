@@ -17,13 +17,13 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
-    dequantize_packed::{Format, Metadata},
+    dequantize_packed::Metadata,
     packed_routed::Op,
     quantized_grouped::{PACKED_EXPERT_MLP_OP, PACKED_OP, PACKED_SWIGLU_OP},
 };
 
 use super::{
-    Backend, DeviceGraph, diagnostic, grouped_matmul,
+    Backend, DeviceGraph, diagnostic, grouped_matmul, packed_codecs,
     region::builder,
     word_buffer::{WordInput, with_word_output},
 };
@@ -61,7 +61,7 @@ fn metadata(node: &Node) -> Result<Metadata> {
         return Err(invalid("packed weight shape must be [groups,N,K]"));
     };
     if !cfg!(target_endian = "little")
-        || !matches!(metadata.format(), Format::Q2K | Format::Q4K)
+        || !packed_codecs::supports_format(metadata.format())
         || metadata.dtype() != DataType::Float32
         || groups == 0
         || groups > i32::MAX as usize
@@ -74,10 +74,14 @@ fn metadata(node: &Node) -> Result<Metadata> {
             .is_none_or(|size| size > MAX_BATCH_BYTES)
     {
         return Err(invalid(
-            "require little-endian Q2_K or Q4_K, FP32 output, positive block-aligned rows and at most 64 MiB per expert",
+            "require a supported little-endian GGUF codec, FP32 output, positive block-aligned rows and at most 64 MiB per expert",
         ));
     }
     Ok(metadata)
+}
+
+fn expert_stride(bytes: usize) -> usize {
+    bytes.next_multiple_of(4)
 }
 
 fn expert_bytes(metadata: &Metadata) -> usize {
@@ -128,9 +132,12 @@ fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
             "down expert count and input width must match gate/output geometry",
         ));
     }
-    let weight_bytes = expert_bytes(&gate)
-        + up.as_ref().map_or(0, expert_bytes)
-        + down.as_ref().map_or(0, expert_bytes);
+    let weight_bytes = expert_stride(expert_bytes(&gate))
+        + up.as_ref()
+            .map_or(0, |bank| expert_stride(expert_bytes(bank)))
+        + down
+            .as_ref()
+            .map_or(0, |bank| expert_stride(expert_bytes(bank)));
     if weight_bytes > MAX_BATCH_BYTES {
         return Err(invalid(
             "combined expert weights exceed the 64 MiB staging limit",
@@ -199,10 +206,12 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     };
     let gate_bytes = expert_bytes(&gate);
     let up_bytes = up.as_ref().map_or(0, expert_bytes);
-    let expert_bytes = gate_bytes + up_bytes + down.as_ref().map_or(0, expert_bytes);
-    // Split long reductions into groups of roughly two quantization blocks.
-    // Short dots stay in one dispatch, and the cap bounds the partial tensor.
-    let blocks = k / gate.format().block().0;
+    let down_bytes = down.as_ref().map_or(0, expert_bytes);
+    let gate_stride = expert_stride(gate_bytes);
+    let down_offset = gate_stride + expert_stride(up_bytes);
+    let expert_bytes = down_offset + expert_stride(down_bytes);
+    // Use 256-value units so mixed codecs share the same reduction boundaries.
+    let blocks = k.div_ceil(256);
     let subgroup = backend.builder_api.supports_subgroup();
     let segments = if !subgroup && up.is_some() && blocks >= 8 {
         blocks.div_ceil(2).min(16)
@@ -214,7 +223,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         up.as_ref().map(|metadata| (metadata.format(), segments)),
         n,
         k,
-        gate_bytes,
+        gate_stride,
         expert_bytes,
         None,
         subgroup,
@@ -227,7 +236,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             n,
             0,
             expert_bytes,
-            Some(gate_bytes + up_bytes),
+            Some(down_offset),
             subgroup,
         )
     });
@@ -309,6 +318,7 @@ struct SelectedExperts<'a> {
     up: Option<&'a [u8]>,
     down: Option<&'a [u8]>,
     up_bytes: usize,
+    down_bytes: usize,
     experts: &'a [i32],
     expert_bytes: usize,
     gate_bytes: usize,
@@ -327,15 +337,15 @@ impl SelectedExperts<'_> {
             if previous.get(slot) == Some(&expert) {
                 continue;
             }
-            let (gate, remaining) = chunk.split_at_mut(self.gate_bytes);
-            let (up, down) = remaining.split_at_mut(self.up_bytes);
-            if !copy_expert(self.gate, expert as usize, gate)
+            let (gate, remaining) = chunk.split_at_mut(expert_stride(self.gate_bytes));
+            let (up, down) = remaining.split_at_mut(expert_stride(self.up_bytes));
+            if !copy_expert(self.gate, expert as usize, self.gate_bytes, gate)
                 || self
                     .up
-                    .is_some_and(|bank| !copy_expert(bank, expert as usize, up))
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, self.up_bytes, up))
                 || self
                     .down
-                    .is_some_and(|bank| !copy_expert(bank, expert as usize, down))
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, self.down_bytes, down))
             {
                 return false;
             }
@@ -344,19 +354,21 @@ impl SelectedExperts<'_> {
     }
 }
 
-fn copy_expert(bank: &[u8], expert: usize, destination: &mut [MaybeUninit<u8>]) -> bool {
-    let start = expert * destination.len();
-    let Some(source) = bank.get(start..start + destination.len()) else {
+fn copy_expert(
+    bank: &[u8],
+    expert: usize,
+    bytes: usize,
+    destination: &mut [MaybeUninit<u8>],
+) -> bool {
+    let start = expert * bytes;
+    let Some(source) = bank.get(start..start + bytes) else {
         return false;
     };
     // SAFETY: these disjoint slices cover one complete expert.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            source.as_ptr(),
-            destination.as_mut_ptr().cast(),
-            destination.len(),
-        )
+        std::ptr::copy_nonoverlapping(source.as_ptr(), destination.as_mut_ptr().cast(), bytes)
     };
+    destination[bytes..].fill(MaybeUninit::new(0));
     true
 }
 
@@ -586,6 +598,7 @@ impl Kernel for PackedGrouped {
                 up,
                 down,
                 up_bytes: self.up_bytes,
+                down_bytes: self.down.as_ref().map_or(0, expert_bytes),
                 gate_bytes: self.gate_bytes,
                 experts: &selected,
                 expert_bytes: self.expert_bytes,

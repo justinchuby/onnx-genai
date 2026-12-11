@@ -118,8 +118,8 @@ MAIN_FUNCTION($0) {{
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
   {segment}
-  int first_block = part * ({k} / 256) / {segments};
-  int end_block = (part + 1) * ({k} / 256) / {segments};
+  int first_block = part * (({k} + 255) / 256) / {segments};
+  int end_block = (part + 1) * (({k} + 255) / 256) / {segments};
   int4 route = args.routes.Read(0, 0, row / 2);
   int slot = 2 * (row % 2);
   int expert = route[slot];
@@ -143,6 +143,17 @@ fn dot(
     results: &[&str],
     subgroup: bool,
 ) -> String {
+    if !matches!(format, Format::Q2K | Format::Q4K) {
+        return codec_dot(
+            format,
+            k,
+            expert_bytes,
+            bank_offset,
+            bank_stride,
+            results,
+            subgroup,
+        );
+    }
     let (_, block_bytes) = format.block();
     let (sub_width, header, scales, codes) = match format {
         Format::Q2K => (
@@ -267,4 +278,53 @@ fn dot(
     }}
 "#
     )
+}
+
+fn codec_dot(
+    format: Format,
+    k: usize,
+    expert_bytes: usize,
+    bank_offset: usize,
+    bank_stride: usize,
+    results: &[&str],
+    subgroup: bool,
+) -> String {
+    let (width, bytes) = format.block();
+    let blocks = k / width;
+    let units = 256 / width;
+    let decode = crate::packed_codecs::decode_program(format as i32)
+        .replace("args.src", "args.weights")
+        .replace("result[lane]", "decoded");
+    let (lane, step) = if subgroup {
+        ("thread_lane % 8", 8)
+    } else {
+        ("0", 1)
+    };
+    let mut code = String::new();
+    for (bank, result) in results.iter().enumerate() {
+        let offset = bank_offset + bank * bank_stride;
+        code.push_str(&format!(
+            r#"
+    float {result} = 0.0f;
+    for (int block = first_block * {units}; block < min(end_block * {units}, {blocks}); ++block) {{
+      int base = expert * {expert_bytes} + {offset} + (column * {blocks} + block) * {bytes};
+      for (int i = {lane}; i < {width}; i += {step}) {{
+        float decoded = 0.0f;
+        {decode}
+        int p = block * {width} + i;
+        {result} += decoded * args.x.Read(token, 0, p / 4)[p % 4];
+      }}
+    }}
+"#
+        ));
+        if subgroup {
+            for distance in [4, 2, 1] {
+                code.push_str(&format!(
+                    "    {result} += ucl::SubGroupShuffleDown({result}, {distance}u);
+"
+                ));
+            }
+        }
+    }
+    code
 }

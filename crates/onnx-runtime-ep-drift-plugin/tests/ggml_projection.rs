@@ -1298,3 +1298,167 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+fn codec_reference_bank(
+    directory: &std::path::Path,
+    format: onnx_runtime_ir::dequantize_packed::Format,
+    rows: usize,
+    depth: usize,
+) -> anyhow::Result<(Vec<u8>, Vec<Vec<f32>>)> {
+    let (width, bytes) = format.block();
+    let reference = std::fs::read(directory.join(format!("ggml-quant-{}.f32", format as u8)))?;
+    anyhow::ensure!(
+        reference.len() == 2 * width * size_of::<f32>(),
+        "invalid ggml reference extent"
+    );
+    let mut packed = Vec::new();
+    let mut decoded = Vec::new();
+    for expert in 0..2 {
+        let block: Vec<u8> = (expert * bytes..(expert + 1) * bytes)
+            .map(|i| 0x20 + ((17 * i + expert) % 31) as u8)
+            .collect();
+        for _ in 0..rows * (depth / width) {
+            packed.extend_from_slice(&block);
+        }
+        let row = reference[expert * width * 4..(expert + 1) * width * 4]
+            .chunks_exact(4)
+            .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+            .cycle()
+            .take(depth)
+            .collect();
+        decoded.push(row);
+    }
+    Ok((packed, decoded))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and ggml codec reference files"]
+fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
+    );
+    let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+    let ids = Tensor::from_i64(&[1, 3], &[1, 0, 1])?;
+    for format in [
+        Format::Q4_0,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Q8_0,
+        Format::Q8_1,
+        Format::Q3K,
+        Format::Q5K,
+        Format::Q6K,
+    ] {
+        let depth = format.block().0;
+        let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;
+        let mut graph = graph(packed, true, [2, 1, depth], 3, format.name());
+        let node = graph.nodes.values().next().unwrap();
+        graph.value_mut(node.inputs[2].unwrap()).dtype = DataType::Int64;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile routed {}", format.name()))?;
+        let activation: Vec<f32> = (0..depth).map(|i| ((i % 17) as f32 - 8.) / 16.).collect();
+        let x = Tensor::from_f32(&[1, depth], &activation)?;
+        let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
+        assert_eq!(actual.len(), 3);
+        for (&actual, expert) in actual.iter().zip([1, 0, 1]) {
+            let expected: f32 = weights[expert]
+                .iter()
+                .zip(&activation)
+                .map(|(w, x)| w * x)
+                .sum();
+            assert!(
+                (actual - expected).abs() <= 2e-5 * expected.abs().max(1.),
+                "{}: got {actual}, expected {expected}",
+                format.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and ggml codec reference files"]
+fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
+    );
+    let mut graph = Graph::new();
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 256]));
+    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([1, 2]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 1, 1]));
+    graph.add_input(x);
+    graph.add_input(ids);
+    graph.add_output(output);
+    let mut bank = |format, rows, depth| -> anyhow::Result<_> {
+        let (packed, decoded) = codec_reference_bank(&directory, format, rows, depth)?;
+        let id = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
+        graph.initializers.insert(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![packed.len()],
+                packed,
+            ))),
+        );
+        Ok((id, decoded))
+    };
+    let (gate, gate_ref) = bank(Format::Q4_0, 32, 256)?;
+    let (up, up_ref) = bank(Format::Q4K, 32, 256)?;
+    let (down, down_ref) = bank(Format::Q5_0, 1, 32)?;
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::PACKED_EXPERT_MLP,
+        vec![Some(x), Some(gate), Some(ids), Some(up), Some(down)],
+        vec![output],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 32, 256]));
+    node.attributes
+        .insert("down_shape".into(), Attribute::Ints(vec![2, 1, 32]));
+    for (key, format) in [
+        ("format", Format::Q4_0),
+        ("up_format", Format::Q4K),
+        ("down_format", Format::Q5_0),
+    ] {
+        node.attributes.insert(
+            key.into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .build()?;
+    let activation: Vec<f32> = (0..256).map(|i| ((i % 17) as f32 - 8.) / 2048.).collect();
+    let x = Tensor::from_f32(&[1, 256], &activation)?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
+    assert_eq!(actual.len(), 2);
+    for (&actual, expert) in actual.iter().zip([1, 0]) {
+        let dot = |row: &[f32]| -> f32 { row.iter().zip(&activation).map(|(w, x)| w * x).sum() };
+        let gate = dot(&gate_ref[expert]);
+        let up = dot(&up_ref[expert]);
+        let hidden = gate / (1. + (-gate).exp()) * up;
+        let expected: f32 = down_ref[expert].iter().map(|w| w * hidden).sum();
+        assert!(
+            (actual - expected).abs() <= 2e-5 * expected.abs().max(1.),
+            "expert {expert}: got {actual}, expected {expected}"
+        );
+    }
+    Ok(())
+}

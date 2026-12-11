@@ -173,6 +173,12 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_codec_grouped_metal` checks the nine additional packed routed
+  codecs using two experts and repeated selections.
+  `ggml_mixed_codec_expert_metal` checks a fused MLP with Q4_0 gate,
+  Q4_K up, and Q5_0 down banks. Both use dot products with ggml-decoded
+  weights as references. The existing Q4_K real-weight fused tests also
+  run against the rebuilt plugin.
 - `ggml_codec_mul_mat_metal` checks each of the ten codecs that reuse the
   block decoder inside a Drift projection. Expected dot products use
   ggml-decoded reference weights. The fixture covers one and two

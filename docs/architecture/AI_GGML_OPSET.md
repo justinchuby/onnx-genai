@@ -142,8 +142,10 @@ from whether a byte layout can be decoded.
 
 See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
 for the positional stage attributes and ordering of outputs. The routed
-fusions share `MulMatId` routing semantics. Drift's packed routed kernels
-currently accept Q2_K and Q4_K subject to their capability checks. The
+fusions share `MulMatId` routing semantics. Drift accepts the 11 codecs
+listed under `GetRows` for shared-activation routed projections and
+expert fusions, including mixed-format banks. Q2_K and Q4_K retain
+their specialized sub-block dot products. The
 fused names describe graph contracts in this domain, including compositions
 built from several ggml operations.
 
