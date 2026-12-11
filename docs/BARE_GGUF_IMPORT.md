@@ -49,9 +49,19 @@ Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
 the authored graph cache storage for every bare-GGUF model in the invocation;
 `models-preset` rejects it per model. It is distinct from `--kv-cache-dtype`,
 which selects the paged logical mirror codec and must remain `f32` for bare
-GGUF. The canonical attention graph currently
-widens stored KV for computation, so half-sized retained state does not imply
-a direct half-storage attention kernel or a measured speedup.
+GGUF. The native CPU EP can lower compatible attention subgraphs to
+storage-aware kernels that read retained Float16/Bfloat16 KV directly and
+accumulate in Float32 with bounded tiled scratch. Other paths retain the
+canonical graph casts. Half-sized retained state alone is not a speedup claim.
+
+Native CPU packed projections default to Float32 activation arithmetic.
+Set `ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
+process to opt into integer activation dots: Q8_K for supported Q4_K/Q6_K
+weights, then Q8_0 for supported Q4_0/Q8_0 weights. Each projection selects
+the first implemented choice; other weight formats retain Float32 arithmetic.
+Invalid or duplicate choices fail admission. This policy is independent of
+`--gguf-kv-storage f16`; both choices can change generated output and must be
+included in correctness and performance comparisons.
 
 ## Realtime audio companion
 
@@ -92,14 +102,16 @@ the latter requires `LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
 containing "What is two plus two?".
 
 This is incremental streaming support, not a CPU realtime-speed or llama.cpp
-performance-parity claim. Native CPU profiles identify packed projections as
-the dominant graph-execution cost. Complete packed blocks decode directly into
+performance-parity claim. Earlier Float32-activation CPU profiles identified
+packed projections as the dominant graph-execution cost. Complete packed blocks
+decode directly into
 bounded row scratch; only partial tails need an intermediate block. Original
 source tests log greedy token IDs, PCM bit hashes and dense-expansion counts
 to check that optimizations preserve output and packed weight execution.
 Q4_K and Q6_K decoding select AVX2 at runtime on capable x86-64 CPUs and retain
 portable decoding elsewhere. These paths preserve float32 dequantization
-arithmetic; they do not enable quantized activations or imply inference parity.
+arithmetic unless integer activation arithmetic is explicitly selected; neither
+path implies inference parity.
 
 Measure first visible text, first completed word, first PCM, full-buffer-ready
 and response completion separately. Report actual shared slots and audio
