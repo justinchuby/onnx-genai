@@ -826,7 +826,47 @@ static void rope_reference(void) {
     ggml_free(ctx);
 }
 
+static void multistream_rope_reference(void) {
+    const float expected[][16] = {
+        {-3.66705227f, -2.37733221f, -6.7702527f, -8.62810898f, 3.54298234f, 5.86074162f, 3.4876461f, 2.35705996f, -15.5661879f, -12.2692871f, -18.2170753f, -19.9136143f, 2.77376795f, 12.0608721f, 3.76007128f, 1.85686588f},
+        {-3.66705227f, -6.15977097f, -6.59273577f, 0.982724905f, 3.54298234f, -1.43430185f, -3.81258869f, 8.89012051f, -15.5661879f, -13.8266354f, -13.0067205f, -1.27125382f, 2.77376795f, -10.2383652f, -13.2975645f, 19.9595566f},
+        {-3.66705227f, -2.82670498f, -4.26939011f, -5.08893013f, 3.54298234f, -5.65771484f, 6.30652905f, -7.35546017f, -15.5661879f, 4.05879879f, -18.2170773f, 4.26511669f, 2.77376795f, -16.7190361f, 3.76006866f, -19.5399284f},
+        {4.74765682f, 5.41831064f, 7.19467688f, 7.06251335f, 1.86004043f, 3.26219368f, -2.49732375f, -5.48825121f, 8.07554531f, 15.3881607f, 9.06184769f, 7.35840321f, -13.593585f, -7.69444752f, -16.2444725f, -18.5971489f},
+    };
+    const int32_t ids[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    int sections[] = { 2, 1, 1, 0 }, vision_sections[] = { 1, 1, 0, 0 };
+    const int modes[] = { GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_VISION };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize multistream Rope graph");
+    struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 1, 2);
+    struct ggml_tensor *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    memcpy(pos->data, ids, sizeof(ids));
+    for (int i = 0; i < 16; ++i) ((float *) x->data)[i] = (float) (i + 1);
+    for (int test = 0; test < 4; ++test) {
+        struct ggml_tensor *y = test == 3
+            ? ggml_rope_multi_back(ctx, x, pos, NULL, 8, sections, GGML_ROPE_TYPE_MROPE,
+                                   0, 4.f, 1.f, 0.f, 1.f, 0.f, 0.f)
+            : ggml_rope_multi(ctx, x, pos, NULL, test == 2 ? 4 : 8,
+                              test == 2 ? vision_sections : sections, modes[test],
+                              0, 4.f, 1.f, 0.f, 1.f, 0.f, 0.f);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU multistream Rope failed");
+        for (int i = 0; i < 16; ++i) {
+            require(fabsf(((const float *) y->data)[i] - expected[test][i]) < 2e-5f,
+                    "ggml multistream Rope or RopeBack differed");
+        }
+    }
+    puts("ggml multistream Rope and RopeBack matched all 64 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--multistream-rope") == 0) {
+        multistream_rope_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--rope") == 0) {
         rope_reference();
         return 0;

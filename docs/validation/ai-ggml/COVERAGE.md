@@ -25,7 +25,7 @@ not infer model support from a standalone operator fixture.
 | Registered | `GGML_OP_IM2COL`, `GGML_OP_COL2IM_1D` | `Im2Col` and `Col2Im1d`. The fixtures cover static geometries. |
 | Registered | `GGML_OP_POOL_1D`, `GGML_OP_POOL_2D` | `Pool1d` and `Pool2d`. Fractional 2D padding and ordered CPU max-pool NaN behavior still need coverage. |
 | Registered | `GGML_OP_PAD_REFLECT_1D`, `GGML_OP_ROLL`, `GGML_OP_TIMESTEP_EMBEDDING`, `GGML_OP_TRI` | `PadReflect1d`, `Roll`, `TimestepEmbedding`, and `Tri`. Static-shape fixtures cover both Native CPU and strict Metal. |
-| Registered | `GGML_OP_ROPE` | `Rope` covers scalar positions, normal and NeoX pairing, offset, factors, and YaRN. Multi-stream and vision-specific modes remain open. |
+| Registered | `GGML_OP_ROPE`, `GGML_OP_ROPE_BACK` | `Rope` and `RopeBack` cover scalar positions, MRoPE, IMRoPE and vision modes. The fixtures exercise offset, factors, YaRN, and representative stream schedules. |
 | Registered | `GGML_OP_SOFT_MAX` | `SoftMax` covers scale, periodically repeated additive masks, per-head slopes, and sinks. |
 | Registered | `GGML_OP_FLASH_ATTN_EXT`, `GGML_OP_LIGHTNING_INDEXER`, `GGML_OP_TOP_K_MASK` | `FlashAttnExt` and indexed forms, `LightningIndexer`, and `TopKMask`. Consult the attention fixtures for masks, grouping, bias, sinks, and max-bias cases. |
 | Registered | `GGML_OP_SSM_CONV`, `GGML_OP_SSM_SCAN`, `GGML_OP_RWKV_WKV6`, `GGML_OP_RWKV_WKV7`, `GGML_OP_GATED_LINEAR_ATTN`, `GGML_OP_SOLVE_TRI`, `GGML_OP_GATED_DELTA_NET` | Corresponding recurrent and triangular-solve operators. See the fixtures for state, broadcast, replay, and snapshot cases. |
@@ -42,7 +42,7 @@ not infer model support from a standalone operator fixture.
 | Registered | `GGML_OP_WIN_PART`, `GGML_OP_WIN_UNPART` | `WinPart` and `WinUnpart` cover row-major windows, bottom and right padding, and cropping. |
 | Registered | `GGML_OP_GET_REL_POS`, `GGML_OP_ADD_REL_POS` | `GetRelPos` and `AddRelPos` cover equal-length lookup and two-axis score bias. The lookup fixture verifies odd FP16 extents and preservation of NaN payloads. |
 | Mixed unary coverage | `GGML_OP_UNARY` | Some subtypes have standard ONNX candidates. See subtype inventory below. |
-| Backward and training inventory | `GGML_OP_REPEAT_BACK`, `GGML_OP_SILU_BACK`, `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_ROPE_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD`, `GGML_OP_SIGMOID_BACK` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
+| Backward and training inventory | `GGML_OP_REPEAT_BACK`, `GGML_OP_SILU_BACK`, `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD`, `GGML_OP_SIGMOID_BACK` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
 ## Subtypes

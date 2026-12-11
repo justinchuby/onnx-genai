@@ -124,7 +124,7 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
-## Rope (version 1)
+## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions
 `[T]`, and optional FLOAT frequency factors. X and output share
@@ -138,8 +138,18 @@ and 1. For YaRN, set `ext_factor`, `n_ctx_orig`, `beta_fast`,
 and `beta_slow`. `truncate` defaults to one and controls correction
 bound rounding. Rotation uses FLOAT arithmetic. Lower-precision
 unrotated channels pass through FLOAT conversion, which can change
-NaN payload bits. Multi-stream, interleaved multimodal, vision, and
-backward variants still need separate parity coverage.
+NaN payload bits.
+
+Modes `mrope`, `imrope`, and `vision` take INT32 positions `[4,T]`
+in time-height-width-extra order and a four-element `sections` list.
+MRoPE uses consecutive channel groups, IMRoPE interleaves the time,
+height, and width streams, and vision resets frequencies at section
+boundaries. Vision requires `offset=0` and `rotary_dim=D/2` and
+rotates all D channels. If provided, the vision frequency factor vector
+covers all D/2 channel pairs.
+
+`RopeBack` has the same signatures and negates the sine term,
+matching ggml's transposed rotation.
 
 ## SoftMax (version 1)
 

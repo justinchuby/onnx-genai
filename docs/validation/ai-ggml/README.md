@@ -486,3 +486,12 @@ Run `"$FIXTURE/ggml_projection" --rope` for the pinned ggml CPU reference.
 It verifies 72 outputs across adjacent and split-half layouts, negative
 positions, channel offsets, frequency divisors, and fractional YaRN
 correction bounds in FLOAT, FLOAT16, and BFLOAT16.
+
+
+### Multistream and backward rotary embeddings
+
+Run `"$FIXTURE/ggml_projection" --multistream-rope` for the pinned ggml
+CPU reference. It verifies 64 FLOAT outputs covering contiguous
+MRoPE sections, interleaved IMRoPE, repeated vision section resets,
+and the backward rotation. The projection fixture also covers
+the batched wire layout.

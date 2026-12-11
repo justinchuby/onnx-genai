@@ -5303,3 +5303,142 @@ fn check_ggml_rope(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_multistream_rope_cpu() -> anyhow::Result<()> {
+    check_multistream_rope(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_multistream_rope_metal() -> anyhow::Result<()> {
+    check_multistream_rope(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_multistream_rope(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let expected = [
+        [
+            -3.66705227,
+            -2.37733221,
+            -6.7702527,
+            -8.62810898,
+            3.54298234,
+            5.86074162,
+            3.4876461,
+            2.35705996,
+            -15.5661879,
+            -12.2692871,
+            -18.2170753,
+            -19.9136143,
+            2.77376795,
+            12.0608721,
+            3.76007128,
+            1.85686588,
+        ],
+        [
+            -3.66705227,
+            -6.15977097,
+            -6.59273577,
+            0.982724905,
+            3.54298234,
+            -1.43430185,
+            -3.81258869,
+            8.89012051,
+            -15.5661879,
+            -13.8266354,
+            -13.0067205,
+            -1.27125382,
+            2.77376795,
+            -10.2383652,
+            -13.2975645,
+            19.9595566,
+        ],
+        [
+            -3.66705227,
+            -2.82670498,
+            -4.26939011,
+            -5.08893013,
+            3.54298234,
+            -5.65771484,
+            6.30652905,
+            -7.35546017,
+            -15.5661879,
+            4.05879879,
+            -18.2170773,
+            4.26511669,
+            2.77376795,
+            -16.7190361,
+            3.76006866,
+            -19.5399284,
+        ],
+        [
+            4.74765682,
+            5.41831064,
+            7.19467688,
+            7.06251335,
+            1.86004043,
+            3.26219368,
+            -2.49732375,
+            -5.48825121,
+            8.07554531,
+            15.3881607,
+            9.06184769,
+            7.35840321,
+            -13.593585,
+            -7.69444752,
+            -16.2444725,
+            -18.5971489,
+        ],
+    ];
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2, 1, 8]));
+    let pos = graph.create_named_value("positions", DataType::Int32, static_shape([4, 2]));
+    graph.add_input(x);
+    graph.add_input(pos);
+    for (mode, op, dim, sections) in [
+        ("mrope", ai_ggml::ROPE, 8, [2, 1, 1, 0]),
+        ("imrope", ai_ggml::ROPE, 8, [2, 1, 1, 0]),
+        ("vision", ai_ggml::ROPE, 4, [1, 1, 0, 0]),
+        ("mrope", ai_ggml::ROPE_BACK, 8, [2, 1, 1, 0]),
+    ] {
+        let y = graph.create_named_value(
+            format!("{op}_{mode}"),
+            DataType::Float32,
+            static_shape([1, 2, 1, 8]),
+        );
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x), Some(pos)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        node.attributes
+            .insert("rotary_dim".into(), Attribute::Int(dim));
+        node.attributes
+            .insert("freq_base".into(), Attribute::Float(4.));
+        node.attributes
+            .insert("sections".into(), Attribute::Ints(sections.to_vec()));
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let data: Vec<_> = (1..=16).map(|i| i as f32).collect();
+    let x = Tensor::from_f32(&[1, 2, 1, 8], &data)?;
+    let positions: Vec<_> = (1i32..=8).flat_map(i32::to_le_bytes).collect();
+    let positions = Tensor::from_raw(DataType::Int32, vec![4, 2], &positions)?;
+    let outputs = session.run(&[("x", &x), ("positions", &positions)])?;
+    for (i, (result, want)) in outputs.iter().zip(expected).enumerate() {
+        assert_eq!(result.shape, [1, 2, 1, 8]);
+        for (actual, reference) in result.to_vec_f32().into_iter().zip(want) {
+            assert!(
+                (actual - reference).abs() < 2e-5,
+                "RoPE case {i}: {actual} vs {reference}"
+            );
+        }
+    }
+    Ok(())
+}

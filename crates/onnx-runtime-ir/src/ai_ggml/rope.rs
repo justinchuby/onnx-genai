@@ -1,4 +1,4 @@
-use super::{emit_float_node, emit_node, glu_scalar, inline_constant, int64_vector};
+use super::{ROPE_BACK, emit_float_node, emit_node, glu_scalar, inline_constant, int64_vector};
 use crate::{Attribute, DataType, Graph, Node, ValueId};
 
 fn shape(graph: &Graph, id: ValueId, name: &str) -> Result<Vec<usize>, String> {
@@ -58,6 +58,66 @@ fn float_vector(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Neox,
+    Multi,
+    Interleaved,
+    Vision,
+}
+
+impl Mode {
+    fn parse(node: &Node) -> Result<Self, String> {
+        match node.attr("mode").and_then(Attribute::as_str) {
+            Some("normal") => Ok(Self::Normal),
+            Some("neox") => Ok(Self::Neox),
+            Some("mrope") => Ok(Self::Multi),
+            Some("imrope") => Ok(Self::Interleaved),
+            Some("vision") => Ok(Self::Vision),
+            _ => Err("declare Rope mode as normal, neox, mrope, imrope, or vision".into()),
+        }
+    }
+
+    fn multistream(self) -> bool {
+        matches!(self, Self::Multi | Self::Interleaved | Self::Vision)
+    }
+
+    fn frequency_plan(self, sections: [usize; 4], count: usize, step: f32) -> (Vec<i64>, Vec<f32>) {
+        let mut stream_ids = Vec::with_capacity(count);
+        let mut frequencies = Vec::with_capacity(count);
+        let [t, h, w, e] = sections;
+        let period = t + h + w + e;
+        let starts = [0, t, t + h, t + h + w];
+        let mut theta = [1.; 4];
+        for i in 0..count {
+            let sector = if self.multistream() { i % period } else { 0 };
+            if self == Self::Vision {
+                if let Some(reset) = starts.iter().position(|&start| start == sector) {
+                    theta[reset] = 1.;
+                }
+            }
+            let stream = match self {
+                Self::Normal | Self::Neox => 0,
+                Self::Interleaved => {
+                    let axis = sector % 3;
+                    if sector < 3 * sections[axis] { axis } else { 3 }
+                }
+                Self::Multi | Self::Vision => starts
+                    .iter()
+                    .rposition(|&start| sector >= start)
+                    .unwrap_or(0),
+            };
+            stream_ids.push(stream as i64);
+            frequencies.push(theta[stream]);
+            for value in &mut theta {
+                *value *= step;
+            }
+        }
+        (stream_ids, frequencies)
+    }
+}
+
 pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let ([Some(x), Some(positions), options @ ..], [Some(y)]) =
         (node.inputs.as_slice(), node.outputs.as_slice())
@@ -82,19 +142,25 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 .into(),
         );
     }
+    let mode = Mode::parse(node)?;
+    let adjacent = mode == Mode::Normal;
+    let inverse = node.op_type == ROPE_BACK;
     let dims = shape(graph, *x, "X")?;
     let position_shape = shape(graph, *positions, "positions")?;
-    let ([leading @ .., tokens, _, width], [position_count]) =
-        (dims.as_slice(), position_shape.as_slice())
-    else {
-        return Err("Rope expects X [T,H,D] or [B,T,H,D] and positions [T]".into());
+    let [leading @ .., tokens, _, width] = dims.as_slice() else {
+        return Err("Rope expects X [T,H,D] or [B,T,H,D]".into());
+    };
+    let positions_match = if mode.multistream() {
+        position_shape == [4, *tokens]
+    } else {
+        position_shape == [*tokens]
     };
     if leading.len() > 1
-        || tokens != position_count
+        || !positions_match
         || width % 2 != 0
         || crate::checked_numel(&dims).is_none_or(|n| n > i32::MAX as usize - 3)
     {
-        return Err("Rope input must have one position per token, an even head width, and a representable INT32 element count".into());
+        return Err("Rope needs X [T,H,D] or [B,T,H,D] with even D and INT32 positions [T] or [4,T] for multistream modes".into());
     }
     if target.tensor_shape().is_some_and(|shape| {
         shape.len() != dims.len()
@@ -119,15 +185,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 | "beta_fast"
                 | "beta_slow"
                 | "truncate"
+                | "sections"
         ) {
             return Err(format!("remove unsupported Rope attribute {name:?}"));
         }
     }
-    let adjacent = match node.attr("mode").and_then(Attribute::as_str) {
-        Some("normal") => true,
-        Some("neox") => false,
-        _ => return Err("declare Rope mode as normal or neox".into()),
-    };
     let integer = |name, default| {
         node.attr(name)
             .map_or(default, Attribute::as_int)
@@ -161,7 +223,28 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     {
         return Err("Rope requires positive freq_base and freq_scale, truncate 0 or 1, and positive context and beta values with freq_base > 1 for YaRN".into());
     }
-    let half = rotary / 2;
+    let sections = if mode.multistream() {
+        match node.attr("sections").and_then(Attribute::as_ints) {
+            Some(&[t, h, w, e]) if [t, h, w, e].iter().all(|&n| n >= 0 && n <= *width as i64)
+                && t + h + w > 0 && t + h + w + e <= *width as i64 => [t, h, w, e].map(|n| n as usize),
+            _ => return Err("multistream Rope requires four nonnegative sections, a nonempty time/height/width group, and total sections no larger than head width".into()),
+        }
+    } else if node.attr("sections").is_some() {
+        return Err("remove sections for scalar-position Rope".into());
+    } else {
+        [0; 4]
+    };
+    let span = if mode == Mode::Vision {
+        if offset != 0 || rotary != width / 2 {
+            return Err(
+                "vision Rope requires offset=0 and rotary_dim equal to half the head width".into(),
+            );
+        }
+        *width
+    } else {
+        rotary
+    };
+    let half = span / 2;
     let factor_len = if let Some(id) = factors {
         let shape = shape(graph, id, "frequency factors")?;
         match shape.as_slice() {
@@ -177,17 +260,22 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     };
 
     let step = base.powf(-2. / rotary as f32);
-    let freq = float_vector(
-        graph,
-        vec![half],
-        (0..half).scan(1., |f, _| {
-            let next = *f;
-            *f *= step;
-            Some(next)
-        }),
-    );
+    let (streams, frequencies) = mode.frequency_plan(sections, half, step);
+    let freq = float_vector(graph, vec![half], frequencies);
     let positions = cast(graph, *positions, DataType::Float32);
-    let positions = reshape(graph, positions, &[*tokens as i64, 1]);
+    let positions = if mode.multistream() {
+        let positions = emit_node(
+            graph,
+            "Transpose",
+            13,
+            vec![Some(positions)],
+            DataType::Float32,
+            [("perm", Attribute::Ints(vec![1, 0]))],
+        );
+        gather(graph, positions, &streams)
+    } else {
+        reshape(graph, positions, &[*tokens as i64, 1])
+    };
     let mut angles = binary(graph, "Mul", positions, freq);
     if let Some(factors) = factors {
         let factors = if factor_len == half {
@@ -227,6 +315,9 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         let scale = glu_scalar(graph, gain);
         cosine = binary(graph, "Mul", cosine, scale);
         sine = binary(graph, "Mul", sine, scale);
+    }
+    if inverse {
+        sine = emit_float_node(graph, "Neg", 13, vec![Some(sine)]);
     }
     let x = if dtype == DataType::Float32 {
         *x
@@ -275,11 +366,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         )));
     }
     parts.push(Some(pairs));
-    if offset + rotary < *width {
+    if offset + span < *width {
         parts.push(Some(gather(
             graph,
             x,
-            &((offset + rotary) as i64..*width as i64).collect::<Vec<_>>(),
+            &((offset + span) as i64..*width as i64).collect::<Vec<_>>(),
         )));
     }
     let data = if parts.len() == 1 {
