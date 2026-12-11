@@ -265,12 +265,6 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
 fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<Node, String> {
     let x = projection.inputs[0].ok_or("bind MulMat activation")?;
     let y = projection.outputs[0].ok_or("bind MulMat output")?;
-    let Some(rank) = graph.value(x).rank().or_else(|| graph.value(y).rank()) else {
-        return Ok(projection);
-    };
-    if rank == 2 {
-        return Ok(projection);
-    }
     let metadata = Metadata::from_node(&projection)?;
     let [width, depth] = *metadata.shape() else {
         return Err("MulMat needs packed shape [N,K]".into());
@@ -278,6 +272,63 @@ fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<
     let extent = |n| i64::try_from(n).map_err(|_| "MulMat extent must fit INT64");
     let width = extent(width)?;
     let depth = extent(depth)?;
+    if let Some(arithmetic) = projection
+        .attributes
+        .remove(crate::packed_arithmetic::ATTRIBUTE)
+    {
+        match arithmetic.as_str() {
+            Some("float32") => {}
+            Some("q8_0")
+                if matches!(
+                    metadata.format(),
+                    crate::dequantize_packed::Format::Q4_0 | crate::dequantize_packed::Format::Q8_0
+                ) =>
+            {
+                graph.opset_imports.entry(String::new()).or_insert(14);
+                let (block_lanes, block_bytes) = metadata.format().block();
+                let packed_shape = int64_vector(
+                    graph,
+                    &[width, depth / block_lanes as i64, block_bytes as i64],
+                );
+                let bank = emit_node(
+                    graph,
+                    "Reshape",
+                    14,
+                    vec![projection.inputs[1], Some(packed_shape)],
+                    DataType::Uint8,
+                    [],
+                );
+                projection.inputs[1] = Some(bank);
+                projection.op_type = "BlockQuantizedMatMul".into();
+                projection.attributes.remove("shape");
+                projection
+                    .attributes
+                    .insert("K".into(), Attribute::Int(depth));
+                projection
+                    .attributes
+                    .insert("N".into(), Attribute::Int(width));
+                projection
+                    .attributes
+                    .insert(crate::packed_arithmetic::ATTRIBUTE.into(), arithmetic);
+                projection.attributes.insert(
+                    "block_layout_version".into(),
+                    Attribute::Int(
+                        crate::packed_arithmetic::ActivationArithmetic::Q8_0.layout_version(),
+                    ),
+                );
+            }
+            Some("q8_0") => {
+                return Err("q8_0 activation arithmetic requires Q4_0 or Q8_0 weights".into());
+            }
+            _ => return Err("MulMat activation_arithmetic must be float32 or q8_0".into()),
+        }
+    }
+    let Some(rank) = graph.value(x).rank().or_else(|| graph.value(y).rank()) else {
+        return Ok(projection);
+    };
+    if rank == 2 {
+        return Ok(projection);
+    }
     let leading = graph.value(x).tensor_shape().and_then(|dims| {
         dims[..rank - 1]
             .iter()
@@ -353,13 +404,13 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     let [Some(y)] = node.outputs.as_slice() else {
         return Err("provide one FLOAT output".into());
     };
-    if let Some(key) = node
-        .attributes
-        .keys()
-        .find(|key| !matches!(key.as_str(), "format" | "shape"))
-    {
+    if let Some(key) = node.attributes.keys().find(|key| {
+        !(matches!(key.as_str(), "format" | "shape")
+            || (routes.is_none() && key.as_str() == crate::packed_arithmetic::ATTRIBUTE))
+    }) {
         return Err(format!(
-            "remove unsupported projection attribute {key:?}; use format and shape"
+            "remove unsupported attribute {key:?} from {}",
+            node.op_type
         ));
     }
     let metadata = Metadata::from_node(node)?;

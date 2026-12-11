@@ -732,6 +732,22 @@ The complete mixed GGUF fixture runs with
 It uses the original keyed checkpoint and the independent NumPy oracle
 for both whole and cached chunked execution.
 
+Run `"$FIXTURE/ggml_projection" --q8-activation-matmul` for the
+native ggml CPU Q4_0 and Q8_0 dot kernels with runtime FLOAT
+activations. Both consume two full quantization blocks per row.
+The Rust fixture compares both weight formats with explicit
+`activation_arithmetic="q8_0"` at ranks two and four and checks
+that the `float32` arithmetic gives different values.
+
+A full-model probe also converted the pinned SmolLM2 weights through
+FLOAT to Q8_0 with llama.cpp, producing GGUF SHA-256
+`da8903ebf447ec9a19b6c79de8b21553f1804a0e850a4d8e2806ea73df388b4b`.
+With the same GGUF in both engines and all 211 Native packed
+projections set to `q8_0` activation arithmetic, the prefill logits
+still differed from unmodified llama.cpp (maximum absolute error
+0.822, RMS 0.217). The operator fixture checks the local dot.
+Full-model Q8_0 activation parity remains open.
+
 Run `"$FIXTURE/ggml_projection" --dense-mul-mat` for FLOAT, FLOAT16
 and BFLOAT16 weight references with FLOAT activations. The rank-four
 fixture exercises grouped and singleton batch broadcasting. The

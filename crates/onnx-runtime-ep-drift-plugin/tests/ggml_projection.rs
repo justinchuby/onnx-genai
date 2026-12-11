@@ -9254,3 +9254,118 @@ fn check_flash_attn_back(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_mul_mat_q8_activation_cpu() -> anyhow::Result<()> {
+    // ggml_projection --q8-activation-matmul.
+    let references = [
+        (
+            "gguf:q4_0",
+            18,
+            [
+                -5.528152,
+                4.508796,
+                0.95678806,
+                -4.0191317,
+                -2.4615335,
+                6.455016,
+                -7.009969,
+                -0.67736864,
+            ],
+        ),
+        (
+            "gguf:q8_0",
+            34,
+            [
+                -107.918854,
+                -150.44269,
+                172.415,
+                106.97256,
+                -73.82346,
+                41.503307,
+                -57.419724,
+                -137.12149,
+            ],
+        ),
+    ];
+    let activation = (0..256)
+        .map(|i| ((i * 7 + i / 32 * 3) % 31 - 15) as f32 / 19.)
+        .collect::<Vec<_>>();
+    for (format, block_bytes, expected) in references {
+        let packed = (0..4)
+            .flat_map(|block| {
+                [0, 52 + block].into_iter().chain(
+                    (0..block_bytes - 2)
+                        .map(move |j| (j * 19 + usize::from(block) * 37 + 11) as u8),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (x_shape, y_shape) in [
+            (vec![4, 64], vec![4, 2]),
+            (vec![1, 2, 2, 64], vec![1, 2, 2, 2]),
+        ] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let x = graph.create_named_value(
+                "x",
+                DataType::Float32,
+                static_shape(x_shape.iter().copied()),
+            );
+            let w = graph.create_named_value("w", DataType::Uint8, static_shape([packed.len()]));
+            let q8 = graph.create_named_value(
+                "q8",
+                DataType::Float32,
+                static_shape(y_shape.iter().copied()),
+            );
+            let f32 = graph.create_named_value(
+                "float",
+                DataType::Float32,
+                static_shape(y_shape.iter().copied()),
+            );
+            for value in [x, w] {
+                graph.add_input(value);
+            }
+            for (output, arithmetic) in [(q8, "q8_0"), (f32, "float32")] {
+                graph.add_output(output);
+                let mut node = Node::new(
+                    NodeId(0),
+                    ai_ggml::MUL_MAT,
+                    vec![Some(x), Some(w)],
+                    vec![output],
+                );
+                node.domain = ai_ggml::DOMAIN.into();
+                node.attributes.extend([
+                    ("format".into(), Attribute::String(format.into())),
+                    ("shape".into(), Attribute::Ints(vec![2, 64])),
+                    (
+                        "activation_arithmetic".into(),
+                        Attribute::String(arithmetic.into()),
+                    ),
+                ]);
+                graph.insert_node(node);
+            }
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+                .build()?;
+            let x = Tensor::from_f32(&x_shape, &activation)?;
+            let w = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
+            let outputs = session.run(&[("x", &x), ("w", &w)])?;
+            assert_eq!(outputs[0].shape, y_shape);
+            for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-6 * expected.abs().max(1.),
+                    "{format}: {actual} != {expected}"
+                );
+            }
+            assert!(
+                outputs[0]
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(outputs[1].to_vec_f32())
+                    .any(|(q8, float)| (q8 - float).abs() > 0.001)
+            );
+        }
+    }
+    Ok(())
+}

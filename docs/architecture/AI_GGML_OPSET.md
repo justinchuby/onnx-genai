@@ -82,6 +82,15 @@ product against the same packed bank. Lowering flattens the leading axes
 for the packed kernel and restores them on Y. Native CPU and Drift Metal
 decode weight blocks during projection. Metal supports the 28 registered
 codecs for FLOAT output and uses a dedicated vectorized path for Q8_0.
+
+Packed `MulMat` accepts optional STRING `activation_arithmetic`.
+The default `float32` computes against decoded weights. With `q8_0`,
+Native CPU quantizes each block of 32 FLOAT activation values to signed
+eight-bit codes and a FLOAT16 scale, then uses scaled integer block
+dots. This mode requires Q4_0 or Q8_0 weights, matching their ggml CPU
+dot partners. The output remains FLOAT. Drift Metal does not implement
+this arithmetic mode. Both modes preserve the same input and output
+geometry.
 Dense `MulMat(X, W)` uses no attributes. W has shape `[...,N,K]`
 with FLOAT, FLOAT16 or BFLOAT16 storage. X has shape `[...,K]` with
 the same types. BFLOAT16 weights require FLOAT or BFLOAT16 X.
