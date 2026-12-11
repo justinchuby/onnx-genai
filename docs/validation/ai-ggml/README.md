@@ -460,3 +460,11 @@ FLOAT and FLOAT16 patch outputs and convolution weights.
 Run `"$FIXTURE/ggml_projection" --windows` for the pinned ggml CPU
 reference. It checks 110 values across intermediate windows and restored
 images for both padded and aligned two-channel inputs.
+
+
+### Visual relative position
+
+Run `"$FIXTURE/ggml_projection" --relative-position` for the pinned ggml
+CPU reference. It verifies 34 values, including directional lookup,
+negative zero, infinity, two score planes, and values that distinguish
+the order of FP32 bias additions.

@@ -4950,3 +4950,96 @@ fn check_ggml_windows(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_relative_position_cpu() -> anyhow::Result<()> {
+    check_relative_position(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_relative_position_metal() -> anyhow::Result<()> {
+    check_relative_position(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_relative_position(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::f16;
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let table = graph.create_named_value("table", DataType::Float16, static_shape([5, 2]));
+    let lookup = graph.create_named_value("lookup", DataType::Float16, static_shape([3, 3, 2]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([2, 2, 4]));
+    let width = graph.create_named_value("width", DataType::Float32, static_shape([2, 1, 2, 2]));
+    let height = graph.create_named_value("height", DataType::Float32, static_shape([2, 1, 2, 2]));
+    let biased = graph.create_named_value("biased", DataType::Float32, static_shape([2, 2, 4]));
+    for id in [table, scores, width, height] {
+        graph.add_input(id);
+    }
+    graph.add_output(lookup);
+    graph.add_output(biased);
+    for (op, inputs, y) in [
+        (ai_ggml::GET_REL_POS, vec![Some(table)], lookup),
+        (
+            ai_ggml::ADD_REL_POS,
+            vec![Some(scores), Some(width), Some(height)],
+            biased,
+        ),
+    ] {
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let half_bytes = |data: &[f32]| {
+        data.iter()
+            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let entries = [-0., f32::INFINITY, 2., 3., 4., 5., 6., 7., 8., 9.];
+    let expected: Vec<_> = [2, 1, 0, 3, 2, 1, 4, 3, 2]
+        .into_iter()
+        .flat_map(|row| [entries[2 * row], entries[2 * row + 1]])
+        .collect();
+    let table = Tensor::from_raw(DataType::Float16, vec![5, 2], &half_bytes(&entries))?;
+    let large = 16_777_216.0f32;
+    let scores = Tensor::from_f32(&[2, 2, 4], &[large; 16])?;
+    let width = Tensor::from_f32(&[2, 1, 2, 2], &[-large, 1., 2., 4., 6., 8., 10., 12.])?;
+    let height = Tensor::from_f32(&[2, 1, 2, 2], &[1., 1., 6., 8., 10., 12., 14., 16.])?;
+    let outputs = session.run(&[
+        ("table", &table),
+        ("scores", &scores),
+        ("width", &width),
+        ("height", &height),
+    ])?;
+    assert_eq!(outputs[0].shape, [3, 3, 2]);
+    assert_eq!(outputs[0].as_bytes(), half_bytes(&expected));
+    assert_eq!(outputs[1].shape, [2, 2, 4]);
+    assert_eq!(
+        outputs[1].to_vec_f32(),
+        [
+            0.,
+            large,
+            1.,
+            large,
+            large + 8.,
+            large + 10.,
+            large + 10.,
+            large + 12.,
+            large + 16.,
+            large + 18.,
+            large + 18.,
+            large + 20.,
+            large + 24.,
+            large + 26.,
+            large + 26.,
+            large + 28.,
+        ]
+    );
+    Ok(())
+}

@@ -124,6 +124,22 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## GetRelPos and AddRelPos (version 1)
+
+`GetRelPos` takes a static FLOAT16 table `[2*L-1,C]` for equal query
+and key lengths L. It returns FLOAT16 `[L,L,C]`, where output
+`[q,k,:]` reads row `L-1+q-k`. The lowering gathers through FLOAT,
+so exact preservation of FLOAT16 NaN payloads is outside the parity
+coverage.
+
+`AddRelPos` takes FLOAT scores `[P,QH*QW,S*S]`, width bias
+`[P,QH,QW,S]`, and height bias of the same shape. Each score reads one
+bias from each key coordinate on the S-by-S key grid. It adds the
+height bias first when the height coordinate is no larger than the
+width coordinate, and adds the width bias first otherwise. This
+preserves the ggml CPU operation order. The FLOAT output preserves the
+scores shape. Neither operator requires attributes.
+
 ## WinPart and WinUnpart (version 1)
 
 `WinPart` takes a static FLOAT `[H,W,C]` image and a positive integer

@@ -18,6 +18,7 @@ mod out_prod;
 mod pooling;
 mod quantized;
 mod recurrent;
+mod relative_position;
 mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
@@ -46,6 +47,8 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const GET_REL_POS: &str = "GetRelPos";
+pub const ADD_REL_POS: &str = "AddRelPos";
 pub const WIN_PART: &str = "WinPart";
 pub const WIN_UNPART: &str = "WinUnpart";
 pub const ACC: &str = "Acc";
@@ -109,6 +112,8 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        GET_REL_POS => return relative_position::get(graph, node),
+        ADD_REL_POS => return relative_position::add(graph, node),
         WIN_PART | WIN_UNPART => return windows::lower(graph, node),
         ACC | SET => return strided_update::lower(graph, node),
         ADD_ID => return add_id::lower(graph, node),

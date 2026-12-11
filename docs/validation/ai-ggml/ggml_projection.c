@@ -687,7 +687,56 @@ static void windows_reference(void) {
     ggml_free(ctx);
 }
 
+static void relative_position_reference(void) {
+    const float entries[] = { -0.f, INFINITY, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const int rows[] = { 2, 1, 0, 3, 2, 1, 4, 3, 2 };
+    const float large = 16777216.f;
+    const float wx[] = { -large, 1, 2, 4, 6, 8, 10, 12 };
+    const float hy[] = { 1, 1, 6, 8, 10, 12, 14, 16 };
+    const float expected[] = {
+        0, large, 1, large,
+        large + 8, large + 10, large + 10, large + 12,
+        large + 16, large + 18, large + 18, large + 20,
+        large + 24, large + 26, large + 26, large + 28,
+    };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize relative-position graph");
+    struct ggml_tensor *table = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 5);
+    for (int i = 0; i < 10; ++i) {
+        ((ggml_fp16_t *) table->data)[i] = ggml_fp32_to_fp16(entries[i]);
+    }
+    struct ggml_tensor *scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 2);
+    for (int i = 0; i < 16; ++i) {
+        ((float *) scores->data)[i] = large;
+    }
+    struct ggml_tensor *width = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 1, 2);
+    struct ggml_tensor *height = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 1, 2);
+    memcpy(width->data, wx, sizeof(wx));
+    memcpy(height->data, hy, sizeof(hy));
+    struct ggml_tensor *lookup = ggml_get_rel_pos(ctx, table, 3, 3);
+    struct ggml_tensor *biased = ggml_add_rel_pos(ctx, scores, width, height);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, lookup);
+    ggml_build_forward_expand(graph, biased);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU relative-position graph failed");
+    const ggml_fp16_t *data = table->data;
+    const ggml_fp16_t *actual = lookup->data;
+    for (int row = 0; row < 9; ++row) {
+        require(memcmp(actual + row * 2, data + rows[row] * 2, 2 * sizeof(*actual)) == 0,
+                "ggml relative position indexing or values differed");
+    }
+    require(memcmp(biased->data, expected, sizeof(expected)) == 0,
+            "ggml relative position bias or accumulation order differed");
+    puts("ggml GetRelPos and AddRelPos matched all 34 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--relative-position") == 0) {
+        relative_position_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--windows") == 0) {
         windows_reference();
         return 0;
