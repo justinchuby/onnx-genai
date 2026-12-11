@@ -1753,6 +1753,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storage_attention_claim_prepares_nonzero_metadata_workspace() {
+        use onnx_runtime_ep_api::{OutputMetadata, TensorMetadata, WorkspacePlanning};
+        use onnx_runtime_ir::storage_attention::{
+            KV_COMPUTE_DTYPE, KvComputePrecision, OP, SOURCE_OPSET,
+        };
+        use onnx_runtime_ir::{Attribute, ValueId, static_shape};
+
+        let ep = CpuExecutionProvider::new().unwrap();
+        let mut node = Node::new(
+            NodeId(0),
+            OP,
+            (0..3).map(|id| Some(ValueId(id))).collect(),
+            vec![ValueId(3)],
+        );
+        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.version = Some(1);
+        node.attributes
+            .insert(SOURCE_OPSET.into(), Attribute::Int(25));
+        node.attributes.insert(
+            KV_COMPUTE_DTYPE.into(),
+            KvComputePrecision::Storage.attribute(),
+        );
+        let concrete = [vec![1, 4, 2, 3], vec![1, 1, 2, 3], vec![1, 1, 2, 5]];
+        let shapes: Vec<_> = concrete
+            .iter()
+            .map(|shape| static_shape(shape.clone()))
+            .collect();
+        let dtypes = [DataType::Float32, DataType::Float16, DataType::BFloat16];
+        let claim = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
+        assert!(
+            matches!(
+                claim,
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    ..
+                }
+            ),
+            "{claim:?}"
+        );
+        let kernel = ep.get_kernel(&node, &concrete, 1).unwrap();
+        let metadata: Vec<_> = concrete
+            .iter()
+            .zip(dtypes)
+            .map(|(shape, dtype)| TensorMetadata::new(dtype, shape, true))
+            .collect();
+        let outputs = [OutputMetadata::Unresolved {
+            dtype: DataType::Float32,
+        }];
+        let requirement = kernel
+            .workspace_requirement(&metadata, &outputs)
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        assert!(
+            requirement.capacity.minimum() > 0,
+            "registered StorageAttention must prepare its governed scratch before admission"
+        );
+
+        node.op_type = "Attention".into();
+        node.domain.clear();
+        node.version = Some(25);
+        node.attributes.clear();
+        let claim = ep.supports_op(&node, 25, &shapes, &[DataType::Float32; 3], &[]);
+        assert!(
+            matches!(
+                claim,
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::None,
+                    ..
+                }
+            ),
+            "{claim:?}"
+        );
+    }
+
+    #[test]
     fn expert_metadata_forwarding_selects_effective_registry_revision_without_compilation() {
         use onnx_runtime_ep_api::{ExpertBankMetadata, KernelFactory, OpKey, WorkspacePlanning};
 
