@@ -5680,3 +5680,81 @@ fn check_periodic_broadcast(
     assert_eq!(outputs[4].as_bytes(), bits.repeat(3));
     Ok(())
 }
+
+#[test]
+fn ggml_mixed_arithmetic_cpu() -> anyhow::Result<()> {
+    check_mixed_arithmetic(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_mixed_arithmetic_metal() -> anyhow::Result<()> {
+    check_mixed_arithmetic(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_mixed_arithmetic(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 32]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 32]));
+    let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([36]));
+    for id in [a, b, packed] {
+        graph.add_input(id);
+    }
+    for (name, op, lhs, dtype) in [
+        ("narrow", ai_ggml::ADD, a, DataType::Float16),
+        ("wide", ai_ggml::ADD_CAST, a, DataType::Float32),
+        ("packed_sum", ai_ggml::ADD_CAST, packed, DataType::Float32),
+    ] {
+        let out = graph.create_named_value(name, dtype, static_shape([2, 32]));
+        graph.add_output(out);
+        let mut node = Node::new(NodeId(0), op, vec![Some(lhs), Some(b)], vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        if lhs == packed {
+            node.attributes
+                .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("shape".into(), Attribute::Ints(vec![1, 32]));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("18 bytes")
+            );
+        }
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let one = half::f16::ONE.to_bits().to_le_bytes();
+    let packed: Vec<_> = [0x99, 0xaa]
+        .into_iter()
+        .flat_map(|byte| one.into_iter().chain([byte; 16]))
+        .collect();
+    let out = session.run(&[
+        (
+            "a",
+            &Tensor::from_raw(DataType::Float16, vec![2, 32], &one.repeat(64))?,
+        ),
+        ("b", &Tensor::from_f32(&[2, 32], &[1. / 2048.; 64])?),
+        (
+            "packed",
+            &Tensor::from_raw(DataType::Uint8, vec![36], &packed)?,
+        ),
+    ])?;
+    assert_eq!(out[0].dtype, DataType::Float16);
+    assert_eq!(out[0].as_bytes(), one.repeat(64));
+    assert_eq!(out[1].to_vec_f32(), [1. + 1. / 2048.; 64]);
+    assert_eq!(
+        out[2].to_vec_f32(),
+        [[1. + 1. / 2048.; 32], [2. + 1. / 2048.; 32]].concat()
+    );
+    Ok(())
+}

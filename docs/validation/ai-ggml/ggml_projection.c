@@ -957,7 +957,48 @@ static void periodic_broadcast_reference(void) {
     ggml_free(ctx);
 }
 
+static void mixed_arithmetic_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize mixed arithmetic graph");
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 32, 2);
+    struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
+    struct ggml_tensor *packed = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 2);
+    for (int i = 0; i < 64; ++i) {
+        ((uint16_t *) a->data)[i] = 0x3c00;
+        ((float *) b->data)[i] = 1.f / 2048.f;
+    }
+    for (int row = 0; row < 2; ++row) {
+        uint8_t *block = (uint8_t *) packed->data + 18 * row;
+        block[0] = 0;
+        block[1] = 0x3c;
+        memset(block + 2, row == 0 ? 0x99 : 0xaa, 16);
+    }
+    struct ggml_tensor *narrow = ggml_add(ctx, a, b);
+    struct ggml_tensor *wide = ggml_add_cast(ctx, a, b, GGML_TYPE_F32);
+    struct ggml_tensor *sum = ggml_add_cast(ctx, packed, b, GGML_TYPE_F32);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, narrow);
+    ggml_build_forward_expand(graph, wide);
+    ggml_build_forward_expand(graph, sum);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU mixed arithmetic failed");
+    for (int i = 0; i < 64; ++i) {
+        require(((const uint16_t *) narrow->data)[i] == 0x3c00,
+                "ggml FP16 midpoint did not round to even");
+        require(((const float *) wide->data)[i] == 1.f + 1.f / 2048.f,
+                "ggml AddCast did not preserve FP32 sum");
+        require(((const float *) sum->data)[i] == 1.f + (float) (i / 32) + 1.f / 2048.f,
+                "ggml packed AddCast did not decode and add in FP32");
+    }
+    puts("ggml mixed arithmetic matched all 192 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--mixed-arithmetic") == 0) {
+        mixed_arithmetic_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--periodic-broadcast") == 0) {
         periodic_broadcast_reference();
         return 0;

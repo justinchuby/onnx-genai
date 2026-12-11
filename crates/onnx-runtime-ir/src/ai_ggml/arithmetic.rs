@@ -1,5 +1,9 @@
-use super::{REPEAT, emit_node, inline_constant};
-use crate::{Attribute, DataType, Graph, Node, ValueId, checked_numel};
+use super::{ADD_CAST, REPEAT, emit_float_node, emit_node, inline_constant};
+use crate::{
+    Attribute, DataType, Graph, Node, NodeId, ValueId, checked_numel,
+    dequantize_packed::{Format, Metadata},
+    static_shape,
+};
 
 fn validate_shape(dims: Vec<usize>, label: &str) -> Result<Vec<usize>, String> {
     if (1..=4).contains(&dims.len())
@@ -56,7 +60,9 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let [Some(output)] = node.outputs.as_slice() else {
         return Err(format!("provide {} exactly one output", node.op_type));
     };
-    let (data, source, expected) = if node.op_type == REPEAT {
+    let mut packed = None;
+    let add_cast = node.op_type == ADD_CAST;
+    let (data, source, dtype, expected) = if node.op_type == REPEAT {
         let [Some(x)] = node.inputs.as_slice() else {
             return Err("provide Repeat one input X".into());
         };
@@ -82,25 +88,60 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             _ => None,
         }
         .ok_or("declare Repeat integer attribute shape with the destination dimensions")?;
-        (None, *x, validate_shape(target, "Repeat output")?)
+        (None, *x, dtype, validate_shape(target, "Repeat output")?)
     } else {
         let [Some(a), Some(b)] = node.inputs.as_slice() else {
             return Err(format!("provide {} two operands A and B", node.op_type));
         };
-        if !node.attributes.is_empty()
-            || [*a, *b]
-                .into_iter()
-                .any(|id| graph.value(id).dtype != DataType::Float32)
-        {
-            return Err(format!(
-                "{} requires FLOAT operands and no attributes",
-                node.op_type
-            ));
-        }
-        (Some(*a), *b, shape(graph, *a, "arithmetic A")?)
+        let lhs = graph.value(*a).dtype;
+        let rhs = graph.value(*b).dtype;
+        let low_precision = matches!(lhs, DataType::Float16 | DataType::BFloat16);
+        let dims = if add_cast && lhs == DataType::Uint8 && rhs == DataType::Float32 {
+            if node.attributes.len() != 2 {
+                return Err(
+                    "packed AddCast requires only 'format' and logical 'shape' attributes".into(),
+                );
+            }
+            let meta = Metadata::from_node(node)?;
+            // The ggml Add kernel excludes dot-product intermediate encodings.
+            if matches!(meta.format(), Format::Q8_1 | Format::Q8K) {
+                return Err(format!(
+                    "AddCast does not support {} A; use a GGUF weight encoding",
+                    meta.format().name()
+                ));
+            }
+            if shape(graph, *a, "packed AddCast A")? != [meta.packed_bytes()] {
+                return Err(format!(
+                    "declare packed AddCast A as a UINT8 vector of {} bytes",
+                    meta.packed_bytes()
+                ));
+            }
+            let dims = validate_shape(meta.shape().to_vec(), "AddCast A")?;
+            packed = Some(meta);
+            dims
+        } else {
+            let supported = if add_cast {
+                low_precision && rhs == DataType::Float32
+            } else {
+                (lhs == DataType::Float32 && rhs == lhs)
+                    || (low_precision && (rhs == lhs || rhs == DataType::Float32))
+            };
+            if !supported || !node.attributes.is_empty() {
+                return Err(format!(
+                    "{} does not accept {lhs:?} A and {rhs:?} B with these attributes; use supported dense types with no attributes or packed AddCast with FLOAT B",
+                    node.op_type
+                ));
+            }
+            shape(graph, *a, "arithmetic A")?
+        };
+        (
+            Some(*a),
+            *b,
+            if add_cast { DataType::Float32 } else { lhs },
+            dims,
+        )
     };
 
-    let dtype = graph.value(source).dtype;
     let target = graph.value(*output);
     if (target.dtype != dtype && target.dtype != DataType::Undefined)
         || target.tensor_shape().is_some_and(|actual| {
@@ -121,6 +162,14 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err(format!(
             "ggml repeat input rank exceeds destination rank: {source_shape:?} into {expected:?}"
         ));
+    }
+    if packed.is_some() && source_shape != expected {
+        return Err(format!(
+            "packed AddCast B must match logical A shape {expected:?}, got {source_shape:?}"
+        ));
+    }
+    if add_cast && source_shape.last() != expected.last() {
+        return Err("AddCast requires the same innermost row width in A and B".into());
     }
     let leading = expected.len() - source_shape.len();
     if source_shape
@@ -152,7 +201,31 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         steps.push((0, source_shape[0], &expected[..1]));
     }
 
-    let mut repeated = source;
+    let cast_attrs = |to: DataType| [("to", Attribute::Int(i64::from(to.to_onnx())))];
+    let to_float = |graph: &mut Graph, id| {
+        if graph.value(id).dtype == DataType::Float32 {
+            id
+        } else {
+            emit_node(
+                graph,
+                "Cast",
+                13,
+                vec![Some(id)],
+                DataType::Float32,
+                cast_attrs(DataType::Float32),
+            )
+        }
+    };
+    let mut repeated = if data.is_some() {
+        to_float(graph, source)
+    } else {
+        source
+    };
+    let repeated_dtype = if data.is_some() {
+        DataType::Float32
+    } else {
+        dtype
+    };
     let mut steps = steps.into_iter().peekable();
     while let Some((axis, period, extents)) = steps.next() {
         let indices = gather_indices(graph, axis, period, extents)?;
@@ -165,14 +238,40 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             gather.name.clone_from(&node.name);
             return Ok(gather);
         }
-        repeated = emit_node(graph, "Gather", 13, inputs, dtype, [("axis", attr)]);
+        repeated = emit_node(
+            graph,
+            "Gather",
+            13,
+            inputs,
+            repeated_dtype,
+            [("axis", attr)],
+        );
     }
-    let mut lowered = Node::new(
-        node.id,
-        node.op_type.clone(),
-        vec![data, Some(repeated)],
-        vec![*output],
-    );
+    let a = data.ok_or("Repeat requires a valid gather step; check its static shape")?;
+    let a = if let Some(meta) = packed {
+        let decoded = graph.create_value(
+            DataType::Float32,
+            static_shape(meta.shape().iter().copied()),
+        );
+        let mut decode = Node::new(NodeId(0), "DequantizePacked", vec![Some(a)], vec![decoded]);
+        decode.version = Some(29);
+        decode.attributes.clone_from(&node.attributes);
+        graph.insert_node(decode);
+        decoded
+    } else {
+        to_float(graph, a)
+    };
+    let op = if add_cast { "Add" } else { &node.op_type };
+    let inputs = vec![Some(a), Some(repeated)];
+    let mut lowered = if dtype == DataType::Float32 {
+        Node::new(node.id, op, inputs, vec![*output])
+    } else {
+        let result = emit_float_node(graph, op, 13, inputs);
+        let mut cast = Node::new(node.id, "Cast", vec![Some(result)], vec![*output]);
+        cast.attributes
+            .extend(cast_attrs(dtype).map(|(name, value)| (name.into(), value)));
+        cast
+    };
     lowered.version = Some(13);
     lowered.name.clone_from(&node.name);
     Ok(lowered)

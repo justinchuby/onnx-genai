@@ -553,3 +553,10 @@ CPU reference. It checks 105 values across FP32 Add, Sub, Mul, and Div
 with a repeated `[2,3]` operand and FP16 Repeat with a NaN payload,
 negative zero, and a subnormal. The projection fixture uses the same
 cases on Native and strict Metal.
+
+Run `"$FIXTURE/ggml_projection" --mixed-arithmetic` for the pinned ggml
+reference for FP16 midpoint rounding and FLOAT output from dense and packed
+`ai.ggml::AddCast`. Dense AddCast takes FLOAT16 or BFLOAT16 A and FLOAT B
+with matching row widths and periodically repeatable outer dimensions. Packed
+AddCast takes rank-one UINT8 A and required `format` and logical `shape`
+attributes. FLOAT B must match that logical shape. Both forms return FLOAT.
