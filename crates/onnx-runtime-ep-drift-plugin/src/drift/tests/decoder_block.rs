@@ -4694,20 +4694,24 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
-fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
+fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     use onnx_runtime_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
-        packed_matmul::HALF_OP, static_shape,
+        dequantize_packed::Format,
+        packed_matmul::{HALF_OP, OP},
+        static_shape,
     };
 
     let device = metal_device()?;
     let x = shared(&device, &[1.0; 256])?;
     let residual = shared(&device, &[1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0])?;
-    for dtype in [DataType::BFloat16, DataType::Float16] {
+    for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
         let mut graph = ir();
         graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
         let activation = graph.create_value(DataType::Float32, static_shape([1, 256]));
-        let weights = graph.create_value(dtype, static_shape([8, 256]));
+        let q8 = dtype == DataType::Uint8;
+        let weight_dims = if q8 { vec![8 * 8 * 34] } else { vec![8, 256] };
+        let weights = graph.create_value(dtype, static_shape(weight_dims));
         let streams = graph.create_value(DataType::Float32, static_shape([1, 8]));
         for input in [activation, weights, streams] {
             graph.add_input(input);
@@ -4731,7 +4735,7 @@ fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()>
         let axes = constant(&[-2]);
         let mut node = Node::new(
             NodeId(0),
-            HALF_OP,
+            if q8 { OP } else { HALF_OP },
             vec![Some(activation), Some(weights)],
             vec![projected],
         );
@@ -4739,8 +4743,15 @@ fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()>
         node.version = Some(1);
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![8, 256]));
-        node.attributes
-            .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+        if q8 {
+            node.attributes.insert(
+                "format".into(),
+                Attribute::String(Format::Q8_0.name().into()),
+            );
+        } else {
+            node.attributes
+                .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+        }
         graph.insert_node(node);
         graph.insert_node(Node::new(
             NodeId(1),
@@ -4773,6 +4784,12 @@ fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()>
         let weights_bytes: Vec<u8> = (0..8)
             .flat_map(|column| {
                 let w = (column as f32 - 3.0) / 256.0;
+                if q8 {
+                    let mut block = [((column - 3) as i8) as u8; 34];
+                    block[..2]
+                        .copy_from_slice(&half::f16::from_f32(1.0 / 256.0).to_bits().to_le_bytes());
+                    return block.repeat(8);
+                }
                 let bits = if dtype == DataType::BFloat16 {
                     half::bf16::from_f32(w).to_bits()
                 } else {
@@ -4796,7 +4813,8 @@ fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()>
                 graph.add_output(projected);
             }
             let matches =
-                crate::drift::stream_writeback::half_tail(&graph, graph.node(NodeId(4))).is_some();
+                crate::drift::stream_writeback::projection_tail(&graph, graph.node(NodeId(4)))
+                    .is_some();
             assert_eq!(matches, !shared);
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let mut outputs = vec![y.span(0..16)?];

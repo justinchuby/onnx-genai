@@ -1244,7 +1244,7 @@ fn compile_graph(
     let mut stream_tails = HashMap::new();
     if subgroup {
         for node in graph.nodes.values() {
-            if let Some(tail) = super::stream_writeback::half_tail(graph, node)
+            if let Some(tail) = super::stream_writeback::projection_tail(graph, node)
                 && builder.supports_x_workgroup(tail.threads())?
             {
                 skipped_views.extend(tail.skipped.iter().copied());

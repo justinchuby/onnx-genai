@@ -869,7 +869,7 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn metal_q8_dot(blocks: usize) -> String {
+pub(crate) fn metal_q8_dot(blocks: usize) -> String {
     format!(
         r#"
     struct Q8Block {{ half scale; char values[32]; }};

@@ -429,7 +429,7 @@ MAIN_FUNCTION($0) {{
     Ok(result[0].clone())
 }
 
-pub(super) struct HalfTail {
+pub(super) struct ProjectionTail {
     pub skipped: Vec<onnx_runtime_ir::NodeId>,
     pub x: ValueId,
     pub weights: ValueId,
@@ -441,7 +441,8 @@ pub(super) struct HalfTail {
     gate_first: bool,
 }
 
-pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
+pub(super) fn projection_tail(graph: &Graph, node: &Node) -> Option<ProjectionTail> {
+    use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
     use onnx_runtime_ir::packed_matmul::{HALF_OP, half_metadata};
     let mut skipped = Vec::new();
     let replacement;
@@ -477,7 +478,6 @@ pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
     }
     let projection = graph.node(graph.value(*projected).producer?);
     if projection.domain != RUNTIME_DOMAIN
-        || projection.op_type != HALF_OP
         || projection.version != Some(1)
         || projection.has_runtime_artifact()
         || !projection.overload.is_empty()
@@ -488,7 +488,27 @@ pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
     let [Some(x), Some(weights)] = projection.inputs.as_slice() else {
         return None;
     };
-    let ([flat, depth], dtype) = half_metadata(projection).ok()?;
+    let ([flat, depth], dtype) = if projection.op_type == HALF_OP {
+        half_metadata(projection).ok()?
+    } else if projection.op_type == onnx_runtime_ir::packed_matmul::OP {
+        let metadata = Metadata::from_node(projection).ok()?;
+        let &[columns, depth] = metadata.shape() else {
+            return None;
+        };
+        if metadata.format() != Format::Q8_0
+            || metadata.dtype() != DataType::Float32
+            || depth == 0
+            || !depth.is_multiple_of(32)
+            || depth / 32 > 8
+        {
+            return None;
+        }
+        ([columns, depth], DataType::Uint8)
+    } else {
+        return None;
+    };
+    let partials = projection_partials(dtype, depth);
+    let weight_bytes = flat.checked_mul(projection_row_bytes(dtype, depth)?)?;
     let output_shape = shape(graph, *output)?;
     let (&width, prefix) = output_shape.split_last()?;
     if prefix.iter().any(|&n| n != 1)
@@ -498,12 +518,9 @@ pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
         || !(2..=8).contains(&(flat / width))
         || depth == 0
         || depth % 4 != 0
-        || flat
-            .checked_mul(depth / 2)
-            .and_then(|words| i32::try_from(words).ok())
-            .is_none()
-        || depth.div_ceil(crate::packed_matmul::HALF_VALUES_PER_PARTIAL)
-            > 128 / (4 * (flat / width))
+        || i32::try_from(weight_bytes / 4).is_err()
+        || partials > 128 / (4 * (flat / width))
+        || !weight_bytes.is_multiple_of(4)
     {
         return None;
     }
@@ -522,7 +539,7 @@ pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
         _ => return None,
     };
     skipped.push(projection.id);
-    Some(HalfTail {
+    Some(ProjectionTail {
         skipped,
         x: *x,
         weights: *weights,
@@ -535,10 +552,26 @@ pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
     })
 }
 
-impl HalfTail {
+fn projection_partials(dtype: DataType, depth: usize) -> usize {
+    if dtype == DataType::Uint8 {
+        8
+    } else {
+        depth.div_ceil(crate::packed_matmul::HALF_VALUES_PER_PARTIAL)
+    }
+}
+
+fn projection_row_bytes(dtype: DataType, depth: usize) -> Option<usize> {
+    if dtype == DataType::Uint8 {
+        let (block, bytes) = onnx_runtime_ir::dequantize_packed::Format::Q8_0.block();
+        (depth / block).checked_mul(bytes)
+    } else {
+        depth.checked_mul(2)
+    }
+}
+
+impl ProjectionTail {
     fn partials(&self) -> usize {
-        self.depth
-            .div_ceil(crate::packed_matmul::HALF_VALUES_PER_PARTIAL)
+        projection_partials(self.dtype, self.depth)
     }
 
     pub fn threads(&self) -> u32 {
@@ -560,24 +593,60 @@ impl HalfTail {
         let threads = self.threads();
         let width = output.shape()[3];
         let flat = width * streams as i32;
-        let words = (flat as usize)
-            .checked_mul(self.depth / 2)
-            .and_then(|words| i32::try_from(words).ok())
-            .ok_or_else(|| super::invalid("half stream projection weights exceed shader extent"))?;
+        let words = projection_row_bytes(self.dtype, self.depth)
+            .and_then(|row_bytes| (flat as usize).checked_mul(row_bytes))
+            .and_then(|bytes| i32::try_from(bytes / 4).ok())
+            .ok_or_else(|| super::invalid("stream projection weights exceed shader extent"))?;
         if x.shape() != [1, 1, 1, self.depth as i32]
             || weights.shape() != [1, 1, 1, words]
             || residual.shape() != [1, 1, 1, flat]
             || output.shape() != [1, 1, 1, width]
         {
             return Err(super::invalid(
-                "half stream projection layout disagrees with its checked geometry",
+                "stream projection layout disagrees with its checked geometry",
             ));
         }
-        let read_weight = crate::packed_matmul::read_half_weight_vector(
-            self.dtype,
-            &format!("column * {vectors} + index"),
-            true,
-        );
+        let (project, reduction_width) = if self.dtype == DataType::Uint8 {
+            let blocks = self.depth / 32;
+            let dot = crate::packed_matmul::metal_q8_dot(blocks);
+            (
+                format!(
+                    r#"
+  int first_block = part;
+  const int last_block = {blocks};
+  const int step = 8;
+  const int row = 0;
+  float total = 0.0f;
+  {dot}
+  total += ucl::SubGroupShuffleDown(total, 4u);
+  total += ucl::SubGroupShuffleDown(total, 2u);
+  total += ucl::SubGroupShuffleDown(total, 1u);
+  if (part == 0) partial[local / 8] = total;
+"#
+                ),
+                1,
+            )
+        } else {
+            let read_weight = crate::packed_matmul::read_half_weight_vector(
+                self.dtype,
+                &format!("column * {vectors} + index"),
+                true,
+            );
+            (
+                format!(
+                    r#"
+  float4 accum = float4(0.0f);
+  for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
+    {read_weight}
+    accum += args.x.Read(0, 0, index) * weight;
+  }}
+  partial[local] = accum.x + accum.y + accum.z + accum.w;
+"#
+                ),
+                partials,
+            )
+        };
+        let scratch = 4 * streams * reduction_width;
         let product = if self.gate_first {
             "gate * residual"
         } else {
@@ -587,28 +656,23 @@ impl HalfTail {
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
-  threadgroup float partial[{threads}];
+  threadgroup float partial[{scratch}];
   int local = ucl::GetLocalId<0>();
   int part = local % {partials};
   int stream = local / (4 * {partials});
   int channel = local / {partials} % 4;
   int slice = ucl::GetGlobalId<2>();
   int column = stream * {width} + slice * 4 + channel;
-  float4 accum = float4(0.0f);
-  for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
-    {read_weight}
-    accum += args.x.Read(0, 0, index) * weight;
-  }}
-  partial[local] = accum.x + accum.y + accum.z + accum.w;
+  {project}
   ucl::SyncThreads<WorkGroup, Local>();
   if (local == 0) {{
     float4 sum = float4(0.0f);
     for (int s = 0; s < {streams}; ++s) {{
       float4 logits = float4(0.0f);
-      for (int j = 0; j < {partials}; ++j) {{
-        int base = (s * 4) * {partials} + j;
-        logits += float4(partial[base], partial[base + {partials}],
-                         partial[base + 2 * {partials}], partial[base + 3 * {partials}]);
+      for (int j = 0; j < {reduction_width}; ++j) {{
+        int base = (s * 4) * {reduction_width} + j;
+        logits += float4(partial[base], partial[base + {reduction_width}],
+                         partial[base + 2 * {reduction_width}], partial[base + 3 * {reduction_width}]);
       }}
       float4 gate = 1.0f / (1.0f + exp(-logits));
       float4 residual = args.residual.Read(0, 0, s * args.output.Slices() + slice);
