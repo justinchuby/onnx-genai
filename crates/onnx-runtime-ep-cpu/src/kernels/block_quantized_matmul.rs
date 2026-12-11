@@ -335,8 +335,28 @@ impl PackedEpilogue {
                 }
             }
         };
-        if buf.len() >= PAR_CHUNK * 2 && rayon::current_num_threads() > 1 {
-            buf.par_chunks_mut(PAR_CHUNK).for_each(eval_chunk);
+        let pool_width = super::decoded_projection::active_projection_pool_width();
+        if buf.len() >= PAR_CHUNK * 2 && pool_width > 1 {
+            #[derive(Clone, Copy)]
+            struct SendF32Ptr(*mut f32);
+            // SAFETY: Each tile `idx` accesses the disjoint slice
+            // `[idx * PAR_CHUNK .. ((idx + 1) * PAR_CHUNK).min(len)]`, and
+            // `run_bounded_fused_tiles` blocks synchronously before returning.
+            unsafe impl Send for SendF32Ptr {}
+            unsafe impl Sync for SendF32Ptr {}
+
+            let len = buf.len();
+            let num_tiles = len.div_ceil(PAR_CHUNK);
+            let base = SendF32Ptr(buf.as_mut_ptr());
+            run_bounded_fused_tiles(pool_width, num_tiles, |idx| {
+                let ptr = base;
+                let start = idx * PAR_CHUNK;
+                let count = (len - start).min(PAR_CHUNK);
+                // SAFETY: `start + count <= len`, and every `idx` in `0..num_tiles`
+                // is claimed at most once by `run_bounded_fused_tiles`.
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(start), count) };
+                eval_chunk(slice);
+            });
         } else {
             eval_chunk(buf);
         }
@@ -1734,7 +1754,7 @@ pub(super) fn choose_fused_col_chunk(
     if fused_fp32::available() {
         return fused_fp32::choose_col_chunk(out_features, rows, in_features, shard_limit);
     }
-    let pool_threads = rayon::current_num_threads().min(shard_limit);
+    let pool_threads = super::decoded_projection::active_projection_pool_width().min(shard_limit);
     if pool_threads <= 1 || out_features <= 16 {
         return None;
     }
@@ -4590,6 +4610,60 @@ mod tests {
             builds.load(Ordering::Relaxed),
             1,
             "concurrent cache miss for the same immutable weight must build once"
+        );
+    }
+
+    #[test]
+    fn packed_epilogue_apply_in_place_routes_through_task_runtime_and_respects_rayon_pool() {
+        let len = 12_345usize;
+        let seed: Vec<f32> = (0..len)
+            .map(|i| ((i as i32 % 97) - 48) as f32 * 0.0625)
+            .collect();
+
+        let mut expected = seed.clone();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| PackedEpilogue::GeluErf.apply_in_place(&mut expected));
+
+        // Production path outside Rayon: must dispatch via `task_runtime` rather than global Rayon.
+        let mut actual_native = seed.clone();
+        let native_obs = fused_fp32::ShardObserver::new(0);
+        let before = crate::task_runtime::testing::counters();
+        fused_fp32::with_shard_observer(&native_obs, || {
+            PackedEpilogue::GeluErf.apply_in_place(&mut actual_native);
+        });
+        let after = crate::task_runtime::testing::counters();
+        assert_eq!(actual_native, expected);
+        assert_eq!(native_obs.tiles_claimed(), 4);
+        if crate::task_runtime::width() > 1 {
+            assert!(
+                (after.dispatches - before.dispatches)
+                    + (after.slot_exhausted - before.slot_exhausted)
+                    >= 1,
+                "PackedEpilogue::apply_in_place outside Rayon must enter task_runtime"
+            );
+        }
+
+        // Explicit Rayon test pool path: must execute on the caller's Rayon pool within its width.
+        let mut actual_rayon = seed;
+        let rayon_obs = fused_fp32::ShardObserver::new(5);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap()
+            .install(|| {
+                fused_fp32::with_shard_observer(&rayon_obs, || {
+                    PackedEpilogue::GeluErf.apply_in_place(&mut actual_rayon);
+                });
+            });
+        assert_eq!(actual_rayon, expected);
+        assert_eq!(rayon_obs.tiles_claimed(), 4);
+        assert!(
+            rayon_obs.peak_active() <= 3,
+            "Rayon epilogue peak active shards {} exceeded pool width 3",
+            rayon_obs.peak_active()
         );
     }
 

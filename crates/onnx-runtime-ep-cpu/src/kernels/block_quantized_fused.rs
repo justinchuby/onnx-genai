@@ -3494,4 +3494,153 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn multi_matmul_f16_and_bf16_match_unfused_block_quantized_matmul_bits() {
+        use crate::kernels::testutil::{Owned, PreparedTestKernel};
+
+        let k = 256usize;
+        let ns = [96usize, 32usize, 32usize];
+        let fmt_names: [&[u8]; 3] = [b"gguf:q4_k", b"gguf:q6_k", b"gguf:q8_0"];
+        let fmts = [
+            BlockFormat::Onnx(Format::Q4K),
+            BlockFormat::Q6K,
+            BlockFormat::Q8_0,
+        ];
+
+        let mut multi_attrs = BTreeMap::new();
+        multi_attrs.insert("K".into(), Attribute::Int(k as i64));
+        multi_attrs.insert(
+            "ns".into(),
+            Attribute::Ints(ns.iter().map(|&n| n as i64).collect()),
+        );
+        multi_attrs.insert(
+            "formats".into(),
+            Attribute::Strings(fmt_names.iter().map(|f| f.to_vec()).collect()),
+        );
+        multi_attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        multi_attrs.insert("block_layout_version".into(), Attribute::Int(1));
+        let multi_kernel = BlockQuantizedMultiMatMulFactory
+            .create(&make_node(OP_MULTI, multi_attrs), &[])
+            .unwrap();
+
+        let reg = crate::kernels::build_cpu_registry().unwrap();
+        let bqmm_factory = reg
+            .lookup("BlockQuantizedMatMul", RUNTIME_DOMAIN, 1)
+            .expect("BlockQuantizedMatMul factory registered");
+        let standalone_kernels: Vec<_> = (0..3)
+            .map(|bi| {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("K".into(), Attribute::Int(k as i64));
+                attrs.insert("N".into(), Attribute::Int(ns[bi] as i64));
+                attrs.insert("format".into(), Attribute::String(fmt_names[bi].to_vec()));
+                attrs.insert(
+                    "activation_arithmetic".into(),
+                    Attribute::String(b"float32".to_vec()),
+                );
+                attrs.insert("block_layout_version".into(), Attribute::Int(1));
+                bqmm_factory
+                    .create(&make_node("BlockQuantizedMatMul", attrs), &[])
+                    .unwrap()
+            })
+            .collect();
+
+        let w0 = rand_packed(fmts[0], k, ns[0], 1101);
+        let w1 = rand_packed(fmts[1], k, ns[1], 1102);
+        let w2 = rand_packed(fmts[2], k, ns[2], 1103);
+        let b0_f32 = rand_f32(ns[0], 1104);
+        let b2_f32 = rand_f32(ns[2], 1105);
+
+        let s_w0 = [ns[0], k.div_ceil(fmts[0].qk()), fmts[0].block_bytes()];
+        let s_w1 = [ns[1], k.div_ceil(fmts[1].qk()), fmts[1].block_bytes()];
+        let s_w2 = [ns[2], k.div_ceil(fmts[2].qk()), fmts[2].block_bytes()];
+        let st_w = |s: &[usize; 3]| [(s[1] * s[2]) as i64, s[2] as i64, 1i64];
+        let sw0 = st_w(&s_w0);
+        let sw1 = st_w(&s_w1);
+        let sw2 = st_w(&s_w2);
+
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let b0 = match dtype {
+                DataType::Float16 => Owned::f16(&[ns[0]], &b0_f32),
+                DataType::BFloat16 => Owned::bf16(&[ns[0]], &b0_f32),
+                _ => unreachable!(),
+            };
+            let b2 = match dtype {
+                DataType::Float16 => Owned::f16(&[ns[2]], &b2_f32),
+                DataType::BFloat16 => Owned::bf16(&[ns[2]], &b2_f32),
+                _ => unreachable!(),
+            };
+            for &rows in &[1usize, 2usize, 17usize] {
+                let x_f32 = rand_f32(rows * k, 1200 + rows as u64);
+                let x = match dtype {
+                    DataType::Float16 => Owned::f16(&[rows, k], &x_f32),
+                    DataType::BFloat16 => Owned::bf16(&[rows, k], &x_f32),
+                    _ => unreachable!(),
+                };
+
+                let mut want0 = Owned::zeros(dtype, &[rows, ns[0]]);
+                let mut want1 = Owned::zeros(dtype, &[rows, ns[1]]);
+                let mut want2 = Owned::zeros(dtype, &[rows, ns[2]]);
+                (&*standalone_kernels[0])
+                    .execute_prepared(
+                        &[
+                            x.view(),
+                            TensorView::from_slice(&w0, &s_w0, &sw0),
+                            b0.view(),
+                        ],
+                        &mut [want0.view_mut()],
+                    )
+                    .unwrap();
+                (&*standalone_kernels[1])
+                    .execute_prepared(
+                        &[x.view(), TensorView::from_slice(&w1, &s_w1, &sw1)],
+                        &mut [want1.view_mut()],
+                    )
+                    .unwrap();
+                (&*standalone_kernels[2])
+                    .execute_prepared(
+                        &[
+                            x.view(),
+                            TensorView::from_slice(&w2, &s_w2, &sw2),
+                            b2.view(),
+                        ],
+                        &mut [want2.view_mut()],
+                    )
+                    .unwrap();
+
+                let mut got0 = Owned::zeros(dtype, &[rows, ns[0]]);
+                let mut got1 = Owned::zeros(dtype, &[rows, ns[1]]);
+                let mut got2 = Owned::zeros(dtype, &[rows, ns[2]]);
+                let inputs = [
+                    x.view(),
+                    TensorView::from_slice(&w0, &s_w0, &sw0),
+                    b0.view(),
+                    TensorView::from_slice(&w1, &s_w1, &sw1),
+                    TensorView::absent(),
+                    TensorView::from_slice(&w2, &s_w2, &sw2),
+                    b2.view(),
+                ];
+                let mut outputs = [got0.view_mut(), got1.view_mut(), got2.view_mut()];
+                (&*multi_kernel)
+                    .execute_prepared(&inputs, &mut outputs)
+                    .unwrap();
+
+                assert_eq!(
+                    got0.bytes, want0.bytes,
+                    "{dtype:?} rows={rows} bank0 bit mismatch"
+                );
+                assert_eq!(
+                    got1.bytes, want1.bytes,
+                    "{dtype:?} rows={rows} bank1 bit mismatch"
+                );
+                assert_eq!(
+                    got2.bytes, want2.bytes,
+                    "{dtype:?} rows={rows} bank2 bit mismatch"
+                );
+            }
+        }
+    }
 }
