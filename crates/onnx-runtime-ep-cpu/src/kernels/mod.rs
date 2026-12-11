@@ -1954,6 +1954,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(ggml_packed_add::Factory),
     );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::movement::PACKED_CPY,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_packed_add::CopyFactory),
+    );
     for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
         rec.register(
             OpKey::new(op.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),

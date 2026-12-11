@@ -10,7 +10,7 @@ use super::{
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node,
-    ai_ggml::{PACKED_ADD, packed_add_can_encode},
+    ai_ggml::{PACKED_ADD, movement::PACKED_CPY, packed_add_can_encode},
     dequantize_packed::{Format, Metadata},
 };
 
@@ -95,9 +95,77 @@ impl Kernel for PackedAdd {
     }
 }
 
+pub(super) struct CopyFactory;
+struct PackedCopy(Metadata);
+
+fn copy_error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("{PACKED_CPY}: {detail}"))
+}
+
+impl KernelFactory for CopyFactory {
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let metadata = Metadata::from_node(node).map_err(copy_error)?;
+        if !packed_add_can_encode(metadata.format()) || metadata.dtype() != DataType::Float32 {
+            return Err(copy_error(
+                "use an encodable GGUF format with FLOAT accumulation",
+            ));
+        }
+        Ok(Box::new(PackedCopy(metadata)))
+    }
+}
+
+impl Kernel for PackedCopy {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([source], [out]) = (inputs, outputs) else {
+            return Err(copy_error("bind one dense source and one packed output"));
+        };
+        let meta = &self.0;
+        meta.validate_input(out.dtype, out.shape)
+            .map_err(copy_error)?;
+        let format = meta.format();
+        let (width, bytes) = format.block();
+        if !matches!(
+            source.dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) || source
+            .shape
+            .last()
+            .is_none_or(|&n| !n.is_multiple_of(width))
+            || onnx_runtime_ir::checked_numel(source.shape) != Some(meta.elements())
+        {
+            return Err(copy_error(format!(
+                "bind FLOAT, FLOAT16 or BFLOAT16 source with {} elements and complete {width}-element blocks per row",
+                meta.elements()
+            )));
+        }
+        let source = to_dense_f32_widen(PACKED_CPY, source)?;
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(meta.packed_bytes())
+            .map_err(|_| copy_error("cannot allocate packed output staging; reduce tensor size"))?;
+        encoded.resize(meta.packed_bytes(), 0);
+        for (block, (src, dst)) in source
+            .chunks_exact(width)
+            .zip(encoded.chunks_exact_mut(bytes))
+            .enumerate()
+        {
+            if !encode_block(format, src, dst) {
+                return Err(copy_error(format!(
+                    "cannot encode block {block}; bind finite input with representable block normalization"
+                )));
+            }
+        }
+        write_dense(out, &encoded)
+    }
+}
+
 // Match the ggml scalar encoders, including first signed peak on ties
 // and first extrema on equal values (which preserves signed zero).
 fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
+    if format == Format::F8E4M3 {
+        bytes[0] = encode_e4m3fn(values[0]);
+        return true;
+    }
     let mut peak = 0.0_f32;
     let mut min = f32::MAX;
     let mut max = -f32::MAX;

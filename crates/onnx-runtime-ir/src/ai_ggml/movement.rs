@@ -9,6 +9,7 @@ pub const TRANSPOSE: &str = "Transpose";
 pub const CONCAT: &str = "Concat";
 pub const VIEW: &str = "View";
 pub const CPY: &str = "Cpy";
+pub const PACKED_CPY: &str = "GgmlPackedCpy";
 
 fn declared_shape(node: &Node, attr: &str) -> Result<Vec<usize>, String> {
     let dims = node
@@ -260,6 +261,9 @@ fn lower_dense(
     }
     if node.op_type == CPY {
         let dest = other.ok_or("Cpy requires destination B")?;
+        if graph.value(dest).dtype == DataType::Uint8 {
+            return lower_quantizing_copy(graph, node, x, dest, out, dtype, &dims);
+        }
         if !node.attributes.is_empty() {
             return Err("dense Cpy uses B shape and dtype and takes no attributes".into());
         }
@@ -435,4 +439,55 @@ fn lower_view(
     gather.attributes.insert("axis".into(), Attribute::Int(0));
     gather.version = Some(13);
     Ok(gather)
+}
+
+fn lower_quantizing_copy(
+    graph: &Graph,
+    node: &Node,
+    x: ValueId,
+    dest: ValueId,
+    out: ValueId,
+    dtype: DataType,
+    dims: &[usize],
+) -> Result<Node, String> {
+    if node.attributes.len() != 2
+        || !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        )
+    {
+        return Err("quantizing Cpy requires FLOAT, FLOAT16 or BFLOAT16 A and attributes format and b_shape".into());
+    }
+    let format = node
+        .attr("format")
+        .and_then(Attribute::as_str)
+        .and_then(Format::parse)
+        .ok_or("quantizing Cpy requires a recognized GGUF format")?;
+    if !super::packed_add_can_encode(format) {
+        return Err(format!(
+            "Cpy has no CPU encoder for {}; choose an encodable GGUF format",
+            format.name()
+        ));
+    }
+    let target = declared_shape(node, "b_shape")?;
+    if checked_numel(dims) != checked_numel(&target) {
+        return Err("quantizing Cpy A and B must have equal logical element counts".into());
+    }
+    byte_shape(dims, format)
+        .map_err(|e| format!("Cpy A must contain whole blocks per row: {e}"))?;
+    let count = bytes(graph, dest, &target, format)?
+        .iter()
+        .product::<usize>();
+    arithmetic::validate_output(graph, out, CPY, DataType::Uint8, &[count])?;
+    let mut result = Node::new(node.id, PACKED_CPY, vec![Some(x)], vec![out]);
+    result.domain = crate::RUNTIME_DOMAIN.into();
+    result.version = Some(1);
+    result
+        .attributes
+        .insert("format".into(), Attribute::String(format.name().into()));
+    result.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(target.into_iter().map(|n| n as i64).collect()),
+    );
+    Ok(result)
 }

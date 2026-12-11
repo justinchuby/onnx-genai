@@ -67,7 +67,7 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::ai_ggml::PACKED_ADD,
         1,
-        dequantize_packed::infer_packed_add,
+        dequantize_packed::infer_packed_output,
     );
     for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
         registry.register(
@@ -97,6 +97,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
             infer_ggml_normalization,
         );
     }
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::movement::PACKED_CPY,
+        1,
+        dequantize_packed::infer_packed_output,
+    );
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);

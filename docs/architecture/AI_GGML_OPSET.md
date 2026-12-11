@@ -310,7 +310,11 @@ FLOAT16 and BFLOAT16, and conversions between FLOAT and INT32.
 Packed A supplies `format` and logical `shape`. Packed B uses the
 same codec with `b_shape`; FLOAT B requests unpacking to its shape.
 The source and destination must contain equal logical element counts.
-Dense-to-packed encoding through Cpy remains open.
+For dense-to-packed copies on Native CPU, FLOAT, FLOAT16 and BFLOAT16 A
+can target a format supported by the packed Add encoder. Provide
+`format` and `b_shape`. Both row widths must contain whole blocks.
+The encoder widens A to FLOAT before applying the ggml scalar codec.
+The bytes of B are unused and its storage is left intact.
 
 ## Rope and RopeBack (version 1)
 

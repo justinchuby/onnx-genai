@@ -34,9 +34,9 @@ pub(super) fn infer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-pub(super) fn infer_packed_add(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+pub(super) fn infer_packed_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail| ShapeInferError::Invalid {
-        op: onnx_runtime_ir::ai_ggml::PACKED_ADD.into(),
+        op: ctx.node.op_type.clone(),
         detail,
     };
     let metadata = Metadata::from_node(ctx.node).map_err(invalid)?;

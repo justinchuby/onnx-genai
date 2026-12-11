@@ -7173,3 +7173,61 @@ fn check_view_copy(
     assert_eq!(dest.to_vec_f32(), [42.; 4]);
     Ok(())
 }
+
+#[test]
+fn ggml_quantizing_copy_cpu() -> anyhow::Result<()> {
+    use ai_ggml::movement::CPY;
+    use half::{bf16, f16};
+
+    let mut input = [0.; 64];
+    input[..4].copy_from_slice(&[-8., 8., 0.5, -0.5]);
+    let expected = [
+        vec![0, 0x3c, 0x80, 0x8f, 0x89],
+        vec![0x88; 13],
+        vec![0, 0x80],
+        vec![0x88; 16],
+    ]
+    .concat();
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", dtype, static_shape([2, 32]));
+        let b = graph.create_named_value("b", DataType::Uint8, static_shape([36]));
+        let y = graph.create_named_value("y", DataType::Uint8, static_shape([36]));
+        graph.add_input(x);
+        graph.add_input(b);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), CPY, vec![Some(x), Some(b)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+        node.attributes
+            .insert("b_shape".into(), Attribute::Ints(vec![1, 64]));
+        let mut invalid = graph.clone();
+        invalid.value_mut(x).shape = static_shape([4, 16]);
+        assert!(
+            ai_ggml::lower(&mut invalid, &node)
+                .unwrap_err()
+                .contains("whole blocks per row")
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let data: Vec<_> = input
+            .into_iter()
+            .flat_map(|value: f32| match dtype {
+                DataType::Float32 => value.to_le_bytes().to_vec(),
+                DataType::Float16 => f16::from_f32(value).to_le_bytes().to_vec(),
+                _ => bf16::from_f32(value).to_le_bytes().to_vec(),
+            })
+            .collect();
+        let x = Tensor::from_raw(dtype, vec![2, 32], &data)?;
+        let b = Tensor::from_raw(DataType::Uint8, vec![36], &[42; 36])?;
+        let out = session.run(&[("x", &x), ("b", &b)])?;
+        assert_eq!(out[0].as_bytes(), expected, "{dtype:?}");
+        assert_eq!(b.as_bytes(), [42; 36]);
+    }
+    Ok(())
+}

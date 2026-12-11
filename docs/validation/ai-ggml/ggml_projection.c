@@ -1639,7 +1639,41 @@ static void view_copy_reference(void) {
     ggml_free(ctx);
 }
 
+static void quantizing_copy_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize quantizing Cpy graph");
+    const enum ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16};
+    const float values[64] = {-8, 8, .5f, -.5f};
+    uint8_t expected[36] = {0};
+    expected[1] = 0x3c;
+    memset(expected + 2, 0x88, 16);
+    expected[2] = 0x80;
+    expected[3] = 0x8f;
+    expected[4] = 0x89;
+    expected[19] = 0x80;
+    memset(expected + 20, 0x88, 16);
+    for (int t = 0; t < 3; ++t) {
+        struct ggml_tensor *x = ggml_new_tensor_2d(ctx, types[t], 32, 2);
+        struct ggml_tensor *dest = ggml_new_tensor_1d(ctx, GGML_TYPE_Q4_0, 64);
+        if (t == 0) memcpy(x->data, values, sizeof(values));
+        else ggml_get_type_traits(types[t])->from_float_ref(values, x->data, 64);
+        struct ggml_tensor *copy = ggml_cpy(ctx, x, dest);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, copy);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU quantizing Cpy failed");
+        require(memcmp(copy->data, expected, sizeof(expected)) == 0,
+                "ggml quantizing Cpy bytes differed");
+    }
+    puts("ggml quantizing Cpy matched all 108 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--quantizing-copy") == 0) {
+        quantizing_copy_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--view-copy") == 0) {
         view_copy_reference();
         return 0;

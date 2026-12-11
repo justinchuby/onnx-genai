@@ -638,3 +638,8 @@ payload preservation and Q4_0 row-block concatenation.
 Run `"$FIXTURE/ggml_projection" --view-copy` for 644 reference bytes
 from overlapping dense views, whole-block Q4_0 views, FP16-to-FLOAT
 copies, and packed copying and unpacking.
+
+Run `"$FIXTURE/ggml_projection" --quantizing-copy` for 108 Q4_0
+reference bytes. The fixture quantizes FLOAT, FLOAT16 and BFLOAT16
+sources with 32-element rows into a 64-element destination row. The native
+test also checks that incompatible source row widths are rejected.
