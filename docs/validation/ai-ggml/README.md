@@ -672,3 +672,7 @@ FLOAT gradients with `scale = 0.625` and `max_bias = 0`.
 Run `"$FIXTURE/ggml_projection" --rms-norm-back` for eight FLOAT gradients.
 The first row exercises DOUBLE accumulation with cancellation. The zero
 input row exercises a nonzero epsilon.
+
+Run `"$FIXTURE/ggml_projection" --get-rows-back` for the FLOAT and FLOAT16
+update cases. Both results are FLOAT and include a repeated row and an
+untouched row.

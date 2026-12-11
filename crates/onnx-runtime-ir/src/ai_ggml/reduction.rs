@@ -165,3 +165,55 @@ pub(super) fn lower_repeat_back(graph: &Graph, node: &Node) -> Result<Node, Stri
     lowered.version = Some(1);
     Ok(lowered)
 }
+
+pub fn get_rows_back_shape(
+    node: &Node,
+    updates: &[usize],
+    ids: &[usize],
+) -> Result<[usize; 2], String> {
+    let &[count, width] = updates else {
+        return Err("GetRowsBack requires rank-two updates DY".into());
+    };
+    if ids != [count] {
+        return Err(format!(
+            "GetRowsBack requires one ID per update row, expected [{count}]"
+        ));
+    }
+    let rows = node
+        .attr("rows")
+        .and_then(crate::Attribute::as_int)
+        .filter(|_| node.attributes.len() == 1)
+        .and_then(|rows| usize::try_from(rows).ok())
+        .ok_or("GetRowsBack requires one positive integer attribute rows")?;
+    super::arithmetic::validate_shape(updates.to_vec(), "GetRowsBack DY")?;
+    super::arithmetic::validate_shape(vec![rows, width], "GetRowsBack output")?;
+    Ok([rows, width])
+}
+
+pub(super) fn lower_get_rows_back(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(dy), Some(ids)], [Some(out)]) = (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return Err("provide GetRowsBack inputs DY and IDs and one output".into());
+    };
+    if !matches!(
+        graph.value(*dy).dtype,
+        DataType::Float32 | DataType::Float16
+    ) || graph.value(*ids).dtype != DataType::Int32
+    {
+        return Err("GetRowsBack requires FLOAT or FLOAT16 DY and INT32 IDs".into());
+    }
+    let updates = super::arithmetic::shape(graph, *dy, "GetRowsBack DY")?;
+    let ids = super::arithmetic::shape(graph, *ids, "GetRowsBack IDs")?;
+    let output = get_rows_back_shape(node, &updates, &ids)?;
+    super::arithmetic::validate_output(
+        graph,
+        *out,
+        super::GET_ROWS_BACK,
+        DataType::Float32,
+        &output,
+    )?;
+    let mut lowered = node.clone();
+    lowered.domain = RUNTIME_DOMAIN.into();
+    lowered.version = Some(1);
+    Ok(lowered)
+}

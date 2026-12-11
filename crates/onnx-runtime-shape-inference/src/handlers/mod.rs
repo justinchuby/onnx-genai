@@ -71,6 +71,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
     );
     registry.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::GET_ROWS_BACK,
+        1,
+        infer_ggml_get_rows_back,
+    );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::ai_ggml::REPEAT_BACK,
         1,
         infer_ggml_repeat_back,
@@ -138,6 +144,34 @@ pub fn register_all(registry: &mut InferenceRegistry) {
 
 pub(crate) fn register_native_einsum(registry: &mut InferenceRegistry) {
     einsum::register_native(registry);
+}
+
+fn infer_ggml_get_rows_back(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let concrete = |index| {
+        ctx.input_shape(index)?
+            .iter()
+            .map(|d| usize::try_from(d.as_const()?).ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(updates), Some(ids)) = (concrete(0), concrete(1)) else {
+        return Ok(());
+    };
+    let output = onnx_runtime_ir::ai_ggml::reduction::get_rows_back_shape(ctx.node, &updates, &ids)
+        .map_err(|detail| crate::error::ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        })?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Float32,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
 }
 
 fn infer_ggml_repeat_back(

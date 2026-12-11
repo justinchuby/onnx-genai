@@ -1966,6 +1966,15 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register(
         OpKey::new(
+            onnx_runtime_ir::ai_ggml::GET_ROWS_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_reduction::GetRowsBackFactory),
+    );
+    rec.register(
+        OpKey::new(
             onnx_runtime_ir::ai_ggml::REPEAT_BACK,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,

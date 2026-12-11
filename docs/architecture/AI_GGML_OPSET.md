@@ -862,6 +862,15 @@ block sizes and registered names. Plain scalar types use ordinary typed
 ONNX tensors. Backend support for a packed consumer is checked separately
 from whether a byte layout can be decoded.
 
+### GetRowsBack (version 1)
+
+`GetRowsBack(DY, IDs)` takes FLOAT or FLOAT16 updates `[count,width]`
+and INT32 IDs `[count]`. The positive integer `rows` gives the output
+row count. Native CPU returns FLOAT `[rows,width]` initialized to zero.
+It widens FLOAT16 updates and adds each update into its indexed row
+in input order. Duplicate IDs accumulate, untouched rows stay zero,
+and each ID must be in `[0,rows)`.
+
 ## Fused projections (version 1)
 
 | Operator | Inputs in order | Result and attributes |

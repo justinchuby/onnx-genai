@@ -100,6 +100,7 @@ pub const SQRT: &str = "Sqrt";
 pub const LOG: &str = "Log";
 pub const SIN: &str = "Sin";
 pub const COS: &str = "Cos";
+pub const GET_ROWS_BACK: &str = "GetRowsBack";
 pub const REPEAT_BACK: &str = "RepeatBack";
 pub const SILU_BACK: &str = "SiluBack";
 pub const SIGMOID_BACK: &str = "SigmoidBack";
@@ -163,6 +164,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return unary::lower(graph, node);
     }
     match node.op_type.as_str() {
+        GET_ROWS_BACK => return reduction::lower_get_rows_back(graph, node),
         REPEAT_BACK => return reduction::lower_repeat_back(graph, node),
         movement::DUP
         | movement::CONT

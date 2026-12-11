@@ -1838,7 +1838,36 @@ static void rms_norm_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void get_rows_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize GetRowsBack graph");
+    const int32_t rows[] = {2, 2, 2, 0};
+    struct ggml_tensor *ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+    struct ggml_tensor *target = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 3);
+    memcpy(ids->data, rows, sizeof(rows));
+    for (int t = 0; t < 2; ++t) {
+        const float large = t == 0 ? 1e8f : 32768.f;
+        const float values[] = {large, 2, 1, 3, -large, -1, -2, 4};
+        struct ggml_tensor *dy = ggml_new_tensor_2d(ctx, t == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16, 2, 4);
+        if (t == 0) memcpy(dy->data, values, sizeof(values));
+        else ggml_fp32_to_fp16_row(values, dy->data, 8);
+        struct ggml_tensor *out = ggml_get_rows_back(ctx, dy, ids, target);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU GetRowsBack failed");
+        const float *dx = out->data;
+        for (int i = 0; i < 6; ++i) printf("%.9g, ", dx[i]);
+        puts("");
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--get-rows-back") == 0) {
+        get_rows_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--rms-norm-back") == 0) {
         rms_norm_back_reference();
         return 0;

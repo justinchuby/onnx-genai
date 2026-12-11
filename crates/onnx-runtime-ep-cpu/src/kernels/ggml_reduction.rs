@@ -198,3 +198,71 @@ impl Kernel for RepeatBack {
         write_dense(out, &result)
     }
 }
+
+pub(super) struct GetRowsBackFactory;
+struct GetRowsBack {
+    count: usize,
+    shape: [usize; 2],
+}
+
+impl KernelFactory for GetRowsBackFactory {
+    fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let [updates, ids] = input_shapes else {
+            return Err(get_rows_back_error("bind updates DY and IDs"));
+        };
+        let shape = onnx_runtime_ir::ai_ggml::reduction::get_rows_back_shape(node, updates, ids)
+            .map_err(get_rows_back_error)?;
+        Ok(Box::new(GetRowsBack {
+            count: ids[0],
+            shape,
+        }))
+    }
+}
+
+fn get_rows_back_error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("GetRowsBack: {detail}"))
+}
+
+impl Kernel for GetRowsBack {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([dy, ids], [out]) = (inputs, outputs) else {
+            return Err(get_rows_back_error("bind DY, IDs and DX"));
+        };
+        let [rows, width] = self.shape;
+        if !matches!(dy.dtype, DataType::Float32 | DataType::Float16)
+            || dy.shape != [self.count, width]
+            || ids.dtype != DataType::Int32
+            || ids.shape != [self.count]
+            || out.dtype != DataType::Float32
+            || out.shape != self.shape
+        {
+            return Err(get_rows_back_error(format!(
+                "bind FLOAT or FLOAT16 DY [{}, {width}], INT32 IDs [{}], and FLOAT DX [{rows}, {width}]",
+                self.count, self.count,
+            )));
+        }
+        crate::strided::validate_host_storage::<i32>("GetRowsBack", "IDs", ids)?;
+        let ids = to_dense::<i32>(ids)?;
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| !(0..rows as i32).contains(id))
+        {
+            return Err(get_rows_back_error(format!(
+                "IDs[{i}] is {id}, expected a row in [0, {rows})"
+            )));
+        }
+        let dy = to_dense_f32_widen("GetRowsBack", dy)?;
+        let mut dx = Vec::new();
+        dx.try_reserve_exact(rows * width)
+            .map_err(|_| get_rows_back_error("cannot allocate DX; reduce rows or update width"))?;
+        dx.resize(rows * width, 0.0_f32);
+        for (&id, update) in ids.iter().zip(dy.chunks_exact(width)) {
+            let start = id as usize * width;
+            for (acc, &value) in dx[start..start + width].iter_mut().zip(update) {
+                *acc += value;
+            }
+        }
+        write_dense(out, &dx)
+    }
+}

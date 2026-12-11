@@ -7881,3 +7881,64 @@ fn ggml_rms_norm_back_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_get_rows_back_cpu() -> anyhow::Result<()> {
+    let ids = |values: [i32; 4]| {
+        let bytes: Vec<_> = values.into_iter().flat_map(i32::to_le_bytes).collect();
+        Tensor::from_raw(DataType::Int32, vec![4], &bytes)
+    };
+    let valid = ids([2, 2, 2, 0])?;
+    let negative = ids([2, 2, -1, 0])?;
+    let overflow = ids([2, 2, 3, 0])?;
+    for (dtype, large, lane) in [
+        (DataType::Float32, 1e8_f32, 0.0),
+        (DataType::Float16, 32768.0, 1.0),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let dy = graph.create_named_value("dy", dtype, static_shape([4, 2]));
+        let rows = graph.create_named_value("ids", DataType::Int32, static_shape([4]));
+        let dx = graph.create_named_value("dx", DataType::Float32, static_shape([3, 2]));
+        graph.add_input(dy);
+        graph.add_input(rows);
+        graph.add_output(dx);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::GET_ROWS_BACK,
+            vec![Some(dy), Some(rows)],
+            vec![dx],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.insert("rows".into(), Attribute::Int(3));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let values = [large, 2., 1., 3., -large, -1., -2., 4.];
+        let dy = if dtype == DataType::Float32 {
+            Tensor::from_f32(&[4, 2], &values)?
+        } else {
+            let bytes: Vec<_> = values
+                .into_iter()
+                .flat_map(|x| half::f16::from_f32(x).to_le_bytes())
+                .collect();
+            Tensor::from_raw(dtype, vec![4, 2], &bytes)?
+        };
+        for (invalid, message) in [(&negative, "IDs[2] is -1"), (&overflow, "IDs[2] is 3")] {
+            let error = session
+                .run(&[("dy", &dy), ("ids", invalid)])
+                .err()
+                .expect("reject invalid row");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let outputs = session.run(&[("dy", &dy), ("ids", &valid)])?;
+        // ggml_projection --get-rows-back.
+        let expected = Tensor::from_f32(&[3, 2], &[-2., 4., 0., 0., lane, 4.])?;
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        assert_eq!(outputs[0].shape, [3, 2]);
+        assert_eq!(outputs[0].as_bytes(), expected.as_bytes());
+    }
+    Ok(())
+}
