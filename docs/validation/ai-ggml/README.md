@@ -192,7 +192,9 @@ buffer and a shader whose grid covers just the updated rows.
 - `ggml_indexed_bias_cpu` and `ggml_indexed_bias_metal` check a distinct
   bias table per batch, head, and query, with softcap before bias
   application. Dense and indexed KV each match 16 output lanes from
-  the pinned ggml CPU implementation. Negative bin IDs are rejected.
+  the pinned ggml CPU implementation. The same fixtures check per-head
+  sinks with and without indexed bias in both KV layouts, each against
+  16 ggml CPU output values. Negative bin IDs are rejected.
 - `ggml_indexed_attention_cpu` and `ggml_indexed_attention_metal`
   check two batches sharing one cache with grouped heads, per-slot
   bias, duplicate rows, and negative padding. Pinned ggml CPU with

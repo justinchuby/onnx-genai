@@ -1676,7 +1676,16 @@ fn check_indexed_bias(
     let bias = Tensor::from_f32(&[2, 2, 2, 4], &table)?;
     let ids = int_tensor(vec![2, 2, 3], &bins)?;
     let rows = int_tensor(vec![2, 3], &selected)?;
-    for indexed in [false, true] {
+    let sink_values = [0.75f32, -0.5];
+    let sinks = Tensor::from_f32(&[2], &sink_values)?;
+    for (indexed, with_bias, with_sink) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let batches = if indexed { 1 } else { 2 };
         let mut graph = Graph::new();
         graph
@@ -1691,7 +1700,7 @@ fn check_indexed_bias(
         let b_id = graph.create_named_value("bias", DataType::Float32, static_shape([2, 2, 2, 4]));
         let i_id = graph.create_named_value("ids", DataType::Int32, static_shape([2, 2, 3]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2, 2]));
-        for id in [q_id, k_id, v_id, m_id, b_id, i_id] {
+        for id in [q_id, k_id, v_id, m_id] {
             graph.add_input(id);
         }
         graph.add_output(y);
@@ -1704,7 +1713,16 @@ fn check_indexed_bias(
         } else {
             ai_ggml::FLASH_ATTN_EXT
         };
-        operands.extend([Some(b_id), Some(i_id)]);
+        if with_bias {
+            graph.add_input(b_id);
+            graph.add_input(i_id);
+            operands.extend([Some(b_id), Some(i_id)]);
+        }
+        if with_sink {
+            let sink = graph.create_named_value("sinks", DataType::Float32, static_shape([2]));
+            graph.add_input(sink);
+            operands.push(Some(sink));
+        }
         let mut node = Node::new(NodeId(0), op, operands, vec![y]);
         node.domain = ai_ggml::DOMAIN.into();
         node.attributes
@@ -1719,14 +1737,13 @@ fn check_indexed_bias(
             .with_context(|| format!("compile {op} with indexed bias"))?;
         let k = Tensor::from_f32(&[batches, 1, 3, 1], &keys.repeat(batches))?;
         let v = Tensor::from_f32(&[batches, 1, 3, 2], &values.as_flattened().repeat(batches))?;
-        let mut inputs = vec![
-            ("q", &q),
-            ("k", &k),
-            ("v", &v),
-            ("mask", &mask),
-            ("bias", &bias),
-            ("ids", &ids),
-        ];
+        let mut inputs = vec![("q", &q), ("k", &k), ("v", &v), ("mask", &mask)];
+        if with_bias {
+            inputs.extend([("bias", &bias), ("ids", &ids)]);
+        }
+        if with_sink {
+            inputs.push(("sinks", &sinks));
+        }
         if indexed {
             inputs.push(("rows", &rows));
         }
@@ -1738,7 +1755,11 @@ fn check_indexed_bias(
         for (i, &query) in queries.iter().enumerate() {
             let batch = i / 4;
             let query_row = i % 2;
-            let mut total = 0.;
+            let mut total = if with_sink {
+                sink_values[i / 2 % 2].exp()
+            } else {
+                0.
+            };
             let mut expected = [0.; 2];
             for slot in 0..3 {
                 let row = if indexed {
@@ -1749,9 +1770,12 @@ fn check_indexed_bias(
                 if let Ok(row) = usize::try_from(row) {
                     let position = (batch * 2 + query_row) * 3 + slot;
                     let score = 0.75 * (0.5f32 * query * keys[row] / 0.75).tanh();
-                    let weight =
-                        (score + mask_values[position] + table[4 * i + bins[position] as usize])
-                            .exp();
+                    let bias = if with_bias {
+                        table[4 * i + bins[position] as usize]
+                    } else {
+                        0.
+                    };
+                    let weight = (score + mask_values[position] + bias).exp();
                     total += weight;
                     for (sum, value) in expected.iter_mut().zip(values[row]) {
                         *sum += weight * value;
@@ -1767,16 +1791,18 @@ fn check_indexed_bias(
                 );
             }
         }
-        let mut invalid = bins;
-        invalid[0] = -1;
-        let invalid = int_tensor(vec![2, 2, 3], &invalid)?;
-        inputs
-            .iter_mut()
-            .find(|(name, _)| *name == "ids")
-            .unwrap()
-            .1 = &invalid;
-        let error = session.run(&inputs).unwrap_err().to_string();
-        assert!(error.contains("GatherND"), "{error}");
+        if with_bias {
+            let mut invalid = bins;
+            invalid[0] = -1;
+            let invalid = int_tensor(vec![2, 2, 3], &invalid)?;
+            inputs
+                .iter_mut()
+                .find(|(name, _)| *name == "ids")
+                .unwrap()
+                .1 = &invalid;
+            let error = session.run(&inputs).unwrap_err().to_string();
+            assert!(error.contains("GatherND"), "{error}");
+        }
     }
     Ok(())
 }

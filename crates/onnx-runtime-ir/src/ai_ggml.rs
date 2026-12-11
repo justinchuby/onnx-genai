@@ -511,17 +511,48 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
-fn lower_flash_attn_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
-    match node.inputs.as_slice() {
-        [Some(q), Some(k), Some(v), Some(mask), Some(bias), Some(ids)] => {
-            let mut attention = node.clone();
-            attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
-            let mut attention = lower_attention(graph, &attention)?;
-            attention.inputs[3] = Some(indexed_attention_bias(graph, *q, *mask, *bias, *ids)?);
-            Ok(attention)
-        }
-        _ => lower_attention(graph, node),
+struct AttentionExtras {
+    bias: Option<(ValueId, ValueId)>,
+    sinks: Option<ValueId>,
+}
+
+impl AttentionExtras {
+    fn parse(inputs: &[Option<ValueId>]) -> Result<Self, String> {
+        let (bias, sinks) = match inputs {
+            [] => (None, None),
+            [Some(sinks)] => (None, Some(*sinks)),
+            [Some(table), Some(ids)] => (Some((*table, *ids)), None),
+            [Some(table), Some(ids), Some(sinks)] => (Some((*table, *ids)), Some(*sinks)),
+            _ => return Err(
+                "provide a bias table and its indices together, optionally followed by head sinks"
+                    .into(),
+            ),
+        };
+        Ok(Self { bias, sinks })
     }
+}
+
+fn lower_flash_attn_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let [Some(q), Some(k), Some(v), mask, extras @ ..] = node.inputs.as_slice() else {
+        return lower_attention(graph, node);
+    };
+    let extras = AttentionExtras::parse(extras)?;
+    let mut attention = node.clone();
+    attention.inputs = vec![Some(*q), Some(*k), Some(*v), *mask];
+    let mut attention = lower_attention(graph, &attention)?;
+    if let Some((table, ids)) = extras.bias {
+        let mask = mask.ok_or("provide an additive mask with the indexed bias table")?;
+        attention.inputs[3] = Some(indexed_attention_bias(graph, *q, mask, table, ids)?);
+    }
+    if let Some(sinks) = extras.sinks {
+        let columns = graph
+            .value(*k)
+            .tensor_shape()
+            .and_then(|shape| shape.get(2))
+            .and_then(|dim| dim.as_static());
+        append_attention_sink(graph, &mut attention, sinks, columns)?;
+    }
+    Ok(attention)
 }
 
 fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
@@ -571,12 +602,18 @@ fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
 }
 
 fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, String> {
-    let (q, k, v, mask, rows, bias) = match node.inputs.as_slice() {
-        [Some(q), Some(k), Some(v), Some(mask), Some(rows)] => (q, k, v, mask, rows, None),
-        [Some(q), Some(k), Some(v), Some(mask), Some(rows), Some(table), Some(ids)] =>
-            (q, k, v, mask, rows, Some((*table, *ids))),
-        _ => return Err("provide Q, shared K, shared V, additive mask, KV row indices, and an optional bias table and index pair".into()),
+    let [
+        Some(q),
+        Some(k),
+        Some(v),
+        Some(mask),
+        Some(rows),
+        extras @ ..,
+    ] = node.inputs.as_slice()
+    else {
+        return Err("provide Q, shared K, shared V, additive mask, and KV row indices, followed by any bias or sink operands".into());
     };
+    let extras = AttentionExtras::parse(extras)?;
     let mut attention = node.clone();
     attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
     let mut attention = lower_attention(graph, &attention)?;
@@ -617,7 +654,7 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
         }
     }
 
-    let mask = match bias {
+    let mask = match extras.bias {
         Some((table, ids)) => indexed_attention_bias(graph, *q, *mask, table, ids)?,
         None => *mask,
     };
@@ -694,6 +731,14 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
         16,
         vec![Some(padding), Some(excluded), Some(mask)],
     ));
+    if let Some(sinks) = extras.sinks {
+        let columns = graph
+            .value(*rows)
+            .tensor_shape()
+            .and_then(|shape| shape.get(1))
+            .and_then(|dim| dim.as_static());
+        append_attention_sink(graph, &mut attention, sinks, columns)?;
+    }
     Ok(attention)
 }
 
@@ -814,4 +859,112 @@ fn indexed_attention_bias(
         14,
         vec![Some(mask), Some(bias)],
     ))
+}
+
+fn append_attention_sink(
+    graph: &mut Graph,
+    attention: &mut Node,
+    sink: ValueId,
+    columns_hint: Option<usize>,
+) -> Result<(), String> {
+    let [Some(q), Some(k), Some(v), mask] = attention.inputs.as_slice() else {
+        return Err("provide a mask input slot before head sinks".into());
+    };
+    let (q, k, v, mask) = (*q, *k, *v, *mask);
+    let value = graph.value(sink);
+    if value.dtype != DataType::Float32
+        || value.tensor_shape().is_some_and(|shape| shape.len() != 1)
+    {
+        return Err("head sinks must be a FLOAT vector of query head count".into());
+    }
+    if let Some(heads) = graph
+        .value(q)
+        .tensor_shape()
+        .and_then(|shape| shape.get(1))
+        .and_then(|dim| dim.as_static())
+        && let Some(size) = value
+            .tensor_shape()
+            .and_then(|shape| shape.first())
+            .and_then(|dim| dim.as_static())
+        && size != heads
+    {
+        return Err(format!(
+            "head sinks length {size} must match query head count {heads}"
+        ));
+    }
+
+    // Pad one zero key and value. The appended score is exactly the sink logit
+    // for finite queries, and its value contributes zero to the result.
+    let pads = int64_vector(graph, &[0, 0, 0, 0, 0, 0, 1, 0]);
+    let padded_k = emit_float_node(graph, "Pad", 18, vec![Some(k), Some(pads)]);
+    let padded_v = emit_float_node(graph, "Pad", 18, vec![Some(v), Some(pads)]);
+    let static_prefix = graph.value(q).tensor_shape().and_then(|shape| {
+        Some([
+            i64::try_from(shape[0].as_static()?).ok()?,
+            i64::try_from(shape[1].as_static()?).ok()?,
+            i64::try_from(shape[2].as_static()?).ok()?,
+        ])
+    });
+    let (mask_shape, sink_shape) = if let (Some([batch, heads, queries]), Some(columns)) = (
+        static_prefix,
+        columns_hint.and_then(|columns| i64::try_from(columns).ok()),
+    ) {
+        (
+            int64_vector(graph, &[batch, heads, queries, columns]),
+            int64_vector(graph, &[batch, heads, queries, 1]),
+        )
+    } else {
+        let prefix = emit_node(
+            graph,
+            "Shape",
+            15,
+            vec![Some(q)],
+            DataType::Int64,
+            [("end", Attribute::Int(3))],
+        );
+        let columns = emit_node(
+            graph,
+            "Shape",
+            15,
+            vec![Some(k)],
+            DataType::Int64,
+            [("start", Attribute::Int(2)), ("end", Attribute::Int(3))],
+        );
+        let unit = int64_vector(graph, &[1]);
+        let concat_shape = |graph: &mut Graph, tail| {
+            emit_node(
+                graph,
+                "Concat",
+                13,
+                vec![Some(prefix), Some(tail)],
+                DataType::Int64,
+                [("axis", Attribute::Int(0))],
+            )
+        };
+        (concat_shape(graph, columns), concat_shape(graph, unit))
+    };
+    let mask = mask.unwrap_or_else(|| glu_scalar(graph, 0.0));
+    let mask = emit_float_node(graph, "Expand", 13, vec![Some(mask), Some(mask_shape)]);
+    let axes = int64_vector(graph, &[0, 2, 3]);
+    let sink = emit_float_node(graph, "Unsqueeze", 13, vec![Some(sink), Some(axes)]);
+    let sink = emit_float_node(graph, "Expand", 13, vec![Some(sink), Some(sink_shape)]);
+    let mask = emit_node(
+        graph,
+        "Concat",
+        13,
+        vec![Some(mask), Some(sink)],
+        DataType::Float32,
+        [("axis", Attribute::Int(3))],
+    );
+    attention.inputs = vec![Some(q), Some(padded_k), Some(padded_v), Some(mask)];
+    Ok(())
+}
+
+fn int64_vector(graph: &mut Graph, values: &[i64]) -> ValueId {
+    inline_constant(
+        graph,
+        DataType::Int64,
+        vec![values.len()],
+        values.iter().copied().flat_map(i64::to_le_bytes).collect(),
+    )
 }

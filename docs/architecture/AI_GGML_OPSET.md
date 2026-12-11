@@ -102,9 +102,9 @@ Require `Hq` to be an integer multiple of `Hkv`. The FLOAT `scale`
 is explicit, finite and positive. Optional finite nonnegative FLOAT
 `softcap` defaults to zero. The lowering uses Attention-24 with the
 supplied additive bias. Encode visibility in that bias. This subset
-covers ordinary packed-head layouts, without ggml ALiBi max bias,
-attention sinks, or indexed KV-row extensions. Exporters reorder ggml's
-output axes into the declared ONNX layout.
+covers ordinary packed-head layouts. Use `FlashAttnExtRows` for indexed
+KV rows. Exporters reorder ggml output axes into the declared ONNX
+layout.
 
 See the [projection and state experiments](../validation/ai-ggml/README.md).
 
@@ -122,8 +122,7 @@ Nonnegative indices must be less than `C`. The lowering materializes
 selected rows through standard ONNX Gather and runs Attention-24 with
 the supplied `scale` and optional `softcap`. Strict Drift Metal uses
 INT32 row IDs. Both attention forms support the optional indexed bias
-inputs below. Attention sinks and ALiBi max bias are outside these
-signatures.
+and head sinks below. ALiBi max bias is outside these signatures.
 
 ## Indexed attention bias
 
@@ -139,6 +138,21 @@ score scaling and softcap. KV padding still has negative-infinity
 logits. Native lowering uses checked batched GatherND and Add before
 Attention-24. A producer converting ggml's bias storage rearranges
 the flattened batch/query axis into the separate `B` and `Tq` axes.
+
+## Attention sinks
+
+A FLOAT vector `sinks[Hq]` can follow the normal operands of either
+attention form, or follow the optional bias table and indices. For
+`FlashAttnExt` without a mask, keep the mask position empty. For each
+query, its head's sink contributes a logit to the softmax denominator
+and zero to the value sum. The sink logit is already in score units
+and is independent of score scale, softcap, and bias lookup.
+
+The current lowering pads one zero row onto K and V and appends the
+sink logit as the last additive mask column. The zero key yields the
+correct sink score for finite query tensors. This implementation
+materializes the padded tensors and expanded mask. The strict Metal
+fixture uses statically declared query and selected-row dimensions.
 
 ## Packed decoding and row selection (version 1)
 
