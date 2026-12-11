@@ -802,6 +802,17 @@ Across the prefill and two cached decode rows, maximum absolute error
 was 0.000123 and worst-row RMS error was 0.000031. The original
 llama.cpp packed CPU path with default weight packing yielded a maximum
 absolute error of 1.472 and RMS error of 0.318 on the prefill row.
-The FLOAT comparison exercises the routed projection wire contract.
-The explicit fused SwiGLU and expert MLP wire operators have individual
-fixtures documented above.
+The CPU FLOAT comparison exercises the routed projection wire contract.
+
+Run the same checkpoint against the same reference with the Drift
+Metal plugin to exercise each explicit fused wire form. One graph
+uses 28 weighted `PackedExpertMlp` nodes. The other uses 28
+`MulMatIdSwiGLU` nodes followed by 28 packed down projections. The test
+counts the expert operators inside the compiled plugin partitions.
+Host execution is available for other graph operations such as Gather.
+For both fused graphs the three complete logits rows had a maximum
+absolute error of 0.000032 and a worst-row RMS error of 0.000007.
+
+```sh
+NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32"   NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN"   cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint   huihui_moe_q4_k_m_ai_ggml_fused_metal_logits -- --ignored --nocapture
+```

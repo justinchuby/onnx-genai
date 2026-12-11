@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 onnx-runtime-ep-cpu = { workspace = true }
+onnx-runtime-optimizer = { workspace = true }
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-session = { workspace = true }

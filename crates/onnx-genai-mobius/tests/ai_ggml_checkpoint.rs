@@ -6,10 +6,17 @@ mod ai_ggml_wire;
 
 use onnx_genai_metadata::SequenceInputKind;
 use onnx_genai_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+use onnx_runtime_ir::{DataType, Graph, ai_ggml, quantized_grouped};
 use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
-use std::{collections::BTreeMap, path::Path};
+use onnx_runtime_optimizer::quantized_grouped::PackedGroupedSwiGluFusion;
+use onnx_runtime_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[test]
 #[ignore = "requires the public SmolLM2 checkpoint and the pinned llama.cpp logits oracle"]
@@ -19,6 +26,7 @@ fn smollm2_q4_k_m_ai_ggml_logits() {
         "NXRT_AI_GGML_LLAMA_LOGITS",
         [3, 64],
         (211, 0),
+        None,
     );
 }
 
@@ -30,7 +38,74 @@ fn huihui_moe_q4_k_m_ai_ggml_logits() {
         "NXRT_AI_GGML_MOE_LLAMA_LOGITS",
         [8, 128],
         (113, 84),
+        None,
     );
+}
+
+#[test]
+#[ignore = "requires the public Huihui MoE checkpoint, llama.cpp logits and Drift Metal"]
+fn huihui_moe_q4_k_m_ai_ggml_fused_metal_logits() {
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").expect("set the Drift plugin path"),
+    );
+    for fusion in [
+        quantized_grouped::PACKED_EXPERT_MLP_OP,
+        quantized_grouped::PACKED_SWIGLU_OP,
+    ] {
+        let provider = PluginExecutionProvider::new(
+            plugin.clone(),
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Arc::new(CpuExecutionProvider::new().unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let grouped = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
+            0
+        } else {
+            28
+        };
+        compare_checkpoint(
+            "NXRT_AI_GGML_MOE_CHECKPOINT",
+            "NXRT_AI_GGML_MOE_LLAMA_LOGITS",
+            [8, 128],
+            (113, grouped),
+            Some((provider, fusion)),
+        );
+    }
+}
+
+fn encode_fused_experts(graph: &mut Graph, fusion: &str) {
+    let accepts: fn(&onnx_runtime_ir::Node) -> bool =
+        if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
+            |node| node.op_type == quantized_grouped::PACKED_EXPERT_MLP_OP
+        } else {
+            |node| node.op_type == quantized_grouped::PACKED_SWIGLU_OP
+        };
+    PackedGroupedSwiGluFusion::selecting(accepts)
+        .run(graph, &PassContext::new())
+        .unwrap();
+    let mut fused = 0;
+    for node in graph.nodes.values_mut() {
+        if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion {
+            node.domain = ai_ggml::DOMAIN.into();
+            node.op_type = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
+                assert!(
+                    node.attr("mixture_selections").is_some(),
+                    "fuse the weighted mixture"
+                );
+                ai_ggml::PACKED_EXPERT_MLP
+            } else {
+                ai_ggml::MUL_MAT_ID_SWIGLU
+            }
+            .into();
+            node.version = None;
+            node.attributes.remove("output_dtype");
+            fused += 1;
+        }
+    }
+    assert_eq!(fused, 28, "expect one {fusion} for each expert layer");
 }
 
 fn compare_checkpoint(
@@ -38,6 +113,7 @@ fn compare_checkpoint(
     reference_env: &str,
     [kv_heads, head_width]: [usize; 2],
     expected_packed_ops: (usize, usize),
+    metal: Option<(PluginExecutionProvider, &str)>,
 ) {
     let model_path = std::env::var_os(checkpoint_env).expect(checkpoint_env);
     let reference = std::fs::read(std::env::var_os(reference_env).expect(reference_env)).unwrap();
@@ -64,14 +140,32 @@ fn compare_checkpoint(
     .unwrap();
     let vocab = model.output_vocab;
     assert_eq!(reference.len(), 3 * vocab * 4);
+    if let Some((_, fusion)) = &metal {
+        encode_fused_experts(&mut model.graph, fusion);
+        eprintln!("Metal: 28 {fusion} nodes");
+    }
     let (packed_matmuls, grouped, _) = ai_ggml_wire::encode_packed_ops(&mut model.graph);
     assert_eq!((packed_matmuls, grouped), expected_packed_ops);
-    let mut session = InferenceSession::builder()
+    let builder = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build()
-        .unwrap();
+        .option("optimization", "none");
+    let fusion = metal.as_ref().map(|(_, op)| *op);
+    let builder = match metal {
+        Some((provider, _)) => builder.execution_provider(Arc::new(provider)),
+        None => builder.device(DevicePreference::Cpu),
+    };
+    let mut session = builder.build().unwrap();
+    if let Some(fusion) = fusion {
+        let metal_experts = session
+            .graph()
+            .nodes
+            .values()
+            .filter_map(onnx_runtime_session::plugin_shape_graph)
+            .flat_map(|region| region.nodes.values())
+            .filter(|node| node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion)
+            .count();
+        assert_eq!(metal_experts, 28, "Drift must compile every {fusion} node");
+    }
     let output_names = session
         .outputs()
         .iter()
