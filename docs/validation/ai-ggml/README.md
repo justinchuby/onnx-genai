@@ -588,3 +588,9 @@ Run `"$FIXTURE/ggml_projection" --affine-k-packed-add` for the pinned
 ggml fingerprints of 1,212 output bytes across Q2_K, Q4_K and Q5_K.
 These fixtures exercise the weighted affine fit, packed group minima
 and scales, Q5_K high bits, zero blocks, and FP16 scale underflow.
+
+Run `"$FIXTURE/ggml_projection" --iq4-packed-add` for the pinned ggml
+fingerprints of 20 IQ4_NL and 272 IQ4_XS bytes. The IQ4_NL comparison
+covers the full nonzero block and the zero block's scale. The reference
+leaves the zero block's lane payload unspecified. The native test also
+checks that the runtime emits a zero payload for that block.

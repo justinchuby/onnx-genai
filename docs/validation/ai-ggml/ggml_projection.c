@@ -1187,7 +1187,54 @@ static void k_packed_add_reference(enum ggml_type format) {
     ggml_free(ctx);
 }
 
+static void iq4_packed_add_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize IQ4 packed Add graph");
+    const enum ggml_type formats[] = { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS };
+    for (int f = 0; f < 2; ++f) {
+        const int width = ggml_blck_size(formats[f]);
+        struct ggml_tensor *a = ggml_new_tensor_2d(ctx, formats[f], width, 2);
+        struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 2);
+        memset(a->data, 0, ggml_nbytes(a));
+        memset(b->data, 0, ggml_nbytes(b));
+        uint8_t *packed = a->data;
+        packed[1] = 0x3c;
+        if (f == 0) {
+            memset(packed + 2, 0x88, 16);
+        } else {
+            packed[2] = packed[3] = 0xaa;
+            memset(packed + 4, 0x11, 4);
+            memset(packed + 8, 0x88, 128);
+        }
+        float *rhs = b->data;
+        for (int lane = 0; lane < width; ++lane) {
+            const float value = (float) ((lane * 17 % 43) - 21) * (float) (1 + lane / 16);
+            rhs[lane] = value * .125f - 1.f;
+        }
+        struct ggml_tensor *sum = ggml_add(ctx, a, b);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, sum);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU IQ4 packed Add failed");
+        const uint8_t *result = sum->data;
+        // The scalar IQ4_NL reference leaves the zero block's lane codes
+        // unspecified. Compare its scale but omit the lane payload.
+        const size_t count = f == 0 ? 20 : ggml_nbytes(sum);
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < count; ++i) {
+            hash = (hash ^ result[i]) * UINT64_C(1099511628211);
+        }
+        printf("ggml %s packed Add %zu bytes, FNV-1a %016llx\n",
+               ggml_type_name(formats[f]), count, (unsigned long long) hash);
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--iq4-packed-add") == 0) {
+        iq4_packed_add_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--affine-k-packed-add") == 0) {
         k_packed_add_reference(GGML_TYPE_Q2_K);
         k_packed_add_reference(GGML_TYPE_Q4_K);

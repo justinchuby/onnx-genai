@@ -5859,12 +5859,12 @@ fn packed_add_session(
     let mut invalid = node.clone();
     invalid
         .attributes
-        .insert("format".into(), Attribute::String("gguf:iq4_nl".into()));
+        .insert("format".into(), Attribute::String("gguf:iq2_s".into()));
     let mut invalid_graph = graph.clone();
-    invalid_graph.value_mut(a).shape = static_shape([18]);
+    invalid_graph.value_mut(a).shape = static_shape([82]);
     invalid
         .attributes
-        .insert("shape".into(), Attribute::Ints(vec![32]));
+        .insert("shape".into(), Attribute::Ints(vec![256]));
     assert!(
         ai_ggml::lower(&mut invalid_graph, &invalid)
             .unwrap_err()
@@ -5997,6 +5997,47 @@ fn ggml_k_packed_add_cpu() -> anyhow::Result<()> {
             (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
         });
         assert_eq!(hash, expected, "{format}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_iq4_packed_add_cpu() -> anyhow::Result<()> {
+    for (format, width, block_bytes, count, expected) in [
+        ("gguf:iq4_nl", 32, 18, 20, 0xf0dc_7ffb_77d4_e00e_u64),
+        ("gguf:iq4_xs", 256, 136, 272, 0x6e0a_6454_7bc6_1ab5_u64),
+    ] {
+        let total = block_bytes * 2;
+        let shape = [2, width];
+        let mut session = packed_add_session(format, total, &shape)?;
+        let mut packed = vec![0; total];
+        packed[1] = 0x3c;
+        if width == 32 {
+            packed[2..18].fill(0x88);
+        } else {
+            packed[2..4].fill(0xaa);
+            packed[4..8].fill(0x11);
+            packed[8..136].fill(0x88);
+        }
+        let mut rhs = vec![0.0; 2 * width];
+        for (lane, value) in rhs[..width].iter_mut().enumerate() {
+            let sample = ((lane as i32 * 17 % 43) - 21) as f32 * (1 + lane / 16) as f32;
+            *value = sample * 0.125 - 1.0;
+        }
+        let a = Tensor::from_raw(DataType::Uint8, vec![total], &packed)?;
+        let b = Tensor::from_f32(&shape, &rhs)?;
+        let out = session.run(&[("a", &a), ("b", &b)])?;
+        let bytes = out[0].as_bytes();
+        assert_eq!(bytes.len(), total);
+        let hash = bytes[..count]
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            });
+        assert_eq!(hash, expected, "{format}");
+        if width == 32 {
+            assert_eq!(&bytes[block_bytes..], &[0; 18]);
+        }
     }
     Ok(())
 }

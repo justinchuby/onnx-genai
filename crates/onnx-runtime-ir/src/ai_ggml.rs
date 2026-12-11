@@ -74,6 +74,8 @@ pub fn packed_add_can_encode(format: crate::dequantize_packed::Format) -> bool {
             | Q4K
             | Q5K
             | Q6K
+            | Iq4Nl
+            | Iq4Xs
     )
 }
 
