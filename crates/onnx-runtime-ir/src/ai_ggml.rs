@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod quantized;
+mod ssm_scan;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
 pub const DOMAIN: &str = "ai.ggml";
@@ -14,6 +15,7 @@ pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
 pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
 pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const GATED_DELTA_NET_REPLAY: &str = "GatedDeltaNetReplay";
+pub const SSM_SCAN: &str = "SsmScan";
 pub const SSM_CONV: &str = "SsmConv";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
@@ -47,6 +49,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
+        SSM_SCAN => return ssm_scan::lower(graph, node),
         SSM_CONV => return lower_ssm_conv(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),

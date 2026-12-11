@@ -2012,3 +2012,153 @@ fn ggml_ssm_conv_rejects_mismatched_channels() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn ggml_ssm_scan_cpu() -> anyhow::Result<()> {
+    check_ssm_scan(false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_ssm_scan_metal() -> anyhow::Result<()> {
+    check_ssm_scan(true)
+}
+
+fn check_ssm_scan(metal: bool) -> anyhow::Result<()> {
+    const TOKENS: usize = 3;
+    const HEADS: usize = 4;
+    const GROUPS: usize = 2;
+    const BATCH: usize = 2;
+    const WIDTH: usize = 2;
+    let cases = [(2, 1, false), (1, 2, false), (1, 4, false), (1, 4, true)];
+    for (decay_width, snapshots, symbolic) in cases {
+        if metal && symbolic {
+            continue;
+        }
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let kept = snapshots.min(TOKENS);
+        let tokens = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("tokens"));
+        let bank: Vec<_> = (1..=BATCH * HEADS * WIDTH)
+            .map(|i| i as f32 * 0.1)
+            .collect();
+        let x: Vec<_> = (1..=BATCH * TOKENS * HEADS)
+            .map(|i| i as f32 * 0.05)
+            .collect();
+        let dt: Vec<_> = x.iter().map(|x| x - 0.5).collect();
+        let a: Vec<_> = (1..=HEADS * decay_width)
+            .map(|i| -0.125 * i as f32)
+            .collect();
+        let b: Vec<_> = (1..=BATCH * TOKENS * GROUPS * WIDTH)
+            .map(|i| i as f32 * 0.025)
+            .collect();
+        let c: Vec<_> = b.iter().map(|x| 1. - x).collect();
+        let mut ids = Vec::new();
+        let mut tensors = Vec::new();
+        for (name, shape, values) in [
+            ("bank", vec![BATCH, HEADS, 1, WIDTH], &bank),
+            ("x", vec![BATCH, TOKENS, HEADS, 1], &x),
+            ("dt", vec![BATCH, TOKENS, HEADS], &dt),
+            ("a", vec![HEADS, decay_width], &a),
+            ("b", vec![BATCH, TOKENS, GROUPS, WIDTH], &b),
+            ("c", vec![BATCH, TOKENS, GROUPS, WIDTH], &c),
+        ] {
+            let mut dims = static_shape(shape.iter().copied());
+            if symbolic && matches!(name, "x" | "dt" | "b" | "c") {
+                dims[1] = tokens;
+            }
+            let id = graph.create_named_value(name, DataType::Float32, dims);
+            graph.add_input(id);
+            ids.push(Some(id));
+            tensors.push((name, Tensor::from_f32(&shape, values)?));
+        }
+        let slots = graph.create_named_value("slots", DataType::Int32, static_shape([BATCH]));
+        graph.add_input(slots);
+        ids.push(Some(slots));
+        let mut y_shape = static_shape([BATCH, TOKENS, HEADS, 1]);
+        let mut state_shape = static_shape([kept, BATCH, HEADS, 1, WIDTH]);
+        if symbolic {
+            y_shape[1] = tokens;
+            state_shape[0] = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("kept_snapshots"));
+        }
+        let y = graph.create_named_value("y", DataType::Float32, y_shape);
+        let state = graph.create_named_value("states", DataType::Float32, state_shape);
+        graph.add_output(y);
+        graph.add_output(state);
+        let mut scan = Node::new(NodeId(0), ai_ggml::SSM_SCAN, ids, vec![y, state]);
+        scan.domain = ai_ggml::DOMAIN.into();
+        scan.attributes
+            .insert("snapshot_count".into(), Attribute::Int(snapshots as i64));
+        graph.insert_node(scan);
+        let build = || -> anyhow::Result<InferenceSession> {
+            let cpu = Arc::new(CpuExecutionProvider::new()?);
+            let builder = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()));
+            if metal {
+                Ok(builder.execution_provider(strict_metal(cpu)?).build()?)
+            } else {
+                Ok(builder.execution_provider(cpu).build()?)
+            }
+        };
+        let slots = |indices: [i32; BATCH]| {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![BATCH],
+                &indices
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut feeds: Vec<_> = tensors.iter().map(|(name, value)| (*name, value)).collect();
+        if snapshots == 1 {
+            let invalid = slots([-1, 0])?;
+            let mut invalid_feeds = feeds.clone();
+            invalid_feeds.push(("slots", &invalid));
+            let Err(error) = build()?.run(&invalid_feeds) else {
+                panic!("accepted a negative SsmScan state slot");
+            };
+            assert!(
+                error.to_string().to_lowercase().contains("index"),
+                "{error}"
+            );
+        }
+        let reverse_slots = slots([1, 0])?;
+        feeds.push(("slots", &reverse_slots));
+        let result = build()?.run(&feeds)?;
+        let mut expected_y = [0.; BATCH * TOKENS * HEADS];
+        let mut expected_s = vec![0.; kept * BATCH * HEADS * WIDTH];
+        for batch in 0..BATCH {
+            for head in 0..HEADS {
+                for w in 0..WIDTH {
+                    let mut state = bank[((1 - batch) * HEADS + head) * WIDTH + w];
+                    for token in 0..TOKENS {
+                        let xi = (batch * TOKENS + token) * HEADS + head;
+                        let gi = ((batch * TOKENS + token) * GROUPS + head / (HEADS / GROUPS))
+                            * WIDTH
+                            + w;
+                        let step = dt[xi].exp().ln_1p();
+                        state = state * (step * a[head * decay_width + w % decay_width]).exp()
+                            + b[gi] * x[xi] * step;
+                        expected_y[xi] += state * c[gi];
+                        let age = TOKENS - 1 - token;
+                        if age < kept {
+                            expected_s[((age * BATCH + batch) * HEADS + head) * WIDTH + w] = state;
+                        }
+                    }
+                }
+            }
+        }
+        for (output, expected) in result.iter().zip([expected_y.as_slice(), &expected_s]) {
+            let actual = output.to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "actual {actual}, expected {expected}, snapshots {snapshots}, Metal {metal}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

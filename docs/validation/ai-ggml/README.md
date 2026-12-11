@@ -246,3 +246,12 @@ asymmetric filter. A direct run through `ggml_ssm_conv` from the pinned
 llama.cpp checkout produced the same eight FLOAT values as the fixture,
 including the token-major channel order. The importer test also checks
 the diagnostic for a weight channel count that differs from the input.
+
+### SSM scan
+
+The fixture checks selected state slots in reversed batch order, four
+heads across two projection groups, both scalar and per-state decay,
+and snapshots in newest-first order. It requests more snapshots than
+tokens in one case and rejects a negative state slot. A direct reference
+run through the pinned `ggml_ssm_scan` CPU operator agreed with the
+same scalar recurrence for every output and initialized snapshot.

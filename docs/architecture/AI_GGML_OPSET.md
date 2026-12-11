@@ -86,6 +86,27 @@ uses unit stride. For each batch, token and channel the result is
 attributes or bias. The importer uses a grouped ONNX Conv with a singleton
 spatial dimension, followed by a transpose into token-major order.
 
+## SsmScan (version 1)
+
+Inputs in order are the FLOAT state bank `[slots,H,D,S]`, X
+`[B,T,H,D]`, dt `[B,T,H]`, A `[H,1]` or `[H,S]`, B and C
+`[B,T,G,S]`, and INT32 state IDs `[B]`. IDs select nonnegative slots
+from the state bank. The static positive head and group counts satisfy
+`H % G = 0`. Head `h` takes B and C from group `h / (H/G)`, rounded down.
+
+For each token set `step = softplus(dt)`. Each state element becomes
+`state * exp(step * A) + B * (X * step)`. Y `[B,T,H,D]` sums
+`state * C` over the state width. The second output contains
+`[min(T,snapshot_count),B,H,D,S]` FLOAT states with the newest state
+first, including the final state at index zero. `snapshot_count` defaults
+to 1 and must be 1 for per-state A. Only initialized ggml snapshots are
+exposed when the request exceeds the number of tokens.
+
+The lowering uses ONNX Scan. When multiple snapshots are requested it
+materializes the state trajectory before selecting the requested prefix.
+The static token extent uses Gather for the snapshot prefix, while a
+symbolic extent uses Slice.
+
 ## GatedDeltaNet (version 1)
 
 All six inputs and two outputs are FLOAT. Q, K and V use `[B, T, H*D]`.
@@ -254,7 +275,7 @@ leaves backend fusion to the execution provider.
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales and Gated Delta Net per-channel gates, head broadcasting, and snapshot
-trajectories outside their scope. Other ggml fused families, including SSM scan and RWKV, have no
+trajectories outside their scope. Other ggml fused families, including RWKV, have no
 dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.
