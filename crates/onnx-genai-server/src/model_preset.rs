@@ -453,6 +453,11 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
             "models-preset does not support per-model GGUF source configuration roles; launch the model with repeatable --gguf-source-config ROLE=PATH arguments"
         );
     }
+    if key == "gguf-kv-storage" || key == "ONNX_GENAI_GGUF_KV_STORAGE" {
+        anyhow::bail!(
+            "models-preset does not support per-model GGUF graph KV storage; launch with --gguf-kv-storage f32|f16|bf16, which applies to every bare-GGUF model in the invocation"
+        );
+    }
 
     Ok(match key {
         "m" | "model" | "LLAMA_ARG_MODEL" => "model",
@@ -491,6 +496,13 @@ fn per_model_gguf_source_configs_reject_with_repeatable_cli_alternative() {
             .err()
             .expect("the INI entry must not be silently ignored");
         assert!(format!("{error:#}").contains("--gguf-source-config ROLE=PATH"));
+    }
+    for key in ["gguf-kv-storage", "ONNX_GENAI_GGUF_KV_STORAGE"] {
+        let ini = format!("[selected]\n{key}=f16\n");
+        let error = ModelPresets::parse(Path::new("source.ini"), ini.as_bytes())
+            .err()
+            .expect("per-model graph KV storage must not be silently ignored");
+        assert!(format!("{error:#}").contains("--gguf-kv-storage f32|f16|bf16"));
     }
 }
 
