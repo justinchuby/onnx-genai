@@ -9414,3 +9414,136 @@ fn ggml_q8_activation_checkpoint_boundary_cpu() -> anyhow::Result<()> {
     assert_eq!(outputs[0].to_vec_f32(), [55. * scale, 54. * scale]);
     Ok(())
 }
+
+#[test]
+fn ggml_mul_mat_id_q8_activation_cpu() -> anyhow::Result<()> {
+    // ggml_projection --q8-activation-mul-mat-id.
+    let cases = [
+        (
+            "gguf:q4_0",
+            18,
+            [
+                -14.990716,
+                9.27175045,
+                0.956788063,
+                -4.01913166,
+                -14.990716,
+                9.27175045,
+                0.956788063,
+                -4.01913166,
+                -2.46153355,
+                6.45501614,
+                -0.157780647,
+                -10.3824329,
+                0.0816106796,
+                15.4430723,
+                -7.00996876,
+                -0.677368641,
+            ],
+        ),
+        (
+            "gguf:q8_0",
+            34,
+            [
+                -113.58342,
+                -163.692368,
+                172.414978,
+                106.972549,
+                -113.58342,
+                -163.692368,
+                172.414978,
+                106.972549,
+                -73.8234634,
+                41.5033035,
+                -211.811584,
+                -188.481812,
+                249.972733,
+                196.359955,
+                -57.4197197,
+                -137.12149,
+            ],
+        ),
+    ];
+    let activation = (0..256)
+        .map(|i| ((i * 7 + i / 32 * 3) % 31 - 15) as f32 / 19.)
+        .collect::<Vec<_>>();
+    let x = Tensor::from_f32(&[2, 2, 64], &activation)?;
+    let routes = [1, 0, -1, 0, 0, 1, -1, 0];
+    let ids = Tensor::from_i64(&[2, 4], &routes)?;
+    let scale = Tensor::from_f32(&[2], &[1., -2.])?;
+    for (format, block_bytes, expected) in cases {
+        let packed = (0..8)
+            .flat_map(|block| {
+                [0, 52 + block].into_iter().chain(
+                    (0..block_bytes - 2)
+                        .map(move |j| (j * 19 + usize::from(block) * 37 + 11) as u8),
+                )
+            })
+            .collect::<Vec<_>>();
+        let w = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x_id = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 64]));
+        let w_id = graph.create_named_value("w", DataType::Uint8, static_shape([packed.len()]));
+        let ids_id = graph.create_named_value("ids", DataType::Int64, static_shape([2, 4]));
+        let scale_id = graph.create_named_value("scale", DataType::Float32, static_shape([2]));
+        for id in [x_id, w_id, ids_id, scale_id] {
+            graph.add_input(id);
+        }
+        for (op, name) in [
+            (ai_ggml::MUL_MAT_ID, "y"),
+            (ai_ggml::MUL_MAT_ID_EXT, "scaled"),
+        ] {
+            let output = graph.create_named_value(name, DataType::Float32, static_shape([2, 4, 2]));
+            graph.add_output(output);
+            let mut inputs = vec![Some(x_id), Some(w_id), Some(ids_id)];
+            if op == ai_ggml::MUL_MAT_ID_EXT {
+                inputs.push(Some(scale_id));
+            }
+            let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes.extend([
+                ("format".into(), Attribute::String(format.into())),
+                ("shape".into(), Attribute::Ints(vec![2, 2, 64])),
+                (
+                    "activation_arithmetic".into(),
+                    Attribute::String(b"q8_0".to_vec()),
+                ),
+            ]);
+            graph.insert_node(node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let outputs = session.run(&[("x", &x), ("w", &w), ("ids", &ids), ("scale", &scale)])?;
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(output.shape, [2, 4, 2]);
+            for (lane, (actual, expected)) in
+                output.to_vec_f32().into_iter().zip(expected).enumerate()
+            {
+                let expert = routes[lane / 2];
+                if expert == -1 {
+                    assert_eq!(actual.to_bits(), 0);
+                } else {
+                    let expected = if index == 1 && expert == 1 {
+                        -2. * expected
+                    } else {
+                        expected
+                    };
+                    assert!(
+                        (actual - expected).abs() < 3e-6 * expected.abs().max(1.),
+                        "{format} output {index}, lane {lane}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+        let invalid = Tensor::from_i64(&[2, 4], &[1, 0, -2, 0, 0, 1, -1, 0])?;
+        let error = session
+            .run(&[("x", &x), ("w", &w), ("ids", &invalid), ("scale", &scale)])
+            .err()
+            .expect("reject invalid negative route");
+        assert!(error.to_string().contains("-2"), "{error}");
+    }
+    Ok(())
+}

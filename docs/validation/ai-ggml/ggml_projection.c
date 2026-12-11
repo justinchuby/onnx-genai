@@ -2250,7 +2250,48 @@ static int q8_activation_matmul_reference(void) {
     return 0;
 }
 
+static int q8_activation_mul_mat_id_reference(void) {
+    struct ggml_init_params params = { .mem_size = 2 * 1024 * 1024 };
+    struct ggml_context *ctx = ggml_init(params);
+    require(ctx != NULL, "allocate Q8 routed activation fixture");
+    struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 2, 2);
+    struct ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 2);
+    const int32_t routes[] = { 1, 0, 1, 0, 0, 1, 1, 0 };
+    memcpy(ids->data, routes, sizeof(routes));
+    for (int i = 0; i < 256; ++i) {
+        ((float *) x->data)[i] = ((i * 7 + i / 32 * 3) % 31 - 15) / 19.0f;
+    }
+    const enum ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 };
+    for (int format = 0; format < 2; ++format) {
+        struct ggml_tensor *w = ggml_new_tensor_3d(ctx, types[format], 64, 2, 2);
+        const size_t block_size = ggml_type_size(types[format]);
+        uint8_t *bytes = w->data;
+        for (int block = 0; block < 8; ++block) {
+            uint8_t *data = bytes + block * block_size;
+            data[0] = 0;
+            data[1] = (uint8_t) (52 + block);
+            for (size_t j = 0; j < block_size - 2; ++j) {
+                data[2 + j] = (uint8_t) (j * 19 + block * 37 + 11);
+            }
+        }
+        struct ggml_tensor *out = ggml_mul_mat_id(ctx, w, x, ids);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "compute ggml Q8 activation routed projection");
+        for (int i = 0; i < 16; ++i) {
+            printf("%.9g, ", ((float *) out->data)[i]);
+        }
+        putchar('\n');
+    }
+    ggml_free(ctx);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--q8-activation-mul-mat-id") == 0) {
+        return q8_activation_mul_mat_id_reference();
+    }
     if (argc == 2 && strcmp(argv[1], "--q8-activation-matmul") == 0) {
         return q8_activation_matmul_reference();
     }

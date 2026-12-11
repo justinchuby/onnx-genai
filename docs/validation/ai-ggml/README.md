@@ -739,6 +739,13 @@ The Rust fixture compares both weight formats with explicit
 `activation_arithmetic="q8_0"` at ranks two and four and checks
 that the `float32` arithmetic gives different values.
 
+Run `"$FIXTURE/ggml_projection" --q8-activation-mul-mat-id` for
+Q4_0 and Q8_0 weights projected with Q8_0 activation arithmetic
+in the native ggml CPU grouped kernel. The wire fixture covers
+two tokens, two activation slots, duplicate expert selections,
+zeroed skips, invalid negative routes, and per-expert scaling
+after the integer dot.
+
 A full-model probe also converted the pinned SmolLM2 weights through
 FLOAT to Q8_0 with llama.cpp, producing GGUF SHA-256
 `da8903ebf447ec9a19b6c79de8b21553f1804a0e850a4d8e2806ea73df388b4b`.

@@ -12,6 +12,7 @@ fn kernel(format: Format, shape: [usize; 3]) -> Packed {
     );
     Packed {
         skip_minus_one: false,
+        q8: None,
         metadata: Metadata::from_node(&node).unwrap(),
     }
 }

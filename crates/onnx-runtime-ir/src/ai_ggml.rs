@@ -406,7 +406,7 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     };
     if let Some(key) = node.attributes.keys().find(|key| {
         !(matches!(key.as_str(), "format" | "shape")
-            || (routes.is_none() && key.as_str() == crate::packed_arithmetic::ATTRIBUTE))
+            || key.as_str() == crate::packed_arithmetic::ATTRIBUTE)
     }) {
         return Err(format!(
             "remove unsupported attribute {key:?} from {}",
@@ -487,6 +487,29 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     }
 
     let mut lowered = node.clone();
+    if routes.is_some()
+        && let Some(arithmetic) = lowered
+            .attributes
+            .remove(crate::packed_arithmetic::ATTRIBUTE)
+    {
+        use crate::{dequantize_packed::Format, packed_arithmetic::ActivationArithmetic};
+        match arithmetic.as_str() {
+            Some("float32") => {}
+            Some("q8_0") if matches!(metadata.format(), Format::Q4_0 | Format::Q8_0) => {
+                lowered
+                    .attributes
+                    .insert(crate::packed_arithmetic::ATTRIBUTE.into(), arithmetic);
+                lowered.attributes.insert(
+                    "block_layout_version".into(),
+                    Attribute::Int(ActivationArithmetic::Q8_0.layout_version()),
+                );
+            }
+            Some("q8_0") => {
+                return Err("q8_0 activation arithmetic requires Q4_0 or Q8_0 weights".into());
+            }
+            _ => return Err("MulMatId activation_arithmetic must be float32 or q8_0".into()),
+        }
+    }
     lowered.domain = RUNTIME_DOMAIN.into();
     lowered.op_type = op.into();
     lowered.version = Some(1);

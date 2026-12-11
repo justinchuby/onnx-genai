@@ -600,6 +600,11 @@ impl ExpertTensorProgram {
                 "expert projection requires PackedGroupedMatMul-1 in pkg.nxrt._private",
             ));
         }
+        if node.attr(crate::packed_arithmetic::ATTRIBUTE).is_some() {
+            return Err(fail(
+                "expert placement does not handle an explicit activation arithmetic mode",
+            ));
+        }
         if crate::quantized_grouped::skips_negative_one(node) {
             return Err(fail(
                 "expert placement requires nonnegative routes; keep the packed projection to execute -1 skips",

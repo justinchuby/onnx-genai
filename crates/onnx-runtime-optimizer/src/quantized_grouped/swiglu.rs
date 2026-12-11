@@ -25,6 +25,12 @@ fn producer(graph: &Graph, value: ValueId) -> Option<&Node> {
 
 fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [ValueId; 3])> {
     let node = producer(graph, value)?;
+    if node
+        .attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
+        .is_some()
+    {
+        return None;
+    }
     let (mut source, packed) =
         if node.domain == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1) {
             (Vec::new(), node.clone())

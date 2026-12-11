@@ -105,6 +105,13 @@ impl ProjectionMetadata {
 }
 
 fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
+    if onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node).map_err(invalid)?
+        != onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32
+    {
+        return Err(invalid(
+            "Drift packed expert projections require float32 activation arithmetic",
+        ));
+    }
     let gate = metadata(node)?;
     let bank = |format: &str, shape: Option<&str>| {
         let mut bank_node = node.clone();

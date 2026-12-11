@@ -67,6 +67,11 @@ impl Bank<'_> {
         self.width
     }
 
+    pub(super) fn encoded_block(&self, row: usize, block: usize) -> &[u8] {
+        let source = (row * (self.depth / self.width) + block) * self.block_bytes;
+        &self.data[source..source + self.block_bytes]
+    }
+
     /// Borrow one canonical decoded block in caller-owned scratch. The row and
     /// block indices come from validated route/projection geometry.
     #[inline]
@@ -76,12 +81,7 @@ impl Bank<'_> {
         block: usize,
         scratch: &'scratch mut [f32; 256],
     ) -> &'scratch [f32] {
-        let blocks = self.depth / self.width;
-        let source = (row * blocks + block) * self.block_bytes;
-        (self.decode)(
-            &self.data[source..source + self.block_bytes],
-            &mut scratch[..self.width],
-        );
+        (self.decode)(self.encoded_block(row, block), &mut scratch[..self.width]);
         &scratch[..self.width]
     }
 

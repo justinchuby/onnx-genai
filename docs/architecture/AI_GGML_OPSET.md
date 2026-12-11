@@ -19,8 +19,13 @@ required `format` attribute is a supported `gguf:*` block format as defined by
 the runtime's `DequantizePacked` metadata. K is a whole number of blocks. The
 encoded byte count is exact. Each output element is the dot product of its input
 row and the decoded row of its selected expert. Duplicate expert selections
-preserve their slots. Arithmetic is Float32, subject to backend accumulation
-order. A backend may decline unsupported formats or geometries.
+preserve their slots. The default arithmetic uses FLOAT activation
+values. Packed `MulMatId` and `MulMatIdExt` also accept the optional
+STRING `activation_arithmetic="q8_0"` for Q4_0 and Q8_0 weights on
+Native CPU. Each selected activation row uses the same scaled integer
+dot arithmetic as packed `MulMat`. `MulMatIdExt` multiplies the FLOAT
+expert result by the selected scale after projection. Drift Metal
+requires FLOAT activation arithmetic for routed projections.
 
 For `[M,K]`, each route uses the token's shared activation. For
 `[M,A,K]`, route slot `s` reads activation slot `s % A`, matching ggml

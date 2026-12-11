@@ -200,6 +200,16 @@ impl KernelFactory for AffineFactory {
 pub(super) struct PackedFactory;
 
 impl KernelFactory for PackedFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _: u64,
+        _: &[onnx_runtime_ir::Shape],
+        _: &[DataType],
+    ) -> Option<String> {
+        packed_q8_format(node).err().map(|error| error.to_string())
+    }
+
     fn expert_program(
         &self,
         graph: &onnx_runtime_ir::Graph,
@@ -217,7 +227,8 @@ impl KernelFactory for PackedFactory {
             .flatten()
             .and_then(|id| graph.value(id).tensor_shape())
             .is_some_and(|shape| shape.len() == 3);
-        if metadata.shape().contains(&0)
+        if packed_q8_format(node)?.is_some()
+            || metadata.shape().contains(&0)
             || per_route
             || onnx_runtime_ir::quantized_grouped::skips_negative_one(node)
         {
@@ -241,12 +252,25 @@ impl KernelFactory for PackedFactory {
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(Packed {
+            q8: packed_q8_format(node)?,
             skip_minus_one: onnx_runtime_ir::quantized_grouped::skips_negative_one(node),
             metadata: Metadata::from_node(node).map_err(|detail| {
                 EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}"))
             })?,
         }))
     }
+}
+
+fn packed_q8_format(node: &Node) -> Result<Option<super::packed_projection::DotFormat>> {
+    use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+    let arithmetic = ActivationArithmetic::from_node(node).map_err(EpError::KernelFailed)?;
+    if arithmetic == ActivationArithmetic::Float32 {
+        return Ok(None);
+    }
+    let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
+    let format =
+        super::block_quantized_matmul::BlockFormat::parse_projection(metadata.format().name())?;
+    super::packed_projection::DotFormat::from_format(format).map(Some)
 }
 
 #[cfg(test)]
@@ -264,6 +288,7 @@ mod packed_host_tests {
             .insert("shape".into(), Attribute::Ints(vec![1, 1, 32]));
         Packed {
             skip_minus_one: false,
+            q8: None,
             metadata: Metadata::from_node(&node).unwrap(),
         }
     }

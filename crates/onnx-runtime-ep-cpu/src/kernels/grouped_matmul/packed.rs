@@ -3,6 +3,7 @@ use super::RouteSource;
 use crate::{
     kernels::{
         host_rows::{Rows, TileRows},
+        packed_projection::{DotFormat, quantize_activation_block},
         typed_workspace::ValueIndexWorkspace,
     },
     strided::validate_host_storage,
@@ -19,6 +20,7 @@ mod tiles;
 
 pub(super) struct Packed {
     pub(super) skip_minus_one: bool,
+    pub(super) q8: Option<DotFormat>,
     pub(super) metadata: Metadata,
 }
 fn error(detail: impl std::fmt::Display) -> EpError {
@@ -87,7 +89,7 @@ impl Packed {
             _ => None,
         };
         let baseline = Self::plan(l, row_elements, slots.is_some())?;
-        let tiled = if slots.is_some() {
+        let tiled = if slots.is_some() || self.q8.is_some() {
             None
         } else {
             tiles::Plan::fit(
@@ -108,6 +110,20 @@ impl Packed {
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let Some(rows) = rows {
                     let bank = bank.read();
+                    if let Some(format) = self.q8 {
+                        Self::compute_q8(
+                            l,
+                            &bank,
+                            &rows,
+                            row_scratch,
+                            routes,
+                            slots.unwrap_or(1),
+                            format,
+                            output,
+                        )?;
+                        return crate::dtype::write_dense(&mut y[0], output)
+                            .map_err(|e| error(format!("Y publication: {e}")));
+                    }
                     let mut values = [0f32; 256];
                     if self.skip_minus_one && routes.contains(&usize::MAX) {
                         let slots = slots.unwrap_or(1);
@@ -190,6 +206,46 @@ impl Packed {
     }
 }
 impl Packed {
+    #[allow(clippy::too_many_arguments)]
+    fn compute_q8(
+        layout: GroupLayout,
+        bank: &crate::kernels::packed_bank::Bank<'_>,
+        rows: &Rows<'_>,
+        row_scratch: &mut [f32],
+        routes: &[usize],
+        slots: usize,
+        format: DotFormat,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let mut packed = [0; 34];
+        for (route, (&expert, out)) in routes
+            .iter()
+            .zip(output.chunks_exact_mut(layout.n))
+            .enumerate()
+        {
+            if expert == usize::MAX {
+                continue;
+            }
+            let token = route / layout.selections;
+            let slot = (route % layout.selections) % slots;
+            let row = token * slots + slot;
+            let activation = rows.get(row, row_scratch)?;
+            for (block, values) in activation.chunks_exact(32).enumerate() {
+                quantize_activation_block(values, &mut packed, row, block)?;
+                for (column, sum) in out.iter_mut().enumerate() {
+                    let feature = expert * layout.n + column;
+                    *sum += format.scaled_dot(
+                        bank.encoded_block(feature, block),
+                        &packed,
+                        feature,
+                        block,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compute_groups(
         l: GroupLayout,
         bank: &crate::kernels::packed_bank::Bank<'_>,
@@ -316,6 +372,7 @@ impl Kernel for Packed {
         let per_route = inputs[0].shape.len() == 3;
         let mut requirement = Self::plan(l, row_elements, per_route)?.requirement();
         if !per_route
+            && self.q8.is_none()
             && let Some(tile) = tiles::Plan::fit(
                 l,
                 row_elements,
