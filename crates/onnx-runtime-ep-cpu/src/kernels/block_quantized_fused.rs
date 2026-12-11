@@ -393,12 +393,14 @@ impl<'w> IntegerBankWeights<'w> {
 
 /// Per-bank governed rows8 slots: `Some` only for explicit q8_k banks on
 /// Q4_K weights whose `[n, k]` admits the rows8 repack.
+type Rows8Banks = std::sync::Arc<Vec<Option<Rows8Bank>>>;
+
 fn rows8_banks(
     memory: &crate::DerivedWeightMemory,
     integer: &[Option<IntegerRowDot>],
     formats: &[BlockFormat],
     dims: &[(usize, usize)],
-) -> Vec<Option<Rows8Bank>> {
+) -> Rows8Banks {
     integer
         .iter()
         .zip(formats)
@@ -407,7 +409,37 @@ fn rows8_banks(
             dot.filter(|dot| dot.arithmetic() == ActivationArithmetic::Q8K)
                 .and_then(|_| Rows8Bank::new(memory.clone(), format, k, n))
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
+}
+
+fn share_rows8(banks: &Rows8Banks) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    if banks.iter().any(Option::is_some) {
+        Some(banks.clone())
+    } else {
+        None
+    }
+}
+
+fn adopt_rows8(
+    banks: &mut Rows8Banks,
+    state: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+) -> Result<bool> {
+    let Ok(shared) = state.downcast::<Vec<Option<Rows8Bank>>>() else {
+        return Ok(false);
+    };
+    if banks.len() != shared.len() {
+        return Ok(false);
+    }
+    for (current, candidate) in banks.iter().zip(shared.iter()) {
+        match (current, candidate) {
+            (Some(current), Some(candidate)) if current.can_share_with(candidate)? => {}
+            (None, None) => {}
+            _ => return Ok(false),
+        }
+    }
+    *banks = shared;
+    Ok(true)
 }
 
 /// The persistent rows8 repack for a constant bank weight; `None` for
@@ -773,7 +805,7 @@ pub struct BlockQuantizedMultiMatMulKernel {
     /// Integer executor per bank (`None` = float32 bank).
     integer: Vec<Option<IntegerRowDot>>,
     /// Governed persistent rows8 repack per bank (q8_k on Q4_K only).
-    rows8: Vec<Option<Rows8Bank>>,
+    rows8: Rows8Banks,
     constant_inputs: Vec<bool>,
     total_n: usize,
 }
@@ -1127,6 +1159,17 @@ impl BlockQuantizedMultiMatMulKernel {
 }
 
 impl Kernel for BlockQuantizedMultiMatMulKernel {
+    fn shareable_constant_state(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        share_rows8(&self.rows8)
+    }
+
+    fn adopt_shareable_constant_state(
+        &mut self,
+        state: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<bool> {
+        adopt_rows8(&mut self.rows8, state)
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -1222,7 +1265,7 @@ pub struct BlockQuantizedSwiGluKernel {
     /// Per-bank integer executors `[gate, up, down?]`; `None` = float32 bank.
     integer: Vec<Option<IntegerRowDot>>,
     /// Governed persistent rows8 repack per bank `[gate, up, down?]`.
-    rows8: Vec<Option<Rows8Bank>>,
+    rows8: Rows8Banks,
     constant_inputs: Vec<bool>,
 }
 
@@ -1783,6 +1826,17 @@ impl BlockQuantizedSwiGluKernel {
 }
 
 impl Kernel for BlockQuantizedSwiGluKernel {
+    fn shareable_constant_state(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        share_rows8(&self.rows8)
+    }
+
+    fn adopt_shareable_constant_state(
+        &mut self,
+        state: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<bool> {
+        adopt_rows8(&mut self.rows8, state)
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -1959,7 +2013,7 @@ pub struct BlockQuantizedShortConvKernel {
     /// depthwise conv and recurrent state always stay float32.
     integer: Vec<Option<IntegerRowDot>>,
     /// Governed persistent rows8 repack per bank `[in, out?]`.
-    rows8: Vec<Option<Rows8Bank>>,
+    rows8: Rows8Banks,
     constant_inputs: Vec<bool>,
 }
 
@@ -2739,6 +2793,17 @@ impl BlockQuantizedShortConvKernel {
 }
 
 impl Kernel for BlockQuantizedShortConvKernel {
+    fn shareable_constant_state(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        share_rows8(&self.rows8)
+    }
+
+    fn adopt_shareable_constant_state(
+        &mut self,
+        state: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<bool> {
+        adopt_rows8(&mut self.rows8, state)
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -3975,6 +4040,10 @@ mod tests {
 
     #[test]
     fn swiglu_integer_banks_match_standalone_chain_with_float32_precedence() {
+        use crate::kernels::packed_projection::q8_k_rows8;
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+
         let k = 512usize;
         let n_ff = 256usize;
         let n = 48usize;
@@ -4003,10 +4072,11 @@ mod tests {
         let kernel = BlockQuantizedSwiGluFactory::default().build(&node).unwrap();
         // Constant weights: the q8_k Q4_K gate bank uses its persistent rows8
         // repack (float32 up and Q6_K down stay on their own paths).
-        let mut rows8_kernel = BlockQuantizedSwiGluFactory::default()
-            .create(&node, &[])
-            .unwrap();
-        rows8_kernel.set_constant_inputs(&[true; 7]);
+        let repack_bytes = q8_k_rows8::bytes(fmt_g, k, n_ff).unwrap() as u64;
+        let books = LedgerGovernor::new(LeaseLedger::new(0, repack_bytes, 0));
+        let memory = crate::DerivedWeightMemory::governed(&books, HolderId::new(43)).unwrap();
+        let factory = BlockQuantizedSwiGluFactory { memory };
+        let mut state = None;
 
         let wg = rand_packed_finite(fmt_g, k, n_ff, 1701);
         let wu = rand_packed_finite(fmt_u, k, n_ff, 1702);
@@ -4015,6 +4085,11 @@ mod tests {
         let b_down = rand_f32(n, 1705);
 
         for &rows in &[1usize, 3, 17] {
+            let mut rows8_kernel = factory.create(&node, &[vec![rows, k]]).unwrap();
+            if let Some(previous) = state.take() {
+                assert!(rows8_kernel.adopt_shareable_constant_state(previous).unwrap());
+            }
+            rows8_kernel.set_constant_inputs(&[false, true, true, true, true, false, true]);
             let x = rand_f32(rows * k, 1800 + rows as u64);
             let gate = ref_project_arithmetic(
                 ActivationArithmetic::Q8K,
@@ -4080,6 +4155,18 @@ mod tests {
                 actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "rows8 SwiGLU rows={rows}"
             );
+            state = Some(
+                rows8_kernel
+                    .shareable_constant_state()
+                    .expect("integer repacks must survive retirement of a shape variant"),
+            );
+            let banks = state
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<Vec<Option<Rows8Bank>>>()
+                .unwrap();
+            assert_eq!(banks[0].as_ref().unwrap().activity().1, 1);
+            assert_eq!(books.used(Tier::Host), repack_bytes);
             // Exact bound workspace: hidden + sequentially reused quantized region.
             let owned: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
             let layout = kernel.workspace_for_rows(rows).unwrap();
@@ -4097,6 +4184,29 @@ mod tests {
                 },
             );
         }
+        let foreign_memory =
+            crate::DerivedWeightMemory::governed(&books, HolderId::new(44)).unwrap();
+        let mut foreign = BlockQuantizedSwiGluFactory {
+            memory: foreign_memory,
+        }
+        .create(&node, &[])
+        .unwrap();
+        let state = state.unwrap();
+        let mut different_geometry = node.clone();
+        different_geometry
+            .attributes
+            .insert("K".into(), Attribute::Int((k * 2) as i64));
+        let mut different = factory.create(&different_geometry, &[]).unwrap();
+        assert!(!different.adopt_shareable_constant_state(state.clone()).unwrap());
+        assert!(
+            foreign
+                .adopt_shareable_constant_state(state.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("different derived-weight grant source")
+        );
+        drop(state);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 
     #[test]

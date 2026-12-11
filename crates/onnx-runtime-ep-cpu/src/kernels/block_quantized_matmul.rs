@@ -444,6 +444,18 @@ pub(super) struct Rows8Bank {
     bytes: usize,
 }
 impl Rows8Bank {
+    pub(super) fn can_share_with(&self, other: &Self) -> Result<bool> {
+        if (self.format, self.k, self.n) != (other.format, other.k, other.n) {
+            return Ok(false);
+        }
+        if !self.cache.shares_source_with(&other.cache) {
+            return Err(error(
+                "cannot adopt packed weight repacks from a different derived-weight grant source; create shape variants from clones of the same CpuMemoryResources",
+            ));
+        }
+        Ok(true)
+    }
+
     /// `None` unless `format`/`k`/`n` admit the rows8 repack.
     pub(super) fn new(
         memory: crate::DerivedWeightMemory,
@@ -616,9 +628,7 @@ fn packed_configuration(
 
 impl Kernel for BlockQuantizedMatMulKernel {
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        if self.arithmetic != ActivationArithmetic::Float32
-            || self.node_state.cache.byte_limit() == 0
-        {
+        if !self.retains_derived_weights() {
             return None;
         }
         Some(Arc::new(SharedBlockWeightState {
@@ -649,10 +659,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
             epilogue: self.node_state.epilogue,
             cache_bytes: self.node_state.cache.byte_limit(),
         };
-        if self.arithmetic != ActivationArithmetic::Float32
-            || self.node_state.cache.byte_limit() == 0
-            || parameters != shared.parameters
-        {
+        if !self.retains_derived_weights() || parameters != shared.parameters {
             return Ok(false);
         }
         if self.prepared_projection.get_mut().is_some() {
@@ -895,6 +902,16 @@ fn require_compute_dtype(name: &str, got: DataType) -> Result<()> {
 }
 
 impl BlockQuantizedMatMulKernel {
+    fn retains_derived_weights(&self) -> bool {
+        match self.arithmetic {
+            ActivationArithmetic::Float32 => self.node_state.cache.byte_limit() > 0,
+            ActivationArithmetic::Q8K => {
+                packed_projection::q8_k_rows8::bytes(self.format, self.k, self.n).is_some()
+            }
+            ActivationArithmetic::Q8_0 => false,
+        }
+    }
+
     #[cfg(test)]
     fn execute_admitted_with_workspace(
         &self,

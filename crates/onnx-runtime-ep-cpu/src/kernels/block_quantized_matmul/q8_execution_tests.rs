@@ -204,7 +204,7 @@ fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
             format,
             packed_b_constant: constant,
             prepared_projection: std::cell::RefCell::new(None),
-            node_state: BlockNodeState::new(WeightCache::new(memory, 1 << 20)),
+            node_state: BlockNodeState::new(WeightCache::new(memory.clone(), 1 << 20)),
         };
         let mut results = Vec::new();
         for _ in 0..2 {
@@ -222,6 +222,38 @@ fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
         } else {
             assert_eq!(kernel.node_state.rows8.stats(), (0, 0));
             assert_eq!(kernel.node_state.rows8.activity().1, 0);
+        }
+        if constant && expect_rows8 {
+            let mut peer = BlockQuantizedMatMulKernel {
+                backend: kernel.backend,
+                arithmetic: kernel.arithmetic,
+                k,
+                n,
+                format,
+                packed_b_constant: true,
+                prepared_projection: std::cell::RefCell::new(None),
+                node_state: BlockNodeState::new(WeightCache::new(memory, 1 << 20)),
+            };
+            assert!(
+                peer.adopt_shareable_constant_state(
+                    kernel.shareable_constant_state().expect("retain integer repacks")
+                )
+                .unwrap()
+            );
+            drop(kernel);
+            let one_row = Owned::f32(&[1, k], &x[..k]);
+            let mut y = Owned::zeros_f32(&[1, n]);
+            peer.execute_prepared(
+                &[one_row.view(), b.view(), bias.view()],
+                &mut [y.view_mut()],
+            )
+            .unwrap();
+            assert_eq!(
+                y.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                results[0][..n]
+            );
+            assert_eq!(peer.node_state.rows8.activity(), (2, 1));
+            assert_eq!(peer.node_state.rows8.stats(), (1, rows8_bytes));
         }
         results.remove(0)
     };

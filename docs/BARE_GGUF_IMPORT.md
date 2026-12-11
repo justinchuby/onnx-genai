@@ -113,6 +113,12 @@ portable decoding elsewhere. These paths preserve float32 dequantization
 arithmetic unless integer activation arithmetic is explicitly selected; neither
 path implies inference parity.
 
+CPU Q8_K projection repacks share immutable node-scoped storage across concrete
+activation shapes, including fused projection banks. Retiring a compiled shape
+does not rebuild its constant weight repacks; admission, original weight identity
+and allocation authority still govern reuse. This does not share mutable
+conversation state or change the selected arithmetic.
+
 Measure first visible text, first completed word, first PCM, full-buffer-ready
 and response completion separately. Report actual shared slots and audio
 amount, worker/affinity settings, KV precision and background load alongside
