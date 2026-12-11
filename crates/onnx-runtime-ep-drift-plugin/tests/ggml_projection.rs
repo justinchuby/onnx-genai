@@ -5956,12 +5956,7 @@ fn ggml_fp4_packed_add_cpu() -> anyhow::Result<()> {
 }
 
 #[test]
-fn ggml_q6_k_packed_add_cpu() -> anyhow::Result<()> {
-    let mut session = packed_add_session("gguf:q6_k", 630, &[3, 256])?;
-    let mut packed = [0; 630];
-    packed[192..208].fill(1);
-    packed[209] = 0x3c;
-    let a = Tensor::from_raw(DataType::Uint8, vec![630], &packed)?;
+fn ggml_k_packed_add_cpu() -> anyhow::Result<()> {
     let mut rhs = [0.0; 768];
     for lane in 0..256 {
         let value = ((lane as i32 * 17 % 43) - 21) as f32 * (1 + lane / 16) as f32;
@@ -5969,14 +5964,29 @@ fn ggml_q6_k_packed_add_cpu() -> anyhow::Result<()> {
         rhs[512 + lane] = value / 1073741824.0;
     }
     let b = Tensor::from_f32(&[3, 256], &rhs)?;
-    let out = session.run(&[("a", &a), ("b", &b)])?;
-    let bytes = out[0].as_bytes();
-    assert_eq!(bytes.len(), 630);
-    assert_eq!(&bytes[210..420], &[0; 210]);
-    assert_eq!(bytes[628] | (bytes[629] & 0x7f), 0);
-    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    });
-    assert_eq!(hash, 0x3664_974c_5953_5a41);
+    for (format, block_bytes, expected) in [
+        ("gguf:q3_k", 110, 0x5ebd_cd62_2bf2_8961_u64),
+        ("gguf:q6_k", 210, 0x3664_974c_5953_5a41_u64),
+    ] {
+        let total = block_bytes * 3;
+        let mut session = packed_add_session(format, total, &[3, 256])?;
+        let mut packed = vec![0; total];
+        if block_bytes == 210 {
+            packed[192..208].fill(1);
+            packed[209] = 0x3c;
+        } else {
+            packed[109] = 0xb4;
+        }
+        let a = Tensor::from_raw(DataType::Uint8, vec![total], &packed)?;
+        let out = session.run(&[("a", &a), ("b", &b)])?;
+        let bytes = out[0].as_bytes();
+        assert_eq!(bytes.len(), total);
+        assert_eq!(&bytes[block_bytes..2 * block_bytes], vec![0; block_bytes]);
+        assert_eq!(bytes[total - 2] | (bytes[total - 1] & 0x7f), 0);
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        assert_eq!(hash, expected, "{format}");
+    }
     Ok(())
 }

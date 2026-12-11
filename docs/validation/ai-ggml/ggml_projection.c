@@ -1145,15 +1145,19 @@ static void fp4_packed_add_reference(void) {
     ggml_free(ctx);
 }
 
-static void q6_k_packed_add_reference(void) {
+static void k_packed_add_reference(enum ggml_type format) {
     struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
-    require(ctx != NULL, "cannot initialize Q6_K packed Add graph");
-    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 256, 3);
+    require(ctx != NULL, "cannot initialize K-quant packed Add graph");
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, format, 256, 3);
     struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 3);
     memset(a->data, 0, ggml_nbytes(a));
     uint8_t *packed = a->data;
-    memset(packed + 192, 1, 16);
-    packed[209] = 0x3c;
+    if (format == GGML_TYPE_Q6_K) {
+        memset(packed + 192, 1, 16);
+        packed[209] = 0x3c;
+    } else {
+        packed[109] = 0xb4;
+    }
     float *rhs = b->data;
     for (int lane = 0; lane < 256; ++lane) {
         const float value = (float) ((lane * 17 % 43) - 21) * (float) (1 + lane / 16);
@@ -1165,20 +1169,25 @@ static void q6_k_packed_add_reference(void) {
     struct ggml_cgraph *graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, sum);
     require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
-            "ggml CPU Q6_K packed Add failed");
+            "ggml CPU K-quant packed Add failed");
     const uint8_t *result = sum->data;
     uint64_t hash = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < ggml_nbytes(sum); ++i) {
         hash = (hash ^ result[i]) * UINT64_C(1099511628211);
     }
-    printf("ggml Q6_K packed Add %zu bytes, FNV-1a %016llx\n",
+    printf("ggml %s packed Add %zu bytes, FNV-1a %016llx\n",
+           ggml_type_name(format),
            ggml_nbytes(sum), (unsigned long long) hash);
     ggml_free(ctx);
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--q3-k-packed-add") == 0) {
+        k_packed_add_reference(GGML_TYPE_Q3_K);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--q6-k-packed-add") == 0) {
-        q6_k_packed_add_reference();
+        k_packed_add_reference(GGML_TYPE_Q6_K);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--fp4-packed-add") == 0) {

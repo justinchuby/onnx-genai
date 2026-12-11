@@ -1,3 +1,4 @@
+mod q3_k;
 mod q6_k;
 
 use super::{
@@ -105,6 +106,9 @@ fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         if value > max {
             max = value;
         }
+    }
+    if format == Format::Q3K {
+        return q3_k::encode(values, bytes);
     }
     if format == Format::Q6K {
         return q6_k::encode(values, bytes);
