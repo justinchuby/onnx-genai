@@ -1815,28 +1815,39 @@ impl HostTensorAllocator {
             Ok(())
         })
     }
-    /// Allocate initialized bytes before exposing any safe readable slice.
-    pub fn zeros(&self, dtype: DataType, shape: Vec<usize>) -> Result<Tensor> {
+    /// Prepare a Host output whose payload is initialized by the executor.
+    pub(crate) fn pending_output(
+        &self,
+        dtype: DataType,
+        shape: Vec<usize>,
+    ) -> Result<PendingHostTensor> {
         Tensor::require_raw_dtype(dtype)?;
-        let expected =
+        let bytes =
             checked_expected_bytes(dtype, &shape).ok_or_else(|| SessionError::ShapeOverflow {
-                value: "HostTensorAllocator::zeros".into(),
+                value: "HostTensorAllocator::pending_output".into(),
                 dims: shape.clone(),
             })?;
         let buffer = self
             .allocator
-            .allocate(expected.max(1), TensorLayout::contiguous().alignment)?;
-        // Install RAII ownership before host validation or any user fill/copy.
-        let mut pending = PendingHostTensor::new(Tensor::from_owned_buffer(
+            .allocate(bytes.max(1), TensorLayout::contiguous().alignment)?;
+        let pending = PendingHostTensor::new(Tensor::from_owned_buffer(
             Arc::clone(&self.allocator),
             dtype,
             shape,
             buffer,
         ));
-        let tensor = pending.tensor_mut();
-        if !tensor.device.is_host_accessible() {
+        if !pending.tensor().device.is_host_accessible() {
             return Err(SessionError::Internal("host tensor allocator returned non-host backing; fix the provider's device/allocation contract".into()));
         }
+        Ok(pending)
+    }
+
+    /// Allocate initialized bytes before exposing any safe readable slice.
+    pub fn zeros(&self, dtype: DataType, shape: Vec<usize>) -> Result<Tensor> {
+        let mut pending = self.pending_output(dtype, shape)?;
+        let tensor = pending.tensor_mut();
+        let expected = checked_expected_bytes(dtype, &tensor.shape)
+            .expect("pending output has already validated its byte count");
         let buffer = tensor
             .storage
             .raw_mut()

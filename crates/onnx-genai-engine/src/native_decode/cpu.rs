@@ -1343,6 +1343,24 @@ impl NativeDecodeSession {
                             shared_pool,
                         )
                     }
+                    _ if self.has_plugin_fused => {
+                        let outputs: Vec<_> = self
+                            .session
+                            .outputs()
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, output)| {
+                                let input = self.present_to_past.get(&output.name)?;
+                                let (dtype, shape) =
+                                    self.state_bindings.get(input)?.fixed_host_output_shape()?;
+                                let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &shape)?;
+                                (bytes != 0).then_some((slot, dtype, shape))
+                            })
+                            .collect();
+                        self.session
+                            .run_with_fixed_host_outputs(&bindings, &outputs)
+                            .map_err(anyhow::Error::from)
+                    }
                     _ => self.session.run(&bindings).map_err(anyhow::Error::from),
                 },
             };

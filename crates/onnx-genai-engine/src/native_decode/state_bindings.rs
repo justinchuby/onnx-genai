@@ -310,6 +310,13 @@ impl NativeStateBindings {
     }
 }
 impl NativeStateBinding {
+    pub(super) fn fixed_host_output_shape(&self) -> Option<(DataType, Vec<usize>)> {
+        if self.bounded.is_some() || !matches!(self.update, StateUpdate::Replace) {
+            return None;
+        }
+        Some((self.dtype, onnx_runtime_ir::as_static_shape(&self.shape)?))
+    }
+
     pub fn shared_output_shape(
         &self,
         logical_len: usize,

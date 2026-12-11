@@ -400,6 +400,32 @@ fn dynamic_session(ep: Arc<ProbeEp>, passthrough: bool) -> (crate::InferenceSess
     )
 }
 #[test]
+fn fixed_host_outputs_survive_failed_execution_and_retry_without_aliasing() {
+    let ep = ProbeEp::new();
+    let (mut session, _) = dynamic_session(ep.clone(), false);
+    let outputs = [(0, DataType::Float32, vec![4])];
+    let first = Tensor::from_f32(&[4], &[1.0, -1.0, 2.0, -2.0]).unwrap();
+    let old = session
+        .run_with_fixed_host_outputs(&[("input", &first)], &outputs)
+        .unwrap();
+    let snapshot = old[0].as_bytes().to_vec();
+
+    let next = Tensor::from_f32(&[4], &[-3.0, 3.0, -4.0, 4.0]).unwrap();
+    ep.fail_next.store(true, Ordering::Relaxed);
+    let failure = session.run_with_fixed_host_outputs(&[("input", &next)], &outputs);
+    assert!(failure.is_err());
+    assert_eq!(old[0].as_bytes(), snapshot);
+
+    let retried = session
+        .run_with_fixed_host_outputs(&[("input", &next)], &outputs)
+        .unwrap();
+    let expected = session.run(&[("input", &next)]).unwrap();
+    assert_eq!(retried[0].as_bytes(), expected[0].as_bytes());
+    assert_ne!(retried[0].device_ptr(), old[0].device_ptr());
+    assert_eq!(old[0].as_bytes(), snapshot);
+}
+
+#[test]
 fn public_scoped_host_inputs_exclude_dynamic_owned_staging_while_ordinary_run_retains_it() {
     for scoped in [false, true] {
         let ep = ProbeEp::new();
