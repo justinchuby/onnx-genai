@@ -724,6 +724,7 @@ pub(crate) mod routed_moe;
 mod dequantize_packed;
 mod dequantize_packed_gather;
 mod expert_shapes;
+mod ggml_im2col_back;
 mod ggml_normalization;
 mod ggml_packed_add;
 mod ggml_reduction;
@@ -1981,6 +1982,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         ),
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(ggml_reduction::RepeatBackFactory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::IM2COL_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_im2col_back::Factory),
     );
     for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
         rec.register(

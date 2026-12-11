@@ -1,5 +1,5 @@
 use super::{CONV_3D, IM2COL, emit_float_node, emit_node, int64_vector};
-use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
+use crate::{Attribute, DataType, Graph, Node, ValueId};
 
 #[derive(Clone, Copy)]
 struct Axis {
@@ -160,18 +160,6 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             ));
         }
     }
-    let attribute = |name, default, min| match node.attr(name) {
-        None if name != "kernel_shape" => Ok(vec![default; rank]),
-        Some(Attribute::Ints(values))
-            if values.len() == rank
-                && values.iter().all(|&v| v >= min && i32::try_from(v).is_ok()) =>
-        {
-            Ok(values.clone())
-        }
-        _ => Err(format!(
-            "declare Im2Col {name} with {rank} spatial INT32 values >= {min}"
-        )),
-    };
     let kernel = if let Some((_, kernel)) = filters {
         if node.attr("kernel_shape").is_some() {
             return Err(
@@ -180,11 +168,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         kernel.to_vec()
     } else {
-        attribute("kernel_shape", 1, 1)?
+        patch_attribute(node, rank, "kernel_shape", 1, 1)?
     };
-    let strides = attribute("strides", 1, 1)?;
-    let pads = attribute("pads", 0, i64::from(i32::MIN))?;
-    let dilations = attribute("dilations", 1, 1)?;
+    let strides = patch_attribute(node, rank, "strides", 1, 1)?;
+    let pads = patch_attribute(node, rank, "pads", 0, i64::from(i32::MIN))?;
+    let dilations = patch_attribute(node, rank, "dilations", 1, 1)?;
     let w = Axis::new(
         width,
         kernel[rank - 1],
@@ -345,5 +333,147 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         reshape
     };
     result.name.clone_from(&node.name);
+    Ok(result)
+}
+
+fn patch_attribute(
+    node: &Node,
+    rank: usize,
+    name: &str,
+    default: i64,
+    min: i64,
+) -> Result<Vec<i64>, String> {
+    match node.attr(name) {
+        None if name != "kernel_shape" => Ok(vec![default; rank]),
+        Some(Attribute::Ints(values))
+            if values.len() == rank
+                && values.iter().all(|&v| v >= min && i32::try_from(v).is_ok()) =>
+        {
+            Ok(values.clone())
+        }
+        _ => Err(format!(
+            "declare Im2Col {name} with {rank} spatial INT32 values >= {min}"
+        )),
+    }
+}
+
+pub struct Backward {
+    pub output: Vec<usize>,
+    pub gradient: Vec<usize>,
+    pub batch_channels: [usize; 2],
+    pub height: BackwardAxis,
+    pub width: BackwardAxis,
+}
+
+pub struct BackwardAxis(Axis);
+
+impl BackwardAxis {
+    pub fn input(&self) -> usize {
+        self.0.input as usize
+    }
+
+    pub fn kernel(&self) -> usize {
+        self.0.kernel as usize
+    }
+
+    pub fn output(&self) -> usize {
+        self.0.output as usize
+    }
+
+    pub fn contributing_windows(&self, pixel: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let axis = self.0;
+        (0..axis.kernel).filter_map(move |tap| {
+            let coordinate = pixel as i64 + axis.padding - tap * axis.dilation;
+            let window = coordinate / axis.stride;
+            (coordinate % axis.stride == 0 && (0..axis.output).contains(&window))
+                .then_some((tap as usize, window as usize))
+        })
+    }
+}
+
+impl Backward {
+    pub fn from_node(node: &Node) -> Result<Self, String> {
+        if node.attributes.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "shape" | "kernel_shape" | "strides" | "pads" | "dilations"
+            )
+        }) {
+            return Err(
+                "Im2ColBack supports shape, kernel_shape, strides, pads and dilations".into(),
+            );
+        }
+        let shape = node
+            .attr("shape")
+            .and_then(Attribute::as_ints)
+            .and_then(|dims| dims.iter().map(|&n| usize::try_from(n).ok()).collect())
+            .ok_or("declare Im2ColBack shape as a positive integer list")?;
+        let output = super::arithmetic::validate_shape(shape, "Im2ColBack output")?;
+        let (n, c, h, w, rank) = match *output.as_slice() {
+            [n, c, w] => (n, c, 1, w, 1),
+            [n, c, h, w] => (n, c, h, w, 2),
+            _ => return Err("Im2ColBack shape must be [N,C,W] or [N,C,H,W]".into()),
+        };
+        let kernel = patch_attribute(node, rank, "kernel_shape", 1, 1)?;
+        let strides = patch_attribute(node, rank, "strides", 1, 1)?;
+        let pads = patch_attribute(node, rank, "pads", 0, i64::from(i32::MIN))?;
+        let dilations = patch_attribute(node, rank, "dilations", 1, 1)?;
+        let axis = |extent: usize, i: usize| -> Result<Axis, String> {
+            let axis = Axis::new(extent as i64, kernel[i], strides[i], pads[i], dilations[i])?;
+            if axis.output > i64::from(i32::MAX) {
+                return Err(
+                    "Im2ColBack gradient axis exceeds INT32; reduce the padding or output shape"
+                        .into(),
+                );
+            }
+            Ok(axis)
+        };
+        let width = BackwardAxis(axis(w, rank - 1)?);
+        let height = BackwardAxis(if rank == 2 {
+            axis(h, 0)?
+        } else {
+            Axis::new(1, 1, 1, 0, 1)?
+        });
+        let patches = crate::checked_numel(&[c, height.kernel(), width.kernel()])
+            .ok_or("Im2ColBack patch width overflows; reduce kernel size or channels")?;
+        let gradient = if rank == 2 {
+            vec![n, height.output(), width.output(), patches]
+        } else {
+            vec![n, width.output(), patches]
+        };
+        super::arithmetic::validate_shape(gradient.clone(), "Im2ColBack DY")?;
+        Ok(Self {
+            output,
+            gradient,
+            batch_channels: [n, c],
+            height,
+            width,
+        })
+    }
+}
+
+pub(super) fn lower_back(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(dy)], [Some(dx)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return Err("provide Im2ColBack one DY input and one DX output".into());
+    };
+    let spec = Backward::from_node(node)?;
+    if graph.value(*dy).dtype != DataType::Float32
+        || super::arithmetic::shape(graph, *dy, "Im2ColBack DY")? != spec.gradient
+    {
+        return Err(format!(
+            "bind FLOAT Im2ColBack DY with shape {:?}",
+            spec.gradient
+        ));
+    }
+    super::arithmetic::validate_output(
+        graph,
+        *dx,
+        super::IM2COL_BACK,
+        DataType::Float32,
+        &spec.output,
+    )?;
+    let mut result = node.clone();
+    result.domain = crate::RUNTIME_DOMAIN.into();
+    result.version = Some(1);
     Ok(result)
 }

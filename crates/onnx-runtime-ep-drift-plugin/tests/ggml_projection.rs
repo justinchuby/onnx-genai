@@ -8089,3 +8089,71 @@ fn ggml_pool_2d_back_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_im2col_back_cpu() -> anyhow::Result<()> {
+    // ggml_projection --im2col-back.
+    let expected_1d = [
+        0, -11, 0, -3, 0, 1, 0, -7, 0, 1, 0, 3, 0, 13, 0, -13, 0, -4, 0, 0, 0, -9, 0, -2,
+    ];
+    let expected_2d = [
+        0, -7, 0, 1, 0, -12, 0, 3, 0, -5, 0, 2, 0, 1, 0, 5, 0, 4, 0, 11, 0, 3, 0, 6, 0, 6, 0, -1,
+        0, -3, 0, -1, 0, -9, 0, 0, 0, -3, 0, 3, 0, -4, 0, 7, 0, -1, 0, 4,
+    ];
+    for (target, patches, expected) in [
+        (&[2, 2, 6][..], &[2, 3, 4][..], &expected_1d[..]),
+        (&[2, 2, 3, 4][..], &[2, 2, 2, 8][..], &expected_2d[..]),
+    ] {
+        let two_dimensional = target.len() == 4;
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let dy = graph.create_named_value(
+            "dy",
+            DataType::Float32,
+            static_shape(patches.iter().copied()),
+        );
+        let dx = graph.create_named_value(
+            "dx",
+            DataType::Float32,
+            static_shape(target.iter().copied()),
+        );
+        graph.add_input(dy);
+        graph.add_output(dx);
+        let mut node = Node::new(NodeId(0), ai_ggml::IM2COL_BACK, vec![Some(dy)], vec![dx]);
+        node.domain = ai_ggml::DOMAIN.into();
+        let spatial = |h, w| Attribute::Ints(if two_dimensional { vec![h, w] } else { vec![w] });
+        node.attributes.extend([
+            (
+                "shape".into(),
+                Attribute::Ints(target.iter().map(|&n| n as i64).collect()),
+            ),
+            ("kernel_shape".into(), spatial(2, 2)),
+            ("strides".into(), spatial(1, 2)),
+            ("pads".into(), spatial(0, 1)),
+            ("dilations".into(), spatial(1, 1)),
+        ]);
+        let error =
+            ai_ggml::lower(&mut graph, &node).expect_err("reject DY with wrong window extent");
+        assert!(
+            error.contains("bind FLOAT Im2ColBack DY with shape"),
+            "{error}"
+        );
+        node.attributes.insert("dilations".into(), spatial(1, 2));
+        graph.insert_node(node);
+        let samples: Vec<_> = (0..patches.iter().product::<usize>())
+            .map(|i| (i % 17) as f32 - 8.0)
+            .collect();
+        let dy = Tensor::from_f32(patches, &samples)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let outputs = session.run(&[("dy", &dy)])?;
+        assert_eq!(outputs[0].shape, target);
+        assert_eq!(
+            outputs[0].to_vec_f32(),
+            expected.iter().map(|&n| n as f32).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}

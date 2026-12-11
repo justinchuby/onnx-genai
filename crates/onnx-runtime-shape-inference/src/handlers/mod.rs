@@ -81,6 +81,28 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         infer_ggml_repeat_back,
     );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::IM2COL_BACK,
+        1,
+        |ctx| {
+            let spec = onnx_runtime_ir::ai_ggml::im2col::Backward::from_node(ctx.node).map_err(
+                |detail| crate::error::ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail,
+                },
+            )?;
+            ctx.set_output(
+                0,
+                onnx_runtime_ir::DataType::Float32,
+                spec.output
+                    .into_iter()
+                    .map(|dim| crate::dim_expr::DimExpr::constant(dim as i64))
+                    .collect(),
+            );
+            Ok(())
+        },
+    );
     for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
         registry.register(
             onnx_runtime_ir::RUNTIME_DOMAIN,

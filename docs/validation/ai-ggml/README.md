@@ -684,3 +684,7 @@ large positive and negative offsets, and the upstream gradient is negative.
 Run `"$FIXTURE/ggml_projection" --pool-2d-back` for max and average
 pooling gradients across two planes. Each result includes overlapping
 windows and horizontal padding.
+
+Run `"$FIXTURE/ggml_projection" --im2col-back` for 1D and 2D patch
+gradients with two batches and two channels. The examples combine
+padding with stride and dilation and retain holes in the destination.

@@ -14,7 +14,7 @@ mod delta_scan;
 pub mod geometry;
 mod grouped_attention;
 mod hyper_connections;
-mod im2col;
+pub mod im2col;
 mod layout;
 pub mod movement;
 pub mod normalization;
@@ -134,6 +134,7 @@ pub const CONV_2D_DW: &str = "Conv2dDw";
 pub const OUT_PROD: &str = "OutProd";
 pub const IM2COL_3D: &str = "Im2Col3d";
 pub const CONV_3D: &str = "Conv3d";
+pub const IM2COL_BACK: &str = "Im2ColBack";
 pub const IM2COL: &str = "Im2Col";
 pub const SOLVE_TRI: &str = "SolveTri";
 pub const SET_ROWS: &str = "SetRows";
@@ -168,6 +169,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return unary::lower(graph, node);
     }
     match node.op_type.as_str() {
+        IM2COL_BACK => return im2col::lower_back(graph, node),
         GET_ROWS_BACK => return reduction::lower_get_rows_back(graph, node),
         REPEAT_BACK => return reduction::lower_repeat_back(graph, node),
         movement::DUP

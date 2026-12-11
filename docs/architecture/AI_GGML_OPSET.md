@@ -528,6 +528,18 @@ kernel tensor's shape. This lowering accepts positive static dimensions
 and FLOAT input with FLOAT or FLOAT16 output. FLOAT16 input requires
 FLOAT16 output and passes through FLOAT during patch extraction.
 
+### Im2ColBack (version 1)
+
+`Im2ColBack(DY)` takes FLOAT patch gradients with the 1D or 2D
+`Im2Col` output layout. The integer list `shape` specifies the original
+image extent `[N,C,W]` or `[N,C,H,W]`. It also takes the forward
+`kernel_shape`, `strides`, `pads`, and `dilations`. Only the weight
+geometry enters this computation, so the kernel tensor is represented
+by its spatial dimensions. Native CPU returns FLOAT with the supplied
+shape and sums valid contributions in height-tap then width-tap order.
+Coordinates skipped by the forward stride or dilation receive zero
+when no patch contributes.
+
 ## Im2Col3d and Conv3d (version 1)
 
 Both take FLOAT activations in static `[N,C,D,H,W]` shape. Exporters

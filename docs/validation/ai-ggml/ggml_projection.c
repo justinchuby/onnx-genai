@@ -1909,7 +1909,35 @@ static void pool_2d_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void im2col_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize Im2ColBack graph");
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool two_dimensional = mode == 1;
+        int64_t dx_shape[] = {two_dimensional ? 4 : 6, two_dimensional ? 3 : 2, 2, two_dimensional ? 2 : 1};
+        struct ggml_tensor *kernel = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, two_dimensional ? 2 : 1, 1);
+        struct ggml_tensor *dy = two_dimensional
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 8, 2, 2, 2)
+            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 3, 2);
+        for (int64_t i = 0; i < ggml_nelements(dy); ++i) {
+            ((float *)dy->data)[i] = (float)((i % 17) - 8);
+        }
+        struct ggml_tensor *out = ggml_im2col_back(ctx, dy, kernel, dx_shape, 2, 1, 1, 0, 2, 1, two_dimensional);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU Im2ColBack failed");
+        for (int64_t i = 0; i < ggml_nelements(out); ++i) printf("%.9g, ", ((const float *)out->data)[i]);
+        puts("");
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--im2col-back") == 0) {
+        im2col_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--pool-2d-back") == 0) {
         pool_2d_back_reference();
         return 0;
