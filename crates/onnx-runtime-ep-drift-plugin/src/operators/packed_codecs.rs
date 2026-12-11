@@ -17,9 +17,9 @@ pub(super) fn is_dequantize(node: &Node, opset: u64) -> bool {
     node.is_default_domain() && opset >= 29 && node.op_type == "DequantizePacked"
 }
 
-fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
-    if !matches!(
-        metadata.format(),
+pub(super) fn supports_format(format: Format) -> bool {
+    matches!(
+        format,
         Format::Q4_0
             | Format::Q4_1
             | Format::Q5_0
@@ -31,7 +31,11 @@ fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
             | Format::Q4K
             | Format::Q5K
             | Format::Q6K
-    ) {
+    )
+}
+
+fn dequantize_geometry(metadata: &Metadata) -> Option<[i32; 5]> {
+    if !supports_format(metadata.format()) {
         return None;
     }
     let output = match metadata.dtype() {
@@ -553,7 +557,7 @@ fn half(code: &mut String, name: &str, offset: i32) {
     );
 }
 
-fn decode_program(format: i32) -> String {
+pub(super) fn decode_program(format: i32) -> String {
     use std::fmt::Write;
     let mut code = String::new();
     match format {

@@ -55,9 +55,11 @@ the dot product of one activation row and one packed weight row, with
 the same Float32 arithmetic contract. This signature covers packed
 rank-two projections. Dense floating-point weights can use standard
 ONNX MatMul. Native lowering retains the packed primitive and requires
-an execution provider that supports it. The Metal conformance case
-uses Q8_0. Native CPU supports all registered packed formats for rank-two
-FLOAT activations and decodes weight blocks during projection.
+an execution provider that supports it. Drift Metal supports the same 11 codecs listed under `GetRows` for
+FLOAT output. It decodes blocks inside the projection shader. Q8_0 uses
+its dedicated vectorized path. Native CPU supports all registered packed
+formats for rank-two FLOAT activations and decodes blocks during
+projection.
 
 ## SetRows (version 1)
 
@@ -172,8 +174,6 @@ leaves backend fusion to the execution provider.
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales, indexed KV attention, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
-dedicated v1 signature. Drift's packed
-rank-two projection path is currently Q8_0. `SetRows` preserves
-functional output semantics. On
+dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.

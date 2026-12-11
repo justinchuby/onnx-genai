@@ -173,6 +173,10 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_codec_mul_mat_metal` checks each of the ten codecs that reuse the
+  block decoder inside a Drift projection. Expected dot products use
+  ggml-decoded reference weights. The fixture covers one and two
+  activation rows, with two blocks per weight row.
 - `ggml_get_rows_metal` checks selected FLOAT rows against the pinned
   ggml reference for all 11 Drift-supported codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the

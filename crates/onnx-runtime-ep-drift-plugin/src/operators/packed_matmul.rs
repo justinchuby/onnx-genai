@@ -1,4 +1,4 @@
-//! Dense Q8_0 and half-weight projections with bounded GPU tile imports.
+//! Dense GGUF and half-weight projections with bounded GPU tile imports.
 
 use std::ffi::c_void;
 use std::sync::{
@@ -14,7 +14,7 @@ use onnx_runtime_ir::{
 };
 
 use super::{
-    Backend, DeviceGraph, checked_dims, diagnostic, packed_shader,
+    Backend, DeviceGraph, checked_dims, diagnostic, packed_codecs, packed_shader,
     region::builder,
     word_buffer::{WordInput, with_word_output},
 };
@@ -51,37 +51,41 @@ struct Matrix {
     k: usize,
     row_bytes: usize,
     weights: DataType,
+    format: Option<Format>,
 }
 
 impl Matrix {
     fn from_node(node: &Node) -> Result<Self> {
-        let (n, k, weights) = if node.op_type == HALF_OP {
+        if node.op_type == HALF_OP {
             let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
-            (n, k, dtype)
-        } else {
-            let metadata = Metadata::from_node(node).map_err(invalid)?;
-            let [n, k] = *metadata.shape() else {
-                return Err(invalid("packed weights require shape [N,K]"));
-            };
-            let (block, _) = Format::Q8_0.block();
-            if metadata.format() != Format::Q8_0
-                || metadata.dtype() != DataType::Float32
-                || !k.is_multiple_of(block)
-            {
-                return Err(invalid(
-                    "expected FP32 Q8_0 projection with block-aligned weights",
-                ));
-            }
-            (n, k, DataType::Uint8)
+            return Self::new(n, k, dtype);
+        }
+        let metadata = Metadata::from_node(node).map_err(invalid)?;
+        let [n, k] = *metadata.shape() else {
+            return Err(invalid("packed weights require shape [N,K]"));
         };
-        Self::new(n, k, weights)
+        let format = metadata.format();
+        if metadata.dtype() != DataType::Float32 || !packed_codecs::supports_format(format) {
+            return Err(invalid(
+                "expected FLOAT output and a supported GGUF projection format",
+            ));
+        }
+        Self::with_format(n, k, DataType::Uint8, Some(format))
     }
 
     fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
-        let row_bytes = if weights == DataType::Uint8 {
-            let (block, bytes) = Format::Q8_0.block();
+        let format = (weights == DataType::Uint8).then_some(Format::Q8_0);
+        Self::with_format(n, k, weights, format)
+    }
+
+    fn with_format(n: usize, k: usize, weights: DataType, format: Option<Format>) -> Result<Self> {
+        let row_bytes = if let Some(format) = format {
+            let (block, bytes) = format.block();
             if !k.is_multiple_of(block) {
-                return Err(invalid("Q8_0 weights require a block-aligned K"));
+                return Err(invalid(format!(
+                    "{} weights require a block-aligned K",
+                    format.name()
+                )));
             }
             (k / block).checked_mul(bytes)
         } else {
@@ -103,6 +107,7 @@ impl Matrix {
             k,
             row_bytes,
             weights,
+            format,
         })
     }
 
@@ -224,6 +229,7 @@ impl Kernel for PackedMatMul {
             k,
             row_bytes,
             weights,
+            format,
         } = self.matrix;
         let Some((&depth, batch)) = x.shape.split_last() else {
             return Err(invalid("activation requires a final K dimension"));
@@ -262,8 +268,9 @@ impl Kernel for PackedMatMul {
         {
             return Err(invalid("tensor exceeds the addressable Host span"));
         }
-        let (block, bytes) = Format::Q8_0.block();
-        let partials = (k / block).div_ceil(BLOCKS_PER_PARTIAL).min(MAX_PARTIALS);
+        let (block, bytes) = format.unwrap_or(Format::Q8_0).block();
+        let blocks_per_partial = (32 * BLOCKS_PER_PARTIAL / block).max(1);
+        let partials = (k / block).div_ceil(blocks_per_partial).min(MAX_PARTIALS);
         let mut compiled = self
             .compiled
             .lock()
@@ -283,7 +290,7 @@ impl Kernel for PackedMatMul {
             && self.backend.builder_api.supports_subgroup()
             && row_bytes.is_multiple_of(16)
             && packed.data_ptr::<u8>().addr().is_multiple_of(16);
-        let column_tile = if (resident_decode || mapped_decode) && weights == DataType::Uint8 {
+        let column_tile = if (resident_decode || mapped_decode) && format == Some(Format::Q8_0) {
             Q8_DECODE_TILE_BYTES / row_bytes
         } else {
             standard_tile
@@ -321,11 +328,20 @@ impl Kernel for PackedMatMul {
                     let activation = [1, 1, row_count as i32, k as i32];
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
                     let output = [1, 1, row_count as i32, columns as i32];
-                    let handle = if self.matrix.weights == DataType::Uint8 {
+                    let handle = if let Some(format) = format {
                         let api = &self.backend.builder_api;
                         let subgroup = row_count == 1 && partials > 1 && api.supports_subgroup();
-                        let source =
-                            shader(columns, k / block, bytes, row_bytes, partials, subgroup);
+                        let source = if format == Format::Q8_0 {
+                            shader(columns, k / block, bytes, row_bytes, partials, subgroup)
+                        } else {
+                            projection_shader(
+                                columns,
+                                k / block,
+                                partials,
+                                subgroup,
+                                &codec_dot(format, row_bytes),
+                            )
+                        };
                         if subgroup {
                             builder::subgroup_matrix(api, activation, words, output, &source)?
                         } else {
@@ -459,6 +475,26 @@ impl Kernel for PackedMatMul {
         EXECUTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+fn codec_dot(format: Format, row_bytes: usize) -> String {
+    let (block, block_bytes) = format.block();
+    let decode = packed_codecs::decode_program(format as i32)
+        .replace("args.src", "args.weights")
+        .replace("result[lane]", "decoded");
+    format!(
+        r#"
+    for (int block = first_block; block < last_block; block += step) {{
+      int base = column * {row_bytes} + block * {block_bytes};
+      for (int i = 0; i < {block}; ++i) {{
+        float decoded = 0.0f;
+        {decode}
+        int k = block * {block} + i;
+        total += decoded * args.x.Read(row, 0, k / 4)[k % 4];
+      }}
+    }}
+"#
+    )
 }
 
 pub(super) fn shader(

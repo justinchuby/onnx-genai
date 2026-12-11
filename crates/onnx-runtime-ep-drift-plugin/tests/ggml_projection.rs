@@ -1191,3 +1191,110 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and ggml codec reference files"]
+fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Dim, dequantize_packed::Format};
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
+    );
+    let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+    for format in [
+        Format::Q4_0,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Q8_1,
+        Format::Q2K,
+        Format::Q3K,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+    ] {
+        let (width, bytes) = format.block();
+        let depth = 2 * width;
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![rows.clone(), Dim::Static(depth)],
+        );
+        let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([4 * bytes]));
+        let output =
+            graph.create_named_value("output", DataType::Float32, vec![rows, Dim::Static(2)]);
+        graph.add_input(x);
+        graph.add_input(bank);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::MUL_MAT,
+            vec![Some(x), Some(bank)],
+            vec![output],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, depth as i64]));
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile codec MulMat {}", format.name()))?;
+        let blocks: Vec<u8> = (0..2 * bytes)
+            .map(|i| 0x20 + ((17 * i + i / bytes) % 31) as u8)
+            .collect();
+        let packed: Vec<u8> = blocks
+            .chunks_exact(bytes)
+            .flat_map(|block| block.iter().chain(block))
+            .copied()
+            .collect();
+        let bank = Tensor::from_raw(DataType::Uint8, vec![4 * bytes], &packed)?;
+        let activation: Vec<f32> = (0..2 * depth)
+            .map(|i| ((i % 17) as f32 - 8.) / 16.)
+            .collect();
+        let reference = std::fs::read(directory.join(format!("ggml-quant-{}.f32", format as u8)))?;
+        assert_eq!(reference.len(), 2 * width * size_of::<f32>());
+        for rows in [2, 1] {
+            let activation = &activation[..rows * depth];
+            let x = Tensor::from_f32(&[rows, depth], activation)?;
+            let result = session
+                .run(&[("bank", &bank), ("x", &x)])
+                .with_context(|| format!("execute codec MulMat {}", format.name()))?;
+            let actual = result[0].to_vec_f32();
+            assert_eq!(actual.len(), rows * 2);
+            for (row, x) in activation.chunks_exact(depth).enumerate() {
+                for column in 0..2 {
+                    let expected: f64 = x
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &value)| {
+                            let offset = (column * width + i % width) * size_of::<f32>();
+                            let weight = f32::from_le_bytes(
+                                reference[offset..offset + 4].try_into().unwrap(),
+                            );
+                            f64::from(value) * f64::from(weight)
+                        })
+                        .sum();
+                    let value = f64::from(actual[row * 2 + column]);
+                    assert!(
+                        (value - expected).abs() <= 2e-5 * expected.abs().max(1.0),
+                        "{} row {row} col {column}: got {value}, expected {expected}",
+                        format.name()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
