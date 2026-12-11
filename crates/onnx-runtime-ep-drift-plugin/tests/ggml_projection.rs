@@ -8157,3 +8157,134 @@ fn ggml_im2col_back_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_optimizer_steps_cpu() -> anyhow::Result<()> {
+    check_optimizer_steps(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_optimizer_steps_metal() -> anyhow::Result<()> {
+    check_optimizer_steps(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_optimizer_steps(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    // ggml_projection --optimizer-step. AdamW records W, M and V at each step.
+    let sgd = [
+        [1.8125, -0.71875, -0.0625, 2.90625],
+        [1.8779297, -0.72314453, -0.18652344, 2.9233398],
+    ];
+    let adamw = [
+        [
+            [1.8451923, -0.8415278, -0.11764706, 2.831608],
+            [0.75, -1.125, 0.25, 0.375],
+            [1., 1.1875, 0.0625, 0.375],
+        ],
+        [
+            [1.8340837, -0.8035857, -0.17521434, 2.810345],
+            [-0.375, -0.4375, 1.125, -0.3125],
+            [1.3125, 0.90625, 1.046875, 0.53125],
+        ],
+    ];
+    for op in [ai_ggml::OPT_STEP_SGD, ai_ggml::OPT_STEP_ADAMW] {
+        let is_adamw = op == ai_ggml::OPT_STEP_ADAMW;
+        let param_count = if is_adamw { 7 } else { 2 };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut inputs = Vec::new();
+        let mut input_names = vec!["w", "g"];
+        if is_adamw {
+            input_names.extend(["m", "v"]);
+        }
+        for name in input_names {
+            let id = graph.create_named_value(name, DataType::Float32, static_shape([2, 2]));
+            graph.add_input(id);
+            inputs.push(Some(id));
+        }
+        let params = graph.create_named_value("p", DataType::Float32, static_shape([param_count]));
+        graph.add_input(params);
+        inputs.push(Some(params));
+        let output_names = if is_adamw {
+            &["w_next", "m_next", "v_next"][..]
+        } else {
+            &["w_next"][..]
+        };
+        let mut outputs = Vec::new();
+        for &name in output_names {
+            let id = graph.create_named_value(name, DataType::Float32, static_shape([2, 2]));
+            graph.add_output(id);
+            outputs.push(id);
+        }
+        let mut node = Node::new(NodeId(0), op, inputs, outputs);
+        node.domain = ai_ggml::DOMAIN.into();
+        if is_adamw {
+            let mut invalid = node.clone();
+            invalid.outputs.pop();
+            let error =
+                ai_ggml::lower(&mut graph, &invalid).expect_err("require both moment outputs");
+            assert!(error.contains("M_next, V_next"), "{error}");
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("build {op}"))?;
+        let shape = [2, 2];
+        let mut state = vec![Tensor::from_f32(&shape, &[2., -1., 0., 3.])?];
+        if is_adamw {
+            state.push(Tensor::from_f32(&shape, &[0.5, -0.25, 0., 0.75])?);
+            state.push(Tensor::from_f32(&shape, &[1., 0.25, 0., 0.5])?);
+        }
+        for (step, grad) in [[1., -2., 0.5, 0.], [-1.5, 0.25, 2., -1.]]
+            .into_iter()
+            .enumerate()
+        {
+            let grad = Tensor::from_f32(&shape, &grad)?;
+            let alpha = [0.125, 0.0625][step];
+            let params = if is_adamw {
+                Tensor::from_f32(
+                    &[7],
+                    &[
+                        alpha,
+                        0.5,
+                        0.75,
+                        0.03125,
+                        0.25,
+                        [2., 4. / 3.][step],
+                        [4., 16. / 7.][step],
+                    ],
+                )?
+            } else {
+                Tensor::from_f32(&[2], &[alpha, 0.25])?
+            };
+            let mut inputs = vec![("w", &state[0]), ("g", &grad), ("p", &params)];
+            if is_adamw {
+                inputs.extend([("m", &state[1]), ("v", &state[2])]);
+            }
+            let expected = if is_adamw {
+                &adamw[step][..]
+            } else {
+                std::slice::from_ref(&sgd[step])
+            };
+            let actual = session
+                .run(&inputs)
+                .with_context(|| format!("run {op} step {step}"))?;
+            assert_eq!(actual.len(), expected.len());
+            for (slot, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(actual.shape, shape);
+                for (actual, &expected) in actual.to_vec_f32().into_iter().zip(expected) {
+                    assert!(
+                        (actual - expected).abs() <= 2e-6,
+                        "{op} step {step} state {slot}: {actual} != {expected}"
+                    );
+                }
+            }
+            state = actual;
+        }
+    }
+    Ok(())
+}

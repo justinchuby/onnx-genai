@@ -18,6 +18,7 @@ pub mod im2col;
 mod layout;
 pub mod movement;
 pub mod normalization;
+mod optimizer_step;
 mod out_prod;
 pub mod pooling;
 mod quantized;
@@ -108,6 +109,8 @@ pub const SIGMOID_BACK: &str = "SigmoidBack";
 pub const LEAKY_RELU: &str = "LeakyRelu";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
+pub const OPT_STEP_SGD: &str = "OptStepSgd";
+pub const OPT_STEP_ADAMW: &str = "OptStepAdamW";
 pub const CROSS_ENTROPY_LOSS: &str = "CrossEntropyLoss";
 pub const CROSS_ENTROPY_LOSS_BACK: &str = "CrossEntropyLossBack";
 pub const SOFT_MAX_BACK: &str = "SoftMaxBack";
@@ -208,6 +211,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         ROPE | ROPE_BACK => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
+        OPT_STEP_SGD | OPT_STEP_ADAMW => return optimizer_step::lower(graph, node),
         CROSS_ENTROPY_LOSS | CROSS_ENTROPY_LOSS_BACK => return training_loss::lower(graph, node),
         SOFT_MAX_BACK => return softmax::lower_back(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),

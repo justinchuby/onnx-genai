@@ -55,7 +55,8 @@ not infer model support from a standalone operator fixture.
 | Dense cross entropy | `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK` | `CrossEntropyLoss` and `CrossEntropyLossBack` lower to standard ONNX with row-wise softmax and normalization by total row count. Native CPU and strict Metal match the pinned ggml reference on dense labels and large logit offsets. The forward lowering uses an explicit singleton axis after classes to preserve finite Metal results on the tested layout. |
 | Pooling gradients | `GGML_OP_POOL_2D_BACK` | `Pool2dBack` has Native CPU FLOAT coverage for max ties, overlapping windows, and padded average gradients over two planes. |
 | Patch extraction gradient | `GGML_OP_IM2COL_BACK` | `Im2ColBack` covers 1D and 2D FLOAT Native CPU layouts with batch and channel axes, overlapping taps, padding, stride and dilation. |
-| Backward and training inventory | `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
+| Optimizer updates | `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | `OptStepAdamW` and `OptStepSgd` expose updated weights and AdamW moments. The reference captures two updates with different gradients and learning rates. |
+| Attention gradient inventory | `GGML_OP_FLASH_ATTN_BACK` | The pinned ggml graph constructor aborts before constructing the node, pending adaptation to FlashAttnExt. The legacy CPU kernel remains in the source tree. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
 ## Subtypes

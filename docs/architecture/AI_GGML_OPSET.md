@@ -430,6 +430,26 @@ ggml's `(softmax(X, axis=-1) - labels) * (DY / N)` formula, which is
 the derivative for normalized target rows. Both operators have no
 attributes. The standard ONNX lowering uses provider FLOAT reductions.
 
+## Optimizer steps (version 1)
+
+`OptStepSgd(W, G, params)` returns `W_next`. FLOAT params is
+`[alpha, weight_decay]`. The update is
+`W * (1 - alpha * weight_decay) - alpha * G`.
+
+`OptStepAdamW(W, G, M, V, params)` returns `W_next, M_next, V_next`.
+FLOAT params is `[alpha, beta1, beta2, epsilon, weight_decay, beta1h, beta2h]`.
+The final two values are the caller's multiplicative bias corrections.
+It uses the updated moments
+`M_next = M * beta1 + G * (1 - beta1)` and
+`V_next = V * beta2 + G * G * (1 - beta2)`. The weight update is
+`W * (1 - alpha * weight_decay) - alpha * (M_next * beta1h) / (sqrt(V_next * beta2h) + epsilon)`.
+
+All tensor state and gradient inputs are FLOAT with identical static
+shapes of rank one through four, and outputs preserve W's shape.
+Both operators have no attributes. ggml mutates weight and moment buffers.
+The wire operations expose those updates as graph outputs, so callers
+can pass the results into the next optimization step.
+
 ## GetRelPos and AddRelPos (version 1)
 
 `GetRelPos` takes a static FLOAT16 table `[2*L-1,C]` for equal query

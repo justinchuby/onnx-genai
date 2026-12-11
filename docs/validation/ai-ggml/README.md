@@ -688,3 +688,7 @@ windows and horizontal padding.
 Run `"$FIXTURE/ggml_projection" --im2col-back` for 1D and 2D patch
 gradients with two batches and two channels. The examples combine
 padding with stride and dilation and retain holes in the destination.
+
+Run `"$FIXTURE/ggml_projection" --optimizer-step` for two SGD weight updates
+followed by the weight, first moment, and second moment of each of two
+AdamW updates. The Rust fixture feeds the first outputs into the second step.

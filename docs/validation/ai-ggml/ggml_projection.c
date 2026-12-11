@@ -1933,7 +1933,56 @@ static void im2col_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void optimizer_step_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize optimizer graph");
+    for (int adam = 0; adam < 2; ++adam) {
+        struct ggml_tensor *w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
+        struct ggml_tensor *g = ggml_dup_tensor(ctx, w);
+        struct ggml_tensor *m = ggml_dup_tensor(ctx, w);
+        struct ggml_tensor *v = ggml_dup_tensor(ctx, w);
+        struct ggml_tensor *params = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, adam ? 7 : 2);
+        const float weights[] = {2, -1, 0, 3};
+        const float moments[] = {.5f, -.25f, 0, .75f};
+        const float variances[] = {1, .25f, 0, .5f};
+        const float gradient[2][4] = {{1, -2, .5f, 0}, {-1.5f, .25f, 2, -1}};
+        memcpy(w->data, weights, sizeof(weights));
+        memcpy(m->data, moments, sizeof(moments));
+        memcpy(v->data, variances, sizeof(variances));
+        ggml_set_param(w);
+        struct ggml_tensor *updated = adam
+            ? ggml_opt_step_adamw(ctx, w, g, m, v, params)
+            : ggml_opt_step_sgd(ctx, w, g, params);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, updated);
+        for (int step = 0; step < 2; ++step) {
+            memcpy(g->data, gradient[step], sizeof(gradient[step]));
+            const float p[] = {
+                step == 0 ? .125f : .0625f, .5f, .75f, .03125f, .25f,
+                step == 0 ? 2.f : 4.f/3.f, step == 0 ? 4.f : 16.f/7.f,
+            };
+            if (adam) memcpy(params->data, p, sizeof(p));
+            else {
+                ((float *)params->data)[0] = p[0];
+                ((float *)params->data)[1] = p[4];
+            }
+            require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                    "ggml CPU optimizer step failed");
+            struct ggml_tensor *states[] = {updated, m, v};
+            for (int state = 0; state < (adam ? 3 : 1); ++state) {
+                for (int i = 0; i < 4; ++i) printf("%.9g, ", ((const float *)states[state]->data)[i]);
+                puts("");
+            }
+        }
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--optimizer-step") == 0) {
+        optimizer_step_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--im2col-back") == 0) {
         im2col_back_reference();
         return 0;
