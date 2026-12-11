@@ -643,3 +643,8 @@ Run `"$FIXTURE/ggml_projection" --quantizing-copy` for 108 Q4_0
 reference bytes. The fixture quantizes FLOAT, FLOAT16 and BFLOAT16
 sources with 32-element rows into a 64-element destination row. The native
 test also checks that incompatible source row widths are rejected.
+
+Run `"$FIXTURE/ggml_projection" --unary-family` for 66 rows of six
+reference values, covering 22 operations at three storage dtypes. Native CPU tests all 22 operations across
+three storage dtypes. The strict Metal fixture exercises the six
+operations that reuse standard elementwise kernels.

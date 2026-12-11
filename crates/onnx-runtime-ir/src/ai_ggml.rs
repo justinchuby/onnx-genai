@@ -32,6 +32,7 @@ mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
 mod strided_update;
+pub mod unary;
 mod windows;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
@@ -153,6 +154,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     if normalization::Kind::parse(&node.op_type).is_some() {
         return normalization::lower(graph, node);
+    }
+    if unary::Kind::parse(&node.op_type).is_some() {
+        return unary::lower(graph, node);
     }
     match node.op_type.as_str() {
         movement::DUP

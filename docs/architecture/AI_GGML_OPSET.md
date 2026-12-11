@@ -316,6 +316,31 @@ can target a format supported by the packed Add encoder. Provide
 The encoder widens A to FLOAT before applying the ggml scalar codec.
 The bytes of B are unused and its storage is left intact.
 
+## Standalone unary operations (version 1)
+
+Each unary subtype has an explicit wire operation.
+`Abs`, `Sgn`, `Neg`, `Step`, `Tanh`, `Elu`, `Relu`,
+`Sigmoid`, `Gelu`, `GeluQuick`, `Silu`, `HardSwish`,
+`HardSigmoid`, `Exp`, `Expm1`, `Softplus`, `GeluErf`,
+`Xielu`, `Floor`, `Ceil`, `Round` and `Trunc` preserve the shape
+and dtype of FLOAT, FLOAT16 or BFLOAT16 X with one to four static
+dimensions. Intermediate arithmetic is FLOAT.
+
+`Gelu` uses the ggml tanh approximation, with the pinned FLOAT path
+rounding through FP16 between −10 and 10 and saturating outside that range.
+`GeluQuick` uses the 1.702 sigmoid approximation and `GeluErf` uses
+the error function.
+`Round` rounds exact ties away from zero. `Expm1` computes
+`exp(x) - 1` with a FLOAT subtraction. `Xielu` takes finite FLOAT
+parameters `alpha_n`, `alpha_p`, `beta` and `epsilon`. The kernel
+applies ggml's softplus preprocessing to the alphas. Other unary
+operations take no attributes.
+
+`Abs`, `Neg`, `Tanh`, `Exp`, `Floor` and `Ceil` use existing
+CPU and Metal elementwise kernels. The other standalone unary
+signatures use the Native CPU ggml reference formulas. Vector math
+implementations can differ in the last bits.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

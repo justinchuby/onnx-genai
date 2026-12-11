@@ -94,7 +94,7 @@ pub fn register_all(registry: &mut InferenceRegistry) {
             onnx_runtime_ir::RUNTIME_DOMAIN,
             kind.name(),
             1,
-            infer_ggml_normalization,
+            infer_ggml_same_shape,
         );
     }
     registry.register(
@@ -103,6 +103,16 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         dequantize_packed::infer_packed_output,
     );
+    for &kind in onnx_runtime_ir::ai_ggml::unary::Kind::ALL {
+        if !kind.direct() {
+            registry.register(
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                kind.name(),
+                1,
+                infer_ggml_same_shape,
+            );
+        }
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -208,7 +218,7 @@ fn infer_ggml_upscale(
     Ok(())
 }
 
-fn infer_ggml_normalization(
+fn infer_ggml_same_shape(
     ctx: &mut crate::context::InferenceContext,
 ) -> Result<(), crate::error::ShapeInferError> {
     let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {

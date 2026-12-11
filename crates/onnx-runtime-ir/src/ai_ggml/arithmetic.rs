@@ -448,6 +448,21 @@ pub(super) fn lower_scalar(graph: &mut Graph, node: &Node) -> Result<Node, Strin
             let product = emit_float_node(graph, "Mul", 13, vec![Some(slope), Some(negative)]);
             ("Add", 13, vec![Some(positive), Some(product)])
         }
+        Operation::Unary if node.op_type == "Tanh" => {
+            // Preserve ggml's signed zero even on vector kernels that
+            // implement tanh with a zero-normalizing approximation.
+            let zero = glu_scalar(graph, 0.0);
+            let is_zero = emit_node(
+                graph,
+                "Equal",
+                13,
+                vec![Some(x), Some(zero)],
+                DataType::Bool,
+                [],
+            );
+            let tanh = emit_float_node(graph, "Tanh", 13, vec![Some(x)]);
+            ("Where", 9, vec![Some(is_zero), Some(x), Some(tanh)])
+        }
         Operation::Unary if node.op_type == SQR => ("Mul", 13, vec![Some(x), Some(x)]),
         Operation::Unary => (node.op_type.as_str(), 13, vec![Some(x)]),
     };

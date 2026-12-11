@@ -7231,3 +7231,304 @@ fn ggml_quantizing_copy_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_unary_family_cpu() -> anyhow::Result<()> {
+    check_unary_family(Arc::new(CpuExecutionProvider::new()?), false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_unary_family_metal() -> anyhow::Result<()> {
+    check_unary_family(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, true)
+}
+
+fn check_unary_family(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    direct_only: bool,
+) -> anyhow::Result<()> {
+    use ai_ggml::unary::Kind;
+    use half::{bf16, f16};
+    // FLOAT, FLOAT16 and BFLOAT16 reference from ggml_projection --unary-family.
+    let expected = [
+        [
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0xbf800000, 0xbf800000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0xbf000000, 0xc0200000, 0xc1b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0xbf7fd40c, 0xbeec9a9f, 0x80000000, 0x3eec9a9f, 0x3f7c92c1, 0x3f800000,
+            ],
+            [
+                0xbf7b4fab, 0xbec974d0, 0x80000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x3c9357d1, 0x3ec14d03, 0x3f000000, 0x3f1f597f, 0x3f6c948f, 0x3f800000,
+            ],
+            [
+                0xb8934000, 0xbe1e0000, 0x80000000, 0x3eb10000, 0x401f0000, 0x41b00000,
+            ],
+            [
+                0xbb90a964, 0xbe1933c7, 0x80000000, 0x3eb3661e, 0x401dc2ca, 0x41b00000,
+            ],
+            [
+                0xbd9357d2, 0xbe414d03, 0x80000000, 0x3e9f597f, 0x4013dcd9, 0x41b00000,
+            ],
+            [
+                0x80000000, 0xbe555555, 0x80000000, 0x3e955555, 0x4012aaab, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x3ed55555, 0x3f000000, 0x3f155555, 0x3f6aaaab, 0x3f800000,
+            ],
+            [
+                0x3c960aae, 0x3f1b4598, 0x3f800000, 0x3fd3094c, 0x4142eb7f, 0x4f55ad6e,
+            ],
+            [
+                0xbf7b4fab, 0xbec974d0, 0x00000000, 0x3f261298, 0x4132eb7f, 0x4f55ad6e,
+            ],
+            [
+                0x3c94af29, 0x3ef2ba38, 0x3f317218, 0x3f795d1c, 0x40250c88, 0x41b00000,
+            ],
+            [
+                0xb904e000, 0xbe1df8a2, 0x80000000, 0x3eb103af, 0x401f01a7, 0x41b00000,
+            ],
+            [
+                0x3f70a88a, 0xbe15bd90, 0xbc1ecc26, 0x3ee9b862, 0x40cd3018, 0x43cd609a,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+        ],
+        [
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0xbf800000, 0xbf800000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0xbf000000, 0xc0200000, 0xc1b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0xbf7fe000, 0xbeeca000, 0x80000000, 0x3eeca000, 0x3f7ca000, 0x3f800000,
+            ],
+            [
+                0xbf7b4000, 0xbec98000, 0x80000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x3c936000, 0x3ec14000, 0x3f000000, 0x3f1f6000, 0x3f6ca000, 0x3f800000,
+            ],
+            [
+                0xb8934000, 0xbe1e0000, 0x80000000, 0x3eb10000, 0x401f0000, 0x41b00000,
+            ],
+            [
+                0xbb90a000, 0xbe194000, 0x80000000, 0x3eb36000, 0x401dc000, 0x41b00000,
+            ],
+            [
+                0xbd936000, 0xbe414000, 0x80000000, 0x3e9f6000, 0x4013e000, 0x41b00000,
+            ],
+            [
+                0x80000000, 0xbe556000, 0x80000000, 0x3e956000, 0x4012a000, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x3ed56000, 0x3f000000, 0x3f156000, 0x3f6aa000, 0x3f800000,
+            ],
+            [
+                0x3c960000, 0x3f1b4000, 0x3f800000, 0x3fd30000, 0x4142e000, 0x7f800000,
+            ],
+            [
+                0xbf7b4000, 0xbec98000, 0x00000000, 0x3f262000, 0x4132e000, 0x7f800000,
+            ],
+            [
+                0x3c94a000, 0x3ef2c000, 0x3f318000, 0x3f796000, 0x40250000, 0x41b00000,
+            ],
+            [
+                0xb904e000, 0xbe1e0000, 0x80000000, 0x3eb10000, 0x401f0000, 0x41b00000,
+            ],
+            [
+                0x3f70a000, 0xbe15c000, 0xbc1ec000, 0x3ee9c000, 0x40cd4000, 0x43cd6000,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+        ],
+        [
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0xbf800000, 0xbf800000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0x40800000, 0x3f000000, 0x00000000, 0xbf000000, 0xc0200000, 0xc1b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x3f800000,
+            ],
+            [
+                0xbf800000, 0xbeed0000, 0x80000000, 0x3eed0000, 0x3f7d0000, 0x3f800000,
+            ],
+            [
+                0xbf7b0000, 0xbec90000, 0x80000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x00000000, 0x00000000, 0x3f000000, 0x40200000, 0x41b00000,
+            ],
+            [
+                0x3c930000, 0x3ec10000, 0x3f000000, 0x3f1f0000, 0x3f6d0000, 0x3f800000,
+            ],
+            [
+                0xb8930000, 0xbe1e0000, 0x80000000, 0x3eb10000, 0x401f0000, 0x41b00000,
+            ],
+            [
+                0xbb910000, 0xbe190000, 0x80000000, 0x3eb30000, 0x401e0000, 0x41b00000,
+            ],
+            [
+                0xbd930000, 0xbe410000, 0x80000000, 0x3e9f0000, 0x40140000, 0x41b00000,
+            ],
+            [
+                0x80000000, 0xbe550000, 0x80000000, 0x3e950000, 0x40130000, 0x41b00000,
+            ],
+            [
+                0x00000000, 0x3ed50000, 0x3f000000, 0x3f150000, 0x3f6b0000, 0x3f800000,
+            ],
+            [
+                0x3c960000, 0x3f1b0000, 0x3f800000, 0x3fd30000, 0x41430000, 0x4f560000,
+            ],
+            [
+                0xbf7b0000, 0xbec90000, 0x00000000, 0x3f260000, 0x41330000, 0x4f560000,
+            ],
+            [
+                0x3c950000, 0x3ef30000, 0x3f310000, 0x3f790000, 0x40250000, 0x41b00000,
+            ],
+            [
+                0xb9050000, 0xbe1e0000, 0x80000000, 0x3eb10000, 0x401f0000, 0x41b00000,
+            ],
+            [
+                0x3f710000, 0xbe160000, 0xbc1f0000, 0x3eea0000, 0x40cd0000, 0x43cd0000,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0xbf800000, 0x80000000, 0x3f800000, 0x40400000, 0x41b00000,
+            ],
+            [
+                0xc0800000, 0x80000000, 0x80000000, 0x00000000, 0x40000000, 0x41b00000,
+            ],
+        ],
+    ];
+    let input = [-4., -0.5, -0., 0.5, 2.5, 22.];
+    for (dtype, expected) in [DataType::Float32, DataType::Float16, DataType::BFloat16]
+        .into_iter()
+        .zip(expected)
+    {
+        let kinds: Vec<_> = Kind::ALL
+            .iter()
+            .copied()
+            .zip(expected)
+            .filter(|(kind, _)| !direct_only || kind.direct())
+            .collect();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", dtype, static_shape([6]));
+        graph.add_input(x);
+        for &(kind, _) in &kinds {
+            let y = graph.create_named_value(kind.name(), dtype, static_shape([6]));
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), kind.name(), vec![Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            if kind == Kind::Xielu {
+                node.attributes.extend(
+                    [
+                        ("alpha_n", -0.5),
+                        ("alpha_p", 0.25),
+                        ("beta", 0.5),
+                        ("epsilon", -0.01),
+                    ]
+                    .map(|(key, value)| (key.into(), Attribute::Float(value))),
+                );
+            }
+            graph.insert_node(node);
+        }
+        let bytes: Vec<_> = input
+            .into_iter()
+            .flat_map(|x: f32| match dtype {
+                DataType::Float32 => x.to_le_bytes().to_vec(),
+                DataType::Float16 => f16::from_f32(x).to_le_bytes().to_vec(),
+                _ => bf16::from_f32(x).to_le_bytes().to_vec(),
+            })
+            .collect();
+        let input = Tensor::from_raw(dtype, vec![6], &bytes)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let outputs = session.run(&[("x", &input)])?;
+        for (out, &(kind, bits)) in outputs.iter().zip(&kinds) {
+            assert_eq!(out.dtype, dtype);
+            for (lane, (raw, want)) in out
+                .as_bytes()
+                .chunks_exact(dtype.byte_size())
+                .zip(bits)
+                .enumerate()
+            {
+                let expected = f32::from_bits(want);
+                let actual = match dtype {
+                    DataType::Float32 => f32::from_le_bytes(raw.try_into()?),
+                    DataType::Float16 => f16::from_le_bytes(raw.try_into()?).to_f32(),
+                    _ => bf16::from_le_bytes(raw.try_into()?).to_f32(),
+                };
+                let matches = if expected == 0. || !expected.is_finite() {
+                    actual.to_bits() == expected.to_bits()
+                } else {
+                    (actual - expected).abs() <= 2e-6 * expected.abs().max(1.0)
+                };
+                assert!(
+                    matches,
+                    "{} {dtype:?} lane {lane}: got {actual:?}, expected {expected:?}",
+                    kind.name()
+                );
+            }
+        }
+    }
+    Ok(())
+}

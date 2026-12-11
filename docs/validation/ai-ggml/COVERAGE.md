@@ -46,7 +46,7 @@ not infer model support from a standalone operator fixture.
 | Registered | `GGML_OP_IM2COL_3D`, `GGML_OP_CONV_3D` | `Im2Col3d` and direct `Conv3d` with explicit batch and channel axes. See the volumetric fixtures. |
 | Registered | `GGML_OP_WIN_PART`, `GGML_OP_WIN_UNPART` | `WinPart` and `WinUnpart` cover row-major windows, bottom and right padding, and cropping. |
 | Registered | `GGML_OP_GET_REL_POS`, `GGML_OP_ADD_REL_POS` | `GetRelPos` and `AddRelPos` cover equal-length lookup and two-axis score bias. The lookup fixture verifies odd FP16 extents and preservation of NaN payloads. |
-| Mixed unary coverage | `GGML_OP_UNARY` | Some subtypes have standard ONNX candidates. See subtype inventory below. |
+| Registered | `GGML_OP_UNARY` | All 22 subtypes have standalone wire names. See subtype inventory below. |
 | Backward and training inventory | `GGML_OP_REPEAT_BACK`, `GGML_OP_SILU_BACK`, `GGML_OP_RMS_NORM_BACK`, `GGML_OP_GET_ROWS_BACK`, `GGML_OP_SOFT_MAX_BACK`, `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD`, `GGML_OP_SIGMOID_BACK` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
@@ -55,8 +55,8 @@ not infer model support from a standalone operator fixture.
 | Status | Upstream entries | Mapping or remaining work |
 | --- | --- | --- |
 | GLU wire names | `GGML_GLU_OP_REGLU`, `GGML_GLU_OP_GEGLU`, `GGML_GLU_OP_SWIGLU`, `GGML_GLU_OP_SWIGLU_OAI`, `GGML_GLU_OP_GEGLU_ERF`, `GGML_GLU_OP_GEGLU_QUICK`, `GGML_GLU_OP_SWIGLU_CLAMP` | `ReGLU`, `GeGLU`, `SwiGLU`, `SwiGLUOai`, `GeGLUErf`, `GeGLUQuick`, `SwiGLUClamp`. Verify each signature and provider independently of fused expert MLPs. |
-| Standard ONNX candidate | `GGML_UNARY_OP_ABS`, `GGML_UNARY_OP_SGN`, `GGML_UNARY_OP_NEG`, `GGML_UNARY_OP_TANH`, `GGML_UNARY_OP_ELU`, `GGML_UNARY_OP_RELU`, `GGML_UNARY_OP_SIGMOID`, `GGML_UNARY_OP_SILU`, `GGML_UNARY_OP_HARDSWISH`, `GGML_UNARY_OP_HARDSIGMOID`, `GGML_UNARY_OP_EXP`, `GGML_UNARY_OP_SOFTPLUS`, `GGML_UNARY_OP_FLOOR`, `GGML_UNARY_OP_CEIL`, `GGML_UNARY_OP_ROUND`, `GGML_UNARY_OP_TRUNC` | Direct operators or pointwise compositions. Verify constants, rounding, and special values. |
-| Explicit parity work | `GGML_UNARY_OP_STEP`, `GGML_UNARY_OP_GELU`, `GGML_UNARY_OP_GELU_QUICK`, `GGML_UNARY_OP_EXPM1`, `GGML_UNARY_OP_GELU_ERF`, `GGML_UNARY_OP_XIELU` | Verify standalone formulas or approximations. GLU variants exercise their own gated forms. |
+| Registered | `GGML_UNARY_OP_ABS`, `GGML_UNARY_OP_SGN`, `GGML_UNARY_OP_NEG`, `GGML_UNARY_OP_TANH`, `GGML_UNARY_OP_ELU`, `GGML_UNARY_OP_RELU`, `GGML_UNARY_OP_SIGMOID`, `GGML_UNARY_OP_SILU`, `GGML_UNARY_OP_HARDSWISH`, `GGML_UNARY_OP_HARDSIGMOID`, `GGML_UNARY_OP_EXP`, `GGML_UNARY_OP_SOFTPLUS`, `GGML_UNARY_OP_FLOOR`, `GGML_UNARY_OP_CEIL`, `GGML_UNARY_OP_ROUND`, `GGML_UNARY_OP_TRUNC` | Standalone wire operations with ggml rounding and constants. Six direct operations also have strict Metal coverage. |
+| Registered | `GGML_UNARY_OP_STEP`, `GGML_UNARY_OP_GELU`, `GGML_UNARY_OP_GELU_QUICK`, `GGML_UNARY_OP_EXPM1`, `GGML_UNARY_OP_GELU_ERF`, `GGML_UNARY_OP_XIELU` | Standalone CPU formulas. The fixture also checks XiELU parameter preprocessing. |
 
 ## Packed formats and consumers
 

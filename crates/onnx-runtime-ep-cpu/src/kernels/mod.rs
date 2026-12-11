@@ -728,6 +728,7 @@ mod ggml_normalization;
 mod ggml_packed_add;
 mod ggml_reduction;
 mod ggml_selection;
+mod ggml_unary;
 mod ggml_upscale;
 pub mod governed_weight_cache;
 mod grouped_matmul;
@@ -1995,6 +1996,15 @@ pub(crate) fn build_cpu_registry_with_resources(
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(ggml_normalization::Factory),
         );
+    }
+    for &kind in onnx_runtime_ir::ai_ggml::unary::Kind::ALL {
+        if !kind.direct() {
+            rec.register(
+                OpKey::new(kind.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+                onnx_runtime_ep_api::WorkspacePlanning::None,
+                Box::new(ggml_unary::Factory),
+            );
+        }
     }
     rec.register(
         OpKey::new("DynamicQuantizeLinear", "", 11),

@@ -1669,7 +1669,53 @@ static void quantizing_copy_reference(void) {
     ggml_free(ctx);
 }
 
+static void unary_family_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize unary graph");
+    const float samples[] = {-4, -.5f, -0.f, .5f, 2.5f, 22};
+    const enum ggml_unary_op ops[] = {
+        GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_NEG, GGML_UNARY_OP_STEP,
+        GGML_UNARY_OP_TANH, GGML_UNARY_OP_ELU, GGML_UNARY_OP_RELU, GGML_UNARY_OP_SIGMOID,
+        GGML_UNARY_OP_GELU, GGML_UNARY_OP_GELU_QUICK, GGML_UNARY_OP_SILU,
+        GGML_UNARY_OP_HARDSWISH, GGML_UNARY_OP_HARDSIGMOID, GGML_UNARY_OP_EXP,
+        GGML_UNARY_OP_EXPM1, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_GELU_ERF,
+        GGML_UNARY_OP_XIELU, GGML_UNARY_OP_FLOOR, GGML_UNARY_OP_CEIL, GGML_UNARY_OP_ROUND, GGML_UNARY_OP_TRUNC,
+    };
+    const enum ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16};
+    for (int t = 0; t < 3; ++t) {
+        const struct ggml_type_traits *traits = ggml_get_type_traits(types[t]);
+        struct ggml_tensor *input = ggml_new_tensor_1d(ctx, types[t], 6);
+        if (t == 0) memcpy(input->data, samples, sizeof(samples));
+        else traits->from_float_ref(samples, input->data, 6);
+        struct ggml_tensor *outputs[sizeof(ops) / sizeof(ops[0])];
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+            outputs[i] = ops[i] == GGML_UNARY_OP_XIELU
+                ? ggml_xielu(ctx, input, -.5f, .25f, .5f, -.01f)
+                : ggml_unary(ctx, input, ops[i]);
+            ggml_build_forward_expand(graph, outputs[i]);
+        }
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU unary graph failed");
+        for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+            float values[6];
+            uint32_t bits[6];
+            if (t == 0) memcpy(values, outputs[i]->data, sizeof(values));
+            else traits->to_float(outputs[i]->data, values, 6);
+            memcpy(bits, values, sizeof(bits));
+            printf("[");
+            for (int lane = 0; lane < 6; ++lane) printf("%s0x%08x", lane == 0 ? "" : ", ", bits[lane]);
+            puts("],");
+        }
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--unary-family") == 0) {
+        unary_family_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--quantizing-copy") == 0) {
         quantizing_copy_reference();
         return 0;
