@@ -145,14 +145,18 @@ in B. Packed AddCast takes rank-one UINT8 A with `format` and logical
 
 Packed `Add` uses the same attributes and shape rules as packed
 `AddCast`. Native CPU supports Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-TQ1_0, TQ2_0, MXFP4, NVFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS. It decodes A,
+TQ1_0, TQ2_0, MXFP4, NVFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, and F8_E4M3. It decodes A,
 adds in FLOAT, and encodes the output into a UINT8 vector with A's
 format and length. The portable Q8_0 encoder uses the ggml scalar
-reference's halfway-away-from-zero rounding. Packed Add rejects a
+reference's halfway-away-from-zero rounding. F8_E4M3 uses nearest-even
+rounding, saturates signed infinities to finite extrema, and canonicalizes
+NaNs. The block-scaled encoders reject a
 nonfinite sum, normalization scale, or reciprocal scale before writing
 output. MXFP4 also rejects a nonzero peak whose scale exponent is outside
 the encoded range. For an IQ4_NL block below the ggml zero threshold,
-Native CPU emits a zero scale and zero payload.
+Native CPU emits a zero scale and zero payload. The pinned ggml CPU
+traits have no packed Add encoder for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+IQ2_S, IQ3_XXS or IQ3_S. Use FLOAT-output AddCast for those encodings.
 
 ## Rope and RopeBack (version 1)
 

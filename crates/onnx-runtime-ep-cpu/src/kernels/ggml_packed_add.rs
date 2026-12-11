@@ -4,7 +4,7 @@ mod q3_k;
 mod q6_k;
 
 use super::{
-    block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale},
+    block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale, encode_e4m3fn},
     dequantize_packed::decoder,
 };
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
@@ -65,6 +65,12 @@ impl Kernel for PackedAdd {
             .map_err(|_| invalid("cannot allocate packed output staging; reduce tensor size"))?;
         encoded.resize(meta.packed_bytes(), 0);
         let format = meta.format();
+        if format == Format::F8E4M3 {
+            for ((&code, &b), out) in packed.iter().zip(rhs.iter()).zip(&mut encoded) {
+                *out = encode_e4m3fn(decode_e4m3fn(code) + b);
+            }
+            return write_dense(out, &encoded);
+        }
         let (width, bytes) = format.block();
         let decode = decoder(format);
         let mut scratch = [0.0; 256];

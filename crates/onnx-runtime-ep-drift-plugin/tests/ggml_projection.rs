@@ -6041,3 +6041,31 @@ fn ggml_iq4_packed_add_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_fp8_packed_add_cpu() -> anyhow::Result<()> {
+    let a = [0x38, 0x38, 0, 0, 0x80, 0, 0, 0x7f, 0, 0, 0, 0];
+    let b = [
+        1. / 16.,
+        3. / 16.,
+        0.5 / 512.,
+        7.5 / 512.,
+        -0.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.,
+        f32::NAN,
+        432.,
+        464.,
+        -1. / 1024.,
+    ];
+    let expected = [
+        0x38, 0x3a, 0, 8, 0x80, 0x7e, 0xfe, 0x7f, 0x7f, 0x7e, 0x7e, 0x80,
+    ];
+    let mut session = packed_add_session("gguf:f8_e4m3", a.len(), &[a.len()])?;
+    let a = Tensor::from_raw(DataType::Uint8, vec![a.len()], &a)?;
+    let b = Tensor::from_f32(&[b.len()], &b)?;
+    let out = session.run(&[("a", &a), ("b", &b)])?;
+    assert_eq!(out[0].as_bytes(), expected);
+    Ok(())
+}

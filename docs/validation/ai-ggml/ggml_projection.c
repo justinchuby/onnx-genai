@@ -1230,7 +1230,33 @@ static void iq4_packed_add_reference(void) {
     ggml_free(ctx);
 }
 
+static void fp8_packed_add_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize FP8 packed Add graph");
+    const uint8_t input[] = { 0x38, 0x38, 0, 0, 0x80, 0, 0, 0x7f, 0, 0, 0, 0 };
+    const float rhs[] = { 1.f / 16.f, 3.f / 16.f, .5f / 512.f, 7.5f / 512.f,
+                          -0.f, INFINITY, -INFINITY, 0.f, NAN, 432.f, 464.f, -1.f / 1024.f };
+    const uint8_t expected[] = { 0x38, 0x3a, 0, 8, 0x80, 0x7e, 0xfe, 0x7f, 0x7f, 0x7e, 0x7e, 0x80 };
+    struct ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F8_E4M3, 12);
+    struct ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 12);
+    memcpy(a->data, input, sizeof(input));
+    memcpy(b->data, rhs, sizeof(rhs));
+    struct ggml_tensor *sum = ggml_add(ctx, a, b);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, sum);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU FP8 packed Add failed");
+    require(memcmp(sum->data, expected, sizeof(expected)) == 0,
+            "ggml FP8 packed Add bytes differed");
+    puts("ggml FP8 packed Add matched all 12 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--fp8-packed-add") == 0) {
+        fp8_packed_add_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--iq4-packed-add") == 0) {
         iq4_packed_add_reference();
         return 0;

@@ -160,7 +160,10 @@ fn encode_e2m1(value: f32) -> u8 {
     best_code
 }
 
-fn encode_e4m3fn(value: f32) -> u8 {
+pub(super) fn encode_e4m3fn(value: f32) -> u8 {
+    if value.is_nan() {
+        return 0x7f;
+    }
     let sign = if value.is_sign_negative() { 0x80 } else { 0 };
     let magnitude = value.abs();
     if magnitude == 0.0 {
@@ -180,14 +183,12 @@ fn encode_e4m3fn(value: f32) -> u8 {
         }
         return sign | mantissa;
     }
-    let mut exponent = magnitude.log2().floor() as i32;
-    let step = 2.0f32.powi(exponent - 3);
-    let mut significand = (magnitude / step).round_ties_even() as u32;
-    if significand == 16 {
-        exponent += 1;
-        significand >>= 1;
-    }
-    let encoded = (((exponent + 7) as u32) << 3) | (significand - 8);
+    // Round the explicit FP32 fraction to three bits. A carry advances
+    // the encoded exponent, including at the largest finite FP8 values.
+    let bits = magnitude.to_bits();
+    let exponent = ((bits >> 23) & 0xff) - 120;
+    let fraction = (bits & 0x7f_ffff) as f32 / 1_048_576.0;
+    let encoded = (exponent << 3) + fraction.round_ties_even() as u32;
     sign | encoded.min(0x7e) as u8
 }
 

@@ -594,3 +594,7 @@ fingerprints of 20 IQ4_NL and 272 IQ4_XS bytes. The IQ4_NL comparison
 covers the full nonzero block and the zero block's scale. The reference
 leaves the zero block's lane payload unspecified. The native test also
 checks that the runtime emits a zero payload for that block.
+
+Run `"$FIXTURE/ggml_projection" --fp8-packed-add` to check 12 F8_E4M3
+output bytes, including ties to even, subnormal carry, signed zero,
+infinity saturation, and canonical NaNs.
