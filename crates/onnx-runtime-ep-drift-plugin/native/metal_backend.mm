@@ -649,6 +649,10 @@ public:
     return environment_.GetInfo();
   }
 
+  uint32_t MaxWorkgroupBytes() const override {
+    return static_cast<uint32_t>(device_->device.maxThreadgroupMemoryLength);
+  }
+
   void Compile(const ml_drift::CreateGpuModelInfo &options,
                ml_drift::GpuModel &model) override {
     @autoreleasepool {

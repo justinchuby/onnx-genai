@@ -1242,6 +1242,9 @@ fn compile_graph(
     let mut projection_views = HashMap::new();
     let mut recurrent_value_views = HashMap::new();
     let mut shared_mask_bounds = HashMap::new();
+    let bounded_decode_keys = crate::attention::bounded_decode_keys(device_info.max_workgroup_bytes);
+    let parallel_mask_bounds = subgroup && bounded_decode_keys > 1024
+        && builder.supports_x_workgroup(32)?;
     let mut conv_prefixes = HashMap::new();
     let mut topk_index_limits = HashMap::new();
     let mut permuted_gates = HashMap::new();
@@ -1787,9 +1790,12 @@ MAIN_FUNCTION($0) {{
             // Small masks are cheaper to scan without a separate shared pass.
             let limit = if bool_mask
                 && let Some(mask) = node.inputs.get(3).copied().flatten()
-                && graph.uses(mask).len() > 1
                 && let [1, 1, 1, keys] = *shapes[3].as_slice()
                 && (1024..=65536).contains(&keys)
+                && (graph.uses(mask).len() > 1
+                    || (parallel_mask_bounds
+                        && keys.is_multiple_of(4)
+                        && (1025..=bounded_decode_keys).contains(&keys)))
                 && matches!(shapes[0].as_slice(), [1, _, 1, _])
                 && matches!(shapes[1].as_slice(), [1, _, width, _] if *width == keys)
                 && node.inputs.get(4).is_none_or(Option::is_none)
@@ -1798,7 +1804,11 @@ MAIN_FUNCTION($0) {{
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let mask = inputs[3].as_ref().expect("shared boolean mask input");
-                        entry.insert(crate::attention::shared_mask_bound(&mut builder, mask)?)
+                        entry.insert(crate::attention::mask_bound(
+                            &mut builder,
+                            mask,
+                            parallel_mask_bounds && (1025..=bounded_decode_keys).contains(&keys),
+                        )?)
                     }
                 };
                 Some(limit.clone())
@@ -1820,6 +1830,7 @@ MAIN_FUNCTION($0) {{
                         }
                     }),
                     limit,
+                    bounded_decode_keys as i32,
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;

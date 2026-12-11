@@ -2816,7 +2816,8 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
     check_shared_attention_mask_bound(1024)?;
-    check_shared_attention_mask_bound(1025)
+    check_shared_attention_mask_bound(1025)?;
+    check_shared_attention_mask_bound(4096)
 }
 
 fn check_shared_attention_mask_bound(keys: i32) -> anyhow::Result<()> {

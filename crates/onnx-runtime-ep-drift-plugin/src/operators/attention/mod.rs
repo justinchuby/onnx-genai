@@ -151,6 +151,7 @@ impl AttentionSpec {
         bool_mask: bool,
         [flat_key, flat_value]: [Option<FlatCache>; 2],
         mask_limit: Option<crate::drift::builder::Value>,
+        bounded_decode_keys: i32,
         metal_subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         let fail = || {
@@ -227,7 +228,7 @@ impl AttentionSpec {
         let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
         // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
         // scratch row without scanning its invisible tail.
-        let max_keys = if mask_limit.is_some() { 1024 } else { 256 };
+        let max_keys = if mask_limit.is_some() { bounded_decode_keys } else { 256 };
         let fuse_scores = metal_subgroup
             && batch == 1
             && queries == 1
@@ -604,13 +605,33 @@ impl Kernel for AttentionKernel {
 }
 
 
-/// Return the last possibly visible score block for a shared boolean mask row.
-pub(crate) fn shared_mask_bound(
+/// One F32 score per key plus a shared i32 for the final value pass.
+/// Older backends did not report the limit and keep the existing bound.
+pub(crate) fn bounded_decode_keys(workgroup_bytes: u32) -> usize {
+    const KEY_BYTES: u32 = size_of::<f32>() as u32;
+    const USED_BLOCK_BYTES: u32 = size_of::<i32>() as u32;
+    if workgroup_bytes == 0 {
+        return 1024;
+    }
+    (workgroup_bytes.saturating_sub(USED_BLOCK_BYTES) / KEY_BYTES).min(4096) as usize
+}
+
+#[test]
+fn bounded_decode_respects_reported_workgroup_storage() {
+    assert_eq!(bounded_decode_keys(0), 1024);
+    assert_eq!(bounded_decode_keys(8 * 1024), 2047);
+    assert_eq!(bounded_decode_keys(16 * 1024 + 4), 4096);
+    assert_eq!(bounded_decode_keys(32 * 1024), 4096);
+}
+
+/// Return the upper bound of visible score blocks for one boolean mask row.
+pub(crate) fn mask_bound(
     builder: &mut crate::drift::builder::Builder,
     mask: &crate::drift::builder::Value,
+    parallel: bool,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let shader = r#"
+    let serial = r#"
 MAIN_FUNCTION($0) {
   int end = args.mask.Slices();
   while (end > 0) {
@@ -621,14 +642,35 @@ MAIN_FUNCTION($0) {
   args.limit.Write(ucl::Init<int4>(end), 0, 0, 0);
 }
 "#;
+    let parallel_shader = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetLocalId<0>();
+  int last = 0;
+  for (int slice = args.mask.Slices() - 1 - lane; slice >= 0; slice -= 32) {
+    int4 block = args.mask.Read(0, 0, slice);
+    if (block.x != 0 || block.y != 0 || block.z != 0 || block.w != 0) {
+      last = slice + 1;
+      break;
+    }
+  }
+  int end = simd_max(last);
+  if (lane == 0) args.limit.Write(ucl::Init<int4>(end), 0, 0, 0);
+}
+"#;
+    let (shader, group) = if parallel {
+        (parallel_shader, [32, 1, 1])
+    } else {
+        (serial, [1; 3])
+    };
     let mut values = unsafe {
-        // SAFETY: one invocation scans only the mask's declared slices.
+        // SAFETY: the group scans only the declared slices. Lane zero writes
+        // the only output. The caller checks Metal subgroup support.
         builder.shader(
             shader,
             &[(c"mask", mask)],
             &[(c"limit", Tensor::new([1; 4], Scalar::I32)?)],
-            Some([1; 3]),
-            Some([1; 3]),
+            Some(group),
+            Some(group),
         )
     }?;
     Ok(values.remove(0))
