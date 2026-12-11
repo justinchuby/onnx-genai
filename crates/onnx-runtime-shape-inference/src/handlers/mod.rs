@@ -83,6 +83,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
     ] {
         registry.register(onnx_runtime_ir::RUNTIME_DOMAIN, op, 1, infer_ggml_selection);
     }
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::geometry::UPSCALE,
+        1,
+        infer_ggml_upscale,
+    );
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -160,6 +166,27 @@ fn infer_ggml_selection(
         0,
         DataType::Int32,
         output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_upscale(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let spec =
+        onnx_runtime_ir::ai_ggml::geometry::Upscale::from_node(ctx.node).map_err(|detail| {
+            crate::error::ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail,
+            }
+        })?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Float32,
+        spec.dims
             .into_iter()
             .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
             .collect(),

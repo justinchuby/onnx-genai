@@ -1464,7 +1464,51 @@ static void geometry_reference(void) {
     ggml_free(ctx);
 }
 
+static void pad_upscale_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize Pad and Upscale graph");
+    struct ggml_tensor *input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 2);
+    const float values[] = {1, 2, 3, 4, 5, 6};
+    memcpy(input->data, values, sizeof(values));
+    struct ggml_tensor *outputs[] = {
+        ggml_pad_ext(ctx, input, -1, 2, 1, 0, 0, 0, 0, 0),
+        ggml_pad_ext_circular(ctx, input, 3, 0, 1, 0, 0, 0, 0, 0),
+        ggml_interpolate(ctx, input, 5, 3, 1, 1, GGML_SCALE_MODE_NEAREST),
+        ggml_interpolate(ctx, input, 6, 3, 1, 1, GGML_SCALE_MODE_NEAREST | GGML_SCALE_FLAG_ALIGN_CORNERS),
+        ggml_interpolate(ctx, input, 5, 3, 1, 1, GGML_SCALE_MODE_BILINEAR),
+        ggml_interpolate(ctx, input, 5, 3, 1, 1, GGML_SCALE_MODE_BICUBIC | GGML_SCALE_FLAG_ALIGN_CORNERS),
+        ggml_interpolate(ctx, input, 2, 1, 1, 1, GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS),
+    };
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int op = 0; op < 7; ++op) ggml_build_forward_expand(graph, outputs[op]);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU Pad and Upscale failed");
+    const float expected[][18] = {
+        {0, 0, 0, 0, 2, 3, 0, 0, 5, 6, 0, 0},
+        {4, 5, 6, 4, 5, 6, 1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6},
+        {1, 1, 2, 2, 3, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6},
+        {1, 1, 1, 2, 2, 3, 1, 1, 1, 2, 2, 3, 4, 4, 4, 5, 5, 6},
+        {1, 1.4f, 2, 2.6f, 3, 2.5f, 2.9f, 3.5f, 4.1f, 4.5f, 4, 4.4f, 5, 5.6f, 6},
+        {1, 1.40625f, 2, 2.59375f, 3, 2.5f, 2.90625f, 3.5f, 4.09375f, 4.5f, 4, 4.40625f, 5, 5.59375f, 6},
+        {2.875f, 4.125f},
+    };
+    const int counts[] = {12, 18, 15, 18, 15, 15, 2};
+    for (int op = 0; op < 7; ++op) {
+        require(ggml_nelements(outputs[op]) == counts[op], "ggml Pad or Upscale output shape differed");
+        const float *row = outputs[op]->data;
+        for (int i = 0; i < counts[op]; ++i) {
+            require(fabsf(row[i] - expected[op][i]) <= 2e-6f, "ggml Pad or Upscale result differed");
+        }
+    }
+    puts("ggml Pad and Upscale matched all 95 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--pad-upscale") == 0) {
+        pad_upscale_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--geometry") == 0) {
         geometry_reference();
         return 0;

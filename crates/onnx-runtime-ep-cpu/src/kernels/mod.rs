@@ -727,6 +727,7 @@ mod expert_shapes;
 mod ggml_packed_add;
 mod ggml_reduction;
 mod ggml_selection;
+mod ggml_upscale;
 pub mod governed_weight_cache;
 mod grouped_matmul;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1969,6 +1970,15 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(ggml_selection::Factory),
         );
     }
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::geometry::UPSCALE,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_upscale::Factory),
+    );
     rec.register(
         OpKey::new("DynamicQuantizeLinear", "", 11),
         onnx_runtime_ep_api::WorkspacePlanning::None,

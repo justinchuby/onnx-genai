@@ -621,3 +621,7 @@ empty TopK output.
 Run `"$FIXTURE/ggml_projection" --geometry` for 38 reference outputs
 from Diag, Fill and Arange. The diagonal fixture includes batched FP16
 matrices, NaN payloads, signed zero and a subnormal diagonal entry.
+
+Run `"$FIXTURE/ggml_projection" --pad-upscale` for 95 reference results
+from signed zero-fill padding, circular padding, nearest interpolation with
+and without corner alignment, bilinear, bicubic, and antialiased downsampling.

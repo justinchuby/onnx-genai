@@ -11,6 +11,7 @@ mod col2im;
 mod conv2d;
 mod conv_transpose;
 mod delta_scan;
+pub mod geometry;
 mod grouped_attention;
 mod hyper_connections;
 mod im2col;
@@ -149,6 +150,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return reduction::lower(graph, node, op);
     }
     match node.op_type.as_str() {
+        geometry::UPSCALE | geometry::PAD => return geometry::lower(graph, node),
         selection::TOP_K | selection::ARG_SORT => return selection::lower(graph, node),
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
             return quantized::lower(graph, node);

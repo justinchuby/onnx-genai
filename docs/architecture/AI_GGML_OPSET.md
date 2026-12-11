@@ -233,6 +233,25 @@ the length and the expression `start + step * i`. The vector is
 materialized at graph lowering. Upstream kernels using a fused multiply
 and add may differ in the last bits.
 
+## Padding and interpolation (version 1)
+
+`Pad(X)` accepts FLOAT with one through four static dimensions.
+`pads` lists the signed beginning pads followed by the signed ending
+pads in ONNX axis order. The default uses positive zero outside the
+input. Set integer `circular=1` for modular wrapping on each axis.
+Negative pads crop and the output extents must stay positive.
+
+`Upscale(X)` accepts FLOAT with one through four static dimensions.
+`sizes` gives the output extents in ONNX order and `mode` selects
+`nearest`, `bilinear` or `bicubic`. The last two axes are spatial.
+Leading axes use nearest samples even for weighted interpolation.
+Integer `align_corners=1` enables corner alignment on the spatial axes.
+Integer `antialias=1` selects ggml's normalized triangle filter in
+bilinear mode. Ordinary weighted modes use half-pixel coordinates
+unless corner alignment is enabled. Bicubic uses coefficient −0.75.
+Nearest and both Pad modes run on Native CPU and Metal. Weighted
+Upscale runs on Native CPU.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

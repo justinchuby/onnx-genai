@@ -39,7 +39,7 @@ not infer model support from a standalone operator fixture.
 | Standard ONNX candidate | `GGML_OP_DUP`, `GGML_OP_CONCAT`, `GGML_OP_CPY`, `GGML_OP_CONT`, `GGML_OP_RESHAPE`, `GGML_OP_VIEW`, `GGML_OP_PERMUTE`, `GGML_OP_TRANSPOSE` | Tensor movement. Verify repetition and layouts. Copies, contiguous materialization, and arbitrary views also require storage and alias decisions. |
 | Standard ONNX candidate | `GGML_OP_NORM`, `GGML_OP_RMS_NORM`, `GGML_OP_GROUP_NORM`, `GGML_OP_L2_NORM` | Normalization and position operators. Verify axes and precision. |
 | Registered | `GGML_OP_DIAG`, `GGML_OP_ARANGE`, `GGML_OP_FILL` | Static diagonal construction, range constants and functional fill. The fixture checks raw FP16 diagonal bits, signed zero and fractional steps. |
-| Standard ONNX candidate | `GGML_OP_UPSCALE`, `GGML_OP_PAD` | Verify resize coordinates and padding modes. |
+| Registered | `GGML_OP_UPSCALE`, `GGML_OP_PAD` | Static signed zero-fill and circular padding, nearest interpolation on Native CPU and Metal, and weighted interpolation on Native CPU. |
 | Registered | `GGML_OP_ADD_ID` | `AddId` checks expert IDs and preserves skipped routes bit-for-bit. See the independent indexed expert bias fixture. |
 | Registered | `GGML_OP_ACC`, `GGML_OP_SET` | `Acc` and `Set` preserve functional results for disjoint in-bounds element ranges. Physical aliasing requires separate execution evidence. |
 | Registered | `GGML_OP_IM2COL_3D`, `GGML_OP_CONV_3D` | `Im2Col3d` and direct `Conv3d` with explicit batch and channel axes. See the volumetric fixtures. |

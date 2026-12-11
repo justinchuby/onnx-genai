@@ -6575,3 +6575,126 @@ fn check_geometry(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> 
     assert_eq!(result[3].to_vec_f32(), [-1.25, -0.875, -0.5, -0.125, 0.25]);
     Ok(())
 }
+
+#[test]
+fn ggml_pad_upscale_cpu() -> anyhow::Result<()> {
+    check_pad_upscale(Arc::new(CpuExecutionProvider::new()?), true)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_pad_upscale_metal() -> anyhow::Result<()> {
+    check_pad_upscale(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, false)
+}
+
+fn check_pad_upscale(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    weighted: bool,
+) -> anyhow::Result<()> {
+    use ai_ggml::geometry::{PAD, UPSCALE};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    let cases = [
+        (
+            "padded",
+            [3, 4],
+            &[0., 0., 0., 0., 2., 3., 0., 0., 5., 6., 0., 0.][..],
+        ),
+        (
+            "wrapped",
+            [3, 6],
+            &[
+                4., 5., 6., 4., 5., 6., 1., 2., 3., 1., 2., 3., 4., 5., 6., 4., 5., 6.,
+            ][..],
+        ),
+        (
+            "nearest",
+            [3, 5],
+            &[1., 1., 2., 2., 3., 1., 1., 2., 2., 3., 4., 4., 5., 5., 6.][..],
+        ),
+        (
+            "aligned",
+            [3, 6],
+            &[
+                1., 1., 1., 2., 2., 3., 1., 1., 1., 2., 2., 3., 4., 4., 4., 5., 5., 6.,
+            ][..],
+        ),
+        (
+            "bilinear",
+            [3, 5],
+            &[
+                1., 1.4, 2., 2.6, 3., 2.5, 2.9, 3.5, 4.1, 4.5, 4., 4.4, 5., 5.6, 6.,
+            ][..],
+        ),
+        (
+            "bicubic",
+            [3, 5],
+            &[
+                1., 1.40625, 2., 2.59375, 3., 2.5, 2.90625, 3.5, 4.09375, 4.5, 4., 4.40625, 5.,
+                5.59375, 6.,
+            ][..],
+        ),
+        ("antialias", [1, 2], &[2.875, 4.125][..]),
+    ];
+    let cases = &cases[..if weighted { cases.len() } else { 4 }];
+    for &(name, shape, _) in cases {
+        let out = graph.create_named_value(name, DataType::Float32, static_shape(shape));
+        graph.add_output(out);
+        let op = if matches!(name, "padded" | "wrapped") {
+            PAD
+        } else {
+            UPSCALE
+        };
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        if op == PAD {
+            let pads = if name == "padded" {
+                vec![1, -1, 0, 2]
+            } else {
+                vec![1, 3, 0, 0]
+            };
+            node.attributes.insert("pads".into(), Attribute::Ints(pads));
+            if name == "wrapped" {
+                node.attributes.insert("circular".into(), Attribute::Int(1));
+            }
+        } else {
+            let mode = match name {
+                "bilinear" | "antialias" => "bilinear",
+                "bicubic" => "bicubic",
+                _ => "nearest",
+            };
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            node.attributes.insert(
+                "sizes".into(),
+                Attribute::Ints(shape.map(|x| x as i64).to_vec()),
+            );
+            if matches!(name, "aligned" | "bicubic") {
+                node.attributes
+                    .insert("align_corners".into(), Attribute::Int(1));
+            }
+            if name == "antialias" {
+                node.attributes
+                    .insert("antialias".into(), Attribute::Int(1));
+            }
+        }
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let x = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    for (out, &(name, shape, expected)) in session.run(&[("x", &x)])?.iter().zip(cases) {
+        assert_eq!(out.shape, shape, "{name}");
+        for (actual, &expected) in out.to_vec_f32().into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 2e-6,
+                "{name}: got {actual}, want {expected}"
+            );
+        }
+    }
+    Ok(())
+}
