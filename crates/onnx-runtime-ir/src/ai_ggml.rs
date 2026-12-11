@@ -100,6 +100,8 @@ pub const SQRT: &str = "Sqrt";
 pub const LOG: &str = "Log";
 pub const SIN: &str = "Sin";
 pub const COS: &str = "Cos";
+pub const SILU_BACK: &str = "SiluBack";
+pub const SIGMOID_BACK: &str = "SigmoidBack";
 pub const LEAKY_RELU: &str = "LeakyRelu";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
@@ -189,6 +191,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
         REPEAT | ADD | ADD_CAST | SUB | MUL | DIV => return arithmetic::lower(graph, node),
+        SILU_BACK | SIGMOID_BACK => return arithmetic::lower_activation_back(graph, node),
         SCALE | CLAMP | SQR | SQRT | LOG | SIN | COS | LEAKY_RELU => {
             return arithmetic::lower_scalar(graph, node);
         }

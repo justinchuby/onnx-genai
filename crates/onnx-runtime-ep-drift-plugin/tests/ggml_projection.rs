@@ -7532,3 +7532,110 @@ fn check_unary_family(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_activation_back_cpu() -> anyhow::Result<()> {
+    check_activation_back(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_activation_back_metal() -> anyhow::Result<()> {
+    check_activation_back(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_activation_back(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    // ggml_projection --activation-back, ordered by dtype, then operation.
+    let expected = [
+        [
+            [-0.10532922, -0.78011644, 0.25, -0.1849903, 1.6491016, -2.0],
+            [
+                0.03532541,
+                -0.70501107,
+                0.125,
+                -0.058750927,
+                0.105155565,
+                -0.0,
+            ],
+        ],
+        [
+            [-0.10534668, -0.78027344, 0.25, -0.18493652, 1.6494141, -2.0],
+            [
+                0.035339355,
+                -0.7050781,
+                0.125,
+                -0.058746338,
+                0.105163574,
+                -0.0,
+            ],
+        ],
+    ];
+    for (dtype, expected) in [DataType::Float32, DataType::Float16]
+        .into_iter()
+        .zip(expected)
+    {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let dy = graph.create_named_value("dy", dtype, static_shape([2, 3]));
+        let x = graph.create_named_value("x", dtype, static_shape([2, 3]));
+        graph.add_input(dy);
+        graph.add_input(x);
+        for op in [ai_ggml::SILU_BACK, ai_ggml::SIGMOID_BACK] {
+            let dx = graph.create_named_value(op, dtype, static_shape([2, 3]));
+            graph.add_output(dx);
+            let mut node = Node::new(NodeId(0), op, vec![Some(dy), Some(x)], vec![dx]);
+            node.domain = ai_ggml::DOMAIN.into();
+            let mut invalid_graph = graph.clone();
+            let wrong_dy = invalid_graph.create_value(dtype, static_shape([3, 2]));
+            let mut invalid = node.clone();
+            invalid.inputs[0] = Some(wrong_dy);
+            let error =
+                ai_ggml::lower(&mut invalid_graph, &invalid).expect_err("reject mismatched DY");
+            assert!(error.contains("DY and X with identical shape"), "{error}");
+            graph.insert_node(node);
+        }
+        let tensor = |values: [f32; 6]| {
+            let bytes: Vec<_> = values
+                .into_iter()
+                .flat_map(|v| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(v).to_le_bytes().to_vec()
+                    } else {
+                        v.to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            Tensor::from_raw(dtype, vec![2, 3], &bytes)
+        };
+        let x = tensor([-4.0, -0.5, 0.0, 0.5, 2.5, 22.0])?;
+        let dy = tensor([2.0, -3.0, 0.5, -0.25, 1.5, -2.0])?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let outputs = session.run(&[("dy", &dy), ("x", &x)])?;
+        assert_eq!(outputs.len(), 2);
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output.dtype, dtype);
+            assert_eq!(output.as_bytes().len(), expected.len() * dtype.byte_size());
+            for (raw, expected) in output
+                .as_bytes()
+                .chunks_exact(dtype.byte_size())
+                .zip(expected)
+            {
+                let actual = if dtype == DataType::Float16 {
+                    half::f16::from_le_bytes(raw.try_into()?).to_f32()
+                } else {
+                    f32::from_le_bytes(raw.try_into()?)
+                };
+                assert!(
+                    (actual - expected).abs() <= 2e-6,
+                    "{dtype:?}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

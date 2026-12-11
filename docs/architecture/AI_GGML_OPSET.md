@@ -174,6 +174,13 @@ and accept FLOAT, FLOAT16 or BFLOAT16 with one to four static dimensions.
 
 ## Elementwise math (version 1)
 
+`SiluBack(DY, X)` and `SigmoidBack(DY, X)` return the activation gradient.
+Both inputs have identical static shapes and storage type, FLOAT or FLOAT16.
+The result preserves that shape and type. Neither operator has attributes.
+With `s = 1 / (1 + exp(-X))`, the derivatives are respectively
+`(DY * s) * (1 + X * (1 - s))` and `(DY * s) * (1 - s)`.
+FLOAT16 inputs widen before evaluation and the result narrows once.
+
 `Sqr`, `Sqrt`, `Log`, `Sin`, `Cos`, and `LeakyRelu` preserve
 the shape and dtype of FLOAT, FLOAT16 or BFLOAT16 X with one to four
 static dimensions. They compute in FLOAT before any final cast.

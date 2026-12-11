@@ -1711,7 +1711,45 @@ static void unary_family_reference(void) {
     ggml_free(ctx);
 }
 
+static void activation_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize activation gradient graph");
+    const float x[] = {-4, -.5f, 0, .5f, 2.5f, 22};
+    const float dy[] = {2, -3, .5f, -.25f, 1.5f, -2};
+    for (int t = 0; t < 2; ++t) {
+        const enum ggml_type type = t == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        struct ggml_tensor *input = ggml_new_tensor_1d(ctx, type, 6);
+        struct ggml_tensor *grad = ggml_dup_tensor(ctx, input);
+        if (t == 0) {
+            memcpy(input->data, x, sizeof(x));
+            memcpy(grad->data, dy, sizeof(dy));
+        } else {
+            ggml_fp32_to_fp16_row(x, input->data, 6);
+            ggml_fp32_to_fp16_row(dy, grad->data, 6);
+        }
+        struct ggml_tensor *outputs[] = {
+            ggml_silu_back(ctx, grad, input), ggml_sigmoid_back(ctx, grad, input),
+        };
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        for (int i = 0; i < 2; ++i) ggml_build_forward_expand(graph, outputs[i]);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU activation gradient graph failed");
+        for (int i = 0; i < 2; ++i) {
+            float values[6];
+            if (t == 0) memcpy(values, outputs[i]->data, sizeof(values));
+            else ggml_fp16_to_fp32_row(outputs[i]->data, values, 6);
+            for (int j = 0; j < 6; ++j) printf("%.9g, ", values[j]);
+            puts("");
+        }
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--activation-back") == 0) {
+        activation_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--unary-family") == 0) {
         unary_family_reference();
         return 0;

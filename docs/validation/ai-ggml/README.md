@@ -648,3 +648,7 @@ Run `"$FIXTURE/ggml_projection" --unary-family` for 66 rows of six
 reference values, covering 22 operations at three storage dtypes. Native CPU tests all 22 operations across
 three storage dtypes. The strict Metal fixture exercises the six
 operations that reuse standard elementwise kernels.
+
+Run `"$FIXTURE/ggml_projection" --activation-back` for four rows of six
+reference gradients. Rows are ordered by FLOAT and FLOAT16, then SiLU and
+Sigmoid. The upstream invocation uses `(DY, X)` with distinct inputs.

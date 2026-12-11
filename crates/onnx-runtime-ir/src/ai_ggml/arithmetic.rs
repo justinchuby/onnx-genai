@@ -481,3 +481,73 @@ pub(super) fn lower_scalar(graph: &mut Graph, node: &Node) -> Result<Node, Strin
     result.name.clone_from(&node.name);
     Ok(result)
 }
+
+pub(super) fn lower_activation_back(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let op = &node.op_type;
+    let ([Some(dy), Some(x)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return Err(format!("provide {op} two inputs DY, X and one output"));
+    };
+    if !node.attributes.is_empty() {
+        return Err(format!("remove attributes from {op}"));
+    }
+    let dtype = graph.value(*x).dtype;
+    let dims = shape(graph, *x, "X")?;
+    if !matches!(dtype, DataType::Float32 | DataType::Float16)
+        || graph.value(*dy).dtype != dtype
+        || shape(graph, *dy, "DY")? != dims
+    {
+        return Err(format!(
+            "{op} requires DY and X with identical shape and FLOAT or FLOAT16 dtype"
+        ));
+    }
+    validate_output(graph, *output, op, dtype, &dims)?;
+
+    let cast_attr = |to: DataType| ("to", Attribute::Int(i64::from(to.to_onnx())));
+    let [dy, x] = [*dy, *x].map(|id| {
+        if dtype == DataType::Float32 {
+            id
+        } else {
+            emit_node(
+                graph,
+                "Cast",
+                13,
+                vec![Some(id)],
+                DataType::Float32,
+                [cast_attr(DataType::Float32)],
+            )
+        }
+    });
+    let binary =
+        |graph: &mut Graph, op, a, b| emit_float_node(graph, op, 13, vec![Some(a), Some(b)]);
+    let one = glu_scalar(graph, 1.0);
+    let neg_x = emit_float_node(graph, "Neg", 13, vec![Some(x)]);
+    let exp = emit_float_node(graph, "Exp", 13, vec![Some(neg_x)]);
+    let denominator = binary(graph, "Add", one, exp);
+    let sigmoid = binary(graph, "Div", one, denominator);
+    let complement = binary(graph, "Sub", one, sigmoid);
+    let scaled_grad = binary(graph, "Mul", dy, sigmoid);
+    let factor = if op == super::SILU_BACK {
+        let correction = binary(graph, "Mul", x, complement);
+        binary(graph, "Add", one, correction)
+    } else {
+        complement
+    };
+    let mut result = if dtype == DataType::Float16 {
+        let dx = binary(graph, "Mul", scaled_grad, factor);
+        let mut cast = Node::new(node.id, "Cast", vec![Some(dx)], vec![*output]);
+        let (name, attr) = cast_attr(dtype);
+        cast.attributes.insert(name.into(), attr);
+        cast
+    } else {
+        Node::new(
+            node.id,
+            "Mul",
+            vec![Some(scaled_grad), Some(factor)],
+            vec![*output],
+        )
+    };
+    result.version = Some(13);
+    result.name.clone_from(&node.name);
+    Ok(result)
+}
