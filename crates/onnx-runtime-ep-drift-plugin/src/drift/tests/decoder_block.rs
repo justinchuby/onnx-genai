@@ -4691,3 +4691,136 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_half_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
+        packed_matmul::HALF_OP, static_shape,
+    };
+
+    let device = metal_device()?;
+    let x = shared(&device, &[1.0; 256])?;
+    let residual = shared(&device, &[1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0])?;
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let mut graph = ir();
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let activation = graph.create_value(DataType::Float32, static_shape([1, 256]));
+        let weights = graph.create_value(dtype, static_shape([8, 256]));
+        let streams = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        for input in [activation, weights, streams] {
+            graph.add_input(input);
+        }
+        let projected = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        let gate = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        let product = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        let grouped = graph.create_value(DataType::Float32, static_shape([1, 2, 4]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 4]));
+        let mut constant = |data: &[i64]| {
+            let shape = vec![data.len()];
+            let id = graph.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+            let bytes = data.iter().copied().flat_map(i64::to_le_bytes).collect();
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(TensorData::from_raw(DataType::Int64, shape, bytes).into()),
+            );
+            id
+        };
+        let reshape = constant(&[0, 2, 4]);
+        let axes = constant(&[-2]);
+        let mut node = Node::new(
+            NodeId(0),
+            HALF_OP,
+            vec![Some(activation), Some(weights)],
+            vec![projected],
+        );
+        node.domain = RUNTIME_DOMAIN.into();
+        node.version = Some(1);
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![8, 256]));
+        node.attributes
+            .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Sigmoid",
+            vec![Some(projected)],
+            vec![gate],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Mul",
+            vec![Some(gate), Some(streams)],
+            vec![product],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(3),
+            "Reshape",
+            vec![Some(product), Some(reshape)],
+            vec![grouped],
+        ));
+        let mut mean = Node::new(
+            NodeId(4),
+            "ReduceMean",
+            vec![Some(grouped), Some(axes)],
+            vec![output],
+        );
+        mean.attributes.insert("keepdims".into(), Attribute::Int(0));
+        graph.insert_node(mean);
+        graph.add_output(output);
+
+        let weights_bytes: Vec<u8> = (0..8)
+            .flat_map(|column| {
+                let w = (column as f32 - 3.0) / 256.0;
+                let bits = if dtype == DataType::BFloat16 {
+                    half::bf16::from_f32(w).to_bits()
+                } else {
+                    half::f16::from_f32(w).to_bits()
+                };
+                bits.to_le_bytes().repeat(256)
+            })
+            .collect();
+        let mut weights = device.allocate(weights_bytes.len(), true)?;
+        weights.host_bytes()?.copy_from_slice(&weights_bytes);
+        let mut y = device.allocate(16, true)?;
+        let mut projection = device.allocate(32, true)?;
+        let stream_values = [1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0];
+        let sigmoid = |column: usize| 1.0 / (1.0 + (3.0 - column as f32).exp());
+        let expected: Vec<_> = (0..4)
+            .map(|i| (stream_values[i] * sigmoid(i) + stream_values[i + 4] * sigmoid(i + 4)) / 2.0)
+            .collect();
+
+        for shared in [false, true] {
+            if shared {
+                graph.add_output(projected);
+            }
+            let matches =
+                crate::drift::stream_writeback::half_tail(&graph, graph.node(NodeId(4))).is_some();
+            assert_eq!(matches, !shared);
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let mut outputs = vec![y.span(0..16)?];
+            if shared {
+                outputs.push(projection.span(0..32)?);
+            }
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[
+                    x.span(0..1024)?,
+                    weights.span(0..weights_bytes.len())?,
+                    residual.span(0..32)?,
+                ],
+                outputs: &outputs,
+            }])?;
+            assert!(max_abs_difference(y.host_bytes()?, &expected) < 1e-5);
+            if shared {
+                let expected_projection: Vec<_> = (0..8).map(|i| i as f32 - 3.0).collect();
+                assert_eq!(
+                    max_abs_difference(projection.host_bytes()?, &expected_projection),
+                    0.0
+                );
+            }
+        }
+    }
+    Ok(())
+}

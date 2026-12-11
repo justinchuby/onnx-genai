@@ -252,7 +252,7 @@ impl OptimizationPass for FuseMix {
         let replacements: Vec<_> = graph
             .nodes
             .values()
-            .filter_map(|node| match_mix(graph, node))
+            .filter_map(|node| match_mix(graph, node).map(|(replacement, _)| replacement))
             .collect();
         if !replacements.is_empty() {
             graph
@@ -267,7 +267,7 @@ impl OptimizationPass for FuseMix {
     }
 }
 
-fn match_mix(graph: &Graph, mean: &Node) -> Option<Node> {
+fn match_mix(graph: &Graph, mean: &Node) -> Option<(Node, [onnx_runtime_ir::NodeId; 3])> {
     if !mean.is_default_domain()
         || mean.op_type != "ReduceMean"
         || !mean.overload.is_empty()
@@ -363,7 +363,7 @@ fn match_mix(graph: &Graph, mean: &Node) -> Option<Node> {
         replacement
             .attributes
             .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
-        return Some(replacement);
+        return Some((replacement, [sigmoid.id, mul.id, reshape.id]));
     }
     None
 }
@@ -427,4 +427,210 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     Ok(result[0].clone())
+}
+
+pub(super) struct HalfTail {
+    pub skipped: Vec<onnx_runtime_ir::NodeId>,
+    pub x: ValueId,
+    pub weights: ValueId,
+    pub residual: ValueId,
+    pub output: ValueId,
+    depth: usize,
+    streams: usize,
+    dtype: DataType,
+    gate_first: bool,
+}
+
+pub(super) fn half_tail(graph: &Graph, node: &Node) -> Option<HalfTail> {
+    use onnx_runtime_ir::packed_matmul::{HALF_OP, half_metadata};
+    let mut skipped = Vec::new();
+    let replacement;
+    let (node, consumer) = if node.domain == RUNTIME_DOMAIN
+        && node.op_type == MIX_OP
+        && node.version == Some(1)
+    {
+        (node, node.id)
+    } else {
+        let (matched, chain) = match_mix(graph, node)?;
+        for (&id, next) in chain.iter().zip([chain[1], chain[2], node.id]) {
+            let [output] = graph.node(id).outputs.as_slice() else {
+                return None;
+            };
+            let output = (*output)?;
+            if graph.outputs.contains(&output)
+                || !matches!(graph.uses(output).as_slice(), [(consumer, _)] if *consumer == next)
+            {
+                return None;
+            }
+        }
+        skipped.extend(chain);
+        replacement = matched;
+        (&replacement, chain[0])
+    };
+    let ([Some(projected), Some(residual)], [Some(output)]) =
+        (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return None;
+    };
+    if graph.outputs.contains(projected) || graph.uses(*projected) != [(consumer, 0)] {
+        return None;
+    }
+    let projection = graph.node(graph.value(*projected).producer?);
+    if projection.domain != RUNTIME_DOMAIN
+        || projection.op_type != HALF_OP
+        || projection.version != Some(1)
+        || projection.has_runtime_artifact()
+        || !projection.overload.is_empty()
+        || projection.outputs.as_slice() != [Some(*projected)]
+    {
+        return None;
+    }
+    let [Some(x), Some(weights)] = projection.inputs.as_slice() else {
+        return None;
+    };
+    let ([flat, depth], dtype) = half_metadata(projection).ok()?;
+    let output_shape = shape(graph, *output)?;
+    let (&width, prefix) = output_shape.split_last()?;
+    if prefix.iter().any(|&n| n != 1)
+        || width == 0
+        || !width.is_multiple_of(4)
+        || !flat.is_multiple_of(width)
+        || !(2..=8).contains(&(flat / width))
+        || depth == 0
+        || depth % 4 != 0
+        || flat
+            .checked_mul(depth / 2)
+            .and_then(|words| i32::try_from(words).ok())
+            .is_none()
+        || depth.div_ceil(crate::packed_matmul::HALF_VALUES_PER_PARTIAL)
+            > 128 / (4 * (flat / width))
+    {
+        return None;
+    }
+    let flat_shape: Vec<_> = prefix.iter().copied().chain([flat]).collect();
+    let x_shape: Vec<_> = prefix.iter().copied().chain([depth]).collect();
+    if shape(graph, *projected)? != flat_shape
+        || shape(graph, *residual)? != flat_shape
+        || shape(graph, *x)? != x_shape
+        || graph.value(*weights).dtype != dtype
+    {
+        return None;
+    }
+    let gate_first = match node.attr("gate_first")?.as_int()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    skipped.push(projection.id);
+    Some(HalfTail {
+        skipped,
+        x: *x,
+        weights: *weights,
+        residual: *residual,
+        output: *output,
+        depth,
+        streams: flat / width,
+        dtype,
+        gate_first,
+    })
+}
+
+impl HalfTail {
+    fn partials(&self) -> usize {
+        self.depth
+            .div_ceil(crate::packed_matmul::HALF_VALUES_PER_PARTIAL)
+    }
+
+    pub fn threads(&self) -> u32 {
+        (4 * self.streams * self.partials()) as u32
+    }
+
+    pub fn emit(
+        &self,
+        builder: &mut Builder,
+        x: &Value,
+        weights: &Value,
+        residual: &Value,
+        output: Tensor,
+    ) -> Result<Value> {
+        let vectors = self.depth / 4;
+        let partials = self.partials();
+        let chunk = vectors.div_ceil(partials);
+        let streams = self.streams;
+        let threads = self.threads();
+        let width = output.shape()[3];
+        let flat = width * streams as i32;
+        let words = (flat as usize)
+            .checked_mul(self.depth / 2)
+            .and_then(|words| i32::try_from(words).ok())
+            .ok_or_else(|| super::invalid("half stream projection weights exceed shader extent"))?;
+        if x.shape() != [1, 1, 1, self.depth as i32]
+            || weights.shape() != [1, 1, 1, words]
+            || residual.shape() != [1, 1, 1, flat]
+            || output.shape() != [1, 1, 1, width]
+        {
+            return Err(super::invalid(
+                "half stream projection layout disagrees with its checked geometry",
+            ));
+        }
+        let read_weight = crate::packed_matmul::read_half_weight_vector(
+            self.dtype,
+            &format!("column * {vectors} + index"),
+            true,
+        );
+        let product = if self.gate_first {
+            "gate * residual"
+        } else {
+            "residual * gate"
+        };
+        let multiplier = (1.0_f32 / streams as f32).to_bits();
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float partial[{threads}];
+  int local = ucl::GetLocalId<0>();
+  int part = local % {partials};
+  int stream = local / (4 * {partials});
+  int channel = local / {partials} % 4;
+  int slice = ucl::GetGlobalId<2>();
+  int column = stream * {width} + slice * 4 + channel;
+  float4 accum = float4(0.0f);
+  for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
+    {read_weight}
+    accum += args.x.Read(0, 0, index) * weight;
+  }}
+  partial[local] = accum.x + accum.y + accum.z + accum.w;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 sum = float4(0.0f);
+    for (int s = 0; s < {streams}; ++s) {{
+      float4 logits = float4(0.0f);
+      for (int j = 0; j < {partials}; ++j) {{
+        int base = (s * 4) * {partials} + j;
+        logits += float4(partial[base], partial[base + {partials}],
+                         partial[base + 2 * {partials}], partial[base + 3 * {partials}]);
+      }}
+      float4 gate = 1.0f / (1.0f + exp(-logits));
+      float4 residual = args.residual.Read(0, 0, s * args.output.Slices() + slice);
+      float4 contribution = {product};
+      sum += contribution;
+    }}
+    float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
+    args.output.Write(result, 0, 0, slice);
+  }}
+}}
+"#
+        );
+        // SAFETY: one workgroup covers four channels of the checked stream row.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"x", x), (c"weights", weights), (c"residual", residual)],
+                &[(c"output", output)],
+                Some([threads, 1, width as u32 / 4]),
+                Some([threads, 1, 1]),
+            )
+        }?;
+        Ok(result[0].clone())
+    }
 }

@@ -26,7 +26,7 @@ const MAX_RESIDENT_DECODE_TILES: usize = 24;
 const ROW_TILE: usize = 16;
 pub(super) const BLOCKS_PER_PARTIAL: usize = 8;
 pub(super) const MAX_PARTIALS: usize = 32;
-const HALF_VALUES_PER_PARTIAL: usize = 128;
+pub(crate) const HALF_VALUES_PER_PARTIAL: usize = 128;
 
 static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1069,7 +1069,7 @@ fn widen_weight(dtype: DataType, name: &str, bits: &str) -> String {
     }
 }
 
-fn read_half_weight_vector(dtype: DataType, vector: &str, direct: bool) -> String {
+pub(crate) fn read_half_weight_vector(dtype: DataType, vector: &str, direct: bool) -> String {
     if direct {
         // Metal exposes the original word-aligned buffer. Packed vectors
         // keep its alignment requirement at two bytes.

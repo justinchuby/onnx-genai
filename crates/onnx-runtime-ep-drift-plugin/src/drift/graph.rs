@@ -1241,6 +1241,17 @@ fn compile_graph(
             }
         }
     }
+    let mut stream_tails = HashMap::new();
+    if subgroup {
+        for node in graph.nodes.values() {
+            if let Some(tail) = super::stream_writeback::half_tail(graph, node)
+                && builder.supports_x_workgroup(tail.threads())?
+            {
+                skipped_views.extend(tail.skipped.iter().copied());
+                stream_tails.insert(node.id, tail);
+            }
+        }
+    }
     let mut rotary_layouts = HashMap::new();
     let matcher = onnx_runtime_ir::pattern::MatchSession::new(graph)
         .map_err(|error| invalid(format!("indexing rotary layout patterns: {error}")))?;
@@ -1252,6 +1263,16 @@ fn compile_graph(
     }
     for id in order {
         let node = graph.node(id);
+        if let Some(tail) = stream_tails.remove(&id) {
+            let x = bind_value(graph, &mut builder, &mut values, tail.x)?;
+            let weights = bind_value(graph, &mut builder, &mut values, tail.weights)?;
+            let residual = bind_value(graph, &mut builder, &mut values, tail.residual)?;
+            let output = tensor(graph, tail.output)?;
+            let value = tail.emit(&mut builder, &x, &weights, &residual, output)
+                .map_err(|error| unsupported(node, error))?;
+            values.insert(tail.output, value);
+            continue;
+        }
         if let Some(layout) = rotary_layouts.remove(&id) {
             let input = bind_value(graph, &mut builder, &mut values, layout.input)?;
             let cos = bind_value(graph, &mut builder, &mut values, layout.cos)?;
