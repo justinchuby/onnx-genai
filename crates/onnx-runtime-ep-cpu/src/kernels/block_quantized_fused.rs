@@ -2853,7 +2853,8 @@ mod tests {
     #[test]
     fn integer_strip_tiles_match_row_dots_on_unaligned_features_and_row_tails() {
         let k = 512usize;
-        let n = 13usize;
+        // features 1..14: three q8_k 4-feature tiles plus a one-feature tail.
+        let n = 14usize;
         let rows = 7usize;
         for (arithmetic, fmt) in [
             (ActivationArithmetic::Q8K, BlockFormat::Onnx(Format::Q4K)),
