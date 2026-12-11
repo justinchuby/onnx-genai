@@ -14,6 +14,7 @@ pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
 pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
 pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const GATED_DELTA_NET_REPLAY: &str = "GatedDeltaNetReplay";
+pub const SSM_CONV: &str = "SsmConv";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
@@ -46,6 +47,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
+        SSM_CONV => return lower_ssm_conv(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
@@ -442,6 +444,92 @@ fn lower_set_rows(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.domain.clear();
     lowered.op_type = "ScatterND".into();
     lowered.version = Some(18);
+    Ok(lowered)
+}
+
+fn lower_ssm_conv(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let [Some(x), Some(weights)] = node.inputs.as_slice() else {
+        return Err("provide SsmConv X [B,C,L] and weights [C,K]".into());
+    };
+    let [Some(y)] = node.outputs.as_slice() else {
+        return Err("provide one SsmConv output Y [B,T,C]".into());
+    };
+    if !node.attributes.is_empty() {
+        return Err("remove SsmConv attributes; it uses stride 1 with no padding".into());
+    }
+    for (id, name, rank) in [(*x, "X", 3), (*weights, "weights", 2), (*y, "Y", 3)] {
+        let value = graph.value(id);
+        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
+            return Err(format!("declare SsmConv {name} as FLOAT"));
+        }
+        if value
+            .tensor_shape()
+            .is_some_and(|shape| shape.len() != rank)
+        {
+            return Err(format!("declare SsmConv {name} with rank {rank}"));
+        }
+    }
+    let dim = |id, axis| {
+        graph
+            .value(id)
+            .tensor_shape()?
+            .get(axis)
+            .and_then(|d: &crate::Dim| d.as_static())
+    };
+    let input_channels = dim(*x, 1);
+    let weight_channels = dim(*weights, 0);
+    let channels = weight_channels
+        .or(input_channels)
+        .and_then(|channels| i64::try_from(channels).ok())
+        .filter(|channels| *channels > 0)
+        .ok_or("declare a positive static channel count in SsmConv X or weights")?;
+    if let (Some(input), Some(weight)) = (input_channels, weight_channels)
+        && input != weight
+    {
+        return Err(format!(
+            "SsmConv X and weights channel counts must match, got {input} and {weight}"
+        ));
+    }
+    if let Some(window) = dim(*weights, 1)
+        && (window == 0 || dim(*x, 2).is_some_and(|length| window > length))
+    {
+        return Err(format!(
+            "SsmConv window {window} must be positive and no longer than the input history"
+        ));
+    }
+
+    // A singleton spatial axis lets Drift reuse its grouped Conv2d path.
+    let height_axis = int64_vector(graph, &[2]);
+    let weight_axes = int64_vector(graph, &[1, 2]);
+    let x = emit_float_node(graph, "Unsqueeze", 13, vec![Some(*x), Some(height_axis)]);
+    let weights = emit_float_node(
+        graph,
+        "Unsqueeze",
+        13,
+        vec![Some(*weights), Some(weight_axes)],
+    );
+    let convolved = emit_node(
+        graph,
+        "Conv",
+        11,
+        vec![Some(x), Some(weights)],
+        DataType::Float32,
+        [("group", Attribute::Int(channels))],
+    );
+    let squeezed = emit_float_node(
+        graph,
+        "Squeeze",
+        13,
+        vec![Some(convolved), Some(height_axis)],
+    );
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    lowered.op_type = "Transpose".into();
+    lowered.version = Some(13);
+    lowered.inputs = vec![Some(squeezed)];
+    lowered
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
     Ok(lowered)
 }
 

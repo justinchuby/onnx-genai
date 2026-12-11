@@ -1939,3 +1939,76 @@ fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_ssm_conv_cpu() -> anyhow::Result<()> {
+    check_ssm_conv(false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_ssm_conv_metal() -> anyhow::Result<()> {
+    check_ssm_conv(true)
+}
+
+fn ssm_conv_fixture(channels: usize) -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("history", DataType::Float32, static_shape([2, 2, 4]));
+    let w = graph.create_named_value("weights", DataType::Float32, static_shape([channels, 3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::SSM_CONV,
+        vec![Some(x), Some(w)],
+        vec![y],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    graph.insert_node(node);
+    graph
+}
+
+fn check_ssm_conv(metal: bool) -> anyhow::Result<()> {
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let builder =
+        InferenceSession::builder().model_graph(ssm_conv_fixture(2), Arc::new(Default::default()));
+    let mut session = if metal {
+        builder.execution_provider(strict_metal(cpu)?).build()?
+    } else {
+        builder.execution_provider(cpu).build()?
+    };
+    let x = Tensor::from_f32(
+        &[2, 2, 4],
+        &[
+            1., 2., 4., 8., -1., 0., 2., 3., 3., 1., 0., 5., 3., 4., 0., -1.,
+        ],
+    )?;
+    let weights = Tensor::from_f32(&[2, 3], &[1., -2., 3., -4., 0., 2.])?;
+    let result = session.run(&[("history", &x), ("weights", &weights)])?;
+    assert_eq!(
+        result[0].to_vec_f32(),
+        [9., 8., 18., 6., 1., -12., 16., -18.]
+    );
+    Ok(())
+}
+
+#[test]
+fn ggml_ssm_conv_rejects_mismatched_channels() -> anyhow::Result<()> {
+    let result = InferenceSession::builder()
+        .model_graph(ssm_conv_fixture(3), Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build();
+    let Err(error) = result else {
+        panic!("expected SsmConv to reject mismatched channel counts");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("SsmConv X and weights channel counts must match, got 2 and 3"),
+        "{error}"
+    );
+    Ok(())
+}

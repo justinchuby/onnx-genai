@@ -238,3 +238,11 @@ counts of -1 and 3 and checks that both fail. A direct reference run through
 the pinned llama.cpp `ggml_gated_delta_net_ext` CPU operator independently
 confirmed both states and the current output after accounting for ggml's
 state layout and fixed attention scale.
+
+### SSM convolution
+
+The fixture uses two sequences, two distinct channels, and a three-tap
+asymmetric filter. A direct run through `ggml_ssm_conv` from the pinned
+llama.cpp checkout produced the same eight FLOAT values as the fixture,
+including the token-major channel order. The importer test also checks
+the diagnostic for a weight channel count that differs from the input.

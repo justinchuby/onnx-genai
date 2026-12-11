@@ -75,6 +75,17 @@ nonnegative indices give the same row selection with both schemas.
 The physical destination is an executor choice. The serialized result
 does not grant permission to mutate the input buffer.
 
+## SsmConv (version 1)
+
+Inputs are FLOAT history `X[B,C,L]` and weights `W[C,K]`. Output is
+FLOAT `Y[B,L-K+1,C]`. The importer requires a positive static channel
+count from at least one input. The kernel window has no padding and
+uses unit stride. For each batch, token and channel the result is
+`sum(X[b,c,t+i] * W[c,i], i=0..K-1)`. History includes the caller's
+`K-1` preceding samples when evaluating a streaming chunk. There are no
+attributes or bias. The importer uses a grouped ONNX Conv with a singleton
+spatial dimension, followed by a transpose into token-major order.
+
 ## GatedDeltaNet (version 1)
 
 All six inputs and two outputs are FLOAT. Q, K and V use `[B, T, H*D]`.
@@ -243,7 +254,7 @@ leaves backend fusion to the execution provider.
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales and Gated Delta Net per-channel gates, head broadcasting, and snapshot
-trajectories outside their scope. Other ggml fused families, including SSM and RWKV, have no
+trajectories outside their scope. Other ggml fused families, including SSM scan and RWKV, have no
 dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.
