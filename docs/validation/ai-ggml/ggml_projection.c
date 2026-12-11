@@ -281,7 +281,48 @@ static void out_prod_reference(void) {
     ggml_free(ctx);
 }
 
+static void conv2d_reference(void) {
+    const float coefficients[] = { 1, -1, 2, 1 };
+    const float expected[][4] = { { 6, 24, 6, 33 }, { -2, -2, 53, 56 } };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 64 << 20 });
+    require(ctx != NULL, "cannot initialize Conv2d graph");
+    for (int depthwise = 0; depthwise <= 1; ++depthwise) {
+        const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+        for (int precision = 0; precision < 2 + depthwise; ++precision) {
+            const enum ggml_type type = types[precision];
+            struct ggml_tensor *w = ggml_new_tensor_4d(ctx, type, 2, 1, depthwise ? 1 : 2,
+                                                       depthwise ? 2 : 1);
+            struct ggml_tensor *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, depthwise ? 4 : 3,
+                                                       depthwise ? 3 : 2, 2, 1);
+            for (int i = 0; i < ggml_nelements(x); ++i) {
+                ((float *) x->data)[i] = (float) (i + 1);
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (type == GGML_TYPE_F32) ((float *) w->data)[i] = coefficients[i];
+                if (type == GGML_TYPE_F16) ((ggml_fp16_t *) w->data)[i] = ggml_fp32_to_fp16(coefficients[i]);
+                if (type == GGML_TYPE_BF16) ((ggml_bf16_t *) w->data)[i] = ggml_fp32_to_bf16(coefficients[i]);
+            }
+            struct ggml_tensor *y = depthwise
+                ? ggml_conv_2d_dw_direct(ctx, w, x, 1, 1, 0, -1, 2, 1)
+                : ggml_conv_2d_direct(ctx, w, x, 2, 1, 1, 0, 1, 1);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU direct convolution failed");
+            require(ggml_nelements(y) == 4, "ggml direct convolution output size mismatch");
+            require(memcmp(y->data, expected[depthwise], sizeof(expected[depthwise])) == 0,
+                    "ggml direct convolution values differed from expected");
+        }
+    }
+    puts("ggml Conv2d and Conv2dDw matched all 20 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--conv2d") == 0) {
+        conv2d_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--out-prod") == 0) {
         out_prod_reference();
         return 0;

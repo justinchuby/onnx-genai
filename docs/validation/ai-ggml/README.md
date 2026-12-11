@@ -377,3 +377,12 @@ reference. It verifies 82 values across two-axis grouped FLOAT
 broadcast, packed Q4_0 input, and FLOAT16 input. The Native and strict
 Metal fixtures use identical geometry and also reject a packed A with
 an inconsistent byte extent.
+
+
+### Direct dense and depthwise convolution
+
+Run `"$FIXTURE/ggml_projection" --conv2d` for the pinned ggml CPU
+reference. The two geometries exercise dense stride and padding,
+and depthwise dilation and cropping. The Native and strict Metal
+fixtures check the same 20 outputs across the supported weight
+precisions and reject a zero dilation.

@@ -84,6 +84,21 @@ used by `Dequantize`. The lowering decodes A to FLOAT before matrix
 multiplication. It accepts registered ggml weight formats with an
 upstream OutProd implementation.
 
+## Conv2d and Conv2dDw (version 1)
+
+These operators correspond to ggml's direct 2D convolution. Inputs
+are weights W followed by FLOAT activations X in `[N,C,H,W]) layout.
+`Conv2d` accepts FLOAT or FLOAT16 weights in `[O,C,KH,KW]`.
+`Conv2dDw` accepts FLOAT, FLOAT16, or BFLOAT16 weights in
+`[C,1,KH,KW]` and has one output channel per input channel.
+Both produce FLOAT outputs in NCHW order.
+
+`strides`, `dilations`, and symmetric `pads` are height-width pairs.
+The defaults are unit strides, unit dilations, and zero padding.
+Negative padding crops the corresponding axis. The runtime lowers
+these operators to standard Conv, promoting lower-precision weights
+to FLOAT and using one group per input channel for depthwise Conv.
+
 ## Im2Col (version 1)
 
 The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout

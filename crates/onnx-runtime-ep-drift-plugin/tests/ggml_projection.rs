@@ -4020,3 +4020,106 @@ fn check_out_prod(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> 
     );
     Ok(())
 }
+
+#[test]
+fn ggml_conv2d_cpu() -> anyhow::Result<()> {
+    check_ggml_conv2d(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_conv2d_metal() -> anyhow::Result<()> {
+    check_ggml_conv2d(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_conv2d(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+
+    let coefficients = [1., -1., 2., 1.];
+    for (op, input_shape, weight_shape, output_shape, strides, pads, dilations, expected) in [
+        (
+            ai_ggml::CONV_2D,
+            [1, 2, 2, 3],
+            [1, 2, 1, 2],
+            [1, 1, 2, 2],
+            [1, 2],
+            [0, 1],
+            [1, 1],
+            [6., 24., 6., 33.],
+        ),
+        (
+            ai_ggml::CONV_2D_DW,
+            [1, 2, 3, 4],
+            [2, 1, 1, 2],
+            [1, 2, 1, 2],
+            [1, 1],
+            [-1, 0],
+            [1, 2],
+            [-2., -2., 53., 56.],
+        ),
+    ] {
+        let types = [DataType::Float32, DataType::Float16, DataType::BFloat16];
+        let count = if op == ai_ggml::CONV_2D_DW { 3 } else { 2 };
+        for &dtype in &types[..count] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let w = graph.create_named_value("w", dtype, static_shape(weight_shape));
+            let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+            graph.add_input(w);
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(w), Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            for (name, values) in [
+                ("strides", strides),
+                ("pads", pads),
+                ("dilations", dilations),
+            ] {
+                node.attributes
+                    .insert(name.into(), Attribute::Ints(values.to_vec()));
+            }
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("dilations".into(), Attribute::Ints(vec![1, 0]));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("dilations")
+            );
+            graph.insert_node(node);
+
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let weights = if dtype == DataType::Float32 {
+                Tensor::from_f32(&weight_shape, &coefficients)?
+            } else {
+                let bytes: Vec<_> = coefficients
+                    .into_iter()
+                    .flat_map(|value| {
+                        let bits = if dtype == DataType::Float16 {
+                            f16::from_f32(value).to_bits()
+                        } else {
+                            bf16::from_f32(value).to_bits()
+                        };
+                        bits.to_le_bytes()
+                    })
+                    .collect();
+                Tensor::from_raw(dtype, weight_shape.to_vec(), &bytes)?
+            };
+            let input_data: Vec<_> = (1..=input_shape.iter().product::<usize>())
+                .map(|i| i as f32)
+                .collect();
+            let input = Tensor::from_f32(&input_shape, &input_data)?;
+            let actual = session.run(&[("w", &weights), ("x", &input)])?;
+            assert_eq!(actual[0].shape, output_shape);
+            assert_eq!(actual[0].to_vec_f32(), expected, "{op} {dtype:?}");
+        }
+    }
+    Ok(())
+}
