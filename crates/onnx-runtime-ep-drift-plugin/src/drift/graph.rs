@@ -1184,8 +1184,50 @@ fn compile_graph(
     let mut shared_mask_bounds = HashMap::new();
     let mut conv_prefixes = HashMap::new();
     let mut topk_index_limits = HashMap::new();
+    let mut permuted_gates = HashMap::new();
+    for node in graph.nodes.values() {
+        if let Some(pattern @ (_, _, _, _, skipped)) = permuted_sigmoid_gate(graph, node) {
+            skipped_views.extend(skipped);
+            permuted_gates.insert(node.id, pattern);
+        }
+    }
     for id in order {
         let node = graph.node(id);
+        if let Some((source, data, output, [groups, channels, width], _)) = permuted_gates.remove(&id) {
+            let data = bind_value(graph, &mut builder, &mut values, data)?;
+            let gate = bind_value(graph, &mut builder, &mut values, source)?.storage_view()?;
+            let wire = tensor(graph, output)?;
+            let heads = groups * channels;
+            let internal = Tensor::new([1, 1, heads, width], Scalar::F32)?;
+            let data = builder.reshape(&data, internal.shape())?;
+            let (gate, gate_read) = match gate.shape() {
+                [1, 1, 1, words] if heads.checked_mul(width) == Some(words) =>
+                    (gate, "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)"),
+                [1, h, w, c] if [h, w, c] == [groups, channels, width] =>
+                    (gate, "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)"),
+                _ => (builder.reshape(&gate, internal.shape())?, "args.gate.Read(source_head, 0, slice)"),
+            };
+            let gate_read = gate_read.replace("CHANNELS", &channels.to_string());
+            let code = format!(r#"
+MAIN_FUNCTION($0) {{
+  int head = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (head >= args.output.Width() || slice >= args.output.Slices()) return;
+  int source_head = (head % {groups}) * {channels} + head / {groups};
+  float4 gate = {gate_read};
+  float4 activated = 1.0f / (1.0f + exp(-gate));
+  float4 result = args.data.Read(head, 0, slice) * activated;
+  args.output.Write(result, head, 0, slice);
+}}
+"#);
+            // SAFETY: the permutation is a bijection over the validated head axes.
+            let result = unsafe {
+                builder.shader(&code, &[(c"data", &data), (c"gate", &gate)],
+                    &[(c"output", internal)], Some([heads as u32, 1, width as u32 / 4]), None)
+            }?;
+            values.insert(output, builder.reshape(&result[0], wire.shape())?);
+            continue;
+        }
         if let Some([wide, gate]) = paired_matmuls.remove(&id) {
             let left = node.inputs[0].expect("validated MatMul left input");
             let left = bind_value(graph, &mut builder, &mut values, left)?;
@@ -3190,6 +3232,53 @@ fn emit_selection(
 
 // Recognize a swap of two adjacent head axes followed by a flatten. The
 // packed dot can read each vector from the original head and lane.
+/// Match a private permutation of a sigmoid gate consumed by an elementwise product.
+fn permuted_sigmoid_gate(
+    graph: &Graph,
+    mul: &Node,
+) -> Option<(ValueId, ValueId, ValueId, [i32; 3], [NodeId; 4])> {
+    let plain = |node: &Node, op: &str| {
+        node.is_default_domain() && node.op_type == op && node.overload.is_empty()
+            && !node.has_runtime_artifact() && node.attributes.is_empty()
+    };
+    let producer = |value| graph.value(value).producer.and_then(|id| graph.try_node(id));
+    let private = |value, consumer, slot| {
+        !graph.outputs.contains(&value) && graph.uses(value).as_slice() == [(consumer, slot)]
+    };
+    let ([Some(a), Some(b)], [Some(output)]) = (mul.inputs.as_slice(), mul.outputs.as_slice()) else {
+        return None;
+    };
+    if !plain(mul, "Mul") {
+        return None;
+    }
+    [(0, *a, *b), (1, *b, *a)].into_iter().find_map(|(slot, gate, data)| {
+        let sigmoid = producer(gate)?;
+        let [Some(view)] = sigmoid.inputs.as_slice() else { return None };
+        let reshape = producer(*view)?;
+        let [Some(flat), Some(_)] = reshape.inputs.as_slice() else { return None };
+        let flatten = producer(*flat)?;
+        let transpose = producer(flatten.inputs.first().copied().flatten()?)?;
+        let (source, geometry @ [groups, channels, width]) = packed_head_view(graph, *flat)?;
+        let elements = usize::try_from(groups.checked_mul(channels)?.checked_mul(width)?).ok()?;
+        if !plain(sigmoid, "Sigmoid") || !plain(reshape, "Reshape")
+            || !graph.is_constant_initializer(reshape.inputs[1]?)
+            || !private(gate, mul.id, slot)
+            || !private(*view, sigmoid.id, 0)
+            || !private(*flat, reshape.id, 0)
+            || !private(flatten.inputs[0]?, flatten.id, 0)
+            || [data, *output, gate, *view].into_iter().any(|value| {
+                graph.value(value).dtype != DataType::Float32
+                    || logical_shape(graph, value).ok().and_then(|shape| onnx_runtime_ir::checked_numel(&shape)) != Some(elements)
+            })
+            || logical_shape(graph, data).ok()? != logical_shape(graph, *output).ok()?
+            || logical_shape(graph, gate).ok()? != logical_shape(graph, *output).ok()?
+        {
+            return None;
+        }
+        Some((source, data, *output, geometry, [transpose.id, flatten.id, reshape.id, sigmoid.id]))
+    })
+}
+
 fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])> {
     let producer = |value| graph.value(value).producer.and_then(|id| graph.try_node(id));
     let reshape = producer(input)?;
