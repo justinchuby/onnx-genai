@@ -13592,7 +13592,12 @@ fn producer_backed_initializer_is_not_borrowed() {
 fn scoped_shape_operands_follow_live_external_loans() {
     use onnx_runtime_ir::static_shape;
 
-    for dtype in [DataType::Int64, DataType::Float32] {
+    for (dtype, through_view) in [
+        (DataType::Int64, false),
+        (DataType::Float32, false),
+        (DataType::Int64, true),
+        (DataType::Float32, true),
+    ] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 13);
         let offset = graph.create_named_value("offset", dtype, static_shape([]));
@@ -13601,6 +13606,18 @@ fn scoped_shape_operands_follow_live_external_loans() {
         for value in [offset, width_input, delta] {
             graph.add_input(value);
         }
+        let range_offset = if through_view {
+            let view = graph.create_named_value("offset_view", dtype, static_shape([]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(offset)],
+                vec![view],
+            ));
+            view
+        } else {
+            offset
+        };
         let end = graph.create_named_value("end", dtype, static_shape([]));
         graph.insert_node(Node::new(
             NodeId(0),
@@ -13613,7 +13630,7 @@ fn scoped_shape_operands_follow_live_external_loans() {
         graph.insert_node(Node::new(
             NodeId(0),
             "Range",
-            vec![Some(offset), Some(end), Some(delta)],
+            vec![Some(range_offset), Some(end), Some(delta)],
             vec![output],
         ));
         graph.add_output(output);
