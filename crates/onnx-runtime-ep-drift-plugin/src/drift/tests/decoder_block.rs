@@ -4557,3 +4557,120 @@ fn metal_static_fill_preserves_signed_words_and_batch_geometry() -> anyhow::Resu
     assert_eq!(values[1], vec![0.0; 36]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, static_shape};
+    use onnx_runtime_ir::{RUNTIME_DOMAIN, quantized_grouped::PACKED_EXPERT_MLP_OP};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut bank = vec![0_u8; 2 * 256 * 144];
+    for (row, block) in bank.chunks_exact_mut(144).enumerate() {
+        block[..2].copy_from_slice(&[0, 0x3c]);
+        block[4] = 1;
+        block[16] = if row < 256 { 1 } else { 2 };
+    }
+    let mut activation = [0_f32; 512];
+    activation[0] = 1.;
+    activation[256] = 2.;
+    let routes = [0_i64, 1, 1, 0];
+    let coefficients = [0.25_f32, 0.75, 0.125, 0.875];
+    let run = |tokens: usize, first: usize| -> anyhow::Result<Vec<f32>> {
+        let mut graph = ir();
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
+        let gate = graph.create_value(DataType::Uint8, static_shape([bank.len()]));
+        let indices = graph.create_value(DataType::Int64, static_shape([tokens, 2]));
+        let up = graph.create_value(DataType::Uint8, static_shape([bank.len()]));
+        let down = graph.create_value(DataType::Uint8, static_shape([bank.len()]));
+        let weights = graph.create_value(DataType::Float32, static_shape([tokens, 2]));
+        let output = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
+        let ids = [x, gate, indices, up, down, weights];
+        for id in ids {
+            graph.add_input(id);
+        }
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            PACKED_EXPERT_MLP_OP,
+            ids.map(Some).to_vec(),
+            vec![output],
+        );
+        node.domain = RUNTIME_DOMAIN.into();
+        node.version = Some(1);
+        for name in ["format", "up_format", "down_format"] {
+            let format = onnx_runtime_ir::dequantize_packed::Format::Q4K.name();
+            node.attributes
+                .insert(name.into(), Attribute::String(format.into()));
+        }
+        for name in ["shape", "down_shape"] {
+            node.attributes
+                .insert(name.into(), Attribute::Ints(vec![2, 256, 256]));
+        }
+        node.attributes
+            .insert("mixture_selections".into(), Attribute::Int(2));
+        graph.insert_node(node);
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+        let activations = [tokens, 256];
+        let selections = [tokens, 2];
+        let bytes = [bank.len()];
+        let cpu = DeviceId::cpu();
+        let bank_view = || {
+            TensorView::new(
+                DevicePtr(bank.as_ptr().cast()),
+                DataType::Uint8,
+                &bytes,
+                &[1],
+                cpu,
+            )
+        };
+        let inputs = [
+            TensorView::new(
+                DevicePtr(activation[first * 256..].as_ptr().cast()),
+                DataType::Float32,
+                &activations,
+                &[256, 1],
+                cpu,
+            ),
+            bank_view(),
+            TensorView::new(
+                DevicePtr(routes[first * 2..].as_ptr().cast()),
+                DataType::Int64,
+                &selections,
+                &[2, 1],
+                cpu,
+            ),
+            bank_view(),
+            bank_view(),
+            TensorView::new(
+                DevicePtr(coefficients[first * 2..].as_ptr().cast()),
+                DataType::Float32,
+                &selections,
+                &[2, 1],
+                cpu,
+            ),
+        ];
+        let mut result = vec![0_f32; tokens * 256];
+        kernel.execute(
+            &inputs,
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &activations,
+                &[256, 1],
+                cpu,
+            )],
+        )?;
+        Ok(result)
+    };
+    let batched = run(2, 0)?;
+    assert!(batched[0] > 0. && batched[0] != batched[256]);
+    for (row, batched) in batched.chunks_exact(256).enumerate() {
+        assert_eq!(batched, run(1, row)?);
+    }
+    Ok(())
+}

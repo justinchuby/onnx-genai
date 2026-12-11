@@ -227,12 +227,14 @@ MAIN_FUNCTION($0) {{
   int local_id = ucl::GetLocalId<0>();
   int thread_lane = local_id % 32;
   int subgroup = local_id / 32;
+  int token_id = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
-  if (slice >= args.output.Slices()) return;
+  if (token_id >= args.output.Width() || slice >= args.output.Slices()) return;
   int column = slice * 4 + thread_lane / 8;
   int first_block = 0;
   int end_block = column < {n} ? {k} / 256 : 0;
-  for (int token = subgroup; token < {selections}; token += {groups}) {{
+  for (int selection = subgroup; selection < {selections}; selection += {groups}) {{
+    int token = token_id * {selections} + selection;
     int4 route = args.routes.Read(0, 0, token / 2);
     int expert = route[2 * (token % 2)];
     {projection}
@@ -241,19 +243,19 @@ MAIN_FUNCTION($0) {{
     projected.y = ucl::SubGroupBroadcast(gate, 8u);
     projected.z = ucl::SubGroupBroadcast(gate, 16u);
     projected.w = ucl::SubGroupBroadcast(gate, 24u);
-    if (thread_lane == 0) expert_output[token] = projected;
+    if (thread_lane == 0) expert_output[selection] = projected;
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   if (local_id == 0) {{
     float4 total = ucl::Init<float4>(0.0f);
     for (int pack = 0; pack < {selections}; pack += 4) {{
-      float4 coefficients = args.coefficients.Read(0, 0, pack / 4);
+      float4 coefficients = args.coefficients.Read(token_id, 0, pack / 4);
       int valid_count = min({selections} - pack, 4);
       for (int slot = 0; slot < valid_count; ++slot) {{
         total = fma(expert_output[pack + slot], ucl::Init<float4>(coefficients[slot]), total);
       }}
     }}
-    args.output.Write(total, 0, 0, slice);
+    args.output.Write(total, token_id, 0, slice);
   }}
 }}
 "#

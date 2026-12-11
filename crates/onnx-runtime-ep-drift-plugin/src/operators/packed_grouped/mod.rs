@@ -464,10 +464,9 @@ pub(crate) fn emit_graph(
     if let Some((down, weights)) = down {
         let width = extent(down.shape()[1])?;
         let bytes = expert_bytes(&down);
-        // Decode can distribute the selected experts over four subgroups
-        // without materializing a separate tensor for weighted reduction.
+        // Distribute the selected experts over up to four subgroups and
+        // write the weighted mixture directly, one workgroup per token and slice.
         if subgroup
-            && tokens == 1
             && layout.selections <= 8
             && let Some(coefficients) = &coefficients
         {
@@ -501,8 +500,8 @@ pub(crate) fn emit_graph(
                         (c"routes", &routes),
                         (c"coefficients", coefficients),
                     ],
-                    &[(c"output", Tensor::new([1, 1, 1, width], Scalar::F32)?)],
-                    Some([threads, 1, (width as u32).div_ceil(4)]),
+                    &[(c"output", Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?)],
+                    Some([threads, tokens as u32, (width as u32).div_ceil(4)]),
                     Some([threads, 1, 1]),
                 )
             }?;
