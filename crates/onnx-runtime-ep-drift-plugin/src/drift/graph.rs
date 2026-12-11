@@ -1121,13 +1121,16 @@ fn compile_graph(
         }
     }
 
-    // Keep boundary order, including explicit initializer overrides.
+    // Preserve the caller's slot numbers while omitting values that cannot
+    // reach an executable output after graph rewriting.
     let mut bindings = Vec::new();
     let mut chunked = HashMap::new();
     let mut compact = HashMap::new();
     let mut row_bindings = Vec::new();
     for (slot, &id) in graph.inputs.iter().enumerate() {
-        if logical_shape(graph, id)?.contains(&0) {
+        if (graph.uses(id).is_empty() && !graph.outputs.contains(&id))
+            || logical_shape(graph, id)?.contains(&0)
+        {
             continue;
         }
         let packed_bytes = if graph.value(id).dtype == DataType::Uint8 {
@@ -4624,6 +4627,9 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
         mapped_weight_slots(graph)
+            .into_iter()
+            .filter(|slot| bindings.binary_search_by_key(slot, |(bound, _)| *bound).is_ok())
+            .collect()
     } else {
         Vec::new()
     };

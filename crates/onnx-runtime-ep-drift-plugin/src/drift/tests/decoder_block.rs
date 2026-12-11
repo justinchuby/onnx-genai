@@ -1654,6 +1654,58 @@ fn metal_v5_whole_graph_expand_and_bidirectional_broadcast() -> anyhow::Result<(
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_omits_unused_boundaries() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{DataType, DeviceId, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let a = graph.create_value(DataType::Float32, static_shape([4]));
+    let unused = graph.create_value(DataType::Float32, static_shape([4]));
+    let b = graph.create_value(DataType::Float32, static_shape([4]));
+    let output = graph.create_value(DataType::Float32, static_shape([4]));
+    for input in [a, unused, b] {
+        graph.add_input(input);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![output],
+    ));
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    assert_eq!(executable.inputs.len(), 2);
+    let kernel = crate::drift::graph::prepare(device.0.api.clone(), &graph)?;
+    let values = [[1.0_f32; 4], [100.0; 4], [2.0; 4]];
+    let inputs = values
+        .iter()
+        .map(|data| {
+            TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Float32,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut data = [0.0_f32; 4];
+    let output = TensorMut::new(
+        DevicePtrMut(data.as_mut_ptr().cast()),
+        DataType::Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    );
+    kernel.execute(&inputs, &mut [output])?;
+    assert_eq!(data, [3.0; 4]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_int64_index_arithmetic() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
@@ -4122,9 +4174,9 @@ fn metal_v5_whole_graph_folds_shape_after_inference() -> anyhow::Result<()> {
         ));
     }
     let executable = crate::drift::graph::compile(&device, &graph)?;
-    let mut values = vec![vec![1.; 6], vec![2.; 6], vec![-1.; 6]];
-    host_run(&executable, &mut values, &[0, 1], &[2])?;
-    assert_eq!(values[2], [0.; 6]);
+    let mut values = vec![vec![-1.; 6]];
+    host_run(&executable, &mut values, &[], &[0])?;
+    assert_eq!(values[0], [0.; 6]);
     Ok(())
 }
 
