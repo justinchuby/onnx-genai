@@ -188,7 +188,7 @@ impl Spec {
         wire_axes: &[usize],
         subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
-        use crate::drift::builder::{Binary, Reduction, Scalar, Tensor, Unary};
+        use crate::drift::builder::{Binary, Scalar, Tensor, Unary};
         if !matches!(
             self.kind,
             Kind::Rms {
@@ -283,6 +283,18 @@ MAIN_FUNCTION($0) {{
         if gate.is_some() {
             return Err(self.failure("gated RMS requires subgroup normalization"));
         }
+        let deviation = self.rms_deviation(builder, x, axes)?;
+        let normalized = builder.binary(Binary::Div, x, &deviation)?;
+        builder.binary(Binary::Mul, &normalized, scale)
+    }
+
+    fn rms_deviation(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        axes: u32,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Binary, Reduction, Scalar, Tensor, Unary};
         let square = builder.binary(Binary::Mul, x, x)?;
         let mean = if axes == 0 {
             square
@@ -294,9 +306,52 @@ MAIN_FUNCTION($0) {{
             &self.epsilon.to_le_bytes(),
         )?;
         let stable = builder.binary(Binary::Add, &mean, &epsilon)?;
-        let deviation = builder.unary(Unary::Sqrt, &stable)?;
-        let normalized = builder.binary(Binary::Div, x, &deviation)?;
-        builder.binary(Binary::Mul, &normalized, scale)
+        builder.unary(Unary::Sqrt, &stable)
+    }
+
+    pub(crate) fn emit_flat_grouped_rms(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        scale: &crate::drift::builder::Value,
+        streams: i32,
+        width: i32,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let grouped = builder.reshape(x, [1, 1, streams, width])?;
+        let deviation = self.rms_deviation(builder, &grouped, 1 << 3)?;
+        let slices = width / 4;
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= {streams} * {slices}) return;
+  int stream = slice / {slices};
+  float4 value = args.input.Read(0, 0, slice);
+  float rms = args.deviation.Read(stream, 0, 0).x;
+  float4 scale = args.scale.Read(stream, 0, slice % {slices});
+  float4 result;
+  {{
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float4 normalized = value / ucl::Init<float4>(rms);
+    result = normalized * scale;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+        );
+        // The matched graph has disjoint, float4-aligned groups and the
+        // original reduction supplies each group's deviation.
+        Ok(unsafe {
+            builder.shader(
+                &source,
+                &[(c"input", x), (c"deviation", &deviation), (c"scale", scale)],
+                &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                Some([(streams * slices) as u32, 1, 1]),
+                Some([32, 1, 1]),
+            )
+        }?[0].clone())
     }
 
     fn rms_layout_supported<D>(

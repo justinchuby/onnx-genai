@@ -5183,3 +5183,70 @@ fn metal_v5_whole_graph_orders_shared_and_reused_intermediates() -> anyhow::Resu
     assert_eq!(values[2], expected);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_flat_rms_matches_observable_grouped_norm() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let x = graph.create_value(DataType::Float32, static_shape([1, 256]));
+    let scale = graph.create_value(DataType::Float32, static_shape([2, 128]));
+    let groups = graph.create_value(DataType::Float32, static_shape([1, 2, 128]));
+    let norm = graph.create_value(DataType::Float32, static_shape([1, 2, 128]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, 256]));
+    for input in [x, scale] {
+        graph.add_input(input);
+    }
+    let mut shape = |dims: &[i64]| {
+        let value = graph.create_value(DataType::Int64, static_shape([dims.len()]));
+        let data = dims.iter().flat_map(|dim| dim.to_le_bytes()).collect();
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![dims.len()],
+                data,
+            ))),
+        );
+        value
+    };
+    let grouped_shape = shape(&[1, 2, 128]);
+    let flat_shape = shape(&[1, 256]);
+    for (id, op, inputs, output) in [
+        (0, "Reshape", [x, grouped_shape], groups),
+        (1, "RMSNormalization", [groups, scale], norm),
+        (2, "Reshape", [norm, flat_shape], output),
+    ] {
+        let mut node = Node::new(
+            NodeId(id),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![output],
+        );
+        if op == "RMSNormalization" {
+            node.attributes.insert("axis".into(), Attribute::Int(-1));
+        }
+        graph.insert_node(node);
+    }
+    graph.add_output(output);
+    let fused = crate::drift::graph::compile(&device, &graph)?;
+    graph.add_output(norm);
+    let reference = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        (0..256).map(|i| (i % 23) as f32 / 13.0 - 0.8).collect(),
+        (0..256).map(|i| 0.5 + (i % 7) as f32 / 11.0).collect(),
+        vec![0.0; 256],
+        vec![0.0; 256],
+        vec![0.0; 256],
+    ];
+    host_run(&fused, &mut values, &[0, 1], &[2])?;
+    host_run(&reference, &mut values, &[0, 1], &[3, 4])?;
+    for (&actual, &expected) in values[2].iter().zip(&values[3]) {
+        assert!((actual - expected).abs() <= 2e-6 * (1.0 + expected.abs()));
+    }
+    Ok(())
+}

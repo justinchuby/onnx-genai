@@ -1320,6 +1320,24 @@ fn compile_graph(
             eprintln!("drift-gated-rms count={}", gated_norms.len());
         }
     }
+    let mut flat_norms = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for node in graph.nodes.values() {
+            if let Some(fusion) = match_flat_stream_rms(graph, node)
+                && !skipped_views.contains(&node.id)
+                && !skipped_views.contains(&fusion.norm)
+            {
+                skipped_views.insert(fusion.norm);
+                if let Some(reshape) = fusion.private_input_view {
+                    skipped_views.insert(reshape);
+                }
+                flat_norms.insert(node.id, fusion);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!("drift-flat-stream-rms count={}", flat_norms.len());
+        }
+    }
     let mut visibility_bounds = HashMap::new();
     for id in order {
         let node = graph.node(id);
@@ -1492,6 +1510,27 @@ MAIN_FUNCTION($0) {{
         if skipped_views.contains(&id)
             || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output) || packed_update_casts.contains_key(output))
         {
+            continue;
+        }
+        if let Some(fusion) = flat_norms.remove(&id) {
+            let node = graph.node(fusion.norm);
+            let rank = logical_shape(graph, node.inputs[0].unwrap())?.len();
+            let spec = crate::layer_normalization::Spec::rms(
+                node,
+                graph.effective_opset(node).unwrap_or(0),
+                rank,
+            )
+            .expect("matched grouped RMSNormalization");
+            let input = bind_value(graph, &mut builder, &mut values, fusion.input)?;
+            let scale = bind_value(graph, &mut builder, &mut values, fusion.scale)?;
+            let result = spec.emit_flat_grouped_rms(
+                &mut builder,
+                &input,
+                &scale,
+                fusion.streams,
+                fusion.width,
+            )?;
+            values.insert(fusion.output, result);
             continue;
         }
         if let Some(fusion) = gated_norms.remove(&id) {
@@ -3524,6 +3563,96 @@ fn emit_selection(
     // and emit one matching result with the declared word or FP32 storage.
     let result = unsafe { builder.shader(&source, &bindings, &[(c"output", tensor)], None, None) }?;
     Ok(Some(result[0].clone()))
+}
+
+struct FlatStreamRms {
+    input: ValueId,
+    scale: ValueId,
+    output: ValueId,
+    norm: NodeId,
+    private_input_view: Option<NodeId>,
+    streams: i32,
+    width: i32,
+}
+
+fn match_flat_stream_rms(graph: &Graph, flatten: &Node) -> Option<FlatStreamRms> {
+    let standard = |node: &Node, op: &str| {
+        node.is_default_domain()
+            && node.op_type == op
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+    };
+    if !standard(flatten, "Reshape") || !flatten.attributes.is_empty() {
+        return None;
+    }
+    let [Some(normalized), Some(target)] = flatten.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = flatten.outputs.as_slice() else {
+        return None;
+    };
+    if !graph.is_constant_initializer(*target)
+        || graph.outputs.contains(normalized)
+        || graph.uses(*normalized).as_slice() != [(flatten.id, 0)]
+    {
+        return None;
+    }
+    let norm = graph.node(graph.value(*normalized).producer?);
+    if !standard(norm, "RMSNormalization")
+        || norm.attr("axis").and_then(|v| v.as_int()) != Some(-1)
+        || norm
+            .attr("stash_type")
+            .is_some_and(|v| v.as_int() != Some(1))
+        || !norm
+            .attributes
+            .keys()
+            .all(|name| matches!(name.as_str(), "axis" | "epsilon" | "stash_type"))
+    {
+        return None;
+    }
+    let [Some(expanded), Some(scale)] = norm.inputs.as_slice() else {
+        return None;
+    };
+    let reshape = graph.node(graph.value(*expanded).producer?);
+    if !standard(reshape, "Reshape") || !reshape.attributes.is_empty() {
+        return None;
+    }
+    let [Some(input), Some(shape)] = reshape.inputs.as_slice() else {
+        return None;
+    };
+    if !graph.is_constant_initializer(*shape)
+        || [*input, *expanded, *scale, *normalized, *output]
+            .into_iter()
+            .any(|id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    let [1, 1, streams, width] = tensor(graph, *expanded).ok()?.shape() else {
+        return None;
+    };
+    if streams < 2
+        || !(4..=2048).contains(&width)
+        || width % 4 != 0
+        || tensor(graph, *normalized).ok()?.shape() != [1, 1, streams, width]
+        || tensor(graph, *scale).ok()?.shape() != [1, 1, streams, width]
+        || tensor(graph, *input).ok()?.shape() != [1, 1, 1, streams.checked_mul(width)?]
+        || tensor(graph, *output).ok()?.shape() != tensor(graph, *input).ok()?.shape()
+    {
+        return None;
+    }
+    let rank = logical_shape(graph, *expanded).ok()?.len();
+    crate::layer_normalization::Spec::rms(norm, graph.effective_opset(norm)?, rank)?;
+    Some(FlatStreamRms {
+        input: *input,
+        scale: *scale,
+        output: *output,
+        norm: norm.id,
+        streams,
+        width,
+        private_input_view: (!graph.outputs.contains(expanded)
+            && graph.uses(*expanded).as_slice() == [(norm.id, 0)])
+        .then_some(reshape.id),
+    })
 }
 
 struct GatedRms {
