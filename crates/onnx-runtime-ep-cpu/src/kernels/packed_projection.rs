@@ -1,6 +1,6 @@
 //! Shared explicit packed-projection arithmetic and caller-lane demand.
 use super::block_quantized_matmul::{BlockFormat, linear_packed_prepared, projection_plan};
-use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch, rayon_decoded_columns};
+use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch, dispatch_decoded_columns};
 use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout};
 use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 
@@ -563,7 +563,7 @@ fn project_q8(
     } else {
         &mut *output
     };
-    rayon_decoded_columns(columns, rows, &|first, columns| {
+    dispatch_decoded_columns(columns, rows, &|first, columns| {
         for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
             let feature = first + local;
             let weights = &packed[feature * stride..(feature + 1) * stride];

@@ -13,7 +13,7 @@
 //! and AVX2 implementations compute identical integers and identical f32
 //! operation sequences, so they produce bit-identical outputs.
 use super::super::block_quantized_matmul::BlockFormat;
-use super::super::decoded_projection::{ProjectionScratch, rayon_decoded_columns};
+use super::super::decoded_projection::{ProjectionScratch, dispatch_decoded_columns};
 use super::error;
 use onnx_runtime_ep_api::Result;
 
@@ -1018,7 +1018,7 @@ fn project_with(
     let rows8_gemm_dot = rows8_gemm_dot();
     let group_stride = blocks * Q4_K_ROWS8_BYTES;
     let grouped = n / ROWS8 * ROWS8;
-    rayon_decoded_columns(columns, rows, &|first, columns| {
+    dispatch_decoded_columns(columns, rows, &|first, columns| {
         // Full 8-aligned rows8 groups first; otherwise tiles of TILE features
         // share every activation load (stopping at the next group boundary so
         // later groups stay aligned) and the rest use the single-row dot. All
@@ -1587,39 +1587,70 @@ mod tests {
         let mut repacked = vec![0; q4_k_rows8_bytes(k, n).unwrap()];
         repack_q4_k_rows8(&packed, k, n, &mut repacked).unwrap();
         let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.25 - 3.).collect();
-        for threads in [1usize, 3, 5] {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap()
-                .install(|| {
-                    for rows in [1usize, rows, GEMM_ROWS, 2 * GEMM_ROWS + 1] {
-                        let x: Vec<f32> = (0..rows * k)
-                            .map(|i| ((i * 53 % 97) as f32 - 48.) / 13.)
-                            .collect();
-                        let run = |rows8: Option<&[u8]>| {
-                            let mut backing = vec![0f32; super::super::PackedProjectionPlan::Q8K.layout(rows, k, n).unwrap().bytes() / 4];
-                            let mut scratch =
+        for threads in [0usize, 1, 3, 5] {
+            let run = || {
+                for rows in [1usize, rows, GEMM_ROWS, 2 * GEMM_ROWS + 1] {
+                    let x: Vec<f32> = (0..rows * k)
+                        .map(|i| ((i * 53 % 97) as f32 - 48.) / 13.)
+                        .collect();
+                    let run = |rows8: Option<&[u8]>| {
+                        let mut backing = vec![
+                            0f32;
+                            super::super::PackedProjectionPlan::Q8K
+                                .layout(rows, k, n)
+                                .unwrap()
+                                .bytes()
+                                / 4
+                        ];
+                        let mut scratch =
                                 super::super::super::decoded_projection::ProjectionScratch::test_binding(
                                     &mut backing,
                                 );
-                            let mut output = vec![f32::NAN; rows * n];
-                            match rows8 {
-                                Some(rows8) => project_rows8(
-                                    format, &packed, rows8, &x, rows, k, n, Some(&bias),
-                                    &mut scratch, &mut output,
-                                ),
-                                None => project(
-                                    format, &packed, &x, rows, k, n, Some(&bias), &mut scratch,
-                                    &mut output,
-                                ),
-                            }
-                            .unwrap();
-                            output.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                        };
-                        assert_eq!(run(Some(&repacked)), run(None), "threads={threads} rows={rows}");
-                    }
-                });
+                        let mut output = vec![f32::NAN; rows * n];
+                        match rows8 {
+                            Some(rows8) => project_rows8(
+                                format,
+                                &packed,
+                                rows8,
+                                &x,
+                                rows,
+                                k,
+                                n,
+                                Some(&bias),
+                                &mut scratch,
+                                &mut output,
+                            ),
+                            None => project(
+                                format,
+                                &packed,
+                                &x,
+                                rows,
+                                k,
+                                n,
+                                Some(&bias),
+                                &mut scratch,
+                                &mut output,
+                            ),
+                        }
+                        .unwrap();
+                        output.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        run(Some(&repacked)),
+                        run(None),
+                        "threads={threads} rows={rows}"
+                    );
+                }
+            };
+            if threads == 0 {
+                run();
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(run);
+            }
         }
         let mut backing = vec![
             0f32;

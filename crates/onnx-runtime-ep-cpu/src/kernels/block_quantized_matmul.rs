@@ -2053,7 +2053,7 @@ fn linear_packed_tiled<const FEATURE_TILE: usize>(
         &mut output,
         make_decoder,
         project,
-        super::decoded_projection::rayon_decoded_columns,
+        super::decoded_projection::dispatch_decoded_columns,
     )?;
     Ok(output)
 }

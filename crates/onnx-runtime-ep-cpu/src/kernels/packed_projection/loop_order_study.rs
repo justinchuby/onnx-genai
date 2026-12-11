@@ -44,7 +44,7 @@ fn block_first(
     } else {
         &mut *output
     };
-    rayon_decoded_columns(columns, rows, &|first, columns| {
+    dispatch_decoded_columns(columns, rows, &|first, columns| {
         for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
             let feature = first + local;
             values.fill(0.);

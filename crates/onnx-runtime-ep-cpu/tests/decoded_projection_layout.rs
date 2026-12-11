@@ -57,7 +57,7 @@ fn tiled_decoder_reuses_shard_state_and_preserves_partial_columns_and_bias() {
                         }
                         Ok(())
                     },
-                    decoded_projection::rayon_decoded_columns,
+                    decoded_projection::dispatch_decoded_columns,
                 )
                 .unwrap()
             });
@@ -430,7 +430,7 @@ fn caller_destination_preserves_rows_bias_zero_axes_and_guards() {
                             "multirow columns need separate transpose staging"
                         );
                     }
-                    decoded_projection::rayon_decoded_columns(columns, rows, compute)
+                    decoded_projection::dispatch_decoded_columns(columns, rows, compute)
                 },
             )
             .unwrap();

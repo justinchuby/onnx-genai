@@ -389,8 +389,8 @@ where
 /// features, not f32 elements. Callbacks must not enter a nested scheduler.
 pub(super) type DecodedShard<'a> = dyn Fn(usize, &mut [f32]) -> Result<()> + Sync + 'a;
 
-/// Default scheduling on the caller's already selected Rayon pool.
-pub(super) fn rayon_decoded_columns(
+/// Reuse native workers unless the caller explicitly selected a Rayon pool.
+pub(super) fn dispatch_decoded_columns(
     columns: &mut [f32],
     rows: usize,
     compute: &DecodedShard<'_>,
@@ -402,11 +402,31 @@ pub(super) fn rayon_decoded_columns(
         return Err(EpError::KernelFailed("decoded projection dispatch requires complete nonempty columns; supply a positive token count dividing the output buffer".into()));
     }
     let features = columns.len() / rows;
-    let per_shard = features.div_ceil(rayon::current_num_threads().max(1));
-    columns
-        .par_chunks_mut(per_shard * rows)
-        .enumerate()
-        .try_for_each(|(shard, output)| compute(shard * per_shard, output))
+    let width = active_projection_pool_width();
+    let per_shard = features.div_ceil(width);
+    if width == 1 {
+        return compute(0, columns);
+    }
+    if in_explicit_rayon_pool() {
+        return columns
+            .par_chunks_mut(per_shard * rows)
+            .enumerate()
+            .try_for_each(|(shard, output)| compute(shard * per_shard, output));
+    }
+    let failure = std::sync::Mutex::new(None);
+    let backend = crate::task_runtime::chunks_mut(columns, per_shard * rows, 1, |shard, output| {
+        if let Err(error) = compute(shard * per_shard, output) {
+            failure.lock().unwrap().get_or_insert(error);
+        }
+    });
+    onnx_runtime_ep_api::record_kernel_variant!(
+        "decoded_projection.dispatch",
+        "backend={backend:?}, rows={rows}, features={features}, planned_width={width}"
+    );
+    match failure.into_inner().unwrap() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn zeroed_f32(context: &str, buffer: &str, elements: usize) -> Result<Vec<f32>> {
@@ -774,6 +794,84 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_api::DevicePtrMut;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn column_dispatch_reuses_native_workers_and_preserves_explicit_and_nested_routes() {
+        fn check(context: impl Fn() + Sync, calls: Option<usize>) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let count = AtomicUsize::new(0);
+            let visits: Vec<_> = (0..257).map(|_| AtomicUsize::new(0)).collect();
+            let mut output = vec![f32::NAN; 257 * 3];
+            dispatch_decoded_columns(&mut output, 3, &|first, values| {
+                context();
+                assert!(values.len().is_multiple_of(3));
+                count.fetch_add(1, Ordering::Relaxed);
+                for visit in &visits[first..first + values.len() / 3] {
+                    assert_eq!(visit.fetch_add(1, Ordering::Relaxed), 0);
+                }
+                for (offset, value) in values.iter_mut().enumerate() {
+                    *value = (first * 3 + offset) as f32;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(output.iter().enumerate().all(|(i, v)| *v == i as f32));
+            assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+            if let Some(calls) = calls {
+                assert_eq!(count.load(Ordering::Relaxed), calls);
+            } else {
+                assert!(count.load(Ordering::Relaxed) > 1);
+            }
+        }
+        let parallel = active_projection_pool_width() > 1;
+        check(
+            || {
+                assert_eq!(crate::task_runtime::in_task(), parallel);
+                assert!(!in_explicit_rayon_pool());
+            },
+            (!parallel).then_some(1),
+        );
+        for width in [1, 3] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap()
+                .install(|| {
+                    check(
+                        || {
+                            assert!(in_explicit_rayon_pool());
+                            assert_eq!(rayon::current_num_threads(), width);
+                        },
+                        (width == 1).then_some(1),
+                    );
+                });
+        }
+        crate::task_runtime::for_each_range(2, 1, |_, _| {
+            let caller = std::thread::current().id();
+            check(|| assert_eq!(std::thread::current().id(), caller), Some(1));
+        });
+        let mut output = vec![0.; 257 * 3];
+        let error = dispatch_decoded_columns(&mut output, 3, &|first, _| {
+            if first == 0 {
+                Err(EpError::KernelFailed(
+                    "injected column failure; supply valid projection weights".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected column failure"));
+        for rows in [0, 2] {
+            assert!(
+                dispatch_decoded_columns(&mut output[..3], rows, &|_, _| panic!(
+                    "invalid columns must fail before callbacks"
+                ))
+                .is_err()
+            );
+        }
+        dispatch_decoded_columns(&mut [], 0, &|_, _| panic!("empty dispatch")).unwrap();
+    }
 
     #[test]
     fn operation_layout_checks_actual_pointer_alignment_and_complete_capacity() {
