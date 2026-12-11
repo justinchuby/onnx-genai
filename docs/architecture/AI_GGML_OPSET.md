@@ -230,11 +230,11 @@ so repeated picks and overlapping block memberships remain idempotent.
 
 ## TopKRows and TopKRowsMask (version 1)
 
-These signatures expose the per-query form of ggml's internal TopK row
-operation. Inputs are picks, optional scores, optional blocks, and
+These signatures expose ggml's internal TopK row operation. Inputs are picks, optional scores, optional blocks, and
 optional extra cells, with the same static shapes as TopKMask without
 the original mask input. The attributes are positive INT32-sized
-`num_cells` and optional `capacity`. Capacity defaults to the number
+`num_cells`, optional `capacity`, and optional `group_size` from 1 to 32.
+The default group size is one. Capacity defaults to the number
 of picks times the block width plus the number of extra cells, and must
 at least cover that extent.
 
@@ -243,9 +243,19 @@ or expanding blocks. Duplicate picks and duplicate block cells keep
 their slots. Invalid picks, invalid cells and trailing capacity produce
 `-1` in the INT32 list. Extra cells follow the entire pick region, with
 their original order. TopKRowsMask returns FLOAT or FLOAT16 zero for a
-valid cell and negative infinity elsewhere. Both outputs have shape
-`[B,H,T,capacity]`. The grouped ggml form that unions multiple query
-rows into one list has no wire signature yet.
+valid cell and negative infinity elsewhere. With group size one, both outputs have shape `[B,H,T,capacity]`.
+
+For group size `G > 1`, each group shares an ascending union of the
+candidates that are live for at least one query. Each candidate's block
+cells keep their order and multiplicity. Extras follow the union in
+query order and are visible only to their originating query. If `U`
+is the number of candidates, `P` is the pick count, `L` is the block
+width (one without blocks), and `A` is the extra count, capacity defaults
+to `min(U,G*P)*L + G*A` and may be larger. With
+`N = ceil(T/G)`, the list has shape `[B,H,N,capacity]` and the mask has
+shape `[B,H,N*G,capacity]`. Padded queries have no visible cells.
+The lowering uses dense per-query candidate membership while building
+the grouped lists.
 
 ## FlashAttnExt (version 1)
 

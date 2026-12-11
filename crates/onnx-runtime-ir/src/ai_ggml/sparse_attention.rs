@@ -1,3 +1,5 @@
+mod grouped_rows;
+
 use super::{emit_float_node, emit_node, glu_scalar, inline_constant, int64_vector};
 use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId, dequantize_packed::Metadata};
 
@@ -306,19 +308,11 @@ fn selection(
     })
 }
 
-fn selected_cells(
-    graph: &mut Graph,
-    picks: ValueId,
-    ps: [usize; 4],
-    selection: &Selection,
-    cells: usize,
-) -> Result<(ValueId, usize), String> {
-    let [batch, heads, rows, top] = ps;
+fn filter_picks(graph: &mut Graph, picks: ValueId, selection: &Selection) -> ValueId {
     let candidates = selection.candidates;
     let scores = selection.scores;
     let zero_i32 = i32_scalar(graph, 0);
     let candidate_end = i32_scalar(graph, candidates as i32);
-    let cell_end = i32_scalar(graph, cells as i32);
     let mut picks = bounded(graph, picks, candidates as i32);
     if let Some(scores) = scores {
         let ninf = glu_scalar(graph, f32::NEG_INFINITY);
@@ -363,6 +357,22 @@ fn selected_cells(
             [],
         );
     }
+    picks
+}
+
+fn selected_cells(
+    graph: &mut Graph,
+    picks: ValueId,
+    ps: [usize; 4],
+    selection: &Selection,
+    cells: usize,
+) -> Result<(ValueId, usize), String> {
+    let [batch, heads, rows, top] = ps;
+    let candidates = selection.candidates;
+    let zero_i32 = i32_scalar(graph, 0);
+    let candidate_end = i32_scalar(graph, candidates as i32);
+    let cell_end = i32_scalar(graph, cells as i32);
+    let picks = filter_picks(graph, picks, selection);
     let mut pick_width = top;
     let picks = if let Some((blocks, block_width)) = selection.blocks {
         pick_width = top
@@ -544,9 +554,9 @@ pub(super) fn lower_rows(graph: &mut Graph, node: &Node) -> Result<Node, String>
         || node
             .attributes
             .keys()
-            .any(|name| !matches!(name.as_str(), "num_cells" | "capacity"))
+            .any(|name| !matches!(name.as_str(), "num_cells" | "capacity" | "group_size"))
     {
-        return Err("TopKRows and TopKRowsMask take up to four input positions and attributes num_cells and capacity".into());
+        return Err("TopKRows and TopKRowsMask take up to four input positions and attributes num_cells, capacity and group_size".into());
     }
     let int_attr = |name: &str| {
         node.attr(name)
@@ -567,6 +577,44 @@ pub(super) fn lower_rows(graph: &mut Graph, node: &Node) -> Result<Node, String>
     let [batch, heads, rows, top] = ps;
     dtype(graph, *picks, "TopKRows picks", &[DataType::Int32])?;
     let selection = selection(graph, optional, &ps, cells)?;
+    let group = if node.attr("group_size").is_some() {
+        int_attr("group_size")?
+    } else {
+        1
+    };
+    if group > 32 {
+        return Err("TopKRows group_size must be from 1 through 32".into());
+    }
+    let list = node.op_type == super::TOP_K_ROWS;
+    let result_type = graph.value(*output).dtype;
+    dtype(
+        graph,
+        *output,
+        "TopKRows output",
+        if list {
+            &[DataType::Int32, DataType::Undefined]
+        } else {
+            &[DataType::Float32, DataType::Float16, DataType::Undefined]
+        },
+    )?;
+    if group > 1 {
+        let capacity = node
+            .attr("capacity")
+            .map(|_| int_attr("capacity"))
+            .transpose()?;
+        return grouped_rows::lower(
+            graph,
+            node,
+            *picks,
+            ps,
+            &selection,
+            cells,
+            group,
+            capacity,
+            list,
+            result_type,
+        );
+    }
     let expanded_width = top
         .checked_mul(selection.blocks.map_or(1, |(_, width)| width))
         .and_then(|width| width.checked_add(selection.extra.map_or(0, |(_, width)| width)))
@@ -582,19 +630,6 @@ pub(super) fn lower_rows(graph: &mut Graph, node: &Node) -> Result<Node, String>
             "TopKRows capacity {capacity} must be at least {expanded_width}"
         ));
     }
-    let list = node.op_type == super::TOP_K_ROWS;
-    let result_type = graph.value(*output).dtype;
-    dtype(
-        graph,
-        *output,
-        "TopKRows output",
-        if list {
-            &[DataType::Int32, DataType::Undefined]
-        } else {
-            &[DataType::Float32, DataType::Float16, DataType::Undefined]
-        },
-    )?;
-
     let count = int64_vector(graph, &[top as i64]);
     let sorted = graph.create_value(DataType::Int32, crate::static_shape(ps));
     let positions = graph.create_value(DataType::Int64, crate::static_shape(ps));

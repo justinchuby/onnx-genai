@@ -3510,3 +3510,123 @@ fn check_sparse_attention(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_grouped_topk_rows_cpu() -> anyhow::Result<()> {
+    check_grouped_topk_rows(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_grouped_topk_rows_metal() -> anyhow::Result<()> {
+    check_grouped_topk_rows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_grouped_topk_rows(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let mut ports = Vec::new();
+    let mut input = |name, dtype, shape: &[usize], tensor| {
+        let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+        graph.add_input(value);
+        ports.push((name, tensor));
+        Some(value)
+    };
+    let int = |shape: &[usize], values: &[i32]| {
+        let data: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Int32, shape.to_vec(), &data)
+    };
+    let picks = input(
+        "picks",
+        DataType::Int32,
+        &[1, 1, 3, 3],
+        int(&[1, 1, 3, 3], &[2, 0, 2, 3, 1, -1, 3, 2, 0])?,
+    );
+    let scores = input(
+        "scores",
+        DataType::Float32,
+        &[1, 1, 3, 4],
+        Tensor::from_f32(
+            &[1, 1, 3, 4],
+            &[
+                1.,
+                0.,
+                1.,
+                1.,
+                0.,
+                1.,
+                0.,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                1.,
+                f32::NEG_INFINITY,
+                1.,
+            ],
+        )?,
+    );
+    let blocks = input(
+        "blocks",
+        DataType::Int32,
+        &[4, 2],
+        int(&[4, 2], &[5, 1, 2, -1, 1, 4, 0, 9])?,
+    );
+    let extra = input(
+        "extra",
+        DataType::Int32,
+        &[1, 1, 3, 2],
+        int(&[1, 1, 3, 2], &[6, 7, 8, -1, 7, 3])?,
+    );
+    for (op, name, dtype, rows) in [
+        (ai_ggml::TOP_K_ROWS, "rows", DataType::Int32, 2),
+        (ai_ggml::TOP_K_ROWS_MASK, "mask", DataType::Float32, 4),
+        (ai_ggml::TOP_K_ROWS_MASK, "mask_half", DataType::Float16, 4),
+    ] {
+        let out = graph.create_named_value(name, dtype, static_shape([1, 1, rows, 12]));
+        let mut node = Node::new(NodeId(0), op, vec![picks, scores, blocks, extra], vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        for (name, value) in [("num_cells", 8), ("group_size", 2), ("capacity", 12)] {
+            node.attributes.insert(name.into(), Attribute::Int(value));
+        }
+        let mut invalid = node.clone();
+        invalid
+            .attributes
+            .insert("capacity".into(), Attribute::Int(11));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &invalid)
+                .unwrap_err()
+                .contains("capacity must be at least 12")
+        );
+        graph.insert_node(node);
+        graph.add_output(out);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let feed: Vec<_> = ports.iter().map(|(n, t)| (*n, t)).collect();
+    let actual = session.run(&feed)?;
+    let expected = [
+        5i32, 1, 2, -1, 1, 4, 6, 7, -1, -1, -1, -1, 0, -1, 7, 3, -1, -1, -1, -1, -1, -1, -1, -1,
+    ];
+    let bytes: Vec<_> = expected.into_iter().flat_map(i32::to_le_bytes).collect();
+    assert_eq!(actual[0].as_bytes(), bytes);
+    let visible: [&[usize]; 4] = [&[0, 1, 4, 5, 6, 7], &[2], &[0, 2, 3], &[]];
+    let bits: Vec<_> = visible
+        .iter()
+        .flat_map(|row| (0..12).map(move |slot| if row.contains(&slot) { 0u16 } else { 0xfc00 }))
+        .collect();
+    let mask: Vec<_> = bits
+        .iter()
+        .map(|&b| if b == 0 { 0. } else { f32::NEG_INFINITY })
+        .collect();
+    assert_eq!(actual[1].to_vec_f32(), mask);
+    assert_eq!(
+        actual[2].as_bytes(),
+        bits.into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}

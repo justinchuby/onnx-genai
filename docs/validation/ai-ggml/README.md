@@ -334,3 +334,9 @@ picks, filtered and invalid slots, block members and extras, and
 trailing capacity. An independent CPU probe invoked the pinned ggml
 internal TopK row operator for both INT32 row lists and FLOAT or FLOAT16
 visibility tensors and matched all three fixture configurations.
+
+The grouped fixture uses three query rows in groups of two. It covers
+a shared candidate union, repeated block cells, nonfinite scores and
+out-of-range cells, extras visible only to their owning row, and a
+padded final query. All three outputs were matched against the pinned
+ggml grouped internal operator.
