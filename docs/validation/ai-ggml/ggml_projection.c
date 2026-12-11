@@ -106,10 +106,29 @@ static void set_rows_reference(void) {
     }
 }
 
+// Q8_1 is an intermediate dot-product format with no ggml to_float entry.
+static void q8_1_reference(const block_q8_1 *packed, float *decoded) {
+    const struct ggml_type_traits_cpu *q4 = ggml_get_type_traits_cpu(GGML_TYPE_Q4_1);
+    require(q4->vec_dot_type == GGML_TYPE_Q8_1 && q4->vec_dot,
+            "ggml Q4_1 must provide a CPU dot product with Q8_1");
+    for (int row = 0; row < 2; ++row) {
+        for (int lane = 0; lane < QK8_1; ++lane) {
+            block_q4_1 basis = {0};
+            // d=1 and m=0 make the dot product a one-lane probe.
+            basis.d = ggml_fp32_to_fp16(1.0f);
+            basis.qs[lane % (QK4_1 / 2)] = lane < QK4_1 / 2 ? 1 : 16;
+            q4->vec_dot(QK8_1, &decoded[row * QK8_1 + lane], 0,
+                        &basis, 0, &packed[row], 0, 1);
+        }
+    }
+}
+
 static void quantized_reference(void) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    require(cpu != NULL, "cannot initialize ggml CPU decoder reference");
     for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
         const struct ggml_type_traits *traits = ggml_get_type_traits(type);
-        if (!traits->is_quantized || (!traits->to_float && type != GGML_TYPE_Q8_K)) continue;
+        if (!traits->is_quantized || (!traits->to_float && type != GGML_TYPE_Q8_K && type != GGML_TYPE_Q8_1)) continue;
         const size_t bytes = traits->type_size;
         const int64_t width = traits->blck_size;
         unsigned char *packed = malloc(2 * bytes);
@@ -120,6 +139,8 @@ static void quantized_reference(void) {
         }
         if (type == GGML_TYPE_Q8_K) {
             dequantize_row_q8_K((const block_q8_K *) packed, decoded, 2 * width);
+        } else if (type == GGML_TYPE_Q8_1) {
+            q8_1_reference((const block_q8_1 *) packed, decoded);
         } else {
             traits->to_float(packed, decoded, 2 * width);
         }
@@ -129,6 +150,7 @@ static void quantized_reference(void) {
         free(decoded);
         free(packed);
     }
+    ggml_backend_free(cpu);
 }
 
 int main(int argc, char **argv) {

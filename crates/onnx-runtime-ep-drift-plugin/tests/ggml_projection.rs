@@ -688,9 +688,7 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
             .run(&[("bank", &bank), ("ids", &indices), ("x", &activation)])
             .with_context(|| format!("execute {}", format.name()))?;
         let full = outputs[0].to_vec_f32();
-        if let Some(directory) = reference
-            && format != Format::Q8_1
-        {
+        if let Some(directory) = reference {
             let path = directory.join(format!("ggml-quant-{}.f32", format as u8));
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("read ggml decoder reference {}", path.display()))?;
@@ -947,6 +945,46 @@ fn ggml_parallel_mul_mat_metal() -> anyhow::Result<()> {
                 values
                     .into_iter()
                     .all(|value| (value - expected).abs() < 1e-5)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_split_glu_cpu() -> anyhow::Result<()> {
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    for (op, at_one) in [
+        (ai_ggml::SWIGLU, 0.7310586f32),
+        (ai_ggml::GEGLU, 0.841192f32),
+        (ai_ggml::GEGLU_ERF, 0.84134475f32),
+        (ai_ggml::GEGLU_QUICK, 0.8457958f32),
+    ] {
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let gate = graph.create_named_value("gate", DataType::Float32, static_shape([2]));
+        let up = graph.create_named_value("up", DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+        graph.add_input(gate);
+        graph.add_input(up);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(gate), Some(up)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(cpu.clone())
+            .build()
+            .with_context(|| format!("compile {op}"))?;
+        let gate = Tensor::from_f32(&[2], &[1., -1.])?;
+        let up = Tensor::from_f32(&[2], &[2., 3.])?;
+        let actual = session.run(&[("gate", &gate), ("up", &up)])?[0].to_vec_f32();
+        for (actual, expected) in actual.into_iter().zip([2. * at_one, 3. * (at_one - 1.)]) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{op}: {actual} vs {expected}"
             );
         }
     }

@@ -162,9 +162,9 @@ buffer and a shader whose grid covers just the updated rows.
   rows against scalar dots using the materialized weights. These paths
   share the portable decoder.
 - `ggml_quantized_reference_cpu` compares Native CPU decoding against ggml
-  on two blocks with varying bytes and scales for each of 26 formats.
-  Q8_1 has no upstream row decoder at the pinned revision and remains
-  covered by the row-selection test. Generate the references with
+  on two blocks with varying bytes and scales for all 27 formats.
+  Q8_1 has no upstream row decoder. Its reference uses ggml CPU dot
+  products with one-hot Q4_1 operands to recover each decoded lane. Generate the references with
   `(cd "$FIXTURE" && ./ggml_projection --quantized-reference)` before
   running the ignored tests.
 - `ggml_explicit_fused_experts_metal` uses the same real Qwen4 Q4_K bank
@@ -173,6 +173,8 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_split_glu_cpu` checks the split SwiGLU and tanh, erf, and
+  quick GeGLU outputs against analytic FLOAT values.
 - `ggml_parallel_mul_mat_metal` exercises shared-input Q8_0 projections,
   a dependent SwiGLU projection, and a dependent Slice-Swish projection
   with deterministic synthetic weights and analytic reference values.

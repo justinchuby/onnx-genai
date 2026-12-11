@@ -15,6 +15,10 @@ pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
+pub const SWIGLU: &str = "SwiGLU";
+pub const GEGLU: &str = "GeGLU";
+pub const GEGLU_QUICK: &str = "GeGLUQuick";
+pub const GEGLU_ERF: &str = "GeGLUErf";
 
 /// Preserve the encoded expert bank and routing operand across the import boundary.
 pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
@@ -30,6 +34,7 @@ pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
             return quantized::lower(graph, node);
         }
+        SWIGLU | GEGLU | GEGLU_ERF | GEGLU_QUICK => return lower_glu(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
@@ -129,6 +134,57 @@ pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.domain = RUNTIME_DOMAIN.into();
     lowered.op_type = op.into();
     lowered.version = Some(1);
+    Ok(lowered)
+}
+
+fn lower_glu(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(gate), Some(up)], [Some(output)]) =
+        (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return Err("provide separate gate and up inputs and one output".into());
+    };
+    if !node.attributes.is_empty() {
+        return Err("remove attributes; ai.ggml GLU variants use a fixed activation".into());
+    }
+    let gate = graph.value(*gate);
+    for (name, value) in [
+        ("gate", gate),
+        ("up", graph.value(*up)),
+        ("output", graph.value(*output)),
+    ] {
+        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
+            return Err(format!("{name} has type {:?}; bind FLOAT", value.dtype));
+        }
+        if let (Some(expected), Some(actual)) = (gate.tensor_shape(), value.tensor_shape())
+            && (expected.len() != actual.len()
+                || expected.iter().zip(actual).any(
+                    |(a, b)| matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b),
+                ))
+        {
+            return Err(format!(
+                "{name} shape must match the gate shape; provide equal-shaped tensors"
+            ));
+        }
+    }
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    if matches!(node.op_type.as_str(), SWIGLU | GEGLU_QUICK) {
+        lowered.op_type = SWIGLU.into();
+        lowered.version = Some(28);
+        if node.op_type == GEGLU_QUICK {
+            lowered
+                .attributes
+                .insert("alpha".into(), Attribute::Float(1.702));
+        }
+    } else {
+        lowered.op_type = GEGLU.into();
+        lowered.version = Some(29);
+        if node.op_type == GEGLU {
+            lowered
+                .attributes
+                .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+        }
+    }
     Ok(lowered)
 }
 

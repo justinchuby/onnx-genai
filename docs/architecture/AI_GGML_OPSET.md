@@ -128,12 +128,21 @@ currently accept Q2_K and Q4_K subject to their capability checks. The
 fused names describe graph contracts in this domain, including compositions
 built from several ggml operations.
 
+## Split gated activations (version 1)
+
+`SwiGLU`, `GeGLU`, `GeGLUErf`, and `GeGLUQuick` take separate, equal-shaped FLOAT
+`gate` and `up` operands and return a FLOAT tensor of that shape.
+The result is `activation(gate) * up`. The variants use SiLU, tanh GELU,
+erf GELU, and `x * sigmoid(1.702 * x)` respectively. Native lowering uses ONNX SwiGLU-28 or
+GeGLU-29. Exporters split ggml's concatenated form and account for the
+swapped layout before emitting these signatures.
+
 ## Coverage gaps
 
 The compact v1 signatures still leave per-selection input activations,
 scaled `MUL_MAT_ID_EXT`, indexed KV attention, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM, RWKV and
-additional GLU variants, have no dedicated v1 signature. Drift's packed
+ReGLU and clipped or OpenAI-style SwiGLU, have no dedicated v1 signature. Drift's packed
 rank-two projection path is currently Q8_0 and packed `GetRows` has no
 Drift lowering. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
