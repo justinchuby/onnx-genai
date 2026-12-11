@@ -4164,8 +4164,46 @@ mod tests {
         let (st_win, st_wout) = (st_w(&s_win), st_w(&s_wout));
         let st_cw = [k_conv as i64, k_conv as i64, 1];
 
-        for &seq in &[1usize, 5] {
+        // The gated intermediate is cubic in x (C * conv(B * x) of three K=512
+        // Q4_K projections), so unscaled rand_f32 inputs (|x| < 2) push its q8_0
+        // block scale past f16::MAX. The out bank must fail closed on that.
+        {
+            let seq = 1usize;
             let x = rand_f32(seq * k, 2000 + seq as u64);
+            let (x_shape, st_x) = ([1, seq, k], [(seq * k) as i64, k as i64, 1]);
+            let (y_s, p_s) = ([1, seq, n_out], [1, h, pad]);
+            let mut y = vec![0.0f32; seq * n_out];
+            let mut state = vec![0.0f32; h * pad];
+            let inputs = [
+                test_view(&x, &x_shape, &st_x),
+                test_view(&w_in, &s_win, &st_win),
+                test_view(&conv_w, &s_cw, &st_cw),
+                TensorView::absent(DataType::Float32),
+                test_view(&w_out, &s_wout, &st_wout),
+            ];
+            let mut outputs = [test_mut(&mut y, &y_s), test_mut(&mut state, &p_s)];
+            let err = full
+                .execute(&inputs, &mut outputs)
+                .expect_err("an unrepresentable q8_0 activation scale must fail closed");
+            assert!(
+                format!("{err:?}").contains("cannot be stored as finite nonzero f16"),
+                "{err:?}"
+            );
+        }
+
+        // Representability bound for the parity runs below. rand_packed Q4_K
+        // weights satisfy |w| <= d*63*15 + dmin*63 < 123 (d < 0.125,
+        // dmin < 0.0625), so with |x| < 2a every in-projection output is
+        // bounded by B = 512 * 123 * 2a, and |gated| <= B * (3 * 2) * B^2 = 6B^3
+        // (|conv_w| < 2, k_conv = 3). An f16-finite q8_0 scale needs
+        // 6B^3 / 127 <= 65504, i.e. a <= 8.8e-4; a = 2^-11 leaves ~6x margin
+        // and, being a power of two, rescales the inputs exactly.
+        const X_SCALE: f32 = 1.0 / 2048.0;
+        for &seq in &[1usize, 5] {
+            let x: Vec<f32> = rand_f32(seq * k, 2000 + seq as u64)
+                .into_iter()
+                .map(|v| v * X_SCALE)
+                .collect();
             let x_shape = [1, seq, k];
             let st_x = [(seq * k) as i64, k as i64, 1];
             let p_s = [1, h, pad];
@@ -4212,6 +4250,21 @@ mod tests {
             for (idx, (&e, &g)) in gated_ref.iter().zip(&gated).enumerate() {
                 assert_eq!(e.to_bits(), g.to_bits(), "gated seq={seq} idx={idx}");
             }
+            // Every q8_0 block the out bank quantizes meets the production scale
+            // contract (finite, nonzero once stored as f16).
+            for (block, values) in gated.chunks(32).enumerate() {
+                let scale = values.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                let stored = half::f16::from_f32(scale);
+                assert!(
+                    stored.is_finite() && stored != half::f16::ZERO,
+                    "seq={seq} gated block {block} q8_0 scale {scale} is not a finite nonzero f16; \
+                     re-derive X_SCALE"
+                );
+            }
+            assert!(
+                state_a.iter().any(|&v| v != 0.0),
+                "seq={seq} retained conv state must be nonzero"
+            );
             {
                 let mut repacked = vec![f32::NAN; seq * h];
                 let mut state_r = vec![f32::NAN; h * pad];
