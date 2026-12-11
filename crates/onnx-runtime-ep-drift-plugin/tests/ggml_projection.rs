@@ -5811,40 +5811,7 @@ fn ggml_packed_add_cpu() -> anyhow::Result<()> {
         ),
     ] {
         let block_bytes = input.len();
-        let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
-        let a = graph.create_named_value("a", DataType::Uint8, static_shape([2 * block_bytes]));
-        let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 32]));
-        let y = graph.create_named_value("y", DataType::Uint8, static_shape([2 * block_bytes]));
-        graph.add_input(a);
-        graph.add_input(b);
-        graph.add_output(y);
-        let mut node = Node::new(NodeId(0), ai_ggml::ADD, vec![Some(a), Some(b)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
-        node.attributes
-            .insert("format".into(), Attribute::String(format.into()));
-        node.attributes
-            .insert("shape".into(), Attribute::Ints(vec![2, 32]));
-        let mut invalid = node.clone();
-        invalid
-            .attributes
-            .insert("format".into(), Attribute::String("gguf:q4_k".into()));
-        let mut invalid_graph = graph.clone();
-        invalid_graph.value_mut(a).shape = static_shape([144]);
-        invalid
-            .attributes
-            .insert("shape".into(), Attribute::Ints(vec![256]));
-        assert!(
-            ai_ggml::lower(&mut invalid_graph, &invalid)
-                .unwrap_err()
-                .contains("use AddCast")
-        );
-        graph.insert_node(node);
-
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
-            .build()?;
+        let mut session = packed_add_session(format, 2 * block_bytes, &[2, 32])?;
         let a = Tensor::from_raw(DataType::Uint8, vec![2 * block_bytes], &input.repeat(2))?;
         let mut b = [-1.0; 64];
         b[..4].copy_from_slice(&values.map(|value| value - 1.0));
@@ -5864,6 +5831,90 @@ fn ggml_packed_add_cpu() -> anyhow::Result<()> {
             format!("{error:#}").contains("cannot encode block 1"),
             "{error:#}"
         );
+    }
+    Ok(())
+}
+
+fn packed_add_session(
+    format: &str,
+    block_bytes: usize,
+    shape: &[usize],
+) -> anyhow::Result<InferenceSession> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let a = graph.create_named_value("a", DataType::Uint8, static_shape([block_bytes]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape(shape.iter().copied()));
+    let y = graph.create_named_value("y", DataType::Uint8, static_shape([block_bytes]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), ai_ggml::ADD, vec![Some(a), Some(b)], vec![y]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("format".into(), Attribute::String(format.into()));
+    node.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(shape.iter().map(|&n| n as i64).collect()),
+    );
+    let mut invalid = node.clone();
+    invalid
+        .attributes
+        .insert("format".into(), Attribute::String("gguf:q4_k".into()));
+    let mut invalid_graph = graph.clone();
+    invalid_graph.value_mut(a).shape = static_shape([144]);
+    invalid
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![256]));
+    assert!(
+        ai_ggml::lower(&mut invalid_graph, &invalid)
+            .unwrap_err()
+            .contains("use AddCast")
+    );
+    graph.insert_node(node);
+
+    InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()
+        .map_err(Into::into)
+}
+
+#[test]
+fn ggml_low_bit_packed_add_cpu() -> anyhow::Result<()> {
+    for (format, width, expected) in [
+        (
+            "gguf:q1_0",
+            128,
+            [vec![0, 0x24, 0xfe], vec![0xff; 15]].concat(),
+        ),
+        (
+            "gguf:q2_0",
+            64,
+            [vec![0, 0x3c, 0x54], vec![0x55; 14], vec![0x95]].concat(),
+        ),
+        (
+            "gguf:tq1_0",
+            256,
+            [vec![43], vec![128; 47], vec![127; 3], vec![130, 0, 0x3c]].concat(),
+        ),
+        (
+            "gguf:tq2_0",
+            256,
+            [vec![0x54], vec![0x55; 62], vec![0x95, 0, 0x3c]].concat(),
+        ),
+    ] {
+        let mut session = packed_add_session(format, expected.len(), &[width])?;
+        let a = Tensor::from_raw(
+            DataType::Uint8,
+            vec![expected.len()],
+            &vec![0; expected.len()],
+        )?;
+        let mut b = vec![0.0; width];
+        b[0] = -1.0;
+        b[width - 1] = 1.0;
+        let b = Tensor::from_f32(&[width], &b)?;
+        let out = session.run(&[("a", &a), ("b", &b)])?;
+        assert_eq!(out[0].as_bytes(), expected, "{format}");
     }
     Ok(())
 }

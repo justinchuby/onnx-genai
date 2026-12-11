@@ -1,10 +1,10 @@
+use super::dequantize_packed::decoder;
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node,
     ai_ggml::{PACKED_ADD, packed_add_can_encode},
     dequantize_packed::{Format, Metadata},
 };
-use onnx_runtime_quantization::dequantize_gguf_block;
 
 use crate::dtype::{to_dense, to_dense_f32_widen, write_dense};
 
@@ -23,7 +23,7 @@ impl KernelFactory for Factory {
         let metadata = Metadata::from_node(node).map_err(invalid)?;
         if !packed_add_can_encode(metadata.format()) || metadata.dtype() != DataType::Float32 {
             return Err(invalid(
-                "use Q4_0, Q4_1, Q5_0, Q5_1 or Q8_0 with FLOAT accumulation",
+                "use an encodable GGUF format with FLOAT accumulation",
             ));
         }
         Ok(Box::new(PackedAdd { metadata }))
@@ -58,18 +58,20 @@ impl Kernel for PackedAdd {
         encoded.resize(meta.packed_bytes(), 0);
         let format = meta.format();
         let (width, bytes) = format.block();
-        let mut values = [0.0; 32];
+        let decode = decoder(format);
+        let mut scratch = [0.0; 256];
+        let values = &mut scratch[..width];
         for (index, ((src, addend), dst)) in packed
             .chunks_exact(bytes)
             .zip(rhs.chunks_exact(width))
             .zip(encoded.chunks_exact_mut(bytes))
             .enumerate()
         {
-            dequantize_gguf_block(format, src, &mut values).map_err(invalid)?;
+            decode(src, values);
             for (value, addend) in values.iter_mut().zip(addend) {
                 *value += addend;
             }
-            if !encode_block(format, &values, dst) {
+            if !encode_block(format, values, dst) {
                 return Err(invalid(format!(
                     "cannot encode block {index}; bind finite inputs with representable block normalization"
                 )));
@@ -81,7 +83,7 @@ impl Kernel for PackedAdd {
 
 // Match the ggml scalar encoders, including first signed peak on ties
 // and first extrema on equal values (which preserves signed zero).
-fn encode_block(format: Format, values: &[f32; 32], bytes: &mut [u8]) -> bool {
+fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
     let mut peak = 0.0_f32;
     let mut min = f32::MAX;
     let mut max = -f32::MAX;
@@ -99,7 +101,21 @@ fn encode_block(format: Format, values: &[f32; 32], bytes: &mut [u8]) -> bool {
             max = value;
         }
     }
+    if format == Format::Q1_0 {
+        let scale = values.iter().map(|value| value.abs()).sum::<f32>() / values.len() as f32;
+        if !scale.is_finite() {
+            return false;
+        }
+        bytes[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+        for (byte, lanes) in bytes[2..].iter_mut().zip(values.chunks_exact(8)) {
+            *byte = lanes.iter().enumerate().fold(0, |bits, (lane, &value)| {
+                bits | (u8::from(value >= 0.0) << lane)
+            });
+        }
+        return true;
+    }
     let scale = match format {
+        Format::Q2_0 | Format::Tq1_0 | Format::Tq2_0 => peak.abs(),
         Format::Q4_0 => peak / -8.0,
         Format::Q4_1 => (max - min) / 15.0,
         Format::Q5_0 => peak / -16.0,
@@ -111,7 +127,46 @@ fn encode_block(format: Format, values: &[f32; 32], bytes: &mut [u8]) -> bool {
     if !scale.is_finite() || !inv.is_finite() {
         return false;
     }
-    bytes[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+    let scale_bytes = half::f16::from_f32(scale).to_le_bytes();
+    let trit = |index: usize| ((values[index] * inv).round() as i32 + 1) as u8;
+    match format {
+        Format::Q2_0 => {
+            bytes[..2].copy_from_slice(&scale_bytes);
+            for (i, byte) in bytes[2..].iter_mut().enumerate() {
+                *byte = (0..4).fold(0, |bits, lane| {
+                    bits | (trit(i * 4 + lane).min(3) << (lane * 2))
+                });
+            }
+            return true;
+        }
+        Format::Tq1_0 => {
+            for (start, stride, digits, out) in [(0, 32, 5, 0), (160, 16, 5, 32), (240, 4, 4, 48)] {
+                for lane in 0..stride {
+                    let mut code = (0..digits).fold(0u16, |q, d| {
+                        q * 3 + u16::from(trit(start + lane + d * stride))
+                    });
+                    if digits == 4 {
+                        code *= 3;
+                    }
+                    bytes[out + lane] = (code * 256).div_ceil(243) as u8;
+                }
+            }
+            bytes[52..].copy_from_slice(&scale_bytes);
+            return true;
+        }
+        Format::Tq2_0 => {
+            for (i, byte) in bytes[..64].iter_mut().enumerate() {
+                let base = (i / 32) * 128 + i % 32;
+                *byte = (0..4).fold(0, |bits, plane| {
+                    bits | ((trit(base + plane * 32) & 3) << (plane * 2))
+                });
+            }
+            bytes[64..].copy_from_slice(&scale_bytes);
+            return true;
+        }
+        _ => {}
+    }
+    bytes[..2].copy_from_slice(&scale_bytes);
     if format == Format::Q8_0 {
         for (byte, value) in bytes[2..].iter_mut().zip(values) {
             *byte = (value * inv).round() as i8 as u8;

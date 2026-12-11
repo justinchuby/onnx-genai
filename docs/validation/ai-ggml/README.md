@@ -568,3 +568,7 @@ signed Q8_0 lanes, zero blocks, and two logical rows.
 The scalar Q8_0 reference also checks exact ties. The native runtime
 fixture exercises the same graph and rejects a nonfinite second block.
 Packed output currently runs on Native CPU.
+
+Run `"$FIXTURE/ggml_projection" --low-bit-packed-add` to check 156
+output bytes across Q1_0, Q2_0, TQ1_0 and TQ2_0. The fixture exercises
+sign packing, two-bit lanes, base-three digits and the scale fields.

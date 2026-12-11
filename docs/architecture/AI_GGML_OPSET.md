@@ -144,7 +144,8 @@ in B. Packed AddCast takes rank-one UINT8 A with `format` and logical
 `shape` attributes, and requires B to match that logical shape.
 
 Packed `Add` uses the same attributes and shape rules as packed
-`AddCast`. For Q4_0, Q4_1, Q5_0, Q5_1, and Q8_0, Native CPU decodes A,
+`AddCast`. Native CPU supports Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+TQ1_0, and TQ2_0. It decodes A,
 adds in FLOAT, and encodes the output into a UINT8 vector with A's
 format and length. The portable Q8_0 encoder uses the ggml scalar
 reference's halfway-away-from-zero rounding. Packed Add rejects a

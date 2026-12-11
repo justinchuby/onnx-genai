@@ -1049,7 +1049,65 @@ static void packed_add_reference(void) {
     ggml_free(ctx);
 }
 
+static void low_bit_packed_add_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize low-bit packed Add graph");
+    const enum ggml_type formats[] = {
+        GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    };
+    for (int f = 0; f < 4; ++f) {
+        const int width = ggml_blck_size(formats[f]);
+        struct ggml_tensor *a = ggml_new_tensor_1d(ctx, formats[f], width);
+        struct ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        memset(a->data, 0, ggml_nbytes(a));
+        memset(b->data, 0, ggml_nbytes(b));
+        ((float *) b->data)[0] = -1.f;
+        ((float *) b->data)[width - 1] = 1.f;
+        struct ggml_tensor *sum = ggml_add(ctx, a, b);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, sum);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU low-bit packed Add failed");
+        uint8_t expected[66] = {0};
+        switch (formats[f]) {
+            case GGML_TYPE_Q1_0:
+                expected[1] = 0x24;
+                memset(expected + 2, 0xff, 16);
+                expected[2] = 0xfe;
+                break;
+            case GGML_TYPE_Q2_0:
+                expected[1] = 0x3c;
+                memset(expected + 2, 0x55, 16);
+                expected[2] = 0x54;
+                expected[17] = 0x95;
+                break;
+            case GGML_TYPE_TQ1_0:
+                memset(expected, 128, 48);
+                memset(expected + 48, 127, 4);
+                expected[0] = 43;
+                expected[51] = 130;
+                expected[53] = 0x3c;
+                break;
+            case GGML_TYPE_TQ2_0:
+                memset(expected, 0x55, 64);
+                expected[0] = 0x54;
+                expected[63] = 0x95;
+                expected[65] = 0x3c;
+                break;
+            default: require(false, "unexpected low-bit packed reference format");
+        }
+        require(memcmp(sum->data, expected, ggml_nbytes(sum)) == 0,
+                "ggml low-bit packed Add bytes differed");
+    }
+    puts("ggml low-bit packed Add matched all 156 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--low-bit-packed-add") == 0) {
+        low_bit_packed_add_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--packed-add") == 0) {
         packed_add_reference();
         return 0;
