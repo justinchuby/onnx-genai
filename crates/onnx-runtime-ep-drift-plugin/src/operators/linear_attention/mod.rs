@@ -1031,6 +1031,7 @@ impl Spec {
         outputs: &[(Vec<usize>, crate::drift::builder::Tensor)],
         gate_transposes: [Option<[i32; 2]>; 2],
         value_view: Option<([i32; 3], bool)>,
+        subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
 
@@ -1144,6 +1145,7 @@ impl Spec {
             gates,
             [&decay_storage, &beta_storage].map(|gate| gate.as_ref().map(|(_, storage)| *storage)),
             flat_value,
+            subgroup && builder.supports_x_workgroup(shader::TILED_STATE_WORKGROUP)?,
         )?;
         let enabled = [true, true, true, self.past, self.decay, self.beta];
         let bindings = enabled
@@ -1180,7 +1182,7 @@ impl Spec {
                 &sources,
                 &targets,
                 Some(program.grid.map(|n| n as u32)),
-                None,
+                program.workgroup,
             )
         }?;
         values

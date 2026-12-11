@@ -1555,6 +1555,7 @@ fn compile_graph(
                         .flatten()
                         .and_then(|id| recurrent_value_views.get(&id))
                         .copied(),
+                    subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
             values.extend(node.output_values().zip(results));

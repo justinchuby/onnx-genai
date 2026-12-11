@@ -37,6 +37,7 @@ pub(super) fn compile(
         outputs,
         grid,
         source,
+        ..
     } = recurrent_program(geometry, scale, gates)?;
     let product = checked_product;
     let tokens = product(batch_count, sequence)?;
@@ -195,10 +196,15 @@ pub(super) fn compile(
     }
 }
 
+const TILED_VALUE_SLICES: i32 = 8;
+const TILED_KEY_PARTS: i32 = 16;
+pub(super) const TILED_STATE_WORKGROUP: u32 = (TILED_VALUE_SLICES * TILED_KEY_PARTS) as u32;
+
 pub(super) struct RecurrentProgram {
     pub(super) inputs: Vec<ShaderPort<'static>>,
     pub(super) outputs: Vec<ShaderPort<'static>>,
     pub(super) grid: [i32; 3],
+    pub(super) workgroup: Option<[u32; 3]>,
     pub(super) source: String,
 }
 
@@ -212,7 +218,7 @@ pub(super) fn recurrent_program(
     scale: f32,
     gates: GateInputs,
 ) -> Result<RecurrentProgram> {
-    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false)
+    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false)
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +234,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     gates: GateInputs,
     [decay_storage, beta_storage]: [Option<GateStorage>; 2],
     flat_value: bool,
+    tiled_state: bool,
 ) -> Result<RecurrentProgram> {
     let [
         batch_count,
@@ -441,6 +448,89 @@ MAIN_FUNCTION($0) {{
     } else {
         format!("args.v.Read({value_head}, token_row, slice)")
     };
+    if tiled_state
+        && flat_state
+        && past
+        && present
+        && !trajectory
+        && activation.is_none()
+        && key_width >= 4 * TILED_KEY_PARTS
+        && slices >= TILED_VALUE_SLICES
+        && decay == 1
+        && beta != 0
+        && query_group == 1
+        && !gates.decay_softplus
+        && !gates.beta_sigmoid
+    {
+        let parts = TILED_KEY_PARTS;
+        let value_slices = TILED_VALUE_SLICES;
+        let group = TILED_STATE_WORKGROUP as i32;
+        let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
+        let beta_read = read_gate("beta", beta_head, beta_storage);
+        let decay_read = read_gate("decay", &decay_head, decay_storage);
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  __local float4 partial[{group}];
+  __local float4 delta[{value_slices}];
+  int local = ucl::GetLocalId<0>();
+  int v_lane = local % {value_slices};
+  int part = local / {value_slices};
+  int slice = ucl::GetGroupId<0>() * {value_slices} + v_lane;
+  int row = ucl::GetGlobalId<1>();
+  int token_row = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float factor = exp({decay_read});
+  float4 retrieved = ucl::Init<float4>(0.0f);
+  if (slice < {slices}) {{
+    for (int key_dim = part; key_dim < {key_width}; key_dim += {parts}) {{
+      int offset = (row * {key_width} + key_dim) * {slices} + slice;
+      float4 prior = args.past.Read(0, 0, offset) * factor;
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      retrieved += prior * key;
+    }}
+  }}
+  partial[local] = retrieved;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0 && slice < {slices}) {{
+    for (int i = 1; i < {parts}; ++i) retrieved += partial[i * {value_slices} + v_lane];
+    delta[v_lane] = ({value_read} - retrieved) * {beta_read};
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  float4 readout = ucl::Init<float4>(0.0f);
+  if (slice < {slices}) {{
+    float4 update = delta[v_lane];
+    for (int key_dim = part; key_dim < {key_width}; key_dim += {parts}) {{
+      int offset = (row * {key_width} + key_dim) * {slices} + slice;
+      float4 state = args.past.Read(0, 0, offset) * factor;
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+      state += update * key;
+      readout += state * query;
+      args.present.Write(state, 0, 0, offset);
+    }}
+  }}
+  partial[local] = readout;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0 && slice < {slices}) {{
+    for (int i = 1; i < {parts}; ++i) readout += partial[i * {value_slices} + v_lane];
+    float4 result = readout * {scale:e}f;
+    args.dst.Write(result, head, token_row, slice);
+  }}
+}}
+"#
+        );
+        let tiles = 1 + (slices - 1) / value_slices;
+        return Ok(RecurrentProgram {
+            inputs,
+            outputs,
+            grid: [product(tiles, group)?, rows, 1],
+            workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+            source,
+        });
+    }
     source.push_str(&format!("    float4 delta = {value_read};\n"));
     let decay_state = match decay {
         1 => "      state[key_dim] = state[key_dim] * factor;\n".into(),
@@ -577,6 +667,7 @@ MAIN_FUNCTION($0) {{
         inputs,
         outputs,
         grid: [rows, slices, 1],
+        workgroup: None,
         source,
     })
 }

@@ -3497,7 +3497,7 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    for (width, key_width) in [(3, 1), (4, 1), (4, 4)] {
+    for (width, key_width) in [(3, 1), (4, 1), (4, 4), (36, 132)] {
         let mut graph = ir();
         graph.opset_imports.insert(String::new(), 29);
         let scalar = |graph: &mut onnx_runtime_ir::Graph| {
@@ -3556,7 +3556,7 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
         qk_values[key_width - 1] = 1.0;
         let mut values = vec![
             qk_values,
-            vec![2., 4., 6., 8.][..width].to_vec(),
+            (1..=width).map(|lane| 2.0 * lane as f32).collect(),
             vec![4.; width * key_width],
             vec![0.5_f32.ln()],
             vec![0.5],
