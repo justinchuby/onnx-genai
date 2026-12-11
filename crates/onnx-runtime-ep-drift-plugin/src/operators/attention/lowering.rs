@@ -850,6 +850,7 @@ pub(crate) fn score_softmax_value_decode(
     key: crate::drift::builder::Value,
     mask: crate::drift::builder::Value,
     scale: f32,
+    mask_limit: Option<crate::drift::builder::Value>,
     flat_key: Option<([i32; 4], super::FlatCache)>,
     value: crate::drift::builder::Value,
     flat_value: Option<([i32; 4], super::FlatCache)>,
@@ -866,6 +867,12 @@ pub(crate) fn score_softmax_value_decode(
     let head_group = heads / kh;
     let group = ((width / 4 + 31) / 32) * 32;
     let blocks = keys / 4;
+    let active = if mask_limit.is_some() {
+        "args.limit.Read(0, 0, 0, 0).x".to_owned()
+    } else {
+        blocks.to_string()
+    };
+    let max_pass = SOFTMAX_MAX.replace("args.scores.Slices()", "active_blocks");
     let start = format!(r#"
 MAIN_FUNCTION($0) {{
   threadgroup float4 probabilities[{blocks}];
@@ -874,7 +881,8 @@ MAIN_FUNCTION($0) {{
   int y = ucl::GetGlobalId<1>();
   int slice = ucl::GetLocalId<0>();
   int value_head = y / {head_group};
-  for (int block = slice; block < {blocks}; block += {group}) {{
+  int active_blocks = {active};
+  for (int block = slice; block < active_blocks; block += {group}) {{
     int4 visible = args.mask.Read(0, 0, block, 0);
     float4 score = float4(0.0f);
     if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
@@ -904,6 +912,8 @@ MAIN_FUNCTION($0) {{
     float nan_value = 0.0f;
 "#);
     let softmax_end = SOFTMAX_END
+        .replacen("slice < args.scores.Slices()", "slice < active_blocks", 1)
+        .replace("\n  for (int slice = 0; slice < args.scores.Slices();", "\n  int output_blocks = nonfinite ? args.scores.Slices() : active_blocks;\n  for (int slice = 0; slice < output_blocks;")
         .replace("args.output::zero_value", "ucl::Init<float4>(0.0f)")
         .replace("args.output.Write(result, x, y, slice, 0);", "probabilities[slice] = result; if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = slice + 1;");
     let read_value = flat_value.map_or_else(
@@ -924,14 +934,18 @@ MAIN_FUNCTION($0) {{
   args.output.Write(sum, x, y, slice, 0);
 }}
 "#);
-    let source = [start.as_str(), SOFTMAX_MAX, SOFTMAX_TOTAL, &softmax_end, &end].concat()
+    let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end].concat()
         .replace("args.scores.Slices()", &blocks.to_string())
         .replace("args.scores.Channels()", &keys.to_string())
         .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
     // One workgroup owns one head, and each active lane writes one output slice.
+    let mut inputs = vec![(c"query", &query), (c"key", &key), (c"mask", &mask), (c"values", &value)];
+    if let Some(limit) = &mask_limit {
+        inputs.push((c"limit", limit));
+    }
     let outputs = unsafe {
-        builder.shader(&source, &[(c"query", &query), (c"key", &key), (c"mask", &mask), (c"values", &value)],
+        builder.shader(&source, &inputs,
             &[(c"output", output)], Some([group as u32, heads as u32, 1]),
             Some([group as u32, 1, 1]))?
     };

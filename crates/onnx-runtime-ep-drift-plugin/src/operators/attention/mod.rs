@@ -225,19 +225,20 @@ impl AttentionSpec {
         let value_layout = flat_value.map(|storage| ([1, batch * kh, keys, vd], storage));
         let key_layout = flat_key.map(|storage| ([1, batch * kh, keys, depth], storage));
         let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
-        // Bound the serial softmax scan and the shared score row to 1 KiB.
+        // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
+        // scratch row without scanning its invisible tail.
+        let max_keys = if mask_limit.is_some() { 1024 } else { 256 };
         let fuse_scores = metal_subgroup
             && batch == 1
             && queries == 1
             && past == 0
             && !self.causal
             && bool_mask
-            && mask_limit.is_none()
             && window <= 0
             && f32::from_bits(softcap as u32) == 0.0
             && scalar == 0
             && depth % 4 == 0
-            && (4..=256).contains(&keys)
+            && (4..=max_keys).contains(&keys)
             && keys % 4 == 0
             && (4..=512).contains(&vd)
             && vd % 4 == 0
@@ -250,6 +251,7 @@ impl AttentionSpec {
                 key.clone(),
                 mask.expect("fused decode needs a bool mask").tensor,
                 f32::from_bits(scale as u32),
+                mask_limit,
                 key_layout,
                 value.clone(),
                 value_layout,

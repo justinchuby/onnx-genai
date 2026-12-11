@@ -2815,17 +2815,22 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
+    check_shared_attention_mask_bound(1024)?;
+    check_shared_attention_mask_bound(1025)
+}
+
+fn check_shared_attention_mask_bound(keys: i32) -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
     let mut graph = ir();
     graph.opset_imports.insert(String::new(), 24);
     let q = value(&mut graph, 0, [1, 1, 1, 4]);
-    let k = value(&mut graph, 1, [1, 1, 1025, 4]);
-    let v = value(&mut graph, 2, [1, 1, 1025, 4]);
-    let visibility = value(&mut graph, 3, [1, 1, 1, 1025]);
+    let k = value(&mut graph, 1, [1, 1, keys, 4]);
+    let v = value(&mut graph, 2, [1, 1, keys, 4]);
+    let visibility = value(&mut graph, 3, [1, 1, 1, keys]);
     let zero = graph.create_value(DataType::Float32, static_shape([]));
-    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, 1025]));
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, keys as usize]));
     for id in [q, k, v, visibility, zero] {
         graph.add_input(id);
     }
@@ -2842,12 +2847,12 @@ fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow
     }
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let mut values = vec![
-        vec![1.; 4], vec![0.; 1025 * 4], vec![0.; 1025 * 4],
-        vec![0.; 1025], vec![0.], vec![0.; 4], vec![0.; 4],
+        vec![1.; 4], vec![0.; keys as usize * 4], vec![0.; keys as usize * 4],
+        vec![0.; keys as usize], vec![0.], vec![0.; 4], vec![0.; 4],
     ];
     values[2][..4].fill(2.);
     values[2][32..36].fill(6.);
-    values[1][1024 * 4] = f32::NAN;
+    values[1][(keys as usize - 1) * 4] = f32::NAN;
     values[3][0] = 1.;
     values[3][8] = 1.;
     host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
@@ -2861,6 +2866,18 @@ fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow
     host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
     assert_eq!(values[5], [0.; 4]);
     assert_eq!(values[6], [0.; 4]);
+    values[1][0] = f32::NAN;
+    values[3][0] = 1.;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+    assert!(values[5].iter().chain(&values[6]).all(|x| x.is_nan()));
+    let last = keys as usize - 1;
+    values[3][0] = 0.;
+    values[3][last] = 1.;
+    values[1][last * 4] = 0.;
+    values[2][last * 4..last * 4 + 4].fill(9.);
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+    assert_eq!(values[5], [9.; 4]);
+    assert_eq!(values[6], [9.; 4]);
     Ok(())
 }
 
