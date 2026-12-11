@@ -9369,3 +9369,48 @@ fn ggml_mul_mat_q8_activation_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_q8_activation_checkpoint_boundary_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
+    let w = graph.create_named_value("w", DataType::Uint8, static_shape([34]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes.extend([
+        ("format".into(), Attribute::String(b"gguf:q8_0".to_vec())),
+        ("shape".into(), Attribute::Ints(vec![1, 32])),
+        (
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_0".to_vec()),
+        ),
+    ]);
+    graph.insert_node(node);
+
+    // Retain the maximum and the only differing quantized lane from
+    // activation block 28 of the SmolLM2 Q8_0 blk.2.ffn_down projection.
+    let mut activation = [0.; 64];
+    activation[12] = f32::from_bits(0x3dd5_802f);
+    activation[15] = f32::from_bits(0x3e78_c1f3);
+    activation[32 + 12] = f32::from_bits(0x3dd5_8026);
+    activation[32 + 15] = f32::from_bits(0x3e78_c1f2);
+    let mut packed = [0; 34];
+    packed[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    packed[2 + 12] = 1;
+    let x = Tensor::from_f32(&[2, 32], &activation)?;
+    let w = Tensor::from_raw(DataType::Uint8, vec![34], &packed)?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let outputs = session.run(&[("x", &x), ("w", &w)])?;
+    // ggml quantize_row_q8_0_ref emits the same scale and distinct codes.
+    let scale = half::f16::from_bits(0x17d6).to_f32();
+    assert_eq!(outputs[0].to_vec_f32(), [55. * scale, 54. * scale]);
+    Ok(())
+}

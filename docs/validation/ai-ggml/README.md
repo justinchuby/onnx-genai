@@ -754,8 +754,20 @@ them away from zero. After aligning Native's reciprocal multiplication
 with the reference, all seven first-layer projections matched the
 scalar-quantizer llama.cpp run within 0.000004 max absolute error.
 The full prefill row still differed by 0.665 maximum absolute and
-0.240 RMS against that scalar-quantizer build. Full-model Q8_0
-activation parity remains open.
+0.240 RMS against that scalar-quantizer build.
+
+A prefill trace located the first projection with an output error over
+0.001 at `blk.2.ffn_down.weight` (zero-based layer index). Its two FLOAT
+inputs differed by at most 0.000004. Applying the same ggml scalar
+quantizer to both inputs changed exactly one Q8_0 code, lane 12 of
+flattened activation block 28, from 54 to 55. The stored scale was the
+same on both inputs. Replaying both packed inputs with the same
+weights and scaled integer dot arithmetic reproduced the 0.001263
+maximum output difference. The replay matched each source's own
+projection within 0.000065 maximum absolute error. The boundary fixture
+keeps the two observed values and block maxima and checks both results
+through the public MulMat wire path. Full-model quantized activation
+parity remains open.
 
 Run `"$FIXTURE/ggml_projection" --dense-mul-mat` for FLOAT, FLOAT16
 and BFLOAT16 weight references with FLOAT activations. The rank-four
