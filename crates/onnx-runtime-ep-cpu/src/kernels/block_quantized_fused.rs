@@ -37,6 +37,7 @@ use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
 use super::activations::silu_f32_chunk;
+use super::block_quantized_matmul::Rows8Bank;
 use super::block_quantized_matmul::{
     BlockFormat, PackedProjectionRows, choose_fused_col_chunk, optional_int_attr,
     project_col_strip_serial, required_positive_attr, run_bounded_fused_tiles,
@@ -88,6 +89,9 @@ impl FusedBankArithmetic {
         }
     }
 }
+
+/// A bank's governed persistent rows8 repack, held for one execution.
+type Rows8Weight = std::sync::Arc<super::weight_cache::GrantedWeight<Vec<u8>>>;
 
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut f32);
@@ -221,50 +225,17 @@ fn bank_integer_dots(
         .collect()
 }
 
-/// One quantized copy of the activation rows per distinct integer arithmetic,
-/// shared by every bank using it (quantize once per operator, not per bank).
-struct QuantizedActivations {
-    entries: Vec<(ActivationArithmetic, usize, Vec<u8>)>,
-}
+/// Distinct integer activation arithmetics in one operator (`q8_0`, `q8_k`).
+const MAX_DISTINCT_ARITHMETICS: usize = 2;
 
-impl QuantizedActivations {
-    fn new(
-        op: &str,
-        dots: &[Option<IntegerRowDot>],
-        x: &[f32],
-        rows: usize,
-        k: usize,
-    ) -> Result<Self> {
-        let mut entries: Vec<(ActivationArithmetic, usize, Vec<u8>)> = Vec::new();
-        for dot in dots.iter().flatten() {
-            if entries.iter().any(|entry| entry.0 == dot.arithmetic()) {
-                continue;
-            }
-            let (bytes, stride) = quantize_rows(op, *dot, x, rows, k)?;
-            entries.push((dot.arithmetic(), stride, bytes));
-        }
-        Ok(Self { entries })
-    }
-
-    fn rows(&self, arithmetic: ActivationArithmetic) -> (&[u8], usize) {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.0 == arithmetic)
-            .expect("every integer bank arithmetic is quantized before projection");
-        (&entry.2, entry.1)
-    }
-}
-
-/// Quantize `rows` activation rows of depth `k` once under `dot`'s arithmetic;
-/// returns the bytes and the per-row stride.
-fn quantize_rows(
+/// Per-row stride and total bytes of `rows` activation rows of depth `k`
+/// quantized under `dot`'s arithmetic.
+fn quantized_geometry(
     op: &str,
     dot: IntegerRowDot,
-    x: &[f32],
     rows: usize,
     k: usize,
-) -> Result<(Vec<u8>, usize)> {
+) -> Result<(usize, usize)> {
     let overflow = || {
         op_err(
             op,
@@ -275,17 +246,192 @@ fn quantize_rows(
         )
     };
     let stride = dot.activation_bytes(k).ok_or_else(overflow)?;
-    let mut bytes = vec![0u8; stride.checked_mul(rows).ok_or_else(overflow)?];
+    Ok((stride, stride.checked_mul(rows).ok_or_else(overflow)?))
+}
+
+/// Declared quantized-activation workspace bytes for the integer banks in
+/// `dots` consuming one `[rows, k]` input: one buffer per distinct arithmetic.
+fn quantized_bytes(
+    op: &str,
+    dots: &[Option<IntegerRowDot>],
+    rows: usize,
+    k: usize,
+) -> Result<usize> {
+    let mut seen: [Option<ActivationArithmetic>; MAX_DISTINCT_ARITHMETICS] =
+        [None; MAX_DISTINCT_ARITHMETICS];
+    let mut total = 0usize;
+    for dot in dots.iter().flatten() {
+        if seen.contains(&Some(dot.arithmetic())) {
+            continue;
+        }
+        let slot = seen.iter_mut().find(|slot| slot.is_none()).ok_or_else(|| {
+            op_err(op, "more distinct integer activation arithmetics than q8_0 and q8_k; declare at most those two")
+        })?;
+        *slot = Some(dot.arithmetic());
+        total = total
+            .checked_add(quantized_geometry(op, *dot, rows, k)?.1)
+            .ok_or_else(|| op_err(op, format!("quantized activation storage for rows={rows}, K={k} overflows usize; reduce the batch or sequence length")))?;
+    }
+    Ok(total)
+}
+
+/// One quantized copy of the activation rows per distinct integer arithmetic,
+/// shared by every bank using it (quantize once per operator, not per bank),
+/// carved from the operator's declared quantized-activation workspace.
+struct QuantizedActivations<'a> {
+    entries: [Option<(ActivationArithmetic, usize, &'a [u8])>; MAX_DISTINCT_ARITHMETICS],
+}
+
+impl<'a> QuantizedActivations<'a> {
+    /// `storage` must hold at least [`quantized_bytes`] for the same `dots`,
+    /// `rows` and `k`; every used byte is overwritten.
+    fn new(
+        op: &str,
+        dots: &[Option<IntegerRowDot>],
+        x: &[f32],
+        rows: usize,
+        k: usize,
+        storage: &'a mut [u8],
+    ) -> Result<Self> {
+        let mut entries = [None; MAX_DISTINCT_ARITHMETICS];
+        let mut rest = storage;
+        for dot in dots.iter().flatten() {
+            if entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.0 == dot.arithmetic())
+            {
+                continue;
+            }
+            let (stride, bytes) = quantized_geometry(op, *dot, rows, k)?;
+            if rest.len() < bytes {
+                return Err(op_err(
+                    op,
+                    format!(
+                        "quantized activation workspace has {} bytes left but {} rows of K={k} need {bytes}; bind the workspace declared by workspace_requirement",
+                        rest.len(),
+                        dot.arithmetic().name()
+                    ),
+                ));
+            }
+            let (target, tail) = std::mem::take(&mut rest).split_at_mut(bytes);
+            rest = tail;
+            quantize_rows_into(*dot, x, rows, k, stride, target)?;
+            let target: &'a [u8] = target;
+            let slot = entries.iter_mut().find(|slot| slot.is_none()).ok_or_else(|| {
+                op_err(op, "more distinct integer activation arithmetics than q8_0 and q8_k; declare at most those two")
+            })?;
+            *slot = Some((dot.arithmetic(), stride, target));
+        }
+        Ok(Self { entries })
+    }
+
+    fn rows(&self, arithmetic: ActivationArithmetic) -> (&'a [u8], usize) {
+        let entry = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.0 == arithmetic)
+            .expect("every integer bank arithmetic is quantized before projection");
+        (entry.2, entry.1)
+    }
+}
+
+/// Quantize `rows` activation rows of depth `k` under `dot`'s arithmetic into
+/// exactly `rows * stride` bytes of `target`.
+fn quantize_rows_into(
+    dot: IntegerRowDot,
+    x: &[f32],
+    rows: usize,
+    k: usize,
+    stride: usize,
+    target: &mut [u8],
+) -> Result<()> {
     if stride > 0 {
         for (row, (values, target)) in x
             .chunks_exact(k)
-            .zip(bytes.chunks_exact_mut(stride))
+            .zip(target.chunks_exact_mut(stride))
+            .take(rows)
             .enumerate()
         {
             dot.quantize(row, values, target)?;
         }
     }
-    Ok((bytes, stride))
+    Ok(())
+}
+
+/// Integer executor plus optional persistent rows8 repack for one bank.
+#[derive(Clone, Copy)]
+struct IntegerBankWeights<'w> {
+    dot: IntegerRowDot,
+    packed: &'w [u8],
+    rows8: Option<&'w [u8]>,
+    row_bytes: usize,
+    /// Total output features of the bank (rows8 group geometry).
+    n: usize,
+}
+
+impl<'w> IntegerBankWeights<'w> {
+    fn new(
+        dot: IntegerRowDot,
+        format: BlockFormat,
+        packed: &'w [u8],
+        rows8: Option<&'w [u8]>,
+        k: usize,
+        n: usize,
+    ) -> Self {
+        Self {
+            dot,
+            packed,
+            rows8,
+            row_bytes: k.div_ceil(format.qk()) * format.block_bytes(),
+            n,
+        }
+    }
+}
+
+/// Per-bank governed rows8 slots: `Some` only for explicit q8_k banks on
+/// Q4_K weights whose `[n, k]` admits the rows8 repack.
+fn rows8_banks(
+    memory: &crate::DerivedWeightMemory,
+    integer: &[Option<IntegerRowDot>],
+    formats: &[BlockFormat],
+    dims: &[(usize, usize)],
+) -> Vec<Option<Rows8Bank>> {
+    integer
+        .iter()
+        .zip(formats)
+        .zip(dims)
+        .map(|((dot, &format), &(k, n))| {
+            dot.filter(|dot| dot.arithmetic() == ActivationArithmetic::Q8K)
+                .and_then(|_| Rows8Bank::new(memory.clone(), format, k, n))
+        })
+        .collect()
+}
+
+/// The persistent rows8 repack for a constant bank weight; `None` for
+/// non-constant weights, ineligible banks, or a declined governed grant (the
+/// bank then uses original-layout tiled dots with identical bits).
+fn resolve_rows8(
+    op: &'static str,
+    bank: Option<&Rows8Bank>,
+    constant: bool,
+    view: &TensorView,
+    packed: &[u8],
+) -> Result<Option<Rows8Weight>> {
+    match bank {
+        Some(bank) if constant => bank.weight(op, view, packed),
+        _ => Ok(None),
+    }
+}
+
+fn constant_slot(constant_inputs: &[bool], slot: usize) -> bool {
+    constant_inputs.get(slot).copied().unwrap_or(false)
+}
+
+/// Byte workspace region, declared in `f32` units like the other regions.
+fn layout_bytes(op: &str, label: &str, bytes: usize) -> Result<Layout> {
+    layout_f32(op, label, bytes.div_ceil(4))
 }
 
 /// Run `strip(col_start, col_len)` over `0..n` in bounded parallel column tiles
@@ -314,33 +460,31 @@ fn run_col_strips(
 }
 
 /// Integer projection of a freshly produced `input [rows, k]` into
-/// `dst [rows, n]`: quantizes `input` once (after its producer finished),
-/// then every output equals standalone integer `dot + bias`.
+/// `dst [rows, n]`: quantizes `input` once into `storage` (after its producer
+/// finished), then every output equals standalone integer `dot + bias`.
 #[allow(clippy::too_many_arguments)]
 fn project_integer_bank(
     op: &str,
-    dot: IntegerRowDot,
-    format: BlockFormat,
-    packed: &[u8],
+    bank: IntegerBankWeights<'_>,
     input: &[f32],
     rows: usize,
     k: usize,
-    n: usize,
     bias: Option<&[f32]>,
+    storage: &mut [u8],
     dst: SendMutPtr,
     shard_limit: usize,
 ) -> Result<()> {
-    let (activations, stride) = quantize_rows(op, dot, input, rows, k)?;
-    let row_bytes = k.div_ceil(format.qk()) * format.block_bytes();
+    let dots = [Some(bank.dot)];
+    let quantized = QuantizedActivations::new(op, &dots, input, rows, k, storage)?;
+    let (activations, stride) = quantized.rows(bank.dot.arithmetic());
+    let n = bank.n;
     run_col_strips(n, rows, k, shard_limit, |col_start, col_len| {
         let ptr = dst;
         // SAFETY: column strips are disjoint and `dst` owns `rows * n` floats.
         unsafe {
             integer_col_strip(
-                dot,
-                packed,
-                row_bytes,
-                &activations,
+                bank,
+                activations,
                 stride,
                 rows,
                 bias,
@@ -355,16 +499,15 @@ fn project_integer_bank(
 }
 
 /// Integer counterpart of `project_col_strip_serial`: each output equals the
-/// standalone BlockQuantizedMatMul integer result (`dot + bias`) bit for bit.
+/// standalone BlockQuantizedMatMul integer result (`dot + bias`) bit for bit,
+/// through the bank's persistent rows8 GEMM tiles when admitted.
 ///
 /// # Safety
 /// `dst_ptr` must be valid for exclusive writes at
 /// `row * dst_stride + dst_col_offset + (0..col_len)` for every `row < rows`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn integer_col_strip(
-    dot: IntegerRowDot,
-    packed: &[u8],
-    row_bytes: usize,
+    bank: IntegerBankWeights<'_>,
     activations: &[u8],
     activation_stride: usize,
     rows: usize,
@@ -375,21 +518,34 @@ unsafe fn integer_col_strip(
     dst_col_offset: usize,
     dst_ptr: *mut f32,
 ) -> Result<()> {
-    dot.strip(
-        packed,
-        row_bytes,
-        activations,
-        activation_stride,
-        rows,
-        col_start..col_start + col_len,
-        |row, feature, value| {
-            let value = value + bias.map_or(0., |bias| bias[feature]);
-            // SAFETY: the caller owns this row/column strip exclusively.
-            unsafe {
-                *dst_ptr.add(row * dst_stride + dst_col_offset + feature - col_start) = value
-            };
-        },
-    )
+    let features = col_start..col_start + col_len;
+    let emit = |row: usize, feature: usize, value: f32| {
+        let value = value + bias.map_or(0., |bias| bias[feature]);
+        // SAFETY: the caller owns this row/column strip exclusively.
+        unsafe { *dst_ptr.add(row * dst_stride + dst_col_offset + feature - col_start) = value };
+    };
+    match bank.rows8 {
+        Some(rows8) => bank.dot.strip_rows8(
+            bank.packed,
+            rows8,
+            bank.row_bytes,
+            bank.n,
+            activations,
+            activation_stride,
+            rows,
+            features,
+            emit,
+        ),
+        None => bank.dot.strip(
+            bank.packed,
+            bank.row_bytes,
+            activations,
+            activation_stride,
+            rows,
+            features,
+            emit,
+        ),
+    }
 }
 
 fn require_compute_dtype(op: &str, name: &str, got: DataType) -> Result<()> {
@@ -527,6 +683,23 @@ unsafe fn init_workspace_f32<'s>(view: WorkspaceView, len: usize) -> &'s mut [f3
     }
 }
 
+/// Initialize `len` zeroed bytes inside an exclusive bound `WorkspaceView`.
+///
+/// # Safety
+/// `view` must be exclusively owned for `'s` and hold at least `len` bytes.
+#[inline]
+unsafe fn init_workspace_bytes<'s>(view: WorkspaceView, len: usize) -> &'s mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    let ptr = view.ptr().0.cast::<u8>();
+    // SAFETY: `WorkspaceLayout::bind` verified `>= len` byte capacity.
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, len);
+        std::slice::from_raw_parts_mut(ptr, len)
+    }
+}
+
 fn current_shard_limit() -> usize {
     DecodedProjectionPlan::for_current_pool(std::num::NonZeroUsize::new(1).unwrap()).shard_limit()
 }
@@ -584,10 +757,44 @@ pub struct BlockQuantizedMultiMatMulKernel {
     formats: Vec<BlockFormat>,
     /// Integer executor per bank (`None` = float32 bank).
     integer: Vec<Option<IntegerRowDot>>,
+    /// Governed persistent rows8 repack per bank (q8_k on Q4_K only).
+    rows8: Vec<Option<Rows8Bank>>,
+    constant_inputs: Vec<bool>,
     total_n: usize,
 }
 
-pub struct BlockQuantizedMultiMatMulFactory;
+/// Fused factories hold the CPU EP's derived-weight memory so integer banks
+/// can retain governed persistent rows8 repacks like standalone matmuls.
+#[derive(Default)]
+pub struct BlockQuantizedMultiMatMulFactory {
+    memory: crate::DerivedWeightMemory,
+}
+
+impl BlockQuantizedMultiMatMulFactory {
+    pub(super) fn new(memory: crate::DerivedWeightMemory) -> Self {
+        Self { memory }
+    }
+
+    fn build(&self, node: &Node) -> Result<BlockQuantizedMultiMatMulKernel> {
+        let cfg = parse_multi_config(node)?;
+        let total_n = cfg
+            .ns
+            .iter()
+            .try_fold(0usize, |acc, &n| acc.checked_add(n))
+            .ok_or_else(|| op_err(OP_MULTI, "sum of 'ns' output widths overflows usize"))?;
+        let dims: Vec<_> = cfg.ns.iter().map(|&n| (cfg.k, n)).collect();
+        let rows8 = rows8_banks(&self.memory, &cfg.integer, &cfg.formats, &dims);
+        Ok(BlockQuantizedMultiMatMulKernel {
+            k: cfg.k,
+            ns: cfg.ns,
+            formats: cfg.formats,
+            integer: cfg.integer,
+            rows8,
+            constant_inputs: Vec::new(),
+            total_n,
+        })
+    }
+}
 
 impl KernelFactory for BlockQuantizedMultiMatMulFactory {
     fn unsupported_reason(
@@ -601,28 +808,20 @@ impl KernelFactory for BlockQuantizedMultiMatMulFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let cfg = parse_multi_config(node)?;
-        let total_n = cfg
-            .ns
-            .iter()
-            .try_fold(0usize, |acc, &n| acc.checked_add(n))
-            .ok_or_else(|| op_err(OP_MULTI, "sum of 'ns' output widths overflows usize"))?;
-        Ok(Box::new(BlockQuantizedMultiMatMulKernel {
-            k: cfg.k,
-            ns: cfg.ns,
-            formats: cfg.formats,
-            integer: cfg.integer,
-            total_n,
-        }))
+        Ok(Box::new(self.build(node)?))
     }
 }
 
 impl BlockQuantizedMultiMatMulKernel {
-    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<1>> {
+    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<2>> {
         let elems = rows
             .checked_mul(self.total_n)
             .ok_or_else(|| op_err(OP_MULTI, "staging element count overflow"))?;
-        WorkspaceLayout::new([layout_f32(OP_MULTI, "output_staging", elems)?])
+        let quantized = quantized_bytes(OP_MULTI, &self.integer, rows, self.k)?;
+        WorkspaceLayout::new([
+            layout_f32(OP_MULTI, "output_staging", elems)?,
+            layout_bytes(OP_MULTI, "quantized_activations", quantized)?,
+        ])
     }
 
     fn execute_impl(
@@ -706,6 +905,17 @@ impl BlockQuantizedMultiMatMulKernel {
             return Ok(());
         }
 
+        let mut rows8_weights = Vec::with_capacity(num_banks);
+        for b in 0..num_banks {
+            rows8_weights.push(resolve_rows8(
+                OP_MULTI,
+                self.rows8[b].as_ref(),
+                constant_slot(&self.constant_inputs, 1 + 2 * b),
+                &inputs[1 + 2 * b],
+                &weights[b],
+            )?);
+        }
+
         let mut rows_metas = Vec::with_capacity(num_banks);
         for b in 0..num_banks {
             rows_metas.push(match self.integer[b] {
@@ -721,8 +931,6 @@ impl BlockQuantizedMultiMatMulKernel {
                 )?),
             });
         }
-        let quantized = QuantizedActivations::new(OP_MULTI, &self.integer, &x, rows, self.k)?;
-
         // Determine per-output direct write eligibility; only allocate/touch
         // staging for outputs that are non-f32, strided, or input-aliased.
         let mut direct_flags = [false; MAX_MULTI_BANKS];
@@ -737,17 +945,41 @@ impl BlockQuantizedMultiMatMulKernel {
         }
 
         let ws_layout = self.workspace_for_rows(rows)?;
+        let quantized_len = quantized_bytes(OP_MULTI, &self.integer, rows, self.k)?;
         let mut fallback_staging = Vec::new();
-        let staging_base: *mut f32 = if staged_elems == 0 {
+        let mut fallback_quantized = Vec::new();
+        let (staging_base, quantized_storage): (*mut f32, &mut [u8]) =
+            if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+                let [staging, quantized] = ws_layout.bind(Some(ws))?;
+                // SAFETY: both regions are disjoint, exclusively owned for this call,
+                // and hold `rows * total_n >= staged_elems` floats and `quantized_len` bytes.
+                unsafe {
+                    (
+                        init_workspace_f32(staging, staged_elems).as_mut_ptr(),
+                        init_workspace_bytes(quantized, quantized_len),
+                    )
+                }
+            } else {
+                fallback_staging.resize(staged_elems, 0.0);
+                fallback_quantized.resize(quantized_len, 0);
+                (
+                    fallback_staging.as_mut_ptr(),
+                    fallback_quantized.as_mut_slice(),
+                )
+            };
+        let staging_base = if staged_elems == 0 {
             std::ptr::NonNull::<f32>::dangling().as_ptr()
-        } else if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
-            let [region] = ws_layout.bind(Some(ws))?;
-            // SAFETY: `region` is exclusively owned for this call and holds `rows * total_n >= staged_elems`.
-            unsafe { init_workspace_f32(region, staged_elems).as_mut_ptr() }
         } else {
-            fallback_staging.resize(staged_elems, 0.0);
-            fallback_staging.as_mut_ptr()
+            staging_base
         };
+        let quantized = QuantizedActivations::new(
+            OP_MULTI,
+            &self.integer,
+            &x,
+            rows,
+            self.k,
+            quantized_storage,
+        )?;
 
         let mut bank_ptrs = [SendMutPtr(std::ptr::null_mut()); MAX_MULTI_BANKS];
         let mut staged_cursor = 0usize;
@@ -770,15 +1002,19 @@ impl BlockQuantizedMultiMatMulKernel {
             match (self.integer[b], rows_metas[b]) {
                 (Some(dot), _) => {
                     let (activations, activation_stride) = quantized.rows(dot.arithmetic());
-                    let row_bytes =
-                        self.k.div_ceil(self.formats[b].qk()) * self.formats[b].block_bytes();
+                    let bank = IntegerBankWeights::new(
+                        dot,
+                        self.formats[b],
+                        &weights[b],
+                        rows8_weights[b].as_deref().map(|w| w.as_slice()),
+                        self.k,
+                        self.ns[b],
+                    );
                     // SAFETY: every tile writes exclusively to its
                     // `col_start..col_start + col_len` strip of `bank_ptrs[b]`.
                     unsafe {
                         integer_col_strip(
-                            dot,
-                            &weights[b],
-                            row_bytes,
+                            bank,
                             activations,
                             activation_stride,
                             rows,
@@ -850,14 +1086,18 @@ impl BlockQuantizedMultiMatMulKernel {
         if self.integer.iter().any(Option::is_some) {
             onnx_runtime_ep_api::record_kernel_variant!(
                 "block_quantized_fused.multi.integer",
-                "per-bank arithmetics [{}] with quantize-once shared activations: rows={rows}, K={}, ns={:?}",
+                "per-bank arithmetics [{}] with quantize-once shared activations: rows={rows}, K={}, ns={:?}, rows8 banks={:?}",
                 self.integer
                     .iter()
                     .map(|dot| dot.map_or("float32", |dot| dot.arithmetic().name()))
                     .collect::<Vec<_>>()
                     .join(", "),
                 self.k,
-                self.ns
+                self.ns,
+                rows8_weights
+                    .iter()
+                    .map(Option::is_some)
+                    .collect::<Vec<_>>()
             );
         }
         for b in 0..num_banks {
@@ -899,6 +1139,10 @@ impl Kernel for BlockQuantizedMultiMatMulKernel {
         ctx: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         self.execute_impl(inputs, outputs, ctx.workspace())
+    }
+
+    fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
+        self.constant_inputs = constant_inputs.to_vec();
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -963,9 +1207,21 @@ pub struct BlockQuantizedSwiGluKernel {
     fmt_down: Option<BlockFormat>,
     /// Per-bank integer executors `[gate, up, down?]`; `None` = float32 bank.
     integer: Vec<Option<IntegerRowDot>>,
+    /// Governed persistent rows8 repack per bank `[gate, up, down?]`.
+    rows8: Vec<Option<Rows8Bank>>,
+    constant_inputs: Vec<bool>,
 }
 
-pub struct BlockQuantizedSwiGluFactory;
+#[derive(Default)]
+pub struct BlockQuantizedSwiGluFactory {
+    memory: crate::DerivedWeightMemory,
+}
+
+impl BlockQuantizedSwiGluFactory {
+    pub(super) fn new(memory: crate::DerivedWeightMemory) -> Self {
+        Self { memory }
+    }
+}
 
 impl KernelFactory for BlockQuantizedSwiGluFactory {
     fn unsupported_reason(
@@ -980,6 +1236,13 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let cfg = parse_swiglu_config(node)?;
+        let dims = [(cfg.k, cfg.n_ff), (cfg.k, cfg.n_ff), (cfg.n_ff, cfg.n)];
+        let rows8 = rows8_banks(
+            &self.memory,
+            &cfg.integer,
+            &cfg.formats,
+            &dims[..cfg.formats.len()],
+        );
         Ok(Box::new(BlockQuantizedSwiGluKernel {
             k: cfg.k,
             n_ff: cfg.n_ff,
@@ -993,12 +1256,22 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
                 None
             },
             integer: cfg.integer,
+            rows8,
+            constant_inputs: Vec::new(),
         }))
     }
 }
 
 impl BlockQuantizedSwiGluKernel {
-    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<2>> {
+    /// One quantized region reused sequentially: `x` for gate/up, then the
+    /// freshly produced hidden intermediate for an integer down bank.
+    fn quantized_bytes(&self, rows: usize) -> Result<usize> {
+        let stage1 = quantized_bytes(OP_SWIGLU, &self.integer[..2], rows, self.k)?;
+        let down = quantized_bytes(OP_SWIGLU, &self.integer[2..], rows, self.n_ff)?;
+        Ok(stage1.max(down))
+    }
+
+    fn workspace_for_rows(&self, rows: usize) -> Result<WorkspaceLayout<3>> {
         let hidden_elems = if self.has_down {
             rows.checked_mul(self.n_ff)
                 .ok_or_else(|| op_err(OP_SWIGLU, "SwiGLU hidden element count overflow"))?
@@ -1011,6 +1284,11 @@ impl BlockQuantizedSwiGluKernel {
         WorkspaceLayout::new([
             layout_f32(OP_SWIGLU, "hidden", hidden_elems)?,
             layout_f32(OP_SWIGLU, "output_staging", out_elems)?,
+            layout_bytes(
+                OP_SWIGLU,
+                "quantized_activations",
+                self.quantized_bytes(rows)?,
+            )?,
         ])
     }
 
@@ -1104,6 +1382,31 @@ impl BlockQuantizedSwiGluKernel {
             return write_dense_f32_narrow(OP_SWIGLU, &mut outputs[0], &[]);
         }
 
+        let rows8_gate = resolve_rows8(
+            OP_SWIGLU,
+            self.rows8[0].as_ref(),
+            constant_slot(&self.constant_inputs, 1),
+            &inputs[1],
+            &w_gate,
+        )?;
+        let rows8_up = resolve_rows8(
+            OP_SWIGLU,
+            self.rows8[1].as_ref(),
+            constant_slot(&self.constant_inputs, 2),
+            &inputs[2],
+            &w_up,
+        )?;
+        let rows8_down = match w_down.as_deref() {
+            Some(w_down) => resolve_rows8(
+                OP_SWIGLU,
+                self.rows8.get(2).and_then(Option::as_ref),
+                constant_slot(&self.constant_inputs, 3),
+                &inputs[3],
+                w_down,
+            )?,
+            None => None,
+        };
+
         let gate_meta = PackedProjectionRows::new(
             self.fmt_gate,
             &w_gate,
@@ -1144,31 +1447,40 @@ impl BlockQuantizedSwiGluKernel {
 
         let ws_layout = self.workspace_for_rows(rows)?;
         let hidden_elems = if self.has_down { rows * self.n_ff } else { 0 };
+        let quantized_len = self.quantized_bytes(rows)?;
         let mut fallback_hidden = Vec::new();
         let mut fallback_out = Vec::new();
-        let (hidden_slice, out_staging_opt): (&mut [f32], Option<&mut [f32]>) =
-            if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
-                let [h_reg, o_reg] = ws_layout.bind(Some(ws))?;
-                // SAFETY: `WorkspaceLayout::bind` provides disjoint aligned regions.
-                let h = unsafe { init_workspace_f32(h_reg, hidden_elems) };
-                let o = if direct_out {
-                    None
-                } else {
-                    Some(unsafe { init_workspace_f32(o_reg, out_elems) })
-                };
-                (h, o)
+        let mut fallback_quantized = Vec::new();
+        let (hidden_slice, out_staging_opt, quantized_storage): (
+            &mut [f32],
+            Option<&mut [f32]>,
+            &mut [u8],
+        ) = if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+            let [h_reg, o_reg, q_reg] = ws_layout.bind(Some(ws))?;
+            // SAFETY: `WorkspaceLayout::bind` provides disjoint aligned regions.
+            let h = unsafe { init_workspace_f32(h_reg, hidden_elems) };
+            let o = if direct_out {
+                None
             } else {
-                if hidden_elems > 0 {
-                    fallback_hidden.resize(hidden_elems, 0.0);
-                }
-                if !direct_out {
-                    fallback_out.resize(out_elems, 0.0);
-                }
-                (
-                    fallback_hidden.as_mut_slice(),
-                    (!direct_out).then_some(fallback_out.as_mut_slice()),
-                )
+                Some(unsafe { init_workspace_f32(o_reg, out_elems) })
             };
+            // SAFETY: `q_reg` is disjoint and holds `quantized_len` bytes.
+            let q = unsafe { init_workspace_bytes(q_reg, quantized_len) };
+            (h, o, q)
+        } else {
+            if hidden_elems > 0 {
+                fallback_hidden.resize(hidden_elems, 0.0);
+            }
+            if !direct_out {
+                fallback_out.resize(out_elems, 0.0);
+            }
+            fallback_quantized.resize(quantized_len, 0);
+            (
+                fallback_hidden.as_mut_slice(),
+                (!direct_out).then_some(fallback_out.as_mut_slice()),
+                fallback_quantized.as_mut_slice(),
+            )
+        };
 
         let out_ptr = if direct_out {
             outputs[0].data_ptr_mut::<f32>()
@@ -1192,15 +1504,38 @@ impl BlockQuantizedSwiGluKernel {
         let gate_int = self.integer[0];
         let up_int = self.integer[1];
         // `x` is quantized once per distinct arithmetic shared by gate and up.
-        let x_quant = QuantizedActivations::new(OP_SWIGLU, &self.integer[..2], &x, rows, self.k)?;
-        let gate_row_bytes = self.k.div_ceil(self.fmt_gate.qk()) * self.fmt_gate.block_bytes();
-        let up_row_bytes = self.k.div_ceil(self.fmt_up.qk()) * self.fmt_up.block_bytes();
+        let x_quant = QuantizedActivations::new(
+            OP_SWIGLU,
+            &self.integer[..2],
+            &x,
+            rows,
+            self.k,
+            &mut *quantized_storage,
+        )?;
+        let gate_bank = gate_int.map(|dot| {
+            IntegerBankWeights::new(
+                dot,
+                self.fmt_gate,
+                &w_gate,
+                rows8_gate.as_deref().map(|w| w.as_slice()),
+                self.k,
+                self.n_ff,
+            )
+        });
+        let up_bank = up_int.map(|dot| {
+            IntegerBankWeights::new(
+                dot,
+                self.fmt_up,
+                &w_up,
+                rows8_up.as_deref().map(|w| w.as_slice()),
+                self.k,
+                self.n_ff,
+            )
+        });
         // Writes one `mr x sub` gate/up tile from float32 or quantized `x` rows.
-        let project_tile = |dot: Option<IntegerRowDot>,
+        let project_tile = |bank: Option<IntegerBankWeights<'_>>,
                             fmt: BlockFormat,
                             meta: PackedProjectionRows,
-                            packed: &[u8],
-                            row_bytes: usize,
                             bias: Option<&[f32]>,
                             row_base: usize,
                             mr: usize,
@@ -1208,15 +1543,13 @@ impl BlockQuantizedSwiGluKernel {
                             sub: usize,
                             tile: *mut f32|
          -> Result<()> {
-            match dot {
-                Some(dot) => {
-                    let (acts, stride) = x_quant.rows(dot.arithmetic());
+            match bank {
+                Some(bank) => {
+                    let (acts, stride) = x_quant.rows(bank.dot.arithmetic());
                     // SAFETY: `tile` holds `mr * sub` floats; row slice starts at `row_base`.
                     unsafe {
                         integer_col_strip(
-                            dot,
-                            packed,
-                            row_bytes,
+                            bank,
                             &acts[row_base * stride..],
                             stride,
                             mr,
@@ -1267,11 +1600,9 @@ impl BlockQuantizedSwiGluKernel {
                     let tile_elems = mr * sub;
                     // `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
                     project_tile(
-                        gate_int,
+                        gate_bank,
                         self.fmt_gate,
                         gate_meta,
-                        &w_gate[..],
-                        gate_row_bytes,
                         b_gate.as_deref(),
                         row_base,
                         mr,
@@ -1280,11 +1611,9 @@ impl BlockQuantizedSwiGluKernel {
                         gate_tile.as_mut_ptr(),
                     )?;
                     project_tile(
-                        up_int,
+                        up_bank,
                         self.fmt_up,
                         up_meta,
-                        &w_up[..],
-                        up_row_bytes,
                         b_up.as_deref(),
                         row_base,
                         mr,
@@ -1344,14 +1673,19 @@ impl BlockQuantizedSwiGluKernel {
         ) {
             project_integer_bank(
                 OP_SWIGLU,
-                down_dot,
-                fmt_down,
-                w_down_bytes,
+                IntegerBankWeights::new(
+                    down_dot,
+                    fmt_down,
+                    w_down_bytes,
+                    rows8_down.as_deref().map(|w| w.as_slice()),
+                    self.n_ff,
+                    self.n,
+                ),
                 hidden_slice,
                 rows,
                 self.n_ff,
-                self.n,
                 b_down.as_deref(),
+                quantized_storage,
                 SendMutPtr(out_ptr),
                 shard_limit,
             )?;
@@ -1455,6 +1789,10 @@ impl Kernel for BlockQuantizedSwiGluKernel {
         ctx: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         self.execute_impl(inputs, outputs, ctx.workspace())
+    }
+
+    fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
+        self.constant_inputs = constant_inputs.to_vec();
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -1598,9 +1936,21 @@ pub struct BlockQuantizedShortConvKernel {
     /// Per-bank integer executors `[in, out?]`; `None` = float32 bank. The
     /// depthwise conv and recurrent state always stay float32.
     integer: Vec<Option<IntegerRowDot>>,
+    /// Governed persistent rows8 repack per bank `[in, out?]`.
+    rows8: Vec<Option<Rows8Bank>>,
+    constant_inputs: Vec<bool>,
 }
 
-pub struct BlockQuantizedShortConvFactory;
+#[derive(Default)]
+pub struct BlockQuantizedShortConvFactory {
+    memory: crate::DerivedWeightMemory,
+}
+
+impl BlockQuantizedShortConvFactory {
+    pub(super) fn new(memory: crate::DerivedWeightMemory) -> Self {
+        Self { memory }
+    }
+}
 
 impl KernelFactory for BlockQuantizedShortConvFactory {
     fn unsupported_reason(
@@ -1615,6 +1965,17 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let cfg = parse_shortconv_config(node)?;
+        let three_h = cfg
+            .h
+            .checked_mul(3)
+            .ok_or_else(|| op_err(OP_SHORTCONV, "3 * H overflows usize"))?;
+        let dims = [(cfg.k, three_h), (cfg.h, cfg.n_out)];
+        let rows8 = rows8_banks(
+            &self.memory,
+            &cfg.integer,
+            &cfg.formats,
+            &dims[..cfg.formats.len()],
+        );
         Ok(Box::new(BlockQuantizedShortConvKernel {
             k: cfg.k,
             h: cfg.h,
@@ -1632,12 +1993,22 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
                 None
             },
             integer: cfg.integer,
+            rows8,
+            constant_inputs: Vec::new(),
         }))
     }
 }
 
 impl BlockQuantizedShortConvKernel {
-    fn workspace_for_batch_seq(&self, batch: usize, seq_len: usize) -> Result<WorkspaceLayout<4>> {
+    /// One quantized region reused sequentially: `x` for the in projection,
+    /// then the freshly produced gated intermediate for an integer out bank.
+    fn quantized_bytes(&self, rows: usize) -> Result<usize> {
+        let input = quantized_bytes(OP_SHORTCONV, &self.integer[..1], rows, self.k)?;
+        let out = quantized_bytes(OP_SHORTCONV, &self.integer[1..], rows, self.h)?;
+        Ok(input.max(out))
+    }
+
+    fn workspace_for_batch_seq(&self, batch: usize, seq_len: usize) -> Result<WorkspaceLayout<5>> {
         let rows = batch
             .checked_mul(seq_len)
             .ok_or_else(|| op_err(OP_SHORTCONV, "batch * seq_len overflow"))?;
@@ -1664,6 +2035,11 @@ impl BlockQuantizedShortConvKernel {
             layout_f32(OP_SHORTCONV, "gated", gated_elems)?,
             layout_f32(OP_SHORTCONV, "y_staging", out_elems)?,
             layout_f32(OP_SHORTCONV, "present_staging", state_elems)?,
+            layout_bytes(
+                OP_SHORTCONV,
+                "quantized_activations",
+                self.quantized_bytes(rows)?,
+            )?,
         ])
     }
 
@@ -1845,6 +2221,24 @@ impl BlockQuantizedShortConvKernel {
             return Ok(());
         }
 
+        let rows8_in = resolve_rows8(
+            OP_SHORTCONV,
+            self.rows8[0].as_ref(),
+            constant_slot(&self.constant_inputs, 1),
+            &inputs[1],
+            &w_in,
+        )?;
+        let rows8_out = match w_out.as_deref() {
+            Some(w_out) => resolve_rows8(
+                OP_SHORTCONV,
+                self.rows8.get(1).and_then(Option::as_ref),
+                constant_slot(&self.constant_inputs, 4),
+                &inputs[4],
+                w_out,
+            )?,
+            None => None,
+        };
+
         let mut read_ranges = Vec::with_capacity(8);
         read_ranges.push(slice_byte_range(&x));
         read_ranges.push(slice_byte_range(&w_in));
@@ -1880,14 +2274,17 @@ impl BlockQuantizedShortConvKernel {
         let mut fb_gated = Vec::new();
         let mut fb_y = Vec::new();
         let mut fb_present = Vec::new();
+        let quantized_len = self.quantized_bytes(rows)?;
+        let mut fb_quantized = Vec::new();
 
-        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt): (
+        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt, quantized_storage): (
             &mut [f32],
             &mut [f32],
             Option<&mut [f32]>,
             Option<&mut [f32]>,
+            &mut [u8],
         ) = if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
-            let [r_bcx, r_gated, r_y, r_pres] = ws_layout.bind(Some(ws))?;
+            let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
             // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
             let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
             let gated = unsafe { init_workspace_f32(r_gated, gated_elems) };
@@ -1901,7 +2298,9 @@ impl BlockQuantizedShortConvKernel {
             } else {
                 None
             };
-            (bcx, gated, y_st, p_st)
+            // SAFETY: `r_quant` is disjoint and holds `quantized_len` bytes.
+            let quant = unsafe { init_workspace_bytes(r_quant, quantized_len) };
+            (bcx, gated, y_st, p_st, quant)
         } else {
             fb_bcx.resize(bcx_elems, 0.0);
             if gated_elems > 0 {
@@ -1913,12 +2312,14 @@ impl BlockQuantizedShortConvKernel {
             if want_present && !direct_present && state_elems > 0 {
                 fb_present.resize(state_elems, 0.0);
             }
+            fb_quantized.resize(quantized_len, 0);
             (
                 fb_bcx.as_mut_slice(),
                 fb_gated.as_mut_slice(),
                 (!direct_y).then_some(fb_y.as_mut_slice()),
                 (want_present && !direct_present && state_elems > 0)
                     .then_some(fb_present.as_mut_slice()),
+                fb_quantized.as_mut_slice(),
             )
         };
 
@@ -1953,14 +2354,19 @@ impl BlockQuantizedShortConvKernel {
         if let Some(in_dot) = self.integer[0] {
             project_integer_bank(
                 OP_SHORTCONV,
-                in_dot,
-                self.fmt_in,
-                &w_in[..],
+                IntegerBankWeights::new(
+                    in_dot,
+                    self.fmt_in,
+                    &w_in,
+                    rows8_in.as_deref().map(|w| w.as_slice()),
+                    self.k,
+                    three_h,
+                ),
                 &x,
                 rows,
                 self.k,
-                three_h,
                 b_in.as_deref(),
+                &mut *quantized_storage,
                 bcx_send,
                 shard_limit,
             )?;
@@ -2207,14 +2613,19 @@ impl BlockQuantizedShortConvKernel {
         {
             project_integer_bank(
                 OP_SHORTCONV,
-                out_dot,
-                fmt_out,
-                w_out_bytes,
+                IntegerBankWeights::new(
+                    out_dot,
+                    fmt_out,
+                    w_out_bytes,
+                    rows8_out.as_deref().map(|w| w.as_slice()),
+                    self.h,
+                    self.n_out,
+                ),
                 gated_slice,
                 rows,
                 self.h,
-                self.n_out,
                 b_out.as_deref(),
+                quantized_storage,
                 SendMutPtr(y_ptr),
                 shard_limit,
             )?;
@@ -2336,6 +2747,10 @@ impl Kernel for BlockQuantizedShortConvKernel {
         self.execute_impl(inputs, outputs, ctx.workspace())
     }
 
+    fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
+        self.constant_inputs = constant_inputs.to_vec();
+    }
+
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
     }
@@ -2449,7 +2864,7 @@ mod tests {
         );
         attrs.insert("block_layout_version".into(), Attribute::Int(2));
         let q8_node = make_node(OP_MULTI, attrs);
-        let reason = BlockQuantizedMultiMatMulFactory
+        let reason = BlockQuantizedMultiMatMulFactory::default()
             .unsupported_reason(&q8_node, 21, &[], &[])
             .expect("q8_0 activations do not implement the Q4_K bank");
         assert!(
@@ -2457,7 +2872,7 @@ mod tests {
             "unexpected reason: {reason}"
         );
         assert!(
-            BlockQuantizedMultiMatMulFactory
+            BlockQuantizedMultiMatMulFactory::default()
                 .create(&q8_node, &[])
                 .is_err()
         );
@@ -2482,7 +2897,7 @@ mod tests {
             Attribute::Strings(vec![b"q8_k".to_vec(), b"q8_0".to_vec(), b"q8_k".to_vec()]),
         );
         let comp_node = make_node(OP_SWIGLU, comp_attrs);
-        let comp_reason = BlockQuantizedSwiGluFactory
+        let comp_reason = BlockQuantizedSwiGluFactory::default()
             .unsupported_reason(&comp_node, 21, &[], &[])
             .expect("q8_0 on a Q4_K up bank must fail closed");
         assert!(
@@ -2521,7 +2936,7 @@ mod tests {
             Attribute::String(b"float32".to_vec()),
         );
         attrs.insert("block_layout_version".into(), Attribute::Int(1));
-        let kernel = BlockQuantizedMultiMatMulFactory
+        let kernel = BlockQuantizedMultiMatMulFactory::default()
             .create(&make_node(OP_MULTI, attrs), &[])
             .unwrap();
 
@@ -2661,7 +3076,7 @@ mod tests {
         };
         // A q8_k bank on Q8_0 weights is not an implemented pairing.
         let refused = attrs(&["q8_k", "q8_k", "q8_k", "float32"]);
-        let reason = BlockQuantizedMultiMatMulFactory
+        let reason = BlockQuantizedMultiMatMulFactory::default()
             .unsupported_reason(&refused, 21, &[], &[])
             .expect("q8_k on Q8_0 weights must fail closed");
         assert!(
@@ -2669,17 +3084,19 @@ mod tests {
             "{reason}"
         );
         assert!(
-            BlockQuantizedMultiMatMulFactory
+            BlockQuantizedMultiMatMulFactory::default()
                 .create(&refused, &[])
                 .is_err()
         );
 
         let node = attrs(&["q8_k", "q8_k", "q8_0", "float32"]);
         assert_eq!(
-            BlockQuantizedMultiMatMulFactory.unsupported_reason(&node, 21, &[], &[]),
+            BlockQuantizedMultiMatMulFactory::default().unsupported_reason(&node, 21, &[], &[]),
             None
         );
-        let kernel = BlockQuantizedMultiMatMulFactory.create(&node, &[]).unwrap();
+        let kernel = BlockQuantizedMultiMatMulFactory::default()
+            .create(&node, &[])
+            .unwrap();
         let weights: Vec<Vec<u8>> = fmts
             .iter()
             .zip(&ns)
@@ -2780,7 +3197,7 @@ mod tests {
             Attribute::String(b"float32".to_vec()),
         );
         attrs.insert("block_layout_version".into(), Attribute::Int(1));
-        let kernel = BlockQuantizedSwiGluFactory
+        let kernel = BlockQuantizedSwiGluFactory::default()
             .create(&make_node(OP_SWIGLU, attrs), &[])
             .unwrap();
 
@@ -2828,6 +3245,20 @@ mod tests {
     }
 
     /// Random packed weights whose Q6_K f16 super-block scales are finite.
+    /// Test-only owned quantization of `rows` activation rows.
+    fn quantize_rows(
+        op: &str,
+        dot: IntegerRowDot,
+        x: &[f32],
+        rows: usize,
+        k: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        let (stride, bytes) = quantized_geometry(op, dot, rows, k)?;
+        let mut out = vec![0; bytes];
+        quantize_rows_into(dot, x, rows, k, stride, &mut out)?;
+        Ok((out, stride))
+    }
+
     fn rand_packed_finite(fmt: BlockFormat, k: usize, n: usize, seed: u64) -> Vec<u8> {
         let mut packed = rand_packed(fmt, k, n, seed);
         if fmt == BlockFormat::Q6K {
@@ -2906,6 +3337,278 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn integer_strip_rows8_matches_original_layout_strip_on_unaligned_groups() {
+        use crate::kernels::packed_projection::q8_k_rows8;
+        let k = 512usize;
+        // Two full rows8 groups plus a five-feature original-layout tail.
+        let n = 21usize;
+        let rows = 7usize;
+        let fmt = BlockFormat::Onnx(Format::Q4K);
+        let dot = IntegerRowDot::new(ActivationArithmetic::Q8K, fmt)
+            .unwrap()
+            .unwrap();
+        let packed = rand_packed_finite(fmt, k, n, 2200);
+        let row_bytes = k.div_ceil(fmt.qk()) * fmt.block_bytes();
+        let mut rows8 = vec![0u8; q8_k_rows8::bytes(fmt, k, n).unwrap()];
+        q8_k_rows8::repack(&packed, k, n, &mut rows8).unwrap();
+        let x = rand_f32(rows * k, 2201);
+        let (acts, stride) = quantize_rows("test", dot, &x, rows, k).unwrap();
+        for features in [0..n, 3..n, 9..16, 5..6, 8..16, 16..n, 13..19] {
+            let mut expected = vec![None; rows * n];
+            dot.strip(
+                &packed,
+                row_bytes,
+                &acts,
+                stride,
+                rows,
+                features.clone(),
+                |row, feature, v| {
+                    assert!(expected[row * n + feature].replace(v.to_bits()).is_none());
+                },
+            )
+            .unwrap();
+            let mut got = vec![None; rows * n];
+            dot.strip_rows8(
+                &packed,
+                &rows8,
+                row_bytes,
+                n,
+                &acts,
+                stride,
+                rows,
+                features.clone(),
+                |row, feature, v| {
+                    assert!(
+                        got[row * n + feature].replace(v.to_bits()).is_none(),
+                        "{features:?}: row={row} feature={feature} emitted twice"
+                    );
+                },
+            )
+            .unwrap();
+            assert_eq!(got, expected, "{features:?}");
+            for row in 0..rows {
+                for feature in 0..n {
+                    assert_eq!(
+                        got[row * n + feature].is_some(),
+                        features.contains(&feature),
+                        "{features:?}: row={row} feature={feature}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Constant q8_k Q4_K MultiMatMul banks retain one governed persistent
+    /// rows8 repack each and stay bit-identical to original-layout tiles;
+    /// a governed budget one byte short declines with identical bits.
+    #[test]
+    fn multi_q8k_constant_q4k_banks_use_governed_rows8_repack_with_identical_bits() {
+        use crate::kernels::packed_projection::q8_k_rows8;
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        let k = 512usize;
+        let ns = [24usize, 13, 40];
+        let q4k = BlockFormat::Onnx(Format::Q4K);
+        let formats = [q4k, BlockFormat::Q6K, q4k];
+        let mut attrs = integer_node_attrs(ActivationArithmetic::Q8K, &["q8_k", "q8_k", "q8_k"]);
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert(
+            "ns".into(),
+            Attribute::Ints(ns.iter().map(|&n| n as i64).collect()),
+        );
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q6_K".to_vec(), b"Q4_K".to_vec()]),
+        );
+        let node = make_node(OP_MULTI, attrs);
+        let weights: Vec<Vec<u8>> = formats
+            .iter()
+            .zip(ns)
+            .enumerate()
+            .map(|(b, (&fmt, n))| rand_packed_finite(fmt, k, n, 2300 + b as u64))
+            .collect();
+        let shapes: Vec<[usize; 3]> = formats
+            .iter()
+            .zip(ns)
+            .map(|(&fmt, n)| [n, k.div_ceil(fmt.qk()), fmt.block_bytes()])
+            .collect();
+        let strides: Vec<[i64; 3]> = shapes
+            .iter()
+            .map(|s| [(s[1] * s[2]) as i64, s[2] as i64, 1])
+            .collect();
+        let rows8_total: usize = [0usize, 2]
+            .iter()
+            .map(|&b| q8_k_rows8::bytes(q4k, k, ns[b]).unwrap())
+            .sum();
+        assert!(q8_k_rows8::bytes(BlockFormat::Q6K, k, ns[1]).is_none());
+
+        for rows in [1usize, 6] {
+            let x = rand_f32(rows * k, 2310 + rows as u64);
+            let x_shape = [rows, k];
+            let x_strides = [k as i64, 1];
+            let mut inputs = vec![TensorView::from_slice(&x, &x_shape, &x_strides)];
+            for b in 0..ns.len() {
+                inputs.push(TensorView::from_slice(&weights[b], &shapes[b], &strides[b]));
+                inputs.push(TensorView::absent());
+            }
+            inputs.pop();
+            let constant = vec![true; inputs.len()];
+            let run = |kernel: &BlockQuantizedMultiMatMulKernel| -> Vec<Vec<u32>> {
+                let mut outs: Vec<Vec<f32>> =
+                    ns.iter().map(|&n| vec![f32::NAN; rows * n]).collect();
+                let out_shapes: Vec<[usize; 2]> = ns.iter().map(|&n| [rows, n]).collect();
+                {
+                    let mut outputs: Vec<TensorMut> = outs
+                        .iter_mut()
+                        .zip(&out_shapes)
+                        .map(|(out, shape)| TensorMut::from_slice(out, shape))
+                        .collect();
+                    kernel.execute_impl(&inputs, &mut outputs, None).unwrap();
+                }
+                outs.iter()
+                    .map(|o| o.iter().map(|v| v.to_bits()).collect())
+                    .collect()
+            };
+
+            // Non-constant weights never build a repack.
+            let streamed_kernel = BlockQuantizedMultiMatMulFactory::default()
+                .build(&node)
+                .unwrap();
+            let streamed = run(&streamed_kernel);
+            for (b, bits) in streamed.iter().enumerate() {
+                let reference = ref_project_arithmetic(
+                    ActivationArithmetic::Q8K,
+                    formats[b],
+                    &weights[b],
+                    &x,
+                    rows,
+                    k,
+                    ns[b],
+                    None,
+                );
+                let reference: Vec<u32> = reference.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(bits, &reference, "bank {b} rows={rows}");
+            }
+            assert!(
+                streamed_kernel.rows8[1].is_none(),
+                "Q6_K banks are not rows8-eligible"
+            );
+            for b in [0usize, 2] {
+                assert_eq!(streamed_kernel.rows8[b].as_ref().unwrap().stats(), (0, 0));
+            }
+
+            // Exact governed budget: build once per eligible bank, then reuse.
+            let exact = LedgerGovernor::new(LeaseLedger::new(0, rows8_total as u64, 0));
+            {
+                let memory =
+                    crate::DerivedWeightMemory::governed(&exact, HolderId::new(21)).unwrap();
+                let mut kernel = BlockQuantizedMultiMatMulFactory::new(memory)
+                    .build(&node)
+                    .unwrap();
+                kernel.set_constant_inputs(&constant);
+                assert_eq!(run(&kernel), streamed, "rows={rows}");
+                assert_eq!(run(&kernel), streamed, "rows={rows}");
+                for b in [0usize, 2] {
+                    let bank = kernel.rows8[b].as_ref().unwrap();
+                    assert_eq!(bank.stats(), (1, q8_k_rows8::bytes(q4k, k, ns[b]).unwrap()));
+                    assert_eq!(bank.activity(), (1, 1));
+                }
+                assert_eq!(exact.used(Tier::Host), rows8_total as u64);
+            }
+            assert_eq!(exact.used(Tier::Host), 0);
+
+            // One byte short: the second eligible bank declines before
+            // building; it falls back to original-layout tiles, same bits.
+            let short = LedgerGovernor::new(LeaseLedger::new(0, rows8_total as u64 - 1, 0));
+            let memory = crate::DerivedWeightMemory::governed(&short, HolderId::new(22)).unwrap();
+            let mut kernel = BlockQuantizedMultiMatMulFactory::new(memory)
+                .build(&node)
+                .unwrap();
+            kernel.set_constant_inputs(&constant);
+            assert_eq!(run(&kernel), streamed, "rows={rows}");
+            assert!(short.used(Tier::Host) < rows8_total as u64);
+        }
+    }
+
+    /// Quantized activations live in the declared workspace region: a bound
+    /// exact-size workspace gives the same bits as the owned fallback.
+    #[test]
+    fn multi_integer_quantized_activations_use_declared_workspace() {
+        let k = 512usize;
+        let ns = [32usize, 32];
+        let rows = 5usize;
+        let mut attrs = integer_node_attrs(ActivationArithmetic::Q8K, &["q8_k", "q8_0"]);
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert(
+            "ns".into(),
+            Attribute::Ints(ns.iter().map(|&n| n as i64).collect()),
+        );
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]),
+        );
+        let node = make_node(OP_MULTI, attrs);
+        let kernel = BlockQuantizedMultiMatMulFactory::default()
+            .build(&node)
+            .unwrap();
+        let declared = quantized_bytes(OP_MULTI, &kernel.integer, rows, k).unwrap();
+        let q8k = kernel.integer[0].unwrap();
+        let q80 = kernel.integer[1].unwrap();
+        assert_eq!(
+            declared,
+            quantized_geometry("test", q8k, rows, k).unwrap().1
+                + quantized_geometry("test", q80, rows, k).unwrap().1
+        );
+        let layout = kernel.workspace_for_rows(rows).unwrap();
+        assert!(layout.bytes() >= rows * (ns[0] + ns[1]) * 4 + declared);
+
+        let formats = [BlockFormat::Onnx(Format::Q4K), BlockFormat::Q8_0];
+        let weights: Vec<Vec<u8>> = (0..2)
+            .map(|b| rand_packed_finite(formats[b], k, ns[b], 2400 + b as u64))
+            .collect();
+        let shapes: Vec<[usize; 3]> = (0..2)
+            .map(|b| [ns[b], k.div_ceil(formats[b].qk()), formats[b].block_bytes()])
+            .collect();
+        let strides: Vec<[i64; 3]> = shapes
+            .iter()
+            .map(|s| [(s[1] * s[2]) as i64, s[2] as i64, 1])
+            .collect();
+        let x = rand_f32(rows * k, 2410);
+        let x_shape = [rows, k];
+        let x_strides = [k as i64, 1];
+        let inputs = [
+            TensorView::from_slice(&x, &x_shape, &x_strides),
+            TensorView::from_slice(&weights[0], &shapes[0], &strides[0]),
+            TensorView::absent(),
+            TensorView::from_slice(&weights[1], &shapes[1], &strides[1]),
+        ];
+        let out_shape = [rows, 32usize];
+        let run = |workspace: Option<WorkspaceView>| -> Vec<u32> {
+            let mut a = vec![f32::NAN; rows * ns[0]];
+            let mut b = vec![f32::NAN; rows * ns[1]];
+            {
+                let mut outputs = [
+                    TensorMut::from_slice(&mut a, &out_shape),
+                    TensorMut::from_slice(&mut b, &out_shape),
+                ];
+                kernel
+                    .execute_impl(&inputs, &mut outputs, workspace)
+                    .unwrap();
+            }
+            a.iter().chain(&b).map(|v| v.to_bits()).collect()
+        };
+        let owned = run(None);
+        // Poisoned backing proves every used quantized byte is rewritten.
+        let mut backing = vec![f32::from_bits(0x7fc0_dead); layout.bytes().div_ceil(4)];
+        let view = WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            layout.bytes(),
+        );
+        assert_eq!(run(Some(view)), owned);
+        assert!(owned.iter().all(|&v| f32::from_bits(v).is_finite()));
     }
 
     /// Real import route: `DequantizePacked -> Transpose -> MatMul` with
@@ -3062,7 +3765,7 @@ mod tests {
         );
         assert!(multi.attr("_nxrt_stream_decoded_rows").is_none());
 
-        let factory = BlockQuantizedMultiMatMulFactory;
+        let factory = BlockQuantizedMultiMatMulFactory::default();
         assert_eq!(factory.unsupported_reason(multi, 21, &[], &[]), None);
         let kernel = factory.create(multi, &[]).unwrap();
         let x_values = rand_f32(rows * k, 4200);
@@ -3138,10 +3841,18 @@ mod tests {
         );
         let node = make_node(OP_SWIGLU, attrs);
         assert_eq!(
-            BlockQuantizedSwiGluFactory.unsupported_reason(&node, 21, &[], &[]),
+            BlockQuantizedSwiGluFactory::default().unsupported_reason(&node, 21, &[], &[]),
             None
         );
-        let kernel = BlockQuantizedSwiGluFactory.create(&node, &[]).unwrap();
+        let kernel = BlockQuantizedSwiGluFactory::default()
+            .create(&node, &[])
+            .unwrap();
+        // Constant weights: the q8_k Q4_K gate bank uses its persistent rows8
+        // repack (float32 up and Q6_K down stay on their own paths).
+        let mut rows8_kernel = BlockQuantizedSwiGluFactory::default()
+            .create(&node, &[])
+            .unwrap();
+        rows8_kernel.set_constant_inputs(&[true; 7]);
 
         let wg = rand_packed_finite(fmt_g, k, n_ff, 1701);
         let wu = rand_packed_finite(fmt_u, k, n_ff, 1702);
@@ -3207,6 +3918,14 @@ mod tests {
                     "integer SwiGLU rows={rows} idx={idx}: expected {e} got {g}"
                 );
             }
+            let mut repacked = vec![f32::NAN; rows * n];
+            let mut outputs = [TensorMut::from_slice(&mut repacked, &y_shape)];
+            rows8_kernel.execute(&inputs, &mut outputs).unwrap();
+            assert_eq!(
+                repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "rows8 SwiGLU rows={rows}"
+            );
         }
     }
 
@@ -3240,7 +3959,7 @@ mod tests {
         };
         // q8_k cannot drive the Q8_0 out bank.
         let refused = node(&["q8_k", "q8_k"], true);
-        let reason = BlockQuantizedShortConvFactory
+        let reason = BlockQuantizedShortConvFactory::default()
             .unsupported_reason(&refused, 21, &[], &[])
             .expect("q8_k on a Q8_0 out bank must fail closed");
         assert!(
@@ -3250,15 +3969,20 @@ mod tests {
 
         let full_node = node(&["q8_k", "q8_0"], true);
         assert_eq!(
-            BlockQuantizedShortConvFactory.unsupported_reason(&full_node, 21, &[], &[]),
+            BlockQuantizedShortConvFactory::default().unsupported_reason(&full_node, 21, &[], &[]),
             None
         );
-        let full = BlockQuantizedShortConvFactory
+        let full = BlockQuantizedShortConvFactory::default()
             .create(&full_node, &[])
             .unwrap();
-        let gated_only = BlockQuantizedShortConvFactory
+        let gated_only = BlockQuantizedShortConvFactory::default()
             .create(&node(&["q8_k"], false), &[])
             .unwrap();
+        // Constant weights: the q8_k Q4_K in bank uses its persistent rows8 repack.
+        let mut gated_rows8 = BlockQuantizedShortConvFactory::default()
+            .create(&node(&["q8_k"], false), &[])
+            .unwrap();
+        gated_rows8.set_constant_inputs(&[false, true, true]);
 
         let w_in = rand_packed_finite(fmt_in, k, three_h, 1901);
         let w_out = rand_packed_finite(fmt_out, h, n_out, 1902);
@@ -3320,6 +4044,31 @@ mod tests {
             }
             for (idx, (&e, &g)) in gated_ref.iter().zip(&gated).enumerate() {
                 assert_eq!(e.to_bits(), g.to_bits(), "gated seq={seq} idx={idx}");
+            }
+            {
+                let mut repacked = vec![f32::NAN; seq * h];
+                let mut state_r = vec![f32::NAN; h * pad];
+                let inputs = [
+                    TensorView::from_slice(&x, &x_shape, &st_x),
+                    TensorView::from_slice(&w_in, &s_win, &st_win),
+                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                ];
+                let y_s = [1, seq, h];
+                let mut outputs = [
+                    TensorMut::from_slice(&mut repacked, &y_s),
+                    TensorMut::from_slice(&mut state_r, &p_s),
+                ];
+                gated_rows8.execute(&inputs, &mut outputs).unwrap();
+                assert_eq!(
+                    repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    gated.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rows8 gated seq={seq}"
+                );
+                assert_eq!(
+                    state_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    state_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rows8 state seq={seq}"
+                );
             }
 
             // The out bank quantizes the freshly gated intermediate.
@@ -3385,7 +4134,7 @@ mod tests {
             Attribute::String(b"float32".to_vec()),
         );
         attrs.insert("block_layout_version".into(), Attribute::Int(1));
-        let kernel = BlockQuantizedShortConvFactory
+        let kernel = BlockQuantizedShortConvFactory::default()
             .create(&make_node(OP_SHORTCONV, attrs), &[])
             .unwrap();
 
@@ -3523,7 +4272,7 @@ mod tests {
             Attribute::String(b"float32".to_vec()),
         );
         multi_attrs.insert("block_layout_version".into(), Attribute::Int(1));
-        let multi_kernel = BlockQuantizedMultiMatMulFactory
+        let multi_kernel = BlockQuantizedMultiMatMulFactory::default()
             .create(&make_node(OP_MULTI, multi_attrs), &[])
             .unwrap();
 

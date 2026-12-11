@@ -1375,7 +1375,9 @@ pub(crate) fn build_cpu_registry_with_resources(
             1,
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(block_quantized_fused::BlockQuantizedMultiMatMulFactory),
+        Box::new(
+            block_quantized_fused::BlockQuantizedMultiMatMulFactory::new(derived_weights.clone()),
+        ),
     );
     rec.register(
         OpKey::new(
@@ -1384,7 +1386,9 @@ pub(crate) fn build_cpu_registry_with_resources(
             1,
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(block_quantized_fused::BlockQuantizedSwiGluFactory),
+        Box::new(block_quantized_fused::BlockQuantizedSwiGluFactory::new(
+            derived_weights.clone(),
+        )),
     );
     rec.register(
         OpKey::new(
@@ -1393,7 +1397,9 @@ pub(crate) fn build_cpu_registry_with_resources(
             1,
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(block_quantized_fused::BlockQuantizedShortConvFactory),
+        Box::new(block_quantized_fused::BlockQuantizedShortConvFactory::new(
+            derived_weights.clone(),
+        )),
     );
     rec.register(
         OpKey::new("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN, 1),

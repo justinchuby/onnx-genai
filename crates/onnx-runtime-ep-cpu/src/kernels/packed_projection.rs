@@ -444,6 +444,83 @@ impl IntegerRowDot {
         }
         Ok(())
     }
+    /// [`Self::strip`] for a q8_k Q4_K weight with its persistent
+    /// [`q8_k_rows8::repack`] form `rows8` (`n` total output features): full
+    /// 8-aligned groups inside `features` use the rows8 kernel (4-activation-row
+    /// GEMM tiles, single-row tails), every other feature uses [`Self::strip`]
+    /// up to the next group boundary, exactly as standalone
+    /// BlockQuantizedMatMul `project_rows8`. Every emitted value is
+    /// bit-identical to [`Self::dot`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strip_rows8(
+        self,
+        packed: &[u8],
+        rows8: &[u8],
+        row_bytes: usize,
+        n: usize,
+        activations: &[u8],
+        activation_stride: usize,
+        rows: usize,
+        features: std::ops::Range<usize>,
+        mut emit: impl FnMut(usize, usize, f32),
+    ) -> Result<()> {
+        use q8_k::{GEMM_ROWS, ROWS8};
+        let blocks = activation_stride / q8_k::ACTIVATION_BYTES;
+        let group_stride = blocks * q8_k::Q4_K_ROWS8_BYTES;
+        if !matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q4K))
+            || blocks == 0
+            || activation_stride != blocks * q8_k::ACTIVATION_BYTES
+            || (n / ROWS8).checked_mul(group_stride) != Some(rows8.len())
+            || features.end > n
+        {
+            return Err(error(format!(
+                "rows8 strip requires q8_k activations against a gguf:q4_k weight and its {}-byte repack for N={n}, features {features:?}; got {} arithmetic over {} repacked bytes with activation stride {activation_stride}; repack with q8_k_rows8::repack or use IntegerRowDot::strip",
+                (n / ROWS8).saturating_mul(group_stride),
+                self.arithmetic().name(),
+                rows8.len()
+            )));
+        }
+        let rows8_dot = q8_k::rows8_dot();
+        let rows8_gemm_dot = q8_k::rows8_gemm_dot();
+        let grouped = n / ROWS8 * ROWS8;
+        let activation =
+            |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        let mut feature = features.start;
+        while feature < features.end {
+            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
+                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                let mut row = 0;
+                while row + GEMM_ROWS <= rows {
+                    let tile = std::array::from_fn(|offset| activation(row + offset));
+                    for (offset, dots) in rows8_gemm_dot(group, tile).into_iter().enumerate() {
+                        for (lane, dot) in dots.into_iter().enumerate() {
+                            emit(row + offset, feature + lane, dot);
+                        }
+                    }
+                    row += GEMM_ROWS;
+                }
+                for row in row..rows {
+                    for (lane, dot) in rows8_dot(group, activation(row)).into_iter().enumerate() {
+                        emit(row, feature + lane, dot);
+                    }
+                }
+                feature += ROWS8;
+                continue;
+            }
+            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
+            self.strip(
+                packed,
+                row_bytes,
+                activations,
+                activation_stride,
+                rows,
+                feature..stop,
+                &mut emit,
+            )?;
+            feature = stop;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

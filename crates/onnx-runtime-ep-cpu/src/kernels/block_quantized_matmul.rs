@@ -377,7 +377,10 @@ impl BlockNodeState {
         Self::with_epilogue(cache, PackedEpilogue::None)
     }
 
-    fn with_epilogue(cache: WeightCache<DenseWeightCacheKey>, epilogue: PackedEpilogue) -> Arc<Self> {
+    fn with_epilogue(
+        cache: WeightCache<DenseWeightCacheKey>,
+        epilogue: PackedEpilogue,
+    ) -> Arc<Self> {
         let rows8 = WeightCache::new(cache.memory().clone(), usize::MAX);
         Arc::new(Self {
             cache,
@@ -389,13 +392,103 @@ impl BlockNodeState {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Rows8Key {
+pub(super) struct Rows8Key {
     source: Arc<DenseWeightCacheKey>,
     bytes: usize,
 }
 impl super::weight_cache::WeightCacheKey for Rows8Key {
     fn weight_bytes(&self) -> Result<usize> {
         Ok(self.bytes)
+    }
+}
+
+/// The cached rows8 repack for `key`, else one governed load that repacks
+/// `packed`; a declined grant returns `None` (callers use original-layout
+/// dots) and retains nothing.
+fn load_rows8(
+    cache: &WeightCache<Rows8Key, Vec<u8>>,
+    key: &Rows8Key,
+    packed: &[u8],
+    k: usize,
+    n: usize,
+) -> Result<Option<Arc<super::weight_cache::GrantedWeight<Vec<u8>>>>> {
+    if let Some(weight) = cache.get(key) {
+        return Ok(Some(weight));
+    }
+    match cache.load_group(&[WeightSpec::cached(key)?], |_, target| {
+        packed_projection::q8_k_rows8::repack(packed, k, n, target)
+    })? {
+        WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
+        WeightLoad::Declined(reason) => {
+            let bytes = key.bytes;
+            onnx_runtime_ep_api::record_kernel_variant!(
+                "packed_projection.q8_k.rows8_declined",
+                "persistent rows8 repack grant of {bytes} bytes declined: {reason}; using original-layout tiled dots"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Governed persistent rows8 repack for one explicit-q8_k Q4_K weight slot of
+/// a fused operator bank: the same identity, [`Rows8Key`] and derived-weight
+/// admission as standalone BlockQuantizedMatMul, owned per bank so each
+/// constant bank weight is repacked at most once.
+pub(super) struct Rows8Bank {
+    identity: DenseWeightIdentity,
+    cache: WeightCache<Rows8Key, Vec<u8>>,
+    format: BlockFormat,
+    k: usize,
+    n: usize,
+    bytes: usize,
+}
+impl Rows8Bank {
+    /// `None` unless `format`/`k`/`n` admit the rows8 repack.
+    pub(super) fn new(
+        memory: crate::DerivedWeightMemory,
+        format: BlockFormat,
+        k: usize,
+        n: usize,
+    ) -> Option<Self> {
+        let bytes = packed_projection::q8_k_rows8::bytes(format, k, n)?;
+        Some(Self {
+            identity: Default::default(),
+            cache: WeightCache::new(memory, usize::MAX),
+            format,
+            k,
+            n,
+            bytes,
+        })
+    }
+
+    /// The repack of the constant weight `view` (whose host bytes are
+    /// `packed`), built once per weight identity; `None` when the governed
+    /// grant declines.
+    pub(super) fn weight(
+        &self,
+        op: &'static str,
+        view: &TensorView,
+        packed: &[u8],
+    ) -> Result<Option<Arc<super::weight_cache::GrantedWeight<Vec<u8>>>>> {
+        let key = Rows8Key {
+            source: self
+                .identity
+                .resolve(view, self.format, self.k, self.n, 0, None, || {
+                    PackedByteSource::full(op, view)?.digest()
+                })?,
+            bytes: self.bytes,
+        };
+        load_rows8(&self.cache, &key, packed, self.k, self.n)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> (usize, usize) {
+        self.cache.stats()
+    }
+
+    #[cfg(test)]
+    pub(super) fn activity(&self) -> (usize, usize) {
+        self.cache.activity()
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,7 +591,9 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
     }
 }
 
-fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmetic, PackedEpilogue)> {
+fn packed_configuration(
+    node: &Node,
+) -> Result<(BlockFormat, ActivationArithmetic, PackedEpilogue)> {
     let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
     let format = node
         .attr("format")
@@ -1202,24 +1297,7 @@ impl BlockQuantizedMatMulKernel {
             )?,
             bytes,
         };
-        if let Some(weight) = self.node_state.rows8.get(&key) {
-            return Ok(Some(weight));
-        }
-        match self
-            .node_state
-            .rows8
-            .load_group(&[WeightSpec::cached(&key)?], |_, target| {
-                packed_projection::q8_k_rows8::repack(packed, self.k, self.n, target)
-            })? {
-            WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
-            WeightLoad::Declined(reason) => {
-                onnx_runtime_ep_api::record_kernel_variant!(
-                    "packed_projection.q8_k.rows8_declined",
-                    "persistent rows8 repack grant of {bytes} bytes declined: {reason}; using original-layout tiled dots"
-                );
-                Ok(None)
-            }
-        }
+        load_rows8(&self.node_state.rows8, &key, packed, self.k, self.n)
     }
 
     #[cfg(test)]
@@ -1758,11 +1836,19 @@ pub(super) fn choose_fused_col_chunk(
     if pool_threads <= 1 || out_features <= 16 {
         return None;
     }
-    let work = rows.saturating_mul(in_features).saturating_mul(out_features);
+    let work = rows
+        .saturating_mul(in_features)
+        .saturating_mul(out_features);
     if work < 16_384 {
         return None;
     }
-    Some(out_features.div_ceil(pool_threads * 4).max(16).next_multiple_of(16).min(out_features))
+    Some(
+        out_features
+            .div_ceil(pool_threads * 4)
+            .max(16)
+            .next_multiple_of(16)
+            .min(out_features),
+    )
 }
 
 /// Run up to `shard_limit` concurrently active logical shards across `0..num_tiles`
@@ -1827,7 +1913,10 @@ pub(super) unsafe fn project_col_strip_serial(
         for r in 0..rows {
             // SAFETY: caller verified `dst_ptr` bounds.
             let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(dst_ptr.add(r * dst_stride + dst_col_offset), col_len)
+                std::slice::from_raw_parts_mut(
+                    dst_ptr.add(r * dst_stride + dst_col_offset),
+                    col_len,
+                )
             };
             if let Some(b) = bias {
                 dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
