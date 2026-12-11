@@ -5250,3 +5250,91 @@ fn metal_v5_whole_graph_flat_rms_matches_observable_grouped_norm() -> anyhow::Re
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
+    use onnx_runtime_ir::graph_rewrite::OptimizationPass;
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let input = graph.create_value(DataType::Float32, static_shape([12]));
+    graph.add_input(input);
+    let mut constant = |dtype, dims: Vec<usize>, bytes| {
+        let id = graph.create_value(dtype, static_shape(dims.iter().copied()));
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims, bytes))),
+        );
+        id
+    };
+    let zero = constant(DataType::Int64, vec![1], 0i64.to_le_bytes().to_vec());
+    let eight = constant(DataType::Int64, vec![1], 8i64.to_le_bytes().to_vec());
+    let twelve = constant(DataType::Int64, vec![1], 12i64.to_le_bytes().to_vec());
+    let axis = constant(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec());
+    let divisor = constant(DataType::Float32, vec![], 4f32.to_le_bytes().to_vec());
+    let multiplier = constant(DataType::Float32, vec![], 2f32.to_le_bytes().to_vec());
+    let low = graph.create_value(DataType::Float32, static_shape([8]));
+    let low_scaled = graph.create_value(DataType::Float32, static_shape([8]));
+    let activated = graph.create_value(DataType::Float32, static_shape([8]));
+    let high = graph.create_value(DataType::Float32, static_shape([4]));
+    let high_scaled = graph.create_value(DataType::Float32, static_shape([4]));
+    let sig = graph.create_value(DataType::Float32, static_shape([4]));
+    let gate = graph.create_value(DataType::Float32, static_shape([4]));
+    for (i, (op, inputs, output)) in [
+        ("Slice", vec![input, zero, eight, axis], low),
+        ("Div", vec![low, divisor], low_scaled),
+        ("Swish", vec![low_scaled], activated),
+        ("Slice", vec![input, eight, twelve, axis], high),
+        ("Div", vec![high, divisor], high_scaled),
+        ("Sigmoid", vec![high_scaled], sig),
+        ("Mul", vec![sig, multiplier], gate),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        graph.insert_node(Node::new(
+            NodeId(i as u32),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![output],
+        ));
+    }
+    graph.add_output(activated);
+    graph.add_output(gate);
+    let pass = crate::drift::stream_writeback::FuseProjectionSlices;
+    let replacements = pass.closed_replacements(&graph)?;
+    assert_eq!(replacements.len(), 1);
+    assert_eq!(
+        replacements[0]
+            .replacement
+            .output_values()
+            .collect::<Vec<_>>(),
+        [activated, gate]
+    );
+    let fused = crate::drift::graph::compile(&device, &graph)?;
+    graph.add_output(low);
+    assert!(pass.closed_replacements(&graph)?.is_empty());
+    let reference = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        (0..12).map(|i| (i as f32 - 5.0) * 0.71).collect(),
+        vec![0.0; 8],
+        vec![0.0; 4],
+        vec![0.0; 8],
+        vec![0.0; 4],
+        vec![0.0; 8],
+    ];
+    host_run(&fused, &mut values, &[0], &[1, 2])?;
+    host_run(&reference, &mut values, &[0], &[3, 4, 5])?;
+    for (&actual, &expected) in values[1]
+        .iter()
+        .chain(&values[2])
+        .zip(values[3].iter().chain(&values[4]))
+    {
+        assert!((actual - expected).abs() <= 2e-6 * (1.0 + expected.abs()));
+    }
+    Ok(())
+}

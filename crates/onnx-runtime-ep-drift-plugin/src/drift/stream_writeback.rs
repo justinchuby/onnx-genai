@@ -1,12 +1,16 @@
 //! Lower the gated four-stream residual writeback without a broadcast product.
 
+use std::collections::HashMap;
+
 use onnx_runtime_ir::graph_rewrite::{ClosedReplacement, OptimizationPass, PassContext};
 use onnx_runtime_ir::pattern::MatchSession;
-use onnx_runtime_ir::{Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, as_static_shape};
+use onnx_runtime_ir::{
+    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, WeightRef, as_static_shape,
+};
 
 use super::Result;
 use super::builder::{Builder, Tensor, Value};
-use super::graph::constant_i64;
+use super::graph::{constant_i64, logical_shape, tensor};
 
 pub(super) const OP: &str = "DriftStreamWriteback";
 
@@ -219,19 +223,15 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     );
-    let mut ports = vec![(c"original", original), (c"block", block), (c"gates", gates)];
+    let mut ports = vec![
+        (c"original", original),
+        (c"block", block),
+        (c"gates", gates),
+    ];
     ports.extend(second_block.map(|value| (c"second_block", value)));
     // SAFETY: the matched geometry has four whole streams of equally wide
     // vectors. All operands share the same leading coordinates.
-    let out = unsafe {
-        builder.shader(
-            &source,
-            &ports,
-            &[(c"output", output)],
-            None,
-            None,
-        )?
-    };
+    let out = unsafe { builder.shader(&source, &ports, &[(c"output", output)], None, None)? };
     Ok(out.into_iter().next().expect("one stream writeback output"))
 }
 
@@ -696,5 +696,332 @@ MAIN_FUNCTION($0) {{
             )
         }?;
         Ok(result[0].clone())
+    }
+}
+
+fn stream_f32_constant(graph: &Graph, id: ValueId) -> Option<f32> {
+    if !graph.is_constant_initializer(id) {
+        return None;
+    }
+    let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+        return None;
+    };
+    if data.dtype != DataType::Float32 || !matches!(data.dims.as_slice(), [] | [1]) {
+        return None;
+    }
+    let value = f32::from_le_bytes(data.data.as_ref().try_into().ok()?);
+    value.is_finite().then_some(value)
+}
+
+struct StreamProjectionDivide {
+    source: ValueId,
+    start: i32,
+    end: i32,
+    output: ValueId,
+    slice: NodeId,
+    divisor: u32,
+}
+
+fn stream_projection_divide(graph: &Graph, node: &Node) -> Option<StreamProjectionDivide> {
+    if !standard(graph, node, "Div", 7) {
+        return None;
+    }
+    let [Some(sliced), Some(divisor)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = node.outputs.as_slice() else {
+        return None;
+    };
+    let divisor = stream_f32_constant(graph, *divisor)?;
+    if divisor <= 0.0
+        || graph.outputs.contains(sliced)
+        || graph.uses(*sliced).as_slice() != [(node.id, 0)]
+    {
+        return None;
+    }
+    let slice = graph.node(graph.value(*sliced).producer?);
+    if !standard(graph, slice, "Slice", 10) {
+        return None;
+    }
+    let source = slice.inputs.first().copied().flatten()?;
+    let [1, 1, 1, channels] = tensor(graph, source).ok()?.shape() else {
+        return None;
+    };
+    let [start] = *constant_i64(graph, slice, 1).ok()?.as_slice() else {
+        return None;
+    };
+    let [end] = *constant_i64(graph, slice, 2).ok()?.as_slice() else {
+        return None;
+    };
+    let [axis] = *constant_i64(graph, slice, 3).ok()?.as_slice() else {
+        return None;
+    };
+    let rank = i64::try_from(logical_shape(graph, source).ok()?.len()).ok()?;
+    if axis != -1 && axis != rank - 1 {
+        return None;
+    }
+    if slice.inputs.get(4).is_some_and(Option::is_some)
+        && constant_i64(graph, slice, 4).ok()?.as_slice() != [1]
+    {
+        return None;
+    }
+    let (start, end) = (i32::try_from(start).ok()?, i32::try_from(end).ok()?);
+    if start < 0
+        || end <= start
+        || end > channels
+        || start % 4 != 0
+        || end % 4 != 0
+        || tensor(graph, *output).ok()?.shape() != [1, 1, 1, end - start]
+        || [source, *sliced, *output]
+            .into_iter()
+            .any(|id| graph.value(id).dtype != DataType::Float32)
+    {
+        return None;
+    }
+    Some(StreamProjectionDivide {
+        source,
+        start,
+        end,
+        output: *output,
+        slice: slice.id,
+        divisor: divisor.to_bits(),
+    })
+}
+
+struct PairedStreamSlice {
+    input: ValueId,
+    normalized: ValueId,
+    gate: ValueId,
+    divisor: u32,
+    multiplier: u32,
+    removed: Vec<NodeId>,
+    swish: bool,
+}
+
+fn match_paired_stream_slice(
+    graph: &Graph,
+    node: &Node,
+    divisions: &HashMap<(ValueId, i32), (NodeId, StreamProjectionDivide)>,
+) -> Option<(NodeId, PairedStreamSlice)> {
+    if !standard(graph, node, "Mul", 7) {
+        return None;
+    }
+    let [Some(gate), Some(scale)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = node.outputs.as_slice() else {
+        return None;
+    };
+    let multiplier = stream_f32_constant(graph, *scale)?;
+    let sigmoid = graph.node(graph.value(*gate).producer?);
+    if !standard(graph, sigmoid, "Sigmoid", 6)
+        || graph.outputs.contains(gate)
+        || graph.uses(*gate).as_slice() != [(node.id, 0)]
+    {
+        return None;
+    }
+    let [Some(divided)] = sigmoid.inputs.as_slice() else {
+        return None;
+    };
+    if graph.outputs.contains(divided) || graph.uses(*divided).as_slice() != [(sigmoid.id, 0)] {
+        return None;
+    }
+    let tail_node = graph.node(graph.value(*divided).producer?);
+    let tail = stream_projection_divide(graph, tail_node)?;
+    let (head_node, head) = divisions.get(&(tail.source, 0))?;
+    if head.end != tail.start
+        || tail.end - tail.start != 4
+        || head.divisor != tail.divisor
+        || tensor(graph, *output).ok()?.shape() != [1, 1, 1, 4]
+        || ![*gate, *output]
+            .into_iter()
+            .all(|id| graph.value(id).dtype == DataType::Float32)
+    {
+        return None;
+    }
+    let mut removed = vec![head.slice, tail.slice, tail_node.id, sigmoid.id, node.id];
+    let mut normalized = head.output;
+    let swish = if !graph.outputs.contains(&normalized)
+        && let [(consumer, 0)] = graph.uses(normalized).as_slice()
+        && let swish = graph.node(*consumer)
+        && swish.is_default_domain()
+        && swish.op_type == "Swish"
+        && swish.overload.is_empty()
+        && !swish.has_runtime_artifact()
+        && crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
+            == Some(1.0)
+        && let [Some(next)] = swish.outputs.as_slice()
+        && graph.value(*next).dtype == DataType::Float32
+        && tensor(graph, *next).ok()?.shape() == tensor(graph, normalized).ok()?.shape()
+    {
+        normalized = *next;
+        removed.push(swish.id);
+        true
+    } else {
+        false
+    };
+    Some((
+        *head_node,
+        PairedStreamSlice {
+            input: head.source,
+            normalized,
+            gate: *output,
+            divisor: head.divisor,
+            multiplier: multiplier.to_bits(),
+            removed,
+            swish,
+        },
+    ))
+}
+
+pub(super) const PROJECTION_SLICES_OP: &str = "DriftStreamProjectionSlices";
+
+pub(super) struct FuseProjectionSlices;
+
+impl OptimizationPass for FuseProjectionSlices {
+    fn name(&self) -> &str {
+        PROJECTION_SLICES_OP
+    }
+
+    fn closed_replacements(
+        &self,
+        graph: &Graph,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
+        let session = MatchSession::new(graph)?;
+        let divisions = graph
+            .nodes
+            .values()
+            .filter_map(|node| {
+                let part = stream_projection_divide(graph, node)?;
+                Some(((part.source, part.start), (node.id, part)))
+            })
+            .collect();
+        let mut claimed = std::collections::HashSet::new();
+        Ok(graph
+            .nodes
+            .values()
+            .filter_map(|node| {
+                let (head, pair) = match_paired_stream_slice(graph, node, &divisions)?;
+                let outputs = [pair.normalized, pair.gate];
+                let mut source_nodes = pair.removed.to_vec();
+                source_nodes.push(head);
+                if source_nodes.iter().any(|id| claimed.contains(id))
+                    || session
+                        .first_escaping_use(&source_nodes, &outputs)
+                        .is_some()
+                {
+                    return None;
+                }
+                claimed.extend(source_nodes.iter().copied());
+                let mut replacement = Node::new(
+                    head,
+                    PROJECTION_SLICES_OP,
+                    vec![Some(pair.input)],
+                    outputs.to_vec(),
+                );
+                replacement.domain = RUNTIME_DOMAIN.into();
+                replacement.version = Some(1);
+                replacement.attributes.insert(
+                    "divisor_bits".into(),
+                    Attribute::Int(i64::from(pair.divisor)),
+                );
+                replacement.attributes.insert(
+                    "multiplier_bits".into(),
+                    Attribute::Int(i64::from(pair.multiplier)),
+                );
+                if pair.swish {
+                    replacement
+                        .attributes
+                        .insert("swish".into(), Attribute::Int(1));
+                }
+                Some(ClosedReplacement {
+                    source_nodes,
+                    replacement,
+                })
+            })
+            .collect())
+    }
+
+    fn run(
+        &self,
+        graph: &mut Graph,
+        _: &PassContext,
+    ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+        let groups = self
+            .closed_replacements(graph)?
+            .into_iter()
+            .map(|replacement| (replacement.source_nodes, replacement.replacement))
+            .collect();
+        let outputs = graph.outputs.iter().copied().collect();
+        graph.replace_node_groups(groups, &outputs);
+        Ok(())
+    }
+}
+
+pub(super) fn emit_projection_slices(
+    builder: &mut Builder,
+    node: &Node,
+    input: &Value,
+    normalized: Tensor,
+    gate: Tensor,
+) -> Result<Vec<Value>> {
+    let divisor = node
+        .attr("divisor_bits")
+        .and_then(|v| v.as_int())
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| super::invalid("paired stream projection requires a divisor"))?;
+    let multiplier = node
+        .attr("multiplier_bits")
+        .and_then(|v| v.as_int())
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| super::invalid("paired stream projection requires a gate multiplier"))?;
+    let slices = normalized.shape()[3] / 4;
+    let low_rank_write = if node.attr("swish").and_then(|v| v.as_int()) == Some(1) {
+        r#"
+  float4 result;
+  {
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float4 divided = args.input.Read(0, 0, slice) / divisor;
+    float4 gate = 1.0f / (1.0f + exp(-divided));
+    result = divided * gate;
+  }
+  args.normalized.Write(result, 0, 0, slice);
+"#
+    } else {
+        "args.normalized.Write(args.input.Read(0, 0, slice) / divisor, 0, 0, slice);"
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= {slices}) return;
+  float divisor = ucl::Reinterpret<uint, float>({divisor}u);
+  {low_rank_write}
+  if (slice == 0) {{
+    float4 y = args.input.Read(0, 0, {slices});
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float4 divided = y / divisor;
+      float4 gate = 1.0f / (1.0f + exp(-divided));
+      result = gate * ucl::Reinterpret<uint, float>({multiplier}u);
+    }}
+    args.gate.Write(result, 0, 0, 0);
+  }}
+}}
+"#
+    );
+    // The rewrite validates the adjacent, float4-aligned slices and both
+    // destinations. A single lane writes the four gate values.
+    unsafe {
+        builder.shader(
+            &source,
+            &[(c"input", input)],
+            &[(c"normalized", normalized), (c"gate", gate)],
+            Some([slices as u32, 1, 1]),
+            Some([32, 1, 1]),
+        )
     }
 }

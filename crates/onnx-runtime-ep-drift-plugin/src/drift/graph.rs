@@ -827,6 +827,13 @@ fn compile_graph(
     graph
         .validate()
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
+    let device_info = device.info()?;
+    let subgroup = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+    let fuse_stream_slices = subgroup
+        && graph
+            .nodes
+            .values()
+            .any(|node| node.op_type == "Slice" && node.is_default_domain());
     let fold_shapes = graph
         .nodes
         .values()
@@ -845,7 +852,7 @@ fn compile_graph(
         .map(|node| node.id)
         .collect();
     let rewritten;
-    let graph = if fold_shapes || fuse_packed || fuse_writeback || !transposed_gemms.is_empty() {
+    let graph = if fold_shapes || fuse_packed || fuse_writeback || fuse_stream_slices || !transposed_gemms.is_empty() {
         let mut candidate = graph.clone();
         let context = PassContext::new();
         if fuse_packed {
@@ -934,6 +941,20 @@ fn compile_graph(
                 .run(&mut candidate, &context)
                 .map_err(|error| invalid(format!("pruning Drift stream mix: {error}")))?;
         }
+        if fuse_stream_slices {
+            super::stream_writeback::FuseProjectionSlices
+                .run(&mut candidate, &context)
+                .map_err(|error| {
+                    invalid(format!("pairing Drift stream projection slices: {error}"))
+                })?;
+            DeadNodeElimination
+                .run(&mut candidate, &context)
+                .map_err(|error| {
+                    invalid(format!(
+                        "pruning paired Drift stream projection slices: {error}"
+                    ))
+                })?;
+        }
         rewritten = candidate;
         &rewritten
     } else {
@@ -958,8 +979,6 @@ fn compile_graph(
     let packed_update_casts = packed_scatter_casts(graph);
     let gate_views = recurrent_gate_transposes(graph)?;
     let mut gate_transposes = HashMap::new();
-    let device_info = device.info()?;
-    let subgroup = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let mut builder = device.builder()?;
     let mut values = HashMap::new();
 
@@ -1510,6 +1529,34 @@ MAIN_FUNCTION($0) {{
         if skipped_views.contains(&id)
             || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output) || packed_update_casts.contains_key(output))
         {
+            continue;
+        }
+        if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && node.op_type == super::stream_writeback::PROJECTION_SLICES_OP
+            && node.version == Some(1)
+        {
+            let [Some(input)] = node.inputs.as_slice() else {
+                return Err(unsupported(
+                    node,
+                    "paired stream projection expects one input",
+                ));
+            };
+            let [Some(normalized), Some(gate)] = node.outputs.as_slice() else {
+                return Err(unsupported(
+                    node,
+                    "paired stream projection expects two outputs",
+                ));
+            };
+            let input = bind_value(graph, &mut builder, &mut values, *input)?;
+            let result = super::stream_writeback::emit_projection_slices(
+                &mut builder,
+                node,
+                &input,
+                tensor(graph, *normalized)?,
+                tensor(graph, *gate)?,
+            )?;
+            values.insert(*normalized, result[0].clone());
+            values.insert(*gate, result[1].clone());
             continue;
         }
         if let Some(fusion) = flat_norms.remove(&id) {
@@ -2556,7 +2603,7 @@ fn aligned_wire(shape: &[usize], output: &[usize]) -> Option<[i32; 4]> {
     crate::bhwc(&kept)
 }
 
-fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
+pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
     let shape = logical_shape(graph, id)?;
     match graph.value(id).dtype {
         DataType::Float32 => {
