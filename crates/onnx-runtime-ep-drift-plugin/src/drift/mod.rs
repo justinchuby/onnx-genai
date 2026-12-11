@@ -19,6 +19,7 @@ mod packed_rhs_matmul;
 mod visibility;
 mod share_indices;
 mod stream_writeback;
+mod tail_state;
 mod row_binding;
 mod rotary_layout;
 pub(crate) mod session_graph;

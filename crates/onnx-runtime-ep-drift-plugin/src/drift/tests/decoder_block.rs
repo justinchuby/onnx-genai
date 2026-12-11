@@ -5338,3 +5338,58 @@ fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_flat_tail_state_reuse_and_reset() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let past = graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
+    let next = graph.create_value(DataType::Float32, static_shape([1, 1, 256]));
+    let joined = graph.create_value(DataType::Float32, static_shape([1, 5, 256]));
+    let present = graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
+    graph.value_mut(past).name = Some("past_state.0.tail".into());
+    graph.value_mut(present).name = Some("present_state.0.tail".into());
+    graph.add_input(past);
+    graph.add_input(next);
+    graph.add_output(present);
+    let mut cat = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(next)],
+        vec![joined],
+    );
+    cat.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(cat);
+    let mut constant = |n: i64| {
+        let id = graph.create_value(DataType::Int64, static_shape([1]));
+        let data = TensorData::from_raw(DataType::Int64, vec![1], n.to_le_bytes().to_vec());
+        graph.set_initializer(id, WeightRef::Inline(data.into()));
+        Some(id)
+    };
+    let slice_inputs = vec![Some(joined), constant(1), constant(5), constant(1)];
+    graph.insert_node(Node::new(NodeId(1), "Slice", slice_inputs, vec![present]));
+    let left = crate::drift::graph::compile(&device, &graph)?;
+    let right = crate::drift::graph::compile(&device, &graph)?;
+    assert_eq!(left.inputs[0].shape(), [1, 1, 1, 1024]);
+    assert_eq!(left.outputs[0].shape(), [1, 1, 1, 1024]);
+
+    let step = |exec: &Executable, past: Vec<f32>, row: Vec<f32>| -> anyhow::Result<Vec<f32>> {
+        let mut expected = past[256..].to_vec();
+        expected.extend_from_slice(&row);
+        let mut io = vec![past, row, vec![0.; 1024]];
+        host_run(exec, &mut io, &[0, 1], &[2])?;
+        let output = io.pop().unwrap();
+        assert_eq!(output, expected);
+        Ok(output)
+    };
+    let seed: Vec<_> = (0..1024).map(|i| i as f32).collect();
+    let row: Vec<_> = (1024..1280).map(|i| i as f32).collect();
+    let first = step(&left, seed.clone(), row.clone())?;
+    step(&right, vec![-1.; 1024], vec![-2.; 256])?;
+    step(&left, first.clone(), vec![17.; 256])?;
+    assert_eq!(step(&left, seed, row)?, first);
+    Ok(())
+}

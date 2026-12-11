@@ -704,7 +704,7 @@ public:
         for (const auto &[id, ref] : model.output_ids_and_refs) {
           if (!input_ids.contains(id) && !input_refs.contains(ref) &&
               output_ids.at(id) == 1 && output_refs.at(ref) == 1)
-            register_flat_port(id, kMinStagedBytes, /*allow_dense_shape=*/false);
+            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/false);
         }
       }
       std::vector<bool> known_dispatches;

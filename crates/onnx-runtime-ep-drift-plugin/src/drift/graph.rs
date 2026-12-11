@@ -975,6 +975,8 @@ fn compile_graph(
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
     let recurrent_layouts = recurrent_boundary_layouts(graph)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
+    let tail_layouts = super::tail_state::TailLayouts::recognize(graph)?;
+
     let packed_cache_casts = packed_attention_casts(graph);
     let packed_update_casts = packed_scatter_casts(graph);
     let gate_views = recurrent_gate_transposes(graph)?;
@@ -1243,6 +1245,11 @@ fn compile_graph(
             }
             chunked.insert(id, (ports, None));
         } else {
+            if let Some(&descriptor) = tail_layouts.inputs.get(&id) {
+                bindings.push((slot, 0..descriptor.bytes));
+                values.insert(id, builder.input(descriptor)?);
+                continue;
+            }
             if let Some(&descriptor) = ordered_weight_layouts.get(&id) {
                 bindings.push((slot, 0..descriptor.bytes));
                 let backing = builder.input(descriptor)?;
@@ -2193,6 +2200,17 @@ MAIN_FUNCTION($0) {{
             values.insert(*output, value);
             continue;
         }
+        if let Some(&tail) = tail_layouts.concats.get(&id) {
+            let suffix = node.inputs[1].expect("matched tail concat suffix");
+            let output = node.outputs[0].expect("matched tail concat output");
+            let first = bind_value(graph, &mut builder, &mut values, tail)?;
+            let second = bind_value(graph, &mut builder, &mut values, suffix)?;
+            let result = super::tail_state::concat(
+                &mut builder, &first, &second, tensor(graph, tail)?, tensor(graph, output)?,
+            )?;
+            values.insert(output, result);
+            continue;
+        }
         let runtime_gather = node.is_default_domain()
             && node.op_type == "Gather"
             && node.overload.is_empty()
@@ -2450,7 +2468,13 @@ MAIN_FUNCTION($0) {{
     let mut outputs = graph
         .outputs
         .iter()
-        .map(|&id| bind_value(graph, &mut builder, &mut values, id))
+        .map(|&id| {
+            let value = bind_value(graph, &mut builder, &mut values, id)?;
+            if let Some(wire) = tail_layouts.outputs.get(&id) {
+                return builder.reshape(&value, wire.shape());
+            }
+            Ok(value)
+        })
         .collect::<Result<Vec<_>>>()?;
     let checked = !failed.is_empty();
     outputs.extend(combine_index_status(
