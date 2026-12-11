@@ -14,11 +14,33 @@ use std::{collections::BTreeMap, path::Path};
 #[test]
 #[ignore = "requires the public SmolLM2 checkpoint and the pinned llama.cpp logits oracle"]
 fn smollm2_q4_k_m_ai_ggml_logits() {
-    let model_path = std::env::var_os("NXRT_AI_GGML_CHECKPOINT").expect("set the checkpoint path");
-    let reference = std::fs::read(
-        std::env::var_os("NXRT_AI_GGML_LLAMA_LOGITS").expect("set the llama.cpp logits path"),
-    )
-    .unwrap();
+    compare_checkpoint(
+        "NXRT_AI_GGML_CHECKPOINT",
+        "NXRT_AI_GGML_LLAMA_LOGITS",
+        [3, 64],
+        (211, 0),
+    );
+}
+
+#[test]
+#[ignore = "requires the public Huihui MoE checkpoint and the pinned llama.cpp logits oracle"]
+fn huihui_moe_q4_k_m_ai_ggml_logits() {
+    compare_checkpoint(
+        "NXRT_AI_GGML_MOE_CHECKPOINT",
+        "NXRT_AI_GGML_MOE_LLAMA_LOGITS",
+        [8, 128],
+        (113, 84),
+    );
+}
+
+fn compare_checkpoint(
+    checkpoint_env: &str,
+    reference_env: &str,
+    [kv_heads, head_width]: [usize; 2],
+    expected_packed_ops: (usize, usize),
+) {
+    let model_path = std::env::var_os(checkpoint_env).expect(checkpoint_env);
+    let reference = std::fs::read(std::env::var_os(reference_env).expect(reference_env)).unwrap();
     let source = admitted_source::open(Path::new(&model_path));
     let admitted = AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
@@ -43,8 +65,7 @@ fn smollm2_q4_k_m_ai_ggml_logits() {
     let vocab = model.output_vocab;
     assert_eq!(reference.len(), 3 * vocab * 4);
     let (packed_matmuls, grouped, _) = ai_ggml_wire::encode_packed_ops(&mut model.graph);
-    assert_eq!(packed_matmuls, 211);
-    assert_eq!(grouped, 0, "SmolLM2 uses dense feed-forward layers");
+    assert_eq!((packed_matmuls, grouped), expected_packed_ops);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
         .device(DevicePreference::Cpu)
@@ -59,10 +80,9 @@ fn smollm2_q4_k_m_ai_ggml_logits() {
     let mut cache = BTreeMap::new();
     for name in &output_names {
         if let Some(port) = name.strip_prefix("present.") {
-            // SmolLM2-135M uses 3 KV heads of width 64 in each layer.
             cache.insert(
                 format!("past_key_values.{port}"),
-                Tensor::zeros(DataType::Float32, vec![1, 3, 0, 64]).unwrap(),
+                Tensor::zeros(DataType::Float32, vec![1, kv_heads, 0, head_width]).unwrap(),
             );
         }
     }
@@ -101,7 +121,7 @@ fn smollm2_q4_k_m_ai_ggml_logits() {
         }
         let rms = (squared_error / vocab as f64).sqrt();
         eprintln!(
-            "step {step}: {packed_matmuls} packed projections, max abs {max_error:.6}, RMS {rms:.6}"
+            "step {step}: {packed_matmuls} dense and {grouped} grouped packed projections, max abs {max_error:.6}, RMS {rms:.6}"
         );
         assert!(
             max_error < 0.001 && rms < 0.0001,

@@ -17,6 +17,8 @@ int main(int argc, char **argv) {
     llama_backend_init();
     struct llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
+    // Keep packed tensors in their original layout so a GGML Cast can read them.
+    model_params.use_extra_bufts = false;
     struct llama_model *model = llama_model_load_from_file(argv[1], model_params);
     if (!model) return 1;
     struct llama_context_params params = llama_context_default_params();

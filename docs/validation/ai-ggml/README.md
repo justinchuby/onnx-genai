@@ -770,3 +770,38 @@ original checkpoint gave max absolute error 1.333 and RMS error 0.498
 on the prefill row when compared with Native. With FLOAT activations
 on both sides the largest observed error across all three rows was
 0.000055, with worst-row RMS error 0.000013.
+
+### Routed public checkpoint
+
+[Huihui-MoE-1.2B-A0.6B Q4_K_M](https://huggingface.co/mradermacher/Huihui-MoE-1.2B-A0.6B-GGUF/blob/cc69103635bfc6993d1a07a8bd17599219f6b203/Huihui-MoE-1.2B-A0.6B.Q4_K_M.gguf)
+uses the Qwen3 MoE architecture with 28 layers and one selected expert
+out of three. The Native test imports 113 `ai.ggml::MulMat` nodes and
+84 `ai.ggml::MulMatId` nodes, covering gate, up, and down expert
+projections from the original GGUF.
+
+For this checkpoint, use an isolated pinned llama.cpp checkout. Apply
+the following reference-only patch to cast packed projection weights
+to FLOAT inside the llama.cpp graph. This uses llama.cpp's own codecs
+and routing graph and avoids writing a second, expanded checkpoint.
+Build llama and compile the reference generator as above with this
+checkout and a separate build directory.
+
+```sh
+MODEL="$FIXTURE/Huihui-MoE-1.2B-A0.6B.Q4_K_M.gguf"
+curl -fL 'https://huggingface.co/mradermacher/Huihui-MoE-1.2B-A0.6B-GGUF/resolve/cc69103635bfc6993d1a07a8bd17599219f6b203/Huihui-MoE-1.2B-A0.6B.Q4_K_M.gguf' -o "$MODEL"
+printf '%s  %s\n' 5416f67047d2376b678244889dc2e458feea24dbe54515cc4c261436adbecd9e "$MODEL" | shasum -a 256 -c
+git -C "$LLAMA_SRC" apply --unidiff-zero "$(pwd)/docs/validation/ai-ggml/llama_float_weight_graph.patch"
+# Build llama and link llama_logits to that build before running it.
+"$FIXTURE/llama_logits" "$MODEL" "$FIXTURE/huihui-moe-llama-f32.f32"
+NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32" \
+  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  huihui_moe_q4_k_m_ai_ggml_logits -- --ignored --nocapture
+```
+
+Across the prefill and two cached decode rows, maximum absolute error
+was 0.000123 and worst-row RMS error was 0.000031. The original
+llama.cpp packed CPU path with default weight packing yielded a maximum
+absolute error of 1.472 and RMS error of 0.318 on the prefill row.
+The FLOAT comparison exercises the routed projection wire contract.
+The explicit fused SwiGLU and expert MLP wire operators have individual
+fixtures documented above.
