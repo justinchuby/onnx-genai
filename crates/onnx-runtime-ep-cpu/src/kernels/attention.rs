@@ -738,14 +738,12 @@ impl AttentionKernel {
 
         if key_dim != head_size {
             return Err(EpError::KernelFailed(format!(
-                "Attention: Q head_size {head_size} != K head_size {}",
-                key_dim
+                "Attention: Q head_size {head_size} != K head_size {key_dim}"
             )));
         }
         if value_seq != total_seq {
             return Err(EpError::KernelFailed(format!(
-                "Attention: present_key seq {total_seq} != present_value seq {}",
-                value_seq
+                "Attention: present_key seq {total_seq} != present_value seq {value_seq}"
             )));
         }
         if key_batch != batch || value_batch != batch {
