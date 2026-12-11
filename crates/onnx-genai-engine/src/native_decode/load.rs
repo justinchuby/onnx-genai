@@ -260,6 +260,10 @@ impl NativeDecodeSession {
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
+        // Adapter base proofs currently require the unfused graph's F32
+        // activation arithmetic. Preserve that contract for adapted sessions.
+        let gguf_activation_arithmetic =
+            cpu_owner_isolation && options.parameter_overlay_sources.is_empty();
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
@@ -306,12 +310,15 @@ impl NativeDecodeSession {
         if let Some(admission) = options.external_mapping_admission {
             builder = builder.external_weight_mapping_admission(admission);
         }
-        let host = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                options.cpu_resources,
-            )
-            .context("initialize session CPU execution provider and fallback resources")?,
-        );
+        let host = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+            options.cpu_resources,
+        )
+        .context("initialize session CPU execution provider and fallback resources")?;
+        let host = Arc::new(if gguf_activation_arithmetic {
+            host.with_gguf_activation_arithmetic()
+        } else {
+            host
+        });
         let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {

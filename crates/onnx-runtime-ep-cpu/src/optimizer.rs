@@ -84,7 +84,7 @@ impl Default for ProjectionFusion {
 pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     let mut passes = cpu_routed_preparation_passes();
     passes.extend(cpu_sparse_preparation_passes());
-    passes.extend(cpu_compute_optimization_passes());
+    passes.extend(cpu_compute_optimization_passes(false));
     passes
 }
 
@@ -107,7 +107,9 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
     ]
 }
 
-pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
+pub(crate) fn cpu_compute_optimization_passes(
+    gguf_activation_arithmetic: bool,
+) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(CpuSiluFusion)];
     let projection_fusion = ProjectionFusion::new();
     if projection_fusion.enabled() {
@@ -116,13 +118,22 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
-    passes.push(Box::new(
-        onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
-            single_row_only: false,
-            max_columns: usize::MAX,
-            gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-        },
-    ));
+    let affine = onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
+        single_row_only: false,
+        max_columns: usize::MAX,
+        gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
+    };
+    if gguf_activation_arithmetic {
+        use onnx_runtime_ir::{dequantize_packed::Format, packed_arithmetic::ActivationArithmetic};
+        passes.push(Box::new(affine.with_gguf_packed_activation(
+            |format| match Format::parse(format) {
+                Some(Format::Q8_0) => ActivationArithmetic::AutoGgmlQ8_0,
+                _ => ActivationArithmetic::Float32,
+            },
+        )));
+    } else {
+        passes.push(Box::new(affine));
+    }
     // The generic fusion machinery emits contrib/private fused ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.

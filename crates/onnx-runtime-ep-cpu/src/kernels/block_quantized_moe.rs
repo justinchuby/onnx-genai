@@ -1133,6 +1133,15 @@ fn validate_metadata(
 
     let formats = parse_projection_formats(node)?;
     let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
+    if matches!(
+        arithmetic,
+        ActivationArithmetic::GgmlQ8_0 | ActivationArithmetic::AutoGgmlQ8_0
+    ) {
+        return Err(error(format!(
+            "BlockQuantizedMoE does not implement activation_arithmetic='{}'; use 'float32' with block_layout_version=1 or the supported explicit 'q8_0' mode with version 2",
+            arithmetic.name()
+        )));
+    }
     for format in [Some(formats.fc1), Some(formats.fc2), formats.fc3]
         .into_iter()
         .flatten()

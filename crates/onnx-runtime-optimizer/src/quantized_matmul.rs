@@ -1,5 +1,6 @@
 //! Provider-selected lowering of immutable standard affine RHS operands.
 
+use onnx_runtime_ir::packed_arithmetic::{self, ActivationArithmetic};
 use onnx_runtime_ir::packed_matmul::PackedMatMul;
 use onnx_runtime_ir::quantized_matmul::{AffineMatMul, Codes};
 use onnx_runtime_ir::{
@@ -18,12 +19,58 @@ pub struct AffineMatMulFusion {
     pub gguf_layout: fn(&str) -> Option<(usize, usize)>,
 }
 
+type PackedActivation = fn(&str) -> ActivationArithmetic;
+
+struct AffineMatMulWithPackedActivation {
+    fusion: AffineMatMulFusion,
+    packed_activation: PackedActivation,
+}
+
 impl OptimizationPass for AffineMatMulFusion {
     fn name(&self) -> &str {
         "AffineMatMulFusion"
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        self.run_with_policy(graph, ctx, |_| ActivationArithmetic::Float32)
+    }
+}
+
+impl OptimizationPass for AffineMatMulWithPackedActivation {
+    fn name(&self) -> &str {
+        self.fusion.name()
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        let policy: PackedActivation = if graph.model_metadata_props.iter().any(|entry| {
+            entry.key == packed_arithmetic::MODEL_SOURCE_METADATA_KEY && entry.value == "gguf"
+        }) {
+            self.packed_activation
+        } else {
+            |_| ActivationArithmetic::Float32
+        };
+        self.fusion.run_with_policy(graph, ctx, policy)
+    }
+}
+
+impl AffineMatMulFusion {
+    /// Select packed projection arithmetic for GGUF-tagged graphs only.
+    pub fn with_gguf_packed_activation(
+        self,
+        packed_activation: fn(&str) -> ActivationArithmetic,
+    ) -> impl OptimizationPass {
+        AffineMatMulWithPackedActivation {
+            fusion: self,
+            packed_activation,
+        }
+    }
+
+    fn run_with_policy(
+        &self,
+        graph: &mut Graph,
+        ctx: &PassContext,
+        packed_activation: PackedActivation,
+    ) -> Result<()> {
         let candidates: Vec<_> = graph
             .nodes
             .iter()
@@ -42,7 +89,8 @@ impl OptimizationPass for AffineMatMulFusion {
                     PackedMatMul::recognize(graph, graph.node(id), &captured, self.gguf_layout)
                     && self.accepts(packed.k, packed.n, packed.single_row)
                 {
-                    lower_gguf(graph, id, packed, ctx, &captured);
+                    let arithmetic = packed_activation(&packed.format);
+                    lower_gguf(graph, id, packed, arithmetic, ctx, &captured);
                 }
                 continue;
             };
@@ -99,9 +147,7 @@ impl OptimizationPass for AffineMatMulFusion {
         }
         Ok(())
     }
-}
 
-impl AffineMatMulFusion {
     fn accepts(&self, k: usize, n: usize, single_row: bool) -> bool {
         n <= self.max_columns
             && (!self.single_row_only
@@ -113,6 +159,7 @@ fn lower_gguf(
     graph: &mut Graph,
     id: NodeId,
     p: PackedMatMul,
+    arithmetic: ActivationArithmetic,
     ctx: &PassContext,
     captured: &std::collections::HashSet<ValueId>,
 ) {
@@ -166,6 +213,16 @@ fn lower_gguf(
     fused
         .attributes
         .insert(STREAM_DECODED_ROWS.into(), Attribute::Int(1));
+    if arithmetic != ActivationArithmetic::Float32 {
+        fused.attributes.insert(
+            packed_arithmetic::ATTRIBUTE.into(),
+            Attribute::String(arithmetic.name().as_bytes().to_vec()),
+        );
+        fused.attributes.insert(
+            "block_layout_version".into(),
+            Attribute::Int(arithmetic.layout_version()),
+        );
+    }
     graph.opset_imports.entry(fused.domain.clone()).or_insert(1);
     graph.replace_node(id, fused);
     graph.remove_nodes(&p.removed);
@@ -386,19 +443,34 @@ mod ownership_tests {
             Arc::ptr_eq(source, before),
             "graph clone must share the actual immutable source"
         );
-        AffineMatMulFusion {
+        let pass = AffineMatMulFusion {
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: |name| {
                 onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
             },
         }
-        .run(&mut graph, &PassContext::new())
-        .unwrap();
+        .with_gguf_packed_activation(|_| ActivationArithmetic::AutoGgmlQ8_0);
+        let mut tagged = graph.clone();
+        tagged.model_metadata_props = vec![onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: packed_arithmetic::MODEL_SOURCE_METADATA_KEY.into(),
+            value: "gguf".into(),
+        }]
+        .into();
+        pass.run(&mut tagged, &PassContext::new()).unwrap();
+        assert_eq!(
+            ActivationArithmetic::from_node(tagged.node(node)).unwrap(),
+            ActivationArithmetic::AutoGgmlQ8_0,
+        );
+        pass.run(&mut graph, &PassContext::new()).unwrap();
         assert_eq!(
             graph.node(node).op_type,
             "BlockQuantizedMatMul",
             "the real recognizer must select the packed rewrite"
+        );
+        assert_eq!(
+            ActivationArithmetic::from_node(graph.node(node)).unwrap(),
+            ActivationArithmetic::Float32,
         );
         let rewritten = graph.node(node).inputs[1].unwrap();
         let WeightRef::Inline(changed) = graph.initializers.get(&rewritten).unwrap() else {

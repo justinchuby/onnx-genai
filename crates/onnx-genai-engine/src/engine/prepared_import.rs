@@ -699,6 +699,12 @@ impl PreparedImport {
                 },
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
+        let mut properties = product.graph.model_metadata_props.to_vec();
+        properties.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: onnx_runtime_ir::packed_arithmetic::MODEL_SOURCE_METADATA_KEY.into(),
+            value: "gguf".into(),
+        });
+        product.graph.model_metadata_props = properties.into();
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
