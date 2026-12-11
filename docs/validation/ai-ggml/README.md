@@ -436,3 +436,12 @@ reference. It verifies 16 values with repeated routes and shared
 route IDs across batches, including bitwise checks for negative zero
 and a NaN payload on skipped routes. Native and strict Metal fixtures
 also check both route ranks and rejection of invalid negative and positive IDs.
+
+
+### Strided updates
+
+Run `"$FIXTURE/ggml_projection" --strided-update` for the pinned ggml CPU
+reference. It checks 48 outputs across FLOAT Acc, FLOAT Set, and INT32
+Set, including non-monotonic row addresses and INT32 values beyond
+FLOAT's exact integer range. Native and strict Metal tests also verify
+overlap rejection, bounds checks, and base preservation.

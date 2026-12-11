@@ -568,7 +568,53 @@ static void add_id_reference(void) {
     ggml_free(ctx);
 }
 
+static void strided_update_reference(void) {
+    const int indices[] = { 1, 2, 7, 8, 3, 4, 9, 10 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize strided update graph");
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool integer = mode == 2;
+        const enum ggml_type type = integer ? GGML_TYPE_I32 : GGML_TYPE_F32;
+        struct ggml_tensor *base = ggml_new_tensor_2d(ctx, type, 4, 4);
+        struct ggml_tensor *patch = ggml_new_tensor_3d(ctx, type, 2, 2, 2);
+        const size_t bytes = ggml_type_size(type);
+        unsigned char expected[16 * sizeof(float)];
+        for (int j = 0; j < 16; ++j) {
+            if (integer) ((int32_t *) base->data)[j] = j;
+            else ((float *) base->data)[j] = (float) j;
+        }
+        memcpy(expected, base->data, sizeof(expected));
+        for (int j = 0; j < 8; ++j) {
+            const int index = indices[j];
+            if (integer) {
+                const int32_t value = (1 << 26) + j;
+                ((int32_t *) patch->data)[j] = value;
+                memcpy(expected + index * bytes, &value, bytes);
+            } else {
+                ((float *) patch->data)[j] = (float) (100 + j);
+                const float value = (float) (100 + j + (mode == 0 ? index : 0));
+                memcpy(expected + index * bytes, &value, bytes);
+            }
+        }
+        struct ggml_tensor *y = mode == 0
+            ? ggml_acc(ctx, base, patch, 6 * bytes, 2 * bytes, 0, bytes)
+            : ggml_set(ctx, base, patch, 6 * bytes, 2 * bytes, 0, bytes);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU strided update failed");
+        require(ggml_nbytes(y) == sizeof(expected) && memcmp(y->data, expected, sizeof(expected)) == 0,
+                "ggml strided update addresses or values differed");
+    }
+    puts("ggml Acc and Set matched all 48 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--strided-update") == 0) {
+        strided_update_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--add-id") == 0) {
         add_id_reference();
         return 0;

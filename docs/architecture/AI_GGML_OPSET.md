@@ -206,6 +206,21 @@ Positive and negative zero diagonals are rejected at execution time.
 The current lowering carries the solution through ONNX Scan, one
 substitution step per row.
 
+## Acc and Set (version 1)
+
+These operations take a base and an update tensor with one to four
+positive static dimensions. The result has the base shape and dtype.
+`Acc` adds FLOAT updates to the base. `Set` replaces addressed values
+and supports FLOAT and INT32.
+
+`offset` defaults to zero and specifies the flat output element where
+the update begins. `strides` lists one nonnegative element step per
+update axis except the last, in outer-to-inner order. The last axis
+has implicit unit stride. Exporters convert ggml byte offsets and steps
+to aligned element indices. All addressed elements must be in bounds
+and update rows must be disjoint. The result is functional; the wire
+contract makes no physical aliasing guarantee.
+
 ## SetRows (version 1)
 
 Inputs, in order, are FLOAT cache `[C, D]`, INT64 indices `[R, 1]`, and

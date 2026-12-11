@@ -21,6 +21,7 @@ mod recurrent;
 mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
+mod strided_update;
 mod signal;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
@@ -44,6 +45,8 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const ACC: &str = "Acc";
+pub const SET: &str = "Set";
 pub const ADD_ID: &str = "AddId";
 pub const TIMESTEP_EMBEDDING: &str = "TimestepEmbedding";
 pub const TRI: &str = "Tri";
@@ -101,6 +104,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        ACC | SET => return strided_update::lower(graph, node),
         ADD_ID => return add_id::lower(graph, node),
         TIMESTEP_EMBEDDING => return signal::lower_embedding(graph, node),
         TRI => return signal::lower_tri(graph, node),

@@ -4693,3 +4693,96 @@ fn check_ggml_add_id(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_strided_update_cpu() -> anyhow::Result<()> {
+    check_strided_update(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_strided_update_metal() -> anyhow::Result<()> {
+    check_strided_update(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_strided_update(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (op, dtype) in [
+        (ai_ggml::ACC, DataType::Float32),
+        (ai_ggml::SET, DataType::Float32),
+        (ai_ggml::SET, DataType::Int32),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let base = graph.create_named_value("base", dtype, static_shape([4, 4]));
+        let patch = graph.create_named_value("patch", dtype, static_shape([2, 2, 2]));
+        let y = graph.create_named_value("y", dtype, static_shape([4, 4]));
+        graph.add_input(base);
+        graph.add_input(patch);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(base), Some(patch)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.insert("offset".into(), Attribute::Int(1));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 6]));
+        let mut bad = node.clone();
+        bad.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, 6]));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &bad)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        bad.attributes.insert("offset".into(), Attribute::Int(12));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &bad)
+                .unwrap_err()
+                .contains("exceed")
+        );
+        graph.insert_node(node);
+
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let addresses = [1, 2, 7, 8, 3, 4, 9, 10];
+        if dtype == DataType::Float32 {
+            let input: Vec<_> = (0..16).map(|n| n as f32).collect();
+            let updates: Vec<_> = (0..8).map(|n| (100 + n) as f32).collect();
+            let mut expected = input.clone();
+            for (slot, index) in addresses.into_iter().enumerate() {
+                expected[index] = if op == ai_ggml::ACC {
+                    expected[index] + updates[slot]
+                } else {
+                    updates[slot]
+                };
+            }
+            let base = Tensor::from_f32(&[4, 4], &input)?;
+            let patch = Tensor::from_f32(&[2, 2, 2], &updates)?;
+            let result = session.run(&[("base", &base), ("patch", &patch)])?;
+            assert_eq!(result[0].shape, [4, 4]);
+            assert_eq!(result[0].to_vec_f32(), expected);
+            assert_eq!(base.to_vec_f32(), input);
+        } else {
+            let bytes = |nums: &[i32]| {
+                nums.iter()
+                    .flat_map(|n| n.to_le_bytes())
+                    .collect::<Vec<_>>()
+            };
+            let input: Vec<i32> = (0..16).collect();
+            let updates: Vec<_> = (0..8).map(|n| (1 << 26) + n).collect();
+            let mut expected = input.clone();
+            for (slot, index) in addresses.into_iter().enumerate() {
+                expected[index] = updates[slot];
+            }
+            let base = Tensor::from_raw(dtype, vec![4, 4], &bytes(&input))?;
+            let patch = Tensor::from_raw(dtype, vec![2, 2, 2], &bytes(&updates))?;
+            let result = session.run(&[("base", &base), ("patch", &patch)])?;
+            assert_eq!(result[0].shape, [4, 4]);
+            assert_eq!(result[0].as_bytes(), bytes(&expected));
+            assert_eq!(base.as_bytes(), bytes(&input));
+        }
+    }
+    Ok(())
+}
