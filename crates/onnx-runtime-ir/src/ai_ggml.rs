@@ -111,7 +111,10 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         Ok(())
     };
-    check_port(x, "X", &[DataType::Float32], 2)?;
+    let x_shape = graph.value(x).tensor_shape();
+    let per_route = routes.is_some() && x_shape.is_some_and(|shape| shape.len() == 3);
+    let x_rank = if per_route { 3 } else { 2 };
+    check_port(x, "X", &[DataType::Float32], x_rank)?;
     check_port(bank, "weights", &[DataType::Uint8], 1)?;
     check_port(*y, "Y", &[DataType::Float32], output_rank)?;
 
@@ -130,7 +133,7 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         Ok(())
     };
-    check(dim(x, 1), Some(depth), "X depth")?;
+    check(dim(x, x_rank - 1), Some(depth), "X depth")?;
     check(dim(bank, 0), Some(metadata.packed_bytes()), "weight bytes")?;
     check(dim(*y, output_rank - 1), Some(width), "output width")?;
     check(dim(x, 0), dim(*y, 0), "X/Y rows")?;
@@ -139,6 +142,14 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         check(dim(x, 0), dim(routes, 0), "X/routes rows")?;
         check(dim(routes, 0), dim(*y, 0), "routes/Y rows")?;
         check(dim(routes, 1), dim(*y, 1), "routes/Y selections")?;
+        if per_route
+            && let Some(slots) = dim(x, 1)
+            && (slots == 0 || dim(routes, 1).is_some_and(|count| !count.is_multiple_of(slots)))
+        {
+            return Err(
+                "X activation slot count must be positive and divide the route count".into(),
+            );
+        }
     }
 
     let mut lowered = node.clone();

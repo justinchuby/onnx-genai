@@ -9,7 +9,7 @@ ONNX arithmetic continues to use the standard ONNX domain.
 
 | Port | Type | Shape and meaning |
 |---|---|---|
-| `X` | FLOAT | `[M, K]` activation rows, one row per token |
+| `X` | FLOAT | `[M, K]` shared activation rows or `[M, A, K]` with activation slots |
 | `W` | UINT8 | Flat original GGUF blocks of a logical `[E, N, K]` expert bank, contiguous in K-major rows |
 | `ids` | INT32 or INT64 | `[M, S]` zero-based expert IDs in `[0, E)` |
 | `Y` | FLOAT | `[M, S, N]` results in the order of the provided IDs |
@@ -22,11 +22,13 @@ row and the decoded row of its selected expert. Duplicate expert selections
 preserve their slots. Arithmetic is Float32, subject to backend accumulation
 order. A backend may decline unsupported formats or geometries.
 
-This signature corresponds to ggml `MUL_MAT_ID` with one activation per token
-broadcast across all selections. It excludes per-selection activations,
-negative sentinel IDs, and arithmetic scaling. Use `MulMatIdExt-1`
-for a packed projection with weight scaling. ggml enum values, pointers, strides, and opaque op parameter
-arrays have no wire representation in this domain.
+For `[M,K]`, each route uses the token's shared activation. For
+`[M,A,K]`, route slot `s` reads activation slot `s % A`, matching ggml
+`MUL_MAT_ID`. `A` is positive and divides `S`. Native CPU supports
+both layouts. Drift currently accepts the rank-two layout. Expert IDs
+remain nonnegative. Use `MulMatIdExt-1` for weight scaling. ggml enum
+values, pointers, strides, and opaque op parameter arrays have no wire
+representation in this domain.
 
 The source loader retains the public operator. Native execution lowers it to the
 existing typed packed grouped projection with the same input and output values.
@@ -162,8 +164,8 @@ leaves backend fusion to the execution provider.
 
 ## Coverage gaps
 
-The compact v1 signatures still leave per-selection input activations,
-`MUL_MAT_ID_EXT` activation scales, indexed KV attention, and Gated Delta Net replay
+The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
+scales, indexed KV attention, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. Drift's packed
 rank-two projection path is currently Q8_0 and packed `GetRows` has no

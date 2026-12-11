@@ -173,6 +173,11 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_per_route_projection_cpu` checks two different activation slots
+  reused across four routes. Both packed CPU results, with and without
+  per-expert scaling, match pinned ggml CPU with equivalent FLOAT
+  weights exactly. The loader rejects a slot count that does not divide
+  the route count.
 - `ggml_scaled_projection_cpu` checks scalar, singleton, per-expert,
   and per-channel-per-expert scales using packed Q8_0 weights and a
   repeated, nonmonotonic route sequence. Direct pinned ggml CPU

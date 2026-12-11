@@ -195,7 +195,15 @@ impl KernelFactory for PackedFactory {
             .map_err(|detail| EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}")))?;
         // There is no executable expert projection for an empty bank/axis.
         // The original kernel preserves its read-free result or zero-K route validation.
-        if metadata.shape().contains(&0) {
+        // This expert program snapshots one activation per token.
+        let per_route = node
+            .inputs
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|id| graph.value(id).tensor_shape())
+            .is_some_and(|shape| shape.len() == 3);
+        if metadata.shape().contains(&0) || per_route {
             return Ok(None);
         }
         dispatch::builder(graph, node).map(Some)

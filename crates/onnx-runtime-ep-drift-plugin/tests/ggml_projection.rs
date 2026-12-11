@@ -1054,3 +1054,55 @@ fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_per_route_projection_cpu() -> anyhow::Result<()> {
+    let weights: Vec<u8> = [1, 2, 3, 4]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    let provider = Arc::new(CpuExecutionProvider::new()?);
+    for scaled in [false, true] {
+        let mut graph = graph(weights.clone(), true, [2, 2, 32], 4, "gguf:q8_0");
+        let id = graph.nodes.keys().next().unwrap();
+        let mut node = graph.node(id).clone();
+        let x = node.inputs[0].unwrap();
+        graph.value_mut(x).shape = static_shape([1, 3, 32]);
+        assert!(
+            ai_ggml::lower(&mut graph, &node)
+                .unwrap_err()
+                .contains("divide the route count")
+        );
+        graph.value_mut(x).shape = static_shape([1, 2, 32]);
+        if scaled {
+            let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2]));
+            graph.add_input(scale);
+            node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
+            node.inputs.push(Some(scale));
+            graph.replace_node(id, node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let input: Vec<f32> = [1., 2.].into_iter().flat_map(|value| [value; 32]).collect();
+        let x = Tensor::from_f32(&[1, 2, 32], &input)?;
+        let ids = Tensor::from_raw(
+            DataType::Int32,
+            vec![1, 4],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        )?;
+        let scale = Tensor::from_f32(&[2], &[2., 0.5])?;
+        let mut inputs = vec![("x", &x), ("ids", &ids)];
+        if scaled {
+            inputs.push(("scale", &scale));
+        }
+        let expected = if scaled {
+            [48., 64., 128., 256., 64., 128., 96., 128.]
+        } else {
+            [96., 128., 64., 128., 32., 64., 192., 256.]
+        };
+        assert_eq!(session.run(&inputs)?[0].to_vec_f32(), expected);
+    }
+    Ok(())
+}
