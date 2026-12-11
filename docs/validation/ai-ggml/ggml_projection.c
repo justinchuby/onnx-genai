@@ -997,44 +997,47 @@ static void mixed_arithmetic_reference(void) {
 static void packed_add_reference(void) {
     struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
     require(ctx != NULL, "cannot initialize packed Add graph");
-    const enum ggml_type formats[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 };
-    const float peak[] = { 8.f, 127.f };
-    for (int f = 0; f < 2; ++f) {
+    const enum ggml_type formats[] = {
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0
+    };
+    const float values[][4] = {
+        { -8, 8, .5f, -.5f }, { -3, 12, -2.5f, .5f }, { -16, 16, .5f, -.5f },
+        { -3, 28, -2.5f, .5f }, { -127, 127, .75f, -.75f },
+    };
+    for (int f = 0; f < 5; ++f) {
         struct ggml_tensor *a = ggml_new_tensor_2d(ctx, formats[f], 32, 2);
         struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
         const size_t bytes = ggml_type_size(formats[f]);
         for (int row = 0; row < 2; ++row) {
             uint8_t *block = (uint8_t *) a->data + bytes * row;
-            block[0] = 0;
+            memset(block, 0, bytes);
             block[1] = 0x3c;
-            memset(block + 2, f == 0 ? 0x99 : 1, bytes - 2);
+            switch (formats[f]) {
+                case GGML_TYPE_Q4_0: memset(block + 2, 0x99, 16); break;
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_1: block[3] = 0x3c; break;
+                case GGML_TYPE_Q5_0:
+                    memset(block + 2, 0xff, 4);
+                    memset(block + 6, 0x11, 16);
+                    break;
+                case GGML_TYPE_Q8_0: memset(block + 2, 1, 32); break;
+                default: require(false, "unexpected packed reference format");
+            }
         }
-        for (int i = 0; i < 64; ++i) ((float *) b->data)[i] = -1.f;
-        const float lane = f == 0 ? .5f : .75f;
-        const float first[] = { -peak[f] - 1.f, peak[f] - 1.f, lane - 1.f, -lane - 1.f };
-        memcpy(b->data, first, sizeof(first));
+        float *rhs = b->data;
+        for (int i = 0; i < 64; ++i) rhs[i] = -1.f;
+        for (int i = 0; i < 4; ++i) rhs[i] = values[f][i] - 1.f;
         struct ggml_tensor *sum = ggml_add(ctx, a, b);
         struct ggml_cgraph *graph = ggml_new_graph(ctx);
         ggml_build_forward_expand(graph, sum);
         require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
                 "ggml CPU packed Add failed");
         uint8_t expected[68] = {0};
-        expected[1] = 0x3c;
-        if (f == 0) {
-            memset(expected + 2, 0x88, 16);
-            expected[2] = 0x80;
-            expected[3] = 0x8f;
-            expected[4] = 0x89;
-            expected[19] = 0x80;
-            memset(expected + 20, 0x88, 16);
-        } else {
-            expected[2] = 129;
-            expected[3] = 127;
-            expected[4] = 1;
-            expected[5] = 255;
-        }
+        float dense[64] = {0};
+        memcpy(dense, values[f], sizeof(values[f]));
+        ggml_get_type_traits(formats[f])->from_float_ref(dense, expected, 64);
         require(memcmp(sum->data, expected, ggml_nbytes(sum)) == 0,
-                "ggml packed Add bytes differed");
+                "ggml packed Add bytes differed from the scalar codec");
     }
     // The portable reference uses roundf. Optimized Q8_0 kernels can round
     // exact ties to even, so the graph fixture above uses non-tie Q8_0 lanes.
@@ -1042,7 +1045,7 @@ static void packed_add_reference(void) {
     uint8_t encoded[34];
     ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(tie, encoded, 32);
     require(encoded[4] == 1 && encoded[5] == 255, "ggml scalar Q8_0 ties differed");
-    puts("ggml Q4_0 and Q8_0 Add matched all 104 output bytes and scalar Q8_0 ties");
+    puts("ggml packed Add matched all 236 output bytes and scalar Q8_0 ties");
     ggml_free(ctx);
 }
 

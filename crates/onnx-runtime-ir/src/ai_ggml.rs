@@ -54,6 +54,12 @@ pub const REPEAT: &str = "Repeat";
 pub const ADD_CAST: &str = "AddCast";
 /// Internal runtime operator for packed-output ggml Add.
 pub const PACKED_ADD: &str = "GgmlPackedAdd";
+/// Encodings with a portable scalar encoder for packed-output Add.
+pub fn packed_add_can_encode(format: crate::dequantize_packed::Format) -> bool {
+    use crate::dequantize_packed::Format::*;
+    matches!(format, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0)
+}
+
 pub const ADD: &str = "Add";
 pub const SUB: &str = "Sub";
 pub const MUL: &str = "Mul";

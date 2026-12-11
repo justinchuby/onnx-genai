@@ -5761,26 +5761,56 @@ fn check_mixed_arithmetic(
 
 #[test]
 fn ggml_packed_add_cpu() -> anyhow::Result<()> {
-    for (format, block_bytes, peak, lane, fill, expected_first, expected_second) in [
+    for (format, input, values, expected_first, expected_second) in [
         (
             "gguf:q4_0",
-            18,
-            8.0,
-            0.5,
-            0x99,
-            [vec![0x00, 0x3c, 0x80, 0x8f, 0x89], vec![0x88; 13]].concat(),
-            [vec![0x00, 0x80], vec![0x88; 16]].concat(),
+            [vec![0, 0x3c], vec![0x99; 16]].concat(),
+            [-8., 8., 0.5, -0.5],
+            [vec![0, 0x3c, 0x80, 0x8f, 0x89], vec![0x88; 13]].concat(),
+            [vec![0, 0x80], vec![0x88; 16]].concat(),
+        ),
+        (
+            "gguf:q4_1",
+            [vec![0, 0x3c, 0, 0x3c], vec![0; 16]].concat(),
+            [-3., 12., -2.5, 0.5],
+            [
+                vec![0, 0x3c, 0, 0xc2, 0x30, 0x3f, 0x31, 0x34],
+                vec![0x33; 12],
+            ]
+            .concat(),
+            vec![0; 20],
+        ),
+        (
+            "gguf:q5_0",
+            [vec![0, 0x3c], vec![0xff; 4], vec![0x11; 16]].concat(),
+            [-16., 16., 0.5, -0.5],
+            [
+                vec![0, 0x3c, 0xfe, 0xff, 0xff, 0xff, 0, 0x0f, 1],
+                vec![0; 13],
+            ]
+            .concat(),
+            [vec![0, 0x80], vec![0xff; 4], vec![0; 16]].concat(),
+        ),
+        (
+            "gguf:q5_1",
+            [vec![0, 0x3c, 0, 0x3c], vec![0; 20]].concat(),
+            [-3., 28., -2.5, 0.5],
+            [
+                vec![0, 0x3c, 0, 0xc2, 2, 0, 0, 0, 0x30, 0x3f, 0x31, 0x34],
+                vec![0x33; 12],
+            ]
+            .concat(),
+            vec![0; 24],
         ),
         (
             "gguf:q8_0",
-            34,
-            127.0,
-            0.75,
-            1,
-            [vec![0x00, 0x3c, 129, 127, 1, 255], vec![0; 28]].concat(),
+            [vec![0, 0x3c], vec![1; 32]].concat(),
+            [-127., 127., 0.75, -0.75],
+            [vec![0, 0x3c, 129, 127, 1, 255], vec![0; 28]].concat(),
             vec![0; 34],
         ),
     ] {
+        let block_bytes = input.len();
         let mut graph = Graph::new();
         graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
         let a = graph.create_named_value("a", DataType::Uint8, static_shape([2 * block_bytes]));
@@ -5798,9 +5828,12 @@ fn ggml_packed_add_cpu() -> anyhow::Result<()> {
         let mut invalid = node.clone();
         invalid
             .attributes
-            .insert("format".into(), Attribute::String("gguf:q4_1".into()));
+            .insert("format".into(), Attribute::String("gguf:q4_k".into()));
         let mut invalid_graph = graph.clone();
-        invalid_graph.value_mut(a).shape = static_shape([40]);
+        invalid_graph.value_mut(a).shape = static_shape([144]);
+        invalid
+            .attributes
+            .insert("shape".into(), Attribute::Ints(vec![256]));
         assert!(
             ai_ggml::lower(&mut invalid_graph, &invalid)
                 .unwrap_err()
@@ -5812,11 +5845,9 @@ fn ggml_packed_add_cpu() -> anyhow::Result<()> {
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(Arc::new(CpuExecutionProvider::new()?))
             .build()?;
-        let mut block = vec![fill; block_bytes];
-        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
-        let a = Tensor::from_raw(DataType::Uint8, vec![2 * block_bytes], &block.repeat(2))?;
+        let a = Tensor::from_raw(DataType::Uint8, vec![2 * block_bytes], &input.repeat(2))?;
         let mut b = [-1.0; 64];
-        b[..4].copy_from_slice(&[-peak - 1.0, peak - 1.0, lane - 1.0, -lane - 1.0]);
+        b[..4].copy_from_slice(&values.map(|value| value - 1.0));
         let out = session.run(&[("a", &a), ("b", &Tensor::from_f32(&[2, 32], &b)?)])?;
         assert_eq!(out[0].dtype, DataType::Uint8);
         assert_eq!(out[0].shape, [2 * block_bytes]);

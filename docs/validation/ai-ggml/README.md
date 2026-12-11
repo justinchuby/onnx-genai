@@ -561,9 +561,10 @@ with matching row widths and periodically repeatable outer dimensions. Packed
 AddCast takes rank-one UINT8 A and required `format` and logical `shape`
 attributes. FLOAT B must match that logical shape. Both forms return FLOAT.
 
-Run `"$FIXTURE/ggml_projection" --packed-add` to check 104 output bytes
+Run `"$FIXTURE/ggml_projection" --packed-add` to check 236 output bytes
 against pinned ggml CPU. The fixture covers sign selection and nibble
-packing in Q4_0, signed Q8_0 lanes, zero blocks, and two logical rows.
+packing in Q4_0, affine minima in Q4_1 and Q5_1, Q5 high-bit planes,
+signed Q8_0 lanes, zero blocks, and two logical rows.
 The scalar Q8_0 reference also checks exact ties. The native runtime
 fixture exercises the same graph and rejects a nonfinite second block.
 Packed output currently runs on Native CPU.

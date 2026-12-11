@@ -121,7 +121,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 ));
             }
             if !add_cast {
-                if !matches!(meta.format(), Format::Q4_0 | Format::Q8_0) {
+                if !super::packed_add_can_encode(meta.format()) {
                     return Err(format!(
                         "packed Add does not yet encode {}; use AddCast for FLOAT output",
                         meta.format().name()
