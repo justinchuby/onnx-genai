@@ -877,9 +877,10 @@ pub(crate) fn score_softmax_value_decode(
     builder: &mut crate::drift::builder::Builder,
     query: crate::drift::builder::Value,
     key: crate::drift::builder::Value,
-    mask: crate::drift::builder::Value,
+    mask: Option<crate::drift::builder::Value>,
     scale: f32,
     mask_limit: Option<crate::drift::builder::Value>,
+    causal_position: Option<crate::drift::builder::Value>,
     flat_key: Option<([i32; 4], super::FlatCache)>,
     value: crate::drift::builder::Value,
     flat_value: Option<([i32; 4], super::FlatCache)>,
@@ -904,10 +905,25 @@ pub(crate) fn score_softmax_value_decode(
     let head_group = heads / kh;
     let group = ((width / 4 + 31) / 32) * 32;
     let blocks = keys / 4;
-    let active = if mask_limit.is_some() {
-        "args.limit.Read(0, 0, 0, 0).x".to_owned()
+    let (length, active, visible) = if causal_position.is_some() {
+        (
+            format!(
+                r#"
+  int4 position = args.position.Read(0, 0, 0, 0);
+  int key_count = position.y < 0 ? 0 :
+      position.y > 0 || position.x < 0 || position.x >= {keys} - 1 ? {keys} : position.x + 1;
+"#
+            ),
+            "((key_count + 3) / 4)".to_owned(),
+            "int4(int4(0, 1, 2, 3) + block * 4 < int4(key_count))",
+        )
     } else {
-        blocks.to_string()
+        let active = if mask_limit.is_some() {
+            "args.limit.Read(0, 0, 0, 0).x".to_owned()
+        } else {
+            blocks.to_string()
+        };
+        (String::new(), active, "args.mask.Read(0, 0, block, 0)")
     };
     let max_pass = SOFTMAX_MAX.replace("args.scores.Slices()", "active_blocks");
     let start = format!(
@@ -919,9 +935,10 @@ MAIN_FUNCTION($0) {{
   int y = ucl::GetGlobalId<1>();
   int slice = ucl::GetLocalId<0>();
   int value_head = y / {head_group};
+  {length}
   int active_blocks = {active};
   for (int block = slice; block < active_blocks; block += {group}) {{
-    int4 visible = args.mask.Read(0, 0, block, 0);
+    int4 visible = {visible};
     float4 score = float4(0.0f);
     if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
       for (int d = 0; d < args.query.Slices(); ++d) {{
@@ -1013,12 +1030,16 @@ MAIN_FUNCTION($0) {{
         .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
     // One workgroup owns one head, and each active lane writes one output slice.
-    let mut inputs = vec![
-        (c"query", &query),
-        (c"key", &key),
-        (c"mask", &mask),
-        (c"values", &value),
-    ];
+    let mut inputs = vec![(c"query", &query), (c"key", &key), (c"values", &value)];
+    if let Some(position) = &causal_position {
+        inputs.push((c"position", position));
+    } else if let Some(mask) = &mask {
+        inputs.push((c"mask", mask));
+    } else {
+        return Err(EpError::KernelFailed(
+            "Drift fused decode requires a boolean mask or a causal position".into(),
+        ));
+    }
     if let Some(limit) = &mask_limit {
         inputs.push((c"limit", limit));
     }

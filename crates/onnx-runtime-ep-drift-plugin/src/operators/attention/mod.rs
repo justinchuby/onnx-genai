@@ -143,6 +143,50 @@ impl AttentionSpec {
         })
     }
 
+    pub(crate) fn supports_position_decode(
+        &self,
+        builder: &crate::drift::builder::Builder,
+        shapes: &[Vec<usize>],
+        max_keys: i32,
+    ) -> Result<bool> {
+        let Some(geometry) = self.geometry(shapes) else {
+            return Ok(false);
+        };
+        let [
+            batch,
+            _,
+            _,
+            queries,
+            keys,
+            past,
+            depth,
+            width,
+            _,
+            _,
+            softcap,
+            scalar,
+            _,
+            window,
+            ..,
+        ] = geometry.geometry;
+        let workspace = ((width / 4).div_euclid(32) + i32::from(width / 4 % 32 != 0)) as u32 * 32;
+        Ok(!self.external_cache
+            && batch == 1
+            && queries == 1
+            && past == 0
+            && !self.causal
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.0
+            && scalar == 0
+            && depth % 4 == 0
+            && (4..=max_keys).contains(&keys)
+            && keys % 4 == 0
+            && (4..=512).contains(&width)
+            && width % 4 == 0
+            && matches!(geometry.mask, Some([1, 1, 1, len]) if len == keys)
+            && builder.supports_x_workgroup(workspace)?)
+    }
+
     pub(crate) fn emit_graph(
         &self,
         builder: &mut crate::drift::builder::Builder,
@@ -151,6 +195,7 @@ impl AttentionSpec {
         bool_mask: bool,
         [flat_key, flat_value]: [Option<FlatCache>; 2],
         mask_limit: Option<crate::drift::builder::Value>,
+        causal_position: Option<crate::drift::builder::Value>,
         bounded_decode_keys: i32,
         metal_subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
@@ -208,6 +253,7 @@ impl AttentionSpec {
         }
         let mask = geometry
             .mask
+            .filter(|_| causal_position.is_none())
             .map(|[batches, heads, q, k]| {
                 Ok::<_, EpError>(lowering::Bias {
                     tensor: builder.reshape(port(3)?, [1, batches * heads, q, k])?,
@@ -227,38 +273,26 @@ impl AttentionSpec {
         });
         let value_layout = flat_value.map(|storage| ([1, batch * kh, keys, vd], storage));
         let key_layout = flat_key.map(|storage| ([1, batch * kh, keys, depth], storage));
-        let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
-        // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
-        // scratch row without scanning its invisible tail.
-        let max_keys = if mask_limit.is_some() {
+        let max_keys = if mask_limit.is_some() || causal_position.is_some() {
             bounded_decode_keys
         } else {
             256
         };
         let fuse_scores = metal_subgroup
-            && batch == 1
-            && queries == 1
-            && past == 0
-            && !self.causal
             && bool_mask
-            && window <= 0
-            && f32::from_bits(softcap as u32) == 0.0
-            && scalar == 0
-            && depth % 4 == 0
-            && (4..=max_keys).contains(&keys)
-            && keys % 4 == 0
-            && (4..=512).contains(&vd)
-            && vd % 4 == 0
-            && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
-            && builder.supports_x_workgroup(workspace)?;
+            && self.supports_position_decode(builder, shapes, max_keys)?;
+        if causal_position.is_some() && !fuse_scores {
+            return Err(fail());
+        }
         let mut output = if fuse_scores {
             lowering::score_softmax_value_decode(
                 builder,
                 query,
                 key.clone(),
-                mask.expect("fused decode needs a bool mask").tensor,
+                mask.map(|bias| bias.tensor),
                 f32::from_bits(scale as u32),
                 mask_limit,
+                causal_position,
                 key_layout,
                 value.clone(),
                 value_layout,

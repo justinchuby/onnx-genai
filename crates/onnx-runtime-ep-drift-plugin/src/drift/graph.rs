@@ -1426,8 +1426,19 @@ fn compile_graph(
         }
     }
     let mut visibility_bounds = HashMap::new();
+    let causal_positions = if subgroup {
+        position_only_attention_masks(graph, &builder, bounded_decode_keys as i32)?
+    } else {
+        HashMap::new()
+    };
     for id in order {
         let node = graph.node(id);
+        if node
+            .output_values()
+            .any(|mask| causal_positions.contains_key(&mask))
+        {
+            continue;
+        }
         if fused_visibility_bound
             && node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
             && node.op_type == super::visibility::OP
@@ -2099,11 +2110,21 @@ MAIN_FUNCTION($0) {{
                         .map(|shape| shape.unwrap_or_default())
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let causal_position = node
+                .inputs
+                .get(3)
+                .copied()
+                .flatten()
+                .and_then(|mask| causal_positions.get(&mask).copied());
             let inputs = node
                 .inputs
                 .iter()
                 .zip(&shapes)
-                .map(|(slot, shape)| {
+                .enumerate()
+                .map(|(index, (slot, shape))| {
+                    if index == 3 && causal_position.is_some() {
+                        return Ok(None);
+                    }
                     let empty_cache = shape.contains(&0);
                     slot.filter(|_| !empty_cache)
                         .map(|id| {
@@ -2133,7 +2154,8 @@ MAIN_FUNCTION($0) {{
                 ));
             }
             // Small masks are cheaper to scan without a separate shared pass.
-            let limit = if bool_mask
+            let limit = if causal_position.is_none()
+                && bool_mask
                 && let Some(mask) = node.inputs.get(3).copied().flatten()
                 && let [1, 1, 1, keys] = *shapes[3].as_slice()
                 && (1024..=65536).contains(&keys)
@@ -2174,6 +2196,9 @@ MAIN_FUNCTION($0) {{
             } else {
                 None
             };
+            let causal_position = causal_position
+                .map(|position| bind_value(graph, &mut builder, &mut values, position))
+                .transpose()?;
             let results = attention
                 .emit_graph(
                     &mut builder,
@@ -2191,6 +2216,7 @@ MAIN_FUNCTION($0) {{
                         }
                     }),
                     limit,
+                    causal_position,
                     bounded_decode_keys as i32,
                     subgroup,
                 )
@@ -2628,6 +2654,101 @@ MAIN_FUNCTION($0) {{
         );
     }
     Ok((executable, checked, bindings, row_bindings))
+}
+
+// Only elide an inclusive prefix mask if every consumer can read the
+// position directly. Padding and arbitrary key masks retain their tensors.
+fn position_only_attention_masks(
+    graph: &Graph,
+    builder: &Builder,
+    max_keys: i32,
+) -> Result<HashMap<ValueId, ValueId>> {
+    let mut positions = HashMap::new();
+    for node in graph
+        .nodes
+        .values()
+        .filter(|node| node.op_type == "LessOrEqual")
+    {
+        let Some(mask) = node.output_values().next() else {
+            continue;
+        };
+        if graph.outputs.contains(&mask) || graph.value(mask).dtype != DataType::Bool {
+            continue;
+        }
+        let Ok(shape) = logical_shape(graph, mask) else {
+            continue;
+        };
+        let [1, 1, 1, keys] = shape.as_slice() else {
+            continue;
+        };
+        let Some(position) = inclusive_mask_position(graph, node, *keys) else {
+            continue;
+        };
+        let uses = graph.uses(mask);
+        if uses.is_empty() {
+            continue;
+        }
+        let mut supported = true;
+        for (consumer, slot) in uses {
+            let consumer = graph.node(consumer);
+            let attention = crate::attention::AttentionSpec::parse(
+                consumer,
+                graph.effective_opset(consumer).unwrap_or(0),
+            );
+            let Some(attention) = attention.filter(|_| slot == 3) else {
+                supported = false;
+                break;
+            };
+            let shapes = consumer
+                .inputs
+                .iter()
+                .map(|input| {
+                    input
+                        .map(|id| logical_shape(graph, id))
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if !attention.supports_position_decode(builder, &shapes, max_keys)? {
+                supported = false;
+                break;
+            }
+        }
+        if supported {
+            positions.insert(mask, position);
+        }
+    }
+    if !positions.is_empty() && graph_timer().is_some() {
+        eprintln!("drift-causal-position-masks count={}", positions.len());
+    }
+    Ok(positions)
+}
+
+fn inclusive_mask_position(graph: &Graph, comparison: &Node, keys: usize) -> Option<ValueId> {
+    if !comparison.is_default_domain()
+        || !comparison.overload.is_empty()
+        || comparison.has_runtime_artifact()
+    {
+        return None;
+    }
+    let slots = constant_i64(graph, comparison, 0).ok()?;
+    if slots.len() != keys || !slots.iter().copied().eq(0..i64::try_from(keys).ok()?) {
+        return None;
+    }
+    let expanded = comparison.inputs.get(1).copied().flatten()?;
+    let view = graph.node(graph.value(expanded).producer?);
+    if !view.is_default_domain()
+        || view.op_type != "Unsqueeze"
+        || !view.overload.is_empty()
+        || view.has_runtime_artifact()
+        || constant_i64(graph, view, 1).ok()? != [1, 3]
+    {
+        return None;
+    }
+    let position = view.inputs.first().copied().flatten()?;
+    (graph.value(position).dtype == DataType::Int64
+        && logical_shape(graph, position).ok()? == [1, 1])
+    .then_some(position)
 }
 
 fn bind_value(
@@ -4915,6 +5036,7 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
             api,
             graph: graph.clone(),
             mask_guards: host_mask_guards(graph),
+            prefix_slots: attention_prefix_slots(graph),
             specializations: Mutex::new(Specializations::default()),
         }));
     }
@@ -4942,6 +5064,7 @@ struct SymbolicGraph {
     api: Api,
     graph: Graph,
     mask_guards: Vec<HostMaskGuard>,
+    prefix_slots: Vec<(usize, usize)>,
     specializations: Mutex<Specializations>,
 }
 
@@ -4971,6 +5094,7 @@ fn same_geometry<'a>(saved: &[Vec<usize>], shapes: impl Iterator<Item = &'a [usi
 struct Specialization {
     inputs: Vec<Vec<usize>>,
     mask_choices: Vec<Option<bool>>,
+    verified_prefix: bool,
     // A populated value certifies a single-query attention or recurrent
     // geometry and records the maximum growing past length, if any.
     decode_past: Option<usize>,
@@ -4988,9 +5112,11 @@ impl Specializations {
         &mut self,
         inputs: &[TensorView<'_>],
         choices: &[Option<bool>],
+        verified_prefix: bool,
     ) -> Option<Specialization> {
         let matches = |profile: &Specialization| {
-            profile.mask_choices == choices
+            profile.verified_prefix == verified_prefix
+                && profile.mask_choices == choices
                 && profile.matches(inputs.iter().map(|input| input.shape))
         };
         if let Some(index) = self.prefill.iter().position(matches) {
@@ -5254,8 +5380,13 @@ fn specialize_host_masks(
         {
             continue;
         }
-        let node = Node::new(guard.node, "Identity", vec![Some(value)], vec![out]);
-        graph.replace_node(guard.node, node);
+        if graph.outputs.contains(&out) {
+            let node = Node::new(guard.node, "Identity", vec![Some(value)], vec![out]);
+            graph.replace_node(guard.node, node);
+        } else {
+            graph.replace_all_uses(out, value);
+            graph.remove_node(guard.node);
+        }
         changed = true;
     }
     if changed {
@@ -5264,6 +5395,93 @@ fn specialize_host_masks(
             .map_err(|error| invalid(format!("pruning a specialized Drift mask: {error}")))?;
     }
     Ok(())
+}
+
+// The host can expose a model initializer as a regular partition input.
+// Verify its actual values before compiling a version that elides the table.
+fn attention_prefix_slots(graph: &Graph) -> Vec<(usize, usize)> {
+    let mut slots: Vec<_> = graph
+        .nodes
+        .values()
+        .filter_map(|node| {
+            if !node.is_default_domain() || node.op_type != "LessOrEqual" {
+                return None;
+            }
+            let [Some(table), Some(expanded)] = *node.inputs.as_slice() else {
+                return None;
+            };
+            if graph.value(table).dtype != DataType::Int64 || graph.outputs.contains(&table) {
+                return None;
+            }
+            let [extent] = *logical_shape(graph, table).ok()?.as_slice() else {
+                return None;
+            };
+            if !(128..=4096).contains(&extent) {
+                return None;
+            }
+            let position = graph.node(graph.value(expanded).producer?);
+            if !position.is_default_domain()
+                || position.op_type != "Unsqueeze"
+                || constant_i64(graph, position, 1).ok()? != [1, 3]
+            {
+                return None;
+            }
+            Some((
+                graph.inputs.iter().position(|&input| input == table)?,
+                extent,
+            ))
+        })
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+fn is_prefix_slot_table(input: &TensorView<'_>, extent: usize) -> bool {
+    if input.dtype != DataType::Int64
+        || input.shape != [extent]
+        || !input.device.is_host_accessible()
+        || !input.is_contiguous()
+        || input.validate().ok() != Some(extent)
+    {
+        return false;
+    }
+    (0..extent).all(|index| {
+        // SAFETY: the validated contiguous INT64 view has extent elements.
+        unsafe { input.data_ptr::<i64>().add(index).read_unaligned() == index as i64 }
+    })
+}
+
+#[test]
+fn prefix_slot_table_requires_original_order() {
+    use onnx_runtime_ep_api::DevicePtr;
+    use onnx_runtime_ir::DeviceId;
+
+    for (slots, expected) in [
+        ([0_i64, 1, 2, 3], true),
+        ([0, 2, 1, 3], false),
+        ([1, 2, 3, 4], false),
+    ] {
+        let input = TensorView::new(
+            DevicePtr(slots.as_ptr().cast()),
+            DataType::Int64,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert_eq!(is_prefix_slot_table(&input, slots.len()), expected);
+    }
+}
+
+fn materialize_prefix_slot_tables(graph: &mut Graph, slots: &[(usize, usize)]) {
+    for &(slot, extent) in slots {
+        let input = graph.inputs[slot];
+        let constant = graph.create_value(DataType::Int64, graph.value(input).shape.clone());
+        let bytes = (0..extent as i64).flat_map(i64::to_le_bytes).collect();
+        let table = onnx_runtime_ir::TensorData::from_raw(DataType::Int64, vec![extent], bytes);
+        graph.set_initializer(constant, WeightRef::Inline(table.into()));
+        graph.replace_all_uses(input, constant);
+    }
 }
 
 impl Kernel for SymbolicGraph {
@@ -5345,14 +5563,22 @@ impl Kernel for SymbolicGraph {
             .iter()
             .map(|guard| guard.choose(inputs))
             .collect();
+        let verified_prefix = choices.contains(&Some(true))
+            && !self.prefix_slots.is_empty()
+            && self.prefix_slots.iter().all(|&(slot, extent)| {
+                inputs
+                    .get(slot)
+                    .is_some_and(|input| is_prefix_slot_table(input, extent))
+            });
         if let Some(current) = cache.current.as_ref()
             && current.mask_choices == choices
+            && current.verified_prefix == verified_prefix
             && current.matches(inputs.iter().map(|input| input.shape))
         {
             return current.kernel.execute(inputs, outputs);
         }
 
-        let mut next = if let Some(next) = cache.take(inputs, &choices) {
+        let mut next = if let Some(next) = cache.take(inputs, &choices, verified_prefix) {
             if graph_timer().is_some() {
                 eprintln!(
                     "drift-graph-cache-hit single_query={}",
@@ -5390,6 +5616,9 @@ impl Kernel for SymbolicGraph {
                 graph
             };
             specialize_host_masks(&mut graph, &self.mask_guards, &choices)?;
+            if verified_prefix {
+                materialize_prefix_slot_tables(&mut graph, &self.prefix_slots);
+            }
             let device = match cache.current.as_mut() {
                 Some(profile) => profile
                     .kernel
@@ -5403,6 +5632,7 @@ impl Kernel for SymbolicGraph {
             Specialization {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
                 mask_choices: choices,
+                verified_prefix,
                 decode_past: single_query_past(&graph),
                 kernel: prepare_graph_kernel(
                     device,
