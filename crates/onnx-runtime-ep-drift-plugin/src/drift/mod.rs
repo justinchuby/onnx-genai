@@ -17,6 +17,7 @@ pub(crate) mod graph;
 mod rank_lookup;
 mod packed_rhs_matmul;
 mod visibility;
+mod share_indices;
 mod stream_writeback;
 mod row_binding;
 mod rotary_layout;

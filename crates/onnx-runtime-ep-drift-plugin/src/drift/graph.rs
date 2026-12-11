@@ -912,6 +912,9 @@ fn compile_graph(
         super::visibility::Fuse
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("rewriting Drift index visibility: {error}")))?;
+        super::share_indices::ShareIndexExpressions
+            .run(&mut candidate, &context)
+            .map_err(|error| invalid(format!("sharing Drift index expressions: {error}")))?;
         DeadNodeElimination
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("pruning the concrete Drift graph: {error}")))?;
