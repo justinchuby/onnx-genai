@@ -4484,6 +4484,35 @@ fn metal_visibility_bitmap_handles_duplicate_invalid_and_padded_ranks() -> anyho
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_visibility_publishes_last_visible_block() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    if !builder.supports_x_workgroup(128)? {
+        return Ok(());
+    }
+    let indices = builder.input(Tensor::new([1, 1, 1, 10], Scalar::I32)?)?;
+    let (mask, limit) = crate::drift::visibility::emit_mask(
+        &mut builder, &indices, Tensor::new([1, 1, 1, 4096], Scalar::I32)?, true,
+    )?;
+    let executable = builder.compile(&[mask, limit.expect("visibility limit")])?;
+    for (ranks, expected) in [
+        ([0_i64, 33, 33, 4096, -1], 9),
+        ([0, 33, 4095, 4096, (1 << 32) + 1], 1024),
+        ([-1, -1, -1, -1, -1], 0),
+    ] {
+        let ranks = ranks
+            .into_iter()
+            .flat_map(|index| [f32::from_bits(index as u32), f32::from_bits((index >> 32) as u32)])
+            .collect();
+        let mut values = vec![ranks, vec![0.; 4096], vec![0.]];
+        host_run(&executable, &mut values, &[0], &[1, 2])?;
+        assert_eq!(values[2][0].to_bits(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
     let device = metal_device()?;
     let mut builder = device.builder()?;

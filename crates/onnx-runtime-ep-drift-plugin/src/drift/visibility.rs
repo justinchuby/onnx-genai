@@ -156,6 +156,15 @@ fn binary(node: &Node, op: &str) -> Option<[ValueId; 2]> {
 }
 
 pub(super) fn emit(builder: &mut Builder, indices: &Value, output: Tensor) -> Result<Value> {
+    Ok(emit_mask(builder, indices, output, false)?.0)
+}
+
+pub(super) fn emit_mask(
+    builder: &mut Builder,
+    indices: &Value,
+    output: Tensor,
+    bound: bool,
+) -> Result<(Value, Option<Value>)> {
     let [1, 1, rows, width] = output.shape() else {
         return Err(super::invalid(
             "index visibility requires a batch of mask rows",
@@ -168,6 +177,7 @@ pub(super) fn emit(builder: &mut Builder, indices: &Value, output: Tensor) -> Re
     };
     let count = words_per_row / 2;
     if input_rows != rows
+        || (bound && rows != 1)
         || !(1..=MAX_WIDTH as i32).contains(&width)
         || words_per_row % 2 != 0
         || count > width
@@ -178,12 +188,27 @@ pub(super) fn emit(builder: &mut Builder, indices: &Value, output: Tensor) -> Re
     }
     const THREADS: u32 = 128;
     let words = (width as u32).div_ceil(32);
+    let bound_init = if bound {
+        "threadgroup atomic_int last_block; int private_end = 0; if (local == 0) atomic_store_explicit(&last_block, 0, memory_order_relaxed);"
+    } else { "" };
+    let track = if bound { "private_end = max(private_end, rank / 4 + 1);" } else { "" };
+    let reduce = if bound {
+        "int end = simd_max(private_end); if (local % 32 == 0) atomic_fetch_max_explicit(&last_block, end, memory_order_relaxed);"
+    } else { "" };
+    let publish = if bound {
+        "if (local == 0) args.limit.Write(int4(atomic_load_explicit(&last_block, memory_order_relaxed)), 0, 0, 0);"
+    } else { "" };
+    let mut outputs = vec![(c"output", output)];
+    if bound {
+        outputs.push((c"limit", Tensor::new([1; 4], super::builder::Scalar::I32)?));
+    }
     let shader = format!(
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup atomic_uint visible[{words}];
   int local = ucl::GetLocalId<0>();
   int row = ucl::GetGlobalId<1>();
+  {bound_init}
   for (int word = local; word < {words}; word += {THREADS}) {{
     atomic_store_explicit(&visible[word], 0u, memory_order_relaxed);
   }}
@@ -194,11 +219,14 @@ MAIN_FUNCTION($0) {{
       int rank = ranks[lane];
       if (slice * 2 + lane / 2 < {count} && ranks[lane + 1] == 0 &&
           rank >= 0 && rank < {width}) {{
+        {track}
         atomic_fetch_or_explicit(&visible[rank / 32], 1u << (rank % 32), memory_order_relaxed);
       }}
     }}
   }}
+  {reduce}
   ucl::SyncThreads<WorkGroup, Local>();
+  {publish}
   for (int slice = local; slice < args.output.Slices(); slice += {THREADS}) {{
     uint word = atomic_load_explicit(&visible[slice / 8], memory_order_relaxed);
     int4 mask = args.output::zero_value;
@@ -216,10 +244,11 @@ MAIN_FUNCTION($0) {{
         builder.shader(
             &shader,
             &[(c"indices", indices)],
-            &[(c"output", output)],
+            &outputs,
             Some([THREADS, rows as u32, 1]),
             Some([THREADS, 1, 1]),
         )
     }?;
-    Ok(values.remove(0))
+    let limit = if bound { values.pop() } else { None };
+    Ok((values.remove(0), limit))
 }

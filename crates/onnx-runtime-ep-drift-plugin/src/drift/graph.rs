@@ -1283,8 +1283,41 @@ fn compile_graph(
             rotary_layouts.insert(node.id, layout);
         }
     }
+    let fused_visibility_bound = parallel_mask_bounds && builder.supports_x_workgroup(128)?;
+    let mut visibility_bounds = HashMap::new();
     for id in order {
         let node = graph.node(id);
+        if fused_visibility_bound
+            && node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && node.op_type == super::visibility::OP
+            && node.version == Some(1)
+            && let ([Some(source)], [Some(output)]) =
+                (node.inputs.as_slice(), node.outputs.as_slice())
+            && graph.value(*source).dtype == DataType::Int64
+            && graph.value(*output).dtype == DataType::Bool
+            && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
+            && (1025..=bounded_decode_keys).contains(width)
+            && width.is_multiple_of(4)
+            && graph.consumers(*output).into_iter().any(|id| {
+                let view = graph.node(id);
+                view.is_default_domain()
+                    && view.op_type == "Unsqueeze"
+                    && view.output_values().any(|mask| graph.uses(mask).iter().any(|&(consumer, slot)| {
+                        slot == 3 && crate::attention::AttentionSpec::parse(
+                            graph.node(consumer),
+                            graph.effective_opset(graph.node(consumer)).unwrap_or(0),
+                        ).is_some()
+                    }))
+            })
+        {
+            let source = bind_value(graph, &mut builder, &mut values, *source)?;
+            let (mask, limit) = super::visibility::emit_mask(
+                &mut builder, &source, tensor(graph, *output)?, true,
+            )?;
+            values.insert(*output, mask);
+            visibility_bounds.insert(*output, limit.expect("visibility emits one limit"));
+            continue;
+        }
         if let Some(tail) = stream_tails.remove(&id) {
             let x = bind_value(graph, &mut builder, &mut values, tail.x)?;
             let weights = bind_value(graph, &mut builder, &mut values, tail.weights)?;
@@ -1803,12 +1836,23 @@ MAIN_FUNCTION($0) {{
                 let limit = match shared_mask_bounds.entry(mask) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let mask = inputs[3].as_ref().expect("shared boolean mask input");
-                        entry.insert(crate::attention::mask_bound(
-                            &mut builder,
-                            mask,
-                            parallel_mask_bounds && (1025..=bounded_decode_keys).contains(&keys),
-                        )?)
+                        let fused_limit = graph.value(mask).producer
+                            .map(|id| graph.node(id))
+                            .filter(|node| node.is_default_domain() && node.op_type == "Unsqueeze")
+                            .and_then(|view| view.inputs.first().copied().flatten())
+                            .and_then(|source| visibility_bounds.get(&source))
+                            .cloned();
+                        let limit = if let Some(limit) = fused_limit {
+                            limit
+                        } else {
+                            let mask = inputs[3].as_ref().expect("boolean mask input");
+                            crate::attention::mask_bound(
+                                &mut builder,
+                                mask,
+                                parallel_mask_bounds && (1025..=bounded_decode_keys).contains(&keys),
+                            )?
+                        };
+                        entry.insert(limit)
                     }
                 };
                 Some(limit.clone())
