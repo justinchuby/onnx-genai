@@ -159,6 +159,9 @@ fn cleanup_orphan_initializer(
     value: ValueId,
     protected: &HashSet<ValueId>,
 ) {
+    if graph.try_value(value).is_none() {
+        return;
+    }
     if !graph.has_uses(value)
         && !graph.inputs.contains(&value)
         && !protected.contains(&value)
@@ -935,6 +938,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 .insert("formats".to_string(), Attribute::Strings(formats));
             stamp_canonical_fp32_attrs(&mut fused.attributes, stream_rows);
 
+            graph.insert_node(fused);
             if let Some(ref out_p) = folded_out_proj {
                 graph.remove_node(out_p.node_id);
             }
@@ -950,7 +954,6 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 graph.remove_node(*sid);
             }
             graph.remove_node(in_proj.node_id);
-            graph.insert_node(fused);
 
             if folded_out_proj.is_some() {
                 graph.gc_value_if_orphan(gated);
@@ -1154,6 +1157,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 .insert("formats".to_string(), Attribute::Strings(formats));
             stamp_canonical_fp32_attrs(&mut fused.attributes, stream_rows);
 
+            graph.insert_node(fused);
             if let Some(ref down) = folded_down {
                 graph.remove_node(down.node_id);
             }
@@ -1161,7 +1165,6 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
             graph.remove_node(act_id);
             graph.remove_node(gate.node_id);
             graph.remove_node(up.node_id);
-            graph.insert_node(fused);
 
             if folded_down.is_some() {
                 graph.gc_value_if_orphan(mul_out);
@@ -1220,6 +1223,15 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
             let Some(bqmm) = ParsedFp32Bqmm::parse(graph, node_id) else {
                 continue;
             };
+            // Non-streamed standalone `BlockQuantizedMatMul` expands into cached
+            // dense `f32` (`WeightCache`) and runs `x86_sgemm` for `rows > 1`,
+            // whose sequential K-reduction differs by 1 ULP on `Float16`/`BFloat16`
+            // from streamed packed projection. Admit non-F32 siblings only when
+            // streamed (`_nxrt_stream_decoded_rows == 1`), where standalone and
+            // fused share the identical `fused_fp32` accumulator order.
+            if bqmm.x_dtype != DataType::Float32 && !bqmm.stream_decoded_rows {
+                continue;
+            }
             if excluded.contains(&bqmm.y) {
                 continue;
             }
@@ -1271,10 +1283,10 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
                     .insert("formats".to_string(), Attribute::Strings(formats));
                 stamp_canonical_fp32_attrs(&mut fused.attributes, all_stream);
 
+                graph.insert_node(fused);
                 for bank in slice {
                     graph.remove_node(bank.node_id);
                 }
-                graph.insert_node(fused);
                 changed = true;
             }
         }
@@ -1939,7 +1951,26 @@ mod tests {
                 "{dtype:?}: ShortConv must fail closed to preserve half/BF16 intermediate rounding"
             );
 
-            // 4. Sibling MultiMatMul eliminates zero intermediate boundaries and remains eligible.
+            // 4a. Non-streamed F16/BF16 Sibling MultiMatMul must fail closed so cached dense
+            // `x86_sgemm` retention and sequential K-reduction rounding remain untouched.
+            let mut sib_cached_graph = Graph::new();
+            let cmx = sib_cached_graph.create_value(dtype, static_shape([2, 256]));
+            sib_cached_graph.add_input(cmx);
+            let cwq = add_packed_init(&mut sib_cached_graph, 64, 256, b"gguf:q4_k");
+            let cwk = add_packed_init(&mut sib_cached_graph, 32, 256, b"gguf:q6_k");
+            let cyq = emit_typed_bqmm(&mut sib_cached_graph, dtype, cmx, cwq, 256, 64, b"gguf:q4_k", static_shape([2, 64]));
+            let cyk = emit_typed_bqmm(&mut sib_cached_graph, dtype, cmx, cwk, 256, 32, b"gguf:q6_k", static_shape([2, 32]));
+            sib_cached_graph.add_output(cyq);
+            sib_cached_graph.add_output(cyk);
+            CpuBlockQuantizedSiblingFusion.run(&mut sib_cached_graph, &ctx).unwrap();
+            assert_eq!(
+                sib_cached_graph.nodes.len(),
+                2,
+                "{dtype:?}: non-streamed Sibling MultiMatMul must fail closed"
+            );
+
+            // 4b. Streamed (`_nxrt_stream_decoded_rows == 1`) F16/BF16 Sibling MultiMatMul
+            // shares exact `fused_fp32` accumulator order with standalone streamed BQMM and fuses.
             let mut sib_graph = Graph::new();
             let mx = sib_graph.create_value(dtype, static_shape([2, 256]));
             sib_graph.add_input(mx);
@@ -1947,10 +1978,14 @@ mod tests {
             let wk = add_packed_init(&mut sib_graph, 32, 256, b"gguf:q6_k");
             let yq = emit_typed_bqmm(&mut sib_graph, dtype, mx, wq, 256, 64, b"gguf:q4_k", static_shape([2, 64]));
             let yk = emit_typed_bqmm(&mut sib_graph, dtype, mx, wk, 256, 32, b"gguf:q6_k", static_shape([2, 32]));
+            for (_, node) in sib_graph.nodes.iter_mut() {
+                node.attributes
+                    .insert(STREAM_DECODED_ROWS_ATTR.to_string(), Attribute::Int(1));
+            }
             sib_graph.add_output(yq);
             sib_graph.add_output(yk);
             CpuBlockQuantizedSiblingFusion.run(&mut sib_graph, &ctx).unwrap();
-            assert_eq!(sib_graph.nodes.len(), 1, "{dtype:?}: Sibling MultiMatMul should fuse");
+            assert_eq!(sib_graph.nodes.len(), 1, "{dtype:?}: streamed Sibling MultiMatMul should fuse");
         }
     }
 }

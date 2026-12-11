@@ -369,6 +369,7 @@ struct BlockNodeState {
     epilogue: PackedEpilogue,
 }
 impl BlockNodeState {
+    #[cfg(test)]
     fn new(cache: WeightCache<DenseWeightCacheKey>) -> Arc<Self> {
         Self::with_epilogue(cache, PackedEpilogue::None)
     }
