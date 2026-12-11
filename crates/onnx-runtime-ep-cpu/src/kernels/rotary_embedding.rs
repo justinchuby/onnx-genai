@@ -319,7 +319,7 @@ impl Kernel for RotaryEmbeddingKernel {
         let position_ids: Option<std::borrow::Cow<'_, [i64]>> = match pos_i {
             Some(i) => {
                 let pos_view = &inputs[i];
-                if pos_view.dtype == DataType::Int64
+                if pos_view.dtype == onnx_runtime_ir::DataType::Int64
                     && pos_view.is_contiguous()
                     && pos_view.device.is_host_accessible()
                 {

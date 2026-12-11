@@ -267,7 +267,7 @@ impl ParsedFp32Bqmm {
         if !bank_arithmetic_supported(arithmetic, fmt) {
             return None;
         }
-        let (block_elems, block_bytes) = fmt.geometry();
+        let (block_elems, block_bytes) = (fmt.qk(), fmt.block_bytes());
         if !k.is_multiple_of(block_elems) {
             return None;
         }
@@ -644,7 +644,6 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
-        let opset = u64::try_from(graph.opset_version("")).unwrap_or(1);
         let protected = collect_protected_values(graph);
         let conv_ids: Vec<NodeId> = graph
             .nodes
@@ -670,8 +669,10 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             {
                 continue;
             }
-            let Ok(dil) = Dilation::parse(&conv_node, conv_node.local_opset().unwrap_or(opset))
-            else {
+            let Some(conv_opset) = graph.effective_opset(&conv_node) else {
+                continue;
+            };
+            let Ok(dil) = Dilation::parse(&conv_node, conv_opset) else {
                 continue;
             };
             let conv_act_bytes: Vec<u8> =
@@ -1477,7 +1478,7 @@ mod tests {
 
     fn add_packed_init(graph: &mut Graph, n: usize, k: usize, fmt: &[u8]) -> ValueId {
         let parsed = BlockFormat::parse_projection(std::str::from_utf8(fmt).unwrap()).unwrap();
-        let (block_elems, block_bytes) = parsed.geometry();
+        let (block_elems, block_bytes) = (parsed.qk(), parsed.block_bytes());
         assert!(
             k > 0 && k.is_multiple_of(block_elems),
             "test packed init K={k} must be a positive multiple of block_elems={block_elems}"
@@ -1660,7 +1661,8 @@ mod tests {
         out_arith: Option<&[u8]>,
     ) -> (Graph, ValueId, ValueId, ValueId) {
         let mut sc_graph = Graph::new();
-        sc_graph.opset_imports.insert(String::new(), 27);
+        // `dilation` on CausalConvWithState requires default-domain opset 29.
+        sc_graph.opset_imports.insert(String::new(), 29);
         let sx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         sc_graph.add_input(sx);
@@ -1926,6 +1928,20 @@ mod tests {
         // 3. LFM3 ShortConv ([B|C|X] + 3x Slice + Mul + Transpose + Reshape + CausalConvWithState + Transpose + Mul + out_proj)
         let (mut sc_graph, raw_conv_w, sy, spresent) = shortconv_graph(None, None);
 
+        // Missing opset (empty opset_imports and `conv.version == None`) must fail closed.
+        sc_graph.opset_imports.clear();
+        let sc_nodes_unimported = sc_graph.nodes.len();
+        CpuBlockQuantizedShortConvFusion
+            .run(&mut sc_graph, &ctx)
+            .unwrap();
+        assert_eq!(
+            sc_graph.nodes.len(),
+            sc_nodes_unimported,
+            "ShortConv must fail closed when effective opset cannot be resolved"
+        );
+
+        // Once default-domain opset >= 29 is imported (`dilation` requires opset 29), ShortConv fuses.
+        sc_graph.opset_imports.insert(String::new(), 29);
         CpuBlockQuantizedShortConvFusion
             .run(&mut sc_graph, &ctx)
             .unwrap();
@@ -2300,7 +2316,7 @@ mod tests {
 
             // 3. ShortConv (with valid H=32 / K=32 Q8_0 out_proj) must fail closed on F16/BF16.
             let mut sc_graph = Graph::new();
-            sc_graph.opset_imports.insert(String::new(), 27);
+            sc_graph.opset_imports.insert(String::new(), 29);
             let sx = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
             let spast = sc_graph.create_value(dtype, static_shape([1, 32, 2]));
             sc_graph.add_input(sx);

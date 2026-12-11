@@ -588,7 +588,18 @@ fn require_packed_weight<'a>(
             ),
         ));
     }
-    to_dense::<u8>(view)
+    if view.is_contiguous() {
+        let geom = crate::strided::validate_host_storage::<u8>(op, name, view)?;
+        if geom.elements == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        // SAFETY: `validate_host_storage::<u8>` proved `view` is a valid, live,
+        // Host-accessible contiguous `u8` span of `geom.elements` bytes, and
+        // `read_ranges` protects direct-write output eligibility against aliasing.
+        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), geom.elements) };
+        return Ok(Cow::Borrowed(slice));
+    }
+    to_dense::<u8>(view).map(Cow::Owned)
 }
 
 fn read_optional_bias<'a>(
@@ -660,7 +671,7 @@ fn requirement_from_layout<const R: usize>(
 ) -> Result<WorkspaceRequirement> {
     let bytes = layout.bytes() as u64;
     Ok(WorkspaceRequirement {
-        capacity: CapacityRange::new(bytes, bytes)?,
+        capacity: CapacityRange::exact(bytes),
         alignment: layout.alignment(),
         ..WorkspaceRequirement::NONE
     })
@@ -1882,8 +1893,10 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
     }
     let piece_order = [*p0 as usize, *p1 as usize, *p2 as usize];
 
-    let dil = Dilation::parse(node, node.local_opset().unwrap_or(1))
-        .map_err(|d| op_err(OP_SHORTCONV, d))?;
+    let raw_dil = optional_int_attr(node, "dilation")
+        .map_err(|e| op_err(OP_SHORTCONV, e))?
+        .unwrap_or(1);
+    let dil = Dilation::from_value(raw_dil).map_err(|d| op_err(OP_SHORTCONV, d))?;
     let pad = dil
         .history_usize(conv_kernel)
         .map_err(|d| op_err(OP_SHORTCONV, d))?;
@@ -2869,16 +2882,76 @@ mod tests {
     }
 
     fn make_node(op_type: &str, attrs: BTreeMap<String, Attribute>) -> Node {
-        Node {
-            name: op_type.to_string(),
-            op_type: op_type.to_string(),
-            domain: RUNTIME_DOMAIN.to_string(),
-            version: Some(1),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            attributes: attrs,
-            doc_string: String::new(),
-        }
+        let mut node = Node::new(onnx_runtime_ir::NodeId(0), op_type, Vec::new(), Vec::new());
+        node.name = op_type.to_string();
+        node.domain = RUNTIME_DOMAIN.to_string();
+        node.version = Some(1);
+        node.attributes = attrs;
+        node
+    }
+
+    fn view_f32<'a>(data: &'a [f32], shape: &'a [usize], strides: &'a [i64]) -> TensorView<'a> {
+        TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            shape,
+            strides,
+            onnx_runtime_ep_api::DeviceId::cpu(),
+        )
+    }
+
+    fn view_u8<'a>(data: &'a [u8], shape: &'a [usize], strides: &'a [i64]) -> TensorView<'a> {
+        TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(data.as_ptr().cast()),
+            DataType::Uint8,
+            shape,
+            strides,
+            onnx_runtime_ep_api::DeviceId::cpu(),
+        )
+    }
+
+    fn mut_f32<'a>(data: &'a mut [f32], shape: &'a [usize], strides: &'a [i64]) -> TensorMut<'a> {
+        TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(data.as_mut_ptr().cast()),
+            DataType::Float32,
+            shape,
+            strides,
+            onnx_runtime_ep_api::DeviceId::cpu(),
+        )
+    }
+
+    trait TestElem {
+        const DTYPE: DataType;
+    }
+    impl TestElem for f32 {
+        const DTYPE: DataType = DataType::Float32;
+    }
+    impl TestElem for u8 {
+        const DTYPE: DataType = DataType::Uint8;
+    }
+
+    fn test_view<'a, T: TestElem>(
+        data: &'a [T],
+        shape: &'a [usize],
+        strides: &'a [i64],
+    ) -> TensorView<'a> {
+        TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(data.as_ptr().cast()),
+            T::DTYPE,
+            shape,
+            strides,
+            onnx_runtime_ep_api::DeviceId::cpu(),
+        )
+    }
+
+    /// Dense f32 output view; the contiguous strides are leaked (test-only).
+    fn test_mut<'a>(data: &'a mut [f32], shape: &'a [usize]) -> TensorMut<'a> {
+        let strides: &'static [i64] = Box::leak(
+            onnx_runtime_ir::compute_contiguous_strides(shape)
+                .expect("test output shape has contiguous strides")
+                .into_boxed_slice(),
+        );
+        mut_f32(data, shape, strides)
     }
 
     #[test]
@@ -3002,14 +3075,14 @@ mod tests {
             let sw3 = st_w(&s_w3);
 
             let inputs = [
-                TensorView::from_slice(&x, &x_shape, &strides_x),
-                TensorView::from_slice(&w0, &s_w0, &sw0),
-                TensorView::from_slice(&b0, &s_b0, &strides_b),
-                TensorView::from_slice(&w1, &s_w1, &sw1),
-                TensorView::absent(),
-                TensorView::from_slice(&w2, &s_w2, &sw2),
-                TensorView::from_slice(&b2, &s_b2, &strides_b),
-                TensorView::from_slice(&w3, &s_w3, &sw3),
+                view_f32(&x, &x_shape, &strides_x),
+                view_u8(&w0, &s_w0, &sw0),
+                view_f32(&b0, &s_b0, &strides_b),
+                view_u8(&w1, &s_w1, &sw1),
+                TensorView::absent(DataType::Float32),
+                view_u8(&w2, &s_w2, &sw2),
+                view_f32(&b2, &s_b2, &strides_b),
+                view_u8(&w3, &s_w3, &sw3),
             ];
 
             let mut out0 = vec![0.0f32; rows * ns[0]];
@@ -3020,13 +3093,18 @@ mod tests {
             let y1_s = [rows, ns[1]];
             let y2_s = [rows, ns[2]];
             let y3_s = [rows, ns[3]];
+            let st_y0 = [ns[0] as i64, 1];
+            let st_y1 = [ns[1] as i64, 1];
+            let st_y2 = [ns[2] as i64, 1];
+            let st_y3 = [ns[3] as i64, 1];
             let mut outputs = [
-                TensorMut::from_slice(&mut out0, &y0_s),
-                TensorMut::from_slice(&mut out1, &y1_s),
-                TensorMut::from_slice(&mut out2, &y2_s),
-                TensorMut::from_slice(&mut out3, &y3_s),
+                mut_f32(&mut out0, &y0_s, &st_y0),
+                mut_f32(&mut out1, &y1_s, &st_y1),
+                mut_f32(&mut out2, &y2_s, &st_y2),
+                mut_f32(&mut out3, &y3_s, &st_y3),
             ];
-            kernel.execute(&inputs, &mut outputs).unwrap();
+            use crate::kernels::testutil::PreparedTestKernel;
+            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for (exp, got) in [
                 (&exp0, &out0),
@@ -3165,13 +3243,13 @@ mod tests {
             let x_strides = [k as i64, 1];
             let bias_shapes = [[ns[0]], [ns[2]]];
             let bias_strides = [1i64];
-            let mut inputs = vec![TensorView::from_slice(&x, &x_shape, &x_strides)];
+            let mut inputs = vec![test_view(&x, &x_shape, &x_strides)];
             for b in 0..ns.len() {
-                inputs.push(TensorView::from_slice(&weights[b], &shapes[b], &strides[b]));
+                inputs.push(test_view(&weights[b], &shapes[b], &strides[b]));
                 inputs.push(match b {
-                    0 => TensorView::from_slice(&bias0, &bias_shapes[0], &bias_strides),
-                    2 => TensorView::from_slice(&bias2, &bias_shapes[1], &bias_strides),
-                    _ => TensorView::absent(),
+                    0 => test_view(&bias0, &bias_shapes[0], &bias_strides),
+                    2 => test_view(&bias2, &bias_shapes[1], &bias_strides),
+                    _ => TensorView::absent(DataType::Float32),
                 });
             }
             inputs.pop();
@@ -3181,7 +3259,7 @@ mod tests {
                 let mut outputs: Vec<TensorMut> = outs
                     .iter_mut()
                     .zip(&out_shapes)
-                    .map(|(out, shape)| TensorMut::from_slice(out, shape))
+                    .map(|(out, shape)| test_mut(out, shape))
                     .collect();
                 kernel.execute(&inputs, &mut outputs).unwrap();
             }
@@ -3257,15 +3335,17 @@ mod tests {
             let st_wd = [(s_wd[1] * s_wd[2]) as i64, s_wd[2] as i64, 1];
 
             let inputs = [
-                TensorView::from_slice(&x, &x_shape, &st_x),
-                TensorView::from_slice(&wg, &s_wg, &st_wg),
-                TensorView::from_slice(&wu, &s_wu, &st_wu),
-                TensorView::from_slice(&wd, &s_wd, &st_wd),
+                view_f32(&x, &x_shape, &st_x),
+                view_u8(&wg, &s_wg, &st_wg),
+                view_u8(&wu, &s_wu, &st_wu),
+                view_u8(&wd, &s_wd, &st_wd),
             ];
             let mut actual = vec![0.0f32; rows * n];
             let y_shape = [rows, n];
-            let mut outputs = [TensorMut::from_slice(&mut actual, &y_shape)];
-            kernel.execute(&inputs, &mut outputs).unwrap();
+            let st_y = [n as i64, 1];
+            let mut outputs = [mut_f32(&mut actual, &y_shape, &st_y)];
+            use crate::kernels::testutil::PreparedTestKernel;
+            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
                 assert!(
@@ -3486,10 +3566,10 @@ mod tests {
             let x = rand_f32(rows * k, 2310 + rows as u64);
             let x_shape = [rows, k];
             let x_strides = [k as i64, 1];
-            let mut inputs = vec![TensorView::from_slice(&x, &x_shape, &x_strides)];
+            let mut inputs = vec![test_view(&x, &x_shape, &x_strides)];
             for b in 0..ns.len() {
-                inputs.push(TensorView::from_slice(&weights[b], &shapes[b], &strides[b]));
-                inputs.push(TensorView::absent());
+                inputs.push(test_view(&weights[b], &shapes[b], &strides[b]));
+                inputs.push(TensorView::absent(DataType::Float32));
             }
             inputs.pop();
             let constant = vec![true; inputs.len()];
@@ -3501,7 +3581,7 @@ mod tests {
                     let mut outputs: Vec<TensorMut> = outs
                         .iter_mut()
                         .zip(&out_shapes)
-                        .map(|(out, shape)| TensorMut::from_slice(out, shape))
+                        .map(|(out, shape)| test_mut(out, shape))
                         .collect();
                     kernel.execute_impl(&inputs, &mut outputs, None).unwrap();
                 }
@@ -3618,20 +3698,17 @@ mod tests {
         let x_shape = [rows, k];
         let x_strides = [k as i64, 1];
         let inputs = [
-            TensorView::from_slice(&x, &x_shape, &x_strides),
-            TensorView::from_slice(&weights[0], &shapes[0], &strides[0]),
-            TensorView::absent(),
-            TensorView::from_slice(&weights[1], &shapes[1], &strides[1]),
+            test_view(&x, &x_shape, &x_strides),
+            test_view(&weights[0], &shapes[0], &strides[0]),
+            TensorView::absent(DataType::Float32),
+            test_view(&weights[1], &shapes[1], &strides[1]),
         ];
         let out_shape = [rows, 32usize];
         let run = |workspace: Option<WorkspaceView>| -> Result<Vec<u32>> {
             let mut a = vec![f32::NAN; rows * ns[0]];
             let mut b = vec![f32::NAN; rows * ns[1]];
             {
-                let mut outputs = [
-                    TensorMut::from_slice(&mut a, &out_shape),
-                    TensorMut::from_slice(&mut b, &out_shape),
-                ];
+                let mut outputs = [test_mut(&mut a, &out_shape), test_mut(&mut b, &out_shape)];
                 kernel.execute_impl(&inputs, &mut outputs, workspace)?;
             }
             Ok(a.iter().chain(&b).map(|v| v.to_bits()).collect())
@@ -3845,14 +3922,10 @@ mod tests {
             .iter()
             .map(|s| [(s[1] * s[2]) as i64, s[2] as i64, 1])
             .collect();
-        let mut inputs = vec![TensorView::from_slice(&x_values, &x_shape, &x_strides)];
+        let mut inputs = vec![test_view(&x_values, &x_shape, &x_strides)];
         for (b, &p) in bank_of.iter().enumerate() {
-            inputs.push(TensorView::from_slice(
-                &projections[p].4,
-                &shapes[b],
-                &strides[b],
-            ));
-            inputs.push(TensorView::absent());
+            inputs.push(test_view(&projections[p].4, &shapes[b], &strides[b]));
+            inputs.push(TensorView::absent(DataType::Float32));
         }
         inputs.pop();
         let mut outs: Vec<Vec<f32>> = bank_of
@@ -3865,7 +3938,7 @@ mod tests {
             let mut outputs: Vec<TensorMut> = outs
                 .iter_mut()
                 .zip(&out_shapes)
-                .map(|(out, shape)| TensorMut::from_slice(out, shape))
+                .map(|(out, shape)| test_mut(out, shape))
                 .collect();
             kernel.execute(&inputs, &mut outputs).unwrap();
         }
@@ -3960,17 +4033,17 @@ mod tests {
             let s_bd = [n];
             let st_b = [1i64];
             let inputs = [
-                TensorView::from_slice(&x, &x_shape, &st_x),
-                TensorView::from_slice(&wg, &s_wg, &st_wg),
-                TensorView::from_slice(&wu, &s_wu, &st_wu),
-                TensorView::from_slice(&wd, &s_wd, &st_wd),
-                TensorView::from_slice(&b_gate, &s_bg, &st_b),
-                TensorView::absent(),
-                TensorView::from_slice(&b_down, &s_bd, &st_b),
+                test_view(&x, &x_shape, &st_x),
+                test_view(&wg, &s_wg, &st_wg),
+                test_view(&wu, &s_wu, &st_wu),
+                test_view(&wd, &s_wd, &st_wd),
+                test_view(&b_gate, &s_bg, &st_b),
+                TensorView::absent(DataType::Float32),
+                test_view(&b_down, &s_bd, &st_b),
             ];
             let mut actual = vec![0.0f32; rows * n];
             let y_shape = [rows, n];
-            let mut outputs = [TensorMut::from_slice(&mut actual, &y_shape)];
+            let mut outputs = [test_mut(&mut actual, &y_shape)];
             kernel.execute(&inputs, &mut outputs).unwrap();
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
                 assert_eq!(
@@ -3980,7 +4053,7 @@ mod tests {
                 );
             }
             let mut repacked = vec![f32::NAN; rows * n];
-            let mut outputs = [TensorMut::from_slice(&mut repacked, &y_shape)];
+            let mut outputs = [test_mut(&mut repacked, &y_shape)];
             rows8_kernel.execute(&inputs, &mut outputs).unwrap();
             assert_eq!(
                 repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3997,7 +4070,7 @@ mod tests {
                 |view| {
                     let mut y = vec![f32::NAN; rows * n];
                     {
-                        let mut outputs = [TensorMut::from_slice(&mut y, &y_shape)];
+                        let mut outputs = [test_mut(&mut y, &y_shape)];
                         kernel.execute_impl(&inputs, &mut outputs, Some(view))?;
                     }
                     Ok(y.iter().map(|v| v.to_bits()).collect())
@@ -4108,15 +4181,12 @@ mod tests {
             let mut state_a = vec![0.0f32; h * pad];
             {
                 let inputs = [
-                    TensorView::from_slice(&x, &x_shape, &st_x),
-                    TensorView::from_slice(&w_in, &s_win, &st_win),
-                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                    test_view(&x, &x_shape, &st_x),
+                    test_view(&w_in, &s_win, &st_win),
+                    test_view(&conv_w, &s_cw, &st_cw),
                 ];
                 let y_s = [1, seq, h];
-                let mut outputs = [
-                    TensorMut::from_slice(&mut gated, &y_s),
-                    TensorMut::from_slice(&mut state_a, &p_s),
-                ];
+                let mut outputs = [test_mut(&mut gated, &y_s), test_mut(&mut state_a, &p_s)];
                 gated_only.execute(&inputs, &mut outputs).unwrap();
             }
             for (idx, (&e, &g)) in gated_ref.iter().zip(&gated).enumerate() {
@@ -4126,15 +4196,12 @@ mod tests {
                 let mut repacked = vec![f32::NAN; seq * h];
                 let mut state_r = vec![f32::NAN; h * pad];
                 let inputs = [
-                    TensorView::from_slice(&x, &x_shape, &st_x),
-                    TensorView::from_slice(&w_in, &s_win, &st_win),
-                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                    test_view(&x, &x_shape, &st_x),
+                    test_view(&w_in, &s_win, &st_win),
+                    test_view(&conv_w, &s_cw, &st_cw),
                 ];
                 let y_s = [1, seq, h];
-                let mut outputs = [
-                    TensorMut::from_slice(&mut repacked, &y_s),
-                    TensorMut::from_slice(&mut state_r, &p_s),
-                ];
+                let mut outputs = [test_mut(&mut repacked, &y_s), test_mut(&mut state_r, &p_s)];
                 gated_rows8.execute(&inputs, &mut outputs).unwrap();
                 assert_eq!(
                     repacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -4163,17 +4230,14 @@ mod tests {
             let mut state_b = vec![0.0f32; h * pad];
             {
                 let inputs = [
-                    TensorView::from_slice(&x, &x_shape, &st_x),
-                    TensorView::from_slice(&w_in, &s_win, &st_win),
-                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
-                    TensorView::absent(),
-                    TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                    test_view(&x, &x_shape, &st_x),
+                    test_view(&w_in, &s_win, &st_win),
+                    test_view(&conv_w, &s_cw, &st_cw),
+                    TensorView::absent(DataType::Float32),
+                    test_view(&w_out, &s_wout, &st_wout),
                 ];
                 let y_s = [1, seq, n_out];
-                let mut outputs = [
-                    TensorMut::from_slice(&mut actual, &y_s),
-                    TensorMut::from_slice(&mut state_b, &p_s),
-                ];
+                let mut outputs = [test_mut(&mut actual, &y_s), test_mut(&mut state_b, &p_s)];
                 full.execute(&inputs, &mut outputs).unwrap();
             }
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
@@ -4193,17 +4257,14 @@ mod tests {
                     let mut state = vec![f32::NAN; h * pad];
                     {
                         let inputs = [
-                            TensorView::from_slice(&x, &x_shape, &st_x),
-                            TensorView::from_slice(&w_in, &s_win, &st_win),
-                            TensorView::from_slice(&conv_w, &s_cw, &st_cw),
-                            TensorView::absent(),
-                            TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                            test_view(&x, &x_shape, &st_x),
+                            test_view(&w_in, &s_win, &st_win),
+                            test_view(&conv_w, &s_cw, &st_cw),
+                            TensorView::absent(DataType::Float32),
+                            test_view(&w_out, &s_wout, &st_wout),
                         ];
                         let y_s = [1, seq, n_out];
-                        let mut outputs = [
-                            TensorMut::from_slice(&mut y, &y_s),
-                            TensorMut::from_slice(&mut state, &p_s),
-                        ];
+                        let mut outputs = [test_mut(&mut y, &y_s), test_mut(&mut state, &p_s)];
                         full.execute_impl(&inputs, &mut outputs, Some(view))?;
                     }
                     Ok(y.iter().chain(&state).map(|v| v.to_bits()).collect())
@@ -4230,6 +4291,7 @@ mod tests {
         attrs.insert("H".into(), Attribute::Int(h as i64));
         attrs.insert("N_out".into(), Attribute::Int(n_out as i64));
         attrs.insert("conv_kernel".into(), Attribute::Int(k_conv as i64));
+        attrs.insert("dilation".into(), Attribute::Int(1));
         attrs.insert("has_out_proj".into(), Attribute::Int(1));
         attrs.insert("piece_order".into(), Attribute::Ints(vec![0, 2, 1]));
         attrs.insert(
@@ -4265,19 +4327,22 @@ mod tests {
         let mut state_chunk = vec![0.0f32; b * h * pad];
         {
             let inputs = [
-                TensorView::from_slice(&x_all, &x_chunk_shape, &st_x_chunk),
-                TensorView::from_slice(&w_in, &s_win, &st_win),
-                TensorView::from_slice(&conv_w, &s_cw, &st_cw),
-                TensorView::absent(),
-                TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                view_f32(&x_all, &x_chunk_shape, &st_x_chunk),
+                view_u8(&w_in, &s_win, &st_win),
+                view_f32(&conv_w, &s_cw, &st_cw),
+                TensorView::absent(DataType::Float32),
+                view_u8(&w_out, &s_wout, &st_wout),
             ];
             let y_s = [b, seq_total, n_out];
+            let st_yc = [(seq_total * n_out) as i64, n_out as i64, 1];
             let p_s = [b, h, pad];
+            let st_pc = [(h * pad) as i64, pad as i64, 1];
             let mut outputs = [
-                TensorMut::from_slice(&mut y_chunk, &y_s),
-                TensorMut::from_slice(&mut state_chunk, &p_s),
+                mut_f32(&mut y_chunk, &y_s, &st_yc),
+                mut_f32(&mut state_chunk, &p_s, &st_pc),
             ];
-            kernel.execute(&inputs, &mut outputs).unwrap();
+            use crate::kernels::testutil::PreparedTestKernel;
+            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
         }
 
         // Run step-by-step (`S = 1`) WITH in-place aliased `past_state` == `present_state` buffer!
@@ -4296,36 +4361,35 @@ mod tests {
             let st_x = [k as i64, k as i64, 1];
             let mut y_one = vec![0.0f32; b * n_out];
             let y_s = [b, 1, n_out];
+            let st_y = [n_out as i64, n_out as i64, 1];
 
             // Intentionally alias `past_view` and `present_mut` onto `rolling_state`
             // just like persistent `DeviceIoBinding` does during decode!
             let state_ptr = rolling_state.as_mut_ptr();
-            let past_view = unsafe {
-                TensorView::from_raw_parts(
-                    DataType::Float32,
-                    state_ptr.cast(),
-                    rolling_state.len() * 4,
-                    &state_shape,
-                    &st_state,
-                )
-            };
-            let present_mut = unsafe {
-                TensorMut::from_raw_parts(
-                    DataType::Float32,
-                    state_ptr.cast(),
-                    rolling_state.len() * 4,
-                    &state_shape,
-                )
-            };
+            let past_view = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(state_ptr.cast()),
+                DataType::Float32,
+                &state_shape,
+                &st_state,
+                onnx_runtime_ep_api::DeviceId::cpu(),
+            );
+            let present_mut = TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(state_ptr.cast()),
+                DataType::Float32,
+                &state_shape,
+                &st_state,
+                onnx_runtime_ep_api::DeviceId::cpu(),
+            );
             let inputs = [
-                TensorView::from_slice(&x_step, &x_s, &st_x),
-                TensorView::from_slice(&w_in, &s_win, &st_win),
-                TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                view_f32(&x_step, &x_s, &st_x),
+                view_u8(&w_in, &s_win, &st_win),
+                view_f32(&conv_w, &s_cw, &st_cw),
                 past_view,
-                TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                view_u8(&w_out, &s_wout, &st_wout),
             ];
-            let mut outputs = [TensorMut::from_slice(&mut y_one, &y_s), present_mut];
-            kernel.execute(&inputs, &mut outputs).unwrap();
+            let mut outputs = [mut_f32(&mut y_one, &y_s, &st_y), present_mut];
+            use crate::kernels::testutil::PreparedTestKernel;
+            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for bi in 0..b {
                 y_steps[(bi * seq_total + step) * n_out..(bi * seq_total + step + 1) * n_out]
@@ -4443,27 +4507,19 @@ mod tests {
                 let mut want2 = Owned::zeros(dtype, &[rows, ns[2]]);
                 (&*standalone_kernels[0])
                     .execute_prepared(
-                        &[
-                            x.view(),
-                            TensorView::from_slice(&w0, &s_w0, &sw0),
-                            b0.view(),
-                        ],
+                        &[x.view(), view_u8(&w0, &s_w0, &sw0), b0.view()],
                         &mut [want0.view_mut()],
                     )
                     .unwrap();
                 (&*standalone_kernels[1])
                     .execute_prepared(
-                        &[x.view(), TensorView::from_slice(&w1, &s_w1, &sw1)],
+                        &[x.view(), view_u8(&w1, &s_w1, &sw1)],
                         &mut [want1.view_mut()],
                     )
                     .unwrap();
                 (&*standalone_kernels[2])
                     .execute_prepared(
-                        &[
-                            x.view(),
-                            TensorView::from_slice(&w2, &s_w2, &sw2),
-                            b2.view(),
-                        ],
+                        &[x.view(), view_u8(&w2, &s_w2, &sw2), b2.view()],
                         &mut [want2.view_mut()],
                     )
                     .unwrap();
@@ -4473,11 +4529,11 @@ mod tests {
                 let mut got2 = Owned::zeros(dtype, &[rows, ns[2]]);
                 let inputs = [
                     x.view(),
-                    TensorView::from_slice(&w0, &s_w0, &sw0),
+                    view_u8(&w0, &s_w0, &sw0),
                     b0.view(),
-                    TensorView::from_slice(&w1, &s_w1, &sw1),
-                    TensorView::absent(),
-                    TensorView::from_slice(&w2, &s_w2, &sw2),
+                    view_u8(&w1, &s_w1, &sw1),
+                    TensorView::absent(dtype),
+                    view_u8(&w2, &s_w2, &sw2),
                     b2.view(),
                 ];
                 let mut outputs = [got0.view_mut(), got1.view_mut(), got2.view_mut()];

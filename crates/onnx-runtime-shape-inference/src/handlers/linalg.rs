@@ -333,14 +333,22 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             detail: format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
         });
     }
-    let dil = onnx_runtime_ir::causal_conv_with_state::Dilation::parse(
-        ctx.node,
-        ctx.node.local_opset().unwrap_or(1),
-    )
-    .map_err(|detail| ShapeInferError::Invalid {
-        op: ctx.node.op_type.clone(),
-        detail,
-    })?;
+    let raw_dil = match ctx.node.attr("dilation") {
+        None => 1,
+        Some(Attribute::Int(v)) => *v,
+        Some(_) => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "attribute 'dilation' must be an integer".into(),
+            });
+        }
+    };
+    let dil = onnx_runtime_ir::causal_conv_with_state::Dilation::from_value(raw_dil).map_err(
+        |detail| ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        },
+    )?;
     let history = dil.history(conv_kernel).map_err(|detail| ShapeInferError::Invalid {
         op: ctx.node.op_type.clone(),
         detail,

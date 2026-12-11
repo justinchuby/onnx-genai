@@ -20,9 +20,8 @@
 //!    staging or single-threaded transpose.
 
 use onnx_runtime_ep_api::Result;
-use onnx_runtime_ir::dequantize_packed::Format;
 
-use super::{BlockFormat, IQ_SUPER_QK, PackedProjectionRows, error};
+use super::{BlockFormat, PackedProjectionRows, error};
 use crate::kernels::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
 
 #[inline]
@@ -384,7 +383,8 @@ mod avx2 {
 
     use onnx_runtime_ir::dequantize_packed::Format;
 
-    use super::{BlockFormat, IQ_SUPER_QK, PackedProjectionRows};
+    use super::super::IQ_SUPER_QK;
+    use super::{BlockFormat, PackedProjectionRows};
 
     /// Row tile height for multi-row (`rows >= 3`) L1-blocked execution.
     /// `16 * 8 * 4 * 32B = 16 KiB` of `__m256` accumulators on stack.
