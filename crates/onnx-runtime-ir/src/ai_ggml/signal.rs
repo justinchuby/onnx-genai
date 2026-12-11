@@ -182,3 +182,153 @@ pub(super) fn lower_tri(graph: &mut Graph, node: &Node) -> Result<Node, String> 
         .insert("upper".into(), Attribute::Int(upper));
     Ok(result)
 }
+
+pub(super) fn lower_diag(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let (input, output) = ports(node)?;
+    let dtype = graph.value(input).dtype;
+    if !matches!(
+        dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || !node.attributes.is_empty()
+    {
+        return Err("Diag requires FLOAT, FLOAT16 or BFLOAT16 input and no attributes".into());
+    }
+    let mut dims = super::arithmetic::shape(graph, input, "Diag input")?;
+    if dims.len() == 1 {
+        dims.insert(0, 1);
+    }
+    let axis = dims.len() - 2;
+    if dims[axis] != 1 {
+        return Err(
+            "Diag requires shape [N] or [...,1,N]; set the penultimate dimension to one".into(),
+        );
+    }
+    let n = dims[axis + 1];
+    dims[axis] = n;
+    super::arithmetic::validate_shape(dims.clone(), "Diag output")?;
+    super::arithmetic::validate_output(graph, output, "Diag", dtype, &dims)?;
+
+    let input = if graph
+        .value(input)
+        .tensor_shape()
+        .is_some_and(|shape| shape.len() == 1)
+    {
+        let mut ids = index_bytes(n)?;
+        for i in 0..n as i32 {
+            ids.extend_from_slice(&i.to_le_bytes());
+        }
+        let ids = inline_constant(graph, DataType::Int32, vec![1, n], ids);
+        emit_node(
+            graph,
+            "Gather",
+            13,
+            vec![Some(input), Some(ids)],
+            dtype,
+            [("axis", Attribute::Int(0))],
+        )
+    } else {
+        input
+    };
+    // Gather repeats the row without changing the bits. Intersecting the
+    // two triangles keeps just the diagonal, including NaN payloads.
+    let mut zeros = index_bytes(n)?;
+    zeros.resize(n * size_of::<i32>(), 0);
+    let ids = inline_constant(graph, DataType::Int32, vec![n], zeros);
+    let matrix = emit_node(
+        graph,
+        "Gather",
+        13,
+        vec![Some(input), Some(ids)],
+        dtype,
+        [("axis", Attribute::Int(axis as i64))],
+    );
+    let upper = emit_node(graph, "Trilu", 14, vec![Some(matrix)], dtype, []);
+    let mut lower = Node::new(node.id, "Trilu", vec![Some(upper)], vec![output]);
+    lower.attributes.insert("upper".into(), Attribute::Int(0));
+    lower.version = Some(14);
+    lower.name.clone_from(&node.name);
+    Ok(lower)
+}
+
+fn index_bytes(count: usize) -> Result<Vec<u8>, String> {
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(count * size_of::<i32>())
+        .map_err(|_| "cannot allocate Diag row indices; reduce the row width")?;
+    Ok(indices)
+}
+
+pub(super) fn lower_fill(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let (input, output) = ports(node)?;
+    let dtype = graph.value(input).dtype;
+    if !matches!(dtype, DataType::Float32 | DataType::Float16) {
+        return Err("Fill requires FLOAT or FLOAT16 input".into());
+    }
+    let value = node
+        .attr("value")
+        .and_then(Attribute::as_float)
+        .filter(|_| node.attributes.len() == 1)
+        .ok_or("Fill requires a FLOAT value attribute")?;
+    let dims = super::arithmetic::shape(graph, input, "Fill input")?;
+    super::arithmetic::validate_output(graph, output, "Fill", dtype, &dims)?;
+    let value = glu_scalar(graph, value);
+    let param = int64_vector(graph, &dims.iter().map(|&n| n as i64).collect::<Vec<_>>());
+    let inputs = vec![Some(value), Some(param)];
+    let mut lowered = if dtype == DataType::Float32 {
+        let mut expand = Node::new(node.id, "Expand", inputs, vec![output]);
+        expand.version = Some(13);
+        expand
+    } else {
+        let expanded = emit_float_node(graph, "Expand", 13, inputs);
+        let mut cast = Node::new(node.id, "Cast", vec![Some(expanded)], vec![output]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        cast.version = Some(13);
+        cast
+    };
+    lowered.name.clone_from(&node.name);
+    Ok(lowered)
+}
+
+pub(super) fn lower_arange(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let ([], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return Err("Arange takes no inputs and one output".into());
+    };
+    let attr = |name| {
+        node.attr(name)
+            .and_then(Attribute::as_float)
+            .filter(|x| x.is_finite())
+    };
+    let (3, Some(start), Some(stop), Some(step)) = (
+        node.attributes.len(),
+        attr("start"),
+        attr("stop"),
+        attr("step"),
+    ) else {
+        return Err("Arange requires finite FLOAT attributes start, stop and step".into());
+    };
+    let length = ((stop - start) / step).ceil();
+    if stop <= start || step <= 0.0 || !(1.0..2147483648.0).contains(&length) {
+        return Err("Arange requires stop > start, positive step and an INT32 output length; reduce the span or increase step".into());
+    }
+    let length = length as usize;
+    super::arithmetic::validate_output(graph, *output, "Arange", DataType::Float32, &[length])?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length * size_of::<f32>())
+        .map_err(|_| "cannot allocate Arange result; reduce the span or increase step")?;
+    for i in 0..length {
+        bytes.extend_from_slice(&(start + step * i as f32).to_le_bytes());
+    }
+    let constants = inline_constant(graph, DataType::Float32, vec![length], bytes);
+    let shape = int64_vector(graph, &[length as i64]);
+    let mut output_node = Node::new(
+        node.id,
+        "Expand",
+        vec![Some(constants), Some(shape)],
+        vec![*output],
+    );
+    output_node.version = Some(13);
+    output_node.name.clone_from(&node.name);
+    Ok(output_node)
+}

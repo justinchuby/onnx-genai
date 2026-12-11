@@ -6466,3 +6466,112 @@ fn ggml_row_selection_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_geometry_cpu() -> anyhow::Result<()> {
+    check_geometry(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_geometry_metal() -> anyhow::Result<()> {
+    check_geometry(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_geometry(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
+    let h = graph.create_named_value("h", DataType::Float16, static_shape([2, 1, 3]));
+    graph.add_input(x);
+    graph.add_input(h);
+    for (name, op, input, dtype, shape, attrs) in [
+        (
+            "diag",
+            ai_ggml::DIAG,
+            vec![Some(x)],
+            DataType::Float32,
+            vec![3, 3],
+            vec![],
+        ),
+        (
+            "half_diag",
+            ai_ggml::DIAG,
+            vec![Some(h)],
+            DataType::Float16,
+            vec![2, 3, 3],
+            vec![],
+        ),
+        (
+            "fill",
+            ai_ggml::FILL,
+            vec![Some(h)],
+            DataType::Float16,
+            vec![2, 1, 3],
+            vec![("value", -0.0)],
+        ),
+        (
+            "range",
+            ai_ggml::ARANGE,
+            vec![],
+            DataType::Float32,
+            vec![5],
+            vec![("start", -1.25), ("stop", 0.5), ("step", 0.375)],
+        ),
+    ] {
+        let out = graph.create_named_value(name, dtype, static_shape(shape));
+        graph.add_output(out);
+        let mut node = Node::new(NodeId(0), op, input, vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.extend(
+            attrs
+                .into_iter()
+                .map(|(key, value)| (key.into(), Attribute::Float(value))),
+        );
+        if op == ai_ggml::ARANGE {
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("step".into(), Attribute::Float(0.));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("positive step")
+            );
+        }
+        graph.insert_node(node);
+    }
+    let x_bits = [0x8000_0000_u32, 0x7fc0_0123, 0x4000_0000];
+    let half_bits = [0x8000_u16, 0x7d21, 1, 0x3c00, 0xfc00, 0x7e04];
+    let x = Tensor::from_raw(
+        DataType::Float32,
+        vec![3],
+        &x_bits.map(u32::to_le_bytes).concat(),
+    )?;
+    let h = Tensor::from_raw(
+        DataType::Float16,
+        vec![2, 1, 3],
+        &half_bits.map(u16::to_le_bytes).concat(),
+    )?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let result = session.run(&[("x", &x), ("h", &h)])?;
+    let mut expect = [0_u32; 9];
+    for (i, value) in x_bits.into_iter().enumerate() {
+        expect[i * 4] = value;
+    }
+    assert_eq!(result[0].as_bytes(), expect.map(u32::to_le_bytes).concat());
+    let mut expect = [0_u16; 18];
+    for (i, value) in half_bits.into_iter().enumerate() {
+        expect[(i / 3) * 9 + (i % 3) * 4] = value;
+    }
+    assert_eq!(result[1].as_bytes(), expect.map(u16::to_le_bytes).concat());
+    assert_eq!(
+        result[2].as_bytes(),
+        [0x8000_u16; 6].map(u16::to_le_bytes).concat()
+    );
+    assert_eq!(result[3].to_vec_f32(), [-1.25, -0.875, -0.5, -0.125, 0.25]);
+    Ok(())
+}

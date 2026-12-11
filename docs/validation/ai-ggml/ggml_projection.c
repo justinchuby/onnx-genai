@@ -1426,7 +1426,49 @@ static void row_selection_reference(void) {
     ggml_free(ctx);
 }
 
+static void geometry_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize geometry graph");
+    struct ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    struct ggml_tensor *h = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 3, 1, 2);
+    const uint32_t x_bits[] = { 0x80000000, 0x7fc00123, 0x40000000 };
+    const uint16_t h_bits[] = { 0x8000, 0x7d21, 1, 0x3c00, 0xfc00, 0x7e04 };
+    memcpy(x->data, x_bits, sizeof(x_bits));
+    memcpy(h->data, h_bits, sizeof(h_bits));
+    struct ggml_tensor *diag = ggml_diag(ctx, x);
+    struct ggml_tensor *half_diag = ggml_diag(ctx, h);
+    struct ggml_tensor *fill = ggml_fill(ctx, h, -0.f);
+    struct ggml_tensor *range = ggml_arange(ctx, -1.25f, .5f, .375f);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, diag);
+    ggml_build_forward_expand(graph, half_diag);
+    ggml_build_forward_expand(graph, fill);
+    ggml_build_forward_expand(graph, range);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU geometry failed");
+    uint32_t diag_bits[9] = {0};
+    uint16_t half_diag_bits[18] = {0};
+    uint16_t fill_bits[6];
+    for (int i = 0; i < 3; ++i) diag_bits[i * 4] = x_bits[i];
+    for (int i = 0; i < 6; ++i) {
+        half_diag_bits[(i / 3) * 9 + (i % 3) * 4] = h_bits[i];
+        fill_bits[i] = 0x8000;
+    }
+    const float values[] = { -1.25f, -.875f, -.5f, -.125f, .25f };
+    require(memcmp(diag->data, diag_bits, sizeof(diag_bits)) == 0, "ggml FLOAT Diag differed");
+    require(memcmp(half_diag->data, half_diag_bits, sizeof(half_diag_bits)) == 0, "ggml FLOAT16 Diag differed");
+    require(memcmp(fill->data, fill_bits, sizeof(fill_bits)) == 0, "ggml FLOAT16 Fill differed");
+    require(ggml_nelements(range) == 5 && memcmp(range->data, values, sizeof(values)) == 0,
+            "ggml Arange differed");
+    puts("ggml Diag, Fill and Arange matched all 38 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--geometry") == 0) {
+        geometry_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--row-selection") == 0) {
         row_selection_reference();
         return 0;

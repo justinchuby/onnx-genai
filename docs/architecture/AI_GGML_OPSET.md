@@ -216,6 +216,23 @@ operators break ties by increasing source index and place NaNs after
 numeric values. The pinned ggml CPU TopK leaves output ordering unspecified
 and its sort comparators do not define NaN placement.
 
+## Tensor geometry (version 1)
+
+`Diag(X)` takes FLOAT, FLOAT16 or BFLOAT16 `[N]` or `[...,1,N]`
+with one through four static dimensions. It returns `[...,N,N]`, copying
+the diagonal element bits and setting the other entries to positive zero.
+
+`Fill(X)` takes FLOAT or FLOAT16 with one through four static dimensions
+and a FLOAT `value` attribute. It returns a tensor with X's shape and
+dtype, and rounds the fill value once to the storage dtype.
+
+`Arange` takes no inputs and finite FLOAT attributes `start`, `stop`
+and `step` with `stop > start` and positive step. It produces a FLOAT
+vector of length `ceil((stop-start)/step)` using FLOAT arithmetic for
+the length and the expression `start + step * i`. The vector is
+materialized at graph lowering. Upstream kernels using a fused multiply
+and add may differ in the last bits.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

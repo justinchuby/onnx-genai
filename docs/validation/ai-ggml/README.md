@@ -617,3 +617,7 @@ Run `"$FIXTURE/ggml_projection" --row-selection` for pinned ggml
 ArgSort order and TopK membership on rows with distinct and tied values.
 The native fixture also checks its deterministic tie and NaN rules and
 empty TopK output.
+
+Run `"$FIXTURE/ggml_projection" --geometry` for 38 reference outputs
+from Diag, Fill and Arange. The diagonal fixture includes batched FP16
+matrices, NaN payloads, signed zero and a subnormal diagonal entry.
