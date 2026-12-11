@@ -4965,12 +4965,11 @@ fn ggml_relative_position_metal() -> anyhow::Result<()> {
 fn check_relative_position(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
-    use half::f16;
-
     let mut graph = Graph::new();
     graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
-    let table = graph.create_named_value("table", DataType::Float16, static_shape([5, 2]));
-    let lookup = graph.create_named_value("lookup", DataType::Float16, static_shape([3, 3, 2]));
+    graph.opset_imports.insert(String::new(), 13);
+    let table = graph.create_named_value("table", DataType::Float16, static_shape([5, 3]));
+    let lookup = graph.create_named_value("lookup", DataType::Float16, static_shape([3, 3, 3]));
     let scores = graph.create_named_value("scores", DataType::Float32, static_shape([2, 2, 4]));
     let width = graph.create_named_value("width", DataType::Float32, static_shape([2, 1, 2, 2]));
     let height = graph.create_named_value("height", DataType::Float32, static_shape([2, 1, 2, 2]));
@@ -4992,21 +4991,48 @@ fn check_relative_position(
         node.domain = ai_ggml::DOMAIN.into();
         graph.insert_node(node);
     }
+    let bytes = graph.create_named_value("bytes", DataType::Uint8, static_shape([3, 3, 1]));
+    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([3]));
+    let copied = graph.create_named_value("copied", DataType::Uint8, static_shape([3, 3, 1]));
+    graph.add_input(bytes);
+    graph.add_input(indices);
+    graph.add_output(copied);
+    let mut gather = Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(bytes), Some(indices)],
+        vec![copied],
+    );
+    gather.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(gather);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    let half_bytes = |data: &[f32]| {
-        data.iter()
-            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    let entries = [-0., f32::INFINITY, 2., 3., 4., 5., 6., 7., 8., 9.];
+    let bits = [
+        0x8000u16, 0x7c00, 0x7d15, 0x0001, 0x7fff, 0xfc00, 0x3c00, 0xfe07, 0x4000, 0x4200, 0x4400,
+        0x4500, 0x4600, 0x4700, 0x4800,
+    ];
     let expected: Vec<_> = [2, 1, 0, 3, 2, 1, 4, 3, 2]
         .into_iter()
-        .flat_map(|row| [entries[2 * row], entries[2 * row + 1]])
+        .flat_map(|row| {
+            bits[row * 3..row * 3 + 3]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+        })
         .collect();
-    let table = Tensor::from_raw(DataType::Float16, vec![5, 2], &half_bytes(&entries))?;
+    let raw: Vec<_> = bits.into_iter().flat_map(u16::to_le_bytes).collect();
+    let table = Tensor::from_raw(DataType::Float16, vec![5, 3], &raw)?;
+    let bytes = Tensor::from_raw(
+        DataType::Uint8,
+        vec![3, 3, 1],
+        &[1, 255, 3, 4, 5, 6, 7, 128, 9],
+    )?;
+    let raw_indices: Vec<_> = [-1i64, 0, 1]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let indices = Tensor::from_raw(DataType::Int64, vec![3], &raw_indices)?;
     let large = 16_777_216.0f32;
     let scores = Tensor::from_f32(&[2, 2, 4], &[large; 16])?;
     let width = Tensor::from_f32(&[2, 1, 2, 2], &[-large, 1., 2., 4., 6., 8., 10., 12.])?;
@@ -5016,9 +5042,12 @@ fn check_relative_position(
         ("scores", &scores),
         ("width", &width),
         ("height", &height),
+        ("bytes", &bytes),
+        ("indices", &indices),
     ])?;
-    assert_eq!(outputs[0].shape, [3, 3, 2]);
-    assert_eq!(outputs[0].as_bytes(), half_bytes(&expected));
+    assert_eq!(outputs[0].shape, [3, 3, 3]);
+    assert_eq!(outputs[0].as_bytes(), expected);
+    assert_eq!(outputs[2].as_bytes(), [3, 1, 255, 6, 4, 5, 9, 7, 128]);
     assert_eq!(outputs[1].shape, [2, 2, 4]);
     assert_eq!(
         outputs[1].to_vec_f32(),

@@ -128,9 +128,8 @@ uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
 `GetRelPos` takes a static FLOAT16 table `[2*L-1,C]` for equal query
 and key lengths L. It returns FLOAT16 `[L,L,C]`, where output
-`[q,k,:]` reads row `L-1+q-k`. The lowering gathers through FLOAT,
-so exact preservation of FLOAT16 NaN payloads is outside the parity
-coverage.
+`[q,k,:]` reads row `L-1+q-k`. The lowering uses a bit-preserving
+FLOAT16 gather, including NaN payloads.
 
 `AddRelPos` takes FLOAT scores `[P,QH*QW,S*S]`, width bias
 `[P,QH,QW,S]`, and height bias of the same shape. Each score reads one

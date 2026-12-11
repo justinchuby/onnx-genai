@@ -1,5 +1,5 @@
-use super::{emit_float_node, emit_node, inline_constant, int64_vector};
-use crate::{Attribute, DataType, Graph, Node, ValueId};
+use super::{emit_float_node, inline_constant, int64_vector};
+use crate::{DataType, Graph, Node, ValueId};
 
 fn shape(graph: &Graph, id: ValueId, name: &str) -> Result<Vec<usize>, String> {
     graph
@@ -76,23 +76,10 @@ pub(super) fn get(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
     }
     let ids = inline_constant(graph, DataType::Int32, vec![size, size], ids);
-    let table = emit_node(
-        graph,
-        "Cast",
-        13,
-        vec![Some(*input)],
-        DataType::Float32,
-        [("to", Attribute::Int(i64::from(DataType::Float32.to_onnx())))],
-    );
-    let gathered = emit_float_node(graph, "Gather", 13, vec![Some(table), Some(ids)]);
-    let mut cast = Node::new(node.id, "Cast", vec![Some(gathered)], vec![*y]);
-    cast.version = Some(13);
-    cast.attributes.insert(
-        "to".into(),
-        Attribute::Int(i64::from(DataType::Float16.to_onnx())),
-    );
-    cast.name.clone_from(&node.name);
-    Ok(cast)
+    let mut gather = Node::new(node.id, "Gather", vec![Some(*input), Some(ids)], vec![*y]);
+    gather.version = Some(13);
+    gather.name.clone_from(&node.name);
+    Ok(gather)
 }
 
 pub(super) fn add(graph: &mut Graph, node: &Node) -> Result<Node, String> {

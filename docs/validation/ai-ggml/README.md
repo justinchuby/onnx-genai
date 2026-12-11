@@ -465,6 +465,8 @@ images for both padded and aligned two-channel inputs.
 ### Visual relative position
 
 Run `"$FIXTURE/ggml_projection" --relative-position` for the pinned ggml
-CPU reference. It verifies 34 values, including directional lookup,
-negative zero, infinity, two score planes, and values that distinguish
-the order of FP32 bias additions.
+CPU reference. It verifies 43 values, including directional lookup
+with an odd number of channels, FP16 NaN payloads, negative zero and
+infinity. It also checks two score planes and FP32 bias additions
+whose order affects rounding. Native and strict Metal fixtures
+add a UINT8 Gather with odd byte extents and negative indices.

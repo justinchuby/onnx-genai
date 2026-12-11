@@ -51,7 +51,11 @@ impl GatherShape {
     }
 
     pub(super) fn geometry(&self, dtype: DataType) -> Option<[i32; 4]> {
-        let columns = self.columns.checked_mul(words_per_element(dtype)?)?;
+        let columns = if cfg!(target_endian = "little") && matches!(dtype.bit_size(), 8 | 16) {
+            self.columns
+        } else {
+            self.columns.checked_mul(words_per_element(dtype)?)?
+        };
         let outer_columns = i64::from(self.outer) * i64::from(columns);
         let rows = i64::from(self.rows.max(self.indices));
         (outer_columns <= i64::from(i32::MAX - 3) / rows.max(1)).then_some([
@@ -300,9 +304,58 @@ pub(super) fn normalize_indices(input: &TensorView, bound: i32) -> Result<Vec<i3
     ))
 }
 
+fn compile_packed_copy(
+    api: &region::builder::Api,
+    [outer, rows, inner, selected]: [i32; 4],
+    bits: usize,
+) -> Result<crate::drift::HostExecutable> {
+    let per_word = 32 / bits as i32;
+    let input_words = (outer * rows * inner + per_word - 1) / per_word;
+    let elements = outer * selected * inner;
+    let output_words = (elements + per_word - 1) / per_word;
+    let mask = (1u32 << bits) - 1;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = args.output::zero_value;
+  for (int lane = 0; lane < 4; ++lane) {{
+    int word = slice * 4 + lane;
+    if (word >= {output_words}) continue;
+    uint packed = 0u;
+    for (int part = 0; part < {per_word}; ++part) {{
+      int i = word * {per_word} + part;
+      if (i >= {elements}) break;
+      int index = i / {inner} % {selected};
+      int outer = i / ({inner} * {selected});
+      int row = args.indices.Read(index, 0, 0).x;
+      int src = (outer * {rows} + row) * {inner} + i % {inner};
+      int src_word = src / {per_word};
+      uint input = ucl::Reinterpret<int, uint>(args.input.Read(0, 0, src_word / 4)[src_word % 4]);
+      uint value = (input >> (src % {per_word} * {bits})) & {mask}u;
+      packed |= value << (part * {bits});
+    }}
+    result[lane] = ucl::Reinterpret<uint, int>(packed);
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+    );
+    region::builder::word_shader(
+        api,
+        [
+            (c"input", [1, 1, 1, input_words]),
+            (c"indices", [1, 1, selected, 1]),
+        ],
+        [1, 1, 1, output_words],
+        &source,
+    )
+}
+
 pub(super) struct GatherKernel {
     pub(super) backend: Arc<Backend>,
-    pub(super) compiled: Mutex<Option<((bool, bool, i32), DeviceGraph)>>,
+    pub(super) compiled: Mutex<Option<((bool, bool, i32, usize), DeviceGraph)>>,
     pub(super) shape: GatherShape,
     pub(super) input_shapes: Vec<Vec<usize>>,
     pub(super) immutable_table: bool,
@@ -359,10 +412,15 @@ impl Kernel for GatherKernel {
         })?;
         let embedding = self.shape.embedding && table.dtype == DataType::Float32;
         let immutable = embedding && self.immutable_table;
-        let key = (embedding, immutable, geometry[2]);
-        let table = table.data_ptr::<f32>();
-        let output = output.data_ptr_mut::<f32>();
-        if table.is_null() || !table.is_aligned() || output.is_null() || !output.is_aligned() {
+        let bits = table.dtype.bit_size();
+        let packed = matches!(bits, 8 | 16);
+        let key = (embedding, immutable, geometry[2], bits);
+        let source = table.data_ptr::<u8>();
+        let dest = output.data_ptr_mut::<u8>();
+        if source.is_null()
+            || dest.is_null()
+            || (!packed && (!source.cast::<u32>().is_aligned() || !dest.cast::<u32>().is_aligned()))
+        {
             return Err(EpError::KernelFailed(
                 "ML Drift Gather table or output is null or unaligned".into(),
             ));
@@ -379,7 +437,7 @@ impl Kernel for GatherKernel {
                     let constant = if immutable {
                         let count = self.shape.rows as usize * self.shape.columns as usize;
                         // SAFETY: the validated, aligned and contiguous FP32 table covers these elements.
-                        Some(unsafe { std::slice::from_raw_parts(table, count) })
+                        Some(unsafe { std::slice::from_raw_parts(source.cast::<f32>(), count) })
                     } else {
                         None
                     };
@@ -390,6 +448,8 @@ impl Kernel for GatherKernel {
                         self.shape.indices,
                         constant,
                     )?
+                } else if packed {
+                    compile_packed_copy(&self.backend.builder_api, geometry, bits)?
                 } else {
                     compress::compile_indexed_copy(&self.backend.builder_api, geometry)?
                 };
@@ -404,21 +464,38 @@ impl Kernel for GatherKernel {
                     .1
             }
         };
-        let sources = [table.cast::<c_void>(), normalized.as_ptr().cast::<c_void>()];
-        let inputs = if immutable {
-            &sources[1..]
+        let mut execute = |src: *const u8, dst: *mut u8| {
+            let sources = [src.cast::<c_void>(), normalized.as_ptr().cast::<c_void>()];
+            let inputs = if immutable {
+                &sources[1..]
+            } else {
+                &sources[..]
+            };
+            // SAFETY: the live aligned buffers match the graph's compiled signature.
+            let status = unsafe {
+                graph
+                    .handle
+                    .run(inputs, &[dst.cast::<c_void>()], &mut error)
+            };
+            if status != 0 {
+                return Err(diagnostic("execute Gather", &error));
+            }
+            Ok(())
+        };
+        if packed {
+            let input_bytes = table.byte_size();
+            let output_bytes = output.byte_size();
+            validate_disjoint_buffers("Gather", source, input_bytes, dest, output_bytes)?;
+            // SAFETY: the logical host buffers are validated and disjoint. Word
+            // staging covers the final partial word and dispatch is synchronous.
+            unsafe {
+                let source = std::slice::from_raw_parts(source, input_bytes);
+                word_buffer::with_word_buffers(source, dest, output_bytes, |src, dst| {
+                    execute(src.cast(), dst.cast())
+                })
+            }
         } else {
-            &sources[..]
-        };
-        // SAFETY: the live inputs and output match the graph's compiled signature.
-        let status = unsafe {
-            graph
-                .handle
-                .run(&inputs, &[output.cast::<c_void>()], &mut error)
-        };
-        if status != 0 {
-            return Err(diagnostic("execute Gather", &error));
+            execute(source, dest)
         }
-        Ok(())
     }
 }

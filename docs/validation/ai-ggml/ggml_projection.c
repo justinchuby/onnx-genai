@@ -688,7 +688,10 @@ static void windows_reference(void) {
 }
 
 static void relative_position_reference(void) {
-    const float entries[] = { -0.f, INFINITY, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const uint16_t entries[] = {
+        0x8000, 0x7c00, 0x7d15, 0x0001, 0x7fff, 0xfc00, 0x3c00, 0xfe07, 0x4000,
+        0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800,
+    };
     const int rows[] = { 2, 1, 0, 3, 2, 1, 4, 3, 2 };
     const float large = 16777216.f;
     const float wx[] = { -large, 1, 2, 4, 6, 8, 10, 12 };
@@ -701,10 +704,8 @@ static void relative_position_reference(void) {
     };
     struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
     require(ctx != NULL, "cannot initialize relative-position graph");
-    struct ggml_tensor *table = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 5);
-    for (int i = 0; i < 10; ++i) {
-        ((ggml_fp16_t *) table->data)[i] = ggml_fp32_to_fp16(entries[i]);
-    }
+    struct ggml_tensor *table = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 3, 5);
+    memcpy(table->data, entries, sizeof(entries));
     struct ggml_tensor *scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 2);
     for (int i = 0; i < 16; ++i) {
         ((float *) scores->data)[i] = large;
@@ -723,12 +724,12 @@ static void relative_position_reference(void) {
     const ggml_fp16_t *data = table->data;
     const ggml_fp16_t *actual = lookup->data;
     for (int row = 0; row < 9; ++row) {
-        require(memcmp(actual + row * 2, data + rows[row] * 2, 2 * sizeof(*actual)) == 0,
+        require(memcmp(actual + row * 3, data + rows[row] * 3, 3 * sizeof(*actual)) == 0,
                 "ggml relative position indexing or values differed");
     }
     require(memcmp(biased->data, expected, sizeof(expected)) == 0,
             "ggml relative position bias or accumulation order differed");
-    puts("ggml GetRelPos and AddRelPos matched all 34 output values");
+    puts("ggml GetRelPos and AddRelPos matched all 43 output values");
     ggml_free(ctx);
 }
 
