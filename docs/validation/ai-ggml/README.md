@@ -729,3 +729,44 @@ activation path used by FLOAT and FLOAT16 weights.
 Run `"$FIXTURE/ggml_projection" --dense-mul-mat-id` for FLOAT, FLOAT16
 and BFLOAT16 expert banks with FLOAT activations. The fixture uses
 multiple activation slots, reused experts and skipped routes.
+
+## Public checkpoint comparison with llama.cpp
+
+The CPU comparison uses the [SmolLM2-135M-Instruct Q4_K_M checkpoint](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf).
+It contains Q4_K, Q5_0, Q6_K, and Q8_0 tensors. Download the pinned file
+and verify its SHA-256 before generating the reference.
+
+```sh
+MODEL="$FIXTURE/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+curl -fL 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/c6f2d396a5faa22c9722908d47e8da81a5d8cebc/SmolLM2-135M-Instruct-Q4_K_M.gguf' -o "$MODEL"
+printf '%s  %s\n' 2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d "$MODEL" | shasum -a 256 -c
+
+cmake -S "$LLAMA_SRC" -B "$FIXTURE/llama-parity-build" \
+  -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
+  -DLLAMA_BUILD_COMMON=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF
+cmake --build "$FIXTURE/llama-parity-build" --target llama
+LIB="$FIXTURE/llama-parity-build/bin"
+cc -Wno-deprecated-declarations -I "$LLAMA_SRC/include" -I "$LLAMA_SRC/ggml/include" \
+  docs/validation/ai-ggml/llama_logits.c -L "$LIB" -Wl,-rpath,"$LIB" \
+  -lllama -o "$FIXTURE/llama_logits"
+"$FIXTURE/llama_logits" --dequantize "$MODEL" "$FIXTURE/smollm2-dequantized.gguf"
+"$FIXTURE/llama_logits" "$FIXTURE/smollm2-dequantized.gguf" "$FIXTURE/smollm2-llama.f32"
+NXRT_AI_GGML_CHECKPOINT="$MODEL" NXRT_AI_GGML_LLAMA_LOGITS="$FIXTURE/smollm2-llama.f32" \
+  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  smollm2_q4_k_m_ai_ggml_logits -- --ignored --nocapture
+```
+
+The commands above assume the pinned llama.cpp checkout used by the
+operator fixtures and a little-endian host. Both engines use FLOAT KV
+and fixed token IDs. The test compares all vocabulary entries after a
+three-token prefill and each of two single-token cached decode steps.
+The Native graph binds the original checkpoint and exercises 211 packed
+`ai.ggml::MulMat` nodes with FLOAT activations. The llama.cpp reference
+decodes the same weight bytes to FLOAT before graph execution to match
+that arithmetic contract. The direct llama.cpp packed CPU path also
+quantizes activations for its dot kernels. Running that path on the
+original checkpoint gave max absolute error 1.333 and RMS error 0.498
+on the prefill row when compared with Native. With FLOAT activations
+on both sides the largest observed error across all three rows was
+0.000055, with worst-row RMS error 0.000013.
