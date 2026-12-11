@@ -8804,7 +8804,11 @@ fn check_dense_mul_mat_id(
         1.09375,
         -0.546875,
     ];
-    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+    let scale = Tensor::from_f32(&[2, 2], &[2., -3., 4., 0.5])?;
+    let cases = [false, true].into_iter().flat_map(|extended| {
+        [DataType::Float32, DataType::Float16, DataType::BFloat16].map(|dtype| (extended, dtype))
+    });
+    for (extended, dtype) in cases {
         let mut graph = Graph::new();
         graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
         let a = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
@@ -8815,10 +8819,20 @@ fn check_dense_mul_mat_id(
             graph.add_input(input);
         }
         graph.add_output(y);
+        let mut inputs = vec![Some(a), Some(w), Some(ids)];
+        if extended {
+            let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2, 2]));
+            graph.add_input(scale);
+            inputs.push(Some(scale));
+        }
         let mut node = Node::new(
             NodeId(0),
-            ai_ggml::MUL_MAT_ID,
-            vec![Some(a), Some(w), Some(ids)],
+            if extended {
+                ai_ggml::MUL_MAT_ID_EXT
+            } else {
+                ai_ggml::MUL_MAT_ID
+            },
+            inputs,
             vec![y],
         );
         node.domain = ai_ggml::DOMAIN.into();
@@ -8837,13 +8851,28 @@ fn check_dense_mul_mat_id(
             .execution_provider(provider.clone())
             .build()
             .with_context(|| format!("compile dense MulMatId {dtype:?}"))?;
+        let run_inputs = |ids| {
+            let mut inputs = vec![("x", &x), ("w", &w), ("ids", ids)];
+            if extended {
+                inputs.push(("scale", &scale));
+            }
+            inputs
+        };
         let result = session
-            .run(&[("x", &x), ("w", &w), ("ids", &routes)])
+            .run(&run_inputs(&routes))
             .with_context(|| format!("execute dense MulMatId {dtype:?}"))?;
         let expected = if dtype == DataType::BFloat16 {
             expected_bf16
         } else {
             expected_float
+        };
+        let expected = if extended {
+            let factors = [
+                4., 0.5, 2., -3., 1., 1., 4., 0.5, 2., -3., 1., 1., 4., 0.5, 2., -3.,
+            ];
+            std::array::from_fn(|i| expected[i] * factors[i])
+        } else {
+            expected
         };
         assert_eq!(result[0].shape, y_shape);
         for (actual, expected) in result[0].to_vec_f32().into_iter().zip(expected) {
@@ -8853,7 +8882,7 @@ fn check_dense_mul_mat_id(
             );
         }
         let error = session
-            .run(&[("x", &x), ("w", &w), ("ids", &invalid)])
+            .run(&run_inputs(&invalid))
             .err()
             .expect("reject a negative ID other than -1");
         assert!(error.to_string().contains("-2"), "{error}");

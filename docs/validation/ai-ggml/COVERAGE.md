@@ -19,7 +19,7 @@ not infer model support from a standalone operator fixture.
 
 | Status | Upstream entries | Mapping or remaining work |
 | --- | --- | --- |
-| Registered | `GGML_OP_MUL_MAT`, `GGML_OP_MUL_MAT_ID`, `GGML_OP_OUT_PROD` | Packed `MulMat` and `MulMatId`, and `OutProd`. Dense `MUL_MAT` has a standard ONNX candidate. The `MulMatIdExt` wire form omits activation scales. |
+| Registered | `GGML_OP_MUL_MAT`, `GGML_OP_MUL_MAT_ID`, `GGML_OP_OUT_PROD` | Packed and dense `MulMat`, `MulMatId`, and `MulMatIdExt`, plus `OutProd`. The `MulMatIdExt` wire form omits activation scales. |
 | Registered | `GGML_OP_GET_ROWS`, `GGML_OP_SET_ROWS` | Packed and dense rank-two through rank-four `GetRows`, plus functional `SetRows`. Packed batch lookup has rank-three and rank-four cases for all 28 encodings. Physical cache-write behavior remains separate. |
 | Registered | `GGML_OP_CONV_TRANSPOSE_1D`, `GGML_OP_CONV_TRANSPOSE_2D`, `GGML_OP_CONV_2D`, `GGML_OP_CONV_2D_DW` | `ConvTranspose1d`, `ConvTranspose2d`, `Conv2d`, `Conv2dDw`. See direct-convolution fixtures for covered geometries. |
 | Registered | `GGML_OP_IM2COL`, `GGML_OP_COL2IM_1D` | `Im2Col` and `Col2Im1d`. The fixtures cover static geometries. |

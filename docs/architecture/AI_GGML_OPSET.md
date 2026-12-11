@@ -65,7 +65,7 @@ Takes the three `MulMatId` operands followed by a required FLOAT weight
 scale. The scale is a scalar, `[1]`, `[E]`, or `[E,N]`. The latter two
 forms select one value or one output-channel row by expert ID for every
 route. The selected scale multiplies the completed FLOAT dot product.
-The lowering keeps the original packed projection and applies a
+The lowering supports packed and dense expert weights and applies a
 standard ONNX Gather, Unsqueeze when needed, and Mul. The scale table
 ends with a unit row reserved for ID `-1`, so skipped output stays zero
 even when a real expert has a nonfinite scale. Exporters must

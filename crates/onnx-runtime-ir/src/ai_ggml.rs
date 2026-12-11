@@ -458,15 +458,24 @@ fn routed_activation_rank(graph: &Graph, x: ValueId, ids: ValueId) -> Result<usi
 
 fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let [Some(x), Some(bank), Some(ids), Some(scale)] = node.inputs.as_slice() else {
-        return Err("provide X, packed weights, expert IDs, and weight scale; activation scaling has no ai.ggml-1 signature".into());
+        return Err("provide X, weights, expert IDs, and weight scale; activation scaling has no ai.ggml-1 signature".into());
     };
     let mut projection = node.clone();
     projection.op_type = MUL_MAT_ID.into();
     projection.inputs = vec![Some(*x), Some(*bank), Some(*ids)];
-    let mut projection = lower_projection(graph, &projection)?;
-    let metadata = Metadata::from_node(&projection)?;
-    let &[experts, channels, _] = metadata.shape() else {
-        unreachable!("validated routed projection has a rank-three bank");
+    let packed = !projection.attributes.is_empty();
+    let (projection, geometry) = if packed {
+        let projection = lower_projection(graph, &projection)?;
+        let metadata = Metadata::from_node(&projection)?;
+        (projection, metadata.shape().to_vec())
+    } else {
+        (
+            projection,
+            arithmetic::shape(graph, *bank, "MulMatIdExt W")?,
+        )
+    };
+    let [experts, channels, _] = geometry[..] else {
+        return Err("MulMatIdExt W must have shape [experts,N,K]".into());
     };
     let scale_value = graph.value(*scale);
     if scale_value.dtype != DataType::Float32 {
@@ -494,16 +503,23 @@ fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
         }
     };
 
+    let mut projection = if packed {
+        projection
+    } else {
+        dense_projection::lower_routed(graph, &projection)?
+    };
     let intermediate = graph.create_value(DataType::Float32, vec![]);
     graph.mark_value_shape_unknown(intermediate);
     projection.outputs = vec![Some(intermediate)];
-    projection
-        .attributes
-        .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
-    graph
-        .opset_imports
-        .entry(RUNTIME_DOMAIN.into())
-        .or_insert(1);
+    if packed {
+        projection
+            .attributes
+            .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
+        graph
+            .opset_imports
+            .entry(RUNTIME_DOMAIN.into())
+            .or_insert(1);
+    }
     graph.insert_node(projection);
 
     let per_expert_scale = if scale_rank == 0 {
