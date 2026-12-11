@@ -4411,3 +4411,74 @@ fn check_ggml_pool(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_layout_cpu() -> anyhow::Result<()> {
+    check_ggml_layout(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_layout_metal() -> anyhow::Result<()> {
+    check_ggml_layout(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_layout(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (op, key, attributes, invalid, output, expected) in [
+        (
+            ai_ggml::PAD_REFLECT_1D,
+            "pads",
+            [2, 1],
+            [4, 1],
+            [2, 7],
+            vec![3., 2., 1., 2., 3., 4., 3., 7., 6., 5., 6., 7., 8., 7.],
+        ),
+        (
+            ai_ggml::ROLL,
+            "shifts",
+            [-1, 1],
+            [-2, 1],
+            [2, 4],
+            vec![8., 5., 6., 7., 4., 1., 2., 3.],
+        ),
+        (
+            ai_ggml::ROLL,
+            "shifts",
+            [0, 0],
+            [0, 4],
+            [2, 4],
+            vec![1., 2., 3., 4., 5., 6., 7., 8.],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(output));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert(key.into(), Attribute::Ints(attributes.to_vec()));
+        let mut bad = node.clone();
+        bad.attributes
+            .insert(key.into(), Attribute::Ints(invalid.to_vec()));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &bad)
+                .unwrap_err()
+                .contains(key.strip_suffix('s').unwrap_or(key))
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let input = Tensor::from_f32(&[2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.])?;
+        let actual = session.run(&[("x", &input)])?;
+        assert_eq!(actual[0].shape, output);
+        assert_eq!(actual[0].to_vec_f32(), expected, "{op} {attributes:?}");
+    }
+    Ok(())
+}

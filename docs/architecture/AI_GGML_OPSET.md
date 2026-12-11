@@ -112,6 +112,19 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## PadReflect1d and Roll (version 1)
+
+Both operators accept FLOAT input with one to four positive static
+dimensions and produce FLOAT output. `PadReflect1d` reflects the last
+axis without repeating its endpoints. Its `pads=[left,right]`
+attribute requires nonnegative extents smaller than the last input
+dimension. All preceding axes are preserved.
+
+`Roll` preserves the entire shape. Its `shifts` list follows tensor axis
+order, from outermost to innermost. A positive shift moves values toward
+higher indices with wraparound. Each shift's magnitude must be smaller
+than its axis extent, as required by ggml.
+
 ## Pool1d and Pool2d (version 1)
 
 Pooling uses the final one or two axes and preserves all leading axes.

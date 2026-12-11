@@ -449,7 +449,38 @@ static void pooling_reference(void) {
     ggml_free(ctx);
 }
 
+static void layout_reference(void) {
+    const float input[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const float reflected[] = { 3, 2, 1, 2, 3, 4, 3, 7, 6, 5, 6, 7, 8, 7 };
+    const float rolled[] = { 8, 5, 6, 7, 4, 1, 2, 3 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize layout graph");
+    struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+    memcpy(x->data, input, sizeof(input));
+    struct ggml_tensor *pad = ggml_pad_reflect_1d(ctx, x, 2, 1);
+    struct ggml_tensor *roll = ggml_roll(ctx, x, 1, -1, 0, 0);
+    struct ggml_tensor *identity = ggml_roll(ctx, x, 0, 0, 0, 0);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, pad);
+    ggml_build_forward_expand(graph, roll);
+    ggml_build_forward_expand(graph, identity);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU layout graph failed");
+    require(ggml_nbytes(pad) == sizeof(reflected) && memcmp(pad->data, reflected, sizeof(reflected)) == 0,
+            "ggml PadReflect1d row order or values differed");
+    require(ggml_nbytes(roll) == sizeof(rolled) && memcmp(roll->data, rolled, sizeof(rolled)) == 0,
+            "ggml Roll axis order or values differed");
+    require(ggml_nbytes(identity) == sizeof(input) && memcmp(identity->data, input, sizeof(input)) == 0,
+            "ggml Roll with zero shifts changed input");
+    puts("ggml PadReflect1d and Roll matched all 30 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--layout") == 0) {
+        layout_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--pool") == 0) {
         pooling_reference();
         return 0;

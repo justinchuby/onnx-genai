@@ -12,6 +12,7 @@ mod delta_scan;
 mod grouped_attention;
 mod hyper_connections;
 mod im2col;
+mod layout;
 mod out_prod;
 mod pooling;
 mod quantized;
@@ -41,6 +42,8 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const PAD_REFLECT_1D: &str = "PadReflect1d";
+pub const ROLL: &str = "Roll";
 pub const POOL_1D: &str = "Pool1d";
 pub const POOL_2D: &str = "Pool2d";
 pub const COL2IM_1D: &str = "Col2Im1d";
@@ -93,6 +96,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        PAD_REFLECT_1D | ROLL => return layout::lower(graph, node),
         POOL_1D | POOL_2D => return pooling::lower(graph, node),
         COL2IM_1D => return col2im::lower(graph, node),
         CONV_TRANSPOSE_1D | CONV_TRANSPOSE_2D => return conv_transpose::lower(graph, node),

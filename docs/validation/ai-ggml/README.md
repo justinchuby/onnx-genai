@@ -409,3 +409,10 @@ with gaps, each in FLOAT, FLOAT16, and BFLOAT16.
 Run `"$FIXTURE/ggml_projection" --pool` for the pinned ggml CPU reference.
 It checks 56 outputs across the two average divisors, empty 1D windows,
 negative maximums, negative infinity, and FLOAT/FLOAT16 input.
+
+
+### Reflect padding and circular shifts
+
+Run `"$FIXTURE/ggml_projection" --layout` for the pinned ggml CPU
+reference. The fixture checks 30 outputs across asymmetric reflect
+padding, signed shifts on both axes, and an all-zero shift.
