@@ -921,7 +921,47 @@ static void biased_expert_reference(void) {
     ggml_free(ctx);
 }
 
+static void periodic_broadcast_reference(void) {
+    const float right[] = { 1, 2, 4, 8, 1, 2 };
+    const uint16_t bits[] = { 0x8000, 0x7d21, 0x0001 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize periodic broadcast graph");
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 6, 4);
+    struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 2);
+    struct ggml_tensor *half = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 3);
+    for (int i = 0; i < 24; ++i) ((float *) a->data)[i] = 8.f * (float) (i + 1);
+    memcpy(b->data, right, sizeof(right));
+    memcpy(half->data, bits, sizeof(bits));
+    struct ggml_tensor *outputs[] = { ggml_add(ctx, a, b), ggml_sub(ctx, a, b),
+                                     ggml_mul(ctx, a, b), ggml_div(ctx, a, b) };
+    struct ggml_tensor *repeated = ggml_repeat_4d(ctx, half, 3, 3, 1, 1);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int i = 0; i < 4; ++i) ggml_build_forward_expand(graph, outputs[i]);
+    ggml_build_forward_expand(graph, repeated);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU periodic broadcasting failed");
+    for (int i = 0; i < 24; ++i) {
+        const float l = ((const float *) a->data)[i];
+        const float r = right[i / 6 % 2 * 3 + i % 3];
+        const float expected[] = { l + r, l - r, l * r, l / r };
+        for (int op = 0; op < 4; ++op) {
+            require(((const float *) outputs[op]->data)[i] == expected[op],
+                    "ggml periodic arithmetic order or result differed");
+        }
+    }
+    for (int row = 0; row < 3; ++row) {
+        require(memcmp((const uint16_t *) repeated->data + row * 3, bits, sizeof(bits)) == 0,
+                "ggml half Repeat did not preserve the input bits");
+    }
+    puts("ggml periodic broadcast and Repeat matched all 105 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--periodic-broadcast") == 0) {
+        periodic_broadcast_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--biased-expert-mlp") == 0) {
         biased_expert_reference();
         return 0;

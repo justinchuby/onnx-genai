@@ -544,3 +544,12 @@ Reference SHA-256s were
 for the hidden output and
 `875a67a2103b3528298c19e5d492a94995ef0653212e032e95181c72b99e7b18`
 for the final output.
+
+
+### Periodic tensor broadcasting
+
+Run `"$FIXTURE/ggml_projection" --periodic-broadcast` for the pinned ggml
+CPU reference. It checks 105 values across FP32 Add, Sub, Mul, and Div
+with a repeated `[2,3]` operand and FP16 Repeat with a NaN payload,
+negative zero, and a subnormal. The projection fixture uses the same
+cases on Native and strict Metal.

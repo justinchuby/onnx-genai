@@ -5599,3 +5599,84 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_periodic_broadcast_cpu() -> anyhow::Result<()> {
+    check_periodic_broadcast(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_periodic_broadcast_metal() -> anyhow::Result<()> {
+    check_periodic_broadcast(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_periodic_broadcast(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([4, 6]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 3]));
+    let raw = graph.create_named_value("raw", DataType::Float16, static_shape([3]));
+    for id in [a, b, raw] {
+        graph.add_input(id);
+    }
+    for op in [ai_ggml::ADD, ai_ggml::SUB, ai_ggml::MUL, ai_ggml::DIV] {
+        let y = graph.create_named_value(op, DataType::Float32, static_shape([4, 6]));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+    }
+    let y = graph.create_named_value("repeated", DataType::Float16, static_shape([3, 3]));
+    let mut node = Node::new(NodeId(0), ai_ggml::REPEAT, vec![Some(raw)], vec![y]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![3, 3]));
+    let mut invalid = node.clone();
+    invalid
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![3, 4]));
+    assert!(
+        ai_ggml::lower(&mut graph.clone(), &invalid)
+            .unwrap_err()
+            .contains("shape")
+    );
+    graph.insert_node(node);
+    graph.add_output(y);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let left: Vec<_> = (1..=24).map(|v| 8. * v as f32).collect();
+    let right = [1., 2., 4., 8., 1., 2.];
+    let bits: Vec<_> = [0x8000u16, 0x7d21, 0x0001]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let a = Tensor::from_f32(&[4, 6], &left)?;
+    let b = Tensor::from_f32(&[2, 3], &right)?;
+    let raw = Tensor::from_raw(DataType::Float16, vec![3], &bits)?;
+    let outputs = session.run(&[("a", &a), ("b", &b), ("raw", &raw)])?;
+    for (op, output) in outputs[..4].iter().enumerate() {
+        assert_eq!(output.shape, [4, 6]);
+        let expected: Vec<_> = left
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| {
+                let b = right[(i / 6 % 2) * 3 + i % 3];
+                match op {
+                    0 => a + b,
+                    1 => a - b,
+                    2 => a * b,
+                    _ => a / b,
+                }
+            })
+            .collect();
+        assert_eq!(output.to_vec_f32(), expected);
+    }
+    assert_eq!(outputs[4].shape, [3, 3]);
+    assert_eq!(outputs[4].as_bytes(), bits.repeat(3));
+    Ok(())
+}

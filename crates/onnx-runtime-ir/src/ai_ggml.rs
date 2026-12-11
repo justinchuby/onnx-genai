@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod add_id;
+mod arithmetic;
 mod col2im;
 mod conv2d;
 mod conv_transpose;
@@ -49,6 +50,11 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const REPEAT: &str = "Repeat";
+pub const ADD: &str = "Add";
+pub const SUB: &str = "Sub";
+pub const MUL: &str = "Mul";
+pub const DIV: &str = "Div";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
 pub const SOFT_MAX: &str = "SoftMax";
@@ -117,6 +123,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        REPEAT | ADD | SUB | MUL | DIV => return arithmetic::lower(graph, node),
         ROPE | ROPE_BACK => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),

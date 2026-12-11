@@ -124,6 +124,21 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## Repeat and periodic arithmetic (version 1)
+
+`Repeat(X)` requires the target `shape` as an integer list. Source
+dimensions are right-aligned with the target, and each target extent
+must be a positive integer multiple of the source extent. Output
+indices wrap modulo the source dimension. The operator preserves FLOAT,
+FLOAT16, BFLOAT16, INT16, or INT32 element bits.
+
+`Add`, `Sub`, `Mul`, and `Div` take FLOAT A and B and return FLOAT
+with A's shape. They repeat B using the same modulo rule before
+applying the operator in A, B order. Singleton and equal axes use
+ordinary ONNX broadcasting directly. Shapes are static with one
+to four dimensions. Quantized and mixed-precision arithmetic forms
+need separate coverage.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions
