@@ -1486,13 +1486,13 @@ mod tests {
         let blocks = k / block_elems;
         let shape = [n, blocks, block_bytes];
         let vid = graph.create_value(DataType::Uint8, static_shape(shape));
-        graph.add_initializer(
+        graph.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::new(
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
                 DataType::Uint8,
                 shape.to_vec(),
                 vec![0u8; n * blocks * block_bytes],
-            )),
+            ))),
         );
         vid
     }
@@ -1503,13 +1503,13 @@ mod tests {
             DataType::Float32,
             shape.iter().copied().map(Dim::Static).collect(),
         );
-        graph.add_initializer(
+        graph.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::new(
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
                 DataType::Float32,
                 shape.to_vec(),
                 vec![0u8; elems * 4],
-            )),
+            ))),
         );
         vid
     }
@@ -1520,9 +1520,13 @@ mod tests {
         for &v in vals {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        graph.add_initializer(
+        graph.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::new(DataType::Int64, vec![vals.len()], bytes)),
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
         );
         vid
     }
@@ -2136,13 +2140,13 @@ mod tests {
             other => panic!("unsupported test float dtype {other:?}"),
         };
         let vid = graph.create_value(dtype, shape.iter().copied().map(Dim::Static).collect());
-        graph.add_initializer(
+        graph.set_initializer(
             vid,
-            WeightRef::Inline(TensorData::new(
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
                 dtype,
                 shape.to_vec(),
                 vec![0u8; elems * elem_bytes],
-            )),
+            ))),
         );
         vid
     }

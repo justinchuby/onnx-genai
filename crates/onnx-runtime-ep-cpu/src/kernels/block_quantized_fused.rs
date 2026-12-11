@@ -293,7 +293,8 @@ impl<'a> QuantizedActivations<'a> {
         k: usize,
         storage: &'a mut [u8],
     ) -> Result<Self> {
-        let mut entries = [None; MAX_DISTINCT_ARITHMETICS];
+        let mut entries: [Option<(ActivationArithmetic, usize, &'a [u8])>;
+            MAX_DISTINCT_ARITHMETICS] = [None; MAX_DISTINCT_ARITHMETICS];
         let mut rest = storage;
         for dot in dots.iter().flatten() {
             if entries
@@ -2889,7 +2890,7 @@ mod tests {
         node.name = op_type.to_string();
         node.domain = RUNTIME_DOMAIN.to_string();
         node.version = Some(1);
-        node.attributes = attrs;
+        node.attributes.extend(attrs);
         node
     }
 

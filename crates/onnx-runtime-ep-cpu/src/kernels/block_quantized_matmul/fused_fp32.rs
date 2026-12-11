@@ -231,7 +231,7 @@ where
         for tile_idx in 0..num_tiles {
             #[cfg(test)]
             if let Some(ref g) = _guard {
-                g.record_tile();
+                g.0.record_tile();
             }
             f(tile_idx);
         }
@@ -254,7 +254,7 @@ where
             }
             #[cfg(test)]
             if let Some(ref g) = _guard {
-                g.record_tile();
+                g.0.record_tile();
             }
             f(tile_idx);
         }
