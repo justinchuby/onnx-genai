@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod delta_scan;
+mod hyper_connections;
 mod quantized;
 mod recurrent;
 mod ssm_scan;
@@ -20,6 +21,10 @@ pub const GATED_DELTA_NET_REPLAY: &str = "GatedDeltaNetReplay";
 pub const RWKV_WKV6: &str = "RwkvWkv6";
 pub const RWKV_WKV7: &str = "RwkvWkv7";
 pub const GATED_LINEAR_ATTN: &str = "GatedLinearAttn";
+pub const DSV4_HC_COMB: &str = "Dsv4HcComb";
+pub const DSV4_HC_PRE: &str = "Dsv4HcPre";
+pub const DSV4_HC_PRE_GATED: &str = "Dsv4HcPreGated";
+pub const DSV4_HC_POST: &str = "Dsv4HcPost";
 pub const SSM_SCAN: &str = "SsmScan";
 pub const SSM_CONV: &str = "SsmConv";
 pub const SET_ROWS: &str = "SetRows";
@@ -55,6 +60,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
         RWKV_WKV6 | RWKV_WKV7 | GATED_LINEAR_ATTN => return recurrent::lower(graph, node),
+        DSV4_HC_COMB | DSV4_HC_PRE | DSV4_HC_PRE_GATED | DSV4_HC_POST => {
+            return hyper_connections::lower(graph, node);
+        }
         SSM_SCAN => return ssm_scan::lower(graph, node),
         SSM_CONV => return lower_ssm_conv(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),

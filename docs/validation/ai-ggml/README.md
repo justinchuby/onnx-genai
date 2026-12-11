@@ -308,3 +308,12 @@ codes, including both signed zeros, subnormals and the two NaN codes.
 A direct row decode through the pinned ggml type traits validated the
 same code points. The shared projection fixtures also exercise this
 codec in packed MulMat and routed MulMatId.
+
+### Hyper-connections
+
+The fixture exercises two and four streams, weighted and sigmoid-gated
+pre-aggregation, and post mixing with an explicit matrix or identity.
+The asymmetric four-stream case uses three normalization iterations
+and matches the pinned ggml CPU operators across all five outputs.
+A Native CPU BFLOAT16 fixture verifies the output rounding path and
+checks that mismatched stream extents produce a shape diagnostic.

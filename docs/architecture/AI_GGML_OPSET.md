@@ -79,6 +79,27 @@ nonnegative indices give the same row selection with both schemas.
 The physical destination is an executor choice. The serialized result
 does not grant permission to mutate the input buffer.
 
+## Hyper-connections (version 1)
+
+| Operator | Inputs | Output and rule |
+|---|---|---|
+| `Dsv4HcPre` | residual `[T,C,D]`, weights `[T,C]` | `[T,D]`, summing residual streams with per-stream weights |
+| `Dsv4HcPreGated` | residual and gate `[T,C,D]` | `[T,D]`, summing residual streams weighted by sigmoid of each gate element and multiplying by explicit finite FLOAT `scale` |
+| `Dsv4HcPost` | X `[T,D]`, residual `[T,C,D]`, post weights `[T,C]`, optional comb `[T,C,C]` | `[T,C,D]`, adding weighted X to the residual mixed from source to destination streams |
+| `Dsv4HcComb` | mixes `[T,C*(C+2)]`, scale vector with at least three elements, base `[C*(C+2)]` | FLOAT matrix `[T,C,C]` ordered by source then destination |
+
+Pre and post use matching FLOAT or BFLOAT16 tensors. BFLOAT16
+arithmetic is accumulated in FLOAT and narrowed at the output.
+Omitting comb selects identity residual mixing. The comb operator
+reads the final `C*C` entries of mixes and base and multiplies mixes
+by `scale[2]` before adding base. It applies softmax over destinations,
+adds the nonnegative finite FLOAT `epsilon`, then normalizes over
+source streams using the sum plus epsilon for each destination. Each remaining iteration normalizes
+destinations followed by sources with the same denominator offset.
+The positive INT32-sized `iterations` attribute sets the total number
+of source normalizations. The importer derives the stream count from
+the static mix width and lowers repeated normalization to ONNX Loop.
+
 ## RwkvWkv6, RwkvWkv7, and GatedLinearAttn (version 1)
 
 Each signature follows ggml operand order.

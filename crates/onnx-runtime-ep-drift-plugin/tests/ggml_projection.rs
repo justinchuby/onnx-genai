@@ -2961,3 +2961,223 @@ fn check_f8_e4m3_codes(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_hyper_connections_cpu() -> anyhow::Result<()> {
+    check_hyper_connections(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_hyper_connections_metal() -> anyhow::Result<()> {
+    check_hyper_connections(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_hyper_connections(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    const T: usize = 2;
+    const D: usize = 2;
+    const EPS: f32 = 0.0625;
+    for (lanes, count) in [(2, 1), (4, 3)] {
+        let packed = lanes * (lanes + 2);
+        let v: Vec<_> = (0..T * lanes * D).map(|i| i as f32 / 8. - 1.).collect();
+        let x: Vec<_> = (0..T * D).map(|i| i as f32 / 4. - 0.5).collect();
+        let mix: Vec<_> = (0..T * packed)
+            .map(|i| ((i * 3 % 13) as f32 - 6.) * 0.125)
+            .collect();
+        let base: Vec<_> = (0..packed)
+            .map(|i| ((i * 7 % 11) as f32 - 5.) * 0.0625)
+            .collect();
+        let weights: Vec<_> = (0..T * lanes).map(|i| (i + 1) as f32 / 16.).collect();
+        let gates: Vec<_> = (0..T * lanes * D)
+            .map(|i| ((i * 3 % 11) as f32 - 5.) * 0.25)
+            .collect();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut feeds = Vec::new();
+        let mut input = |name, shape: &[usize], values: &[f32]| -> anyhow::Result<ValueId> {
+            let id = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(shape.iter().copied()),
+            );
+            graph.add_input(id);
+            feeds.push((name, Tensor::from_f32(shape, values)?));
+            Ok(id)
+        };
+        let vx = input("residual", &[T, lanes, D], &v)?;
+        let xx = input("x", &[T, D], &x)?;
+        let mx = input("mix", &[T, packed], &mix)?;
+        let bx = input("base", &[packed], &base)?;
+        let sx = input("scale", &[3], &[8., 4., 0.5])?;
+        let wx = input("weights", &[T, lanes], &weights)?;
+        let gx = input("gates", &[T, lanes, D], &gates)?;
+        let mut add =
+            |op, name, inputs: &[ValueId], shape: &[usize], attrs: &[(&str, Attribute)]| {
+                let id = graph.create_named_value(
+                    name,
+                    DataType::Float32,
+                    static_shape(shape.iter().copied()),
+                );
+                let mut node = Node::new(
+                    NodeId(0),
+                    op,
+                    inputs.iter().copied().map(Some).collect(),
+                    vec![id],
+                );
+                node.domain = ai_ggml::DOMAIN.into();
+                node.attributes.extend(
+                    attrs
+                        .iter()
+                        .map(|(name, value)| ((*name).into(), value.clone())),
+                );
+                graph.insert_node(node);
+                graph.add_output(id);
+                id
+            };
+        let comb = add(
+            ai_ggml::DSV4_HC_COMB,
+            "comb",
+            &[mx, sx, bx],
+            &[T, lanes, lanes],
+            &[
+                ("epsilon", Attribute::Float(EPS)),
+                ("iterations", Attribute::Int(count)),
+            ],
+        );
+        add(ai_ggml::DSV4_HC_PRE, "pre", &[vx, wx], &[T, D], &[]);
+        add(
+            ai_ggml::DSV4_HC_PRE_GATED,
+            "gated",
+            &[vx, gx],
+            &[T, D],
+            &[("scale", Attribute::Float(0.5))],
+        );
+        add(
+            ai_ggml::DSV4_HC_POST,
+            "post",
+            &[xx, vx, wx, comb],
+            &[T, lanes, D],
+            &[],
+        );
+        add(
+            ai_ggml::DSV4_HC_POST,
+            "identity",
+            &[xx, vx, wx],
+            &[T, lanes, D],
+            &[],
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let feeds: Vec<_> = feeds.iter().map(|(name, t)| (*name, t)).collect();
+        let output = session.run(&feeds)?;
+        let mut want_comb = vec![0.; T * lanes * lanes];
+        let mut want_pre = vec![0.; T * D];
+        let mut want_gated = vec![0.; T * D];
+        let mut want_post = vec![0.; T * lanes * D];
+        let mut want_identity = vec![0.; T * lanes * D];
+        for t in 0..T {
+            let m = &mut want_comb[t * lanes * lanes..(t + 1) * lanes * lanes];
+            for (i, y) in m.iter_mut().enumerate() {
+                *y = (0.5 * mix[t * packed + 2 * lanes + i] + base[2 * lanes + i]).exp();
+            }
+            for row in m.chunks_exact_mut(lanes) {
+                let total: f32 = row.iter().sum();
+                for lane in row {
+                    *lane = *lane / total + EPS;
+                }
+            }
+            for iteration in 0..count {
+                if iteration != 0 {
+                    for row in m.chunks_exact_mut(lanes) {
+                        let total = EPS + row.iter().sum::<f32>();
+                        for lane in row {
+                            *lane /= total;
+                        }
+                    }
+                }
+                for dst in 0..lanes {
+                    let total = EPS + (0..lanes).map(|src| m[src * lanes + dst]).sum::<f32>();
+                    for src in 0..lanes {
+                        m[src * lanes + dst] /= total;
+                    }
+                }
+            }
+            for i in 0..D {
+                for dst in 0..lanes {
+                    let index = (t * lanes + dst) * D + i;
+                    let weighted = x[t * D + i] * weights[t * lanes + dst];
+                    want_pre[t * D + i] += v[index] * weights[t * lanes + dst];
+                    want_gated[t * D + i] += 0.5 * v[index] / (1. + (-gates[index]).exp());
+                    want_identity[index] = weighted + v[index];
+                    want_post[index] = weighted
+                        + (0..lanes)
+                            .map(|src| v[(t * lanes + src) * D + i] * m[src * lanes + dst])
+                            .sum::<f32>();
+                }
+            }
+        }
+        for (actual, expected) in
+            output
+                .iter()
+                .zip([want_comb, want_pre, want_gated, want_post, want_identity])
+        {
+            let actual = actual.to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.into_iter().zip(expected) {
+                assert!(
+                    (a - b).abs() < 2e-6,
+                    "got {a}, expected {b}, streams {lanes}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_hyper_connection_bfloat16_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let dtype = DataType::BFloat16;
+    let x = graph.create_named_value("x", dtype, static_shape([1, 2, 2]));
+    let w = graph.create_named_value("w", dtype, static_shape([1, 2]));
+    let y = graph.create_named_value("y", dtype, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::DSV4_HC_PRE,
+        vec![Some(x), Some(w)],
+        vec![y],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    let mut invalid = graph.clone();
+    invalid.value_mut(w).shape = static_shape([1, 3]);
+    assert!(
+        ai_ggml::lower(&mut invalid, &node)
+            .unwrap_err()
+            .contains("match X token and stream axes")
+    );
+    graph.insert_node(node);
+    let encode = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let x = Tensor::from_raw(dtype, vec![1, 2, 2], &encode(&[1., 2., 3., 4.]))?;
+    let w = Tensor::from_raw(dtype, vec![1, 2], &encode(&[0.5, 0.25]))?;
+    let got = session.run(&[("x", &x), ("w", &w)])?;
+    assert_eq!(got[0].dtype, dtype);
+    assert_eq!(got[0].as_bytes(), encode(&[1.25, 2.]));
+    Ok(())
+}
