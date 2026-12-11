@@ -75,6 +75,33 @@ nonnegative indices give the same row selection with both schemas.
 The physical destination is an executor choice. The serialized result
 does not grant permission to mutate the input buffer.
 
+## RwkvWkv6, RwkvWkv7, and GatedLinearAttn (version 1)
+
+Each signature follows ggml operand order.
+
+| Operator | Inputs |
+| --- | --- |
+| `RwkvWkv6` | K, V, R, time bonus, time decay, prior state |
+| `RwkvWkv7` | R, W, K, V, A, B, prior state |
+| `GatedLinearAttn` | K, V, Q, G, prior state |
+
+All sequence tensors and Y are FLOAT `[B,T,H,D]`. Prior and final states
+are FLOAT `[B,H,D,D]` in key-major then value-major order. Transpose
+the last two axes when importing or exporting a raw WKV7 ggml state.
+The WKV6 time bonus uses FLOAT `[H,D]` and is shared across tokens and
+sequences. Decay inputs contain factors directly. `GatedLinearAttn`
+requires an explicit finite FLOAT `scale`. The RWKV signatures take no
+attributes. Each operator returns Y followed by final state.
+
+With `kv = k * v^T`, the recurrence for WKV6 is
+`state_next = decay[:,None] * state + kv` and
+`y = r^T * (state + time_bonus[:,None] * kv)`.
+WKV7 updates with `state_next = w[:,None] * state + kv + b * (a^T * state)`
+and reads `y = r^T * state_next`. GatedLinearAttn updates with
+`state_next = g[:,None] * state + kv` and reads
+`y = scale * q^T * state_next`. The importer lowers each recurrence to
+ONNX Scan.
+
 ## SsmConv (version 1)
 
 Inputs are FLOAT history `X[B,C,L]` and weights `W[C,K]`. Output is
@@ -275,7 +302,6 @@ leaves backend fusion to the execution provider.
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales and Gated Delta Net per-channel gates, head broadcasting, and snapshot
-trajectories outside their scope. Other ggml fused families, including RWKV, have no
-dedicated v1 signature. `SetRows` preserves functional output semantics. On
+trajectories outside their scope. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.

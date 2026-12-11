@@ -255,3 +255,11 @@ and snapshots in newest-first order. It requests more snapshots than
 tokens in one case and rejects a negative state slot. A direct reference
 run through the pinned `ggml_ssm_scan` CPU operator agreed with the
 same scalar recurrence for every output and initialized snapshot.
+
+### RWKV and gated linear attention
+
+The shared fixture compares all output tokens and the final state across
+two sequences, two tokens per sequence, and two 16-wide heads. The
+pinned `ggml_rwkv_wkv6`, `ggml_rwkv_wkv7`, and `ggml_gated_linear_attn`
+CPU operators matched the scalar fixture, including the WKV7 state
+transpose and WKV6's distinct read and update paths.

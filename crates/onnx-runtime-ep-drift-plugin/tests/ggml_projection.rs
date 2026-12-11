@@ -2162,3 +2162,166 @@ fn check_ssm_scan(metal: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_rwkv_and_gated_linear_cpu() -> anyhow::Result<()> {
+    check_rwkv_and_gated_linear(false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_rwkv_and_gated_linear_metal() -> anyhow::Result<()> {
+    check_rwkv_and_gated_linear(true)
+}
+
+fn check_rwkv_and_gated_linear(metal: bool) -> anyhow::Result<()> {
+    const B: usize = 2;
+    const T: usize = 2;
+    const H: usize = 2;
+    const D: usize = 16;
+    const N: usize = B * T * H * D;
+    const S: usize = B * H * D * D;
+    let fixture = |i: usize, seed: usize| (((i * 3 + seed) % 13) as f32 - 6.) * 0.125;
+    for op in [
+        ai_ggml::RWKV_WKV6,
+        ai_ggml::RWKV_WKV7,
+        ai_ggml::GATED_LINEAR_ATTN,
+    ] {
+        let v6 = op == ai_ggml::RWKV_WKV6;
+        let v7 = op == ai_ggml::RWKV_WKV7;
+        let width = [B, T, H, D];
+        let state_shape = [B, H, D, D];
+        let seq = |seed| (0..N).map(|i| fixture(i, seed)).collect::<Vec<_>>();
+        let (k, v, q, a, b) = (seq(1), seq(2), seq(3), seq(5), seq(6));
+        let decay: Vec<_> = (0..N).map(|i| 0.75 + fixture(i, 4) * 0.25).collect();
+        let bonus: Vec<_> = (0..H * D).map(|i| fixture(i, 7)).collect();
+        let state: Vec<_> = (0..S).map(|i| fixture(i, 8)).collect();
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut tensors = Vec::new();
+        let mut ids = Vec::new();
+        let order: &[(&str, &[usize], &[f32])] = if v6 {
+            &[
+                ("k", &width, &k),
+                ("v", &width, &v),
+                ("r", &width, &q),
+                ("bonus", &[H, D], &bonus),
+                ("decay", &width, &decay),
+                ("state", &state_shape, &state),
+            ]
+        } else if v7 {
+            &[
+                ("r", &width, &q),
+                ("decay", &width, &decay),
+                ("k", &width, &k),
+                ("v", &width, &v),
+                ("a", &width, &a),
+                ("b", &width, &b),
+                ("state", &state_shape, &state),
+            ]
+        } else {
+            &[
+                ("k", &width, &k),
+                ("v", &width, &v),
+                ("q", &width, &q),
+                ("decay", &width, &decay),
+                ("state", &state_shape, &state),
+            ]
+        };
+        for &(name, shape, values) in order {
+            let id = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(shape.iter().copied()),
+            );
+            graph.add_input(id);
+            ids.push(Some(id));
+            tensors.push((name, Tensor::from_f32(shape, values)?));
+        }
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(width));
+        let present =
+            graph.create_named_value("present", DataType::Float32, static_shape(state_shape));
+        graph.add_output(y);
+        graph.add_output(present);
+        let mut node = Node::new(NodeId(0), op, ids, vec![y, present]);
+        node.domain = ai_ggml::DOMAIN.into();
+        if !v6 && !v7 {
+            node.attributes
+                .insert("scale".into(), Attribute::Float(0.5));
+        }
+        let id = graph.insert_node(node);
+        if !metal && op == ai_ggml::GATED_LINEAR_ATTN {
+            let mut invalid = graph.clone();
+            invalid.node_mut(id).attributes.remove("scale");
+            let loaded = InferenceSession::builder()
+                .model_graph(invalid, Arc::new(Default::default()))
+                .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+                .build();
+            let Err(error) = loaded else {
+                panic!("GatedLinearAttn accepted a missing scale");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("finite FLOAT GatedLinearAttn scale"),
+                "{error}"
+            );
+        }
+        let cpu = Arc::new(CpuExecutionProvider::new()?);
+        let builder = InferenceSession::builder().model_graph(graph, Arc::new(Default::default()));
+        let mut session = if metal {
+            builder.execution_provider(strict_metal(cpu)?).build()?
+        } else {
+            builder.execution_provider(cpu).build()?
+        };
+        let feeds: Vec<_> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+        let result = session.run(&feeds)?;
+        let mut want_y = [0.; N];
+        let mut want_s = state;
+        for batch in 0..B {
+            for token in 0..T {
+                for head in 0..H {
+                    let start = ((batch * T + token) * H + head) * D;
+                    let base = (batch * H + head) * D * D;
+                    for j in 0..D {
+                        let correction: f32 = if v7 {
+                            (0..D)
+                                .map(|i| want_s[base + i * D + j] * a[start + i])
+                                .sum()
+                        } else {
+                            0.
+                        };
+                        for i in 0..D {
+                            let at = base + i * D + j;
+                            let old = want_s[at];
+                            let kv = k[start + i] * v[start + j];
+                            let mut next = old * decay[start + i] + kv;
+                            let read = if v6 {
+                                old + kv * bonus[head * D + i]
+                            } else if v7 {
+                                next += correction * b[start + i];
+                                next
+                            } else {
+                                next * 0.5
+                            };
+                            want_s[at] = next;
+                            want_y[start + j] += read * q[start + i];
+                        }
+                    }
+                }
+            }
+        }
+        for (output, expected) in result.iter().zip([want_y.as_slice(), &want_s]) {
+            let values = output.to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (actual, expected) in values.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "{op}: got {actual}, expected {expected}, Metal {metal}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
