@@ -3280,6 +3280,7 @@ dependencies = [
  "onnx-runtime-memory-governor",
  "onnx-runtime-mldrift-sys",
  "onnx-runtime-optimizer",
+ "onnx-runtime-quantization",
  "onnx-runtime-session",
  "prost",
  "rustfft",

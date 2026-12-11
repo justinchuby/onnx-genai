@@ -23,6 +23,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{DataType, Node};
 use onnx_runtime_quantization::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XS_SIGNS, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
+    IQ4_NL_CODEBOOK,
 };
 use rayon::prelude::*;
 
@@ -73,11 +74,6 @@ static BLOCK_QUANTIZED_MATMUL_DENSE_F32_TEST_HITS: std::sync::atomic::AtomicUsiz
 // SIMD decoder uses doubled E2M1 integers with half the shared E8M0 scale.
 #[cfg(target_arch = "x86_64")]
 const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-
-// llama.cpp commit b15ca938, ggml-common.h::kvalues_iq4nl.
-const IQ4_NL_CODEBOOK: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
 
 // Vendored byte-for-byte from llama.cpp commit b15ca938, ggml-common.h.
 

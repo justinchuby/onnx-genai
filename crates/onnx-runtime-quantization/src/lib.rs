@@ -4,6 +4,11 @@
 #[doc(hidden)]
 pub mod dequantize_packed_conformance;
 
+// llama.cpp commit b15ca938, ggml-common.h::kvalues_iq4nl.
+pub const IQ4_NL_CODEBOOK: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 // Vendored byte-for-byte from llama.cpp commit b15ca938, ggml-common.h.
 // The upstream MIT notice is retained in ../GGML_LICENSE.
 // Keep the source order: decoders reinterpret each integer as little-endian magnitude bytes.

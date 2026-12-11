@@ -1138,6 +1138,8 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
         Format::Nvfp4,
         Format::Q1_0,
         Format::Q2_0,
+        Format::Iq4Nl,
+        Format::Iq4Xs,
     ] {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
@@ -1227,6 +1229,8 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
         Format::Nvfp4,
         Format::Q1_0,
         Format::Q2_0,
+        Format::Iq4Nl,
+        Format::Iq4Xs,
     ] {
         let (width, bytes) = format.block();
         let depth = 2 * width;
@@ -1375,6 +1379,8 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
         Format::Nvfp4,
         Format::Q1_0,
         Format::Q2_0,
+        Format::Iq4Nl,
+        Format::Iq4Xs,
     ] {
         let depth = format.block().0;
         let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;

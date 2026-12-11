@@ -32,6 +32,8 @@ pub(super) fn supports_format(format: Format) -> bool {
             | Format::Q5K
             | Format::Q6K
             | Format::Q8K
+            | Format::Iq4Nl
+            | Format::Iq4Xs
             | Format::Tq1_0
             | Format::Tq2_0
             | Format::Mxfp4
@@ -655,6 +657,43 @@ pub(super) fn decode_program(format: i32) -> String {
             code.push_str("    float delta = ucl::Reinterpret<uint, float>(d0 | (d1 << 8u) | (d2 << 16u) | (d3 << 24u));\n");
             read(&mut code, "byte", "4 + i");
             code.push_str(Q8);
+        }
+        20 | 23 => {
+            half(&mut code, "delta", 0);
+            if format == 23 {
+                read(&mut code, "scale_high", "2 + i / 128");
+                read(&mut code, "scale_low", "4 + i / 64");
+                read(&mut code, "byte", "8 + (i / 32) * 16 + i % 16");
+                code.push_str(
+                    r#"
+    uint low = (scale_low >> ucl::Convert<uint>(4 * ((i / 32) % 2))) & 15u;
+    uint high = (scale_high >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;
+    delta *= ucl::Convert<float>(ucl::Convert<int>(low | (high << 4u)) - 32);
+"#,
+                );
+            } else {
+                read(&mut code, "byte", "2 + i % 16");
+            }
+            code.push_str("    uint q = (byte >> ucl::Convert<uint>(4 * ((i / 16) % 2))) & 15u;\n");
+            for (word, digits) in onnx_runtime_quantization::IQ4_NL_CODEBOOK
+                .chunks_exact(4)
+                .enumerate()
+            {
+                let bits = u32::from_le_bytes(std::array::from_fn(|i| digits[i] as u8));
+                use std::fmt::Write;
+                if word == 0 {
+                    writeln!(code, "    uint table = {bits}u;").unwrap();
+                } else {
+                    writeln!(code, "    if (q / 4u == {word}u) table = {bits}u;").unwrap();
+                }
+            }
+            code.push_str(
+                r#"
+    uint encoded = (table >> (8u * (q % 4u))) & 255u;
+    int digit = ucl::Convert<int>(encoded ^ 128u) - 128;
+    result[lane] = delta * ucl::Convert<float>(digit);
+"#,
+            );
         }
         34 => {
             code.push_str(
