@@ -229,7 +229,7 @@ pub(crate) fn emit_graph(
             // SAFETY: half_dot reads one row and indexes only validated packed words.
             let partial = unsafe {
                 builder.shader(
-                    &half_dot(matrix.weights, columns, depth, partials, fused),
+                    &half_dot(matrix.weights, columns, depth, partials, fused, subgroup),
                     &[(c"x", &activation), (c"weights", weights)],
                     &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
                     launch,
@@ -546,7 +546,14 @@ impl Kernel for PackedMatMul {
                             words,
                             output,
                             half_partials as i32,
-                            &half_dot(self.matrix.weights, columns, k, half_partials, false),
+                            &half_dot(
+                                self.matrix.weights,
+                                columns,
+                                k,
+                                half_partials,
+                                false,
+                                false,
+                            ),
                         )?
                     } else {
                         builder::transposed_half_matrix(
@@ -1002,15 +1009,8 @@ pub(super) fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str
 }
 
 fn half_short_prefill(dtype: DataType, columns: usize, depth: usize, rows: usize) -> String {
-    let decode = [
-        ("w0", "lo & 65535u"),
-        ("w1", "lo >> 16u"),
-        ("w2", "hi & 65535u"),
-        ("w3", "hi >> 16u"),
-    ]
-    .map(|(name, bits)| widen_weight(dtype, name, bits))
-    .join("\n");
     let vectors = depth / 4;
+    let read_weight = read_half_weight_vector(dtype, &format!("column * {vectors} + k"), true);
     format!(r#"
 MAIN_FUNCTION($0) {{
   int lane = ucl::GetLocalId<0>();
@@ -1020,12 +1020,7 @@ MAIN_FUNCTION($0) {{
   for (int row = 0; row < {rows}; ++row) sums[row] = 0.0f;
   if (column < {columns}) {{
     for (int k = 0; k < {vectors}; ++k) {{
-      int word = 2 * (column * {vectors} + k);
-      int4 packed = args.weights.Read(0, 0, word / 4);
-      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
-      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
-      {decode}
-      float4 weight = ucl::Init<float4>(w0, w1, w2, w3);
+      {read_weight}
       for (int row = 0; row < {rows}; ++row) {{
         sums[row] += dot(weight, args.x.Read(row, 0, k));
       }}
@@ -1074,11 +1069,19 @@ fn widen_weight(dtype: DataType, name: &str, bits: &str) -> String {
     }
 }
 
-// Decode reuses each packed weight once. Read four consecutive FP16/BF16
-// values together and accumulate directly, avoiding a widened RHS tensor.
-fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize, fused: bool) -> String {
-    let vectors = k / 4;
-    let vectors_per_partial = vectors.div_ceil(partials);
+fn read_half_weight_vector(dtype: DataType, vector: &str, direct: bool) -> String {
+    if direct {
+        // Metal exposes the original word-aligned buffer. Packed vectors
+        // keep its alignment requirement at two bytes.
+        let weight = if dtype == DataType::BFloat16 {
+            "as_type<float4>(uint4(bits) << 16u)"
+        } else {
+            "float4(as_type<half4>(bits))"
+        };
+        return format!(
+            "ushort4 bits = ushort4(reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle())[{vector}]);\n      float4 weight = {weight};"
+        );
+    }
     let decode = [
         ("w0", "lo & 65535u"),
         ("w1", "lo >> 16u"),
@@ -1087,6 +1090,29 @@ fn half_dot(dtype: DataType, columns: usize, k: usize, partials: usize, fused: b
     ]
     .map(|(name, bits)| widen_weight(dtype, name, bits))
     .join("\n");
+    format!(r#"
+      int word = 2 * ({vector});
+      int4 packed = args.weights.Read(0, 0, word / 4);
+      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
+      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+      {decode}
+      float4 weight = ucl::Init<float4>(w0, w1, w2, w3);
+"#)
+}
+
+// Decode reuses each packed weight once. Read four consecutive FP16/BF16
+// values together and accumulate directly, avoiding a widened RHS tensor.
+fn half_dot(
+    dtype: DataType,
+    columns: usize,
+    k: usize,
+    partials: usize,
+    fused: bool,
+    direct: bool,
+) -> String {
+    let vectors = k / 4;
+    let vectors_per_partial = vectors.div_ceil(partials);
+    let read_weight = read_half_weight_vector(dtype, &format!("column * {vectors} + index"), direct);
     let (geometry, write) = if fused {
         (
             "__local float4 sums[16]; int part = ucl::GetLocalId<0>(); int slice = ucl::GetGroupId<2>();",
@@ -1119,16 +1145,7 @@ MAIN_FUNCTION($0) {{
     if (column >= {columns}) continue;
     float4 accum = ucl::Init<float4>(0.0f);
     for (int index = first; index < last; ++index) {{
-      int word = 2 * (column * {vectors} + index);
-      int4 packed = args.weights.Read(0, 0, word / 4);
-      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
-      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
-      {decode}
-      float4 weight;
-      weight.x = w0;
-      weight.y = w1;
-      weight.z = w2;
-      weight.w = w3;
+      {read_weight}
       accum += args.x.Read(0, 0, index) * weight;
     }}
     result[lane] = accum.x + accum.y + accum.z + accum.w;
