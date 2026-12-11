@@ -478,6 +478,21 @@ decode or concatenation, reuses bounded conversion tiles across grouped query
 heads, and writes newly owned present tensors in their declared storage type.
 Existing histories are not mutated.
 
+Independent query rows share a bounded set of tasks, including batch-one MQA
+where a KV-head-only partition would remain serial. Each task reuses its
+conversion tiles within the query range; capture retains the full-KV scalar
+path. Dispatch uses the active resident decode pool or the existing task
+runtime, not a second pool.
+
+The private kernel declares its checked per-task score/query/K/V workspace
+through the standard preparation hooks. The executor/provider owns and reuses
+the governed high-water allocation across calls, lending disjoint slots only
+for the synchronous invocation. Missing, short or misaligned workspace fails
+before output commit; there is no kernel-global/thread-local cache or
+whole-kernel scratch lock. Input normalization, mask/output staging and owned
+present-cache construction remain separate from this tiled workspace; this
+does not claim allocation-free execution.
+
 `ONNX_GENAI_ATTENTION_KV_COMPUTE_DTYPE` is captured when the CPU pass is created:
 `storage` (default) retains operand precision and leaves all-Float32 attention on
 its existing fast path. Explicit `float32`, `float16` or `bfloat16` selects the
