@@ -650,6 +650,10 @@ public:
     return environment_.GetInfo();
   }
 
+  bool SupportsSimdgroupMatrix() const override {
+    return [device_->device supportsFamily:MTLGPUFamilyApple7];
+  }
+
   uint32_t MaxWorkgroupBytes() const override {
     return static_cast<uint32_t>(device_->device.maxThreadgroupMemoryLength);
   }

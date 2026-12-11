@@ -20712,87 +20712,90 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             );
         }
     }
-    // Exercise the short-row packed Q8_0 projection and the adjacent
-    // column-parallel path with a tail K block and a partial output vector.
-    let mut packed = Graph::new();
-    packed.opset_imports.insert(String::new(), 29);
-    let (depth, columns) = (1056, 6);
-    let rows = packed.intern_symbol("packed_rows");
-    let x = packed.create_named_value(
-        "x",
-        DataType::Float32,
-        vec![Dim::Symbolic(rows), Dim::Static(depth)],
-    );
-    let weights = packed.create_named_value(
-        "weights",
-        DataType::Uint8,
-        static_shape([columns * depth / 32 * 34]),
-    );
-    let decoded = packed.create_value(DataType::Float32, static_shape([columns, depth]));
-    let rhs = packed.create_value(DataType::Float32, static_shape([depth, columns]));
-    let output = packed.create_named_value(
-        "y",
-        DataType::Float32,
-        vec![Dim::Symbolic(rows), Dim::Static(columns)],
-    );
-    packed.add_input(x);
-    packed.add_input(weights);
-    packed.add_output(output);
-    let mut decode = Node::new(
-        NodeId(0),
-        "DequantizePacked",
-        vec![Some(weights)],
-        vec![decoded],
-    );
-    decode
-        .attributes
-        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-    decode.attributes.insert(
-        "shape".into(),
-        Attribute::Ints(vec![columns as i64, depth as i64]),
-    );
-    packed.insert_node(decode);
-    packed.insert_node(Node::new(
-        NodeId(0),
-        "Transpose",
-        vec![Some(decoded)],
-        vec![rhs],
-    ));
-    packed.insert_node(Node::new(
-        NodeId(0),
-        "MatMul",
-        vec![Some(x), Some(rhs)],
-        vec![output],
-    ));
-    let mut packed_session = InferenceSession::builder()
-        .model_graph(packed, Arc::new(Default::default()))
-        .execution_provider(provider.clone())
-        .build()?;
-    assert_eq!(packed_session.graph().nodes.len(), 1);
-    let mut bytes = Vec::new();
-    for column in 0..columns {
-        for _ in 0..depth / 32 {
-            bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
-            bytes.extend(std::iter::repeat_n((column as i8 - 2) as u8, 32));
-        }
-    }
-    let weights = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
-    for rows in [1, 4, 8, 9, 4] {
-        let input: Vec<_> = (1..=rows)
-            .flat_map(|r| std::iter::repeat_n(r as f32, depth))
-            .collect();
-        let expected: Vec<_> = (1..=rows)
-            .flat_map(|r| (0..columns).map(move |c| (r * depth) as f32 * (c as f32 - 2.0)))
-            .collect();
-        let outputs = packed_session.run(&[
-            ("x", &Tensor::from_f32(&[rows, depth], &input)?),
-            ("weights", &weights),
-        ])?;
-        assert_eq!(
-            outputs[0].to_vec_f32(),
-            expected,
-            "packed projection with {rows} rows"
+    // Exercise packed Q8_0 across the vector and matrix row thresholds.
+    for (depth, columns) in [(1056, 6), (1088, 16)] {
+        let mut packed = Graph::new();
+        packed.opset_imports.insert(String::new(), 29);
+        let rows = packed.intern_symbol("packed_rows");
+        let x = packed.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![Dim::Symbolic(rows), Dim::Static(depth)],
         );
+        let weights = packed.create_named_value(
+            "weights",
+            DataType::Uint8,
+            static_shape([columns * depth / 32 * 34]),
+        );
+        let decoded = packed.create_value(DataType::Float32, static_shape([columns, depth]));
+        let rhs = packed.create_value(DataType::Float32, static_shape([depth, columns]));
+        let output = packed.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![Dim::Symbolic(rows), Dim::Static(columns)],
+        );
+        packed.add_input(x);
+        packed.add_input(weights);
+        packed.add_output(output);
+        let mut decode = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(weights)],
+            vec![decoded],
+        );
+        decode
+            .attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        decode.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![columns as i64, depth as i64]),
+        );
+        packed.insert_node(decode);
+        packed.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![rhs],
+        ));
+        packed.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(rhs)],
+            vec![output],
+        ));
+        let mut packed_session = InferenceSession::builder()
+            .model_graph(packed, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        assert_eq!(packed_session.graph().nodes.len(), 1);
+        let mut bytes = Vec::new();
+        for column in 0..columns {
+            for _ in 0..depth / 32 {
+                bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+                bytes.extend(std::iter::repeat_n((column as i8 - 2) as u8, 32));
+            }
+        }
+        let weights = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
+        for rows in [1, 4, 8, 9, 16, 17, 33, 4] {
+            let input: Vec<_> = (1..=rows)
+                .flat_map(|r| (0..depth).map(move |k| (r + k % 17) as f32))
+                .collect();
+            let expected: Vec<_> = (1..=rows)
+                .flat_map(|r| {
+                    let row_sum: usize = (0..depth).map(|k| r + k % 17).sum();
+                    (0..columns).map(move |c| row_sum as f32 * (c as f32 - 2.0))
+                })
+                .collect();
+            let outputs = packed_session.run(&[
+                ("x", &Tensor::from_f32(&[rows, depth], &input)?),
+                ("weights", &weights),
+            ])?;
+            assert_eq!(
+                outputs[0].to_vec_f32(),
+                expected,
+                "packed projection with {rows} rows"
+            );
+        }
     }
     let mut model = Graph::new();
     model.opset_imports.insert(String::new(), 18);

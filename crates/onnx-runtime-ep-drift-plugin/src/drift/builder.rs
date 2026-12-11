@@ -149,6 +149,10 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
+    pub(crate) fn supports_simdgroup_matrix(&self) -> Result<bool> {
+        Ok(self.device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SIMDGROUP_MATRIX) != 0)
+    }
+
     pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
         let info = self.device.info()?;
         Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])

@@ -310,6 +310,9 @@ NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
     if (gpu.IsApiMetal()) {
       out->capabilities |= NXRT_DRIFT_FFI_THREAD_TRANSFER;
       out->max_workgroup_bytes = backend.MaxWorkgroupBytes();
+      if (backend.SupportsSimdgroupMatrix()) {
+        out->capabilities |= NXRT_DRIFT_FFI_SIMDGROUP_MATRIX;
+      }
       if (gpu.IsWaveSizeEqualTo32() && gpu.metal_info.IsMslVersionEqualOrHigher(2)) {
         out->capabilities |= NXRT_DRIFT_FFI_SUBGROUP_32;
       }

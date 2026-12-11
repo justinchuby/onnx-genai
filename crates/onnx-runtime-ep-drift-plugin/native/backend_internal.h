@@ -72,6 +72,7 @@ public:
   }
   virtual const ml_drift::GpuInfo &Info() const = 0;
   virtual uint32_t MaxWorkgroupBytes() const { return 0; }
+  virtual bool SupportsSimdgroupMatrix() const { return false; }
   virtual void Compile(const ml_drift::CreateGpuModelInfo &,
                        ml_drift::GpuModel &) = 0;
   virtual void Run(const std::vector<TensorPort> &input_ports,
