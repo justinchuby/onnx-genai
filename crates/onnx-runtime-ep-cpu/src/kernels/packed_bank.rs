@@ -84,12 +84,7 @@ impl Bank<'_> {
         block: usize,
         scratch: &'scratch mut [f32; 256],
     ) -> &'scratch [f32] {
-        let blocks = self.depth / self.width;
-        let source = (row * blocks + block) * self.block_bytes;
-        (self.decode)(
-            &self.data[source..source + self.block_bytes],
-            &mut scratch[..self.width],
-        );
+        (self.decode)(self.encoded_block(row, block), &mut scratch[..self.width]);
         &scratch[..self.width]
     }
 

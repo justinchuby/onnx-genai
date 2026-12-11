@@ -1125,8 +1125,8 @@ impl BlockQuantizedMultiMatMulKernel {
                 return Err(e);
             }
         } else {
-            for b in 0..num_banks {
-                project_tile(b, 0, self.ns[b])?;
+            for (b, &n) in self.ns.iter().enumerate() {
+                project_tile(b, 0, n)?;
             }
         }
         if self.integer.iter().any(Option::is_some) {
@@ -2376,51 +2376,46 @@ impl BlockQuantizedShortConvKernel {
         let quantized_len = self.quantized_bytes(rows)?;
         let mut fb_quantized = Vec::new();
 
-        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt, quantized_storage): (
-            &mut [f32],
-            &mut [f32],
-            Option<&mut [f32]>,
-            Option<&mut [f32]>,
-            &mut [u8],
-        ) = if let Some(ws) = workspace {
-            let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
-            // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
-            let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
-            let gated = unsafe { init_workspace_f32(r_gated, gated_elems) };
-            let y_st = if direct_y {
-                None
+        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt, quantized_storage) =
+            if let Some(ws) = workspace {
+                let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
+                // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
+                let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
+                let gated = unsafe { init_workspace_f32(r_gated, gated_elems) };
+                let y_st = if direct_y {
+                    None
+                } else {
+                    Some(unsafe { init_workspace_f32(r_y, out_elems) })
+                };
+                let p_st = if want_present && !direct_present && state_elems > 0 {
+                    Some(unsafe { init_workspace_f32(r_pres, state_elems) })
+                } else {
+                    None
+                };
+                // SAFETY: `r_quant` is disjoint and holds `quantized_len` bytes.
+                let quant = unsafe { init_workspace_bytes(r_quant, quantized_len) };
+                (bcx, gated, y_st, p_st, quant)
             } else {
-                Some(unsafe { init_workspace_f32(r_y, out_elems) })
+                fb_bcx.resize(bcx_elems, 0.0);
+                if gated_elems > 0 {
+                    fb_gated.resize(gated_elems, 0.0);
+                }
+                if !direct_y {
+                    fb_y.resize(out_elems, 0.0);
+                }
+                if want_present && !direct_present && state_elems > 0 {
+                    fb_present.resize(state_elems, 0.0);
+                }
+                fb_quantized.resize(quantized_len, 0);
+                (
+                    fb_bcx.as_mut_slice(),
+                    fb_gated.as_mut_slice(),
+                    (!direct_y).then_some(fb_y.as_mut_slice()),
+                    (want_present && !direct_present && state_elems > 0)
+                        .then_some(fb_present.as_mut_slice()),
+                    fb_quantized.as_mut_slice(),
+                )
             };
-            let p_st = if want_present && !direct_present && state_elems > 0 {
-                Some(unsafe { init_workspace_f32(r_pres, state_elems) })
-            } else {
-                None
-            };
-            // SAFETY: `r_quant` is disjoint and holds `quantized_len` bytes.
-            let quant = unsafe { init_workspace_bytes(r_quant, quantized_len) };
-            (bcx, gated, y_st, p_st, quant)
-        } else {
-            fb_bcx.resize(bcx_elems, 0.0);
-            if gated_elems > 0 {
-                fb_gated.resize(gated_elems, 0.0);
-            }
-            if !direct_y {
-                fb_y.resize(out_elems, 0.0);
-            }
-            if want_present && !direct_present && state_elems > 0 {
-                fb_present.resize(state_elems, 0.0);
-            }
-            fb_quantized.resize(quantized_len, 0);
-            (
-                fb_bcx.as_mut_slice(),
-                fb_gated.as_mut_slice(),
-                (!direct_y).then_some(fb_y.as_mut_slice()),
-                (want_present && !direct_present && state_elems > 0)
-                    .then_some(fb_present.as_mut_slice()),
-                fb_quantized.as_mut_slice(),
-            )
-        };
 
         let y_ptr = if direct_y {
             primary_outs[0].data_ptr_mut::<f32>()

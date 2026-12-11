@@ -1366,22 +1366,32 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        if packed_matmul::matches(node) {
+        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let packed_node = gguf_projection.as_ref().unwrap_or(node);
+        if packed_matmul::matches(packed_node) {
             if self.backend.name != "metal" {
                 return KernelMatch::unsupported("ML Drift packed MatMul requires Metal");
             }
-            return match packed_matmul::admit(node, shapes, dtypes) {
+            return match packed_matmul::admit(packed_node, shapes, dtypes) {
                 Ok(()) => contiguous_matmul(),
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        if packed_grouped::matches(node) {
+        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let expert_node = gguf_mlp.as_ref().unwrap_or(node);
+        if gguf_mlp.is_some() && shapes.first().is_none_or(|shape| shape.len() != 2) {
+            return KernelMatch::unsupported(
+                "pkg.gguf canonical expert projection requires rank-two activation",
+            );
+        }
+        if packed_grouped::matches(expert_node) {
             if self.backend.name != "metal" {
                 return KernelMatch::unsupported(
                     "ML Drift packed grouped projections require Metal",
                 );
             }
-            return match packed_grouped::admit(node, shapes, dtypes) {
+            return match packed_grouped::admit(expert_node, shapes, dtypes) {
                 Ok(()) => KernelMatch::Supported {
                     workspace_planning: WorkspacePlanning::Metadata,
                     cost: onnx_runtime_ep_api::Cost::ZERO,
@@ -1391,13 +1401,22 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        if packed_codecs::is_dequantize_gather(node, opset) {
-            return if packed_codecs::dequantize_gather_admit(node, shapes, dtypes) {
-                contiguous_matmul()
-            } else {
-                KernelMatch::unsupported(
-                    "ML Drift DequantizePackedGather needs a supported packed row format and signed integer indices",
-                )
+        if packed_codecs::is_dequantize_gather(node, opset)
+            && packed_codecs::dequantize_gather_admit(node, shapes, dtypes)
+        {
+            return contiguous_matmul();
+        }
+        if packed_codecs::is_gather(node, opset) {
+            if !packed_codecs::gather_admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift packed row gather needs a supported rank-two GGUF bank and integer vector indices",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
             };
         }
         if packed_codecs::is_dequantize(node, opset) {
@@ -2246,14 +2265,22 @@ impl ExecutionProvider for DriftProvider {
         if packed_matmul::parallel::matches(node) {
             return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
         }
-        if packed_matmul::matches(node) {
-            return packed_matmul::prepare(node, Arc::clone(&self.backend));
+        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let packed_node = gguf_projection.as_ref().unwrap_or(node);
+        if packed_matmul::matches(packed_node) {
+            return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
-        if packed_grouped::matches(node) {
-            return packed_grouped::prepare(node, Arc::clone(&self.backend));
+        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let expert_node = gguf_mlp.as_ref().unwrap_or(node);
+        if packed_grouped::matches(expert_node) {
+            return packed_grouped::prepare(expert_node, Arc::clone(&self.backend));
         }
         if packed_codecs::is_dequantize_gather(node, opset) {
             return packed_codecs::prepare_dequantize_gather(node, Arc::clone(&self.backend));
+        }
+        if packed_codecs::is_gather(node, opset) {
+            return packed_codecs::prepare_gather(node, Arc::clone(&self.backend));
         }
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));

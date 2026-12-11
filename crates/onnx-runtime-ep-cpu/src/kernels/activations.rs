@@ -1849,7 +1849,6 @@ mod gated {
                     };
                     let eval_pair = |a_in: &[f32], b_in: &[f32], out: &mut [f32]| match kind {
                         Math::SwiGlu { alpha } => {
-                            let alpha = alpha as f32;
                             for ((o, &av), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
                                 let z = alpha * av;
                                 let e = (-z.abs()).exp();

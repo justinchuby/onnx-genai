@@ -46,7 +46,7 @@ extern "C" __global__ void dequantize_packed_gather_validate_indices(
 extern "C" __global__ void dequantize_packed_gather(
     const unsigned char* packed, const void* indices, unsigned char* output,
     unsigned long long lanes, unsigned long long row_elements,
-    long long rows, int index_is_i64, int width, int bytes, int kind, int dtype,
+    long long rows, unsigned long long selections_per_batch, int index_is_i64, int width, int bytes, int kind, int dtype,
     unsigned int* capture_error)
 {
     unsigned long long lane =
@@ -61,7 +61,7 @@ extern "C" __global__ void dequantize_packed_gather(
             continue;
         }
         const unsigned long long source_lane =
-            (unsigned long long)row * row_elements + lane % row_elements;
+            (selected / selections_per_batch * rows + (unsigned long long)row) * row_elements + lane % row_elements;
         const unsigned char* block = packed + source_lane / width * bytes;
         const float value = decode_onnx_gguf(block, kind, source_lane % width);
         switch (dtype) {
@@ -86,6 +86,7 @@ pub(super) struct Factory(pub Arc<CudaRuntime>);
 struct PackedGatherKernel {
     runtime: Arc<CudaRuntime>,
     metadata: Metadata,
+    batch_dims: usize,
     last_call_capture_safe: AtomicBool,
 }
 
@@ -104,9 +105,12 @@ fn source() -> &'static str {
 
 impl KernelFactory for Factory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let metadata = Metadata::from_node(node).map_err(invalid)?;
+        let batch_dims = dequantize_packed_gather::batch_dims(node, &metadata).map_err(invalid)?;
         Ok(Box::new(PackedGatherKernel {
             runtime: self.0.clone(),
-            metadata: Metadata::from_node(node).map_err(invalid)?,
+            metadata,
+            batch_dims,
             last_call_capture_safe: AtomicBool::new(false),
         }))
     }
@@ -195,6 +199,7 @@ impl Kernel for PackedGatherKernel {
         };
         let layout = dequantize_packed_gather::layout(
             &self.metadata,
+            self.batch_dims,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -250,6 +255,7 @@ impl Kernel for PackedGatherKernel {
         let index_is_i64 = i32::from(indices.dtype == DataType::Int64);
         let kind = decoder_kind(self.metadata.format());
         let dtype = self.metadata.dtype().to_onnx();
+        let selections_per_batch = layout.selections_per_batch as u64;
         let capture_error = if device_validation {
             self.runtime.capture_error_ptr()
         } else {
@@ -268,6 +274,7 @@ impl Kernel for PackedGatherKernel {
             .arg(&lanes)
             .arg(&row_elements)
             .arg(&rows)
+            .arg(&selections_per_batch)
             .arg(&index_is_i64)
             .arg(&width)
             .arg(&bytes)

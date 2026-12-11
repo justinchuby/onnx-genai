@@ -1052,6 +1052,16 @@ impl ExecutionProvider for CpuExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
+        if op.op_type == onnx_runtime_ir::packed_matmul::OP
+            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && let Some(shape) = shapes.first()
+            && !shape.is_empty()
+            && shape.len() != 2
+        {
+            deny!(
+                "PackedMatMul on CPU requires rank-two activation [rows, input_width]; reshape the activation before projection"
+            );
+        }
         if op.op_type == "DequantizePacked"
             && onnx_runtime_ir::is_default_domain(&op.domain)
             && let Err(reason) =

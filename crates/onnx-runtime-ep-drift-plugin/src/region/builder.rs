@@ -553,9 +553,9 @@ impl<'a> Builder<'a> {
         self.batched_matmul(left, right, output)
     }
 
-    fn subgroup_shader<const N: usize>(
+    fn subgroup_shader<'name>(
         &mut self,
-        inputs: [(&CStr, Value); N],
+        inputs: impl AsRef<[(&'name CStr, Value)]>,
         output: Shape,
         grid: [i32; 3],
         source: &str,
@@ -566,7 +566,7 @@ impl<'a> Builder<'a> {
             ));
         }
         self.single_shader(
-            &inputs,
+            inputs.as_ref(),
             output,
             ShaderStorage::Float32,
             Some(grid),
@@ -1052,11 +1052,27 @@ pub(crate) fn packed_matrix(
     partials: i32,
     shader: &str,
 ) -> Result<crate::drift::HostExecutable> {
+    codec_matrix(api, activation, weights, output, partials, shader, false)
+}
+
+pub(crate) fn codec_matrix(
+    api: &Api,
+    activation: Shape,
+    weights: Shape,
+    output: Shape,
+    partials: i32,
+    shader: &str,
+    iq_grid: bool,
+) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input without reading data.
     let activation = unsafe { builder.input(activation, None)? };
     let weights = builder.word_input(weights)?;
-    let result = append_projection(&mut builder, activation, weights, output, partials, shader)?;
+    let mut inputs = vec![(c"x", activation), (c"weights", weights)];
+    if iq_grid {
+        inputs.push((c"iq_table", crate::packed_codecs::iq::bind(&mut builder)?));
+    }
+    let result = append_projection_shader(&mut builder, &inputs, output, partials, shader)?;
     builder.finish(&[result])
 }
 
@@ -1068,22 +1084,29 @@ pub(crate) fn append_projection(
     partials: i32,
     shader: &str,
 ) -> Result<Value> {
+    append_projection_shader(
+        builder,
+        &[(c"x", activation), (c"weights", weights)],
+        output,
+        partials,
+        shader,
+    )
+}
+
+fn append_projection_shader(
+    builder: &mut Builder<'_>,
+    inputs: &[(&CStr, Value)],
+    output: Shape,
+    partials: i32,
+    shader: &str,
+) -> Result<Value> {
     if partials == 0 {
         let grid = [32, output[2], (output[3] - 1) / 4 + 1];
-        return builder.subgroup_shader(
-            [(c"x", activation), (c"weights", weights)],
-            output,
-            grid,
-            shader,
-        );
+        return builder.subgroup_shader(inputs, output, grid, shader);
     }
     let mut partial_shape = output;
     partial_shape[1] = partials;
-    let partial = builder.named_shader(
-        [(c"x", activation), (c"weights", weights)],
-        partial_shape,
-        shader,
-    )?;
+    let partial = builder.named_shader(inputs, partial_shape, shader)?;
     let result = if partials == 1 {
         partial
     } else {
@@ -1604,6 +1627,7 @@ pub(crate) fn packed_projection(
     (shader, reduce): (&str, Option<(i32, &str)>),
     down: Option<(Shape, &str)>,
     mixture: Option<Shape>,
+    iq_grids: [bool; 2],
 ) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     // SAFETY: this binds a runtime input and does not read any data.
@@ -1618,12 +1642,20 @@ pub(crate) fn packed_projection(
     if let Some((height, _)) = reduce {
         projection_shape[1] = height;
     }
-    let emit = |builder: &mut Builder<'_>, activation, shape: Shape, source| {
-        let inputs = [
+    let iq = iq_grids
+        .into_iter()
+        .any(|needed| needed)
+        .then(|| crate::packed_codecs::iq::bind(&mut builder))
+        .transpose()?;
+    let emit = |builder: &mut Builder<'_>, activation, shape: Shape, source, iq_grid| {
+        let mut inputs = vec![
             (c"x", activation),
             (c"routes", indices),
             (c"weights", weights),
         ];
+        if iq_grid {
+            inputs.extend(iq.map(|value| (c"iq_table", value)));
+        }
         if subgroup {
             builder.subgroup_shader(
                 inputs,
@@ -1635,14 +1667,20 @@ pub(crate) fn packed_projection(
             builder.named_shader(inputs, shape, source)
         }
     };
-    let result = emit(&mut builder, activation, projection_shape, shader)?;
+    let result = emit(
+        &mut builder,
+        activation,
+        projection_shape,
+        shader,
+        iq_grids[0],
+    )?;
     let result = if let Some((_, source)) = reduce {
         builder.named_shader([(c"partial", result)], output, source)?
     } else {
         result
     };
     let output = if let Some((shape, source)) = down {
-        emit(&mut builder, result, shape, source)?
+        emit(&mut builder, result, shape, source, iq_grids[1])?
     } else {
         result
     };

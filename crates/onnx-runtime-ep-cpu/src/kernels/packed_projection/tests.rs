@@ -60,7 +60,9 @@ fn reference(
                 let q = if maximum == 0. {
                     0.
                 } else {
-                    (x[row * k + index] / step).round().clamp(-127., 127.)
+                    (x[row * k + index] * step.recip())
+                        .round()
+                        .clamp(-127., 127.)
                 };
                 let activation = half::f16::from_f32(step).to_f64() * f64::from(q);
                 let weight = f64::from(scale(feature, block))
@@ -476,4 +478,21 @@ fn q8_0_row_tiles_preserve_block_order_and_extreme_scales() {
             }
         }
     }
+}
+
+#[test]
+fn q8_activation_uses_the_ggml_reference_reciprocal_and_halfway_rule() {
+    let mut input = [0.; 2 * QK];
+    // quantize_row_q8_0_ref maps this value to 4. Direct division
+    // gives exactly 4.5, which would incorrectly round to 5.
+    let boundary = f32::from_bits(0x3d11_2244);
+    input[..3].copy_from_slice(&[1., boundary, -boundary]);
+    input[QK..QK + 3].copy_from_slice(&[127., 4.5, -4.5]);
+    let mut scratch = [0; 2 * ACTIVATION_BYTES];
+    let blocks = prepare_activations(&input, 2, QK, &mut scratch).unwrap();
+    assert_eq!(&blocks[2..5], &[127, 4, (-4i8) as u8]);
+    assert_eq!(
+        &blocks[ACTIVATION_BYTES + 2..ACTIVATION_BYTES + 5],
+        &[127, 5, (-5i8) as u8]
+    );
 }

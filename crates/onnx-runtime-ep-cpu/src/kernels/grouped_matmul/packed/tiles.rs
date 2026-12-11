@@ -60,7 +60,7 @@ mod tests {
             transposed: true,
             bias: false,
         };
-        let minimum = Packed::plan(layout, layout.k)
+        let minimum = Packed::plan(layout, layout.k, false)
             .unwrap()
             .requirement()
             .capacity
@@ -96,7 +96,7 @@ mod tests {
             transposed: true,
             bias: false,
         };
-        let minimum = Packed::plan(layout, layout.k)
+        let minimum = Packed::plan(layout, layout.k, false)
             .unwrap()
             .requirement()
             .capacity

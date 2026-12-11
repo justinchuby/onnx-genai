@@ -1,6 +1,6 @@
 use super::*;
 use crate::kernels::testutil::{Owned, PreparedTestKernel, Repacked};
-use onnx_runtime_ep_api::{DevicePtrMut, WorkspaceRequirement};
+use onnx_runtime_ep_api::{DevicePtrMut, WorkspaceRequirement, packed_routed::packed_group_layout};
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, dequantize_packed::Format};
 fn kernel(format: Format, shape: [usize; 3]) -> Packed {
     let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
@@ -11,6 +11,7 @@ fn kernel(format: Format, shape: [usize; 3]) -> Packed {
         Attribute::Ints(shape.map(|d| d as i64).to_vec()),
     );
     Packed {
+        skip_minus_one: false,
         metadata: Metadata::from_node(&node).unwrap(),
         integer: None,
     }
@@ -1096,6 +1097,74 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
                             )
                             .unwrap(),
                     );
+                }
+
+                #[test]
+                fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations() {
+                    for (format, arithmetic, version) in [
+                        (Format::Q8_0, "q8_0", 2),
+                        (Format::Q4_0, "q8_0", 2),
+                        (Format::Q4K, "q8_k", 3),
+                        (Format::Q6K, "q8_k", 3),
+                    ] {
+                        let depth = 2 * format.block().0;
+                        let mut kernel =
+                            integer_kernel(format, [3, 2, depth], arithmetic, version).unwrap();
+                        kernel.skip_minus_one = true;
+                        let integer = kernel.integer.unwrap();
+                        let fixture = fixture(format);
+                        let mut activation: Vec<_> = (0..4 * depth)
+                            .map(|i| (i as f32 % 19. - 9.) * 0.125)
+                            .collect();
+                        activation[depth..2 * depth].fill(f32::NAN);
+                        let x = Owned::f32(&[2, 2, depth], &activation);
+                        let routes = [2, -1, 0, -1, 1, 2, 0, 1];
+                        let indices = Owned::i64(&[2, 4], &routes);
+                        let packed = crate::dtype::to_dense::<u8>(&fixture[1].view()).unwrap();
+                        let row_bytes = 2 * format.block().1;
+                        let mut expected = Vec::new();
+                        for (route, &expert) in routes.iter().enumerate() {
+                            if expert == -1 {
+                                expected.extend([0., 0.]);
+                                continue;
+                            }
+                            let row = (route / 4) * 2 + route % 2;
+                            let mut quantized = vec![0; integer.activation_bytes(depth).unwrap()];
+                            integer
+                                .quantize(
+                                    row,
+                                    &activation[row * depth..(row + 1) * depth],
+                                    &mut quantized,
+                                )
+                                .unwrap();
+                            for column in 0..2 {
+                                let feature = expert as usize * 2 + column;
+                                expected.push(
+                                    integer
+                                        .dot(
+                                            feature,
+                                            &packed[feature * row_bytes..(feature + 1) * row_bytes],
+                                            &quantized,
+                                        )
+                                        .unwrap(),
+                                );
+                            }
+                        }
+                        for mode in [0, 2, 4] {
+                            let x = Repacked::new(&x, mode);
+                            let indices = Repacked::new(&indices, mode);
+                            let inputs = [x.view(), fixture[1].view(), indices.view()];
+                            let mut output = Owned::f32(&[2, 4, 2], &[123.; 16]);
+                            kernel
+                                .execute_prepared(&inputs, &mut [output.view_mut()])
+                                .unwrap();
+                            assert_eq!(
+                                bits(output.to_f32()),
+                                bits(expected.clone()),
+                                "{format:?}, mode={mode}"
+                            );
+                        }
+                    }
                 }
             }
         }

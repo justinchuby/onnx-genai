@@ -100,6 +100,9 @@ impl<'view, 'storage> RouteSource<'view, 'storage> {
         Ok(Self { op, view, count })
     }
     fn copy_into(&self, groups: usize, out: &mut [usize]) -> Result<()> {
+        self.copy_with_skip(groups, out, false)
+    }
+    fn copy_with_skip(&self, groups: usize, out: &mut [usize], skip: bool) -> Result<()> {
         let op = self.op;
         if out.len() != self.count {
             return Err(fail(
@@ -112,13 +115,24 @@ impl<'view, 'storage> RouteSource<'view, 'storage> {
             ));
         }
         let mut convert = |i, value| {
+            if skip && value == -1 {
+                out[i] = usize::MAX;
+                return Ok(());
+            }
             out[i] = usize::try_from(value)
                 .ok()
                 .filter(|&g| g < groups)
                 .ok_or_else(|| {
                     fail(
                         op,
-                        format!("group_indices[{i}] is {value}; select a group in [0, {groups})"),
+                        format!(
+                            "group_indices[{i}] is {value}; select a group in [0, {groups}){}",
+                            if skip {
+                                " or use -1 to skip this route"
+                            } else {
+                                ""
+                            }
+                        ),
                     )
                 })?;
             Ok(())
@@ -186,6 +200,16 @@ impl KernelFactory for AffineFactory {
 pub(super) struct PackedFactory;
 
 impl KernelFactory for PackedFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _: u64,
+        _: &[onnx_runtime_ir::Shape],
+        _: &[DataType],
+    ) -> Option<String> {
+        Packed::from_node(node).err().map(|error| error.to_string())
+    }
+
     fn expert_program(
         &self,
         graph: &onnx_runtime_ir::Graph,
@@ -195,16 +219,19 @@ impl KernelFactory for PackedFactory {
             .map_err(|detail| EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}")))?;
         // There is no executable expert projection for an empty bank/axis.
         // The original kernel preserves its read-free result or zero-K route validation.
-        if metadata.shape().contains(&0) {
-            return Ok(None);
-        }
-        // Expert programs project with float32 decoded rows. Explicit integer
-        // activation arithmetic executes only in the packed kernel, so an
-        // invalid or unsupported selection fails at creation, not here.
-        if !matches!(
-            onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node),
-            Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
-        ) {
+        // This expert program snapshots one activation per token.
+        let per_route = node
+            .inputs
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|id| graph.value(id).tensor_shape())
+            .is_some_and(|shape| shape.len() == 3);
+        if Packed::from_node(node)?.integer.is_some()
+            || metadata.shape().contains(&0)
+            || per_route
+            || onnx_runtime_ir::quantized_grouped::skips_negative_one(node)
+        {
             return Ok(None);
         }
         dispatch::builder(graph, node).map(Some)
@@ -242,6 +269,7 @@ mod packed_host_tests {
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![1, 1, 32]));
         Packed {
+            skip_minus_one: false,
             metadata: Metadata::from_node(&node).unwrap(),
             integer: None,
         }

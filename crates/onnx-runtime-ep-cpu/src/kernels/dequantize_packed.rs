@@ -249,6 +249,7 @@ pub(super) fn decoder(format: Format) -> fn(&[u8], &mut [f32]) {
     match format {
         Format::Q1_0 => decode_lanes::<41>,
         Format::Q2_0 => decode_lanes::<42>,
+        Format::F8E4M3 => decode_lanes::<43>,
         Format::Q4_0 => decode_lanes::<2>,
         Format::Q4_1 => decode_lanes::<3>,
         Format::Q5_0 => decode_lanes::<6>,
@@ -334,6 +335,7 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
                 if plane(&b[2..], j, 1, 1) == 1 { d } else { -d }
             }
             42 => fp16(b, 0) * (plane(&b[2..], j, 2, 1) - 1) as f32,
+            43 => super::block_dequant::decode_e4m3fn(b[j]),
             _ => unreachable!("checked packed format"),
         };
     }

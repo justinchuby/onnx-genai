@@ -298,10 +298,10 @@ impl ParsedFp32Bqmm {
         {
             return None;
         }
-        if let Some(b) = bias {
-            if !is_valid_const_bias(graph, b, x_dtype, n) {
-                return None;
-            }
+        if let Some(b) = bias
+            && !is_valid_const_bias(graph, b, x_dtype, n)
+        {
+            return None;
         }
         let stream_decoded_rows = node
             .attr(STREAM_DECODED_ROWS_ATTR)

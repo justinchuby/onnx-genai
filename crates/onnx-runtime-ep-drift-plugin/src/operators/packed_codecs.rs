@@ -1,10 +1,13 @@
+#[path = "packed_codecs/iq.rs"]
+pub(crate) mod iq;
+
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
-    DataType, Node, Shape,
+    DataType, Node, RUNTIME_DOMAIN, Shape,
     dequantize_packed::{self, Format, Metadata},
-    dequantize_packed_gather as packed_gather,
+    dequantize_packed_gather, dequantize_packed_gather as packed_gather,
 };
 
 use super::{
@@ -17,22 +20,36 @@ pub(super) fn is_dequantize(node: &Node, opset: u64) -> bool {
     node.is_default_domain() && opset >= 29 && node.op_type == "DequantizePacked"
 }
 
+pub(super) fn supports_format(format: Format) -> bool {
+    iq::needs_grid(format)
+        || matches!(
+            format,
+            Format::Q4_0
+                | Format::Q4_1
+                | Format::Q5_0
+                | Format::Q5_1
+                | Format::Q8_0
+                | Format::Q8_1
+                | Format::Q2K
+                | Format::Q3K
+                | Format::Q4K
+                | Format::Q5K
+                | Format::Q6K
+                | Format::Q8K
+                | Format::Iq4Nl
+                | Format::Iq4Xs
+                | Format::Tq1_0
+                | Format::Tq2_0
+                | Format::Mxfp4
+                | Format::Nvfp4
+                | Format::Q1_0
+                | Format::Q2_0
+                | Format::F8E4M3
+        )
+}
+
 fn dequantize_geometry(metadata: &Metadata, elements: usize) -> Option<[i32; 5]> {
-    if !matches!(
-        metadata.format(),
-        Format::Q4_0
-            | Format::Q4_1
-            | Format::Q5_0
-            | Format::Q5_1
-            | Format::Q8_0
-            | Format::Q8_1
-            | Format::Q2K
-            | Format::Q3K
-            | Format::Q4K
-            | Format::Q5K
-            | Format::Q6K
-            | Format::Iq4Nl
-    ) {
+    if !supports_format(metadata.format()) {
         return None;
     }
     let output = match metadata.dtype() {
@@ -136,8 +153,15 @@ fn run_decode(
         let source = flat_program(grid, &[DECODE_START, &decode_program(format), DECODE_END])
             .replace("args.block", &block.to_string())
             .replace("args.bytes", &bytes.to_string());
-        let result =
-            builder.named_shader_grid([(c"src", input)], [1, 1, 1, count], Some(grid), &source)?;
+        let mut inputs = vec![(c"src", input)];
+        if Format::ALL
+            .iter()
+            .copied()
+            .any(|codec| codec as i32 == format && iq::needs_grid(codec))
+        {
+            inputs.push((c"iq_table", iq::bind(&mut builder)?));
+        }
+        let result = builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
         let packed = match storage {
             1 => Some(WordFormat::Float16),
             2 => Some(WordFormat::BFloat16),
@@ -181,6 +205,12 @@ fn run_decode(
 pub(super) fn is_dequantize_gather(node: &Node, opset: u64) -> bool {
     node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && node.op_type == packed_gather::OP
+        && node
+            .attr("batch_dims")
+            .and_then(onnx_runtime_ir::Attribute::as_int)
+            .unwrap_or(0)
+            == 0
+        && Metadata::from_node(node).is_ok_and(|metadata| !iq::needs_grid(metadata.format()))
         && opset == 1
         && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
         && matches!(node.outputs.as_slice(), [Some(_)])
@@ -250,6 +280,7 @@ pub(crate) fn emit_graph_gather(
     let [bank, routes] = facts;
     let layout = packed_gather::layout(
         &metadata,
+        0,
         bank.dtype,
         bank.shape,
         routes.dtype,
@@ -429,6 +460,7 @@ impl Kernel for DequantizeGather {
         output.validate()?;
         let layout = packed_gather::layout(
             &self.metadata,
+            0,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -482,6 +514,175 @@ impl Kernel for DequantizeGather {
         run_decode(&self.backend, &self.graph, geometry, &staged, output)
     }
 }
+
+pub(super) fn is_gather(node: &Node, opset: u64) -> bool {
+    node.domain == RUNTIME_DOMAIN && node.op_type == dequantize_packed_gather::OP && opset == 1
+}
+
+pub(super) fn gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    let Ok(metadata) = Metadata::from_node(node) else {
+        return false;
+    };
+    let Ok(batch_dims) = dequantize_packed_gather::batch_dims(node, &metadata) else {
+        return false;
+    };
+    matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(dtypes, [DataType::Uint8, DataType::Int32 | DataType::Int64])
+        && matches!(shapes, [packed, indices] if packed.len() == 1 && indices.len() == batch_dims + 1
+            && packed[0].as_static().is_none_or(|bytes| bytes == metadata.packed_bytes())
+            && indices[..batch_dims].iter().zip(metadata.shape()).all(|(dim, &n)| dim.as_static().is_none_or(|v| v == n)))
+        && metadata.shape().len() == batch_dims + 2
+        && dequantize_packed_gather::geometry(&metadata, batch_dims).is_ok()
+        && dequantize_geometry(&metadata, metadata.elements()).is_some()
+}
+
+pub(super) fn prepare_gather(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+    let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
+    let geometry = dequantize_geometry(&metadata, metadata.elements()).ok_or_else(|| {
+        EpError::KernelFailed("ML Drift packed row gather requires a supported GGUF codec".into())
+    })?;
+    let batch_dims =
+        dequantize_packed_gather::batch_dims(node, &metadata).map_err(EpError::KernelFailed)?;
+    Ok(Box::new(PackedGather {
+        metadata,
+        batch_dims,
+        geometry,
+        backend,
+        graph: Mutex::new(None),
+    }))
+}
+
+struct PackedGather {
+    metadata: Metadata,
+    batch_dims: usize,
+    geometry: [i32; 5],
+    backend: Arc<Backend>,
+    graph: Mutex<Option<(usize, DeviceGraph)>>,
+}
+
+impl Kernel for PackedGather {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let invalid =
+            |detail: &str| EpError::KernelFailed(format!("ML Drift packed row gather: {detail}"));
+        let ([packed, indices], [output]) = (inputs, outputs) else {
+            return Err(invalid("bind packed weights, indices, and one output"));
+        };
+        let layout = dequantize_packed_gather::layout(
+            &self.metadata,
+            self.batch_dims,
+            packed.dtype,
+            packed.shape,
+            indices.dtype,
+            indices.shape,
+            output.dtype,
+            output.shape,
+        )
+        .map_err(|detail| invalid(&detail))?;
+        packed.validate()?;
+        indices.validate()?;
+        output.validate()?;
+        if !packed.device.is_host_accessible()
+            || !indices.device.is_host_accessible()
+            || !output.device.is_host_accessible()
+            || !packed.is_contiguous()
+            || !indices.is_contiguous()
+            || !output.is_contiguous()
+        {
+            return Err(invalid("bind contiguous host tensors"));
+        }
+        let rows = i32::try_from(layout.rows).map_err(|_| invalid("use fewer than 2^31 rows"))?;
+        let mut selected = super::gather::normalize_indices(indices, rows)?;
+        if layout.lanes == 0 {
+            return Ok(());
+        }
+        for (index, row) in selected.iter_mut().enumerate() {
+            let batch = index / layout.selections_per_batch;
+            *row += batch as i32 * rows;
+        }
+        checked_dims(&[layout.lanes]).ok_or_else(|| invalid("reduce the output element count"))?;
+        let mut cache = self
+            .graph
+            .lock()
+            .map_err(|_| invalid("graph cache lock failed"))?;
+        if cache
+            .as_ref()
+            .is_none_or(|(count, _)| *count != layout.lanes)
+        {
+            let [elements, format, block, bytes, storage] = self.geometry;
+            let count = layout.lanes as i32;
+            let mut builder = Builder::new(&self.backend.builder_api)?;
+            let bank = builder.word_input([1, 1, 1, (elements / block * bytes + 3) / 4])?;
+            let indices = builder.word_input([1, 1, 1, layout.indices as i32])?;
+            let grid = word_grid(layout.lanes);
+            let source = flat_program(
+                grid,
+                &[GATHER_DECODE_START, &decode_program(format), DECODE_END],
+            )
+            .replace("args.width", &layout.row_elements.to_string())
+            .replace("args.block", &block.to_string())
+            .replace("args.bytes", &bytes.to_string());
+            let mut inputs = vec![(c"src", bank), (c"indices", indices)];
+            if iq::needs_grid(self.metadata.format()) {
+                inputs.push((c"iq_table", iq::bind(&mut builder)?));
+            }
+            let result =
+                builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)?;
+            let packed = match storage {
+                1 => Some(WordFormat::Float16),
+                2 => Some(WordFormat::BFloat16),
+                _ => None,
+            };
+            let handle = builder.finish_flat_float(result, count, packed)?;
+            *cache = Some((
+                layout.lanes,
+                DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                },
+            ));
+        }
+        let (_, graph) = cache
+            .as_ref()
+            .expect("gather graph cached before execution");
+        // Validated contiguous host bindings span the complete payload and output.
+        // Both input buffers remain live through the synchronous graph call.
+        let bank = WordInput::new(unsafe {
+            std::slice::from_raw_parts(packed.data_ptr::<u8>(), packed.byte_size())
+        });
+        let mut error = [0; 1024];
+        unsafe {
+            with_word_output(
+                output.data_ptr_mut::<u8>(),
+                output.byte_size(),
+                |destination| {
+                    let status = graph.handle.run(
+                        &[bank.as_ptr().cast(), selected.as_ptr().cast()],
+                        &[destination.cast()],
+                        &mut error,
+                    );
+                    if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(diagnostic("execute packed row gather", &error))
+                    }
+                },
+            )
+        }
+    }
+}
+
+const GATHER_DECODE_START: &str = r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {
+    int index = slice * 4 + lane;
+    if (index >= args.output.Channels()) continue;
+    int request = index / args.width;
+    int row = args.indices.Read(0, 0, request / 4)[request % 4];
+    int element = row * args.width + index % args.width;
+    int i = element % args.block;
+    int base = (element / args.block) * args.bytes;
+"#;
 
 use onnx_runtime_ir::packed_routed::{Op, Packing};
 
@@ -717,7 +918,7 @@ fn half(code: &mut String, name: &str, offset: i32) {
     );
 }
 
-fn decode_program(format: i32) -> String {
+pub(super) fn decode_program(format: i32) -> String {
     use std::fmt::Write;
     let mut code = String::new();
     match format {
@@ -801,17 +1002,138 @@ fn decode_program(format: i32) -> String {
             half(&mut code, "delta", 208);
             code.push_str(Q6K);
         }
-        20 => {
+        15 => {
+            for byte in 0..4 {
+                read(&mut code, &format!("d{byte}"), &byte.to_string());
+            }
+            code.push_str("    float delta = ucl::Reinterpret<uint, float>(d0 | (d1 << 8u) | (d2 << 16u) | (d3 << 24u));\n");
+            read(&mut code, "byte", "4 + i");
+            code.push_str(Q8);
+        }
+        16..=19 | 21 | 22 | 29 => iq::decode(&mut code, format),
+        20 | 23 => {
             half(&mut code, "delta", 0);
-            read(&mut code, "code_byte", "2 + i % 16");
+            if format == 23 {
+                read(&mut code, "scale_high", "2 + i / 128");
+                read(&mut code, "scale_low", "4 + i / 64");
+                read(&mut code, "byte", "8 + (i / 32) * 16 + i % 16");
+                code.push_str(
+                    r#"
+    uint low = (scale_low >> ucl::Convert<uint>(4 * ((i / 32) % 2))) & 15u;
+    uint high = (scale_high >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u;
+    delta *= ucl::Convert<float>(ucl::Convert<int>(low | (high << 4u)) - 32);
+"#,
+                );
+            } else {
+                read(&mut code, "byte", "2 + i % 16");
+            }
+            code.push_str("    uint q = (byte >> ucl::Convert<uint>(4 * ((i / 16) % 2))) & 15u;\n");
+            for (word, digits) in onnx_runtime_quantization::IQ4_NL_CODEBOOK
+                .chunks_exact(4)
+                .enumerate()
+            {
+                let bits = u32::from_le_bytes(std::array::from_fn(|i| digits[i] as u8));
+                use std::fmt::Write;
+                if word == 0 {
+                    writeln!(code, "    uint table = {bits}u;").unwrap();
+                } else {
+                    writeln!(code, "    if (q / 4u == {word}u) table = {bits}u;").unwrap();
+                }
+            }
             code.push_str(
                 r#"
-    uint q = (code_byte >> ucl::Convert<uint>(4 * (i / 16))) & 15u;
-    // Each word packs four signed IQ4_NL levels with a bias of 128.
-    uint packed = q < 8u ? (q < 4u ? 0x3f2d1801u : 0x766a5d4fu)
-                         : (q < 12u ? 0xa6998d81u : 0xf1d9c5b5u);
-    int level = ucl::Convert<int>((packed >> (8u * (q % 4u))) & 255u) - 128;
-    result[lane] = delta * ucl::Convert<float>(level);
+    uint encoded = (table >> (8u * (q % 4u))) & 255u;
+    int digit = ucl::Convert<int>(encoded ^ 128u) - 128;
+    result[lane] = delta * ucl::Convert<float>(digit);
+"#,
+            );
+        }
+        34 => {
+            code.push_str(
+                r#"
+    int position = i % 32;
+    int digit = i / 32;
+    if (i >= 160 && i < 240) {
+      position = 32 + (i - 160) % 16;
+      digit = (i - 160) / 16;
+    }
+    if (i >= 240) {
+      position = 48 + (i - 240) % 4;
+      digit = (i - 240) / 4;
+    }
+    uint factor = 1u;
+    for (int t = 0; t < digit; ++t) factor *= 3u;
+"#,
+            );
+            read(&mut code, "byte", "position");
+            half(&mut code, "delta", 52);
+            code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((((byte * factor) & 255u) * 3u) >> 8u) - 1);\n");
+        }
+        35 => {
+            read(&mut code, "byte", "(i / 128) * 32 + i % 32");
+            half(&mut code, "delta", 64);
+            code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((byte >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u) - 1);\n");
+        }
+        39 | 40 => {
+            if format == 39 {
+                read(&mut code, "e", "0");
+                read(&mut code, "byte", "1 + i % 16");
+                code.push_str(
+                    r#"
+    uint bits = e < 2u ? (2097152u << e) : ((e - 1u) << 23u);
+    float scale = ucl::Reinterpret<uint, float>(bits);
+    uint q = (byte >> ucl::Convert<uint>(4 * (i / 16))) & 15u;
+"#,
+                );
+            } else {
+                read(&mut code, "e", "i / 16");
+                read(&mut code, "byte", "4 + (i / 16) * 8 + i % 8");
+                code.push_str(
+                    r#"
+    uint exponent = (e >> 3u) & 15u;
+    uint mantissa = e & 7u;
+    float scale = 0.0f;
+    if (e != 0u && e != 127u) {
+      scale = exponent == 0u
+        ? ucl::Convert<float>(mantissa) * 0.0009765625f
+        : ucl::Reinterpret<uint, float>(((exponent + 119u) << 23u) | (mantissa << 20u));
+    }
+    uint q = (byte >> ucl::Convert<uint>(4 * ((i / 8) % 2))) & 15u;
+"#,
+                );
+            }
+            code.push_str(r#"
+    uint magnitude = q & 7u;
+    uint digit = magnitude < 4u ? magnitude : (magnitude < 6u ? 2u * magnitude - 4u : 4u * (magnitude - 4u));
+    int signed_digit = q < 8u ? ucl::Convert<int>(digit) : -ucl::Convert<int>(digit);
+    result[lane] = scale * ucl::Convert<float>(signed_digit);
+"#);
+        }
+        41 | 42 => {
+            half(&mut code, "delta", 0);
+            if format == 41 {
+                read(&mut code, "byte", "2 + i / 8");
+                code.push_str("    result[lane] = ((byte >> ucl::Convert<uint>(i % 8)) & 1u) == 0u ? -delta : delta;\n");
+            } else {
+                read(&mut code, "byte", "2 + i / 4");
+                code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((byte >> ucl::Convert<uint>(2 * (i % 4))) & 3u) - 1);\n");
+            }
+        }
+        43 => {
+            read(&mut code, "byte", "i");
+            code.push_str(
+                r#"
+    uint magnitude = byte & 127u;
+    uint exponent = magnitude >> 3u;
+    uint mantissa = magnitude & 7u;
+    uint bits = ((exponent + 120u) << 23u) | (mantissa << 20u);
+    float value = exponent == 0u
+      ? ucl::Convert<float>(mantissa) * 0.001953125f
+      : ucl::Reinterpret<uint, float>(bits);
+    uint sign = (byte & 128u) << 24u;
+    result[lane] = magnitude == 127u
+      ? ucl::Reinterpret<uint, float>(0x7fc00000u)
+      : ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(value) | sign);
 "#,
             );
         }

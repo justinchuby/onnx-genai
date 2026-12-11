@@ -70,6 +70,101 @@ pub fn register_all(registry: &mut InferenceRegistry) {
     movement::register(registry);
     data_ops::register(registry);
     registry.register("", "DequantizePacked", 29, dequantize_packed::infer);
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::PACKED_ADD,
+        1,
+        dequantize_packed::infer_packed_output,
+    );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::GET_ROWS_BACK,
+        1,
+        infer_ggml_get_rows_back,
+    );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::REPEAT_BACK,
+        1,
+        infer_ggml_repeat_back,
+    );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::IM2COL_BACK,
+        1,
+        |ctx| {
+            let spec = onnx_runtime_ir::ai_ggml::im2col::Backward::from_node(ctx.node).map_err(
+                |detail| crate::error::ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail,
+                },
+            )?;
+            ctx.set_output(
+                0,
+                onnx_runtime_ir::DataType::Float32,
+                spec.output
+                    .into_iter()
+                    .map(|dim| crate::dim_expr::DimExpr::constant(dim as i64))
+                    .collect(),
+            );
+            Ok(())
+        },
+    );
+    for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
+        registry.register(
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            op.name(),
+            1,
+            infer_ggml_reduction,
+        );
+    }
+    for op in [
+        onnx_runtime_ir::ai_ggml::selection::TOP_K,
+        onnx_runtime_ir::ai_ggml::selection::ARG_SORT,
+    ] {
+        registry.register(onnx_runtime_ir::RUNTIME_DOMAIN, op, 1, infer_ggml_selection);
+    }
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::geometry::UPSCALE,
+        1,
+        infer_ggml_upscale,
+    );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::POOL_2D_BACK,
+        1,
+        |ctx| {
+            if let Some(shape) = ctx.input_shape(1) {
+                ctx.set_output(0, onnx_runtime_ir::DataType::Float32, shape.to_vec());
+            }
+            Ok(())
+        },
+    );
+    for kind in onnx_runtime_ir::ai_ggml::normalization::Kind::ALL {
+        registry.register(
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            kind.name(),
+            1,
+            infer_ggml_same_shape,
+        );
+    }
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::movement::PACKED_CPY,
+        1,
+        dequantize_packed::infer_packed_output,
+    );
+    for &kind in onnx_runtime_ir::ai_ggml::unary::Kind::ALL {
+        if !kind.direct() {
+            registry.register(
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                kind.name(),
+                1,
+                infer_ggml_same_shape,
+            );
+        }
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -89,4 +184,155 @@ pub fn register_all(registry: &mut InferenceRegistry) {
 
 pub(crate) fn register_native_einsum(registry: &mut InferenceRegistry) {
     einsum::register_native(registry);
+}
+
+fn infer_ggml_get_rows_back(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let concrete = |index| {
+        ctx.input_shape(index)?
+            .iter()
+            .map(|d| usize::try_from(d.as_const()?).ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(updates), Some(ids)) = (concrete(0), concrete(1)) else {
+        return Ok(());
+    };
+    let output = onnx_runtime_ir::ai_ggml::reduction::get_rows_back_shape(ctx.node, &updates, &ids)
+        .map_err(|detail| crate::error::ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        })?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Float32,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_repeat_back(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    let Some(source) = shape
+        .iter()
+        .map(|d| usize::try_from(d.as_const()?).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let target = onnx_runtime_ir::ai_ggml::reduction::repeat_back_shape(ctx.node, dtype, &source)
+        .map_err(|detail| crate::error::ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    })?;
+    ctx.set_output(
+        0,
+        dtype,
+        target
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_reduction(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use onnx_runtime_ir::ai_ggml::reduction::Reduction;
+    let invalid = |detail| crate::error::ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let op = Reduction::parse(&ctx.node.op_type)
+        .ok_or_else(|| invalid("use a registered ggml reduction".into()))?;
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    let Some(dims) = shape
+        .iter()
+        .map(|d| usize::try_from(d.as_const()?).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let (dtype, output) = op.signature(dtype, &dims).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        dtype,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_selection(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use onnx_runtime_ir::{DataType, ai_ggml::selection::Selection};
+    let invalid = |detail| crate::error::ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let spec = Selection::from_node(ctx.node).map_err(&invalid)?;
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    let Some(dims) = shape
+        .iter()
+        .map(|d| usize::try_from(d.as_const()?).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let output = spec.output_shape(dtype, &dims).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        DataType::Int32,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_upscale(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let spec =
+        onnx_runtime_ir::ai_ggml::geometry::Upscale::from_node(ctx.node).map_err(|detail| {
+            crate::error::ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail,
+            }
+        })?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Float32,
+        spec.dims
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_same_shape(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    ctx.set_output(0, dtype, shape.to_vec());
+    Ok(())
 }

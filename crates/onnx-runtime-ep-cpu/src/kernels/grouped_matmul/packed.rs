@@ -11,7 +11,7 @@ use crate::{
 use onnx_runtime_ep_api::{
     DevicePtr, EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
     WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
-    packed_routed::{GroupLayout, packed_group_layout, packed_group_metadata_layout},
+    packed_routed::{GroupLayout, packed_group_slot_layout, packed_group_slot_metadata_layout},
 };
 use onnx_runtime_ir::{
     dequantize_packed::Metadata, packed_arithmetic::ActivationArithmetic, packed_routed::Op,
@@ -20,6 +20,7 @@ use onnx_runtime_ir::{
 mod tiles;
 
 pub(super) struct Packed {
+    pub(super) skip_minus_one: bool,
     pub(super) metadata: Metadata,
     /// Explicit integer activation arithmetic for selected-bank rows; `None`
     /// is the canonical float32 decode-and-dot path.
@@ -37,14 +38,19 @@ impl Packed {
         let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
         let integer = IntegerRowDot::new(arithmetic, BlockFormat::Onnx(metadata.format()))
             .map_err(|e| error(e.to_string()))?;
-        Ok(Self { metadata, integer })
+        Ok(Self {
+            metadata,
+            integer,
+            skip_minus_one: onnx_runtime_ir::quantized_grouped::skips_negative_one(node),
+        })
     }
     /// Quantize each token once before dispatching all selected banks together.
-    fn integer_words(&self, l: GroupLayout) -> Result<usize> {
+    fn integer_words(&self, l: GroupLayout, slots: usize) -> Result<usize> {
         self.integer.map_or(Ok(0), |integer| {
             integer
                 .activation_bytes(l.k)
                 .and_then(|bytes| bytes.checked_mul(l.routes / l.selections))
+                .and_then(|bytes| bytes.checked_mul(slots))
                 .map(|bytes| bytes.div_ceil(4))
                 .ok_or_else(|| {
                     error(format!(
@@ -54,15 +60,19 @@ impl Packed {
                 })
         })
     }
-    fn row_elements(&self, snapshot: usize, l: GroupLayout) -> Result<usize> {
+    fn row_elements(&self, snapshot: usize, l: GroupLayout, slots: usize) -> Result<usize> {
         snapshot
-            .checked_add(self.integer_words(l)?)
+            .checked_add(self.integer_words(l, slots)?)
             .ok_or_else(|| error("activation workspace overflows; reduce the token count or K"))
     }
-    fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
+    fn plan(
+        l: GroupLayout,
+        row_elements: usize,
+        per_route: bool,
+    ) -> Result<ValueIndexWorkspace<f32, 2>> {
         // The snapshot minimum uses scalar traversal, so only borrowable rows
         // need an unconditional permutation. Optional tiles extend this layout.
-        let indices = if l.k != 0 && l.routes > 1 && row_elements == 0 {
+        let indices = if !per_route && l.k != 0 && l.routes > 1 && row_elements == 0 {
             l.routes.checked_mul(2).ok_or_else(|| {
                 error("routing order workspace length overflows; reduce group_indices dimensions")
             })?
@@ -81,7 +91,7 @@ impl Packed {
         y: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        let l = packed_group_layout(&self.metadata, x, y)?;
+        let l = packed_group_slot_layout(&self.metadata, x, y)?;
         // Preserve Packed's read-free early return, including invalid route
         // values and device pointers that will never be accessed.
         if l.lanes == 0 {
@@ -112,16 +122,18 @@ impl Packed {
             Some(Rows::new(PACKED_OP, "X", &x[0])?)
         };
         let row_elements = rows.as_ref().map_or(0, Rows::scratch_len);
+        let slots = match x[0].shape {
+            [_, slots, _] => Some(*slots),
+            _ => None,
+        };
         let snapshot_elements = row_elements;
         let row_elements = if rows.is_some() {
-            self.row_elements(row_elements, l)?
+            self.row_elements(row_elements, l, slots.unwrap_or(1))?
         } else {
             row_elements
         };
-        let baseline = Self::plan(l, row_elements)?;
-        // Integer arithmetic quantizes each token once and has no decoded
-        // block reuse across occurrences, so snapshot tiles do not apply.
-        let tiled = if self.integer.is_some() {
+        let baseline = Self::plan(l, row_elements, slots.is_some())?;
+        let tiled = if slots.is_some() || self.integer.is_some() {
             None
         } else {
             tiles::Plan::fit(
@@ -138,7 +150,7 @@ impl Packed {
             plan.with_buffers(workspace, |[output, row_scratch], indices| {
                 let (routes, order) = indices.split_at_mut(l.routes);
                 route_source
-                    .copy_into(l.groups, routes)
+                    .copy_with_skip(l.groups, routes, self.skip_minus_one)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let (Some(rows), Some(integer)) = (rows.as_ref(), self.integer) {
                     let bank = bank.read();
@@ -151,12 +163,42 @@ impl Packed {
                         std::mem::size_of_val(words),
                     );
                     Self::compute_integer(
-                        l, integer, &bank, rows, snapshot, quantized, routes, output,
+                        l,
+                        integer,
+                        &bank,
+                        rows,
+                        snapshot,
+                        quantized,
+                        routes,
+                        slots.unwrap_or(1),
+                        output,
                     )?;
                 } else if let Some(rows) = rows {
                     let bank = bank.read();
                     let mut values = [0f32; 256];
-                    if let Some(tile) = &tiled {
+                    if self.skip_minus_one && routes.contains(&usize::MAX) {
+                        let slots = slots.unwrap_or(1);
+                        for (route, (&expert, out)) in
+                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        {
+                            if expert == usize::MAX {
+                                continue;
+                            }
+                            let token = route / l.selections;
+                            let slot = (route % l.selections) % slots;
+                            let activation = rows.get(token * slots + slot, row_scratch)?;
+                            bank.project(expert * l.n, activation, out);
+                        }
+                    } else if let Some(slots) = slots {
+                        for (route, (&expert, out)) in
+                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        {
+                            let token = route / l.selections;
+                            let slot = (route % l.selections) % slots;
+                            let activation = rows.get(token * slots + slot, row_scratch)?;
+                            bank.project(expert * l.n, activation, out);
+                        }
+                    } else if let Some(tile) = &tiled {
                         for start in (0..l.routes / l.selections).step_by(tile.rows) {
                             let count = tile.rows.min(l.routes / l.selections - start);
                             let snapshots = &mut row_scratch[..count * l.k];
@@ -227,6 +269,7 @@ impl Packed {
         snapshot: &mut [f32],
         quantized: &mut [u8],
         routes: &[usize],
+        slots: usize,
         output: &mut [f32],
     ) -> Result<()> {
         use rayon::prelude::*;
@@ -234,9 +277,22 @@ impl Packed {
         let stride = integer
             .activation_bytes(l.k)
             .expect("workspace sizing validated the quantized rows");
-        for (token, target) in quantized.chunks_exact_mut(stride).take(tokens).enumerate() {
-            let activation = rows.get(token, &mut *snapshot)?;
-            integer.quantize(token, activation, target)?;
+        for (row, target) in quantized
+            .chunks_exact_mut(stride)
+            .take(tokens * slots)
+            .enumerate()
+        {
+            let token = row / slots;
+            let slot = row % slots;
+            if !routes[token * l.selections..(token + 1) * l.selections]
+                .iter()
+                .enumerate()
+                .any(|(selection, &expert)| selection % slots == slot && expert != usize::MAX)
+            {
+                continue;
+            }
+            let activation = rows.get(row, &mut *snapshot)?;
+            integer.quantize(row, activation, target)?;
         }
         let quantized = &*quantized;
         let compute = |start: usize, values: &mut [f32]| -> Result<()> {
@@ -246,8 +302,13 @@ impl Packed {
                 let slot = position / l.n;
                 let column = position % l.n;
                 let count = (l.n - column).min(values.len() - offset);
+                if routes[slot] == usize::MAX {
+                    offset += count;
+                    continue;
+                }
                 let token = slot / l.selections;
-                let activation = &quantized[token * stride..(token + 1) * stride];
+                let row = token * slots + (slot % l.selections) % slots;
+                let activation = &quantized[row * stride..(row + 1) * stride];
                 let first = routes[slot] * l.n + column;
                 for (column, value) in values[offset..offset + count].iter_mut().enumerate() {
                     let feature = first + column;
@@ -442,14 +503,25 @@ impl Kernel for Packed {
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        let l = packed_group_metadata_layout(&self.metadata, inputs, outputs)?;
+        let l = packed_group_slot_metadata_layout(&self.metadata, inputs, outputs)?;
         if l.lanes == 0 {
             Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE))
         } else if l.k == 0 {
-            Ok(WorkspacePreparation::Ready(Self::plan(l, 0)?.requirement()))
+            Ok(WorkspacePreparation::Ready(
+                Self::plan(l, 0, inputs[0].shape.len() == 3)?.requirement(),
+            ))
         } else {
             // Shape/dtype cannot prove final-origin alignment or row strides.
-            Self::plan(l, self.row_elements(l.k, l)?)?;
+            let slots = if inputs[0].shape.len() == 3 {
+                inputs[0].shape[1]
+            } else {
+                1
+            };
+            Self::plan(
+                l,
+                self.row_elements(l.k, l, slots)?,
+                inputs[0].shape.len() == 3,
+            )?;
             Ok(WorkspacePreparation::Deferred)
         }
     }
@@ -461,7 +533,7 @@ impl Kernel for Packed {
         facts: &[OutputMetadata<'_>],
         _: Option<WorkspacePreparation>,
     ) -> Result<WorkspaceExecutionPreparation> {
-        let l = packed_group_metadata_layout(&self.metadata, metadata, facts)?;
+        let l = packed_group_slot_metadata_layout(&self.metadata, metadata, facts)?;
         if inputs.len() != metadata.len()
             || inputs.iter().zip(metadata).any(|(view, meta)| {
                 view.dtype != meta.dtype
@@ -474,7 +546,7 @@ impl Kernel for Packed {
             ));
         }
         if !outputs.is_empty() {
-            packed_group_layout(&self.metadata, inputs, outputs)?;
+            packed_group_slot_layout(&self.metadata, inputs, outputs)?;
         }
         if l.lanes == 0 {
             return Ok(WorkspaceExecutionPreparation::Ready(
@@ -486,18 +558,24 @@ impl Kernel for Packed {
             0
         } else {
             let snapshot = Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len();
-            self.row_elements(snapshot, l)?
+            let slots = if inputs[0].shape.len() == 3 {
+                inputs[0].shape[1]
+            } else {
+                1
+            };
+            self.row_elements(snapshot, l, slots)?
         };
-        let mut requirement = Self::plan(l, row_elements)?.requirement();
-        if self.integer.is_some() {
-            return Ok(WorkspaceExecutionPreparation::Ready(requirement));
-        }
-        if let Some(tile) = tiles::Plan::fit(
-            l,
-            row_elements,
-            requirement.capacity.minimum() as usize,
-            usize::MAX,
-        )? {
+        let per_route = inputs[0].shape.len() == 3;
+        let mut requirement = Self::plan(l, row_elements, per_route)?.requirement();
+        if !per_route
+            && self.integer.is_none()
+            && let Some(tile) = tiles::Plan::fit(
+                l,
+                row_elements,
+                requirement.capacity.minimum() as usize,
+                usize::MAX,
+            )?
+        {
             requirement.capacity = onnx_runtime_ep_api::CapacityRange::new(
                 requirement.capacity.minimum(),
                 tile.workspace.requirement().capacity.minimum(),

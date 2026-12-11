@@ -62,6 +62,15 @@ pub fn run(
     chunks: &[usize],
     tokens: &[i64],
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
+    run_with_graph(path, chunks, tokens, |_| {})
+}
+
+pub fn run_with_graph(
+    path: &std::path::Path,
+    chunks: &[usize],
+    tokens: &[i64],
+    rewrite: impl FnOnce(&mut onnx_runtime_ir::Graph),
+) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
     let source = admitted_source::open(path);
     let bytes = source.bytes();
     let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
@@ -72,7 +81,7 @@ pub fn run(
     )
     .unwrap();
     let index = &admitted_group.index().index;
-    let built = gguf::build(&admitted_group, options()).unwrap();
+    let mut built = gguf::build(&admitted_group, options()).unwrap();
     let hidden_width = built.input_embedding.logical_shape[1];
     let output_vocab = built.output_vocab;
     assert!(hidden_width > 0 && output_vocab > 0);
@@ -179,6 +188,7 @@ pub fn run(
         output_names.iter().cloned().collect::<BTreeSet<_>>(),
         expected_names
     );
+    rewrite(&mut built.graph);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.graph,
