@@ -186,7 +186,7 @@ fn parse_and_require_fp32_arithmetics(
                 "bank {idx} specifies integer activation arithmetic '{}' (node activation_arithmetic='{}'), \
                  which is not supported by the FP32 executor arm; wire the matching integer executor arm or emit float32 arithmetic",
                 mode.as_str(),
-                base.as_str()
+                base.name()
             ),
         ));
     }

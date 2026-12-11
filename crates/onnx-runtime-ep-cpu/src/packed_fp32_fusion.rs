@@ -31,8 +31,7 @@ use onnx_runtime_ir::graph_rewrite::{
     OptimizationPass, OptimizerError, PassContext, Result as OptimizerResult,
 };
 use onnx_runtime_ir::packed_arithmetic::{
-    ACTIVATION_ARITHMETIC_ATTR, ActivationArithmetic, BLOCK_LAYOUT_VERSION,
-    BLOCK_LAYOUT_VERSION_ATTR,
+    ATTRIBUTE as ACTIVATION_ARITHMETIC_ATTR, ActivationArithmetic,
 };
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, ModelFunctionKey, Node, NodeId, RUNTIME_DOMAIN, ValueId,
@@ -44,6 +43,8 @@ use crate::kernels::block_quantized_fused::{
 use crate::kernels::block_quantized_matmul::BlockFormat;
 
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
+const BLOCK_LAYOUT_VERSION_ATTR: &str = "block_layout_version";
+const BLOCK_LAYOUT_VERSION: i64 = 1;
 const STREAM_DECODED_ROWS_ATTR: &str = "_nxrt_stream_decoded_rows";
 const LEGACY_ARITHMETIC_DECL_ATTR: &str = "_nxrt_activation_arithmetic";
 
@@ -134,7 +135,7 @@ fn positive_usize_attr(node: &Node, name: &str) -> Option<usize> {
 fn stamp_canonical_fp32_attrs(attrs: &mut HashMap<String, Attribute>, stream_decoded_rows: bool) {
     attrs.insert(
         ACTIVATION_ARITHMETIC_ATTR.to_string(),
-        Attribute::String(ActivationArithmetic::Float32.as_str().as_bytes().to_vec()),
+        Attribute::String(ActivationArithmetic::Float32.name().as_bytes().to_vec()),
     );
     attrs.insert(
         BLOCK_LAYOUT_VERSION_ATTR.to_string(),
