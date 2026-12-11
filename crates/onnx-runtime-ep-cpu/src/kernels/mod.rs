@@ -310,6 +310,9 @@ pub fn input_dtype_constraints_for_op(
     match (op_type, domain) {
         ("ReverseSequence", "") => onnx_runtime_ep_api::reverse_sequence::INPUT_DTYPES,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::INPUT_DTYPES,
+        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            packed_matmul::INPUT_DTYPES
+        }
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
         ("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
@@ -360,6 +363,9 @@ pub fn output_dtype_constraints_for_op(
     match (op_type, domain) {
         ("DFT", "") => DFT_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
+        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            packed_matmul::OUTPUT_DTYPES
+        }
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_OUTPUTS,
         (
             onnx_runtime_ir::routed_moe::OP | onnx_runtime_ir::routed_moe::softmax_first::OP,
@@ -558,6 +564,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         // Quantization: specific types but advertise broad.
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::DTYPES,
+        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            &[DataType::Float32, DataType::Uint8]
+        }
         ("DequantizeLinear", "") => &[
             DataType::Float32,
             DataType::Float16,
@@ -715,6 +724,13 @@ pub(crate) mod routed_moe;
 mod dequantize_packed;
 mod dequantize_packed_gather;
 mod expert_shapes;
+mod ggml_im2col_back;
+mod ggml_normalization;
+mod ggml_packed_add;
+mod ggml_reduction;
+mod ggml_selection;
+mod ggml_unary;
+mod ggml_upscale;
 pub mod governed_weight_cache;
 mod grouped_matmul;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -741,6 +757,7 @@ pub mod msft_attention;
 pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
 pub mod onehot;
+mod packed_matmul;
 pub mod packed_multi_head_attention;
 pub mod packed_varlen_attention;
 pub mod pad;
@@ -1252,6 +1269,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::AffineFactory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::packed_matmul::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(packed_matmul::Factory),
     );
     rec.register(
         OpKey::new(
@@ -1921,6 +1947,102 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(dequantize_packed_gather::Factory),
     );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::PACKED_ADD,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_packed_add::Factory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::movement::PACKED_CPY,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_packed_add::CopyFactory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::GET_ROWS_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_reduction::GetRowsBackFactory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::REPEAT_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_reduction::RepeatBackFactory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::IM2COL_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_im2col_back::Factory),
+    );
+    for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
+        rec.register(
+            OpKey::new(op.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(ggml_reduction::Factory),
+        );
+    }
+    for op in [
+        onnx_runtime_ir::ai_ggml::selection::TOP_K,
+        onnx_runtime_ir::ai_ggml::selection::ARG_SORT,
+    ] {
+        rec.register(
+            OpKey::new(op, onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(ggml_selection::Factory),
+        );
+    }
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::geometry::UPSCALE,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_upscale::Factory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::POOL_2D_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(pooling::Pool2dBackFactory),
+    );
+    for kind in onnx_runtime_ir::ai_ggml::normalization::Kind::ALL {
+        rec.register(
+            OpKey::new(kind.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(ggml_normalization::Factory),
+        );
+    }
+    for &kind in onnx_runtime_ir::ai_ggml::unary::Kind::ALL {
+        if !kind.direct() {
+            rec.register(
+                OpKey::new(kind.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+                onnx_runtime_ep_api::WorkspacePlanning::None,
+                Box::new(ggml_unary::Factory),
+            );
+        }
+    }
     rec.register(
         OpKey::new("DynamicQuantizeLinear", "", 11),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -4021,6 +4143,7 @@ mod tests {
         // Contrib CDist and Inverse each add one registration.
         // The typed softmax-first routed-MoE fusion adds one runtime-domain
         // registration beyond the previously counted private routed-MoE entry.
+        // PackedMatMul adds a private packed dense projection.
         assert_eq!(
             reg.keys()
                 .filter(|key| {
@@ -4034,7 +4157,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 153
+                + 154
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()

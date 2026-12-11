@@ -1,0 +1,11 @@
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1913 +1913,2 @@
+-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
++    ggml_tensor * dot_weight = ggml_is_quantized(w->type) ? ggml_cast(ctx0, w, GGML_TYPE_F32) : w;
++    ggml_tensor * res = ggml_mul_mat_ext(ctx0, dot_weight, cur_mm, get_weight_scale(w), get_input_scale(w));
+@@ -1989,0 +1991 @@
++    ggml_tensor * dot_weight = ggml_is_quantized(w->type) ? ggml_cast(ctx0, w, GGML_TYPE_F32) : w;
+@@ -1991 +1993 @@
+-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
++        ggml_mul_mat_id_ext(ctx0, dot_weight, cur_mm, ids, w_s, x_s) :

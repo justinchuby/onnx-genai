@@ -9,7 +9,8 @@ pub const ATTRIBUTE: &str = "activation_arithmetic";
 pub enum ActivationArithmetic {
     #[default]
     Float32,
-    /// Per-32 activation amax/127, nearest integer (ties away from zero),
+    /// Per-32 activation amax/127, reciprocal multiplication and nearest integer
+    /// (ties away from zero),
     /// f16 stored scale, and scaled i32 block dots. This can change outputs.
     Q8_0,
 }

@@ -167,9 +167,12 @@ impl Kernel for ReduceKernel {
             return self.execute_integer(inputs, &mut outputs[0]);
         }
         if inputs[0].dtype == DataType::Float64
-            && matches!(self.op, ReduceOp::LogSum | ReduceOp::LogSumExp)
+            && matches!(
+                self.op,
+                ReduceOp::Sum | ReduceOp::LogSum | ReduceOp::LogSumExp
+            )
         {
-            return self.execute_f64_logarithmic(inputs, &mut outputs[0]);
+            return self.execute_f64(inputs, &mut outputs[0]);
         }
         let x = to_dense_f32_widen(self.op.name(), &inputs[0])?;
         let in_shape = inputs[0].shape;
@@ -251,7 +254,7 @@ impl Kernel for ReduceKernel {
 }
 
 impl ReduceKernel {
-    fn execute_f64_logarithmic(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
+    fn execute_f64(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
         let x = to_dense::<f64>(&inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
@@ -306,17 +309,18 @@ impl ReduceKernel {
             }
         }
 
-        let values = if matches!(self.op, ReduceOp::LogSumExp) {
-            acc.iter()
+        let values = match self.op {
+            ReduceOp::LogSumExp => acc
+                .iter()
                 .zip(&logsumexp_max)
                 .take(kept_count)
                 .map(|(&sum, &max)| max + sum.ln())
-                .collect::<Vec<_>>()
-        } else {
-            acc.iter()
-                .take(kept_count)
-                .map(|&sum| sum.ln())
-                .collect::<Vec<_>>()
+                .collect(),
+            ReduceOp::LogSum => acc.iter().take(kept_count).map(|&sum| sum.ln()).collect(),
+            _ => {
+                acc.truncate(kept_count);
+                acc
+            }
         };
         let _ = self.keepdims;
         write_dense::<f64>(output, &values)

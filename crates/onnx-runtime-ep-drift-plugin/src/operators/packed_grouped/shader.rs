@@ -52,6 +52,7 @@ pub(super) fn projection(
     down_offset: Option<usize>,
     route_row: RouteRow,
     subgroup: bool,
+    skip_minus_one: bool,
 ) -> String {
     let segments = up.map_or(1, |(_, segments)| segments);
     let up = up.map(|(format, _)| format);
@@ -85,6 +86,7 @@ pub(super) fn projection(
         k,
         route_row,
         subgroup,
+        skip_minus_one,
     )
 }
 
@@ -115,7 +117,7 @@ pub(super) fn separate_swiglu(
             .replace("args.weights.", "args.up_weights.");
         format!("{gate}\n{up}")
     };
-    projection_source(&projections, true, 1, n, k, route_row, subgroup)
+    projection_source(&projections, true, 1, n, k, route_row, subgroup, false)
 }
 
 pub(super) fn split_swiglu(
@@ -269,6 +271,7 @@ fn projection_source(
     k: usize,
     route_row: RouteRow,
     subgroup: bool,
+    skip_minus_one: bool,
 ) -> String {
     let combine = if segments > 1 {
         "result[lane] = gate; up_result[lane] = up;"
@@ -327,6 +330,13 @@ fn projection_source(
             ),
         )
     };
+    let skip = if !skip_minus_one {
+        String::new()
+    } else if subgroup {
+        format!("if (expert < 0) {{ if (ucl::GetGlobalId<0>() == 0) {{ {write} }} return; }}")
+    } else {
+        format!("if (expert < 0) {{ {write} return; }}")
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -334,14 +344,15 @@ MAIN_FUNCTION($0) {{
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
   {segment}
-  int first_block = part * ({k} / 256) / {segments};
-  int end_block = (part + 1) * ({k} / 256) / {segments};
+  int first_block = part * (({k} + 255) / 256) / {segments};
+  int end_block = (part + 1) * (({k} + 255) / 256) / {segments};
   int4 route = args.routes.Read(0, 0, row / 2);
   int slot = 2 * (row % 2);
   int expert = route[slot];
   int token = {token};
   float4 result = ucl::Init<float4>(0.0f);
   {second}
+  {skip}
   {columns}
 }}
 "#
@@ -360,6 +371,18 @@ fn dot(
     subgroup: bool,
     separate: bool,
 ) -> String {
+    if !matches!(format, Format::Q2K | Format::Q4K) {
+        return codec_dot(
+            format,
+            k,
+            expert_bytes,
+            bank_offset,
+            bank_stride,
+            results,
+            subgroup,
+            separate,
+        );
+    }
     let read_word = |word: &str| {
         let from = |port| format!("args.{port}.Read(0, 0, ({word}) / 4)[({word}) % 4]");
         if separate {
@@ -567,4 +590,59 @@ fn dot(
     }}
 "#
     )
+}
+
+fn codec_dot(
+    format: Format,
+    k: usize,
+    expert_bytes: usize,
+    bank_offset: usize,
+    bank_stride: usize,
+    results: &[&str],
+    subgroup: bool,
+    separate: bool,
+) -> String {
+    let (width, bytes) = format.block();
+    let blocks = k / width;
+    let units = 256 / width;
+    let decode =
+        crate::packed_codecs::decode_program(format as i32).replace("result[lane]", "decoded");
+    let (lane, step) = if subgroup {
+        ("thread_lane % 8", 8)
+    } else {
+        ("0", 1)
+    };
+    let mut code = String::new();
+    for (bank, result) in results.iter().enumerate() {
+        let offset = bank_offset + bank * bank_stride;
+        let input = if separate && bank > 0 {
+            "args.up_weights"
+        } else {
+            "args.weights"
+        };
+        let decode = decode.replace("args.src", input);
+        code.push_str(&format!(
+            r#"
+    float {result} = 0.0f;
+    for (int block = first_block * {units}; block < min(end_block * {units}, {blocks}); ++block) {{
+      int base = expert * {expert_bytes} + {offset} + (column * {blocks} + block) * {bytes};
+      for (int i = {lane}; i < {width}; i += {step}) {{
+        float decoded = 0.0f;
+        {decode}
+        int p = block * {width} + i;
+        {result} += decoded * args.x.Read(token, 0, p / 4)[p % 4];
+      }}
+    }}
+"#
+        ));
+        if subgroup {
+            for distance in [4, 2, 1] {
+                code.push_str(&format!(
+                    "    {result} += ucl::SubGroupShuffleDown({result}, {distance}u);
+"
+                ));
+            }
+        }
+    }
+    code
 }

@@ -33,3 +33,17 @@ pub(super) fn infer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     );
     Ok(())
 }
+
+pub(super) fn infer_packed_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let metadata = Metadata::from_node(ctx.node).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Uint8,
+        vec![DimExpr::constant(metadata.packed_bytes() as i64)],
+    );
+    Ok(())
+}

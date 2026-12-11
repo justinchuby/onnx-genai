@@ -1292,3 +1292,79 @@ fn omitted_optional_input_is_not_dangling() {
     onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
         .expect("omitted optional input must load without a dangling-ref error");
 }
+
+#[test]
+fn ai_ggml_mul_mat_id_preserves_source_and_lowers_for_execution() {
+    use Dimlike::Static;
+    use onnx::attribute_proto::AttributeType;
+    use onnx_runtime_ir::{RUNTIME_DOMAIN, ai_ggml, quantized_grouped};
+
+    let mut projection = node(ai_ggml::MUL_MAT_ID, &["X", "W", "ids"], &["Y"]);
+    projection.domain = ai_ggml::DOMAIN.into();
+    projection.attribute = vec![
+        onnx::AttributeProto {
+            name: "shape".into(),
+            r#type: AttributeType::Ints as i32,
+            ints: vec![2, 3, 32],
+            ..Default::default()
+        },
+        onnx::AttributeProto {
+            name: "format".into(),
+            r#type: AttributeType::String as i32,
+            s: b"gguf:q8_0".to_vec(),
+            ..Default::default()
+        },
+    ];
+    let mut model = onnx::ModelProto {
+        ir_version: 8,
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: ai_ggml::DOMAIN.into(),
+            version: 1,
+        }],
+        graph: Some(onnx::GraphProto {
+            input: vec![
+                value_info("X", 1, &[Static(1), Static(32)]),
+                value_info("ids", 6, &[Static(1), Static(2)]),
+            ],
+            output: vec![value_info("Y", 1, &[Static(1), Static(2), Static(3)])],
+            initializer: vec![onnx::TensorProto {
+                name: "W".into(),
+                data_type: 2,
+                dims: vec![204],
+                raw_data: vec![0; 204],
+                ..Default::default()
+            }],
+            node: vec![projection],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let bytes = model.encode_to_vec();
+    let source = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    assert_eq!(
+        source.nodes.iter().next().unwrap().1.domain,
+        ai_ggml::DOMAIN
+    );
+    let execution = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+    let lowered = execution.nodes.iter().next().unwrap().1;
+    assert_eq!(execution.num_nodes(), 1);
+    assert_eq!(lowered.domain, RUNTIME_DOMAIN);
+    assert_eq!(lowered.op_type, quantized_grouped::PACKED_OP);
+    assert!(execution.is_initializer(lowered.inputs[1].unwrap()));
+
+    model.opset_import[0].version = 2;
+    let error = onnx_runtime_loader::load_model_bytes(&model.encode_to_vec(), &Default::default())
+        .unwrap_err();
+    assert!(
+        matches!(error, LoaderError::InvalidGgml { ref detail, .. } if detail.contains("opset 1"))
+    );
+    model.opset_import[0].version = 1;
+    let graph = model.graph.as_mut().unwrap();
+    graph.initializer[0].dims[0] -= 1;
+    graph.initializer[0].raw_data.pop();
+    let error = onnx_runtime_loader::load_model_bytes(&model.encode_to_vec(), &Default::default())
+        .unwrap_err();
+    assert!(
+        matches!(error, LoaderError::InvalidGgml { ref detail, .. } if detail.contains("weight bytes"))
+    );
+}

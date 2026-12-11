@@ -103,7 +103,12 @@ pub(super) fn input_bytes<'a>(op: Op, input: &'a TensorView, name: &str) -> Resu
     Ok(unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) })
 }
 
-pub(super) fn routes(op: Op, input: &TensorView, layout: GroupLayout) -> Result<Vec<i32>> {
+pub(super) fn routes(
+    op: Op,
+    input: &TensorView,
+    layout: GroupLayout,
+    skip: bool,
+) -> Result<Vec<i32>> {
     let bytes = input_bytes(op, input, "group_indices")?;
     let mut routes = Vec::new();
     if layout.lanes != 0 {
@@ -120,6 +125,12 @@ pub(super) fn routes(op: Op, input: &TensorView, layout: GroupLayout) -> Result<
             DataType::Int64 => i64::from_ne_bytes(word.try_into().expect("one INT64")),
             _ => return Err(fail(op, "group_indices must be INT32 or INT64")),
         };
+        if skip && route == -1 {
+            if layout.lanes != 0 {
+                routes.push(-1);
+            }
+            continue;
+        }
         let valid = usize::try_from(route)
             .ok()
             .filter(|&route| route < layout.groups)
@@ -127,8 +138,13 @@ pub(super) fn routes(op: Op, input: &TensorView, layout: GroupLayout) -> Result<
                 fail(
                     op,
                     format_args!(
-                        "group_indices[{index}] is {route}; select a group in [0, {})",
+                        "group_indices[{index}] is {route}; select a group in [0, {}){}",
                         layout.groups,
+                        if skip {
+                            " or use -1 to skip this route"
+                        } else {
+                            ""
+                        },
                     ),
                 )
             })?;
@@ -177,13 +193,13 @@ impl Kernel for GroupedMatMul {
         let layout = group_layout(self.op, inputs, output)?;
         if layout.lanes == 0 {
             // Even an empty projection can have nonempty routing indices.
-            routes(self.op, &inputs[2], layout)?;
+            routes(self.op, &inputs[2], layout, false)?;
             return Ok(());
         }
         let storage = storage(inputs[0].dtype)
             .ok_or_else(|| fail(self.op, "use FP32, FP16 or BF16 for Drift GPU execution"))?;
         let descriptor = self.geometry(layout, storage)?;
-        let routes = routes(self.op, &inputs[2], layout)?;
+        let routes = routes(self.op, &inputs[2], layout, false)?;
         if !output.is_contiguous() || !output.device.is_host_accessible() {
             return Err(fail(self.op, "bind a dense host-accessible output"));
         }

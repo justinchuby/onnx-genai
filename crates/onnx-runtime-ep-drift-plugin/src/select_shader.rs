@@ -21,7 +21,7 @@ pub(super) struct Words {
 }
 
 pub(super) enum Operation {
-    Predicate(SelectOp),
+    Predicate(SelectOp, bool),
     Int64Predicate(SelectOp),
     Words(Words),
 }
@@ -35,9 +35,10 @@ pub(super) fn compile(
     if let Operation::Int64Predicate(op) = operation {
         return compile_int64(api, op, inputs, output);
     }
+    let integer_predicate = matches!(operation, Operation::Predicate(_, true));
     let (count, word_inputs, select, paired) = match operation {
-        Operation::Predicate(op) => match op {
-            SelectOp::Where => (3, false, true, false),
+        Operation::Predicate(op, integer) => match op {
+            SelectOp::Where => (3, integer, true, false),
             SelectOp::And | SelectOp::Or | SelectOp::Xor => (2, true, false, false),
             SelectOp::Not => (1, true, false, false),
             SelectOp::IsNaN
@@ -45,7 +46,7 @@ pub(super) fn compile(
             | SelectOp::IsPositiveInf
             | SelectOp::IsNegativeInf
             | SelectOp::IsNeitherInf => (1, false, false, false),
-            _ => (2, false, false, false),
+            _ => (2, integer, false, false),
         },
         Operation::Int64Predicate(_) => unreachable!("handled above"),
         Operation::Words(words) => (
@@ -83,7 +84,7 @@ pub(super) fn compile(
         operands.push((name, value));
     }
     let source = shader_source(operation, count, select)?;
-    let result = if select {
+    let result = if select && !integer_predicate {
         builder.named_shader(&operands, output, &source)?
     } else {
         builder.named_word_shader(&operands, output, None, &source)?
@@ -97,7 +98,7 @@ fn shader_source(operation: Operation, count: usize, select: bool) -> Result<Str
         source.push_str("  args.right::type c = args.right.Read(x, y, s, b);\n");
     }
     match operation {
-        Operation::Predicate(predicate) => {
+        Operation::Predicate(predicate, _) => {
             if select {
                 source.push_str(SELECT);
             } else {
@@ -254,11 +255,11 @@ pub(super) fn int64_predicate_source(op: SelectOp, inputs: &[Shape]) -> Result<S
 }
 
 pub(super) fn word_predicate_source(op: SelectOp, inputs: usize) -> Result<String> {
-    shader_source(Operation::Predicate(op), inputs, false)
+    shader_source(Operation::Predicate(op, false), inputs, false)
 }
 
 pub(super) fn fp32_where_source() -> Result<String> {
-    shader_source(Operation::Predicate(SelectOp::Where), 3, true)
+    shader_source(Operation::Predicate(SelectOp::Where, false), 3, true)
 }
 
 const INT64_START: &str = r#"

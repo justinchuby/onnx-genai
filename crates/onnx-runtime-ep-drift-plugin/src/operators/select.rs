@@ -88,12 +88,19 @@ impl SelectOp {
         types == self.inputs()
             || (cfg!(target_endian = "little")
                 && match self {
-                    Self::Where => types == [DataType::Bool, DataType::Int64, DataType::Int64],
+                    Self::Where => matches!(
+                        types,
+                        [DataType::Bool, DataType::Int64, DataType::Int64]
+                            | [DataType::Bool, DataType::Int32, DataType::Int32]
+                    ),
                     Self::Equal
                     | Self::Less
                     | Self::LessOrEqual
                     | Self::Greater
-                    | Self::GreaterOrEqual => types == [DataType::Int64; 2],
+                    | Self::GreaterOrEqual => matches!(
+                        types,
+                        [DataType::Int64, DataType::Int64] | [DataType::Int32, DataType::Int32]
+                    ),
                     _ => false,
                 })
     }
@@ -308,7 +315,7 @@ impl Kernel for DynamicSelect {
         let function = if types.contains(&DataType::Int64) {
             select_shader::Operation::Int64Predicate(self.select)
         } else {
-            select_shader::Operation::Predicate(self.select)
+            select_shader::Operation::Predicate(self.select, types.contains(&DataType::Int32))
         };
         let handle =
             select_shader::compile(&self.backend.builder_api, function, &dims, output_dims)?;

@@ -56,22 +56,19 @@ impl WordLayout {
     }
 
     pub(super) fn supports(self, shapes: &[Shape], dtypes: &[DataType]) -> bool {
-        let data = match (self.has_parameters(), shapes, dtypes) {
-            (false, [data], [DataType::Float32 | DataType::Int64 | DataType::Bool]) => data,
-            (
-                true,
-                [data, params],
-                [
-                    DataType::Float32 | DataType::Int64 | DataType::Bool,
-                    DataType::Int64,
-                ],
-            ) if params.len() == 1
-                && (!matches!(self, Self::Unsqueeze) || params[0].as_static() != Some(0)) =>
+        let (data, dtype) = match (self.has_parameters(), shapes, dtypes) {
+            (false, [data], [dtype]) => (data, *dtype),
+            (true, [data, params], [dtype, DataType::Int64])
+                if params.len() == 1
+                    && (!matches!(self, Self::Unsqueeze) || params[0].as_static() != Some(0)) =>
             {
-                data
+                (data, *dtype)
             }
             _ => return false,
         };
+        if layout_words(1, dtype).is_none() {
+            return false;
+        }
         if let Self::Flatten { axis } = self {
             let Ok(rank) = i64::try_from(data.len()) else {
                 return false;
@@ -83,11 +80,7 @@ impl WordLayout {
         data.iter()
             .filter_map(|dim| dim.as_static())
             .try_fold(1usize, usize::checked_mul)
-            .is_some_and(|elements| {
-                elements == 0
-                    || dtypes[0] == DataType::Bool
-                    || layout_words(elements, dtypes[0]).is_some()
-            })
+            .is_some_and(|elements| elements == 0 || layout_words(elements, dtype).is_some())
     }
 
     pub(super) fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
@@ -198,8 +191,10 @@ impl WordLayout {
 
 pub(super) fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
     let words = match dtype {
-        DataType::Float32 => elements,
-        DataType::Int64 => elements.checked_mul(2)?,
+        DataType::Uint8 | DataType::Int8 | DataType::Bool => elements.div_ceil(4),
+        DataType::Float16 | DataType::BFloat16 | DataType::Int16 => elements.div_ceil(2),
+        DataType::Float32 | DataType::Int32 => elements,
+        DataType::Float64 | DataType::Int64 => elements.checked_mul(2)?,
         _ => return None,
     };
     (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
@@ -262,10 +257,7 @@ impl Kernel for WordLayoutKernel {
     ) -> Option<(usize, usize)> {
         let (data, params) = self.operands(inputs).ok()?;
         if !layout_input_valid(&data)
-            || !matches!(
-                data.dtype,
-                DataType::Float32 | DataType::Int64 | DataType::Bool
-            )
+            || layout_words(1, data.dtype).is_none()
             || data.validate().is_err()
             || self.layout.output_shape(data.shape, params)? != output_shape
         {
@@ -305,59 +297,37 @@ impl Kernel for WordLayoutKernel {
                 output.shape
             )));
         }
-        data.validate()?;
-        output.validate()?;
         let elements = onnx_runtime_ir::checked_numel(data.shape)
-            .filter(|_| {
-                matches!(
-                    data.dtype,
-                    DataType::Float32 | DataType::Int64 | DataType::Bool
-                )
-            })
-            .ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "ML Drift layout copy cannot represent {:?} {:?}",
-                    data.dtype, data.shape
-                ))
-            })?;
+            .ok_or_else(|| EpError::KernelFailed("invalid layout size".into()))?;
         if elements == 0 {
             return Ok(());
         }
-        if data.dtype == DataType::Bool {
-            let source = data.data_ptr::<u8>();
-            let destination = output.data_ptr_mut::<u8>();
-            if source.is_null() || destination.is_null() {
-                return Err(EpError::KernelFailed(
-                    "ML Drift BOOL layout needs live buffers".into(),
-                ));
-            }
-            // SAFETY: validation proved the two dense byte spans and equal element counts.
-            unsafe { std::ptr::copy(source, destination, elements) };
-            return Ok(());
-        }
+        let source = data.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
         let words = layout_words(elements, data.dtype).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift layout copy shape {:?} exceeds the backend word limit",
-                data.shape
+                "ML Drift layout copy cannot move {:?} with {} elements",
+                data.dtype, elements
             ))
         })?;
-        let source = data.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
-        if source.is_null()
-            || !source.is_aligned()
-            || destination.is_null()
-            || !destination.is_aligned()
-        {
-            return Err(EpError::KernelFailed(
-                "ML Drift layout copy requires aligned nonempty buffers".into(),
-            ));
-        }
+        let bytes = elements * data.dtype.byte_size();
+        data.validate()?;
+        output.validate()?;
         // Both ends of a layout-only copy are host-accessible. For a short
         // span, copying the preserved words avoids a synchronous GPU round trip.
-        if words as usize <= MAX_HOST_LAYOUT_BYTES / size_of::<u32>() {
+        let start = source as usize;
+        let dest = destination as usize;
+        let overflow = || {
+            EpError::KernelFailed(
+                "ML Drift layout copy byte span overflows its address; bind valid storage".into(),
+            )
+        };
+        let end = start.checked_add(bytes).ok_or_else(overflow)?;
+        let dest_end = dest.checked_add(bytes).ok_or_else(overflow)?;
+        if bytes <= MAX_HOST_LAYOUT_BYTES || (start < dest_end && dest < end) {
             // SAFETY: validation and the shape check above establish each
-            // dense span. Copy permits aliased source/output views.
-            unsafe { std::ptr::copy(source, destination, words as usize) };
+            // dense byte span. Copy permits aliased source/output views.
+            unsafe { std::ptr::copy(source, destination, bytes) };
             return Ok(());
         }
         let mut cache = self
@@ -380,18 +350,17 @@ impl Kernel for WordLayoutKernel {
                     .1
             }
         };
-        // SAFETY: these layouts preserve the number and physical order of all
-        // words. The backend copies exactly the compiled number of words.
-        let status = unsafe {
-            graph.handle.run(
-                &[source.cast::<c_void>()],
-                &[destination.cast::<c_void>()],
-                &mut error,
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute layout copy", &error));
+        // SAFETY: both dense spans are valid and disjoint. Partial words
+        // and unaligned views are staged without reading or writing past them.
+        unsafe {
+            let input = std::slice::from_raw_parts(source, bytes);
+            word_buffer::with_word_buffers(input, destination, bytes, |src, dst| {
+                let status = graph.handle.run(&[src.cast()], &[dst.cast()], &mut error);
+                if status != 0 {
+                    return Err(diagnostic("execute layout copy", &error));
+                }
+                Ok(())
+            })
         }
-        Ok(())
     }
 }

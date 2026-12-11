@@ -18,6 +18,7 @@ fn kernel(dtype: DataType, rows: usize, width: usize) -> PackedGatherKernel {
     );
     PackedGatherKernel {
         metadata: Metadata::from_node(&node).unwrap(),
+        batch_dims: 0,
     }
 }
 

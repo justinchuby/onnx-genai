@@ -3,6 +3,7 @@ use super::RouteSource;
 use crate::{
     kernels::{
         host_rows::{Rows, TileRows},
+        packed_projection::{DotFormat, quantize_activation_block},
         typed_workspace::ValueIndexWorkspace,
     },
     strided::validate_host_storage,
@@ -10,7 +11,7 @@ use crate::{
 use onnx_runtime_ep_api::{
     DevicePtr, EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
     WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
-    packed_routed::{GroupLayout, packed_group_layout, packed_group_metadata_layout},
+    packed_routed::{GroupLayout, packed_group_slot_layout, packed_group_slot_metadata_layout},
 };
 use onnx_runtime_ir::{
     dequantize_packed::Metadata, packed_routed::Op, quantized_grouped::PACKED_OP,
@@ -18,16 +19,22 @@ use onnx_runtime_ir::{
 mod tiles;
 
 pub(super) struct Packed {
+    pub(super) skip_minus_one: bool,
+    pub(super) q8: Option<DotFormat>,
     pub(super) metadata: Metadata,
 }
 fn error(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{PACKED_OP}: {detail}"))
 }
 impl Packed {
-    fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
+    fn plan(
+        l: GroupLayout,
+        row_elements: usize,
+        per_route: bool,
+    ) -> Result<ValueIndexWorkspace<f32, 2>> {
         // The snapshot minimum uses scalar traversal, so only borrowable rows
         // need an unconditional permutation. Optional tiles extend this layout.
-        let indices = if l.k != 0 && l.routes > 1 && row_elements == 0 {
+        let indices = if !per_route && l.k != 0 && l.routes > 1 && row_elements == 0 {
             l.routes.checked_mul(2).ok_or_else(|| {
                 error("routing order workspace length overflows; reduce group_indices dimensions")
             })?
@@ -46,7 +53,7 @@ impl Packed {
         y: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        let l = packed_group_layout(&self.metadata, x, y)?;
+        let l = packed_group_slot_layout(&self.metadata, x, y)?;
         // Preserve Packed's read-free early return, including invalid route
         // values and device pointers that will never be accessed.
         if l.lanes == 0 {
@@ -77,13 +84,21 @@ impl Packed {
             Some(Rows::new(PACKED_OP, "X", &x[0])?)
         };
         let row_elements = rows.as_ref().map_or(0, Rows::scratch_len);
-        let baseline = Self::plan(l, row_elements)?;
-        let tiled = tiles::Plan::fit(
-            l,
-            row_elements,
-            baseline.requirement().capacity.minimum() as usize,
-            workspace.map_or(0, WorkspaceView::bytes),
-        )?;
+        let slots = match x[0].shape {
+            [_, slots, _] => Some(*slots),
+            _ => None,
+        };
+        let baseline = Self::plan(l, row_elements, slots.is_some())?;
+        let tiled = if slots.is_some() || self.q8.is_some() {
+            None
+        } else {
+            tiles::Plan::fit(
+                l,
+                row_elements,
+                baseline.requirement().capacity.minimum() as usize,
+                workspace.map_or(0, WorkspaceView::bytes),
+            )?
+        };
         let plan = tiled.as_ref().map_or(&baseline, |plan| &plan.workspace);
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
@@ -91,12 +106,48 @@ impl Packed {
             plan.with_buffers(workspace, |[output, row_scratch], indices| {
                 let (routes, order) = indices.split_at_mut(l.routes);
                 route_source
-                    .copy_into(l.groups, routes)
+                    .copy_with_skip(l.groups, routes, self.skip_minus_one)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let Some(rows) = rows {
                     let bank = bank.read();
+                    if let Some(format) = self.q8 {
+                        Self::compute_q8(
+                            l,
+                            &bank,
+                            &rows,
+                            row_scratch,
+                            routes,
+                            slots.unwrap_or(1),
+                            format,
+                            output,
+                        )?;
+                        return crate::dtype::write_dense(&mut y[0], output)
+                            .map_err(|e| error(format!("Y publication: {e}")));
+                    }
                     let mut values = [0f32; 256];
-                    if let Some(tile) = &tiled {
+                    if self.skip_minus_one && routes.contains(&usize::MAX) {
+                        let slots = slots.unwrap_or(1);
+                        for (route, (&expert, out)) in
+                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        {
+                            if expert == usize::MAX {
+                                continue;
+                            }
+                            let token = route / l.selections;
+                            let slot = (route % l.selections) % slots;
+                            let activation = rows.get(token * slots + slot, row_scratch)?;
+                            bank.project(expert * l.n, activation, out);
+                        }
+                    } else if let Some(slots) = slots {
+                        for (route, (&expert, out)) in
+                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        {
+                            let token = route / l.selections;
+                            let slot = (route % l.selections) % slots;
+                            let activation = rows.get(token * slots + slot, row_scratch)?;
+                            bank.project(expert * l.n, activation, out);
+                        }
+                    } else if let Some(tile) = &tiled {
                         for start in (0..l.routes / l.selections).step_by(tile.rows) {
                             let count = tile.rows.min(l.routes / l.selections - start);
                             let snapshots = &mut row_scratch[..count * l.k];
@@ -155,6 +206,46 @@ impl Packed {
     }
 }
 impl Packed {
+    #[allow(clippy::too_many_arguments)]
+    fn compute_q8(
+        layout: GroupLayout,
+        bank: &crate::kernels::packed_bank::Bank<'_>,
+        rows: &Rows<'_>,
+        row_scratch: &mut [f32],
+        routes: &[usize],
+        slots: usize,
+        format: DotFormat,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let mut packed = [0; 34];
+        for (route, (&expert, out)) in routes
+            .iter()
+            .zip(output.chunks_exact_mut(layout.n))
+            .enumerate()
+        {
+            if expert == usize::MAX {
+                continue;
+            }
+            let token = route / layout.selections;
+            let slot = (route % layout.selections) % slots;
+            let row = token * slots + slot;
+            let activation = rows.get(row, row_scratch)?;
+            for (block, values) in activation.chunks_exact(32).enumerate() {
+                quantize_activation_block(values, &mut packed, row, block)?;
+                for (column, sum) in out.iter_mut().enumerate() {
+                    let feature = expert * layout.n + column;
+                    *sum += format.scaled_dot(
+                        bank.encoded_block(feature, block),
+                        &packed,
+                        feature,
+                        block,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compute_groups(
         l: GroupLayout,
         bank: &crate::kernels::packed_bank::Bank<'_>,
@@ -231,14 +322,16 @@ impl Kernel for Packed {
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        let l = packed_group_metadata_layout(&self.metadata, inputs, outputs)?;
+        let l = packed_group_slot_metadata_layout(&self.metadata, inputs, outputs)?;
         if l.lanes == 0 {
             Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE))
         } else if l.k == 0 {
-            Ok(WorkspacePreparation::Ready(Self::plan(l, 0)?.requirement()))
+            Ok(WorkspacePreparation::Ready(
+                Self::plan(l, 0, inputs[0].shape.len() == 3)?.requirement(),
+            ))
         } else {
             // Shape/dtype cannot prove final-origin alignment or row strides.
-            Self::plan(l, l.k)?;
+            Self::plan(l, l.k, inputs[0].shape.len() == 3)?;
             Ok(WorkspacePreparation::Deferred)
         }
     }
@@ -250,7 +343,7 @@ impl Kernel for Packed {
         facts: &[OutputMetadata<'_>],
         _: Option<WorkspacePreparation>,
     ) -> Result<WorkspaceExecutionPreparation> {
-        let l = packed_group_metadata_layout(&self.metadata, metadata, facts)?;
+        let l = packed_group_slot_metadata_layout(&self.metadata, metadata, facts)?;
         if inputs.len() != metadata.len()
             || inputs.iter().zip(metadata).any(|(view, meta)| {
                 view.dtype != meta.dtype
@@ -263,7 +356,7 @@ impl Kernel for Packed {
             ));
         }
         if !outputs.is_empty() {
-            packed_group_layout(&self.metadata, inputs, outputs)?;
+            packed_group_slot_layout(&self.metadata, inputs, outputs)?;
         }
         if l.lanes == 0 {
             return Ok(WorkspaceExecutionPreparation::Ready(
@@ -276,13 +369,17 @@ impl Kernel for Packed {
         } else {
             Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len()
         };
-        let mut requirement = Self::plan(l, row_elements)?.requirement();
-        if let Some(tile) = tiles::Plan::fit(
-            l,
-            row_elements,
-            requirement.capacity.minimum() as usize,
-            usize::MAX,
-        )? {
+        let per_route = inputs[0].shape.len() == 3;
+        let mut requirement = Self::plan(l, row_elements, per_route)?.requirement();
+        if !per_route
+            && self.q8.is_none()
+            && let Some(tile) = tiles::Plan::fit(
+                l,
+                row_elements,
+                requirement.capacity.minimum() as usize,
+                usize::MAX,
+            )?
+        {
             requirement.capacity = onnx_runtime_ep_api::CapacityRange::new(
                 requirement.capacity.minimum(),
                 tile.workspace.requirement().capacity.minimum(),

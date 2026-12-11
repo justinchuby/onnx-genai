@@ -4,6 +4,8 @@
 #[doc(hidden)]
 pub mod dequantize_packed_conformance;
 
+pub use onnx_runtime_ir::dequantize_packed::IQ4_NL_CODEBOOK;
+
 // Vendored byte-for-byte from llama.cpp commit b15ca938, ggml-common.h.
 // The upstream MIT notice is retained in ../GGML_LICENSE.
 // Keep the source order: decoders reinterpret each integer as little-endian magnitude bytes.

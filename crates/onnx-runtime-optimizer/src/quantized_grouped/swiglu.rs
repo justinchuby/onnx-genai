@@ -25,6 +25,12 @@ fn producer(graph: &Graph, value: ValueId) -> Option<&Node> {
 
 fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [ValueId; 3])> {
     let node = producer(graph, value)?;
+    if node
+        .attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
+        .is_some()
+    {
+        return None;
+    }
     let (mut source, packed) =
         if node.domain == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1) {
             (Vec::new(), node.clone())
@@ -67,7 +73,9 @@ fn recognize(
     }
     let (gate, gate_source, [activation, gate_bank, routes]) = projection(graph, *gate_value)?;
     let (up, up_source, [up_activation, up_bank, up_routes]) = projection(graph, other)?;
-    if gate.id == up.id
+    if onnx_runtime_ir::quantized_grouped::skips_negative_one(&gate)
+        != onnx_runtime_ir::quantized_grouped::skips_negative_one(&up)
+        || gate.id == up.id
         || activation != up_activation
         || routes != up_routes
         || gate.attr("shape").and_then(Attribute::as_ints)?
@@ -147,7 +155,9 @@ fn expert_mlp(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
     let [gate_groups, gate_width, _] = gate.replacement.attr("shape")?.as_ints()? else {
         return None;
     };
-    if groups != gate_groups
+    if onnx_runtime_ir::quantized_grouped::skips_negative_one(&down)
+        != onnx_runtime_ir::quantized_grouped::skips_negative_one(&gate.replacement)
+        || groups != gate_groups
         || width != gate_width
         || gate.replacement.inputs.get(2).copied().flatten() != Some(routes)
     {

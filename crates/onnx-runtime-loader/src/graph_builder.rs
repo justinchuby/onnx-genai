@@ -56,6 +56,10 @@ pub(crate) fn build_graph(
     function_loading: FunctionLoading<'_>,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<BuiltGraph, LoaderError> {
+    let source_initializers = model
+        .graph
+        .as_ref()
+        .map_or(0, |graph| graph.initializer.len());
     let model_metadata: Arc<[onnx::StringStringEntryProto]> = model.metadata_props.clone().into();
     let model_functions = build_model_function_catalog(model, &model_metadata)?;
     // Runtime loading explicitly lowers function calls. Fidelity loading keeps
@@ -82,6 +86,13 @@ pub(crate) fn build_graph(
         .ok_or_else(|| LoaderError::GraphBuild("ModelProto has no graph".into()))?;
 
     let name_map = build_graph_proto(&mut graph, graph_proto, true)?;
+    // The outer loader maps weights from the original ModelProto. Constants
+    // introduced by function expansion exist only in the expanded graph.
+    for initializer in graph_proto.initializer.iter().skip(source_initializers) {
+        let value = name_map[&initializer.name];
+        let tensor = convert_tensor(initializer)?;
+        graph.set_initializer(value, onnx_runtime_ir::WeightRef::Inline(tensor.into()));
+    }
 
     Ok(BuiltGraph { graph, name_map })
 }

@@ -3,6 +3,7 @@
 mod shader;
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     mem::MaybeUninit,
     sync::{
@@ -13,7 +14,7 @@ use std::{
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
-    packed_routed::packed_group_metadata_layout,
+    packed_routed::{packed_group_metadata_layout, packed_group_slot_metadata_layout},
 };
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
@@ -23,7 +24,7 @@ use onnx_runtime_ir::{
 };
 
 use super::{
-    Backend, DeviceGraph, diagnostic, grouped_matmul,
+    Backend, DeviceGraph, diagnostic, grouped_matmul, packed_codecs,
     region::builder,
     word_buffer::{WordInput, with_word_output},
 };
@@ -61,7 +62,7 @@ fn metadata(node: &Node) -> Result<Metadata> {
         return Err(invalid("packed weight shape must be [groups,N,K]"));
     };
     if !cfg!(target_endian = "little")
-        || !matches!(metadata.format(), Format::Q2K | Format::Q4K)
+        || !packed_codecs::supports_format(metadata.format())
         || metadata.dtype() != DataType::Float32
         || groups == 0
         || groups > i32::MAX as usize
@@ -74,10 +75,14 @@ fn metadata(node: &Node) -> Result<Metadata> {
             .is_none_or(|size| size > MAX_BATCH_BYTES)
     {
         return Err(invalid(
-            "require little-endian Q2_K or Q4_K, FP32 output, positive block-aligned rows and at most 64 MiB per expert",
+            "require a supported little-endian GGUF codec, FP32 output, positive block-aligned rows and at most 64 MiB per expert",
         ));
     }
     Ok(metadata)
+}
+
+fn expert_stride(bytes: usize) -> usize {
+    bytes.next_multiple_of(4)
 }
 
 fn expert_bytes(metadata: &Metadata) -> usize {
@@ -100,6 +105,13 @@ impl ProjectionMetadata {
 }
 
 fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
+    if onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node).map_err(invalid)?
+        != onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32
+    {
+        return Err(invalid(
+            "Drift packed expert projections require float32 activation arithmetic",
+        ));
+    }
     let gate = metadata(node)?;
     let bank = |format: &str, shape: Option<&str>| {
         let mut bank_node = node.clone();
@@ -128,9 +140,12 @@ fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
             "down expert count and input width must match gate/output geometry",
         ));
     }
-    let weight_bytes = expert_bytes(&gate)
-        + up.as_ref().map_or(0, expert_bytes)
-        + down.as_ref().map_or(0, expert_bytes);
+    let weight_bytes = expert_stride(expert_bytes(&gate))
+        + up.as_ref()
+            .map_or(0, |bank| expert_stride(expert_bytes(bank)))
+        + down
+            .as_ref()
+            .map_or(0, |bank| expert_stride(expert_bytes(bank)));
     if weight_bytes > MAX_BATCH_BYTES {
         return Err(invalid(
             "combined expert weights exceed the 64 MiB staging limit",
@@ -437,6 +452,7 @@ pub(crate) fn emit_graph(
             None,
             route_row,
             subgroup,
+            false,
         )
     };
     let mut ports = vec![
@@ -531,6 +547,7 @@ pub(crate) fn emit_graph(
             Some(0),
             shader::RouteRow::Output,
             subgroup,
+            false,
         );
         let slices = (width as u32).div_ceil(4);
         let grid = if subgroup {
@@ -585,14 +602,15 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         || !matches!(node.outputs.as_slice(), [Some(_)])
         || shapes.len() != input_count
         || !matches!(shapes.get(..bank_count), Some([x, weights, indices, remaining @ ..])
-            if x.len() == 2 && weights.len() == 1 && indices.len() == 2
+            if matches!(x.len(), 2 | 3)
+            && weights.len() == 1 && indices.len() == 2
             && remaining.iter().all(|shape| shape.len() == 1))
         || dtypes.len() != input_count
         || !matches!(dtypes.get(..bank_count), Some([DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..])
             if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
     {
         return Err(invalid(
-            "bind FLOAT [M,K], packed UINT8 gate weights, integer [M,S] routes and packed up weights when fused",
+            "bind FLOAT [M,K] or [M,A,K], packed UINT8 weights, and integer [M,S] routes",
         ));
     }
     Ok(())
@@ -610,26 +628,30 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     };
     let gate_bytes = expert_bytes(&gate);
     let up_bytes = up.as_ref().map_or(0, expert_bytes);
-    let expert_bytes = gate_bytes + up_bytes + down.as_ref().map_or(0, expert_bytes);
-    // Split long reductions into groups of roughly two quantization blocks.
-    // Short dots stay in one dispatch, and the cap bounds the partial tensor.
-    let blocks = k / gate.format().block().0;
+    let down_bytes = down.as_ref().map_or(0, expert_bytes);
+    let gate_stride = expert_stride(gate_bytes);
+    let down_offset = gate_stride + expert_stride(up_bytes);
+    let expert_bytes = down_offset + expert_stride(down_bytes);
+    // Use 256-value units so mixed codecs share the same reduction boundaries.
+    let blocks = k.div_ceil(256);
     let subgroup = backend.builder_api.supports_subgroup();
     let segments = if !subgroup && up.is_some() && blocks >= 8 {
         blocks.div_ceil(2).min(16)
     } else {
         1
     };
+    let skip_minus_one = onnx_runtime_ir::quantized_grouped::skips_negative_one(node);
     let shader = shader::projection(
         gate.format(),
         up.as_ref().map(|metadata| (metadata.format(), segments)),
         n,
         k,
-        gate_bytes,
+        gate_stride,
         expert_bytes,
         None,
         shader::RouteRow::Encoded,
         subgroup,
+        skip_minus_one,
     );
     let down_shader = down.as_ref().map(|down| {
         shader::projection(
@@ -639,14 +661,16 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             n,
             0,
             expert_bytes,
-            Some(gate_bytes + up_bytes),
+            Some(down_offset),
             shader::RouteRow::Output,
             subgroup,
+            skip_minus_one,
         )
     });
     Ok(Box::new(PackedGrouped {
         backend,
         immutable_weights: false,
+        skip_minus_one,
         subgroup,
         shader,
         reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
@@ -666,6 +690,7 @@ struct PackedGrouped {
     backend: Arc<Backend>,
     subgroup: bool,
     immutable_weights: bool,
+    skip_minus_one: bool,
     mixture: Option<usize>,
     metadata: Metadata,
     up: Option<Metadata>,
@@ -722,6 +747,7 @@ struct SelectedExperts<'a> {
     up: Option<&'a [u8]>,
     down: Option<&'a [u8]>,
     up_bytes: usize,
+    down_bytes: usize,
     experts: &'a [i32],
     expert_bytes: usize,
     gate_bytes: usize,
@@ -740,15 +766,15 @@ impl SelectedExperts<'_> {
             if previous.get(slot) == Some(&expert) {
                 continue;
             }
-            let (gate, remaining) = chunk.split_at_mut(self.gate_bytes);
-            let (up, down) = remaining.split_at_mut(self.up_bytes);
-            if !copy_expert(self.gate, expert as usize, gate)
+            let (gate, remaining) = chunk.split_at_mut(expert_stride(self.gate_bytes));
+            let (up, down) = remaining.split_at_mut(expert_stride(self.up_bytes));
+            if !copy_expert(self.gate, expert as usize, self.gate_bytes, gate)
                 || self
                     .up
-                    .is_some_and(|bank| !copy_expert(bank, expert as usize, up))
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, self.up_bytes, up))
                 || self
                     .down
-                    .is_some_and(|bank| !copy_expert(bank, expert as usize, down))
+                    .is_some_and(|bank| !copy_expert(bank, expert as usize, self.down_bytes, down))
             {
                 return false;
             }
@@ -757,19 +783,21 @@ impl SelectedExperts<'_> {
     }
 }
 
-fn copy_expert(bank: &[u8], expert: usize, destination: &mut [MaybeUninit<u8>]) -> bool {
-    let start = expert * destination.len();
-    let Some(source) = bank.get(start..start + destination.len()) else {
+fn copy_expert(
+    bank: &[u8],
+    expert: usize,
+    bytes: usize,
+    destination: &mut [MaybeUninit<u8>],
+) -> bool {
+    let start = expert * bytes;
+    let Some(source) = bank.get(start..start + bytes) else {
         return false;
     };
     // SAFETY: these disjoint slices cover one complete expert.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            source.as_ptr(),
-            destination.as_mut_ptr().cast(),
-            destination.len(),
-        )
+        std::ptr::copy_nonoverlapping(source.as_ptr(), destination.as_mut_ptr().cast(), bytes)
     };
+    destination[bytes..].fill(MaybeUninit::new(0));
     true
 }
 
@@ -819,6 +847,70 @@ unsafe extern "C" fn fill_selected_experts(
     }
 }
 
+struct ActivationWindow<'a> {
+    bytes: Cow<'a, [u8]>,
+    rows: usize,
+    origin: usize,
+    selections: usize,
+    slots: usize,
+}
+
+impl<'a> ActivationWindow<'a> {
+    fn new(
+        activation: &'a [u8],
+        row_bytes: usize,
+        selections: usize,
+        slots: usize,
+        first: usize,
+        count: usize,
+    ) -> Self {
+        let row = |route| Self::input_row(route, selections, slots);
+        let (mut origin, mut last) = (row(first), row(first + count - 1));
+        if slots > 1 {
+            // Modulo reuse can wrap inside the first or last token.
+            for route in first..first + count {
+                origin = origin.min(row(route));
+                last = last.max(row(route));
+            }
+        }
+        let rows = last - origin + 1;
+        if rows <= count {
+            return Self {
+                bytes: Cow::Borrowed(&activation[origin * row_bytes..(last + 1) * row_bytes]),
+                rows,
+                origin,
+                selections,
+                slots,
+            };
+        }
+        // Sparse windows can occur when a batch splits a token at the wrap.
+        // Keep the staged activation within the existing per-route byte bound.
+        let mut dense = Vec::with_capacity(count * row_bytes);
+        for route in first..first + count {
+            let row = row(route);
+            dense.extend_from_slice(&activation[row * row_bytes..(row + 1) * row_bytes]);
+        }
+        Self {
+            bytes: Cow::Owned(dense),
+            rows: count,
+            origin,
+            selections,
+            slots,
+        }
+    }
+
+    fn input_row(route: usize, selections: usize, slots: usize) -> usize {
+        route / selections * slots + (route % selections) % slots
+    }
+
+    fn local_row(&self, route: usize, offset: usize) -> usize {
+        match self.bytes {
+            Cow::Borrowed(_) => Self::input_row(route, self.selections, self.slots) - self.origin,
+            Cow::Owned(_) => offset,
+        }
+    }
+}
+
 impl Kernel for PackedGrouped {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_weights = constants.get(1) == Some(&true)
@@ -843,7 +935,7 @@ impl Kernel for PackedGrouped {
         } else {
             OutputMetadata::tensor(output.dtype, output.shape)
         };
-        let layout = packed_group_metadata_layout(
+        let layout = packed_group_slot_metadata_layout(
             &self.metadata,
             &[facts(x), facts(gate), facts(indices)],
             std::slice::from_ref(&projection_output),
@@ -874,7 +966,7 @@ impl Kernel for PackedGrouped {
         let (up, down) = match (&self.up, &self.down, rest) {
             (None, None, []) => (None, None),
             (Some(metadata), down, [up, remaining @ ..]) => {
-                packed_group_metadata_layout(
+                packed_group_slot_metadata_layout(
                     metadata,
                     &[facts(x), facts(up), facts(indices)],
                     std::slice::from_ref(&projection_output),
@@ -913,11 +1005,15 @@ impl Kernel for PackedGrouped {
             .down
             .as_ref()
             .map_or(layout.n, |metadata| metadata.shape()[1]);
-        let routes = grouped_matmul::routes(OP, indices, layout)?;
+        let routes = grouped_matmul::routes(OP, indices, layout, self.skip_minus_one)?;
         if layout.lanes == 0 {
             return Ok(());
         }
         let activation = grouped_matmul::input_bytes(OP, x, "activation")?;
+        let activation_slots = match x.shape {
+            [_, slots, _] => *slots,
+            _ => 1,
+        };
         let weights = borrow_bank(gate)?;
         let output = &mut outputs[0];
         if !output.is_contiguous() || !output.device.is_host_accessible() {
@@ -943,8 +1039,19 @@ impl Kernel for PackedGrouped {
             let first_token = first / layout.selections;
             let end_token = (first + chunk.len() - 1) / layout.selections + 1;
             let row_bytes = layout.k * 4;
-            let activation_rows = &activation[first_token * row_bytes..end_token * row_bytes];
+            let window = ActivationWindow::new(
+                activation,
+                row_bytes,
+                layout.selections,
+                activation_slots,
+                first,
+                chunk.len(),
+            );
             for (offset, &expert) in chunk.iter().enumerate() {
+                if expert == -1 {
+                    route_slots.extend([-1, 0]);
+                    continue;
+                }
                 let slot = selected
                     .iter()
                     .position(|&id| id == expert)
@@ -952,18 +1059,33 @@ impl Kernel for PackedGrouped {
                         selected.push(expert);
                         selected.len() - 1
                     });
-                let token = (first + offset) / layout.selections;
-                route_slots.extend([slot as i32, (token - first_token) as i32]);
+                route_slots.extend([slot as i32, window.local_row(first + offset, offset) as i32]);
+            }
+            if selected.is_empty() && self.mixture.is_none() {
+                // All routes in this non-mixture batch were skipped. The
+                // validated dense output covers this byte interval.
+                unsafe {
+                    output
+                        .data_ptr_mut::<u8>()
+                        .add(first * output_width * 4)
+                        .write_bytes(0, chunk.len() * output_width * 4);
+                }
+                continue;
+            }
+            if selected.is_empty() {
+                // The mixture still evaluates its coefficients against zero
+                // expert outputs. The shader will not read this dummy bank.
+                selected.push(0);
             }
             let selected_bytes = selected.len() * self.expert_bytes;
             let token_count = end_token - first_token;
-            let key = [chunk.len(), selected_bytes, token_count];
+            let key = [chunk.len(), selected_bytes, window.rows];
             if compiled.as_ref().is_none_or(|tile| tile.key != key) {
                 let rows = chunk.len() as i32;
                 let handle = builder::packed_projection(
                     &self.backend.builder_api,
                     self.subgroup,
-                    [1, 1, token_count as i32, layout.k as i32],
+                    [1, 1, window.rows as i32, layout.k as i32],
                     [1, 1, 1, 2 * rows],
                     [1, 1, 1, (selected_bytes / 4) as i32],
                     [1, 1, rows, layout.n as i32],
@@ -978,6 +1100,16 @@ impl Kernel for PackedGrouped {
                         .map(|source| ([1, 1, rows, output_width as i32], source)),
                     self.mixture
                         .map(|count| [1, 1, token_count as i32, count as i32]),
+                    [
+                        packed_codecs::iq::needs_grid(self.metadata.format())
+                            || self
+                                .up
+                                .as_ref()
+                                .is_some_and(|bank| packed_codecs::iq::needs_grid(bank.format())),
+                        self.down
+                            .as_ref()
+                            .is_some_and(|bank| packed_codecs::iq::needs_grid(bank.format())),
+                    ],
                 )?;
                 *compiled = Some(ExpertGraph {
                     key,
@@ -993,12 +1125,13 @@ impl Kernel for PackedGrouped {
             if self.immutable_weights {
                 tile.resident.retain_slots(&mut selected, &mut route_slots);
             }
-            let activation_words = WordInput::new(activation_rows);
+            let activation_words = WordInput::new(&window.bytes);
             let experts = SelectedExperts {
                 gate: weights,
                 up,
                 down,
                 up_bytes: self.up_bytes,
+                down_bytes: self.down.as_ref().map_or(0, expert_bytes),
                 gate_bytes: self.gate_bytes,
                 experts: &selected,
                 expert_bytes: self.expert_bytes,

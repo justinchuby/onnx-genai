@@ -593,6 +593,32 @@ fn inline_model_function_node(
             .iter()
             .map(|slot| slot.and_then(|value| get_or_create(graph, &mut remap, value)))
             .collect::<Vec<_>>();
+        // FunctionProto stores literal tensors as Constant nodes. Bind interior
+        // literals before placement so providers can consume the tensor as an
+        // initializer even when they do not execute Constant kernels.
+        if body_node.is_default_domain()
+            && body_node.op_type == "Constant"
+            && body_node.overload.is_empty()
+            && body_node.inputs.is_empty()
+            && body_node.attributes.len() == 1
+            && let [Some(output)] = outputs.as_slice()
+            && !call.outputs.contains(&Some(*output))
+            && let Some(onnx_runtime_ir::Attribute::Tensor(tensor)) = body_node.attr("value")
+        {
+            let shape = tensor
+                .dims
+                .iter()
+                .copied()
+                .map(onnx_runtime_ir::Dim::Static)
+                .collect();
+            graph
+                .value_mut(*output)
+                .set_tensor_facts(tensor.dtype, shape);
+            graph
+                .initializers
+                .insert(*output, WeightRef::Inline(Arc::new(tensor.clone())));
+            continue;
+        }
         let mut node =
             Node::new_with_output_slots(NodeId(0), body_node.op_type.clone(), inputs, outputs);
         node.name = if body_node.name.is_empty() {

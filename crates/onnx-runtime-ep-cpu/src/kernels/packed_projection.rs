@@ -81,12 +81,12 @@ impl PackedProjectionPlan {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum DotFormat {
+pub(super) enum DotFormat {
     Q8_0,
     Q4_0,
 }
 impl DotFormat {
-    fn from_format(format: BlockFormat) -> Result<Self> {
+    pub(super) fn from_format(format: BlockFormat) -> Result<Self> {
         use onnx_runtime_ir::dequantize_packed::Format;
         match format {
             BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0) => Ok(Self::Q8_0),
@@ -160,36 +160,69 @@ fn prepare_activations<'a>(
         for block in 0..blocks {
             let start = row * k + block * QK;
             let values = &input[start..(start + QK).min((row + 1) * k)];
-            let mut maximum = 0f32;
-            for &value in values {
-                if !value.is_finite() {
-                    return Err(error(format!(
-                        "q8_0 projection activation grouped row {row} block {block} contains non-finite values; select activation_arithmetic='float32' with block_layout_version=1"
-                    )));
-                }
-                maximum = maximum.max(value.abs());
-            }
-            let scale = maximum / 127.;
-            let stored = half::f16::from_f32(scale);
-            if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
-                return Err(error(format!(
-                    "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
-                )));
-            }
             let target = &mut bytes[(row * blocks + block) * ACTIVATION_BYTES
                 ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-            target[..2].copy_from_slice(&stored.to_le_bytes());
-            target[2..].fill(0);
-            if maximum != 0. {
-                for (target, &value) in target[2..].iter_mut().zip(values) {
-                    *target = ((value / scale).round().clamp(-127., 127.) as i8) as u8;
-                }
-            }
+            quantize_activation_block(values, target, row, block)?;
             #[cfg(test)]
             ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
         }
     }
     Ok(bytes)
+}
+
+pub(super) fn quantize_activation_block(
+    values: &[f32],
+    target: &mut [u8],
+    row: usize,
+    block: usize,
+) -> Result<()> {
+    let mut maximum = 0f32;
+    for &value in values {
+        if !value.is_finite() {
+            return Err(error(format!(
+                "q8_0 projection activation grouped row {row} block {block} contains non-finite values; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        maximum = maximum.max(value.abs());
+    }
+    let scale = maximum / 127.;
+    let stored = half::f16::from_f32(scale);
+    if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
+        return Err(error(format!(
+            "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
+        )));
+    }
+    target[..2].copy_from_slice(&stored.to_le_bytes());
+    target[2..].fill(0);
+    if maximum != 0. {
+        // ggml's reference quantizer rounds the FLOAT product with a
+        // reciprocal computed once per block. A division per lane can
+        // move values across a rounding boundary.
+        let inverse = scale.recip();
+        for (target, &value) in target[2..].iter_mut().zip(values) {
+            *target = ((value * inverse).round().clamp(-127., 127.) as i8) as u8;
+        }
+    }
+    Ok(())
+}
+
+impl DotFormat {
+    pub(super) fn scaled_dot(
+        self,
+        weight: &[u8],
+        activation: &[u8],
+        feature: usize,
+        block: usize,
+    ) -> Result<f32> {
+        let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
+        if !scale.is_finite() {
+            return Err(error(format!(
+                "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        let activation_scale = half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
+        Ok(self.dot(weight, activation) as f32 * (scale * activation_scale))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,15 +274,7 @@ fn project_q8(
                         ..feature * stride + (block + 1) * format.bytes()];
                     let activation = &activations[(row * blocks + block) * ACTIVATION_BYTES
                         ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-                    let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
-                    if !scale.is_finite() {
-                        return Err(error(format!(
-                            "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
-                        )));
-                    }
-                    let activation_scale =
-                        half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-                    sum += format.dot(weight, activation) as f32 * (scale * activation_scale);
+                    sum += format.scaled_dot(weight, activation, feature, block)?;
                 }
                 *value = sum + bias.map_or(0., |bias| bias[feature]);
             }

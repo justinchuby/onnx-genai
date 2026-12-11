@@ -9,6 +9,8 @@ use onnx_genai_mobius::gguf::{self, BuildOptions};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::gguf_index;
 use std::collections::BTreeSet;
+#[path = "support/ai_ggml_wire.rs"]
+mod ai_ggml_wire;
 #[path = "support/qwen4exp_native_task.rs"]
 mod task;
 fn options() -> BuildOptions {
@@ -94,6 +96,23 @@ fn qwen4_mixed_original_storage_task_native_whole_eos_chunks_all_states() {
             .unwrap();
     }
 }
+#[test]
+fn qwen4_mixed_ai_ggml_packed_projections_and_complete_state() {
+    let bytes = MixedQwen4Fixture::new().single_file();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let encode_packed_ops = |graph: &mut onnx_runtime_ir::Graph| {
+        let (dense, grouped, decoded) = ai_ggml_wire::encode_packed_ops(graph);
+        assert!(dense > 0, "fixture must exercise ai.ggml MulMat");
+        assert!(grouped > 0, "fixture must exercise ai.ggml MulMatId");
+        assert!(decoded > 0, "fixture must exercise ai.ggml Dequantize");
+    };
+    let (_, _, whole) = task::run_with_graph(&path, &[7], &TOKENS, encode_packed_ops);
+    let (_, _, chunked) = task::run_with_graph(&path, &[2, 1, 2, 2], &TOKENS, encode_packed_ops);
+    check_independent_reference(&bytes, &whole, &chunked);
+}
+
 #[test]
 fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
     let bytes = MixedQwen4Fixture::new().single_file();

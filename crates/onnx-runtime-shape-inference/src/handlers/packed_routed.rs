@@ -136,8 +136,12 @@ pub fn register(reg: &mut InferenceRegistry) {
                     op: ctx.node.op_type.clone(),
                     detail,
                 })?;
-            if let ([_, n, _], Some([m, _]), Some([_, selections])) =
-                (metadata.shape(), ctx.input_shape(0), ctx.input_shape(2))
+            let tokens = match ctx.input_shape(0) {
+                Some([m, _] | [m, _, _]) => Some(m),
+                _ => None,
+            };
+            if let ([_, n, _], Some(m), Some([_, selections])) =
+                (metadata.shape(), tokens, ctx.input_shape(2))
             {
                 ctx.set_output(
                     0,

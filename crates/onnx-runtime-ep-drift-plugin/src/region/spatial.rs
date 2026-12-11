@@ -95,7 +95,11 @@ pub(super) fn pool(
             format!("if (sum != 0.0f) sum = pow(sum, 1.0f / ucl::Convert<float>({power}));"),
         ),
     };
-    let init = if max_pool { "-10000.0f" } else { "0.0f" };
+    let init = if max_pool {
+        "ucl::Reinterpret<uint, float>(0xff800000u)"
+    } else {
+        "0.0f"
+    };
     let code = format!(
         r#"{START}
   int top = y * {sh} - {pt};

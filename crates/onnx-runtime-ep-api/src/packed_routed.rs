@@ -268,6 +268,24 @@ pub fn packed_group_layout(
     x: &[TensorView],
     y: &[TensorMut],
 ) -> Result<GroupLayout> {
+    packed_group_layout_impl(metadata, x, y, false)
+}
+
+/// Packed projection geometry allowing multiple activation slots per token.
+pub fn packed_group_slot_layout(
+    metadata: &Metadata,
+    x: &[TensorView],
+    y: &[TensorMut],
+) -> Result<GroupLayout> {
+    packed_group_layout_impl(metadata, x, y, true)
+}
+
+fn packed_group_layout_impl(
+    metadata: &Metadata,
+    x: &[TensorView],
+    y: &[TensorMut],
+    allow_slots: bool,
+) -> Result<GroupLayout> {
     let [a, packed, idx] = x else {
         return Err(EpError::KernelFailed("PackedGroupedMatMul: expected activation, packed weights and group indices; bind all three inputs".into()));
     };
@@ -278,7 +296,7 @@ pub fn packed_group_layout(
     };
     let inputs = [a, packed, idx].map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()));
     let outputs = [OutputMetadata::tensor(out.dtype, out.shape)];
-    let layout = packed_group_metadata_layout(metadata, &inputs, &outputs)?;
+    let layout = packed_group_metadata_layout_impl(metadata, &inputs, &outputs, allow_slots)?;
     for (index, tensor) in x.iter().enumerate() {
         tensor.validate().map_err(|e| {
             EpError::KernelFailed(format!(
@@ -299,6 +317,24 @@ pub fn packed_group_metadata_layout(
     metadata: &Metadata,
     x: &[TensorMetadata<'_>],
     y: &[OutputMetadata<'_>],
+) -> Result<GroupLayout> {
+    packed_group_metadata_layout_impl(metadata, x, y, false)
+}
+
+/// Metadata-only geometry for packed projection with optional activation slots.
+pub fn packed_group_slot_metadata_layout(
+    metadata: &Metadata,
+    x: &[TensorMetadata<'_>],
+    y: &[OutputMetadata<'_>],
+) -> Result<GroupLayout> {
+    packed_group_metadata_layout_impl(metadata, x, y, true)
+}
+
+fn packed_group_metadata_layout_impl(
+    metadata: &Metadata,
+    x: &[TensorMetadata<'_>],
+    y: &[OutputMetadata<'_>],
+    allow_slots: bool,
 ) -> Result<GroupLayout> {
     let fail = |detail: &str| EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}"));
     let [a, packed, idx] = x else {
@@ -338,9 +374,24 @@ pub fn packed_group_metadata_layout(
             )));
         }
     }
+    let shared_geometry;
+    let activation = if let [rows, slots, depth] = a.shape
+        && allow_slots
+    {
+        if *slots == 0 || !matches!(idx.shape, [_, selections] if selections.is_multiple_of(*slots))
+        {
+            return Err(fail(
+                "activation slot count must be positive and divide the route count",
+            ));
+        }
+        shared_geometry = [*rows, *depth];
+        &shared_geometry[..]
+    } else {
+        a.shape
+    };
     group_layout_shapes(
         Op::GroupedMatMul { transposed: true },
-        a.shape,
+        activation,
         &[*groups, *n, *k],
         idx.shape,
         None,

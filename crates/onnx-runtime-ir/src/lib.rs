@@ -47,6 +47,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine_gather;
+pub mod ai_ggml;
 mod arena;
 pub mod attention_vjp;
 pub mod causal_conv_with_state;
@@ -63,6 +64,7 @@ mod einsum;
 mod error;
 pub mod eye_like;
 pub mod gemm;
+pub mod gguf_functions;
 mod graph;
 mod graph_extraction;
 pub mod graph_io;

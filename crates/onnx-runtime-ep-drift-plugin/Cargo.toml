@@ -22,6 +22,7 @@ onnx-runtime-ep-cpu.workspace = true
 onnx-runtime-ir.workspace = true
 onnx-runtime-shape-inference.workspace = true
 onnx-runtime-optimizer.workspace = true
+onnx-runtime-quantization.workspace = true
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin" }
 onnx-runtime-session.workspace = true
 

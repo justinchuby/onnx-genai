@@ -9,6 +9,17 @@ pub const PACKED_OP: &str = "PackedGroupedMatMul";
 pub const PACKED_SWIGLU_OP: &str = "PackedGroupedSwiGLU";
 pub const PACKED_EXPERT_MLP_OP: &str = "PackedExpertMlp";
 
+/// The GGML import path opts into a skipped route without changing ONNX
+/// GroupedMatMul's nonnegative route contract.
+pub const SKIP_MINUS_ONE: &str = "skip_minus_one";
+
+pub fn skips_negative_one(node: &Node) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        PACKED_OP | PACKED_SWIGLU_OP | PACKED_EXPERT_MLP_OP
+    ) && node.attr(SKIP_MINUS_ONE).and_then(Attribute::as_int) == Some(1)
+}
+
 /// Activation, byte-encoded bank, integer routes, affine scales and optional
 /// byte-encoded zero points. GGUF banks retain only the first three operands.
 pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
