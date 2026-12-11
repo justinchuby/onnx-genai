@@ -321,6 +321,9 @@ pub fn input_dtype_constraints_for_op(
     static TEXT_STRING_INPUT: &[(usize, &[DataType])] = &[(0, STRING_ONLY)];
     static STRING_CONCAT_INPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, STRING_ONLY)];
     match (op_type, domain) {
+        (onnx_runtime_ir::storage_attention::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::storage_attention::INPUT_DTYPES
+        }
         ("ReverseSequence", "") => onnx_runtime_ep_api::reverse_sequence::INPUT_DTYPES,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::INPUT_DTYPES,
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
@@ -642,6 +645,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("QMoE", "com.microsoft") => F32_ONLY,
 
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_DTYPES,
+        (onnx_runtime_ir::storage_attention::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::storage_attention::DTYPES
+        }
 
         // Remaining pkg.nxrt._private custom ops: f32-only (fail closed).
         (_, onnx_runtime_ir::RUNTIME_DOMAIN) => F32_ONLY,
@@ -1598,13 +1604,22 @@ pub(crate) fn build_cpu_registry_with_resources(
     // softcap, and up to four outputs. Distinct from the contrib
     // `FusedAttention` above. The registry selects the newest revision at or
     // below the model opset; external KV lengths start at 24, windows at 25.
-    for since_version in [23, 24, 25] {
+    for since_version in onnx_runtime_ir::storage_attention::SOURCE_VERSIONS {
         rec.register(
             OpKey::new("Attention", "", u64::from(since_version)),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(attention::AttentionFactory { since_version }),
         );
     }
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::storage_attention::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(attention::StorageAttentionFactory),
+    );
     // The optimizer's exact-GELU fusion emits `com.microsoft::Gelu`; bind its
     // CPU kernel in the same contrib domain (there is no standard-domain `Gelu`
     // op, so it is registered only under `com.microsoft`).
@@ -4084,7 +4099,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 156
+                + 157
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()

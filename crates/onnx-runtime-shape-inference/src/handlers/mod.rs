@@ -27,6 +27,7 @@ mod roi_align;
 mod selection;
 mod sequence;
 mod signal;
+mod storage_attention;
 mod text;
 
 /// Normalise an ONNX axis (which may be negative) into `0..rank`.
@@ -58,6 +59,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
     custom_ops::register(registry);
     elementwise::register(registry);
     linalg::register(registry);
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::storage_attention::OP,
+        1,
+        storage_attention::infer,
+    );
     norm::register(registry);
     packed_routed::register(registry);
     movement::register(registry);

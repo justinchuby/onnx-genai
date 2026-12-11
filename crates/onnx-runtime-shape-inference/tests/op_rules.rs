@@ -2157,6 +2157,56 @@ fn attention_3d_reshapes_hidden_by_num_heads() {
 }
 
 #[test]
+fn storage_attention_keeps_query_and_independent_cache_dtypes() {
+    let mut n = with_attr(
+        with_domain(
+            node("StorageAttention", 6, 4),
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+        ),
+        "source_opset",
+        Attribute::Int(25),
+    );
+    n.inputs[3] = None;
+    let inputs = vec![
+        f32in(vec![c(2), c(6), c(3), c(13)]),
+        tin(DataType::Float16, vec![c(2), c(2), c(3), c(13)]),
+        tin(DataType::BFloat16, vec![c(2), c(2), c(3), c(7)]),
+        NodeIo::default(),
+        tin(DataType::Float16, vec![c(2), c(2), c(5), c(13)]),
+        tin(DataType::BFloat16, vec![c(2), c(2), c(5), c(7)]),
+    ];
+    let outs = run(&n, inputs.clone(), 1);
+    for (index, dtype) in [
+        DataType::Float32,
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float32,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(out_dtype(&outs[index..]), dtype);
+    }
+    assert_eq!(out_shape(&outs), vec![c(2), c(6), c(3), c(7)]);
+    assert_eq!(out_shape(&outs[1..]), vec![c(2), c(2), c(8), c(13)]);
+    assert_eq!(out_shape(&outs[2..]), vec![c(2), c(2), c(8), c(7)]);
+    assert_eq!(out_shape(&outs[3..]), vec![c(2), c(6), c(3), c(8)]);
+    let mut bad = inputs.clone();
+    bad[4] = tin(DataType::BFloat16, vec![c(2), c(2), c(5), c(13)]);
+    assert_invalid(
+        try_run(&n, bad, 1).unwrap_err(),
+        "StorageAttention",
+        "past input 4",
+    );
+    n.attributes.remove("source_opset");
+    assert_invalid(
+        try_run(&n, inputs, 1).unwrap_err(),
+        "StorageAttention",
+        "source_opset",
+    );
+}
+
+#[test]
 fn attention_gqa_present_uses_kv_heads() {
     // GQA: q_heads=4, kv_heads=2. present_key/value carry kv_heads, not q_heads.
     // Q [1,4,S,8], K [1,2,S,8], V [1,2,S,8].
@@ -8814,6 +8864,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
     ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
+    ("pkg.nxrt._private", "StorageAttention", 1),
     ("pkg.nxrt._private", "TransposedHalfMatMul", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
     ("pkg.onnax", "SumToShape", 1),
