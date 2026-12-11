@@ -400,7 +400,19 @@ pub(crate) fn emit_graph(
         shader::RouteRow::Encoded
     };
     let bytes = expert_bytes(&metadata);
-    let source = if let Some((up, _)) = &up {
+    const SPLIT_GROUPS: usize = 2;
+    const SPLIT_THREADS: u32 = 64;
+    // Split long single-token Q4_K dot products across two SIMD groups.
+    // Keep the gate and up partial sums inside the workgroup until SwiGLU.
+    let split = tokens == 1
+        && subgroup
+        && layout.k / Format::Q4K.block().0 >= 8
+        && metadata.format() == Format::Q4K
+        && up.as_ref().is_some_and(|(up, _)| up.format() == Format::Q4K)
+        && graph.supports_x_workgroup(SPLIT_THREADS)?;
+    let source = if split {
+        shader::split_swiglu(metadata.format(), bytes, layout.n, layout.k, SPLIT_GROUPS)
+    } else if let Some((up, _)) = &up {
         shader::separate_swiglu(
             (metadata.format(), bytes),
             (up.format(), expert_bytes(up)),
@@ -430,7 +442,9 @@ pub(crate) fn emit_graph(
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
     let slices = (columns as u32).div_ceil(4);
-    let (grid, group) = if subgroup {
+    let (grid, group) = if split {
+        ([SPLIT_THREADS, rows as u32, slices], Some([SPLIT_THREADS, 1, 1]))
+    } else if subgroup {
         ([32, rows as u32, slices], Some([32, 1, 1]))
     } else {
         ([rows as u32, 1, slices], None)

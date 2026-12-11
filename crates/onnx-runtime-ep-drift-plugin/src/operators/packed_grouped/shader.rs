@@ -127,6 +127,52 @@ pub(super) fn separate_swiglu(
     projection_source(&projections, true, 1, n, k, route_row, subgroup)
 }
 
+pub(super) fn split_swiglu(format: Format, bytes: usize, n: usize, k: usize, groups: usize) -> String {
+    let projections = dot(format, k, bytes, 0, 0, &["gate", "up"], true, true);
+    format!(r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float gates[{groups}][4];
+  threadgroup float ups[{groups}][4];
+  int local = ucl::GetLocalId<0>();
+  int group = local / 32;
+  int thread_lane = local % 32;
+  int lane = thread_lane / 8;
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int column = slice * 4 + lane;
+  int first_block = group * ({k} / 256) / {groups};
+  int end_block = (group + 1) * ({k} / 256) / {groups};
+  if (column >= {n}) end_block = first_block;
+  int4 route = args.routes.Read(0, 0, row / 2);
+  int slot = 2 * (row % 2);
+  int expert = route[slot];
+  int token = route[slot + 1];
+  {projections}
+  if (thread_lane % 8 == 0) {{
+    gates[group][lane] = gate;
+    ups[group][lane] = up;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 gate_sum = float4(0.0f);
+    float4 up_sum = float4(0.0f);
+    for (int part = 0; part < {groups}; ++part) {{
+      gate_sum += float4(gates[part][0], gates[part][1], gates[part][2], gates[part][3]);
+      up_sum += float4(ups[part][0], ups[part][1], ups[part][2], ups[part][3]);
+    }}
+    float4 result;
+    for (int lane = 0; lane < 4; ++lane) {{
+      float gate = gate_sum[lane];
+      float up = up_sum[lane];
+      {SWIGLU_LANE}
+    }}
+    args.output.Write(result, row, 0, slice);
+  }}
+}}
+"#)
+}
+
 // Preserve a four-lane multiply-add per selection, as in the separate mixture shader.
 pub(super) fn down_mixture(format: Format, n: usize, k: usize, bytes: usize) -> String {
     let projection = dot(format, k, bytes, 0, 0, &["gate"], true, false);
