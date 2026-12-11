@@ -2473,8 +2473,13 @@ mod tests {
                 b"gguf:q6_k",
                 static_shape([2, 32]),
             );
-            for (_, node) in sib_graph.nodes.iter_mut() {
-                node.attributes
+            let sib_node_ids: Vec<NodeId> = sib_graph.nodes.iter().map(|(id, _)| id).collect();
+            for node_id in sib_node_ids {
+                sib_graph
+                    .nodes
+                    .get_mut(node_id)
+                    .expect("live sibling node")
+                    .attributes
                     .insert(STREAM_DECODED_ROWS_ATTR.to_string(), Attribute::Int(1));
             }
             sib_graph.add_output(yq);
