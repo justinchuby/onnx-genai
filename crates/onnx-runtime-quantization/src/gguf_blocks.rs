@@ -288,6 +288,23 @@ fn decode_q5_k_block(block: &[u8], output: &mut [f32]) {
 }
 
 fn decode_q6_k_block(block: &[u8], output: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime detection establishes the specialized function's ISA.
+        unsafe { decode_q6_k_block_avx2(block, output) };
+        return;
+    }
+    decode_q6_k_block_portable(block, output);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_q6_k_block_avx2(block: &[u8], output: &mut [f32]) {
+    decode_q6_k_block_portable(block, output);
+}
+
+#[inline(always)]
+fn decode_q6_k_block_portable(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), Format::Q6K.block().1);
     debug_assert_eq!(output.len(), 256);
     let low_bits = &block[..128];
@@ -296,26 +313,41 @@ fn decode_q6_k_block(block: &[u8], output: &mut [f32]) {
     let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
 
     for half in 0..2 {
-        for lane in 0..32 {
-            let low = &low_bits[64 * half..][..64];
-            let high = high_bits[32 * half + lane];
-            let scale_base = 8 * half + lane / 16;
-            for quarter in 0..4 {
-                let packed = low[32 * (quarter & 1) + lane];
-                let packed_low = if quarter < 2 {
-                    packed & 0x0f
-                } else {
-                    packed >> 4
-                };
-                let quant = (packed_low | (((high >> (2 * quarter)) & 3) << 4)) as i8 - 32;
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(scales[scale_base + 2 * quarter] as i8) * f32::from(quant);
+        for quarter in 0..4 {
+            for group in 0..2 {
+                let scale = d * f32::from(scales[8 * half + 2 * quarter + group] as i8);
+                let low = &low_bits[64 * half + 32 * (quarter & 1) + 16 * group..][..16];
+                let high = &high_bits[32 * half + 16 * group..][..16];
+                let values = &mut output[128 * half + 32 * quarter + 16 * group..][..16];
+                let low_shift = if quarter < 2 { 0 } else { 4 };
+                let high_shift = 2 * quarter;
+                for ((value, &low), &high) in values.iter_mut().zip(low).zip(high) {
+                    let quant = ((low >> low_shift) & 15) | (((high >> high_shift) & 3) << 4);
+                    *value = scale * f32::from(quant as i8 - 32);
+                }
             }
         }
     }
 }
 
 fn decode_q4_k_block(block: &[u8], output: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime detection establishes the specialized function's ISA.
+        unsafe { decode_q4_k_block_avx2(block, output) };
+        return;
+    }
+    decode_q4_k_block_portable(block, output);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_q4_k_block_avx2(block: &[u8], output: &mut [f32]) {
+    decode_q4_k_block_portable(block, output);
+}
+
+#[inline(always)]
+fn decode_q4_k_block_portable(block: &[u8], output: &mut [f32]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
     // Each 32-lane subblock shares its scale, minimum and nibble plane.
@@ -338,6 +370,119 @@ fn decode_q4_k_block(block: &[u8], output: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn q6_k_original_lane_order(block: &[u8], output: &mut [f32]) {
+        let low_bits = &block[..128];
+        let high_bits = &block[128..192];
+        let scales = &block[192..208];
+        let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
+        for half in 0..2 {
+            for lane in 0..32 {
+                let low = &low_bits[64 * half..][..64];
+                let high = high_bits[32 * half + lane];
+                let scale_base = 8 * half + lane / 16;
+                for quarter in 0..4 {
+                    let packed = low[32 * (quarter & 1) + lane];
+                    let packed_low = if quarter < 2 {
+                        packed & 15
+                    } else {
+                        packed >> 4
+                    };
+                    let quant = (packed_low | (((high >> (2 * quarter)) & 3) << 4)) as i8 - 32;
+                    output[128 * half + 32 * quarter + lane] =
+                        d * f32::from(scales[scale_base + 2 * quarter] as i8) * f32::from(quant);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q6_k_contiguous_groups_preserve_original_lane_order_and_scale_rounding() {
+        let scale_classes = [0u16, 0x8000, 1, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0x7e00];
+        for seed in 0..256u32 {
+            let mut state = seed + 1;
+            let mut block = [0u8; 210];
+            for byte in &mut block {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (state >> 24) as u8;
+            }
+            block[208..].copy_from_slice(&scale_classes[seed as usize % 8].to_le_bytes());
+            let mut reference = [0.; 256];
+            q6_k_original_lane_order(&block, &mut reference);
+            for decode in [
+                decode_q6_k_block_portable as fn(&[u8], &mut [f32]),
+                decode_q6_k_block,
+            ] {
+                let mut actual = [0.; 256];
+                decode(&block, &mut actual);
+                for (lane, (&value, &expected)) in actual.iter().zip(&reference).enumerate() {
+                    assert!(
+                        value.to_bits() == expected.to_bits()
+                            || value.is_nan() && expected.is_nan(),
+                        "Q6_K seed={seed} lane={lane}: {value:?} versus {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "bounded cached-block decoder diagnostic; run through an owned host-lock harness"]
+    fn profile_original_k_blocks_reference_and_runtime_dispatch() {
+        use std::{hint::black_box, time::Instant};
+
+        type Decode = fn(&[u8], &mut [f32]);
+        let kind = std::env::var("NXRT_K_DIAGNOSTIC_FORMAT")
+            .expect("set NXRT_K_DIAGNOSTIC_FORMAT to q4_k or q6_k");
+        let (bytes, reference_decode, runtime_decode): (usize, Decode, Decode) = match kind.as_str()
+        {
+            "q4_k" => (144, decode_q4_k_block_portable, decode_q4_k_block),
+            "q6_k" => (210, q6_k_original_lane_order, decode_q6_k_block),
+            _ => panic!("NXRT_K_DIAGNOSTIC_FORMAT={kind:?}: select q4_k or q6_k"),
+        };
+        let path = std::env::var("NXRT_K_DIAGNOSTIC_BLOCKS")
+            .expect("set NXRT_K_DIAGNOSTIC_BLOCKS to extracted original K-format blocks");
+        let blocks = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read K-format diagnostic blocks {path:?}: {error}"));
+        assert!(
+            !blocks.is_empty()
+                && blocks.len() <= 4 * 1024 * 1024
+                && blocks.len().is_multiple_of(bytes),
+            "K-format diagnostic needs nonempty complete {bytes}-byte blocks, at most 4MiB"
+        );
+        let mut reference = [0.; 256];
+        let mut output = [0.; 256];
+        for block in blocks.chunks_exact(bytes) {
+            reference_decode(block, &mut reference);
+            runtime_decode(block, &mut output);
+            assert_eq!(reference.map(f32::to_bits), output.map(f32::to_bits));
+        }
+        for (arm, decode) in [
+            ("reference", reference_decode),
+            ("runtime", runtime_decode),
+            ("runtime", runtime_decode),
+            ("reference", reference_decode),
+            ("reference", reference_decode),
+            ("runtime", runtime_decode),
+        ] {
+            let decode = black_box(decode);
+            let start = Instant::now();
+            // Synchronous decoder calls only: no disk, allocation, GEMM,
+            // scheduling or model inference is included in this window.
+            for _ in 0..64 {
+                for block in blocks.chunks_exact(bytes) {
+                    decode(black_box(block), black_box(&mut output));
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            eprintln!(
+                "K_DECODE_DIAGNOSTIC format={kind} arm={arm} blocks={} elapsed_s={elapsed:.9}",
+                64 * blocks.len() / bytes
+            );
+            black_box(output);
+        }
+    }
+
     #[test]
     fn q4_k_subblocks_preserve_scalar_rounding_and_all_scale_bits() {
         // Exercise every packed scale/minimum bit, both nibble planes, signed
@@ -357,6 +502,14 @@ mod tests {
             let dmin = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
             let mut actual = [0.; 256];
             dequantize_gguf_block(Format::Q4K, &block, &mut actual).unwrap();
+            let mut portable = [0.; 256];
+            decode_q4_k_block_portable(&block, &mut portable);
+            for (lane, (&value, &reference)) in actual.iter().zip(&portable).enumerate() {
+                assert!(
+                    value.to_bits() == reference.to_bits() || value.is_nan() && reference.is_nan(),
+                    "runtime/portable mismatch seed={seed} lane={lane}: {value:?} versus {reference:?}"
+                );
+            }
             for (j, actual) in actual.into_iter().enumerate() {
                 let (scale, minimum) = q4_k_scale_min(&block[4..16], j / 32);
                 let quant = (block[16 + j / 64 * 32 + j % 32] >> (4 * (j / 32 % 2))) & 15;

@@ -219,6 +219,9 @@ pub struct PackedMatMul {
     pub single_row: bool,
     pub format: String,
     pub packed_shape: [usize; 3],
+    /// Activation arithmetic declared on the source decode, if any. Consumers
+    /// must carry it to the lowered projection or decline the fusion.
+    pub declared_arithmetic: Option<crate::packed_arithmetic::ActivationArithmetic>,
 }
 
 impl PackedMatMul {
@@ -297,14 +300,16 @@ impl PackedMatMul {
         )?);
         if dq.op_type != "DequantizePacked"
             || graph.effective_opset(dq).unwrap_or(0) < 29
-            || !dq
-                .attributes
-                .keys()
-                .all(|s| matches!(s.as_str(), "format" | "shape" | "output_dtype"))
+            || !dq.attributes.keys().all(|s| {
+                matches!(s.as_str(), "format" | "shape" | "output_dtype")
+                    || crate::packed_arithmetic::is_attribute(s)
+            })
             || !matches!(dq.attr("output_dtype"), None | Some(Attribute::Int(1)))
         {
             return Err("expected standard DequantizePacked with Float32 output");
         }
+        let declared_arithmetic = crate::packed_arithmetic::ActivationArithmetic::declared(dq)
+            .map_err(|_| "invalid declared packed activation arithmetic")?;
         let [Some(weight)] = dq.inputs.as_slice() else {
             return Err("DequantizePacked requires one packed input");
         };
@@ -361,6 +366,7 @@ impl PackedMatMul {
             single_row: leading.iter().all(|d| *d == Dim::Static(1)),
             format: format.to_owned(),
             packed_shape: [n, k / width, bytes],
+            declared_arithmetic,
         })
     }
 }

@@ -107,6 +107,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
                             assert!(values[1] > 0.);
                             assert_eq!(kernel.node_state.cache.activity(), (0, 0));
                         }
+                        ActivationArithmetic::Q8K => unreachable!("Q8_0 weights only"),
                     }
                 }
             }
@@ -171,4 +172,73 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
         .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
         .unwrap();
     assert!(y.to_f32().iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
+    use onnx_runtime_ir::dequantize_packed::Format;
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    let (k, n, rows) = (300usize, 13usize, 3usize);
+    let format = BlockFormat::Onnx(Format::Q4K);
+    let mut w = packed_for_format(format, 1, n, k);
+    for block in w.chunks_exact_mut(format.block_bytes()) {
+        block[2..4].copy_from_slice(&half::f16::from_f32(0.0625).to_le_bytes());
+    }
+    let blocks = k.div_ceil(format.qk());
+    let rows8_bytes = blocks * 1216;
+    let b = Owned::u8(&[n, blocks, format.block_bytes()], &w);
+    let x: Vec<f32> = (0..rows * k)
+        .map(|i| ((i * 31 % 89) as f32 - 44.) / 9.)
+        .collect();
+    let a = Owned::f32(&[rows, k], &x);
+    let bias = Owned::f32(&[n], &(0..n).map(|i| i as f32 - 6.).collect::<Vec<_>>());
+    // `expect_rows8`: whether the governed persistent repack must be built
+    // once and then reused; otherwise no repack may be retained.
+    let run = |constant: bool, memory: crate::DerivedWeightMemory, expect_rows8: bool| {
+        let kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            arithmetic: ActivationArithmetic::Q8K,
+            k,
+            n,
+            format,
+            packed_b_constant: constant,
+            prepared_projection: std::cell::RefCell::new(None),
+            node_state: BlockNodeState::new(WeightCache::new(memory, 1 << 20)),
+        };
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let mut y = Owned::zeros_f32(&[rows, n]);
+            kernel
+                .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
+                .unwrap();
+            results.push(y.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(kernel.node_state.cache.activity(), (0, 0));
+        if expect_rows8 {
+            assert_eq!(kernel.node_state.rows8.stats(), (1, rows8_bytes));
+            assert_eq!(kernel.node_state.rows8.activity(), (1, 1));
+        } else {
+            assert_eq!(kernel.node_state.rows8.stats(), (0, 0));
+            assert_eq!(kernel.node_state.rows8.activity().1, 0);
+        }
+        results.remove(0)
+    };
+    let streamed = run(false, Default::default(), false);
+    assert!(streamed.iter().all(|&v| f32::from_bits(v).is_finite()));
+    assert_eq!(run(true, Default::default(), true), streamed);
+
+    // A governed budget one byte short declines the repack before building
+    // it; execution falls back to original-layout dots with identical bits.
+    let short = LedgerGovernor::new(LeaseLedger::new(0, rows8_bytes as u64 - 1, 0));
+    let memory = crate::DerivedWeightMemory::governed(&short, HolderId::new(13)).unwrap();
+    assert_eq!(run(true, memory, false), streamed);
+    assert_eq!(short.used(Tier::Host), 0);
+
+    // An exact budget grants it; the lease is returned when the node drops.
+    let exact = LedgerGovernor::new(LeaseLedger::new(0, rows8_bytes as u64, 0));
+    let memory = crate::DerivedWeightMemory::governed(&exact, HolderId::new(13)).unwrap();
+    assert_eq!(run(true, memory, true), streamed);
+    assert_eq!(exact.used(Tier::Host), 0);
 }

@@ -34,7 +34,12 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
     let [Some(x), Some(w), Some(routes)] = packed.inputs.as_slice() else {
         return None;
     };
-    if packed.outputs.as_slice() != [Some(value)] {
+    if packed.outputs.as_slice() != [Some(value)]
+        // The fused SwiGLU kernels compute float32 activations only; keep a
+        // declared integer projection standalone where it is honored.
+        || onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(&packed)
+            != Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
+    {
         return None;
     }
     source.push(node.id);
@@ -297,5 +302,99 @@ impl OptimizationPass for PackedGroupedSwiGluFusion {
                 .or_insert(1);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gated(arithmetic: Option<(&str, i64)>) -> Graph {
+        let shape = |dims: &[usize]| dims.iter().copied().map(Dim::Static).collect();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 24);
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, shape(&[3, 32]));
+        let routes = graph.create_named_value("routes", DataType::Int64, shape(&[3, 2]));
+        let gate_bank = graph.create_named_value("gate_bank", DataType::Uint8, shape(&[272]));
+        let up_bank = graph.create_named_value("up_bank", DataType::Uint8, shape(&[272]));
+        let projected = || shape(&[3, 2, 4]);
+        let gate = graph.create_value(DataType::Float32, projected());
+        let up = graph.create_value(DataType::Float32, projected());
+        let activated = graph.create_value(DataType::Float32, projected());
+        let output = graph.create_named_value("output", DataType::Float32, projected());
+        for value in [x, routes, gate_bank, up_bank] {
+            graph.add_input(value);
+        }
+        graph.add_output(output);
+        for (bank, projected) in [(gate_bank, gate), (up_bank, up)] {
+            let mut node = Node::new(
+                NodeId(0),
+                PACKED_OP,
+                vec![Some(x), Some(bank), Some(routes)],
+                vec![projected],
+            );
+            node.domain = RUNTIME_DOMAIN.into();
+            node.version = Some(1);
+            node.attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![2, 4, 32]));
+            if let Some((name, layout)) = arithmetic {
+                node.attributes.insert(
+                    onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                    Attribute::String(name.as_bytes().to_vec()),
+                );
+                node.attributes.insert(
+                    onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+                    Attribute::Int(layout),
+                );
+            }
+            graph.insert_node(node);
+        }
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(gate)],
+            vec![activated],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(activated), Some(up)],
+            vec![output],
+        ));
+        graph
+    }
+
+    #[test]
+    fn swiglu_fuses_float32_projections_and_declines_declared_integer_arithmetic() {
+        for (arithmetic, fused) in [
+            (None, true),
+            (Some(("float32", 1)), true),
+            (Some(("q8_0", 2)), false),
+            (Some(("q8_k", 3)), false),
+        ] {
+            let mut graph = gated(arithmetic);
+            PackedGroupedSwiGluFusion::selecting(|_| true)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let swiglu = graph
+                .nodes
+                .values()
+                .filter(|node| node.op_type == PACKED_SWIGLU_OP)
+                .count();
+            let standalone = graph
+                .nodes
+                .values()
+                .filter(|node| node.op_type == PACKED_OP)
+                .count();
+            assert_eq!(
+                (swiglu, standalone),
+                if fused { (1, 0) } else { (0, 2) },
+                "{arithmetic:?}"
+            );
+            graph.validate().unwrap();
+        }
     }
 }

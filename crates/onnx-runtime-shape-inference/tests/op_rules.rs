@@ -9024,3 +9024,56 @@ fn squeeze_explicit_symbolic_axes_preserve_bool_scalar_and_retained_symbols() {
     );
     assert_eq!(out_shape(&out), vec![sym(1), c(0)]);
 }
+
+#[test]
+fn packed_grouped_ops_validate_activation_arithmetic_before_shape() {
+    for op in [
+        onnx_runtime_ir::quantized_grouped::PACKED_OP,
+        onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP,
+    ] {
+        let base = with_attr(
+            with_attr(
+                with_domain(node(op, 3, 1), onnx_runtime_ir::RUNTIME_DOMAIN),
+                "format",
+                Attribute::String(b"gguf:q8_0".to_vec()),
+            ),
+            "shape",
+            Attribute::Ints(vec![2, 4, 32]),
+        );
+        let inputs = || {
+            vec![
+                f32in(vec![c(3), c(32)]),
+                tin(DataType::Uint8, vec![c(272)]),
+                tin(DataType::Int64, vec![c(3), c(2)]),
+            ]
+        };
+        let declared = |arithmetic: &str, layout: i64| {
+            with_attr(
+                with_attr(
+                    base.clone(),
+                    "activation_arithmetic",
+                    Attribute::String(arithmetic.as_bytes().to_vec()),
+                ),
+                "block_layout_version",
+                Attribute::Int(layout),
+            )
+        };
+        for valid in [base.clone(), declared("float32", 1), declared("q8_0", 2)] {
+            let outs = run(&valid, inputs(), 1);
+            assert_eq!(out_shape(&outs), [c(3), c(2), c(4)], "{op}");
+        }
+        for (invalid, reason) in [
+            (declared("q8", 2), "must be the UTF-8 string"),
+            (
+                declared("q8_0", 1),
+                "block_layout_version must be integer 2",
+            ),
+            (
+                declared("q8_k", 2),
+                "block_layout_version must be integer 3",
+            ),
+        ] {
+            assert_invalid(try_run(&invalid, inputs(), 1).unwrap_err(), op, reason);
+        }
+    }
+}
