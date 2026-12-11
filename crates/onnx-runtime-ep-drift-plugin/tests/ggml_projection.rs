@@ -2589,3 +2589,128 @@ fn check_skipped_experts(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_gated_delta_broadcast_cpu() -> anyhow::Result<()> {
+    check_delta_broadcast(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_gated_delta_broadcast_metal() -> anyhow::Result<()> {
+    check_delta_broadcast(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_delta_broadcast(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for replay in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut ports = Vec::new();
+        let mut inputs = Vec::new();
+        let mut input = |name, dtype, shape: &[usize], value| {
+            let id = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+            graph.add_input(id);
+            inputs.push(Some(id));
+            ports.push((name, value));
+        };
+        let q = [1., 2., 1., 3., 2., 2., 2., 3.];
+        let v: Vec<_> = (1..=32).map(|i| i as f32 / 8.).collect();
+        let pk = [0., 1., 1., 0.].repeat(4);
+        let pv = [2., 4.].repeat(16);
+        for (name, shape, values) in [
+            ("q", &[2, 1, 4][..], &q[..]),
+            ("k", &[1, 1, 4], &[1., 0., 0., 1.]),
+            ("v", &[4, 1, 8], &v),
+            ("state", &[4, 4, 2, 2], &[0.; 64]),
+            ("decay", &[4, 1, 4], &[0.; 16]),
+            ("beta", &[4, 1, 4], &[1.; 16]),
+        ] {
+            input(
+                name,
+                DataType::Float32,
+                shape,
+                Tensor::from_f32(shape, values)?,
+            );
+        }
+        if replay {
+            for (name, shape, values) in [
+                ("pk", &[4, 1, 4][..], pk.as_slice()),
+                ("pv", &[4, 1, 8], pv.as_slice()),
+                ("pg", &[4, 1, 4], &[0.; 16]),
+                ("pb", &[4, 1, 4], &[1.; 16]),
+            ] {
+                input(
+                    name,
+                    DataType::Float32,
+                    shape,
+                    Tensor::from_f32(shape, values)?,
+                );
+            }
+            let counts: Vec<_> = [0i32, 1, 0, 1]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect();
+            input(
+                "counts",
+                DataType::Int32,
+                &[4],
+                Tensor::from_raw(DataType::Int32, vec![4], &counts)?,
+            );
+        }
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4, 1, 8]));
+        let state =
+            graph.create_named_value("present", DataType::Float32, static_shape([4, 4, 2, 2]));
+        graph.add_output(y);
+        graph.add_output(state);
+        let op = if replay {
+            ai_ggml::GATED_DELTA_NET_REPLAY
+        } else {
+            ai_ggml::GATED_DELTA_NET
+        };
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y, state]);
+        node.domain = ai_ggml::DOMAIN.into();
+        for (name, size) in [("num_heads", 4), ("q_num_heads", 2), ("k_num_heads", 2)] {
+            node.attributes.insert(name.into(), Attribute::Int(size));
+        }
+        node.attributes.insert("scale".into(), Attribute::Float(1.));
+        let mut invalid = node.clone();
+        invalid
+            .attributes
+            .insert("k_num_heads".into(), Attribute::Int(3));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &invalid)
+                .unwrap_err()
+                .contains("positive divisor")
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let feeds: Vec<_> = ports.iter().map(|(name, tensor)| (*name, tensor)).collect();
+        let result = session.run(&feeds)?;
+        let mut expected_state = [0.; 64];
+        let mut expected_y = [0.; 32];
+        for batch in 0..4 {
+            for head in 0..4 {
+                let key = head % 2;
+                let query = &q[(batch / 2 * 2 + head % 2) * 2..][..2];
+                let y = (batch * 4 + head) * 2;
+                let s = y * 2;
+                for channel in 0..2 {
+                    expected_state[s + key * 2 + channel] = v[y + channel];
+                    expected_y[y + channel] = query[key] * v[y + channel];
+                    if replay && batch % 2 == 1 {
+                        expected_state[s + (1 - key) * 2 + channel] = pv[y + channel];
+                        expected_y[y + channel] += query[1 - key] * pv[y + channel];
+                    }
+                }
+            }
+        }
+        assert_eq!(result[0].to_vec_f32(), expected_y, "replay={replay}");
+        assert_eq!(result[1].to_vec_f32(), expected_state, "replay={replay}");
+    }
+    Ok(())
+}

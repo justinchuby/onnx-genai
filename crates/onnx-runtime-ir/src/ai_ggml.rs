@@ -577,7 +577,7 @@ fn lower_ssm_conv(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
-fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
+fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let [
         Some(q),
         Some(k),
@@ -592,12 +592,13 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
     let [Some(y), Some(present)] = node.outputs.as_slice() else {
         return Err("GatedDeltaNet requires Y and present state outputs".into());
     };
-    if node
-        .attributes
-        .keys()
-        .any(|key| !matches!(key.as_str(), "num_heads" | "scale"))
-    {
-        return Err("remove unsupported GatedDeltaNet attributes; use num_heads and scale".into());
+    if node.attributes.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "num_heads" | "q_num_heads" | "k_num_heads" | "scale"
+        )
+    }) {
+        return Err("remove unsupported GatedDeltaNet attributes; use num_heads, optional q_num_heads and k_num_heads, and scale".into());
     }
     let heads = node
         .attr("num_heads")
@@ -629,6 +630,23 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
     }
     let mut lowered = node.clone();
+    for (slot, input, attr) in [(0, *q, "q_num_heads"), (1, *k, "k_num_heads")] {
+        let source_heads = delta_source_heads(node, attr, heads as usize)?;
+        let depth = graph
+            .value(*state)
+            .tensor_shape()
+            .and_then(|s| s.get(2))
+            .and_then(|d| d.as_static());
+        lowered.inputs[slot] = Some(expand_delta_input(
+            graph,
+            input,
+            *v,
+            heads as usize,
+            source_heads,
+            depth,
+        )?);
+        lowered.attributes.remove(attr);
+    }
     lowered.domain.clear();
     lowered.op_type = "LinearAttention".into();
     lowered.version = Some(29);
@@ -643,6 +661,95 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
         Attribute::String(b"gated_delta".to_vec()),
     );
     Ok(lowered)
+}
+
+fn delta_source_heads(node: &Node, attr: &str, heads: usize) -> Result<usize, String> {
+    if let Some(value) = node.attr(attr) {
+        value
+            .as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0 && heads.is_multiple_of(n))
+            .ok_or_else(|| {
+                format!("set GatedDeltaNet {attr} to a positive divisor of num_heads ({heads})")
+            })
+    } else {
+        Ok(heads)
+    }
+}
+
+fn expand_delta_input(
+    graph: &mut Graph,
+    input: ValueId,
+    batch_reference: ValueId,
+    heads: usize,
+    source_heads: usize,
+    depth: Option<usize>,
+) -> Result<ValueId, String> {
+    let dim = |id, axis| {
+        graph
+            .value(id)
+            .tensor_shape()?
+            .get(axis)
+            .and_then(|d: &crate::Dim| d.as_static())
+    };
+    let batches = match (dim(input, 0), dim(batch_reference, 0)) {
+        (Some(from), Some(to)) if from != to => {
+            if from == 0 || to == 0 || !to.is_multiple_of(from) {
+                return Err("GatedDeltaNet Q/K batch must be a positive divisor of V batch".into());
+            }
+            Some((from, to))
+        }
+        _ => None,
+    };
+    let head_index = if source_heads == heads {
+        None
+    } else {
+        let from_width = dim(input, 2);
+        let width = depth
+            .or_else(|| {
+                from_width
+                    .filter(|&n| n.is_multiple_of(source_heads))
+                    .map(|n| n / source_heads)
+            })
+            .filter(|&n| n > 0)
+            .ok_or("declare Q/K width or state depth when broadcasting GatedDeltaNet heads")?;
+        let out_width = heads
+            .checked_mul(width)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or("GatedDeltaNet broadcast width exceeds index capacity")?;
+        if from_width.is_some_and(|n| n != source_heads * width) {
+            return Err(
+                "GatedDeltaNet Q/K width must equal its head count times state depth".into(),
+            );
+        }
+        Some(
+            (0..out_width)
+                .map(|i| (i % (source_heads * width)) as i64)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut x = input;
+    if let Some((from, to)) = batches {
+        let indices = int64_vector(
+            graph,
+            &(0..to)
+                .map(|i| (i / (to / from)) as i64)
+                .collect::<Vec<_>>(),
+        );
+        x = emit_float_node(graph, "Gather", 13, vec![Some(x), Some(indices)]);
+    }
+    if let Some(indices) = head_index {
+        let indices = int64_vector(graph, &indices);
+        x = emit_node(
+            graph,
+            "Gather",
+            13,
+            vec![Some(x), Some(indices)],
+            DataType::Float32,
+            [("axis", Attribute::Int(2))],
+        );
+    }
+    Ok(x)
 }
 
 fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, String> {
@@ -664,6 +771,21 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         Some(Attribute::Int(1)) => true,
         _ => return Err("set GatedDeltaNetReplay keep to integer 0 or 1".into()),
     };
+    let heads = next
+        .attr("num_heads")
+        .and_then(Attribute::as_int)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or("set GatedDeltaNet num_heads to a positive integer")?;
+    let pending_heads = delta_source_heads(&next, "k_num_heads", heads)?;
+    let depth = next
+        .inputs
+        .get(3)
+        .copied()
+        .flatten()
+        .and_then(|id| graph.value(id).tensor_shape())
+        .and_then(|s| s.get(2))
+        .and_then(|d| d.as_static());
     let mut next = lower_gated_delta_net(graph, &next)?;
     let counts_port = graph.value(*counts);
     if counts_port.dtype != DataType::Int32
@@ -765,7 +887,8 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         [],
     );
     let zero = glu_scalar(graph, 0.0);
-    let [k, v, decay, beta] = [*pk, *pv, *pg, *pb].map(|port| {
+    let pending_k = expand_delta_input(graph, *pk, *pv, heads, pending_heads, depth)?;
+    let [k, v, decay, beta] = [pending_k, *pv, *pg, *pb].map(|port| {
         emit_float_node(
             graph,
             "Where",

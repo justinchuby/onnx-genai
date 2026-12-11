@@ -281,3 +281,12 @@ weight-scale case checks that skipped output remains zero with a NaN
 scalar scale. The pinned ggml CPU reference returned the same skipped
 rows and route order for both `ggml_mul_mat_id` and
 `ggml_mul_mat_id_ext`.
+
+### Gated Delta Net head and sequence broadcasting
+
+The fixture expands two Q and K heads across four V heads with tiled
+head indexing. It also expands two Q sequences and one K sequence
+across four V sequences. The replay case has one pending token for two
+of those sequences and a separate pending K bank with two heads. The
+pinned ggml CPU operator independently matched each output and final
+state, accounting for ggml's fixed scale and transposed state layout.

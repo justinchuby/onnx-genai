@@ -150,23 +150,29 @@ and finite positive FLOAT `scale`. For each head and token, the recurrence is
 Later prompt tokens consume the preceding state in the same way.
 
 The importer selects LinearAttention-29 with the gated-delta update rule
-and equal Q/K/V head counts. An exporter converting raw ggml state must
+after expanding Q and K to the V head count when needed. Optional positive
+integer `q_num_heads` and `k_num_heads` default to `num_heads` and must
+divide it. Q and K are `[Bq,T,Hq*D]` and `[Bk,T,Hk*D]`. Each V head
+`h` maps to Q head `h % Hq` and K head `h % Hk`. Statically declared
+Q/K batch counts may divide the V batch count. V sequence `b` reads
+Q sequence `floor(b/(B/Bq))` and K sequence `floor(b/(B/Bk))`.
+An exporter converting raw ggml state must
 transpose its stored value-major state and separate the packed output
 and final state. For ggml parity, set `scale = 1/sqrt(D)`. This v1
-signature covers equal heads, scalar decay, and final state. Per-channel
+signature covers scalar decay and final state. Per-channel
 gates, replay inputs, and snapshot trajectories are outside this signature.
 
 ## GatedDeltaNetReplay (version 1)
 
-Append pending K and V `[B, P, H*D]`, pending log decay and beta
+Append pending K `[B,P,Hk*D]` and V `[B,P,H*D]`, pending log decay and beta
 `[B, P, H]`, and INT32 replay counts `[B]` to the six GatedDeltaNet
 inputs. All pending tensors use the same positive static capacity `P`.
 Each sequence replays its first `count` pending tokens before evaluating the
 current chunk. Counts must lie in `[0, P]`. Pending token outputs are discarded.
 `Y` contains only the current chunk. With `keep=1` the state output is the
 committed state immediately after replay. With `keep=0` (default) it is the
-state after the current chunk. This signature uses scalar gates and equal head
-counts. Exporters split ggml's packed pending gates and beta into separate
+state after the current chunk. This signature uses scalar gates and the same
+head mapping as GatedDeltaNet. Exporters split ggml's packed pending gates and beta into separate
 tensors and transpose state as described for GatedDeltaNet.
 
 ## FlashAttnExt (version 1)
@@ -315,7 +321,7 @@ leaves backend fusion to the execution provider.
 ## Coverage gaps
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
-scales and Gated Delta Net per-channel gates, head broadcasting, and snapshot
+scales and Gated Delta Net per-channel gates and snapshot
 trajectories outside their scope. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.
