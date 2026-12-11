@@ -680,3 +680,7 @@ untouched row.
 Run `"$FIXTURE/ggml_projection" --cross-entropy` for the scalar loss and
 twelve logits gradients from four rows of dense labels. The logits include
 large positive and negative offsets, and the upstream gradient is negative.
+
+Run `"$FIXTURE/ggml_projection" --pool-2d-back` for max and average
+pooling gradients across two planes. Each result includes overlapping
+windows and horizontal padding.

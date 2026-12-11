@@ -101,6 +101,17 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         infer_ggml_upscale,
     );
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::POOL_2D_BACK,
+        1,
+        |ctx| {
+            if let Some(shape) = ctx.input_shape(1) {
+                ctx.set_output(0, onnx_runtime_ir::DataType::Float32, shape.to_vec());
+            }
+            Ok(())
+        },
+    );
     for kind in onnx_runtime_ir::ai_ggml::normalization::Kind::ALL {
         registry.register(
             onnx_runtime_ir::RUNTIME_DOMAIN,

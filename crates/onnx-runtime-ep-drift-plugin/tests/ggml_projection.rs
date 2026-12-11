@@ -8036,3 +8036,56 @@ fn check_cross_entropy(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_pool_2d_back_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 1, 4]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3]));
+    graph.add_input(dy);
+    graph.add_input(x);
+    for mode in ["max", "average"] {
+        let dx = graph.create_named_value(mode, DataType::Float32, static_shape([2, 2, 3]));
+        graph.add_output(dx);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::POOL_2D_BACK,
+            vec![Some(dy), Some(x)],
+            vec![dx],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+        node.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![2, 2]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0]));
+        let error = ai_ggml::lower(&mut graph, &node).expect_err("reject DY with wrong width");
+        assert!(error.contains("expected [2, 1, 2]"), "{error}");
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 1]));
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let dy = Tensor::from_f32(&[2, 1, 4], &[4., 8., 12., 16., -4., -8., -12., -16.])?;
+    let x = Tensor::from_f32(
+        &[2, 2, 3],
+        &[3., 3., 0., 3., 2., 1., -1., -1., -3., -2., -1., -3.],
+    )?;
+    let outputs = session.run(&[("dy", &dy), ("x", &x)])?;
+    // ggml_projection --pool-2d-back.
+    let expected = [
+        [12., 12., 0., 0., 0., 16., -12., -12., -16., 0., 0., 0.],
+        [3., 5., 7., 3., 5., 7., -3., -5., -7., -3., -5., -7.],
+    ];
+    assert_eq!(outputs.len(), expected.len());
+    for (output, expected) in outputs.iter().zip(expected) {
+        assert_eq!(output.shape, [2, 2, 3]);
+        assert_eq!(output.to_vec_f32(), expected);
+    }
+    Ok(())
+}

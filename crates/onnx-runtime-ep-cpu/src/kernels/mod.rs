@@ -2008,6 +2008,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(ggml_upscale::Factory),
     );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::POOL_2D_BACK,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(pooling::Pool2dBackFactory),
+    );
     for kind in onnx_runtime_ir::ai_ggml::normalization::Kind::ALL {
         rec.register(
             OpKey::new(kind.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),

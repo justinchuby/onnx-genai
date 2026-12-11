@@ -1887,7 +1887,33 @@ static void cross_entropy_reference(void) {
     ggml_free(ctx);
 }
 
+static void pool_2d_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize Pool2dBack graph");
+    const float x[] = {3, 3, 0, 3, 2, 1, -1, -1, -3, -2, -1, -3};
+    const float dy[] = {4, 8, 12, 16, -4, -8, -12, -16};
+    struct ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 2, 2);
+    struct ggml_tensor *grad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 1, 2);
+    memcpy(input->data, x, sizeof(x));
+    memcpy(grad->data, dy, sizeof(dy));
+    const enum ggml_op_pool modes[] = {GGML_OP_POOL_MAX, GGML_OP_POOL_AVG};
+    for (int i = 0; i < 2; ++i) {
+        struct ggml_tensor *out = ggml_pool_2d_back(ctx, grad, input, modes[i], 2, 2, 1, 1, 1, 0);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU Pool2dBack failed");
+        for (int j = 0; j < 12; ++j) printf("%.9g, ", ((const float *)out->data)[j]);
+        puts("");
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--pool-2d-back") == 0) {
+        pool_2d_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--cross-entropy") == 0) {
         cross_entropy_reference();
         return 0;

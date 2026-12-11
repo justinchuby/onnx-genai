@@ -19,7 +19,7 @@ mod layout;
 pub mod movement;
 pub mod normalization;
 mod out_prod;
-mod pooling;
+pub mod pooling;
 mod quantized;
 mod recurrent;
 pub mod reduction;
@@ -124,6 +124,7 @@ pub const TRI: &str = "Tri";
 pub const PAD_REFLECT_1D: &str = "PadReflect1d";
 pub const ROLL: &str = "Roll";
 pub const POOL_1D: &str = "Pool1d";
+pub const POOL_2D_BACK: &str = "Pool2dBack";
 pub const POOL_2D: &str = "Pool2d";
 pub const COL2IM_1D: &str = "Col2Im1d";
 pub const CONV_TRANSPOSE_1D: &str = "ConvTranspose1d";
@@ -218,6 +219,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         FILL => return signal::lower_fill(graph, node),
         ARANGE => return signal::lower_arange(graph, node),
         PAD_REFLECT_1D | ROLL => return layout::lower(graph, node),
+        POOL_2D_BACK => return pooling::lower_back(graph, node),
         POOL_1D | POOL_2D => return pooling::lower(graph, node),
         COL2IM_1D => return col2im::lower(graph, node),
         CONV_TRANSPOSE_1D | CONV_TRANSPOSE_2D => return conv_transpose::lower(graph, node),

@@ -501,6 +501,18 @@ finite lower bound `-FLT_MAX`. Its NaN handling follows the selected
 ONNX pooling implementation. Ordered NaN behavior of the ggml CPU loop
 is outside this lowering's parity coverage.
 
+### Pool2dBack (version 1)
+
+`Pool2dBack(DY, X)` takes FLOAT input X and FLOAT upstream gradient DY
+with the spatial shape implied by `Pool2d(X)`. It uses the same
+`mode`, `kernel_shape`, `strides`, and symmetric `pads` attributes.
+Native CPU returns FLOAT DX with X's shape. Average mode divides by
+the full kernel area and contributes only to valid input coordinates.
+Max mode starts at the ggml floor `-FLT_MAX` and routes the gradient
+to the first maximum above the floor for windows without NaNs.
+Overlapping windows accumulate in output row-major order.
+A window with no winner contributes no gradient.
+
 ## Im2Col (version 1)
 
 The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout

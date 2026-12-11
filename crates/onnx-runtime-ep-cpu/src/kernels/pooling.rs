@@ -1534,3 +1534,102 @@ mod tests {
         assert!(after > before, "Dilated pool did not reach scalar fallback");
     }
 }
+
+pub(super) struct Pool2dBackFactory;
+
+struct Pool2dBack {
+    window: onnx_runtime_ir::pooling::Window2d,
+    x_shape: Vec<usize>,
+    dy_shape: Vec<usize>,
+}
+
+fn pool_back_error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("Pool2dBack: {detail}"))
+}
+
+impl KernelFactory for Pool2dBackFactory {
+    fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let [dy, x] = input_shapes else {
+            return Err(pool_back_error("bind DY and X"));
+        };
+        let (window, dy_shape) =
+            onnx_runtime_ir::ai_ggml::pooling::backward_window(node, x).map_err(pool_back_error)?;
+        if *dy != dy_shape {
+            return Err(pool_back_error(format!(
+                "bind DY with shape {dy_shape:?}, got {dy:?}"
+            )));
+        }
+        Ok(Box::new(Pool2dBack {
+            window,
+            x_shape: x.clone(),
+            dy_shape,
+        }))
+    }
+}
+
+impl Kernel for Pool2dBack {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([dy, x], [dx]) = (inputs, outputs) else {
+            return Err(pool_back_error("bind DY, X and DX"));
+        };
+        if [dy.dtype, x.dtype, dx.dtype] != [DataType::Float32; 3]
+            || dy.shape != self.dy_shape
+            || x.shape != self.x_shape
+            || dx.shape != self.x_shape
+        {
+            return Err(pool_back_error(format!(
+                "bind FLOAT DY {:?} and FLOAT X and DX {:?}",
+                self.dy_shape, self.x_shape,
+            )));
+        }
+        let [.., height, width] = self.x_shape.as_slice() else {
+            return Err(pool_back_error("X must include height and width"));
+        };
+        let [.., oh, ow] = self.dy_shape.as_slice() else {
+            return Err(pool_back_error("DY must include output height and width"));
+        };
+        let dy = to_dense_f32_widen("Pool2dBack", dy)?;
+        let x = to_dense_f32_widen("Pool2dBack", x)?;
+        let mut grad = Vec::new();
+        grad.try_reserve_exact(x.len())
+            .map_err(|_| pool_back_error("cannot allocate DX; reduce the input shape"))?;
+        grad.resize(x.len(), 0.0_f32);
+        let w = self.window;
+        let area = (w.kernel[0] * w.kernel[1]) as f32;
+        let clip = |index: usize, axis: usize, extent: usize| {
+            let first = index as i64 * i64::from(w.strides[axis]) - i64::from(w.pads[axis]);
+            let last = first + i64::from(w.kernel[axis]);
+            first.clamp(0, extent as i64) as usize..last.clamp(0, extent as i64) as usize
+        };
+        for ((dy, x), dx) in dy
+            .chunks_exact(oh * ow)
+            .zip(x.chunks_exact(height * width))
+            .zip(grad.chunks_exact_mut(height * width))
+        {
+            for (i, &upstream) in dy.iter().enumerate() {
+                let window = clip(i / ow, 0, *height)
+                    .flat_map(|y| clip(i % ow, 1, *width).map(move |x| y * width + x));
+                if w.max {
+                    let mut max = -f32::MAX;
+                    let mut winner = None;
+                    for lane in window {
+                        if x[lane] <= max {
+                            continue;
+                        }
+                        max = x[lane];
+                        winner = Some(lane);
+                    }
+                    if let Some(lane) = winner {
+                        dx[lane] += upstream;
+                    }
+                } else {
+                    let share = upstream / area;
+                    for lane in window {
+                        dx[lane] += share;
+                    }
+                }
+            }
+        }
+        write_dense(dx, &grad)
+    }
+}
