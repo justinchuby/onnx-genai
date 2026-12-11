@@ -816,3 +816,38 @@ absolute error of 0.000032 and a worst-row RMS error of 0.000007.
 ```sh
 NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32"   NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN"   cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint   huihui_moe_q4_k_m_ai_ggml_fused_metal_logits -- --ignored --nocapture
 ```
+
+To exercise two selected experts with the same weights, copy the
+hash-verified Huihui checkpoint and change its scalar UINT32
+`qwen3moe.expert_used_count` from 1 to 2. This fixture is a metadata
+variant. Its weights are the original top-1 checkpoint weights.
+
+```sh
+TOP2="$FIXTURE/Huihui-MoE-top2.Q4_K_M.gguf"
+cp "$MODEL" "$TOP2"
+python3 - "$TOP2" <<'PY'
+import struct
+import sys
+
+key = b"qwen3moe.expert_used_count"
+marker = struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, 1)
+with open(sys.argv[1], "r+b") as model:
+    header = model.read(32768)
+    if not header.startswith(b"GGUF") or header.count(marker) != 1:
+        raise ValueError("expected the pinned Huihui top-1 GGUF header")
+    model.seek(header.index(marker) + len(marker) - 4)
+    model.write(struct.pack("<I", 2))
+PY
+printf '%s  %s\n' eb493e90a20438f04b25aa9541f694bf79552392243914688ab66b42207f851e "$TOP2" | shasum -a 256 -c
+"$FIXTURE/llama_logits" "$TOP2" "$FIXTURE/huihui-moe-top2-llama-f32.f32"
+NXRT_AI_GGML_MOE_TOP2_CHECKPOINT="$TOP2" NXRT_AI_GGML_MOE_TOP2_LLAMA_LOGITS="$FIXTURE/huihui-moe-top2-llama-f32.f32" \
+  NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
+  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  huihui_moe_top2_ai_ggml_fused_metal_logits -- --ignored --nocapture
+```
+
+The weighted MLP test also reads one layer's executed mixture
+coefficients. For each token it requires two positive, unequal
+weights summing to one. Across the prefill and two cached decode rows,
+maximum absolute logit error was 0.000041 for the weighted MLP graph
+and 0.000055 for the SwiGLU graph.

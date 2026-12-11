@@ -45,6 +45,24 @@ fn huihui_moe_q4_k_m_ai_ggml_logits() {
 #[test]
 #[ignore = "requires the public Huihui MoE checkpoint, llama.cpp logits and Drift Metal"]
 fn huihui_moe_q4_k_m_ai_ggml_fused_metal_logits() {
+    compare_fused_experts(
+        "NXRT_AI_GGML_MOE_CHECKPOINT",
+        "NXRT_AI_GGML_MOE_LLAMA_LOGITS",
+        1,
+    );
+}
+
+#[test]
+#[ignore = "requires the Huihui MoE top-2 variant, llama.cpp logits and Drift Metal"]
+fn huihui_moe_top2_ai_ggml_fused_metal_logits() {
+    compare_fused_experts(
+        "NXRT_AI_GGML_MOE_TOP2_CHECKPOINT",
+        "NXRT_AI_GGML_MOE_TOP2_LLAMA_LOGITS",
+        2,
+    );
+}
+
+fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: usize) {
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").expect("set the Drift plugin path"),
     );
@@ -67,16 +85,16 @@ fn huihui_moe_q4_k_m_ai_ggml_fused_metal_logits() {
             28
         };
         compare_checkpoint(
-            "NXRT_AI_GGML_MOE_CHECKPOINT",
-            "NXRT_AI_GGML_MOE_LLAMA_LOGITS",
+            checkpoint_env,
+            reference_env,
             [8, 128],
             (113, grouped),
-            Some((provider, fusion)),
+            Some((provider, fusion, selections)),
         );
     }
 }
 
-fn encode_fused_experts(graph: &mut Graph, fusion: &str) {
+fn encode_fused_experts(graph: &mut Graph, fusion: &str, selections: usize) -> Option<String> {
     let accepts: fn(&onnx_runtime_ir::Node) -> bool =
         if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
             |node| node.op_type == quantized_grouped::PACKED_EXPERT_MLP_OP
@@ -87,14 +105,20 @@ fn encode_fused_experts(graph: &mut Graph, fusion: &str) {
         .run(graph, &PassContext::new())
         .unwrap();
     let mut fused = 0;
+    let mut coefficients = None;
     for node in graph.nodes.values_mut() {
         if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion {
             node.domain = ai_ggml::DOMAIN.into();
             node.op_type = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
-                assert!(
-                    node.attr("mixture_selections").is_some(),
-                    "fuse the weighted mixture"
+                assert_eq!(
+                    node.attr("mixture_selections")
+                        .and_then(onnx_runtime_ir::Attribute::as_int),
+                    Some(selections as i64),
+                    "fuse the weighted mixture with the requested expert count"
                 );
+                if selections > 1 && coefficients.is_none() {
+                    coefficients = node.inputs[5];
+                }
                 ai_ggml::PACKED_EXPERT_MLP
             } else {
                 ai_ggml::MUL_MAT_ID_SWIGLU
@@ -106,6 +130,14 @@ fn encode_fused_experts(graph: &mut Graph, fusion: &str) {
         }
     }
     assert_eq!(fused, 28, "expect one {fusion} for each expert layer");
+    coefficients.map(|value| {
+        graph.add_output(value);
+        graph
+            .value(value)
+            .name
+            .clone()
+            .expect("mixture coefficients have an output name")
+    })
 }
 
 fn compare_checkpoint(
@@ -113,7 +145,7 @@ fn compare_checkpoint(
     reference_env: &str,
     [kv_heads, head_width]: [usize; 2],
     expected_packed_ops: (usize, usize),
-    metal: Option<(PluginExecutionProvider, &str)>,
+    metal: Option<(PluginExecutionProvider, &str, usize)>,
 ) {
     let model_path = std::env::var_os(checkpoint_env).expect(checkpoint_env);
     let reference = std::fs::read(std::env::var_os(reference_env).expect(reference_env)).unwrap();
@@ -140,18 +172,18 @@ fn compare_checkpoint(
     .unwrap();
     let vocab = model.output_vocab;
     assert_eq!(reference.len(), 3 * vocab * 4);
-    if let Some((_, fusion)) = &metal {
-        encode_fused_experts(&mut model.graph, fusion);
-        eprintln!("Metal: 28 {fusion} nodes");
-    }
+    let coefficients = metal.as_ref().and_then(|(_, fusion, selections)| {
+        eprintln!("Metal: 28 {fusion} nodes, top-{selections}");
+        encode_fused_experts(&mut model.graph, fusion, *selections)
+    });
     let (packed_matmuls, grouped, _) = ai_ggml_wire::encode_packed_ops(&mut model.graph);
     assert_eq!((packed_matmuls, grouped), expected_packed_ops);
     let builder = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
         .option("optimization", "none");
-    let fusion = metal.as_ref().map(|(_, op)| *op);
+    let fusion = metal.as_ref().map(|(_, op, _)| *op);
     let builder = match metal {
-        Some((provider, _)) => builder.execution_provider(Arc::new(provider)),
+        Some((provider, _, _)) => builder.execution_provider(Arc::new(provider)),
         None => builder.device(DevicePreference::Cpu),
     };
     let mut session = builder.build().unwrap();
@@ -199,6 +231,14 @@ fn compare_checkpoint(
             .iter()
             .zip(session.run(&inputs).unwrap())
             .collect::<BTreeMap<_, _>>();
+        if let Some(name) = &coefficients {
+            let weights = outputs.remove(name).unwrap();
+            assert_eq!(weights.shape, [length, 2]);
+            for pair in weights.to_vec_f32().chunks_exact(2) {
+                assert!(pair[0] > pair[1] && pair[1] > 0., "{pair:?}");
+                assert!((pair[0] + pair[1] - 1.).abs() < 1e-6, "{pair:?}");
+            }
+        }
         let logits = outputs.remove(&"logits".to_owned()).unwrap().to_vec_f32();
         let row = &logits[logits.len() - vocab..];
         let expected = reference[step * vocab * 4..(step + 1) * vocab * 4]
