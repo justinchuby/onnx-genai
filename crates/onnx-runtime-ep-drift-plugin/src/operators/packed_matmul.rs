@@ -302,6 +302,53 @@ pub(crate) fn emit_graph(
     }
     let (block, block_bytes) = Format::Q8_0.block();
     let blocks = depth / block;
+    const GEMV_GROUP_WIDTH: u32 = 256;
+    if rows == 1
+        && subgroup
+        && head_view.is_none()
+        && builder.supports_x_workgroup(GEMV_GROUP_WIDTH)?
+    {
+        // The validated Q8_0 layout bounds the packed block and activation reads.
+        let result = unsafe {
+            builder.shader(
+                &llama_q8_gemv(blocks, columns),
+                &[(c"x", &activation), (c"weights", weights)],
+                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                Some([GEMV_GROUP_WIDTH, 1, columns.div_ceil(4) as u32]),
+                Some([GEMV_GROUP_WIDTH, 1, 1]),
+            )
+        }?;
+        return builder.reshape(&result[0], output_shape);
+    }
+    // Matrix tiles share each activation fragment across 16 output columns.
+    // Keep vectors for single rows and for layouts that cannot fill the tile.
+    if rows > 1
+        && head_view.is_none()
+        && columns.is_multiple_of(16)
+        && depth.is_multiple_of(if rows > 8 { 64 } else { 32 })
+        && builder.supports_simdgroup_matrix()?
+    {
+        let groups = if builder.supports_x_workgroup(256)? {
+            8
+        } else {
+            4
+        };
+        let threads = groups * 32;
+        if builder.supports_x_workgroup(threads)? {
+            // The shape admits complete packed column tiles. The shader clamps
+            // activation loads and guards stores in the final partial row tile.
+            let result = unsafe {
+                builder.shader(
+                    &q8_matrix_projection(blocks, rows, groups),
+                    &[(c"x", &activation), (c"weights", weights)],
+                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                    Some([threads, rows.div_ceil(8) as u32, columns as u32 / 16]),
+                    Some([threads, 1, 1]),
+                )
+            }?;
+            return builder.reshape(&result[0], output_shape);
+        }
+    }
     // Spread each short row's packed dot across lanes. Larger tiles keep the
     // column-parallel path, which uses fewer workgroups per row.
     let ordered_rows = subgroup && (9..=ROW_TILE).contains(&rows);
@@ -776,6 +823,113 @@ MAIN_FUNCTION($0) {{
     result[lane] = {reduce};
   }}
   {write}
+}}
+"#
+    )
+}
+
+// Each two-column projection uses four SIMD groups. Pair two projections
+// in a workgroup to produce the four channels in Drift's output slice.
+fn llama_q8_gemv(blocks: usize, columns: usize) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; char values[32]; }};
+  device const Q8Block* weights =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  threadgroup float2 partials[8];
+  int local = ucl::GetLocalId<0>();
+  int group = local / 32;
+  int lane = local % 32;
+  int slice = ucl::GetGlobalId<2>();
+  int first_column = 4 * slice + 2 * (group / 4);
+  float2 totals = float2(0.0f);
+  for (int block = 8 * (group % 4) + lane / 4; block < {blocks}; block += 32) {{
+    int word = 2 * (lane % 4);
+    float4 x0 = args.x.Read(0, 0, 8 * block + word);
+    float4 x1 = args.x.Read(0, 0, 8 * block + word + 1);
+    for (int output = 0; output < 2; ++output) {{
+      int column = first_column + output;
+      if (column < {columns}) {{
+        device const Q8Block& packed = weights[column * {blocks} + block];
+        device const char* q = packed.values + 4 * word;
+        float dot = 0.0f;
+        for (int j = 0; j < 4; ++j) dot = fma(float(q[j]), x0[j], dot);
+        for (int j = 0; j < 4; ++j) dot = fma(float(q[j + 4]), x1[j], dot);
+        totals[output] = fma(float(packed.scale), dot, totals[output]);
+      }}
+    }}
+  }}
+  float sum0 = ucl::SubGroupReduceAdd(totals.x);
+  float sum1 = ucl::SubGroupReduceAdd(totals.y);
+  if (lane == 0) partials[group] = float2(sum0, sum1);
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float2 a = partials[0] + partials[1] + partials[2] + partials[3];
+    float2 b = partials[4] + partials[5] + partials[6] + partials[7];
+    float4 result = float4(a, b);
+    args.output.Write(result, 0, 0, slice);
+  }}
+}}
+"#
+    )
+}
+
+fn q8_matrix_projection(blocks: usize, rows: usize, groups: u32) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; char values[32]; }};
+  device const Q8Block* packed = reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  threadgroup float4 partial[{groups}][32];
+  uint tid = ucl::GetLocalId<0>();
+  uint lane = tid % 32;
+  uint group = tid / 32;
+  uint m = ((lane / 4) & 4) + ((lane / 2) % 4);
+  uint n = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+  uint first_row = 8 * ucl::GetGlobalId<1>();
+  uint first_col = 16 * ucl::GetGlobalId<2>();
+  float4 total(0.0f);
+  for (uint block = group; block < {blocks}; block += {groups}) {{
+    device const Q8Block &weight = packed[(first_col + m) * {blocks} + block];
+    device const Q8Block &right = packed[(first_col + m + 8u) * {blocks} + block];
+    simdgroup_float8x8 second = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_float8x8 result = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    #pragma unroll
+    for (uint frag = 0; frag < 4; ++frag) {{
+      uint within = 4 * (frag / 2) + (frag % 2);
+      uint weight_index = 4 * n + within;
+      simdgroup_half8x8 a;
+      a.thread_elements()[0] = half(weight.values[weight_index]);
+      a.thread_elements()[1] = half(weight.values[weight_index + 2]);
+      uint x_index = 8 * (m / 2) + 2 * (m % 2) + within;
+      float4 x0 = args.x.Read(min(first_row + n, {rows}u - 1u), 0, 8 * block + x_index / 4);
+      float4 x1 = args.x.Read(min(first_row + n + 1u, {rows}u - 1u), 0, 8 * block + x_index / 4);
+      simdgroup_float8x8 b;
+      b.thread_elements()[0] = x0[x_index % 4];
+      b.thread_elements()[1] = x1[x_index % 4];
+      simdgroup_multiply_accumulate(result, a, b, result);
+      a.thread_elements()[0] = half(right.values[weight_index]);
+      a.thread_elements()[1] = half(right.values[weight_index + 2]);
+      simdgroup_multiply_accumulate(second, a, b, second);
+    }}
+    float4 dot_result(result.thread_elements()[0], result.thread_elements()[1], second.thread_elements()[0], second.thread_elements()[1]);
+    total = fma(float4(float(weight.scale), float(weight.scale), float(right.scale), float(right.scale)), dot_result, total);
+  }}
+  partial[group][lane] = total;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (tid < 32 && first_row + tid / 4 < {rows}u) {{
+    uint row = tid / 4;
+    uint slice = tid % 4;
+    uint source = 16 * (slice % 2) + (row / 2) % 2 + 8 * (row / 4);
+    float4 sum(0.0f);
+    for (uint g = 0; g < {groups}; ++g) {{
+      for (uint c = 0; c < 4; ++c) {{
+        sum[c] += partial[g][source + 2 * c][(row & 1) + (slice / 2) * 2];
+      }}
+    }}
+    args.output.Write(sum, first_row + row, 0, first_col / 4 + slice);
+  }}
 }}
 "#
     )

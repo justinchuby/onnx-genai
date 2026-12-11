@@ -58,6 +58,7 @@ enum {
   // Calls still require exclusive, synchronous access.
   NXRT_DRIFT_FFI_THREAD_TRANSFER = 1u << 4,
   NXRT_DRIFT_FFI_SUBGROUP_32 = 1u << 5,
+  NXRT_DRIFT_FFI_SIMDGROUP_MATRIX = 1u << 6,
 };
 
 // A zero limit means the backend did not report it.
