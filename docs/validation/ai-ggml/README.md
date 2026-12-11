@@ -170,6 +170,18 @@ buffer and a shader whose grid covers just the updated rows.
   products with one-hot Q4_1 operands to recover each decoded lane. Generate the references with
   `(cd "$FIXTURE" && ./ggml_projection --quantized-reference)` before
   running the ignored tests.
+- `ggml_batched_packed_get_rows_reference_cpu` and
+  `ggml_batched_packed_get_rows_reference_metal` compare rank-three and
+  rank-four banks for all 28 codecs at FLOAT, FLOAT16, and BFLOAT16 output
+  precision. Native CPU also covers DOUBLE. Each row spans two blocks.
+  The rank-three case uses INT32 indices, and the rank-four case uses INT64.
+  Exact narrow-output checks cover the FP4 zero codes as well. The pinned ggml fixture
+  executes GetRows for 26 codecs. It recovers Q8_1 values with the ggml
+  dot-product basis and uses ggml's Q8_K row decoder for the other
+  intermediate encoding. Generate fixtures with
+  `(cd "$FIXTURE" && ./ggml_projection --packed-get-rows-codecs)` before
+  running the ignored `ggml_batched_packed_get_rows_reference` filter
+  with `NXRT_GGML_PROJECTION_DIR="$FIXTURE"`.
 - `ggml_packed_out_prod_reference_cpu` and
   `ggml_packed_out_prod_reference_metal` compare all 26 admitted packed
   encodings against ggml CPU OutProd. Each case uses two blocks per row,

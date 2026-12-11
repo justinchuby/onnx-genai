@@ -8474,3 +8474,162 @@ fn check_batched_packed_get_rows(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires batched row references from the pinned ggml fixture generator"]
+fn ggml_batched_packed_get_rows_reference_cpu() -> anyhow::Result<()> {
+    check_batched_packed_get_rows_reference(
+        Arc::new(CpuExecutionProvider::new()?),
+        &[
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float64,
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires batched row references and the Drift Metal backend"]
+fn ggml_batched_packed_get_rows_reference_metal() -> anyhow::Result<()> {
+    check_batched_packed_get_rows_reference(
+        strict_metal(Arc::new(CpuExecutionProvider::new()?))?,
+        &[DataType::Float32, DataType::Float16, DataType::BFloat16],
+    )
+}
+
+fn check_batched_packed_get_rows_reference(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    dtypes: &[DataType],
+) -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml reference directory")?,
+    );
+    let selected = [-1_i32, 0, 2, 1, 1, 0, 0, -1, 0, 2, 1, 2];
+    let mut verified = 0;
+    for &format in Format::ALL {
+        let path = directory.join(format!("ggml-batched-get-rows-{}.f32", format as u8));
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read batched packed GetRows reference {}", path.display()))?;
+        let (block_width, block_bytes) = format.block();
+        let width = 2 * block_width;
+        assert_eq!(
+            bytes.len(),
+            selected.len() * width * size_of::<f32>(),
+            "{}",
+            format.name()
+        );
+        let decoded: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|lane| lane.try_into().map(f32::from_le_bytes))
+            .collect::<Result<_, _>>()?;
+        for rank in 3..=4 {
+            let bank_shape = &[2, 2, 3, width][4 - rank..];
+            let output_shape = &[2, 2, 3, width][4 - rank..];
+            let ids_shape = &output_shape[..rank - 1];
+            let count = ids_shape.iter().product::<usize>();
+            let packed: Vec<_> = (0..count * 2 * block_bytes)
+                .map(|i| 0x20 + ((17 * i + i / block_bytes) % 31) as u8)
+                .collect();
+            let w = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
+            let ids = if rank == 3 {
+                let raw: Vec<_> = selected[..count]
+                    .iter()
+                    .flat_map(|&id| id.to_le_bytes())
+                    .collect();
+                Tensor::from_raw(DataType::Int32, ids_shape.to_vec(), &raw)?
+            } else {
+                let values: Vec<_> = selected[..count].iter().map(|&id| i64::from(id)).collect();
+                Tensor::from_i64(ids_shape, &values)?
+            };
+            for &dtype in dtypes {
+                let mut graph = Graph::new();
+                graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+                let bank = graph.create_named_value("w", w.dtype, static_shape([packed.len()]));
+                let rows = graph.create_named_value(
+                    "ids",
+                    ids.dtype,
+                    static_shape(ids_shape.iter().copied()),
+                );
+                let out = graph.create_named_value(
+                    "y",
+                    dtype,
+                    static_shape(output_shape.iter().copied()),
+                );
+                graph.add_input(bank);
+                graph.add_input(rows);
+                graph.add_output(out);
+                let mut node = Node::new(
+                    NodeId(0),
+                    ai_ggml::GET_ROWS,
+                    vec![Some(bank), Some(rows)],
+                    vec![out],
+                );
+                node.domain = ai_ggml::DOMAIN.into();
+                node.attributes.extend([
+                    (
+                        "format".into(),
+                        Attribute::String(format.name().as_bytes().to_vec()),
+                    ),
+                    (
+                        "shape".into(),
+                        Attribute::Ints(bank_shape.iter().map(|&n| n as i64).collect()),
+                    ),
+                    (
+                        "output_dtype".into(),
+                        Attribute::Int(i64::from(dtype.to_onnx())),
+                    ),
+                ]);
+                graph.insert_node(node);
+                let case = || format!("{} rank-{rank} packed GetRows to {dtype:?}", format.name());
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, Arc::new(Default::default()))
+                    .execution_provider(provider.clone())
+                    .build()
+                    .with_context(case)?;
+                let outputs = session
+                    .run(&[("w", &w), ("ids", &ids)])
+                    .with_context(case)?;
+                assert_eq!(outputs[0].shape, output_shape);
+                assert_eq!(outputs[0].dtype, dtype);
+                assert_eq!(
+                    outputs[0].as_bytes().len(),
+                    count * width * dtype.byte_size()
+                );
+                for (lane, (actual, &expected)) in outputs[0]
+                    .as_bytes()
+                    .chunks_exact(dtype.byte_size())
+                    .zip(&decoded[..count * width])
+                    .enumerate()
+                {
+                    let matches = match dtype {
+                        DataType::Float16 => actual == half::f16::from_f32(expected).to_le_bytes(),
+                        DataType::BFloat16 => {
+                            actual == half::bf16::from_f32(expected).to_le_bytes()
+                        }
+                        DataType::Float64 => {
+                            let actual = f64::from_le_bytes(actual.try_into()?);
+                            let expected = f64::from(expected);
+                            (actual - expected).abs() <= 2e-6 * expected.abs().max(1e-30)
+                        }
+                        _ => {
+                            let actual = f32::from_le_bytes(actual.try_into()?);
+                            (actual - expected).abs() <= 2e-6 * expected.abs().max(1e-30)
+                        }
+                    };
+                    assert!(
+                        matches,
+                        "{} lane {lane}: got {actual:02x?}, ggml FLOAT reference {expected}",
+                        case()
+                    );
+                }
+                verified += 1;
+            }
+        }
+    }
+    assert_eq!(verified, 56 * dtypes.len());
+    Ok(())
+}

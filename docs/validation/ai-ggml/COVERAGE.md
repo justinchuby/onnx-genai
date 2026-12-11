@@ -20,7 +20,7 @@ not infer model support from a standalone operator fixture.
 | Status | Upstream entries | Mapping or remaining work |
 | --- | --- | --- |
 | Registered | `GGML_OP_MUL_MAT`, `GGML_OP_MUL_MAT_ID`, `GGML_OP_OUT_PROD` | Packed `MulMat` and `MulMatId`, and `OutProd`. Dense `MUL_MAT` has a standard ONNX candidate. The `MulMatIdExt` wire form omits activation scales. |
-| Registered | `GGML_OP_GET_ROWS`, `GGML_OP_SET_ROWS` | Packed and dense rank-two through rank-four `GetRows`, plus functional `SetRows`. Packed batch lookup has a Q4_0 llama.cpp reference. Physical cache-write behavior remains separate. |
+| Registered | `GGML_OP_GET_ROWS`, `GGML_OP_SET_ROWS` | Packed and dense rank-two through rank-four `GetRows`, plus functional `SetRows`. Packed batch lookup has rank-three and rank-four cases for all 28 encodings. Physical cache-write behavior remains separate. |
 | Registered | `GGML_OP_CONV_TRANSPOSE_1D`, `GGML_OP_CONV_TRANSPOSE_2D`, `GGML_OP_CONV_2D`, `GGML_OP_CONV_2D_DW` | `ConvTranspose1d`, `ConvTranspose2d`, `Conv2d`, `Conv2dDw`. See direct-convolution fixtures for covered geometries. |
 | Registered | `GGML_OP_IM2COL`, `GGML_OP_COL2IM_1D` | `Im2Col` and `Col2Im1d`. The fixtures cover static geometries. |
 | Registered | `GGML_OP_POOL_1D`, `GGML_OP_POOL_2D` | `Pool1d` and `Pool2d`. Fractional 2D padding and ordered CPU max-pool NaN behavior still need coverage. |
@@ -77,7 +77,7 @@ scalar layouts. Removed IDs are excluded.
 
 | Consumer | Evidence | Remaining verification |
 | --- | --- | --- |
-| `Dequantize` and `GetRows` | The registry and Drift codec admission cover 28 encodings. Tests include independent ggml dequantization references, row selection, and an all-code F8_E4M3 check. | Test the full dtype and layout combinations. Drift's decode admits FLOAT, FLOAT16, and BFLOAT16. DOUBLE is defined by the wire contract. |
+| `Dequantize` and `GetRows` | The registry and Drift codec admission cover 28 encodings. Tests include independent ggml dequantization references, an all-code F8_E4M3 check, and batched row selection across all codecs at FLOAT, FLOAT16, and BFLOAT16 precision. Native CPU also covers DOUBLE output for batched row selection. | Verify additional layouts and full GGUF model parity. Drift's decode admits FLOAT, FLOAT16, and BFLOAT16. |
 | `MulMat` | Packed block metadata and Metal per-codec projection tests. | Verify additional activation ranks and dtypes, and complete GGUF model parity. |
 | `MulMatId` and fused expert operators | Grouped per-codec tests, route-slot and skipped-route tests, mixed bank formats, explicit fused expert fixtures, and a serialized biased expert subgraph. | Verify fused shapes, codec combinations, scales, and end-to-end GGUF paths. |
 | `OutProd` | Native CPU and strict Metal match ggml CPU reference outputs for all 26 admitted packed encodings, with two blocks per row, three contraction rows and two batch axes. Both tests reject Q8_1 and Q8_K, which have no pinned ggml OutProd kernel. | Full GGUF model parity remains separate from this operator fixture. |

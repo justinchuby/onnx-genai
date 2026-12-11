@@ -2036,7 +2036,61 @@ static void packed_get_rows_reference(void) {
     ggml_free(ctx);
 }
 
+static void packed_get_rows_codec_reference(void) {
+    enum { batches = 4, rows = 3, choices = 3, blocks_per_row = 2 };
+    const int32_t selected[] = {2, 0, 2, 1, 1, 0, 0, 2, 0, 2, 1, 2};
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    require(cpu != NULL, "cannot initialize ggml CPU packed GetRows references");
+    for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
+        const struct ggml_type_traits *traits = ggml_get_type_traits(type);
+        if ((!traits->is_quantized && type != GGML_TYPE_F8_E4M3) ||
+            (!traits->to_float && type != GGML_TYPE_Q8_1 && type != GGML_TYPE_Q8_K)) continue;
+        struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+        require(ctx != NULL, "cannot initialize codec GetRows graph");
+        const int64_t width = blocks_per_row * traits->blck_size;
+        struct ggml_tensor *bank = ggml_new_tensor_4d(ctx, type, width, rows, 2, 2);
+        unsigned char *packed = bank->data;
+        for (size_t i = 0; i < ggml_nbytes(bank); ++i) {
+            packed[i] = 0x20 + ((17 * i + i / traits->type_size) % 31);
+        }
+        const size_t lanes = batches * choices * width;
+        float *reference = malloc(lanes * sizeof(float));
+        require(reference != NULL, "cannot allocate packed GetRows reference");
+        if (type == GGML_TYPE_Q8_1 || type == GGML_TYPE_Q8_K) {
+            // These internal dot encodings lack a runnable upstream GetRows path.
+            const size_t row_bytes = blocks_per_row * traits->type_size;
+            for (int i = 0; i < batches * choices; ++i) {
+                const unsigned char *row = packed + (i / choices * rows + selected[i]) * row_bytes;
+                if (type == GGML_TYPE_Q8_1) {
+                    q8_1_reference((const block_q8_1 *)row, reference + i * width);
+                } else {
+                    dequantize_row_q8_K((const block_q8_K *)row, reference + i * width, width);
+                }
+            }
+        } else {
+            struct ggml_tensor *ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, choices, 2, 2);
+            memcpy(ids->data, selected, sizeof(selected));
+            struct ggml_tensor *out = ggml_get_rows(ctx, bank, ids);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, out);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                    "ggml CPU codec GetRows failed");
+            memcpy(reference, out->data, lanes * sizeof(float));
+        }
+        char filename[64];
+        snprintf(filename, sizeof(filename), "ggml-batched-get-rows-%d.f32", type);
+        write_all(filename, reference, lanes * sizeof(float));
+        free(reference);
+        ggml_free(ctx);
+    }
+    ggml_backend_free(cpu);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--packed-get-rows-codecs") == 0) {
+        packed_get_rows_codec_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--packed-get-rows") == 0) {
         packed_get_rows_reference();
         return 0;

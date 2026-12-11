@@ -771,8 +771,8 @@ pub(super) fn decode_program(format: i32) -> String {
             code.push_str(r#"
     uint magnitude = q & 7u;
     uint digit = magnitude < 4u ? magnitude : (magnitude < 6u ? 2u * magnitude - 4u : 4u * (magnitude - 4u));
-    float signed_digit = q < 8u ? ucl::Convert<float>(digit) : -ucl::Convert<float>(digit);
-    result[lane] = scale * signed_digit;
+    int signed_digit = q < 8u ? ucl::Convert<int>(digit) : -ucl::Convert<int>(digit);
+    result[lane] = scale * ucl::Convert<float>(signed_digit);
 "#);
         }
         41 | 42 => {
