@@ -241,6 +241,24 @@ pub(crate) fn emit_graph(
             } else {
                 builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
             }
+        } else if subgroup
+            && (2..=3).contains(&rows)
+            && depth.is_multiple_of(4)
+            && builder.supports_x_workgroup(32)?
+        {
+            // Reuse each weight vector across the short row tile while
+            // accumulating in the order of the native F32 convolution.
+            // SAFETY: every workgroup owns output slices across all input
+            // rows, and the aligned packed weight layout was validated above.
+            unsafe {
+                builder.shader(
+                    &half_short_prefill(matrix.weights, columns, depth, rows),
+                    &[(c"x", &activation), (c"weights", weights)],
+                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                    Some([32, 1, columns.div_ceil(32) as u32]),
+                    Some([32, 1, 1]),
+                )
+            }?[0].clone()
         } else {
             // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
             let rhs = unsafe {
@@ -981,6 +999,46 @@ pub(super) fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str
     total = accum.x + accum.y + accum.z + accum.w;
 "#
     )
+}
+
+fn half_short_prefill(dtype: DataType, columns: usize, depth: usize, rows: usize) -> String {
+    let decode = [
+        ("w0", "lo & 65535u"),
+        ("w1", "lo >> 16u"),
+        ("w2", "hi & 65535u"),
+        ("w3", "hi >> 16u"),
+    ]
+    .map(|(name, bits)| widen_weight(dtype, name, bits))
+    .join("\n");
+    let vectors = depth / 4;
+    format!(r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int slice = ucl::GetGlobalId<2>() * 8 + lane / 4;
+  int column = slice * 4 + lane % 4;
+  float sums[{rows}];
+  for (int row = 0; row < {rows}; ++row) sums[row] = 0.0f;
+  if (column < {columns}) {{
+    for (int k = 0; k < {vectors}; ++k) {{
+      int word = 2 * (column * {vectors} + k);
+      int4 packed = args.weights.Read(0, 0, word / 4);
+      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
+      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+      {decode}
+      float4 weight = ucl::Init<float4>(w0, w1, w2, w3);
+      for (int row = 0; row < {rows}; ++row) {{
+        sums[row] += dot(weight, args.x.Read(row, 0, k));
+      }}
+    }}
+  }}
+  for (int row = 0; row < {rows}; ++row) {{
+    float sum = sums[row];
+    float4 result = ucl::Init<float4>(sum, ucl::SubGroupShuffleDown(sum, 1u),
+      ucl::SubGroupShuffleDown(sum, 2u), ucl::SubGroupShuffleDown(sum, 3u));
+    if (lane % 4 == 0 && slice < args.output.Slices()) args.output.Write(result, row, 0, slice);
+  }}
+}}
+"#)
 }
 
 fn half_transpose(dtype: DataType, k: usize) -> String {

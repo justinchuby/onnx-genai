@@ -1513,25 +1513,38 @@ fn add_gguf_mixer(
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
-fn metal_v5_whole_graph_bf16_projection() -> anyhow::Result<()> {
+fn metal_v5_whole_graph_half_projection() -> anyhow::Result<()> {
+    for dtype in [onnx_runtime_ir::DataType::Float16, onnx_runtime_ir::DataType::BFloat16] {
+        check_whole_graph_half_projection(dtype)?;
+    }
+    Ok(())
+}
+
+fn check_whole_graph_half_projection(dtype: onnx_runtime_ir::DataType) -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
     let (depth, columns) = (2048, 12);
     let weights: Vec<_> = (0..columns * depth)
-        .map(|i| half::bf16::from_f32(((i * 11 % 37) as f32 - 18.) / 16.))
+        .map(|i| ((i * 11 % 37) as f32 - 18.) / 16.)
         .collect();
     let weight_bytes: Vec<_> = weights
         .iter()
-        .flat_map(|v| v.to_bits().to_le_bytes())
+        .flat_map(|&v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits().to_le_bytes()
+            } else {
+                half::bf16::from_f32(v).to_bits().to_le_bytes()
+            }
+        })
         .collect();
     let mut weight_buffer = device.allocate(weight_bytes.len(), true)?;
     weight_buffer.host_bytes()?.copy_from_slice(&weight_bytes);
 
-    for rows in [1, 3, 17] {
+    for rows in [1, 2, 3, 4, 17] {
         let mut graph = ir();
         let x = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
-        let w = graph.create_value(DataType::BFloat16, static_shape([columns, depth]));
+        let w = graph.create_value(dtype, static_shape([columns, depth]));
         let cast = graph.create_value(DataType::Float32, static_shape([columns, depth]));
         let rhs = graph.create_value(DataType::Float32, static_shape([depth, columns]));
         let projection = graph.create_value(DataType::Float32, static_shape([1, rows, columns]));
@@ -1575,12 +1588,12 @@ fn metal_v5_whole_graph_bf16_projection() -> anyhow::Result<()> {
             .flat_map(|x| {
                 weights
                     .chunks_exact(depth)
-                    .map(move |row| -x.iter().zip(row).map(|(a, b)| a * b.to_f32()).sum::<f32>())
+                    .map(move |row| -x.iter().zip(row).map(|(a, b)| a * b).sum::<f32>())
             })
             .collect();
         assert!(
             max_abs_difference(output.host_bytes()?, &expected) < 1e-5,
-            "BF16 projection differs for {rows} input rows"
+            "{dtype:?} projection differs for {rows} input rows"
         );
     }
     Ok(())
