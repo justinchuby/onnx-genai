@@ -1567,7 +1567,7 @@ pub(crate) fn build_cpu_registry_with_resources(
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
         ),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
     // The optimizer's exact-GELU fusion emits `com.microsoft::Gelu`; bind its

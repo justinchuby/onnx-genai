@@ -461,219 +461,204 @@ fn run_group(
                     }
                 }
             }
+        }
+    }
+}
 
-            #[cfg(test)]
-            mod tests {
-                use super::super::{NoMask, SdpaTensors, sdpa_f32};
-                use super::*;
-                use crate::dtype::to_dense_f32_widen;
-                use crate::kernels::testutil::Owned;
-                use onnx_runtime_ep_api::DevicePtrMut;
+#[cfg(test)]
+mod tests {
+    use super::super::{NoMask, SdpaTensors, sdpa_f32};
+    use super::*;
+    use crate::dtype::to_dense_f32_widen;
+    use crate::kernels::testutil::Owned;
+    use onnx_runtime_ep_api::DevicePtrMut;
 
-                #[test]
-                fn mqa_partitions_cover_every_query_row_once_including_group_crossings() {
-                    for (batch, heads, seq) in [(0, 7, 3), (1, 1, 1), (1, 16, 1), (3, 6, 11)] {
-                        let rows = batch * heads * seq;
-                        for workers in [1, 2, 3, 8, 32] {
-                            let partitions = Partitions::new(rows, workers);
-                            let mut visits = vec![0; rows];
-                            for task in 0..partitions.count {
-                                let range = partitions.range(task);
-                                assert!(!range.is_empty());
-                                for row in range {
-                                    visits[row] += 1;
-                                }
-                            }
-                            assert!(visits.iter().all(|&count| count == 1));
-                            assert!(partitions.count <= workers);
-                        }
-                    }
-                    let q = [1, 32, 1, 13];
-                    let kv = [1, 1, 8192, 13];
-                    let v = [1, 1, 8192, 7];
-                    let plan = StoragePlan::new(q, kv, v, false).unwrap();
-                    let capture = StoragePlan::new(q, kv, v, true).unwrap();
-                    assert_eq!(capture.partitions.count, 1);
-                    #[cfg(any(
-                        target_arch = "aarch64",
-                        target_arch = "x86",
-                        target_arch = "x86_64"
-                    ))]
-                    {
-                        let bound = crate::task_runtime::range_scratch_slots(32, 2);
-                        assert_eq!(plan.partitions.count, bound);
-                        assert!(plan.partitions.count <= 16);
-                        assert!(plan.query_tile >= 2, "MQA tasks must retain KV tile reuse");
-                    }
-                    #[cfg(not(any(
-                        target_arch = "aarch64",
-                        target_arch = "x86",
-                        target_arch = "x86_64"
-                    )))]
-                    assert_eq!(plan.partitions.count, 1);
-                }
-
-                struct Bias<'a> {
-                    q_seq: usize,
-                    bounds: &'a [(usize, usize)],
-                }
-                impl AttnBias for Bias<'_> {
-                    fn at(&self, batch: usize, head: usize, query: usize, key: usize) -> f32 {
-                        let (lo, hi) = self.bounds[batch * self.q_seq + query];
-                        if query == 0 || key < lo || key >= hi || key % 5 == 1 {
-                            f32::NEG_INFINITY
-                        } else {
-                            (head % 3) as f32 * 0.031
-                        }
+    #[test]
+    fn mqa_partitions_cover_every_query_row_once_including_group_crossings() {
+        for (batch, heads, seq) in [(0, 7, 3), (1, 1, 1), (1, 16, 1), (3, 6, 11)] {
+            let rows = batch * heads * seq;
+            for workers in [1, 2, 3, 8, 32] {
+                let partitions = Partitions::new(rows, workers);
+                let mut visits = vec![0; rows];
+                for task in 0..partitions.count {
+                    let range = partitions.range(task);
+                    assert!(!range.is_empty());
+                    for row in range {
+                        visits[row] += 1;
                     }
                 }
+                assert!(visits.iter().all(|&count| count == 1));
+                assert!(partitions.count <= workers);
+            }
+        }
+        let q = [1, 32, 1, 13];
+        let kv = [1, 1, 8192, 13];
+        let v = [1, 1, 8192, 7];
+        let plan = StoragePlan::new(q, kv, v, false).unwrap();
+        let capture = StoragePlan::new(q, kv, v, true).unwrap();
+        assert_eq!(capture.partitions.count, 1);
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let bound = crate::task_runtime::range_scratch_slots(32, 2);
+            assert_eq!(plan.partitions.count, bound);
+            assert!(plan.partitions.count <= 16);
+            assert!(plan.query_tile >= 2, "MQA tasks must retain KV tile reuse");
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+        assert_eq!(plan.partitions.count, 1);
+    }
 
-                #[test]
-                fn mqa_noncapture_partitions_match_independent_scalar_attention_and_refresh_loans()
-                {
-                    for (batch, heads, kv_heads, seq, kv_seq) in
-                        [(1, 12, 1, 3, 2049), (2, 6, 2, 7, 67)]
-                    {
-                        let (dim, vdim) = (13, 7);
-                        let data = |len, shift: f32| -> Vec<f32> {
-                            (0..len).map(|i| (i as f32 * 0.17 + shift).sin()).collect()
-                        };
-                        let q = data(batch * heads * seq * dim, 0.);
-                        let k = Owned::f16(
-                            &[batch, kv_heads, kv_seq, dim],
-                            &data(batch * kv_heads * kv_seq * dim, 0.3),
-                        );
-                        let v = Owned::bf16(
-                            &[batch, kv_heads, kv_seq, vdim],
-                            &data(batch * kv_heads * kv_seq * vdim, 0.7),
-                        );
-                        let kview = k.view();
-                        let vview = v.view();
-                        let cache_k = Cache::new(&kview, None, "K", None).unwrap();
-                        let cache_v = Cache::new(&vview, None, "V", None).unwrap();
-                        let original_k = k.bytes.clone();
-                        let original_v = v.bytes.clone();
-                        let bounds: Vec<_> = (0..batch * seq)
-                            .map(|row| {
-                                let center = kv_seq - seq + row % seq;
-                                (center.saturating_sub(9), center + 1)
-                            })
-                            .collect();
-                        let bias = Bias {
-                            q_seq: seq,
-                            bounds: &bounds,
-                        };
-                        let cfg = SdpaConfig {
-                            scale: ScaleMode::SplitSqrt(0.37),
-                            softcap: Some(1.7),
-                            causal: true,
-                            past_seq: kv_seq - seq,
-                            causal_fill: f32::NEG_INFINITY,
-                        };
-                        let y_len = batch * heads * seq * vdim;
-                        for precision in [
-                            KvComputePrecision::Storage,
-                            KvComputePrecision::Float16,
-                            KvComputePrecision::BFloat16,
-                        ] {
-                            let rounded = |tensor: &Owned| -> Vec<f32> {
-                                to_dense_f32_widen("scalar oracle", &tensor.view())
-                                    .unwrap()
-                                    .iter()
-                                    .map(|&x| match precision {
-                                        KvComputePrecision::Float16 => {
-                                            half::f16::from_f32(x).to_f32()
-                                        }
-                                        KvComputePrecision::BFloat16 => {
-                                            half::bf16::from_f32(x).to_f32()
-                                        }
-                                        _ => x,
-                                    })
-                                    .collect()
-                            };
-                            let expected_k = rounded(&k);
-                            let expected_v = rounded(&v);
-                            let reference = SdpaTensors {
-                                q: &q,
-                                k: &expected_k,
-                                v: &expected_v,
-                                batch,
-                                num_heads: heads,
-                                num_kv_heads: kv_heads,
-                                q_seq: seq,
-                                kv_seq,
-                                head_size: dim,
-                                v_head_size: vdim,
-                            };
-                            let mut expected = vec![0.; y_len];
-                            let mut live_qk = vec![0.; batch * heads * seq * kv_seq];
-                            sdpa_f32(
-                                &reference,
-                                &cfg,
-                                &bias,
-                                &NoMask,
-                                &mut expected,
-                                Some(QkCapture {
-                                    scores: &mut live_qk,
-                                    stage: QkCaptureStage::PostSoftmax,
-                                }),
+    struct Bias<'a> {
+        q_seq: usize,
+        bounds: &'a [(usize, usize)],
+    }
+    impl AttnBias for Bias<'_> {
+        fn at(&self, batch: usize, head: usize, query: usize, key: usize) -> f32 {
+            let (lo, hi) = self.bounds[batch * self.q_seq + query];
+            if query == 0 || key < lo || key >= hi || key % 5 == 1 {
+                f32::NEG_INFINITY
+            } else {
+                (head % 3) as f32 * 0.031
+            }
+        }
+    }
+
+    #[test]
+    fn mqa_noncapture_partitions_match_independent_scalar_attention_and_refresh_loans() {
+        for (batch, heads, kv_heads, seq, kv_seq) in [(1, 12, 1, 3, 2049), (2, 6, 2, 7, 67)] {
+            let (dim, vdim) = (13, 7);
+            let data = |len, shift: f32| -> Vec<f32> {
+                (0..len).map(|i| (i as f32 * 0.17 + shift).sin()).collect()
+            };
+            let q = data(batch * heads * seq * dim, 0.);
+            let k = Owned::f16(
+                &[batch, kv_heads, kv_seq, dim],
+                &data(batch * kv_heads * kv_seq * dim, 0.3),
+            );
+            let v = Owned::bf16(
+                &[batch, kv_heads, kv_seq, vdim],
+                &data(batch * kv_heads * kv_seq * vdim, 0.7),
+            );
+            let kview = k.view();
+            let vview = v.view();
+            let cache_k = Cache::new(&kview, None, "K", None).unwrap();
+            let cache_v = Cache::new(&vview, None, "V", None).unwrap();
+            let original_k = k.bytes.clone();
+            let original_v = v.bytes.clone();
+            let bounds: Vec<_> = (0..batch * seq)
+                .map(|row| {
+                    let center = kv_seq - seq + row % seq;
+                    (center.saturating_sub(9), center + 1)
+                })
+                .collect();
+            let bias = Bias {
+                q_seq: seq,
+                bounds: &bounds,
+            };
+            let cfg = SdpaConfig {
+                scale: ScaleMode::SplitSqrt(0.37),
+                softcap: Some(1.7),
+                causal: true,
+                past_seq: kv_seq - seq,
+                causal_fill: f32::NEG_INFINITY,
+            };
+            let y_len = batch * heads * seq * vdim;
+            for precision in [
+                KvComputePrecision::Storage,
+                KvComputePrecision::Float16,
+                KvComputePrecision::BFloat16,
+            ] {
+                let rounded = |tensor: &Owned| -> Vec<f32> {
+                    to_dense_f32_widen("scalar oracle", &tensor.view())
+                        .unwrap()
+                        .iter()
+                        .map(|&x| match precision {
+                            KvComputePrecision::Float16 => half::f16::from_f32(x).to_f32(),
+                            KvComputePrecision::BFloat16 => half::bf16::from_f32(x).to_f32(),
+                            _ => x,
+                        })
+                        .collect()
+                };
+                let expected_k = rounded(&k);
+                let expected_v = rounded(&v);
+                let reference = SdpaTensors {
+                    q: &q,
+                    k: &expected_k,
+                    v: &expected_v,
+                    batch,
+                    num_heads: heads,
+                    num_kv_heads: kv_heads,
+                    q_seq: seq,
+                    kv_seq,
+                    head_size: dim,
+                    v_head_size: vdim,
+                };
+                let mut expected = vec![0.; y_len];
+                let mut live_qk = vec![0.; batch * heads * seq * kv_seq];
+                sdpa_f32(
+                    &reference,
+                    &cfg,
+                    &bias,
+                    &NoMask,
+                    &mut expected,
+                    Some(QkCapture {
+                        scores: &mut live_qk,
+                        stage: QkCaptureStage::PostSoftmax,
+                    }),
+                );
+                let tensors = StorageTensors {
+                    q: &q,
+                    num_heads: heads,
+                    q_seq: seq,
+                    k: &cache_k,
+                    v: &cache_v,
+                    compute_precision: precision,
+                };
+                let mut previous: Option<Vec<f32>> = None;
+                for workers in [1, 2, 3, 8, 32] {
+                    let plan = StoragePlan::with_partitions(
+                        [batch, heads, seq, dim],
+                        cache_k.shape(),
+                        cache_v.shape(),
+                        Partitions::new(batch * heads * seq, workers),
+                    )
+                    .unwrap();
+                    let bytes = plan.requirement().capacity.minimum() as usize;
+                    let mut backing = vec![0xffff_ffff_ffff_ffffu64; bytes.div_ceil(8)];
+                    for _ in 0..2 {
+                        let mut actual = vec![91.; y_len];
+                        execute_plan(
+                            &plan,
+                            &tensors,
+                            &cfg,
+                            &bias,
+                            &mut actual,
+                            None,
+                            &bounds,
+                            Some(WorkspaceView::new(
+                                DevicePtrMut(backing.as_mut_ptr().cast()),
+                                bytes,
+                            )),
+                        )
+                        .unwrap();
+                        for (&got, &want) in actual.iter().zip(&expected) {
+                            assert!(
+                                (got - want).abs() <= 2e-6,
+                                "heads{heads}/kv{kv_heads}/tasks{workers}/{precision:?}: {got} != {want}"
                             );
-                            let tensors = StorageTensors {
-                                q: &q,
-                                num_heads: heads,
-                                q_seq: seq,
-                                k: &cache_k,
-                                v: &cache_v,
-                                compute_precision: precision,
-                            };
-                            let mut previous: Option<Vec<f32>> = None;
-                            for workers in [1, 2, 3, 8, 32] {
-                                let plan = StoragePlan::with_partitions(
-                                    [batch, heads, seq, dim],
-                                    cache_k.shape(),
-                                    cache_v.shape(),
-                                    Partitions::new(batch * heads * seq, workers),
-                                )
-                                .unwrap();
-                                let bytes = plan.requirement().capacity.minimum() as usize;
-                                let mut backing = vec![0xffff_ffff_ffff_ffffu64; bytes.div_ceil(8)];
-                                for _ in 0..2 {
-                                    let mut actual = vec![91.; y_len];
-                                    execute_plan(
-                                        &plan,
-                                        &tensors,
-                                        &cfg,
-                                        &bias,
-                                        &mut actual,
-                                        None,
-                                        &bounds,
-                                        Some(WorkspaceView::new(
-                                            DevicePtrMut(backing.as_mut_ptr().cast()),
-                                            bytes,
-                                        )),
-                                    )
-                                    .unwrap();
-                                    for (&got, &want) in actual.iter().zip(&expected) {
-                                        assert!(
-                                            (got - want).abs() <= 2e-6,
-                                            "heads{heads}/kv{kv_heads}/tasks{workers}/{precision:?}: {got} != {want}"
-                                        );
-                                    }
-                                    if let Some(previous) = &previous {
-                                        assert_eq!(
-                                            &actual, previous,
-                                            "partitioning must not reorder a row's arithmetic"
-                                        );
-                                    }
-                                    previous = Some(actual);
-                                }
-                            }
                         }
-                        assert_eq!(k.bytes, original_k);
-                        assert_eq!(v.bytes, original_v);
+                        if let Some(previous) = &previous {
+                            assert_eq!(
+                                &actual, previous,
+                                "partitioning must not reorder a row's arithmetic"
+                            );
+                        }
+                        previous = Some(actual);
                     }
                 }
             }
+            assert_eq!(k.bytes, original_k);
+            assert_eq!(v.bytes, original_v);
         }
     }
 }
