@@ -298,6 +298,22 @@ the supplied `scale` and optional `softcap`. Strict Drift Metal uses
 INT32 row IDs. Both attention forms support the optional indexed bias
 and head sinks below, along with the same `max_bias` attribute.
 
+## FlashAttnExtGroupedRows (version 1)
+
+Inputs are FLOAT Q `[B,Hq,T,Dk]`, shared FLOAT K and V with leading
+batch extent one, a FLOAT or FLOAT16 mask `[B or 1,Hq or 1,G*R,S]`,
+and INT32 or INT64 indices `[B,1,G,S]`. The positive integer
+`group_size=R` determines `G=ceil(T/R)`. The indices can come directly
+from TopKRows with a singleton list-head axis. The output is FLOAT
+`[B,Hq,T,Dv]`.
+
+The importer folds the group axis into the batch axis for
+FlashAttnExtRows, gathering one K/V slice per group. It restores the
+query layout and removes padded queries from the result. Scale,
+softcap, max_bias and optional sinks follow FlashAttnExtRows. Optional
+bias tables and bin indices cover the padded query dimension `G*R`.
+The current lowering requires static input dimensions.
+
 ## Indexed attention bias
 
 Both attention forms accept an optional pair after their normal inputs.

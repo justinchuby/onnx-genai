@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod delta_scan;
+mod grouped_attention;
 mod hyper_connections;
 mod quantized;
 mod recurrent;
@@ -17,6 +18,7 @@ pub const DOMAIN: &str = "ai.ggml";
 pub const VERSION: u64 = 1;
 pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
 pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
+pub const FLASH_ATTN_EXT_GROUPED_ROWS: &str = "FlashAttnExtGroupedRows";
 pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const GATED_DELTA_NET_REPLAY: &str = "GatedDeltaNetReplay";
 pub const RWKV_WKV6: &str = "RwkvWkv6";
@@ -63,6 +65,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
+        FLASH_ATTN_EXT_GROUPED_ROWS => return grouped_attention::lower(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
         RWKV_WKV6 | RWKV_WKV7 | GATED_LINEAR_ATTN => return recurrent::lower(graph, node),
         DSV4_HC_COMB | DSV4_HC_PRE | DSV4_HC_PRE_GATED | DSV4_HC_POST => {

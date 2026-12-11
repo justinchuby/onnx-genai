@@ -340,3 +340,12 @@ a shared candidate union, repeated block cells, nonfinite scores and
 out-of-range cells, extras visible only to their owning row, and a
 padded final query. All three outputs were matched against the pinned
 ggml grouped internal operator.
+
+### Grouped indexed attention
+
+The grouped TopK fixture feeds its row list and FLOAT16 visibility
+mask directly into two-head indexed attention. It checks distinct
+values per head, repeated selected rows, the partial final group,
+and the combination of indexed bias, ALiBi and sinks. A standalone
+probe reproduced the same grouping and attention outputs with the
+pinned ggml CPU operators.

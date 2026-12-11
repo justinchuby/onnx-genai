@@ -3578,6 +3578,46 @@ fn check_grouped_topk_rows(
         &[1, 1, 3, 2],
         int(&[1, 1, 3, 2], &[6, 7, 8, -1, 7, 3])?,
     );
+    let q = input(
+        "q",
+        DataType::Float32,
+        &[1, 2, 3, 1],
+        Tensor::from_f32(&[1, 2, 3, 1], &[0.; 6])?,
+    );
+    let k = input(
+        "k",
+        DataType::Float32,
+        &[1, 2, 8, 1],
+        Tensor::from_f32(&[1, 2, 8, 1], &[0.; 16])?,
+    );
+    let v_values: Vec<_> = (0..2)
+        .flat_map(|h| (0..8).map(move |row| (10 * h + row) as f32))
+        .collect();
+    let v = input(
+        "v",
+        DataType::Float32,
+        &[1, 2, 8, 1],
+        Tensor::from_f32(&[1, 2, 8, 1], &v_values)?,
+    );
+    let table = input(
+        "table",
+        DataType::Float32,
+        &[1, 2, 4, 2],
+        Tensor::from_f32(&[1, 2, 4, 2], &[0., 0.5].repeat(8))?,
+    );
+    let bins = input(
+        "bins",
+        DataType::Int32,
+        &[1, 4, 12],
+        int(&[1, 4, 12], &[1; 48])?,
+    );
+    let sinks = input(
+        "sinks",
+        DataType::Float32,
+        &[2],
+        Tensor::from_f32(&[2], &[0.; 2])?,
+    );
+    let mut row_maps = Vec::new();
     for (op, name, dtype, rows) in [
         (ai_ggml::TOP_K_ROWS, "rows", DataType::Int32, 2),
         (ai_ggml::TOP_K_ROWS_MASK, "mask", DataType::Float32, 4),
@@ -3600,7 +3640,43 @@ fn check_grouped_topk_rows(
         );
         graph.insert_node(node);
         graph.add_output(out);
+        row_maps.push(Some(out));
     }
+    let result =
+        graph.create_named_value("attention", DataType::Float32, static_shape([1, 2, 3, 1]));
+    graph.add_output(result);
+    let mut attention = Node::new(
+        NodeId(0),
+        ai_ggml::FLASH_ATTN_EXT_GROUPED_ROWS,
+        vec![q, k, v, row_maps[2], row_maps[0]],
+        vec![result],
+    );
+    attention.domain = ai_ggml::DOMAIN.into();
+    attention
+        .attributes
+        .insert("scale".into(), Attribute::Float(1.));
+    attention
+        .attributes
+        .insert("group_size".into(), Attribute::Int(2));
+    let mut invalid = attention.clone();
+    invalid
+        .attributes
+        .insert("group_size".into(), Attribute::Int(1));
+    assert!(
+        ai_ggml::lower(&mut graph.clone(), &invalid)
+            .unwrap_err()
+            .contains("ceil(T/group_size)")
+    );
+    let biased = graph.create_named_value("biased", DataType::Float32, static_shape([1, 2, 3, 1]));
+    graph.add_output(biased);
+    let mut with_bias = attention.clone();
+    with_bias.outputs = vec![Some(biased)];
+    with_bias.inputs.extend([table, bins, sinks]);
+    with_bias
+        .attributes
+        .insert("max_bias".into(), Attribute::Float(2.));
+    graph.insert_node(attention);
+    graph.insert_node(with_bias);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
@@ -3628,5 +3704,22 @@ fn check_grouped_topk_rows(
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     );
+    let expected_attention = [4., 2., 10. / 3., 14., 12., 40. / 3.];
+    assert_eq!(actual[3].shape, [1, 2, 3, 1]);
+    for (a, b) in actual[3].to_vec_f32().into_iter().zip(expected_attention) {
+        assert!(
+            (a - b).abs() < 2e-6,
+            "grouped attention produced {a}, expected {b}"
+        );
+    }
+    for (index, output) in actual[4].to_vec_f32().into_iter().enumerate() {
+        let count = [6., 1., 3.][index % 3];
+        let bias = [0.25_f32, 0.125][index / 3].exp();
+        let wanted = expected_attention[index] * (count * bias) / (1. + count * bias);
+        assert!(
+            (output - wanted).abs() < 2e-6,
+            "grouped attention with bias and sinks got {output}, expected {wanted}"
+        );
+    }
     Ok(())
 }
