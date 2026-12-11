@@ -261,10 +261,10 @@ pub(crate) fn emit_graph(
     }
     let (block, block_bytes) = Format::Q8_0.block();
     let blocks = depth / block;
-    // Parallelize columns for short prefill while preserving the serial
-    // block accumulation order within each column.
-    let ordered_rows = subgroup && (2..=ROW_TILE).contains(&rows);
-    let subgroup = subgroup && rows == 1;
+    // Spread each short row's packed dot across lanes. Larger tiles keep the
+    // column-parallel path, which uses fewer workgroups per row.
+    let ordered_rows = subgroup && (9..=ROW_TILE).contains(&rows);
+    let subgroup = subgroup && rows <= 8;
     let dot = if subgroup {
         // The 32-lane capability is provided by Metal. Its buffer handle
         // lets the shader read the original, half-aligned Q8_0 blocks.
