@@ -14,7 +14,7 @@ use std::{
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
-    packed_routed::{packed_group_metadata_layout, packed_group_slot_metadata_layout},
+    packed_routed::packed_group_slot_metadata_layout,
 };
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
@@ -182,7 +182,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         || !matches!(node.outputs.as_slice(), [Some(_)])
         || shapes.len() != input_count
         || !matches!(shapes.get(..bank_count), Some([x, weights, indices, remaining @ ..])
-            if (x.len() == 2 || (node.op_type == PACKED_OP && x.len() == 3))
+            if matches!(x.len(), 2 | 3)
             && weights.len() == 1 && indices.len() == 2
             && remaining.iter().all(|shape| shape.len() == 1))
         || dtypes.len() != input_count
@@ -190,7 +190,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
             if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
     {
         return Err(invalid(
-            "bind FLOAT [M,K] (or [M,A,K] for one routed projection), packed UINT8 weights, and integer [M,S] routes",
+            "bind FLOAT [M,K] or [M,A,K], packed UINT8 weights, and integer [M,S] routes",
         ));
     }
     Ok(())
@@ -508,12 +508,7 @@ impl Kernel for PackedGrouped {
         } else {
             OutputMetadata::tensor(output.dtype, output.shape)
         };
-        let geometry = if self.up.is_some() {
-            packed_group_metadata_layout
-        } else {
-            packed_group_slot_metadata_layout
-        };
-        let layout = geometry(
+        let layout = packed_group_slot_metadata_layout(
             &self.metadata,
             &[facts(x), facts(gate), facts(indices)],
             std::slice::from_ref(&projection_output),
@@ -544,7 +539,7 @@ impl Kernel for PackedGrouped {
         let (up, down) = match (&self.up, &self.down, rest) {
             (None, None, []) => (None, None),
             (Some(metadata), down, [up, remaining @ ..]) => {
-                packed_group_metadata_layout(
+                packed_group_slot_metadata_layout(
                     metadata,
                     &[facts(x), facts(up), facts(indices)],
                     std::slice::from_ref(&projection_output),

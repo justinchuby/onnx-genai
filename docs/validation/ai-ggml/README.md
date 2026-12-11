@@ -176,8 +176,10 @@ buffer and a shader whose grid covers just the updated rows.
 - `ggml_codec_grouped_metal` checks all 27 packed routed
   codecs using two experts and repeated selections.
   `ggml_mixed_codec_expert_metal` checks fused MLPs with Q4_0/Q4_K/Q5_0
-  and IQ2_XS/Q4_K/IQ3_S gate/up/down banks. Both use dot products with ggml-decoded
-  weights as references. The existing Q4_K real-weight fused tests also
+  and IQ2_XS/Q4_K/IQ3_S gate/up/down banks. The IQ case uses two
+  activation slots per token with four routes. Both cases check the
+  SwiGLU result, down projection, and weighted per-token mixture
+  against dot products with ggml-decoded weights. The existing Q4_K real-weight fused tests also
   run against the rebuilt plugin.
 - `ggml_codec_mul_mat_metal` checks all 27 codecs that decode
   weight blocks inside a Drift projection. Expected dot products use

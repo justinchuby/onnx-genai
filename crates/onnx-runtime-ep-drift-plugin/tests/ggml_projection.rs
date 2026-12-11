@@ -1397,11 +1397,11 @@ fn ggml_mixed_codec_expert_metal() -> anyhow::Result<()> {
         std::env::var_os("NXRT_GGML_PROJECTION_DIR")
             .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
     );
-    for (hidden, formats) in [
-        (32, [Format::Q4_0, Format::Q4K, Format::Q5_0]),
-        (256, [Format::Iq2Xs, Format::Q4K, Format::Iq3S]),
+    for (hidden, formats, per_route) in [
+        (32, [Format::Q4_0, Format::Q4K, Format::Q5_0], false),
+        (256, [Format::Iq2Xs, Format::Q4K, Format::Iq3S], true),
     ] {
-        check_mixed_codec_expert_metal(&directory, hidden, formats)?;
+        check_mixed_codec_expert_metal(&directory, hidden, formats, per_route)?;
     }
     Ok(())
 }
@@ -1410,17 +1410,34 @@ fn check_mixed_codec_expert_metal(
     directory: &std::path::Path,
     hidden: usize,
     [gate_format, up_format, down_format]: [onnx_runtime_ir::dequantize_packed::Format; 3],
+    per_route: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
         .opset_imports
         .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 256]));
-    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([1, 2]));
-    let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 1, 1]));
-    graph.add_input(x);
-    graph.add_input(ids);
-    graph.add_output(output);
+    let x_shape = if per_route {
+        vec![2, 2, 256]
+    } else {
+        vec![2, 256]
+    };
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        static_shape(x_shape.iter().copied()),
+    );
+    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2, 4]));
+    let coefficients =
+        graph.create_named_value("coefficients", DataType::Float32, static_shape([2, 4]));
+    let fused = graph.create_named_value("fused", DataType::Float32, static_shape([2, 4, hidden]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([8, 1, 1]));
+    let mixture = graph.create_named_value("mixture", DataType::Float32, static_shape([2, 1]));
+    for value in [x, ids, coefficients] {
+        graph.add_input(value);
+    }
+    for value in [fused, output, mixture] {
+        graph.add_output(value);
+    }
     let mut bank = |format, rows, depth| -> anyhow::Result<_> {
         let (packed, decoded) = codec_reference_bank(directory, format, rows, depth)?;
         let id = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
@@ -1460,25 +1477,71 @@ fn check_mixed_codec_expert_metal(
             Attribute::String(format.name().as_bytes().to_vec()),
         );
     }
-    graph.insert_node(node);
+    let mut combined = node.clone();
+    combined.inputs.push(Some(coefficients));
+    combined.outputs = vec![Some(mixture)];
+    combined
+        .attributes
+        .insert("mixture_selections".into(), Attribute::Int(4));
+    let mut gate_up = node.clone();
+    gate_up.op_type = ai_ggml::MUL_MAT_ID_SWIGLU.into();
+    gate_up.inputs.truncate(4);
+    gate_up.outputs = vec![Some(fused)];
+    gate_up.attributes.remove("down_shape");
+    gate_up.attributes.remove("down_format");
+    for node in [gate_up, node, combined] {
+        graph.insert_node(node);
+    }
     let mut session = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
         .build()?;
-    let activation: Vec<f32> = (0..256).map(|i| ((i % 17) as f32 - 8.) / 2048.).collect();
-    let x = Tensor::from_f32(&[1, 256], &activation)?;
-    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
-    let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
-    assert_eq!(actual.len(), 2);
-    for (&actual, expert) in actual.iter().zip([1, 0]) {
-        let dot = |row: &[f32]| -> f32 { row.iter().zip(&activation).map(|(w, x)| w * x).sum() };
+    let activation: Vec<f32> = (0..x_shape.iter().product::<usize>())
+        .map(|i| ((i % 17) as f32 - 8.) / 2048.)
+        .collect();
+    let x = Tensor::from_f32(&x_shape, &activation)?;
+    let routes = [1, 1, 0, 0, 0, 0, 1, 1];
+    let ids = Tensor::from_i64(&[2, 4], &routes)?;
+    let weights = [0.125, 0.5, -0.25, 0.625, 0.75, 0.125, 0., 0.125];
+    let coefficients = Tensor::from_f32(&[2, 4], &weights)?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("coefficients", &coefficients)])?;
+    let fused = outputs[0].to_vec_f32();
+    let actual = outputs[1].to_vec_f32();
+    let mixture = outputs[2].to_vec_f32();
+    assert_eq!(fused.len(), 8 * hidden);
+    assert_eq!(actual.len(), 8);
+    assert_eq!(mixture.len(), 2);
+    let mut combined = [0.0f32; 2];
+    for (route, &expert) in routes.iter().enumerate() {
+        let expert = expert as usize;
+        let token = route / 4;
+        let row = if per_route {
+            token * 2 + route % 2
+        } else {
+            token
+        };
+        let x = &activation[row * 256..(row + 1) * 256];
+        let dot = |weights: &[f32]| -> f32 { weights.iter().zip(x).map(|(w, a)| w * a).sum() };
         let gate = dot(&gate_ref[expert]);
         let up = dot(&up_ref[expert]);
-        let hidden = gate / (1. + (-gate).exp()) * up;
-        let expected: f32 = down_ref[expert].iter().map(|w| w * hidden).sum();
+        let swiglu = gate / (1. + (-gate).exp()) * up;
         assert!(
-            (actual - expected).abs() <= 2e-5 * expected.abs().max(1.),
-            "expert {expert}: got {actual}, expected {expected}"
+            fused[route * hidden..(route + 1) * hidden]
+                .iter()
+                .all(|&value| (value - swiglu).abs() <= 2e-5 * swiglu.abs().max(1.))
+        );
+        let expected: f32 = down_ref[expert].iter().map(|w| w * swiglu).sum();
+        assert!(
+            (actual[route] - expected).abs() <= 2e-5 * expected.abs().max(1.),
+            "expert {expert} route {route}: got {}, expected {expected}",
+            actual[route]
+        );
+        combined[token] += expected * weights[route];
+    }
+    for (value, expected) in mixture.into_iter().zip(combined) {
+        assert!(
+            (value - expected).abs() <= 2e-5 * expected.abs().max(1.),
+            "mixture got {value}, expected {expected}"
         );
     }
     Ok(())

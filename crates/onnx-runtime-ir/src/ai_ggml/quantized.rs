@@ -140,7 +140,8 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
             MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP,
             [Some(x), Some(gate), Some(ids), Some(up), rest @ ..],
         ) => {
-            port(graph, *x, "activation", &[DataType::Float32], Some(2))?;
+            let rank = super::routed_activation_rank(graph, *x, *ids)?;
+            port(graph, *x, "activation", &[DataType::Float32], Some(rank))?;
             port(
                 graph,
                 *ids,
@@ -156,7 +157,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
                 return Err("use positive gate/up dimensions".into());
             }
             bank(graph, *up, node, "up_format", "shape")?;
-            same(dim(graph, *x, 1), Some(depth), "activation width")?;
+            same(dim(graph, *x, rank - 1), Some(depth), "activation width")?;
             same(
                 dim(graph, *x, 0),
                 dim(graph, *ids, 0),

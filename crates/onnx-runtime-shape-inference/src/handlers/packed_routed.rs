@@ -137,12 +137,7 @@ pub fn register(reg: &mut InferenceRegistry) {
                     detail,
                 })?;
             let tokens = match ctx.input_shape(0) {
-                Some([m, _]) => Some(m),
-                Some([m, _, _])
-                    if ctx.node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP =>
-                {
-                    Some(m)
-                }
+                Some([m, _] | [m, _, _]) => Some(m),
                 _ => None,
             };
             if let ([_, n, _], Some(m), Some([_, selections])) =

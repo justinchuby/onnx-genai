@@ -111,9 +111,7 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         Ok(())
     };
-    let x_shape = graph.value(x).tensor_shape();
-    let per_route = routes.is_some() && x_shape.is_some_and(|shape| shape.len() == 3);
-    let x_rank = if per_route { 3 } else { 2 };
+    let x_rank = routes.map_or(Ok(2), |ids| routed_activation_rank(graph, x, ids))?;
     check_port(x, "X", &[DataType::Float32], x_rank)?;
     check_port(bank, "weights", &[DataType::Uint8], 1)?;
     check_port(*y, "Y", &[DataType::Float32], output_rank)?;
@@ -142,14 +140,6 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         check(dim(x, 0), dim(routes, 0), "X/routes rows")?;
         check(dim(routes, 0), dim(*y, 0), "routes/Y rows")?;
         check(dim(routes, 1), dim(*y, 1), "routes/Y selections")?;
-        if per_route
-            && let Some(slots) = dim(x, 1)
-            && (slots == 0 || dim(routes, 1).is_some_and(|count| !count.is_multiple_of(slots)))
-        {
-            return Err(
-                "X activation slot count must be positive and divide the route count".into(),
-            );
-        }
     }
 
     let mut lowered = node.clone();
@@ -157,6 +147,23 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.op_type = op.into();
     lowered.version = Some(1);
     Ok(lowered)
+}
+
+fn routed_activation_rank(graph: &Graph, x: ValueId, ids: ValueId) -> Result<usize, String> {
+    let Some([_, slots, _]) = graph.value(x).tensor_shape().map(Vec::as_slice) else {
+        return Ok(2);
+    };
+    let selections = graph
+        .value(ids)
+        .tensor_shape()
+        .and_then(|shape| shape.get(1))
+        .and_then(|dim| dim.as_static());
+    if let Some(slots) = slots.as_static()
+        && (slots == 0 || selections.is_some_and(|count| !count.is_multiple_of(slots)))
+    {
+        return Err("X activation slot count must be positive and divide the route count".into());
+    }
+    Ok(3)
 }
 
 fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {

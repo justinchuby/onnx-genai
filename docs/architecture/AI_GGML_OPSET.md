@@ -143,6 +143,12 @@ from whether a byte layout can be decoded.
 | `PackedExpertMlp` | `X, gate, ids, up, down[, weights]` | Adds the selected expert's down projection. Required gate/up attributes as above, plus `down_format` and `down_shape=[E,N,H]`. Without weights, output `[M*S,1,N]` flattens routes in token-major order. With FLOAT weights `[M,S]` and `mixture_selections=S`, returns the weighted route sum `[M,N]`. |
 | `ParallelMulMat` | `X, W0, …, Wn[, down]` | Shared FLOAT activation `[M,depth]`. Required scalar `depth` plus `widths` and `weight_dtypes` arrays describing the banks. Each bank is a rank-two FLOAT/FLOAT16/BFLOAT16 `[width,depth]` or flat UINT8 Q8_0. Optional `swiglu` consumes the gate and up outputs and appends a dependent down projection. Optional `slice_swish` preserves the first output and appends a dependent projection. |
 
+The routed SwiGLU and expert MLP operators accept the same `[M,K]`
+and `[M,A,K]` activation layouts as `MulMatId`. Drift uses the route's
+selected activation row for both gate and up. The down projection
+consumes the SwiGLU result for that route. A weighted mixture combines
+completed down projections for each token.
+
 See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
 for the positional stage attributes and ordering of outputs. The routed
 fusions share `MulMatId` routing semantics. Drift accepts the 27 codecs
