@@ -495,3 +495,52 @@ CPU reference. It verifies 64 FLOAT outputs covering contiguous
 MRoPE sections, interleaved IMRoPE, repeated vision section resets,
 and the backward rotation. The projection fixture also covers
 the batched wire layout.
+
+
+### Serialized biased expert MLP
+
+The fixture loads the first three experts from each original Qwen4
+gate, up, and down bank listed above. It uses synthetic biases,
+the existing `activation.f32`, and routes `[2,-1,0,2]`. Generate
+the independent llama.cpp CPU reference with:
+
+```sh
+(cd "$FIXTURE" && ./ggml_projection --biased-expert-mlp)
+```
+
+The generator decodes the original Q4_K blocks to FLOAT and runs
+ggml MUL_MAT_ID, ADD_ID, split SwiGLU, and the down projection.
+It writes `ggml_biased_hidden.f32` and `ggml_biased_output.f32`.
+
+The fixture serializes an ONNX graph containing three `MulMatId`
+nodes, three `AddId` nodes and one `SwiGLU` node, checks those
+operators in the source IR, and executes the model bytes through
+Native CPU and Drift Metal with CPU fallback disabled. Compare
+2,048 hidden values and 8,192 down-projection values at the existing
+normalized tolerance of 0.0002. The skipped route must remain zero,
+and duplicate routes must agree.
+
+```sh
+NXRT_GGML_PROJECTION_DIR="$FIXTURE" \
+NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" \
+NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
+  cargo test --release --locked -p onnx-runtime-ep-drift-plugin \
+  --test ggml_projection ggml_serialized_biased_expert_metal -- --exact --ignored --nocapture
+```
+
+This fixture covers an expert subgraph over real checkpoint weights.
+Full decoder export and inference are tracked in the coverage audit.
+
+On the Apple Paravirtual Metal validation host, the observed maximum
+normalized errors were:
+
+| Backend | Hidden SwiGLU output | Down projection after bias |
+| --- | ---: | ---: |
+| Native CPU | 2.08e-6 | 9.5e-7 |
+| Strict Drift Metal | 4.7e-7 | 2.9e-7 |
+
+Reference SHA-256s were
+`e56d17d6001472d79c986ef6a941c2ef830575f045456416e90d506e1f8846d8`
+for the hidden output and
+`875a67a2103b3528298c19e5d492a94995ef0653212e032e95181c72b99e7b18`
+for the final output.

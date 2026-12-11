@@ -5442,3 +5442,160 @@ fn check_multistream_rope(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Qwen4 Q4_K expert banks and the independent biased expert reference"]
+fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
+    use onnx_runtime_loader::{Model, encode_model, load_model_ir_bytes};
+    use std::io::Read;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the reference fixture directory")?,
+    );
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2048]));
+    let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, 4]));
+    graph.add_input(x);
+    graph.add_input(ids);
+
+    let projection_and_bias =
+        |g: &mut Graph, input, file, width, depth, salt, name| -> anyhow::Result<ValueId> {
+            let mut bytes = vec![0; 3 * width * (depth / 256) * 144];
+            std::fs::File::open(directory.join(file))?.read_exact(&mut bytes)?;
+            let raw = g.create_value(DataType::Float32, static_shape([1, 4, width]));
+            add_projection(
+                g,
+                bytes,
+                true,
+                [3, width, depth],
+                "gguf:q4_k",
+                [input, ids, raw],
+            );
+            let bias = g.create_value(DataType::Float32, static_shape([3, width]));
+            let bias_data = (0..3)
+                .flat_map(|expert| {
+                    (0..width).flat_map(move |channel| {
+                        let value = (((17 * expert + 5 * channel + salt) % 23) as f32 - 11.) / 128.;
+                        value.to_le_bytes()
+                    })
+                })
+                .collect();
+            g.initializers.insert(
+                bias,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![3, width],
+                    bias_data,
+                ))),
+            );
+            let biased = g.create_named_value(name, DataType::Float32, static_shape([1, 4, width]));
+            let mut add = Node::new(
+                NodeId(0),
+                ai_ggml::ADD_ID,
+                vec![Some(raw), Some(bias), Some(ids)],
+                vec![biased],
+            );
+            add.domain = ai_ggml::DOMAIN.into();
+            g.insert_node(add);
+            Ok(biased)
+        };
+    let gate = projection_and_bias(&mut graph, x, "bank.q4k", 512, 2048, 1, "biased_gate")?;
+    let up = projection_and_bias(&mut graph, x, "up.q4k", 512, 2048, 7, "biased_up")?;
+    let hidden = graph.create_named_value("hidden", DataType::Float32, static_shape([1, 4, 512]));
+    let mut glu = Node::new(
+        NodeId(0),
+        ai_ggml::SWIGLU,
+        vec![Some(gate), Some(up)],
+        vec![hidden],
+    );
+    glu.domain = ai_ggml::DOMAIN.into();
+    graph.insert_node(glu);
+    let final_output = projection_and_bias(
+        &mut graph,
+        hidden,
+        "down.q4k",
+        2048,
+        512,
+        13,
+        "biased_output",
+    )?;
+    graph.add_output(hidden);
+    graph.add_output(final_output);
+
+    let bytes = encode_model(&Model::new(&graph))?;
+    let source = load_model_ir_bytes(&bytes, &Default::default())?;
+    for (op, count) in [
+        (ai_ggml::MUL_MAT_ID, 3),
+        (ai_ggml::ADD_ID, 3),
+        (ai_ggml::SWIGLU, 1),
+    ] {
+        assert_eq!(
+            source
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.domain == ai_ggml::DOMAIN && node.op_type == op)
+                .count(),
+            count
+        );
+    }
+    let reference = |name| -> anyhow::Result<Vec<f32>> {
+        Ok(std::fs::read(directory.join(name))?
+            .chunks_exact(4)
+            .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+            .collect())
+    };
+    let expected = [
+        reference("ggml_biased_hidden.f32")?,
+        reference("ggml_biased_output.f32")?,
+    ];
+    let x = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 2048],
+        &std::fs::read(directory.join("activation.f32"))?,
+    )?;
+    let routes: Vec<_> = [2i32, -1, 0, 2]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let ids = Tensor::from_raw(DataType::Int32, vec![1, 4], &routes)?;
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    for (name, provider) in [
+        (
+            "Native CPU",
+            cpu.clone() as Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+        ),
+        ("strict Metal", strict_metal(cpu)?),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_bytes(bytes.clone())
+            .execution_provider(provider)
+            .build()?;
+        let outputs = session.run(&[("x", &x), ("ids", &ids)])?;
+        for (output, reference) in outputs.iter().zip(&expected) {
+            let actual = output.to_vec_f32();
+            assert_eq!(actual.len(), reference.len());
+            let max = actual
+                .iter()
+                .zip(reference)
+                .map(|(&a, &b)| {
+                    assert!(a.is_finite() && b.is_finite());
+                    (a - b).abs() / (1. + b.abs())
+                })
+                .fold(0.0f32, f32::max);
+            eprintln!("{name} serialized biased expert MLP normalized error={max:.8}");
+            assert!(
+                max <= 2e-4,
+                "{name} normalized error {max} exceeded tolerance"
+            );
+            let width = actual.len() / 4;
+            assert!(actual[width..2 * width].iter().all(|&value| value == 0.));
+            assert_eq!(actual[..width], actual[3 * width..]);
+        }
+    }
+    Ok(())
+}

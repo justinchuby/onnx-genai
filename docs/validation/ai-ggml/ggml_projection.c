@@ -862,7 +862,70 @@ static void multistream_rope_reference(void) {
     ggml_free(ctx);
 }
 
+static struct ggml_tensor *read_expert_prefix(struct ggml_context *ctx, const char *file,
+                                               int width, int depth) {
+    const int experts = 3;
+    struct ggml_tensor *weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, depth, width, experts);
+    const size_t bytes = ggml_row_size(GGML_TYPE_Q4_K, depth) * width * experts;
+    unsigned char *packed = malloc(bytes);
+    require(packed != NULL, "cannot allocate Q4_K expert prefix");
+    FILE *bank = open_file(file, "rb");
+    require(fread(packed, 1, bytes, bank) == bytes, "Q4_K expert prefix is incomplete");
+    require(fclose(bank) == 0, "close Q4_K bank failed");
+    ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(packed, weights->data, ggml_nelements(weights));
+    free(packed);
+    return weights;
+}
+
+static struct ggml_tensor *expert_bias(struct ggml_context *ctx, int width, int salt) {
+    struct ggml_tensor *bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 3);
+    float *data = bias->data;
+    for (int expert = 0; expert < 3; ++expert) {
+        for (int channel = 0; channel < width; ++channel) {
+            data[expert * width + channel] =
+                (float) ((17 * expert + 5 * channel + salt) % 23 - 11) / 128.f;
+        }
+    }
+    return bias;
+}
+
+static void biased_expert_reference(void) {
+    const int32_t routes[] = { 2, -1, 0, 2 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 64 << 20 });
+    require(ctx != NULL, "cannot initialize biased expert graph");
+    struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+    struct ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
+    FILE *activation = open_file("activation.f32", "rb");
+    require(fread(x->data, 1, ggml_nbytes(x), activation) == ggml_nbytes(x)
+                && fgetc(activation) == EOF,
+            "activation fixture must contain exactly 2048 FLOAT values");
+    require(fclose(activation) == 0, "close activation failed");
+    memcpy(ids->data, routes, sizeof(routes));
+
+    struct ggml_tensor *gate = ggml_mul_mat_id(ctx, read_expert_prefix(ctx, "bank.q4k", 512, 2048), x, ids);
+    struct ggml_tensor *up = ggml_mul_mat_id(ctx, read_expert_prefix(ctx, "up.q4k", 512, 2048), x, ids);
+    gate = ggml_add_id(ctx, gate, expert_bias(ctx, 512, 1), ids);
+    up = ggml_add_id(ctx, up, expert_bias(ctx, 512, 7), ids);
+    struct ggml_tensor *hidden = ggml_swiglu_split(ctx, gate, up);
+    ggml_set_output(hidden);
+    struct ggml_tensor *down = ggml_mul_mat_id(ctx, read_expert_prefix(ctx, "down.q4k", 2048, 512), hidden, ids);
+    struct ggml_tensor *y = ggml_add_id(ctx, down, expert_bias(ctx, 2048, 13), ids);
+
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU biased expert graph failed");
+    write_all("ggml_biased_hidden.f32", hidden->data, ggml_nbytes(hidden));
+    write_all("ggml_biased_output.f32", y->data, ggml_nbytes(y));
+    puts("wrote ggml reference for three decoded Qwen4 expert banks with synthetic indexed biases");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--biased-expert-mlp") == 0) {
+        biased_expert_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--multistream-rope") == 0) {
         multistream_rope_reference();
         return 0;
