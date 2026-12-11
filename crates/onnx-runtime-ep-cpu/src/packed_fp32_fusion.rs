@@ -1421,6 +1421,10 @@ mod tests {
     fn add_packed_init(graph: &mut Graph, n: usize, k: usize, fmt: &[u8]) -> ValueId {
         let parsed = BlockFormat::parse_projection(std::str::from_utf8(fmt).unwrap()).unwrap();
         let (block_elems, block_bytes) = parsed.geometry();
+        assert!(
+            k > 0 && k.is_multiple_of(block_elems),
+            "test packed init K={k} must be a positive multiple of block_elems={block_elems}"
+        );
         let blocks = k / block_elems;
         let shape = [n, blocks, block_bytes];
         let vid = graph.create_value(DataType::Uint8, static_shape(shape));
@@ -1660,19 +1664,19 @@ mod tests {
         let mut sc_graph = Graph::new();
         sc_graph.opset_imports.insert(String::new(), 27);
         let sx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
-        let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 2]));
+        let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         sc_graph.add_input(sx);
         sc_graph.add_input(spast);
-        let w_in = add_packed_init(&mut sc_graph, 48, 32, b"gguf:q8_0");
-        let w_out = add_packed_init(&mut sc_graph, 32, 16, b"gguf:q8_0");
-        let bcx = emit_bqmm(&mut sc_graph, sx, w_in, 32, 48, b"gguf:q8_0", None, static_shape([1, 5, 48]));
+        let w_in = add_packed_init(&mut sc_graph, 96, 32, b"gguf:q8_0");
+        let w_out = add_packed_init(&mut sc_graph, 32, 32, b"gguf:q8_0");
+        let bcx = emit_bqmm(&mut sc_graph, sx, w_in, 32, 96, b"gguf:q8_0", None, static_shape([1, 5, 96]));
 
         let axis_m1 = add_i64_init(&mut sc_graph, &[-1]);
         let mut slice_outs = Vec::new();
-        for (s, e) in [(0, 16), (16, 32), (32, 48)] {
+        for (s, e) in [(0, 32), (32, 64), (64, 96)] {
             let st = add_i64_init(&mut sc_graph, &[s]);
             let en = add_i64_init(&mut sc_graph, &[e]);
-            let piece = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+            let piece = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
             sc_graph.insert_node(Node::new(
                 NodeId(0),
                 "Slice",
@@ -1681,23 +1685,23 @@ mod tests {
             ));
             slice_outs.push(piece);
         }
-        let bx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let bx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
             vec![Some(slice_outs[0]), Some(slice_outs[2])],
             vec![bx],
         ));
-        let bx_t = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 5]));
+        let bx_t = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 5]));
         let mut pre_tr = Node::new(NodeId(0), "Transpose", vec![Some(bx)], vec![bx_t]);
         pre_tr
             .attributes
             .insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
         sc_graph.insert_node(pre_tr);
 
-        let raw_conv_w = add_f32_init(&mut sc_graph, &[16, 3]);
-        let shape_3d = add_i64_init(&mut sc_graph, &[16, 1, 3]);
-        let conv_w_3d = sc_graph.create_value(DataType::Float32, static_shape([16, 1, 3]));
+        let raw_conv_w = add_f32_init(&mut sc_graph, &[32, 3]);
+        let shape_3d = add_i64_init(&mut sc_graph, &[32, 1, 3]);
+        let conv_w_3d = sc_graph.create_value(DataType::Float32, static_shape([32, 1, 3]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Reshape",
@@ -1705,8 +1709,8 @@ mod tests {
             vec![conv_w_3d],
         ));
 
-        let conv_raw = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 5]));
-        let spresent = sc_graph.create_value(DataType::Float32, static_shape([1, 16, 2]));
+        let conv_raw = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 5]));
+        let spresent = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         let mut conv = Node::new(
             NodeId(0),
             "CausalConvWithState",
@@ -1719,21 +1723,21 @@ mod tests {
             .insert("activation".to_string(), Attribute::String(b"none".to_vec()));
         sc_graph.insert_node(conv);
 
-        let conv_t = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let conv_t = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         let mut post_tr = Node::new(NodeId(0), "Transpose", vec![Some(conv_raw)], vec![conv_t]);
         post_tr
             .attributes
             .insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
         sc_graph.insert_node(post_tr);
 
-        let gated = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 16]));
+        let gated = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         sc_graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
             vec![Some(slice_outs[1]), Some(conv_t)],
             vec![gated],
         ));
-        let sy = emit_bqmm(&mut sc_graph, gated, w_out, 16, 32, b"gguf:q8_0", None, static_shape([1, 5, 32]));
+        let sy = emit_bqmm(&mut sc_graph, gated, w_out, 32, 32, b"gguf:q8_0", None, static_shape([1, 5, 32]));
         sc_graph.add_output(sy);
         sc_graph.add_output(spresent);
 
@@ -1741,6 +1745,7 @@ mod tests {
         assert_eq!(sc_graph.nodes.len(), 1);
         let (_, sc_node) = sc_graph.nodes.iter().next().unwrap();
         assert_eq!(sc_node.op_type, OP_SHORTCONV);
+        assert_eq!(sc_node.attr("has_out_proj").and_then(Attribute::as_int), Some(1));
         assert_eq!(sc_node.inputs[2], Some(raw_conv_w));
         assert_eq!(sc_node.outputs, vec![Some(sy), Some(spresent)]);
         assert_eq!(
@@ -1861,21 +1866,22 @@ mod tests {
                 "{dtype:?}: SwiGLU must fail closed to preserve half/BF16 intermediate rounding"
             );
 
-            // 3. ShortConv must fail closed on F16/BF16.
+            // 3. ShortConv (with valid H=32 / K=32 Q8_0 out_proj) must fail closed on F16/BF16.
             let mut sc_graph = Graph::new();
             sc_graph.opset_imports.insert(String::new(), 27);
             let sx = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
-            let spast = sc_graph.create_value(dtype, static_shape([1, 16, 2]));
+            let spast = sc_graph.create_value(dtype, static_shape([1, 32, 2]));
             sc_graph.add_input(sx);
             sc_graph.add_input(spast);
-            let w_in = add_packed_init(&mut sc_graph, 48, 32, b"gguf:q8_0");
-            let bcx = emit_typed_bqmm(&mut sc_graph, dtype, sx, w_in, 32, 48, b"gguf:q8_0", static_shape([1, 5, 48]));
+            let w_in = add_packed_init(&mut sc_graph, 96, 32, b"gguf:q8_0");
+            let w_out = add_packed_init(&mut sc_graph, 32, 32, b"gguf:q8_0");
+            let bcx = emit_typed_bqmm(&mut sc_graph, dtype, sx, w_in, 32, 96, b"gguf:q8_0", static_shape([1, 5, 96]));
             let axis_m1 = add_i64_init(&mut sc_graph, &[-1]);
             let mut slice_outs = Vec::new();
-            for (s, e) in [(0, 16), (16, 32), (32, 48)] {
+            for (s, e) in [(0, 32), (32, 64), (64, 96)] {
                 let st = add_i64_init(&mut sc_graph, &[s]);
                 let en = add_i64_init(&mut sc_graph, &[e]);
-                let piece = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+                let piece = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
                 sc_graph.insert_node(Node::new(
                     NodeId(0),
                     "Slice",
@@ -1884,15 +1890,15 @@ mod tests {
                 ));
                 slice_outs.push(piece);
             }
-            let bx = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            let bx = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
             sc_graph.insert_node(Node::new(NodeId(0), "Mul", vec![Some(slice_outs[0]), Some(slice_outs[2])], vec![bx]));
-            let bx_t = sc_graph.create_value(dtype, static_shape([1, 16, 5]));
+            let bx_t = sc_graph.create_value(dtype, static_shape([1, 32, 5]));
             let mut pre_tr = Node::new(NodeId(0), "Transpose", vec![Some(bx)], vec![bx_t]);
             pre_tr.attributes.insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
             sc_graph.insert_node(pre_tr);
-            let conv_w_3d = add_typed_float_init(&mut sc_graph, dtype, &[16, 1, 3]);
-            let conv_raw = sc_graph.create_value(dtype, static_shape([1, 16, 5]));
-            let spresent = sc_graph.create_value(dtype, static_shape([1, 16, 2]));
+            let conv_w_3d = add_typed_float_init(&mut sc_graph, dtype, &[32, 1, 3]);
+            let conv_raw = sc_graph.create_value(dtype, static_shape([1, 32, 5]));
+            let spresent = sc_graph.create_value(dtype, static_shape([1, 32, 2]));
             let mut conv = Node::new(
                 NodeId(0),
                 "CausalConvWithState",
@@ -1902,13 +1908,14 @@ mod tests {
             conv.attributes.insert("dilation".to_string(), Attribute::Int(1));
             conv.attributes.insert("activation".to_string(), Attribute::String(b"none".to_vec()));
             sc_graph.insert_node(conv);
-            let conv_t = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            let conv_t = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
             let mut post_tr = Node::new(NodeId(0), "Transpose", vec![Some(conv_raw)], vec![conv_t]);
             post_tr.attributes.insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
             sc_graph.insert_node(post_tr);
-            let gated = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            let gated = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
             sc_graph.insert_node(Node::new(NodeId(0), "Mul", vec![Some(slice_outs[1]), Some(conv_t)], vec![gated]));
-            sc_graph.add_output(gated);
+            let sy = emit_typed_bqmm(&mut sc_graph, dtype, gated, w_out, 32, 32, b"gguf:q8_0", static_shape([1, 5, 32]));
+            sc_graph.add_output(sy);
             sc_graph.add_output(spresent);
 
             let sc_nodes_before = sc_graph.nodes.len();
