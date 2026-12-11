@@ -198,6 +198,15 @@ impl KernelFactory for PackedFactory {
         if metadata.shape().contains(&0) {
             return Ok(None);
         }
+        // Expert programs project with float32 decoded rows. Explicit integer
+        // activation arithmetic executes only in the packed kernel, so an
+        // invalid or unsupported selection fails at creation, not here.
+        if !matches!(
+            onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node),
+            Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
+        ) {
+            return Ok(None);
+        }
         dispatch::builder(graph, node).map(Some)
     }
 
@@ -215,11 +224,7 @@ impl KernelFactory for PackedFactory {
     }
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(Packed {
-            metadata: Metadata::from_node(node).map_err(|detail| {
-                EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}"))
-            })?,
-        }))
+        Ok(Box::new(Packed::from_node(node)?))
     }
 }
 
@@ -238,6 +243,7 @@ mod packed_host_tests {
             .insert("shape".into(), Attribute::Ints(vec![1, 1, 32]));
         Packed {
             metadata: Metadata::from_node(&node).unwrap(),
+            integer: None,
         }
     }
     #[test]

@@ -6,6 +6,8 @@ use rayon::prelude::*;
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 
 pub(super) struct Prepared<'a> {
     view: &'a TensorView<'a>,
@@ -67,6 +69,12 @@ impl Bank<'_> {
         self.width
     }
 
+    /// Encoded bytes of one complete output row (all K blocks).
+    pub(super) fn row_bytes(&self, row: usize) -> &[u8] {
+        let stride = self.depth / self.width * self.block_bytes;
+        &self.data[row * stride..(row + 1) * stride]
+    }
+
     /// Borrow one canonical decoded block in caller-owned scratch. The row and
     /// block indices come from validated route/projection geometry.
     #[inline]
@@ -92,22 +100,44 @@ impl Bank<'_> {
         let compute = |start: usize, output: &mut [f32]| {
             self.project_serial(first + start, input, output);
         };
-        // Partition only substantial projections. Use the existing bounded
-        // caller pool, without creating workers or nesting a parallel dot.
-        if output.len().saturating_mul(self.depth) >= 64 * 1024 && rayon::current_num_threads() > 1
+        let substantial = output.len().saturating_mul(self.depth) >= 64 * 1024;
+        if substantial && crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if rayon::current_num_threads() > 1 {
+                output
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk, out)| {
+                        compute(chunk * 64, out);
+                    });
+            } else {
+                compute(0, output);
+            }
+        } else if substantial
+            && !crate::task_runtime::in_task()
+            && crate::task_runtime::planning_width() > 1
         {
-            output
-                .par_chunks_mut(64)
-                .enumerate()
-                .for_each(|(chunk, out)| {
-                    compute(chunk * 64, out);
-                });
+            crate::task_runtime::chunks_mut(output, 64, 1, |chunk, out| {
+                compute(chunk * 64, out);
+            });
         } else {
             compute(0, output);
         }
     }
 
-    fn project_serial(&self, first: usize, input: &[f32], output: &mut [f32]) {
+    pub(super) fn project_serial(&self, first: usize, input: &[f32], output: &mut [f32]) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if output.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            assert_eq!(
+                input.len(),
+                self.depth,
+                "packed bank dot depth must match validated activation row"
+            );
+            // SAFETY: runtime AVX2 detection, validated bank geometry, exact
+            // activation depth, and exclusive output staging. Every decoder
+            // writes at most 256 lanes into private stack scratch.
+            unsafe { avx2::project(self, first, input, output) };
+            return;
+        }
         #[cfg(target_arch = "aarch64")]
         if output.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
             assert_eq!(
@@ -222,30 +252,39 @@ mod tests {
             ),
         ] {
             // Exact f32 fixture blocks isolate the reduction contract from any
-            // quantizer's representable values. Seven rows exercise a four-row
-            // SIMD tile followed by all three scalar tail rows.
-            let data: Vec<_> = weights
-                .repeat(7)
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect();
-            let bank = Bank {
-                data: &data,
-                depth: 8,
-                width: 4,
-                block_bytes: 16,
-                decode: decode_test_f32_block,
-            };
-            for threads in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap();
-                let mut output = [f32::NAN; 7];
-                pool.install(|| bank.project(0, &input, &mut output));
+            // quantizer's representable values. Test 7 rows (4-row tile + 3 tail),
+            // 15 rows (8-row AVX2 + 4-row SSE + 3 tail), and 19 rows (2x8 AVX2 + 3 tail).
+            for row_count in [7usize, 15, 19] {
+                let data: Vec<_> = weights
+                    .repeat(row_count)
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let bank = Bank {
+                    data: &data,
+                    depth: 8,
+                    width: 4,
+                    block_bytes: 16,
+                    decode: decode_test_f32_block,
+                };
+                for threads in [1, 4] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    let mut output = vec![f32::NAN; row_count];
+                    pool.install(|| bank.project(0, &input, &mut output));
+                    assert!(
+                        output.iter().all(|v| v.to_bits() == f32::to_bits(want)),
+                        "row_count={row_count} threads={threads}: {output:?}"
+                    );
+                }
+                // Also verify outside Rayon (native task_runtime path).
+                let mut native_out = vec![f32::NAN; row_count];
+                bank.project(0, &input, &mut native_out);
                 assert!(
-                    output.iter().all(|v| v.to_bits() == f32::to_bits(want)),
-                    "threads={threads}: {output:?}"
+                    native_out.iter().all(|v| v.to_bits() == f32::to_bits(want)),
+                    "row_count={row_count} task_runtime: {native_out:?}"
                 );
             }
         }

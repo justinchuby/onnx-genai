@@ -1,5 +1,6 @@
 //! One admitted operation lane for packed grouped output, X rows and routes.
 use super::RouteSource;
+use crate::kernels::{block_quantized_matmul::BlockFormat, packed_projection::IntegerRowDot};
 use crate::{
     kernels::{
         host_rows::{Rows, TileRows},
@@ -13,17 +14,50 @@ use onnx_runtime_ep_api::{
     packed_routed::{GroupLayout, packed_group_layout, packed_group_metadata_layout},
 };
 use onnx_runtime_ir::{
-    dequantize_packed::Metadata, packed_routed::Op, quantized_grouped::PACKED_OP,
+    dequantize_packed::Metadata, packed_arithmetic::ActivationArithmetic, packed_routed::Op,
+    quantized_grouped::PACKED_OP,
 };
 mod tiles;
 
 pub(super) struct Packed {
     pub(super) metadata: Metadata,
+    /// Explicit integer activation arithmetic for selected-bank rows; `None`
+    /// is the canonical float32 decode-and-dot path.
+    pub(super) integer: Option<IntegerRowDot>,
 }
 fn error(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{PACKED_OP}: {detail}"))
 }
 impl Packed {
+    /// Admit `activation_arithmetic`/`block_layout_version` exactly as
+    /// BlockQuantizedMatMul does: absent means float32 (layout 1); integer
+    /// arithmetic must implement the bank's weight format.
+    pub(super) fn from_node(node: &onnx_runtime_ir::Node) -> Result<Self> {
+        let metadata = Metadata::from_node(node).map_err(error)?;
+        let arithmetic = ActivationArithmetic::from_node(node).map_err(error)?;
+        let integer = IntegerRowDot::new(arithmetic, BlockFormat::Onnx(metadata.format()))
+            .map_err(|e| error(e.to_string()))?;
+        Ok(Self { metadata, integer })
+    }
+    /// Extra activation-row f32 words holding one quantized activation row.
+    fn integer_words(&self, k: usize) -> Result<usize> {
+        self.integer.map_or(Ok(0), |integer| {
+            integer
+                .activation_bytes(k)
+                .map(|bytes| bytes.div_ceil(4))
+                .ok_or_else(|| {
+                    error(format!(
+                        "{} activation row for K={k} overflows; reduce K",
+                        integer.arithmetic().name()
+                    ))
+                })
+        })
+    }
+    fn row_elements(&self, snapshot: usize, k: usize) -> Result<usize> {
+        snapshot
+            .checked_add(self.integer_words(k)?)
+            .ok_or_else(|| error("activation row workspace overflows; reduce K"))
+    }
     fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
         // The snapshot minimum uses scalar traversal, so only borrowable rows
         // need an unconditional permutation. Optional tiles extend this layout.
@@ -77,13 +111,25 @@ impl Packed {
             Some(Rows::new(PACKED_OP, "X", &x[0])?)
         };
         let row_elements = rows.as_ref().map_or(0, Rows::scratch_len);
+        let snapshot_elements = row_elements;
+        let row_elements = if rows.is_some() {
+            self.row_elements(row_elements, l.k)?
+        } else {
+            row_elements
+        };
         let baseline = Self::plan(l, row_elements)?;
-        let tiled = tiles::Plan::fit(
-            l,
-            row_elements,
-            baseline.requirement().capacity.minimum() as usize,
-            workspace.map_or(0, WorkspaceView::bytes),
-        )?;
+        // Integer arithmetic quantizes each token once and has no decoded
+        // block reuse across occurrences, so snapshot tiles do not apply.
+        let tiled = if self.integer.is_some() {
+            None
+        } else {
+            tiles::Plan::fit(
+                l,
+                row_elements,
+                baseline.requirement().capacity.minimum() as usize,
+                workspace.map_or(0, WorkspaceView::bytes),
+            )?
+        };
         let plan = tiled.as_ref().map_or(&baseline, |plan| &plan.workspace);
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
@@ -93,7 +139,21 @@ impl Packed {
                 route_source
                     .copy_into(l.groups, routes)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
-                if let Some(rows) = rows {
+                if let (Some(rows), Some(integer)) = (rows.as_ref(), self.integer) {
+                    let bank = bank.read();
+                    let (snapshot, words) = row_scratch.split_at_mut(snapshot_elements);
+                    let length = integer
+                        .activation_bytes(l.k)
+                        .expect("workspace sizing validated the quantized row");
+                    // SAFETY: `words` is initialized exclusive f32 storage of
+                    // at least `length` bytes; every u8 write leaves valid f32
+                    // bit patterns and the view does not outlive this loan.
+                    let quantized =
+                        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), length);
+                    Self::compute_integer(
+                        l, integer, &bank, rows, snapshot, quantized, routes, output,
+                    )?;
+                } else if let Some(rows) = rows {
                     let bank = bank.read();
                     let mut values = [0f32; 256];
                     if let Some(tile) = &tiled {
@@ -155,6 +215,58 @@ impl Packed {
     }
 }
 impl Packed {
+    /// Quantize each token row once, then integer-dot every selected bank row.
+    /// Each value equals the BlockQuantizedMatMul integer result for the same
+    /// encoded row and activation.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_integer(
+        l: GroupLayout,
+        integer: IntegerRowDot,
+        bank: &crate::kernels::packed_bank::Bank<'_>,
+        rows: &Rows<'_>,
+        snapshot: &mut [f32],
+        quantized: &mut [u8],
+        routes: &[usize],
+        output: &mut [f32],
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let parallel = l.n.saturating_mul(l.k) >= 64 * 1024 && rayon::current_num_threads() > 1;
+        for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
+            let activation = rows.get(token, &mut *snapshot)?;
+            integer.quantize(token, activation, quantized)?;
+            let quantized = &*quantized;
+            for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
+                let first = routes[token * l.selections + selection] * l.n;
+                let compute = |start: usize, values: &mut [f32]| -> Result<()> {
+                    for (column, value) in values.iter_mut().enumerate() {
+                        let feature = first + start + column;
+                        *value = integer.dot(feature, bank.row_bytes(feature), quantized)?;
+                    }
+                    Ok(())
+                };
+                if parallel {
+                    row.par_chunks_mut(64)
+                        .enumerate()
+                        .try_for_each(|(chunk, values)| compute(chunk * 64, values))?;
+                } else {
+                    compute(0, row)?;
+                }
+            }
+        }
+        let variant = match integer.arithmetic() {
+            ActivationArithmetic::Q8K => "packed_grouped.q8_k",
+            _ => "packed_grouped.q8_0",
+        };
+        onnx_runtime_ep_api::record_kernel_variant!(
+            variant,
+            "{} activation integer selected-bank dots: K={}, N={}, selections={}",
+            integer.arithmetic().name(),
+            l.k,
+            l.n,
+            l.selections
+        );
+        Ok(())
+    }
     fn compute_groups(
         l: GroupLayout,
         bank: &crate::kernels::packed_bank::Bank<'_>,
@@ -172,6 +284,79 @@ impl Packed {
             .windows(2)
             .any(|pair| routes[pair[0]] == routes[pair[1]])
         {
+            let total_slots = order.len();
+            let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
+            if total_slots > 1
+                && l.n > 0
+                && pool_width > 1
+                && total_slots.saturating_mul(l.n).saturating_mul(l.k) >= 64 * 1024
+            {
+                // Flatten `(slot, 64-col chunk)` across all distinct experts (e.g. LFM3
+                // Depthformer's 12 codebooks) into one single parallel fan-out rather
+                // than paying `total_slots` separate fork-join barriers.
+                let num_tokens = total_slots / l.selections;
+                let mut stack_rows: [&[f32]; 32] = [&[]; 32];
+                let mut heap_rows: Vec<&[f32]> = Vec::new();
+                let token_rows: &[&[f32]] = if num_tokens <= stack_rows.len() {
+                    for (t, slot) in stack_rows[..num_tokens].iter_mut().enumerate() {
+                        *slot = rows.get(t)?;
+                    }
+                    &stack_rows[..num_tokens]
+                } else {
+                    heap_rows.reserve_exact(num_tokens);
+                    for t in 0..num_tokens {
+                        heap_rows.push(rows.get(t)?);
+                    }
+                    &heap_rows
+                };
+                let chunks_per_slot = l.n.div_ceil(64);
+                let total_chunks = total_slots * chunks_per_slot;
+
+                #[derive(Clone, Copy)]
+                struct SendOutPtr(*mut f32);
+                impl SendOutPtr {
+                    #[inline]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                // SAFETY: Every `flat_chunk` in `0..total_chunks` maps to a unique
+                // `(slot, chunk_idx)` pair owning disjoint slice
+                // `output[slot * l.n + col_start .. slot * l.n + col_end]`.
+                unsafe impl Send for SendOutPtr {}
+                unsafe impl Sync for SendOutPtr {}
+
+                let out_ptr = SendOutPtr(output.as_mut_ptr());
+                let run_chunk = |flat_chunk: usize| {
+                    let slot = flat_chunk / chunks_per_slot;
+                    let chunk_idx = flat_chunk % chunks_per_slot;
+                    let col_start = chunk_idx * 64;
+                    let col_len = (l.n - col_start).min(64);
+                    let expert = routes[slot];
+                    let activation = token_rows[slot / l.selections];
+                    // SAFETY: Disjoint `[slot * l.n + col_start .. + col_len]` within `output`.
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_ptr.ptr().add(slot * l.n + col_start),
+                            col_len,
+                        )
+                    };
+                    bank.project_serial(expert * l.n + col_start, activation, out_slice);
+                };
+
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    use rayon::prelude::*;
+                    (0..total_chunks).into_par_iter().for_each(run_chunk);
+                } else {
+                    crate::task_runtime::for_each_range(total_chunks, 1, |start, end| {
+                        for flat_chunk in start..end {
+                            run_chunk(flat_chunk);
+                        }
+                    });
+                }
+                return Ok(());
+            }
+
             for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
                 let activation = rows.get(token)?;
                 for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
@@ -238,7 +423,7 @@ impl Kernel for Packed {
             Ok(WorkspacePreparation::Ready(Self::plan(l, 0)?.requirement()))
         } else {
             // Shape/dtype cannot prove final-origin alignment or row strides.
-            Self::plan(l, l.k)?;
+            Self::plan(l, self.row_elements(l.k, l.k)?)?;
             Ok(WorkspacePreparation::Deferred)
         }
     }
@@ -274,9 +459,13 @@ impl Kernel for Packed {
             validate_host_storage::<f32>(PACKED_OP, "X", &inputs[0])?;
             0
         } else {
-            Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len()
+            let snapshot = Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len();
+            self.row_elements(snapshot, l.k)?
         };
         let mut requirement = Self::plan(l, row_elements)?.requirement();
+        if self.integer.is_some() {
+            return Ok(WorkspaceExecutionPreparation::Ready(requirement));
+        }
         if let Some(tile) = tiles::Plan::fit(
             l,
             row_elements,

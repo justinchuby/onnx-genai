@@ -53,6 +53,67 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 
 const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
+/// Explicit opt-in packed activation arithmetic for lowered GGUF projections.
+/// Unset or float32 keeps the default float32 arithmetic. The value may be one
+/// arithmetic or an ordered comma-separated composite such as `q8_k,q8_0`:
+/// each projection gets the first listed arithmetic the CPU implements for its
+/// weight format, and formats none implement keep float32. q8_k lowers
+/// Q4_K/Q6_K to ggml Q8_K integer activation dots; q8_0 lowers Q4_0/Q8_0 to
+/// per-32 f16-scale Q8_0 activation dots. Both can change outputs.
+pub const PACKED_ACTIVATION_ARITHMETIC_ENV: &str = "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC";
+
+fn packed_arithmetic_policy(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<onnx_runtime_optimizer::quantized_matmul::PackedArithmeticPolicy>, String> {
+    use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let remedy = "set 'float32' (default), 'q8_k', 'q8_0', or an ordered comma-separated list of distinct integer arithmetics such as 'q8_k,q8_0', or unset it";
+    let text = value.to_str().ok_or_else(|| {
+        format!("{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not UTF-8; {remedy}")
+    })?;
+    if text == "float32" {
+        return Ok(None);
+    }
+    let mut arithmetics = Vec::new();
+    for item in text.split(',') {
+        let arithmetic = ActivationArithmetic::parse(item)
+            .filter(|arithmetic| *arithmetic != ActivationArithmetic::Float32)
+            .ok_or_else(|| {
+                format!(
+                    "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?}: {item:?} is not an integer packed activation arithmetic (float32 is only valid alone); {remedy}"
+                )
+            })?;
+        if arithmetics.contains(&arithmetic) {
+            return Err(format!(
+                "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?} lists '{}' more than once; {remedy}",
+                arithmetic.name()
+            ));
+        }
+        arithmetics.push(arithmetic);
+    }
+    Ok(Some(
+        onnx_runtime_optimizer::quantized_matmul::PackedArithmeticPolicy {
+            arithmetics,
+            implements: crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+        },
+    ))
+}
+
+/// Fails optimization when a CPU policy environment value is invalid, so a
+/// misspelled opt-in cannot silently run the default arithmetic.
+struct InvalidCpuPolicy(String);
+
+impl OptimizationPass for InvalidCpuPolicy {
+    fn name(&self) -> &str {
+        "InvalidCpuPolicy"
+    }
+
+    fn run(&self, _graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+        Err(OptimizerError::Fusion(self.0.clone()))
+    }
+}
 
 /// CPU-only gate/up `MatMulNBits` fusion.
 ///
@@ -116,11 +177,25 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
+    let packed_arithmetic =
+        match packed_arithmetic_policy(std::env::var_os(PACKED_ACTIVATION_ARITHMETIC_ENV)) {
+            Ok(policy) => policy,
+            Err(message) => {
+                passes.push(Box::new(InvalidCpuPolicy(message)));
+                None
+            }
+        };
+    if let Some(policy) = packed_arithmetic.clone() {
+        passes.push(Box::new(
+            onnx_runtime_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
+        ));
+    }
     passes.push(Box::new(
         onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
+            packed_arithmetic,
         },
     ));
     // The generic fusion machinery emits contrib/private fused ops that the CPU
@@ -153,6 +228,27 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // affine transform back into the Conv weight/bias and folds a trailing Relu
     // into the Conv activation epilogue, eliminating standalone BN/Relu kernels.
     passes.push(Box::new(ConvBatchNormActivationFusion::new()));
+    // Always-on, canonical-arithmetic-aware FP32 packed-quantized fusions:
+    // 1. Fold constant [N] biases into BlockQuantizedMatMul slot 2
+    // 2. Fuse [B|C|X] ShortConv chains into BlockQuantizedShortConv
+    // 3. Fuse gate + up + Swish/Silu + Mul (+ down) into BlockQuantizedSwiGLU
+    // 4. Fuse remaining sibling projections sharing (x, K) into BlockQuantizedMultiMatMul
+    // 5. Fold trailing Gelu / FastGelu / BiasGelu / Silu epilogues onto standalone BlockQuantizedMatMul
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedBiasFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedShortConvFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedSwiGluFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedSiblingFusion,
+    ));
+    passes.push(Box::new(
+        crate::packed_fp32_fusion::CpuBlockQuantizedEpilogueFusion,
+    ));
     passes
 }
 
@@ -1400,6 +1496,46 @@ mod tests {
 
     use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 
+    #[test]
+    fn packed_arithmetic_policy_is_explicit_and_format_scoped() {
+        use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
+        let policy = |value: &str| super::packed_arithmetic_policy(Some(value.into()));
+        assert!(super::packed_arithmetic_policy(None).unwrap().is_none());
+        assert!(policy("float32").unwrap().is_none());
+        let q8_k = policy("q8_k").unwrap().unwrap();
+        assert_eq!(q8_k.arithmetics, [ActivationArithmetic::Q8K]);
+        for (format, implemented) in [
+            ("gguf:q4_k", true),
+            ("gguf:q6_k", true),
+            ("gguf:q4_0", false),
+            ("gguf:q5_k", false),
+        ] {
+            assert_eq!(q8_k.select(format).is_some(), implemented, "{format}");
+        }
+        let composite = policy("q8_k,q8_0").unwrap().unwrap();
+        for (format, expected) in [
+            ("gguf:q4_k", Some(ActivationArithmetic::Q8K)),
+            ("gguf:q6_k", Some(ActivationArithmetic::Q8K)),
+            ("gguf:q8_0", Some(ActivationArithmetic::Q8_0)),
+            ("gguf:q4_0", Some(ActivationArithmetic::Q8_0)),
+            ("gguf:q5_k", None),
+        ] {
+            assert_eq!(composite.select(format), expected, "{format}");
+        }
+        assert_eq!(
+            policy("q8_0").unwrap().unwrap().select("gguf:q4_k"),
+            None,
+            "q8_0 alone must not claim K-quant weights"
+        );
+        for invalid in ["Q8_K", "fast", "q8_k,float32", "q8_k,q8_k", "q8_k,", ""] {
+            let error = policy(invalid).unwrap_err();
+            assert!(
+                error.contains(super::PACKED_ACTIVATION_ARITHMETIC_ENV)
+                    && error.contains("q8_k,q8_0"),
+                "{error}"
+            );
+        }
+    }
     #[test]
     fn fused_initializer_capacity_rejects_overflow_and_isize_excess() {
         assert_eq!(checked_combined_initializer_len(usize::MAX, 1), None);

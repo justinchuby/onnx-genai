@@ -316,8 +316,29 @@ impl Kernel for RotaryEmbeddingKernel {
         let x = to_dense_f32_widen("RotaryEmbedding", &inputs[0])?;
         let cos_cache = to_dense_f32_widen("RotaryEmbedding", &inputs[cos_i])?;
         let sin_cache = to_dense_f32_widen("RotaryEmbedding", &inputs[sin_i])?;
-        let position_ids = match pos_i {
-            Some(i) => Some(to_dense_i64(&inputs[i])?),
+        let position_ids: Option<std::borrow::Cow<'_, [i64]>> = match pos_i {
+            Some(i) => {
+                let pos_view = &inputs[i];
+                if pos_view.dtype == onnx_runtime_ir::DataType::Int64
+                    && pos_view.is_contiguous()
+                    && pos_view.device.is_host_accessible()
+                {
+                    pos_view.validate()?;
+                    let n = super::numel(pos_view.shape);
+                    if n == 0 {
+                        Some(std::borrow::Cow::Borrowed(&[]))
+                    } else if pos_view.data_ptr::<i64>().is_aligned() {
+                        // SAFETY: validated contiguous aligned Host Int64 view of `n` elements.
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(pos_view.data_ptr::<i64>(), n) };
+                        Some(std::borrow::Cow::Borrowed(slice))
+                    } else {
+                        Some(std::borrow::Cow::Owned(to_dense_i64(pos_view)?))
+                    }
+                } else {
+                    Some(std::borrow::Cow::Owned(to_dense_i64(pos_view)?))
+                }
+            }
             None => None,
         };
 
@@ -450,8 +471,17 @@ impl Kernel for RotaryEmbeddingKernel {
         // The cos/sin row for every (b, s) up front. Resolving it inside the
         // rotation loop meant the fallible `position_ids` lookup could not be
         // hoisted out of a parallel region, and it was re-done once per (b, s)
-        // per head anyway.
-        let mut cache_rows = vec![0usize; batch * seq];
+        // per head anyway. Keep common decode / Depthformer / short-chunk counts
+        // (`<= 32`) on the stack with zero heap allocations.
+        let total_positions = batch * seq;
+        let mut stack_cache_rows = [0usize; 32];
+        let mut heap_cache_rows = Vec::new();
+        let cache_rows: &mut [usize] = if total_positions <= stack_cache_rows.len() {
+            &mut stack_cache_rows[..total_positions]
+        } else {
+            heap_cache_rows.resize(total_positions, 0);
+            &mut heap_cache_rows
+        };
         for b in 0..batch {
             for s in 0..seq {
                 cache_rows[b * seq + s] = cache_row(b, s)?;
@@ -491,10 +521,11 @@ impl Kernel for RotaryEmbeddingKernel {
         // zeroing a full-tensor scratch buffer *and* copying it out - together
         // the dominant cost of this kernel, which is otherwise two multiplies
         // and an add per element.
-        let read_ranges: Vec<_> = [&*x, &*cos_cache, &*sin_cache]
-            .into_iter()
-            .map(slice_byte_range)
-            .collect();
+        let read_ranges = [
+            slice_byte_range(&x),
+            slice_byte_range(&cos_cache),
+            slice_byte_range(&sin_cache),
+        ];
         let direct = output_direct_write_eligible(&outputs[0], x.len(), &read_ranges);
         let mut owned;
         let y: &mut [f32] = if direct {

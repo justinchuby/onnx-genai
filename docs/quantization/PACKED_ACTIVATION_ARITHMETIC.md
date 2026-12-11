@@ -9,6 +9,7 @@ refused or when a dense weight cache becomes available.
 | --- | --- | --- | --- |
 | `float32` (default) | 1; omission means 1 | Existing supported formats | Existing supported formats |
 | `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0` | Declined before device initialization |
+| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q6_k` | Declined before device initialization |
 
 The explicit version-2 tag makes version-1 factories reject these graphs even
 if they ignore unknown attributes. Version 2 with `float32`, version 1 with
@@ -16,6 +17,13 @@ if they ignore unknown attributes. Version 2 with `float32`, version 1 with
 used by CPU, CUDA and shape inference. For MoE, every effective FC1/FC2/FC3
 format must implement the selected arithmetic; projections may mix Q4_0 and
 Q8_0. No exporter enables the new arithmetic automatically.
+
+The CPU provider can opt lowered GGUF projections into `q8_k` with
+`ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC=q8_k`, read when its pass list is
+built. Only lowered BlockQuantizedMatMul nodes whose weight format implements
+`q8_k` (Q4_K, Q6_K) receive `activation_arithmetic="q8_k"` and
+`block_layout_version=3`; other formats keep `float32`. Unset or `float32`
+keeps the default; any other value fails graph optimization.
 
 For example, a CPU packed MatMul with Q4_0 weights uses:
 
@@ -114,3 +122,27 @@ optimization or a measured speedup. The initial integer dots are portable Rust
 loops using the existing Rayon execution pool. Complete scratch demand may
 increase for large groups; no universal memory or latency improvement is
 claimed. CUDA execution and model-quality evaluation require separate evidence.
+### q8_k
+
+`q8_k` uses ggml `block_q8_K` activations. Each row splits into 256-value
+blocks (partial blocks are zero padded). The first value with the largest
+magnitude supplies the signed `max`; `iscale = -127 / max`, codes are
+`min(127, nearest_int(iscale * x))` with ties to even, `d = 1 / iscale` is
+stored as f32, and 16 per-16-code sums are kept. All-zero blocks have zero
+scale and codes. A block whose nonzero maximum is below `127 / f32::MAX`
+overflows `iscale`; ggml asserts that input out of `nearest_int`'s range, so
+`q8_k` defines it as the all-zero block (its exact contribution is below any
+representable product). Non-finite activations produce actionable errors.
+
+Per weight super-block, Q4_K computes exact i32
+`S = sum_j scale_j * dot_j` over its eight 6-bit sub-block scales and
+`M = sum_j min_j * (bsum_2j + bsum_2j+1)`, then adds
+`(a.d * w.d) * S - (a.d * w.dmin) * M` in f32. Q6_K adds `(a.d * w.d) * S`
+with `S = sum_g scale_g * (dot_g - 32 * bsum_g)` over its sixteen signed
+16-value groups. Blocks accumulate in K order from +0, then bias is added.
+Scalar and AVX2 implementations produce bit-identical results. Activation
+storage is `rows * ceil(K / 256) * 292` bytes, plus the same column staging as
+`q8_0`. Activation quantization and integer sums follow ggml, but the f32
+combination order is this runtime's, so outputs are not bit-identical to
+llama.cpp and differ from `float32`.
+
