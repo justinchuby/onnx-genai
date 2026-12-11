@@ -204,21 +204,28 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
         return Err(format!("declare dense MulMatId Y with shape {expected:?}"));
     }
     let selection_extent = selections.as_static();
-    let route_slots = if x_shape.len() == 3 {
-        let slots = x_shape[1]
-            .as_static()
-            .filter(|&n| n > 0)
-            .ok_or("dense MulMatId X slots must have a positive static extent")?;
-        let count = selections
-            .as_static()
-            .filter(|&n| n > 0 && n <= i32::MAX as usize && n % slots == 0)
-            .ok_or("dense MulMatId route count must be a positive static multiple of X slots")?;
-        let mut indices = Vec::new();
-        indices
-            .try_reserve_exact(count)
-            .map_err(|_| "cannot allocate dense MulMatId slot indices")?;
-        indices.extend((0..count).map(|route| (route % slots) as i64));
-        Some(indices)
+    let slotwise = x_shape.len() == 3;
+    let route_slots = if slotwise {
+        let slots = x_shape[1].as_static();
+        if slots == Some(0) {
+            return Err("dense MulMatId X slots must have a positive extent".into());
+        }
+        if let (Some(slots), Some(count)) = (slots, selection_extent) {
+            if count == 0 || count > i32::MAX as usize || count % slots != 0 {
+                return Err(
+                    "dense MulMatId route count must be a positive static multiple of X slots"
+                        .into(),
+                );
+            }
+            let mut indices = Vec::new();
+            indices
+                .try_reserve_exact(count)
+                .map_err(|_| "cannot allocate dense MulMatId slot indices")?;
+            indices.extend((0..count).map(|route| (route % slots) as i64));
+            Some((count as i64, int64_vector(graph, &indices)))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -246,9 +253,12 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
         id_type,
         [],
     );
-    let restore = if let Some(slots) = route_slots {
-        let selection_count = slots.len() as i64;
-        let slots = int64_vector(graph, &slots);
+    let restore = if slotwise {
+        let (slots, restore) = if let Some((count, indices)) = route_slots {
+            (indices, int64_vector(graph, &[-1, count, *width as i64]))
+        } else {
+            dynamic_slot_indices(graph, x, *ids, *width)
+        };
         let selected = emit_node(
             graph,
             "Gather",
@@ -268,7 +278,7 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
             id_type,
             [],
         );
-        Some(int64_vector(graph, &[-1, selection_count, *width as i64]))
+        Some(restore)
     } else {
         None
     };
@@ -331,4 +341,47 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
     result.version = Some(16);
     result.name.clone_from(&node.name);
     Ok(result)
+}
+
+/// Form one slot index per runtime selection. The checked scalar Gather makes
+/// the wire's exact divisibility requirement part of the graph dataflow.
+fn dynamic_slot_indices(
+    graph: &mut Graph,
+    x: ValueId,
+    ids: ValueId,
+    width: usize,
+) -> (ValueId, ValueId) {
+    use super::portable_body::Body;
+    use DataType::Int64;
+
+    let mut body = Body(graph);
+    let ids_shape = body.unary("Shape", ids, Int64);
+    let indices = slot_indices(&mut body, x, ids_shape);
+    let width = body.vector(&[width as i64]);
+    let restore = body.op(
+        "Concat",
+        &[ids_shape, width],
+        Int64,
+        [("axis", Attribute::Int(0))],
+    );
+    (indices, restore)
+}
+
+pub(super) fn slot_indices(
+    body: &mut super::portable_body::Body<'_>,
+    x: ValueId,
+    ids_shape: ValueId,
+) -> ValueId {
+    use DataType::Int64;
+    let x_shape = body.unary("Shape", x, Int64);
+    let one = body.int(1);
+    let slots = body.binary("Gather", x_shape, one, Int64);
+    let selections = body.binary("Gather", ids_shape, one, Int64);
+    let remainder = body.binary("Mod", selections, slots, Int64);
+    let check = body.vector(&[0]);
+    let check = body.binary("Gather", check, remainder, Int64);
+    let selections = body.binary("Add", selections, check, Int64);
+    let zero = body.int(0);
+    let indices = body.ternary("Range", [zero, selections, one], Int64);
+    body.binary("Mod", indices, slots, Int64)
 }

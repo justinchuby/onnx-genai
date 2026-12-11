@@ -886,7 +886,7 @@ Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V
 to `[B, Hq, Tq, Tk]`. The FLOAT output is `[B, Hq, Tq, Dv]`.
 Require `Hq` to be an integer multiple of `Hkv`. The FLOAT `scale`
 is explicit, finite and positive. Optional finite nonnegative FLOAT
-`softcap` defaults to zero. The lowering uses Attention-24 with the
+`softcap` defaults to zero. The lowering uses Attention-29 with the
 supplied additive bias. Encode visibility in that bias. This subset
 covers ordinary packed-head layouts. Use `FlashAttnExtRows` for indexed
 KV rows. Exporters reorder ggml output axes into the declared ONNX
@@ -915,7 +915,7 @@ Each batch gathers its cache rows in index order. Repeated indices
 retain their slots and each slot has its own bias. Negative indices
 mark padding. Their logits are masked with negative infinity.
 Nonnegative indices must be less than `C`. The lowering materializes
-selected rows through standard ONNX Gather and runs Attention-24 with
+selected rows through standard ONNX Gather and runs Attention-29 with
 the supplied `scale` and optional `softcap`. Strict Drift Metal uses
 INT32 row IDs. Both attention forms support the optional indexed bias
 and head sinks below, along with the same `max_bias` attribute.
@@ -948,7 +948,7 @@ across heads, and each head has its own table values.
 The required additive mask is combined with the selected bias after
 score scaling and softcap. KV padding still has negative-infinity
 logits. Native lowering uses checked batched GatherND and Add before
-Attention-24. A producer converting ggml's bias storage rearranges
+Attention-29. A producer converting ggml's bias storage rearranges
 the flattened batch/query axis into the separate `B` and `Tq` axes.
 
 ## Attention sinks

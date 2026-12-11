@@ -661,7 +661,12 @@ fn ggml_gated_delta_net_metal() -> anyhow::Result<()> {
 
 #[test]
 fn ggml_quantized_formats_cpu() -> anyhow::Result<()> {
-    check_quantized_formats(None)
+    check_quantized_formats(None, false)
+}
+
+#[test]
+fn gguf_local_quantized_formats_cpu() -> anyhow::Result<()> {
+    check_quantized_formats(None, true)
 }
 
 #[test]
@@ -671,10 +676,13 @@ fn ggml_quantized_reference_cpu() -> anyhow::Result<()> {
         std::env::var_os("NXRT_GGML_PROJECTION_DIR")
             .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
     );
-    check_quantized_formats(Some(&directory))
+    check_quantized_formats(Some(&directory), false)
 }
 
-fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Result<()> {
+fn check_quantized_formats(
+    reference: Option<&std::path::Path>,
+    local_function: bool,
+) -> anyhow::Result<()> {
     use onnx_runtime_ir::dequantize_packed::Format;
 
     let indices = Tensor::from_i64(&[3], &[1, 0, 1])?;
@@ -718,9 +726,13 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
             );
             graph.insert_node(node);
         }
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(provider.clone())
+        let builder = InferenceSession::builder().execution_provider(provider.clone());
+        let builder = if local_function {
+            builder.model_bytes(encode_checked_gguf(&graph)?.0)
+        } else {
+            builder.model_graph(graph, Arc::new(Default::default()))
+        };
+        let mut session = builder
             .build()
             .with_context(|| format!("compile {}", format.name()))?;
         // The byte patterns are deterministic and finite for the formats
@@ -750,19 +762,25 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
             }
         }
         let projected = outputs[2].to_vec_f32();
-        let expected: Vec<f32> = input
-            .chunks_exact(width)
-            .flat_map(|x| {
-                full.chunks_exact(width)
-                    .map(move |w| x.iter().zip(w).map(|(&x, &w)| x * w).sum())
-            })
-            .collect();
-        assert_eq!(
-            projected,
-            expected,
-            "packed projection for {}",
-            format.name()
-        );
+        let products = input.chunks_exact(width).flat_map(|x| {
+            full.chunks_exact(width)
+                .map(move |w| x.iter().zip(w).map(|(&x, &w)| x * w))
+        });
+        for (actual, terms) in projected.iter().copied().zip(products) {
+            let expected: f32 = terms.clone().sum();
+            if local_function {
+                // Standard MatMul may sum products in a different order.
+                let mass: f32 = terms.map(f32::abs).sum();
+                let limit = 2. * width as f32 * f32::EPSILON * mass;
+                assert!(
+                    (actual - expected).abs() <= limit,
+                    "{}: {actual} != {expected}",
+                    format.name()
+                );
+            } else {
+                assert_eq!(actual, expected, "packed projection for {}", format.name());
+            }
+        }
         let selected = outputs[1].to_vec_f32();
         assert_eq!(selected.len(), 3 * width);
         let expected = full[width..]
@@ -1749,17 +1767,23 @@ fn check_mixed_codec_expert_metal(
 
 #[test]
 fn ggml_indexed_attention_cpu() -> anyhow::Result<()> {
-    check_indexed_attention(Arc::new(CpuExecutionProvider::new()?))
+    check_indexed_attention(Arc::new(CpuExecutionProvider::new()?), false)
+}
+
+#[test]
+fn gguf_local_indexed_attention_cpu() -> anyhow::Result<()> {
+    check_indexed_attention(Arc::new(CpuExecutionProvider::new()?), true)
 }
 
 #[test]
 #[ignore = "requires the Drift Metal plugin"]
 fn ggml_indexed_attention_metal() -> anyhow::Result<()> {
-    check_indexed_attention(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+    check_indexed_attention(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, false)
 }
 
 fn check_indexed_attention(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    local_function: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
@@ -1785,10 +1809,13 @@ fn check_indexed_attention(
     node.attributes
         .insert("scale".into(), Attribute::Float(0.5));
     graph.insert_node(node);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(Default::default()))
-        .execution_provider(provider)
-        .build()?;
+    let builder = InferenceSession::builder().execution_provider(provider);
+    let builder = if local_function {
+        builder.model_bytes(encode_checked_gguf(&graph)?.0)
+    } else {
+        builder.model_graph(graph, Arc::new(Default::default()))
+    };
+    let mut session = builder.build()?;
     let queries = [1., -1., 0.5, -0.5, 1., 2., -2., 0.];
     let keys = [-1., 0., 2.];
     let values = [[2., -1.], [3., 2.], [5., 4.]];
@@ -1842,17 +1869,23 @@ fn check_indexed_attention(
 
 #[test]
 fn ggml_indexed_bias_cpu() -> anyhow::Result<()> {
-    check_indexed_bias(Arc::new(CpuExecutionProvider::new()?))
+    check_indexed_bias(Arc::new(CpuExecutionProvider::new()?), false)
+}
+
+#[test]
+fn gguf_local_indexed_bias_cpu() -> anyhow::Result<()> {
+    check_indexed_bias(Arc::new(CpuExecutionProvider::new()?), true)
 }
 
 #[test]
 #[ignore = "requires the Drift Metal plugin"]
 fn ggml_indexed_bias_metal() -> anyhow::Result<()> {
-    check_indexed_bias(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+    check_indexed_bias(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, false)
 }
 
 fn check_indexed_bias(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    local_function: bool,
 ) -> anyhow::Result<()> {
     let queries = [1., -1., 0.5, -0.5, 1., 2., -2., 0.];
     let keys = [-1., 0., 2.];
@@ -1930,9 +1963,13 @@ fn check_indexed_bias(
         node.attributes
             .insert("softcap".into(), Attribute::Float(0.75));
         graph.insert_node(node);
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(provider.clone())
+        let builder = InferenceSession::builder().execution_provider(provider.clone());
+        let builder = if local_function {
+            builder.model_bytes(encode_checked_gguf(&graph)?.0)
+        } else {
+            builder.model_graph(graph, Arc::new(Default::default()))
+        };
+        let mut session = builder
             .build()
             .with_context(|| format!("compile {op} with indexed bias"))?;
         let k = Tensor::from_f32(&[batches, 1, 3, 1], &keys.repeat(batches))?;
@@ -2009,16 +2046,21 @@ fn check_indexed_bias(
 
 #[test]
 fn ggml_gated_delta_replay_cpu() -> anyhow::Result<()> {
-    check_gated_delta_replay(false)
+    check_gated_delta_replay(false, false)
+}
+
+#[test]
+fn gguf_local_gated_delta_replay_cpu() -> anyhow::Result<()> {
+    check_gated_delta_replay(false, true)
 }
 
 #[test]
 #[ignore = "requires the Drift Metal backend"]
 fn ggml_gated_delta_replay_metal() -> anyhow::Result<()> {
-    check_gated_delta_replay(true)
+    check_gated_delta_replay(true, false)
 }
 
-fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
+fn check_gated_delta_replay(metal: bool, local_function: bool) -> anyhow::Result<()> {
     for (keep, vector) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
@@ -2112,8 +2154,11 @@ fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
         graph.insert_node(node);
         let build = || -> anyhow::Result<InferenceSession> {
             let cpu = Arc::new(CpuExecutionProvider::new()?);
-            let builder = InferenceSession::builder()
-                .model_graph(graph.clone(), Arc::new(Default::default()));
+            let builder = if local_function {
+                InferenceSession::builder().model_bytes(encode_checked_gguf(&graph)?.0)
+            } else {
+                InferenceSession::builder().model_graph(graph.clone(), Arc::new(Default::default()))
+            };
             if metal {
                 Ok(builder.execution_provider(strict_metal(cpu)?).build()?)
             } else {
@@ -2779,6 +2824,12 @@ fn check_skipped_experts(
         let (x, ids) = (*x, *ids);
         graph.value_mut(ids).dtype = dtype;
         graph.value_mut(x).shape = static_shape([1, 2, 32]);
+        if local_function && dtype == DataType::Int64 {
+            let slots = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("slots"));
+            let selections = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selections"));
+            graph.value_mut(x).shape[1] = slots;
+            graph.value_mut(ids).shape[1] = selections;
+        }
         if scaled {
             let scale =
                 graph.create_named_value("weight_scale", DataType::Float32, static_shape([]));
@@ -3803,17 +3854,23 @@ fn check_sparse_attention(
 
 #[test]
 fn ggml_grouped_topk_rows_cpu() -> anyhow::Result<()> {
-    check_grouped_topk_rows(Arc::new(CpuExecutionProvider::new()?))
+    check_grouped_topk_rows(Arc::new(CpuExecutionProvider::new()?), false)
+}
+
+#[test]
+fn gguf_local_grouped_topk_rows_cpu() -> anyhow::Result<()> {
+    check_grouped_topk_rows(Arc::new(CpuExecutionProvider::new()?), true)
 }
 
 #[test]
 #[ignore = "requires the Drift Metal backend"]
 fn ggml_grouped_topk_rows_metal() -> anyhow::Result<()> {
-    check_grouped_topk_rows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+    check_grouped_topk_rows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, false)
 }
 
 fn check_grouped_topk_rows(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    local_function: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
@@ -3967,10 +4024,13 @@ fn check_grouped_topk_rows(
         .insert("max_bias".into(), Attribute::Float(2.));
     graph.insert_node(attention);
     graph.insert_node(with_bias);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(Default::default()))
-        .execution_provider(provider)
-        .build()?;
+    let builder = InferenceSession::builder().execution_provider(provider);
+    let builder = if local_function {
+        builder.model_bytes(encode_checked_gguf(&graph)?.0)
+    } else {
+        builder.model_graph(graph, Arc::new(Default::default()))
+    };
+    let mut session = builder.build()?;
     let feed: Vec<_> = ports.iter().map(|(n, t)| (*n, t)).collect();
     let actual = session.run(&feed)?;
     let expected = [
@@ -6110,8 +6170,7 @@ fn check_packed_add_function(local_function: bool) -> anyhow::Result<()> {
         ),
     ] {
         let block_bytes = input.len();
-        let mut session =
-            packed_add_session_impl(format, 2 * block_bytes, &[2, 32], local_function)?;
+        let mut session = packed_add_session(format, 2 * block_bytes, &[2, 32], local_function)?;
         let a = Tensor::from_raw(DataType::Uint8, vec![2 * block_bytes], &input.repeat(2))?;
         let mut b = [-1.0; 64];
         b[..4].copy_from_slice(&values.map(|value| value - 1.0));
@@ -6140,14 +6199,6 @@ fn check_packed_add_function(local_function: bool) -> anyhow::Result<()> {
 }
 
 fn packed_add_session(
-    format: &str,
-    block_bytes: usize,
-    shape: &[usize],
-) -> anyhow::Result<InferenceSession> {
-    packed_add_session_impl(format, block_bytes, shape, false)
-}
-
-fn packed_add_session_impl(
     format: &str,
     block_bytes: usize,
     shape: &[usize],
@@ -6231,8 +6282,7 @@ fn check_low_bit_packed_add_function(local_function: bool) -> anyhow::Result<()>
             [vec![0x54], vec![0x55; 62], vec![0x95, 0, 0x3c]].concat(),
         ),
     ] {
-        let mut session =
-            packed_add_session_impl(format, expected.len(), &[width], local_function)?;
+        let mut session = packed_add_session(format, expected.len(), &[width], local_function)?;
         let a = Tensor::from_raw(
             DataType::Uint8,
             vec![expected.len()],
@@ -6281,7 +6331,7 @@ fn check_fp4_packed_add_function(local_function: bool) -> anyhow::Result<()> {
         ("gguf:nvfp4", nv.as_slice(), nv_bytes),
     ] {
         let mut session =
-            packed_add_session_impl(format, expected.len(), &[values.len()], local_function)?;
+            packed_add_session(format, expected.len(), &[values.len()], local_function)?;
         let a = Tensor::from_raw(
             DataType::Uint8,
             vec![expected.len()],
@@ -6320,7 +6370,7 @@ fn check_k_packed_add_function(local_function: bool) -> anyhow::Result<()> {
         ("gguf:q6_k", 210, 208, 0x3664_974c_5953_5a41_u64),
     ] {
         let total = block_bytes * 3;
-        let mut session = packed_add_session_impl(format, total, &[3, 256], local_function)?;
+        let mut session = packed_add_session(format, total, &[3, 256], local_function)?;
         let mut packed = vec![0; total];
         if block_bytes == 210 {
             packed[192..208].fill(1);
@@ -6366,7 +6416,7 @@ fn check_iq4_packed_add_function(local_function: bool) -> anyhow::Result<()> {
     ] {
         let total = block_bytes * 2;
         let shape = [2, width];
-        let mut session = packed_add_session_impl(format, total, &shape, local_function)?;
+        let mut session = packed_add_session(format, total, &shape, local_function)?;
         let mut packed = vec![0; total];
         packed[1] = 0x3c;
         if width == 32 {
@@ -6428,7 +6478,7 @@ fn check_fp8_packed_add_function(local_function: bool) -> anyhow::Result<()> {
     let expected = [
         0x38, 0x3a, 0, 8, 0x80, 0x7e, 0xfe, 0x7f, 0x7f, 0x7e, 0x7e, 0x80,
     ];
-    let mut session = packed_add_session_impl("gguf:f8_e4m3", a.len(), &[a.len()], local_function)?;
+    let mut session = packed_add_session("gguf:f8_e4m3", a.len(), &[a.len()], local_function)?;
     let a = Tensor::from_raw(DataType::Uint8, vec![a.len()], &a)?;
     let b = Tensor::from_f32(&[b.len()], &b)?;
     let out = session.run(&[("a", &a), ("b", &b)])?;
@@ -6785,7 +6835,21 @@ fn encode_checked_gguf(
     use prost::Message;
     let bytes = encode_gguf_model(&Model::new(graph))?;
     let model = ModelProto::decode(bytes.as_slice())?;
-    assert_eq!(model.functions.len(), graph.num_nodes());
+    let graph_proto = model.graph.as_ref().context("exported graph")?;
+    assert!(
+        !model.functions.is_empty(),
+        "expected at least one GGUF model function"
+    );
+    let leftover: Vec<_> = graph_proto
+        .node
+        .iter()
+        .filter(|node| node.domain == ai_ggml::DOMAIN)
+        .map(|node| node.op_type.as_str())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "unconverted wire operators: {leftover:?}"
+    );
     Ok((bytes, model))
 }
 
@@ -7623,6 +7687,15 @@ fn check_view_copy(
 
 #[test]
 fn ggml_quantizing_copy_cpu() -> anyhow::Result<()> {
+    check_quantizing_copy_function(false)
+}
+
+#[test]
+fn gguf_local_quantizing_copy_cpu() -> anyhow::Result<()> {
+    check_quantizing_copy_function(true)
+}
+
+fn check_quantizing_copy_function(local_function: bool) -> anyhow::Result<()> {
     use ai_ggml::movement::CPY;
     use half::{bf16, f16};
 
@@ -7658,10 +7731,17 @@ fn ggml_quantizing_copy_cpu() -> anyhow::Result<()> {
                 .contains("whole blocks per row")
         );
         graph.insert_node(node);
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
-            .build()?;
+        let builder =
+            InferenceSession::builder().execution_provider(Arc::new(CpuExecutionProvider::new()?));
+        let mut session = if local_function {
+            builder
+                .model_bytes(encode_checked_gguf(&graph)?.0)
+                .build()?
+        } else {
+            builder
+                .model_graph(graph, Arc::new(Default::default()))
+                .build()?
+        };
         let data: Vec<_> = input
             .into_iter()
             .flat_map(|value: f32| match dtype {
@@ -9934,6 +10014,12 @@ fn check_ggml_mul_mat_id_q8_activation_cpu(local_function: bool) -> anyhow::Resu
         let x_id = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 64]));
         let w_id = graph.create_named_value("w", DataType::Uint8, static_shape([packed.len()]));
         let ids_id = graph.create_named_value("ids", DataType::Int64, static_shape([2, 4]));
+        if local_function {
+            let slots = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("slots"));
+            let selections = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selections"));
+            graph.value_mut(x_id).shape[1] = slots;
+            graph.value_mut(ids_id).shape[1] = selections;
+        }
         let scale_id = graph.create_named_value("scale", DataType::Float32, static_shape([2]));
         for id in [x_id, w_id, ids_id, scale_id] {
             graph.add_input(id);
@@ -10367,5 +10453,42 @@ fn check_gguf_local_grouped_projection(
     let result = outputs[1].to_vec_f32();
     assert!((result[0] - 2. / (1. + (-1.0_f32).exp())).abs() < 1e-6);
     assert_eq!(result[1].to_bits(), 0);
+    Ok(())
+}
+
+#[test]
+fn gguf_local_set_rows_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let cache = graph.create_named_value("cache", DataType::Float32, static_shape([3, 2]));
+    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2, 1]));
+    let update = graph.create_named_value("update", DataType::Float32, static_shape([2, 2]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([3, 2]));
+    for value in [cache, ids, update] {
+        graph.add_input(value);
+    }
+    graph.add_output(out);
+    let mut call = Node::new(
+        NodeId(0),
+        ai_ggml::SET_ROWS,
+        vec![Some(cache), Some(ids), Some(update)],
+        vec![out],
+    );
+    call.domain = ai_ggml::DOMAIN.into();
+    graph.insert_node(call);
+    let (bytes, model) = encode_checked_gguf(&graph)?;
+    assert!(
+        model.functions[0]
+            .node
+            .iter()
+            .any(|node| node.op_type == "ScatterND")
+    );
+    let mut session = InferenceSession::builder().model_bytes(bytes).build()?;
+    let cache = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let ids = Tensor::from_i64(&[2, 1], &[2, 0])?;
+    let update = Tensor::from_f32(&[2, 2], &[7., 8., 9., 10.])?;
+    let result = session.run(&[("cache", &cache), ("ids", &ids), ("update", &update)])?;
+    assert_eq!(result[0].to_vec_f32(), [9., 10., 3., 4., 7., 8.]);
+    assert_eq!(cache.to_vec_f32(), [1., 2., 3., 4., 5., 6.]);
     Ok(())
 }

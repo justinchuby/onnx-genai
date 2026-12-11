@@ -23,26 +23,18 @@ pub mod normalization;
 mod optimizer_step;
 mod out_prod;
 pub mod pooling;
+mod portable;
 mod portable_body;
 mod portable_norm;
 mod portable_parallel;
 mod portable_pool;
-pub use portable_pool::expand as expand_portable_pool;
-mod portable_reduce;
-pub use portable_norm::expand as expand_portable_norm;
-pub use portable_reduce::expand as expand_portable_reduce;
-mod portable_unary;
-mod portable_upscale;
-pub use portable_unary::expand as expand_portable_unary;
-pub use portable_upscale::expand as expand_portable_upscale;
 mod portable_q8;
+mod portable_reduce;
 mod portable_requantize;
-pub use portable_requantize::expand as expand_portable_requantize;
 mod portable_routed;
 mod portable_selection;
-pub use portable_parallel::expand as expand_portable_parallel;
-pub use portable_q8::expand as expand_portable_q8;
-pub use portable_selection::expand as expand_portable_selection;
+mod portable_unary;
+mod portable_upscale;
 mod quantized;
 mod recurrent;
 pub mod reduction;
@@ -51,7 +43,6 @@ mod rope;
 mod rows;
 pub mod selection;
 mod signal;
-pub use portable_routed::expand as expand_portable_routed;
 mod softmax;
 mod solve_tri;
 mod sparse_attention;
@@ -60,6 +51,7 @@ mod strided_update;
 mod training_loss;
 pub mod unary;
 mod windows;
+pub use portable::lower_portable_body;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
 pub const DOMAIN: &str = "ai.ggml";
@@ -1520,12 +1512,13 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
             .get_mut(1)
             .and_then(|slot| slot.replace(final_state))
             .ok_or("provide a present state output")?;
-        let identity = Node::new(
+        let mut identity = Node::new(
             NodeId(0),
             "Identity",
             vec![Some(replay_state)],
             vec![committed],
         );
+        identity.version = Some(13);
         graph.insert_node(identity);
     }
     next.inputs[3] = Some(replay_state);
@@ -1621,7 +1614,7 @@ fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
     let mut lowered = node.clone();
     lowered.domain.clear();
     lowered.op_type = "Attention".into();
-    lowered.version = Some(24);
+    lowered.version = Some(29);
     lowered.attributes.remove("max_bias");
     Ok(lowered)
 }

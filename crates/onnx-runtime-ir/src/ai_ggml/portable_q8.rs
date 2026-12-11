@@ -31,11 +31,6 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
         return None;
     };
     let rank = graph.value(*x).rank();
-    let slot_count = graph
-        .value(*x)
-        .tensor_shape()
-        .and_then(|shape| shape.get(1))
-        .and_then(|dim| dim.as_static());
     let blocks = (depth / 32) as i64;
     if blocks == 0 || depth % 32 != 0 {
         return None;
@@ -89,12 +84,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
             x = if rank == Some(2) {
                 body.unsqueeze(x, &[1], Float32)
             } else if rank == Some(3) {
-                let slots = slot_count.filter(|&n| n > 0)? as i64;
-                let dim = body.int(1);
-                let selections = body.binary("Gather", route_shape, dim, Int64);
-                let indices = body.ternary("Range", [zero_id, selections, dim], Int64);
-                let slots = body.int(slots);
-                let indices = body.binary("Mod", indices, slots, Int64);
+                let indices = super::dense_projection::slot_indices(&mut body, x, route_shape);
                 body.op(
                     "Gather",
                     &[x, indices],

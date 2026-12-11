@@ -1129,11 +1129,13 @@ fn inline_graph(
             // FunctionProto uses Constant for literal tensors. Make their
             // storage visible to providers before operator placement.
             let expanded = out.node.split_off(first);
-            for node in expanded {
-                if let Some(tensor) = function_tensor_initializer(&node, &out.output) {
+            for expanded_node in expanded {
+                if let Some(tensor) =
+                    function_tensor_initializer(&expanded_node, &node.output, &out.output)
+                {
                     out.initializer.push(tensor);
                 } else {
-                    out.node.push(node);
+                    out.node.push(expanded_node);
                 }
             }
         }
@@ -1143,6 +1145,7 @@ fn inline_graph(
 
 fn function_tensor_initializer(
     node: &NodeProto,
+    call_outputs: &[String],
     outputs: &[crate::proto::onnx::ValueInfoProto],
 ) -> Option<crate::proto::onnx::TensorProto> {
     let ([output], [attribute]) = (node.output.as_slice(), node.attribute.as_slice()) else {
@@ -1153,6 +1156,7 @@ fn function_tensor_initializer(
         || !node.overload.is_empty()
         || !node.input.is_empty()
         || output.is_empty()
+        || call_outputs.contains(output)
         || outputs.iter().any(|value| &value.name == output)
         || attribute.name != "value"
     {

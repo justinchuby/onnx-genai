@@ -492,132 +492,7 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
             *slot = Some(id);
         }
     }
-    let owner = body.insert_node(lowered);
-    let lowered = body.node(owner).clone();
-    let mut last = ai_ggml::lower(&mut body, &lowered).ok()?;
-    if last.domain == onnx_runtime_ir::RUNTIME_DOMAIN
-        && last.op_type == onnx_runtime_ir::dequantize_packed_gather::OP
-    {
-        let [Some(packed), Some(indices)] = last.inputs.as_slice() else {
-            return None;
-        };
-        let metadata = onnx_runtime_ir::dequantize_packed::Metadata::from_node(&last).ok()?;
-        let decoded = body.create_value(
-            metadata.dtype(),
-            metadata.shape().iter().copied().map(Dim::Static).collect(),
-        );
-        let mut decode = Node::new(
-            last.id,
-            "DequantizePacked",
-            vec![Some(*packed)],
-            vec![decoded],
-        );
-        let batch = last
-            .attributes
-            .remove("batch_dims")
-            .and_then(|attr| attr.as_int())
-            .unwrap_or(0);
-        decode.attributes = std::mem::take(&mut last.attributes);
-        decode.version = Some(29);
-        body.insert_node(decode);
-        last.domain.clear();
-        last.op_type = "Gather".into();
-        last.version = Some(29);
-        let mut indices = *indices;
-        if batch > 0 {
-            let mut index_shape = body.value(indices).tensor_shape()?.clone();
-            if body.value(indices).dtype != DataType::Int64 {
-                let cast_indices = body.create_value(DataType::Int64, index_shape.clone());
-                let mut cast = Node::new(last.id, "Cast", vec![Some(indices)], vec![cast_indices]);
-                cast.version = Some(29);
-                cast.attributes.insert(
-                    "to".into(),
-                    Attribute::Int(i64::from(DataType::Int64.to_onnx())),
-                );
-                body.insert_node(cast);
-                indices = cast_indices;
-            }
-            let axes = body.create_value(DataType::Int64, vec![Dim::Static(1)]);
-            body.initializers.insert(
-                axes,
-                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
-                    DataType::Int64,
-                    vec![1],
-                    (-1_i64).to_le_bytes().to_vec(),
-                ))),
-            );
-            index_shape.push(Dim::Static(1));
-            let tuples = body.create_value(DataType::Int64, index_shape);
-            let mut unsqueeze = Node::new(
-                last.id,
-                "Unsqueeze",
-                vec![Some(indices), Some(axes)],
-                vec![tuples],
-            );
-            unsqueeze.version = Some(29);
-            body.insert_node(unsqueeze);
-            indices = tuples;
-            last.op_type = "GatherND".into();
-            last.attributes
-                .insert("batch_dims".into(), Attribute::Int(batch));
-        }
-        last.inputs = vec![Some(decoded), Some(indices)];
-    }
-    if last.domain == onnx_runtime_ir::RUNTIME_DOMAIN
-        && last.op_type == onnx_runtime_ir::packed_matmul::PARALLEL_OP
-    {
-        body.remove_node(owner);
-        ai_ggml::expand_portable_parallel(&mut body, &last)?;
-    } else {
-        body.replace_node(owner, last);
-    }
-    let projections: Vec<_> = body.nodes.keys().collect();
-    for id in projections {
-        let node = body.node(id);
-        if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN {
-            continue;
-        }
-        let node = node.clone();
-        let expanded = if node
-            .attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
-            .and_then(Attribute::as_str)
-            == Some("q8_0")
-        {
-            ai_ggml::expand_portable_q8(&mut body, &node)?
-        } else if onnx_runtime_ir::quantized_grouped::skips_negative_one(&node) {
-            ai_ggml::expand_portable_routed(&mut body, &node)?
-        } else if ai_ggml::unary::Kind::parse(&node.op_type).is_some() {
-            ai_ggml::expand_portable_unary(&mut body, &node)?
-        } else if ai_ggml::normalization::Kind::parse(&node.op_type).is_some() {
-            ai_ggml::expand_portable_norm(&mut body, &node)?
-        } else if ai_ggml::reduction::Reduction::parse(&node.op_type).is_some()
-            || matches!(
-                node.op_type.as_str(),
-                ai_ggml::REPEAT_BACK | ai_ggml::GET_ROWS_BACK
-            )
-        {
-            ai_ggml::expand_portable_reduce(&mut body, &node)?
-        } else if matches!(
-            node.op_type.as_str(),
-            ai_ggml::selection::TOP_K | ai_ggml::selection::ARG_SORT
-        ) {
-            ai_ggml::expand_portable_selection(&mut body, &node)?
-        } else if node.op_type == ai_ggml::geometry::UPSCALE {
-            ai_ggml::expand_portable_upscale(&mut body, &node)?
-        } else if node.op_type == ai_ggml::IM2COL_BACK {
-            ai_ggml::im2col::expand_portable_back(&mut body, &node)?
-        } else if node.op_type == ai_ggml::POOL_2D_BACK {
-            ai_ggml::expand_portable_pool(&mut body, &node)?
-        } else if matches!(
-            node.op_type.as_str(),
-            ai_ggml::PACKED_ADD | ai_ggml::movement::PACKED_CPY
-        ) {
-            ai_ggml::expand_portable_requantize(&mut body, &node)?
-        } else {
-            continue;
-        };
-        body.replace_node(id, expanded);
-    }
+    ai_ggml::lower_portable_body(&mut body, lowered)?;
     let version = gguf_body_version(&body)?;
     set_gguf_body_version(&mut body, version)?;
     let proto = encode_model_proto(&Model::new(&body)).ok()?.graph?;
@@ -706,6 +581,7 @@ fn portable_gguf_revision(node: &Node, from: u64, to: u64) -> bool {
         "Reshape" | "Trilu" => 14,
         "Shape" => 15,
         "ReduceMax" | "ReduceMean" | "ReduceMin" | "Scan" | "ScatterElements" => 18,
+        "Attention" => 24,
         _ => return false,
     };
     from >= baseline && to <= 29
