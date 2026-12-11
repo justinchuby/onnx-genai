@@ -132,12 +132,23 @@ must be a positive integer multiple of the source extent. Output
 indices wrap modulo the source dimension. The operator preserves FLOAT,
 FLOAT16, BFLOAT16, INT16, or INT32 element bits.
 
-`Add`, `Sub`, `Mul`, and `Div` take FLOAT A and B and return FLOAT
-with A's shape. They repeat B using the same modulo rule before
-applying the operator in A, B order. Singleton and equal axes use
-ordinary ONNX broadcasting directly. Shapes are static with one
-to four dimensions. Quantized and mixed-precision arithmetic forms
-need separate coverage.
+`Add`, `Sub`, `Mul`, and `Div` take FLOAT, FLOAT16 or BFLOAT16 A.
+B has A's type or is FLOAT. They repeat B using the same modulo rule
+before computing in FLOAT in A, B order. Singleton and equal axes use
+ordinary ONNX broadcasting. The output has A's shape and element type.
+Dense inputs have one to four static dimensions.
+
+`AddCast` has FLOAT output and takes FLOAT B. A can be FLOAT16 or
+BFLOAT16, with matching row width and periodically repeatable outer axes
+in B. Packed AddCast takes rank-one UINT8 A with `format` and logical
+`shape` attributes, and requires B to match that logical shape.
+
+Packed `Add` uses the same attributes and shape rules as packed
+`AddCast`. For `gguf:q4_0` and `gguf:q8_0`, Native CPU decodes A,
+adds in FLOAT, and encodes the output into a UINT8 vector with A's
+format and length. The portable Q8_0 encoder uses the ggml scalar
+reference's halfway-away-from-zero rounding. It rejects nonfinite sums or a nonfinite reciprocal
+block scale before writing output.
 
 ## Rope and RopeBack (version 1)
 

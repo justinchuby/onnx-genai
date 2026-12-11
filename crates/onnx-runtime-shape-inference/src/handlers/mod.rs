@@ -63,6 +63,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
     movement::register(registry);
     data_ops::register(registry);
     registry.register("", "DequantizePacked", 29, dequantize_packed::infer);
+    registry.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::ai_ggml::PACKED_ADD,
+        1,
+        dequantize_packed::infer_packed_add,
+    );
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);

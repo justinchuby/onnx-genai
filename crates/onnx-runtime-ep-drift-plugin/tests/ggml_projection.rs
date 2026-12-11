@@ -5758,3 +5758,81 @@ fn check_mixed_arithmetic(
     );
     Ok(())
 }
+
+#[test]
+fn ggml_packed_add_cpu() -> anyhow::Result<()> {
+    for (format, block_bytes, peak, lane, fill, expected_first, expected_second) in [
+        (
+            "gguf:q4_0",
+            18,
+            8.0,
+            0.5,
+            0x99,
+            [vec![0x00, 0x3c, 0x80, 0x8f, 0x89], vec![0x88; 13]].concat(),
+            [vec![0x00, 0x80], vec![0x88; 16]].concat(),
+        ),
+        (
+            "gguf:q8_0",
+            34,
+            127.0,
+            0.75,
+            1,
+            [vec![0x00, 0x3c, 129, 127, 1, 255], vec![0; 28]].concat(),
+            vec![0; 34],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let a = graph.create_named_value("a", DataType::Uint8, static_shape([2 * block_bytes]));
+        let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 32]));
+        let y = graph.create_named_value("y", DataType::Uint8, static_shape([2 * block_bytes]));
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), ai_ggml::ADD, vec![Some(a), Some(b)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("format".into(), Attribute::String(format.into()));
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+        let mut invalid = node.clone();
+        invalid
+            .attributes
+            .insert("format".into(), Attribute::String("gguf:q4_1".into()));
+        let mut invalid_graph = graph.clone();
+        invalid_graph.value_mut(a).shape = static_shape([40]);
+        assert!(
+            ai_ggml::lower(&mut invalid_graph, &invalid)
+                .unwrap_err()
+                .contains("use AddCast")
+        );
+        graph.insert_node(node);
+
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let mut block = vec![fill; block_bytes];
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        let a = Tensor::from_raw(DataType::Uint8, vec![2 * block_bytes], &block.repeat(2))?;
+        let mut b = [-1.0; 64];
+        b[..4].copy_from_slice(&[-peak - 1.0, peak - 1.0, lane - 1.0, -lane - 1.0]);
+        let out = session.run(&[("a", &a), ("b", &Tensor::from_f32(&[2, 32], &b)?)])?;
+        assert_eq!(out[0].dtype, DataType::Uint8);
+        assert_eq!(out[0].shape, [2 * block_bytes]);
+        assert_eq!(
+            out[0].as_bytes(),
+            [expected_first, expected_second].concat(),
+            "{format}"
+        );
+        b[32] = f32::NAN;
+        let error = session
+            .run(&[("a", &a), ("b", &Tensor::from_f32(&[2, 32], &b)?)])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot encode block 1"),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}

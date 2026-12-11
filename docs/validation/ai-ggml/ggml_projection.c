@@ -994,7 +994,63 @@ static void mixed_arithmetic_reference(void) {
     ggml_free(ctx);
 }
 
+static void packed_add_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize packed Add graph");
+    const enum ggml_type formats[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 };
+    const float peak[] = { 8.f, 127.f };
+    for (int f = 0; f < 2; ++f) {
+        struct ggml_tensor *a = ggml_new_tensor_2d(ctx, formats[f], 32, 2);
+        struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
+        const size_t bytes = ggml_type_size(formats[f]);
+        for (int row = 0; row < 2; ++row) {
+            uint8_t *block = (uint8_t *) a->data + bytes * row;
+            block[0] = 0;
+            block[1] = 0x3c;
+            memset(block + 2, f == 0 ? 0x99 : 1, bytes - 2);
+        }
+        for (int i = 0; i < 64; ++i) ((float *) b->data)[i] = -1.f;
+        const float lane = f == 0 ? .5f : .75f;
+        const float first[] = { -peak[f] - 1.f, peak[f] - 1.f, lane - 1.f, -lane - 1.f };
+        memcpy(b->data, first, sizeof(first));
+        struct ggml_tensor *sum = ggml_add(ctx, a, b);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, sum);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU packed Add failed");
+        uint8_t expected[68] = {0};
+        expected[1] = 0x3c;
+        if (f == 0) {
+            memset(expected + 2, 0x88, 16);
+            expected[2] = 0x80;
+            expected[3] = 0x8f;
+            expected[4] = 0x89;
+            expected[19] = 0x80;
+            memset(expected + 20, 0x88, 16);
+        } else {
+            expected[2] = 129;
+            expected[3] = 127;
+            expected[4] = 1;
+            expected[5] = 255;
+        }
+        require(memcmp(sum->data, expected, ggml_nbytes(sum)) == 0,
+                "ggml packed Add bytes differed");
+    }
+    // The portable reference uses roundf. Optimized Q8_0 kernels can round
+    // exact ties to even, so the graph fixture above uses non-tie Q8_0 lanes.
+    float tie[32] = { -127.f, 127.f, .5f, -.5f };
+    uint8_t encoded[34];
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(tie, encoded, 32);
+    require(encoded[4] == 1 && encoded[5] == 255, "ggml scalar Q8_0 ties differed");
+    puts("ggml Q4_0 and Q8_0 Add matched all 104 output bytes and scalar Q8_0 ties");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--packed-add") == 0) {
+        packed_add_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--mixed-arithmetic") == 0) {
         mixed_arithmetic_reference();
         return 0;

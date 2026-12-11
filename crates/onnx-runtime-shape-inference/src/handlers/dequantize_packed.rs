@@ -33,3 +33,17 @@ pub(super) fn infer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     );
     Ok(())
 }
+
+pub(super) fn infer_packed_add(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: onnx_runtime_ir::ai_ggml::PACKED_ADD.into(),
+        detail,
+    };
+    let metadata = Metadata::from_node(ctx.node).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        onnx_runtime_ir::DataType::Uint8,
+        vec![DimExpr::constant(metadata.packed_bytes() as i64)],
+    );
+    Ok(())
+}

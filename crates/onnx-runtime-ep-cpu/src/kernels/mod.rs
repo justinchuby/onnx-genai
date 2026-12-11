@@ -724,6 +724,7 @@ pub(crate) mod routed_moe;
 mod dequantize_packed;
 mod dequantize_packed_gather;
 mod expert_shapes;
+mod ggml_packed_add;
 pub mod governed_weight_cache;
 mod grouped_matmul;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1939,6 +1940,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(dequantize_packed_gather::Factory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::ai_ggml::PACKED_ADD,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(ggml_packed_add::Factory),
     );
     rec.register(
         OpKey::new("DynamicQuantizeLinear", "", 11),

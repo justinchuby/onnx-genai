@@ -1,4 +1,4 @@
-use super::{ADD_CAST, REPEAT, emit_float_node, emit_node, inline_constant};
+use super::{ADD, ADD_CAST, PACKED_ADD, REPEAT, emit_float_node, emit_node, inline_constant};
 use crate::{
     Attribute, DataType, Graph, Node, NodeId, ValueId, checked_numel,
     dequantize_packed::{Format, Metadata},
@@ -96,10 +96,14 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         let lhs = graph.value(*a).dtype;
         let rhs = graph.value(*b).dtype;
         let low_precision = matches!(lhs, DataType::Float16 | DataType::BFloat16);
-        let dims = if add_cast && lhs == DataType::Uint8 && rhs == DataType::Float32 {
+        let dims = if (add_cast || node.op_type == ADD)
+            && lhs == DataType::Uint8
+            && rhs == DataType::Float32
+        {
             if node.attributes.len() != 2 {
                 return Err(
-                    "packed AddCast requires only 'format' and logical 'shape' attributes".into(),
+                    "packed Add and AddCast require only 'format' and logical 'shape' attributes"
+                        .into(),
                 );
             }
             let meta = Metadata::from_node(node)?;
@@ -115,6 +119,37 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                     "declare packed AddCast A as a UINT8 vector of {} bytes",
                     meta.packed_bytes()
                 ));
+            }
+            if !add_cast {
+                if !matches!(meta.format(), Format::Q4_0 | Format::Q8_0) {
+                    return Err(format!(
+                        "packed Add does not yet encode {}; use AddCast for FLOAT output",
+                        meta.format().name()
+                    ));
+                }
+                let dims = validate_shape(meta.shape().to_vec(), "packed Add logical A")?;
+                if shape(graph, *b, "packed Add B")? != dims {
+                    return Err(format!("packed Add B must have A's logical shape {dims:?}"));
+                }
+                let target = graph.value(*output);
+                if !matches!(target.dtype, DataType::Undefined | DataType::Uint8)
+                    || target.tensor_shape().is_some_and(|shape| {
+                        shape.len() != 1
+                            || shape[0]
+                                .as_static()
+                                .is_some_and(|n| n != meta.packed_bytes())
+                    })
+                {
+                    return Err(format!(
+                        "declare packed Add output as a UINT8 vector of {} bytes",
+                        meta.packed_bytes()
+                    ));
+                }
+                let mut lowered = node.clone();
+                lowered.domain = crate::RUNTIME_DOMAIN.into();
+                lowered.version = Some(1);
+                lowered.op_type = PACKED_ADD.into();
+                return Ok(lowered);
             }
             let dims = validate_shape(meta.shape().to_vec(), "AddCast A")?;
             packed = Some(meta);
