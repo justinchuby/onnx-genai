@@ -22,6 +22,7 @@ mod recurrent;
 pub mod reduction;
 mod relative_position;
 mod rope;
+pub mod selection;
 mod signal;
 mod softmax;
 mod solve_tri;
@@ -145,6 +146,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return reduction::lower(graph, node, op);
     }
     match node.op_type.as_str() {
+        selection::TOP_K | selection::ARG_SORT => return selection::lower(graph, node),
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
             return quantized::lower(graph, node);
         }

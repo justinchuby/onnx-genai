@@ -6392,3 +6392,77 @@ fn ggml_reductions_cpu() -> anyhow::Result<()> {
     assert_eq!(out[7].as_bytes(), bf16::ZERO.to_le_bytes());
     Ok(())
 }
+
+#[test]
+fn ggml_row_selection_cpu() -> anyhow::Result<()> {
+    use ai_ggml::selection::{ARG_SORT, TOP_K};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 5]));
+    graph.add_input(x);
+    for (name, op, attribute, value, width) in [
+        ("ascending", ARG_SORT, "order", 0, 5),
+        ("descending", ARG_SORT, "order", 1, 5),
+        ("top", TOP_K, "k", 2, 2),
+        ("empty", TOP_K, "k", 0, 0),
+    ] {
+        let output = graph.create_named_value(name, DataType::Int32, static_shape([3, width]));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![output]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert(attribute.into(), Attribute::Int(value));
+        if name == "top" {
+            let mut invalid = node.clone();
+            invalid.attributes.insert("k".into(), Attribute::Int(6));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("exceeds row width")
+            );
+        }
+        graph.insert_node(node);
+    }
+    let x = Tensor::from_f32(
+        &[3, 5],
+        &[
+            4.,
+            1.,
+            7.,
+            -3.,
+            2.,
+            2.,
+            2.,
+            1.,
+            2.,
+            0.,
+            f32::NAN,
+            -0.,
+            0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ],
+    )?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let outputs = session.run(&[("x", &x)])?;
+    for (out, (shape, expected)) in outputs.iter().zip([
+        ([3, 5], &[3, 1, 4, 0, 2, 4, 2, 0, 1, 3, 4, 1, 2, 3, 0][..]),
+        ([3, 5], &[2, 0, 4, 1, 3, 0, 1, 3, 2, 4, 3, 1, 2, 4, 0][..]),
+        ([3, 2], &[2, 0, 0, 1, 3, 1][..]),
+        ([3, 0], &[][..]),
+    ]) {
+        assert_eq!(out.dtype, DataType::Int32);
+        assert_eq!(out.shape, shape);
+        assert_eq!(
+            out.as_bytes(),
+            expected
+                .iter()
+                .flat_map(|&i: &i32| i.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}

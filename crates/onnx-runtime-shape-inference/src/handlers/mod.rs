@@ -77,6 +77,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
             infer_ggml_reduction,
         );
     }
+    for op in [
+        onnx_runtime_ir::ai_ggml::selection::TOP_K,
+        onnx_runtime_ir::ai_ggml::selection::ARG_SORT,
+    ] {
+        registry.register(onnx_runtime_ir::RUNTIME_DOMAIN, op, 1, infer_ggml_selection);
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -122,6 +128,37 @@ fn infer_ggml_reduction(
     ctx.set_output(
         0,
         dtype,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn infer_ggml_selection(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use onnx_runtime_ir::{DataType, ai_ggml::selection::Selection};
+    let invalid = |detail| crate::error::ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let spec = Selection::from_node(ctx.node).map_err(&invalid)?;
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    let Some(dims) = shape
+        .iter()
+        .map(|d| usize::try_from(d.as_const()?).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let output = spec.output_shape(dtype, &dims).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        DataType::Int32,
         output
             .into_iter()
             .map(|n| crate::dim_expr::DimExpr::constant(n as i64))

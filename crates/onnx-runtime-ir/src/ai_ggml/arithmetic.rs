@@ -8,7 +8,7 @@ use crate::{
     static_shape,
 };
 
-fn validate_shape(dims: Vec<usize>, label: &str) -> Result<Vec<usize>, String> {
+pub(super) fn validate_shape(dims: Vec<usize>, label: &str) -> Result<Vec<usize>, String> {
     if (1..=4).contains(&dims.len())
         && !dims.contains(&0)
         && checked_numel(&dims).is_some_and(|n| n <= i32::MAX as usize - 3)
@@ -21,7 +21,7 @@ fn validate_shape(dims: Vec<usize>, label: &str) -> Result<Vec<usize>, String> {
     }
 }
 
-fn shape(graph: &Graph, id: ValueId, label: &str) -> Result<Vec<usize>, String> {
+pub(super) fn shape(graph: &Graph, id: ValueId, label: &str) -> Result<Vec<usize>, String> {
     let shape = graph
         .value(id)
         .tensor_shape()

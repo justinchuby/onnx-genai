@@ -1391,7 +1391,46 @@ static void reductions_reference(void) {
     ggml_free(ctx);
 }
 
+static void row_selection_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize row selection graph");
+    const float values[] = { 4, 1, 7, -3, 2, 2, 2, 1, 2, 0 };
+    struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 5, 2);
+    memcpy(x->data, values, sizeof(values));
+    struct ggml_tensor *asc = ggml_argsort(ctx, x, GGML_SORT_ORDER_ASC);
+    struct ggml_tensor *desc = ggml_argsort(ctx, x, GGML_SORT_ORDER_DESC);
+    struct ggml_tensor *top = ggml_top_k(ctx, x, 2);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, asc);
+    ggml_build_forward_expand(graph, desc);
+    ggml_build_forward_expand(graph, top);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU row selection failed");
+
+    const int32_t asc_first[] = { 3, 1, 4, 0, 2 };
+    const int32_t desc_first[] = { 2, 0, 4, 1, 3 };
+    require(memcmp(asc->data, asc_first, sizeof(asc_first)) == 0, "ascending unique row differed");
+    require(memcmp(desc->data, desc_first, sizeof(desc_first)) == 0, "descending unique row differed");
+    const int32_t *a = (const int32_t *) asc->data + 5;
+    const int32_t *d = (const int32_t *) desc->data + 5;
+    for (int i = 0; i < 5; ++i) {
+        require(a[i] >= 0 && a[i] < 5 && d[i] >= 0 && d[i] < 5, "row-relative index out of range");
+    }
+    require(a[0] == 4 && a[1] == 2 && d[3] == 2 && d[4] == 4, "equal-value sort groups differed");
+    const int32_t *k = top->data;
+    require((k[0] == 0 && k[1] == 2) || (k[0] == 2 && k[1] == 0), "TopK membership differed");
+    require(k[2] >= 0 && k[2] < 5 && k[3] >= 0 && k[3] < 5 && k[2] != k[3],
+            "TopK equal-value indices invalid");
+    require(values[5 + k[2]] == 2 && values[5 + k[3]] == 2, "TopK equal-value membership differed");
+    puts("ggml ArgSort order and TopK membership matched both rows");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--row-selection") == 0) {
+        row_selection_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--reductions") == 0) {
         reductions_reference();
         return 0;

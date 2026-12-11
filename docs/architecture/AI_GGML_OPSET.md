@@ -203,6 +203,19 @@ with the ggml innermost axis stored last. They take no attributes.
 - `CountEqual` takes equal-shaped INT32 A and B and returns one INT64
   count as a vector of shape `[1]`.
 
+## Row selection (version 1)
+
+`ArgSort` and `TopK` accept FLOAT with one to four positive static
+dimensions, and return INT32 indices relative to the innermost axis.
+`ArgSort` takes integer `order` (0 ascending, 1 descending) and retains
+the input shape. `TopK` takes integer `k` between zero and the row
+width inclusive and replaces the last extent with `k`.
+
+Native CPU orders the selected TopK indices by descending score. Both
+operators break ties by increasing source index and place NaNs after
+numeric values. The pinned ggml CPU TopK leaves output ordering unspecified
+and its sort comparators do not define NaN placement.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

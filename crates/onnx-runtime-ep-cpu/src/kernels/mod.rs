@@ -726,6 +726,7 @@ mod dequantize_packed_gather;
 mod expert_shapes;
 mod ggml_packed_add;
 mod ggml_reduction;
+mod ggml_selection;
 pub mod governed_weight_cache;
 mod grouped_matmul;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1956,6 +1957,16 @@ pub(crate) fn build_cpu_registry_with_resources(
             OpKey::new(op.name(), onnx_runtime_ir::RUNTIME_DOMAIN, 1),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(ggml_reduction::Factory),
+        );
+    }
+    for op in [
+        onnx_runtime_ir::ai_ggml::selection::TOP_K,
+        onnx_runtime_ir::ai_ggml::selection::ARG_SORT,
+    ] {
+        rec.register(
+            OpKey::new(op, onnx_runtime_ir::RUNTIME_DOMAIN, 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(ggml_selection::Factory),
         );
     }
     rec.register(

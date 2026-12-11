@@ -612,3 +612,8 @@ built using `-DGGML_ACCELERATE=OFF` for 24 portable CPU reference outputs.
 The fixture covers cancellation, cumulative signed zeros, low-precision
 sums, ArgMax ties and NaN, and integer equality counts. The Accelerate
 row-sum path can use a different accumulation order and precision.
+
+Run `"$FIXTURE/ggml_projection" --row-selection` for pinned ggml
+ArgSort order and TopK membership on rows with distinct and tied values.
+The native fixture also checks its deterministic tie and NaN rules and
+empty TopK output.
