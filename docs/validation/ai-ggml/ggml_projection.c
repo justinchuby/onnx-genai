@@ -229,6 +229,37 @@ static void im2col_reference(void) {
     puts("ggml Im2Col matched all 28 patch values");
 }
 
+static void packed_out_prod_reference(void) {
+    enum { batches = 4, contraction = 3, columns = 2 };
+    for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
+        const struct ggml_type_traits *traits = ggml_get_type_traits(type);
+        if ((!traits->is_quantized && type != GGML_TYPE_F8_E4M3) ||
+            !traits->to_float || type == GGML_TYPE_Q8_1 || type == GGML_TYPE_Q8_K) continue;
+        struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+        require(ctx != NULL, "cannot initialize packed OutProd graph");
+        const int64_t width = 2 * traits->blck_size;
+        struct ggml_tensor *a = ggml_new_tensor_4d(ctx, type, width, contraction, 2, 2);
+        struct ggml_tensor *b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, columns, contraction, 2, 2);
+        uint8_t *packed = a->data;
+        for (size_t i = 0; i < ggml_nbytes(a); ++i) {
+            packed[i] = 0x20 + ((17 * i + i / traits->type_size) % 31);
+        }
+        float *rhs = b->data;
+        for (int i = 0; i < batches * contraction * columns; ++i) {
+            rhs[i] = (float)(i % 11 - 5) / 8.f;
+        }
+        struct ggml_tensor *out = ggml_out_prod(ctx, a, b);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU packed OutProd failed");
+        char filename[64];
+        snprintf(filename, sizeof(filename), "ggml-out-prod-%d.f32", type);
+        write_all(filename, out->data, ggml_nbytes(out));
+        ggml_free(ctx);
+    }
+}
+
 static void out_prod_reference(void) {
     struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
     require(ctx != NULL, "cannot initialize OutProd graph");
@@ -1944,6 +1975,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--conv2d") == 0) {
         conv2d_reference();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--packed-out-prod") == 0) {
+        packed_out_prod_reference();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--out-prod") == 0) {

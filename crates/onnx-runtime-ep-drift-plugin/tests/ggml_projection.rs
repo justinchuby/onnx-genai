@@ -7728,3 +7728,102 @@ fn check_softmax_back(
     assert_eq!(outputs[0].as_bytes(), expected.as_bytes());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires packed OutProd references from the pinned ggml fixture generator"]
+fn ggml_packed_out_prod_reference_cpu() -> anyhow::Result<()> {
+    check_packed_out_prod_reference(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires packed OutProd references and the Drift Metal backend"]
+fn ggml_packed_out_prod_reference_metal() -> anyhow::Result<()> {
+    check_packed_out_prod_reference(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_packed_out_prod_reference(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml reference directory")?,
+    );
+    let rhs: Vec<_> = (0..24).map(|i| ((i % 11) as f32 - 5.0) / 8.0).collect();
+    let b = Tensor::from_f32(&[2, 2, 3, 2], &rhs)?;
+    let mut covered = 0;
+    for &format in Format::ALL {
+        let (block_width, block_bytes) = format.block();
+        let width = 2 * block_width;
+        let bytes = 2 * 2 * 3 * 2 * block_bytes;
+        let out_shape = [2, 2, 2, width];
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let lhs = graph.create_named_value("a", DataType::Uint8, static_shape([bytes]));
+        let rhs = graph.create_named_value("b", DataType::Float32, static_shape([2, 2, 3, 2]));
+        let out = graph.create_named_value("y", DataType::Float32, static_shape(out_shape));
+        graph.add_input(lhs);
+        graph.add_input(rhs);
+        graph.add_output(out);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::OUT_PROD,
+            vec![Some(lhs), Some(rhs)],
+            vec![out],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, 2, 3, width as i64]));
+        if matches!(format, Format::Q8_1 | Format::Q8K) {
+            let error = ai_ggml::lower(&mut graph, &node).expect_err("reject dot-only encoding");
+            assert!(error.contains(format.name()), "{error}");
+            continue;
+        }
+        graph.insert_node(node);
+        let packed: Vec<_> = (0..bytes)
+            .map(|i| 0x20 + ((17 * i + i / block_bytes) % 31) as u8)
+            .collect();
+        let a = Tensor::from_raw(DataType::Uint8, vec![bytes], &packed)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile packed OutProd for {}", format.name()))?;
+        let outputs = session
+            .run(&[("a", &a), ("b", &b)])
+            .with_context(|| format!("run packed OutProd for {}", format.name()))?;
+        assert_eq!(outputs[0].shape, out_shape);
+
+        let path = directory.join(format!("ggml-out-prod-{}.f32", format as u8));
+        let reference = std::fs::read(&path)
+            .with_context(|| format!("read packed OutProd reference {}", path.display()))?;
+        let actual = outputs[0].to_vec_f32();
+        assert_eq!(reference.len(), actual.len() * size_of::<f32>());
+        let expected: Vec<_> = reference
+            .chunks_exact(4)
+            .map(|lane| lane.try_into().map(f32::from_le_bytes))
+            .collect::<Result<_, _>>()?;
+        for (row, (actual, expected)) in actual
+            .chunks_exact(width)
+            .zip(expected.chunks_exact(width))
+            .enumerate()
+        {
+            let scale = expected.iter().fold(0_f32, |max, &x| max.max(x.abs()));
+            for (lane, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (actual - expected).abs() <= 3e-6 * scale.max(1e-30),
+                    "{} row {row}, lane {lane}: got {actual}, ggml returned {expected}",
+                    format.name()
+                );
+            }
+        }
+        covered += 1;
+    }
+    assert_eq!(covered, 26);
+    Ok(())
+}

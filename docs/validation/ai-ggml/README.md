@@ -170,6 +170,15 @@ buffer and a shader whose grid covers just the updated rows.
   products with one-hot Q4_1 operands to recover each decoded lane. Generate the references with
   `(cd "$FIXTURE" && ./ggml_projection --quantized-reference)` before
   running the ignored tests.
+- `ggml_packed_out_prod_reference_cpu` and
+  `ggml_packed_out_prod_reference_metal` compare all 26 admitted packed
+  encodings against ggml CPU OutProd. Each case uses two blocks per row,
+  three contraction rows and four batches over two batch axes. Both tests
+  also check rejection of Q8_1 and Q8_K.
+  Generate fixtures with `(cd "$FIXTURE" && ./ggml_projection --packed-out-prod)`.
+  Set `NXRT_GGML_PROJECTION_DIR="$FIXTURE"` and run the ignored
+  `ggml_packed_out_prod_reference` test filter. The Metal test requires the
+  same plugin environment as the other strict Metal fixtures.
 - `ggml_explicit_fused_experts_metal` uses the same real Qwen4 Q4_K bank
   slices as the projection fixture. The CPU reference fixture also emits
   `ggml_swiglu.f32`. The explicit SwiGLU body, complete expert MLP, and

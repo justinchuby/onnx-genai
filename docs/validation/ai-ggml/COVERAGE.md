@@ -74,7 +74,7 @@ scalar layouts. Removed IDs are excluded.
 | `Dequantize` and `GetRows` | The registry and Drift codec admission cover 28 encodings. Tests include independent ggml dequantization references, row selection, and an all-code F8_E4M3 check. | Test the full dtype and layout combinations. Drift's decode admits FLOAT, FLOAT16, and BFLOAT16. DOUBLE is defined by the wire contract. |
 | `MulMat` | Packed block metadata and Metal per-codec projection tests. | Verify additional activation ranks and dtypes, and complete GGUF model parity. |
 | `MulMatId` and fused expert operators | Grouped per-codec tests, route-slot and skipped-route tests, mixed bank formats, explicit fused expert fixtures, and a serialized biased expert subgraph. | Verify fused shapes, codec combinations, scales, and end-to-end GGUF paths. |
-| `OutProd` | The Q4_0 contraction fixture covers equal batches. | Test the other admitted codecs and multi-batch geometry. Q8_1 and Q8_K are excluded by the pinned ggml OutProd implementation. |
+| `OutProd` | Native CPU and strict Metal match ggml CPU reference outputs for all 26 admitted packed encodings, with two blocks per row, three contraction rows and two batch axes. Both tests reject Q8_1 and Q8_K, which have no pinned ggml OutProd kernel. | Full GGUF model parity remains separate from this operator fixture. |
 | `SetRows` | Functional row updates and device execution are tested. | Prove physical in-place Metal cache updates separately. |
 
 ## Source-backed priorities
