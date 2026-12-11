@@ -358,6 +358,30 @@ impl IndexedSparseAttention {
             if contiguous_context.is_none() {
                 return Err(invalid("fixed sparse QSA requires contiguous counts"));
             }
+            // Partial groups are visible until the next group completes.
+            let group = self.indexer.group_size();
+            let last_dense = (self.config.token_budget / group)
+                .checked_add(1)
+                .and_then(|groups| groups.checked_mul(group))
+                .and_then(|tokens| tokens.checked_sub(2))
+                .and_then(|position| i64::try_from(position).ok())
+                .ok_or_else(|| invalid("fixed QSA dense position bound exceeds INT64"))?;
+            let capacity = op
+                .type_info(&input.past_key)?
+                .and_then(|ty| ty.shape[2].as_const())
+                .and_then(|cap| usize::try_from(cap).ok())
+                .ok_or_else(|| invalid("fixed QSA requires a concrete positive cache capacity"))?;
+            let dense = Self::fixed_causal_mask(op, positions, capacity)?;
+            let short = op.onnx(
+                "LessOrEqual",
+                &[positions.into(), Input::I64(last_dense)],
+                &[],
+            )?;
+            let short = op.onnx("Unsqueeze", &[(&short).into(), Input::Ints(&[1, 3])], &[])?;
+            let long = op.unary("Not", &short)?;
+            let dense = op.onnx("And", &[(&short).into(), (&dense).into()], &[])?;
+            let sparse = op.onnx("And", &[(&long).into(), (&mask).into()], &[])?;
+            let mask = op.onnx("Or", &[(&dense).into(), (&sparse).into()], &[])?;
             self.forward_fixed(
                 op,
                 &input.query,

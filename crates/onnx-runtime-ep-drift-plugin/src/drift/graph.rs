@@ -4914,6 +4914,7 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
             },
             api,
             graph: graph.clone(),
+            mask_guards: host_mask_guards(graph),
             specializations: Mutex::new(Specializations::default()),
         }));
     }
@@ -4940,6 +4941,7 @@ struct SymbolicGraph {
     mapped_slots: Vec<usize>,
     api: Api,
     graph: Graph,
+    mask_guards: Vec<HostMaskGuard>,
     specializations: Mutex<Specializations>,
 }
 
@@ -4968,6 +4970,7 @@ fn same_geometry<'a>(saved: &[Vec<usize>], shapes: impl Iterator<Item = &'a [usi
 
 struct Specialization {
     inputs: Vec<Vec<usize>>,
+    mask_choices: Vec<Option<bool>>,
     // A populated value certifies a single-query attention or recurrent
     // geometry and records the maximum growing past length, if any.
     decode_past: Option<usize>,
@@ -4981,9 +4984,15 @@ impl Specialization {
 }
 
 impl Specializations {
-    fn take(&mut self, inputs: &[TensorView<'_>]) -> Option<Specialization> {
-        let matches =
-            |profile: &Specialization| profile.matches(inputs.iter().map(|input| input.shape));
+    fn take(
+        &mut self,
+        inputs: &[TensorView<'_>],
+        choices: &[Option<bool>],
+    ) -> Option<Specialization> {
+        let matches = |profile: &Specialization| {
+            profile.mask_choices == choices
+                && profile.matches(inputs.iter().map(|input| input.shape))
+        };
         if let Some(index) = self.prefill.iter().position(matches) {
             return Some(self.prefill.remove(index));
         }
@@ -5125,6 +5134,138 @@ impl SymbolicGraph {
     }
 }
 
+// A boolean mask multiplexes two alternatives with complementary predicates.
+// Only direct host inputs compared with a scalar initializer are specialized.
+struct HostMaskGuard {
+    slot: usize,
+    bound: i64,
+    node: NodeId,
+    arms: [ValueId; 2],
+}
+
+fn host_mask_guards(graph: &Graph) -> Vec<HostMaskGuard> {
+    let producer = |value: ValueId, op: &str| {
+        let node = graph.node(graph.value(value).producer?);
+        (node.is_default_domain() && node.op_type == op).then_some(node)
+    };
+    graph
+        .nodes
+        .values()
+        .filter_map(|node| {
+            if !node.is_default_domain() || node.op_type != "Or" {
+                return None;
+            }
+            let [Some(left), Some(right)] = *node.inputs.as_slice() else {
+                return None;
+            };
+            let [Some(predicate), Some(when_true)] = *producer(left, "And")?.inputs.as_slice()
+            else {
+                return None;
+            };
+            let [Some(inverse), Some(when_false)] = *producer(right, "And")?.inputs.as_slice()
+            else {
+                return None;
+            };
+            if producer(inverse, "Not")?.inputs.as_slice() != [Some(predicate)] {
+                return None;
+            }
+            let wide = producer(predicate, "Unsqueeze")?;
+            let cmp = producer(wide.inputs.first().copied().flatten()?, "LessOrEqual")?;
+            let positions = cmp.inputs.first().copied().flatten()?;
+            let slot = graph.inputs.iter().position(|&id| id == positions)?;
+            if graph.value(positions).dtype != DataType::Int64 {
+                return None;
+            }
+            let [bound] = *constant_i64_tensor(graph, cmp, 1, 0).ok()?.as_slice() else {
+                return None;
+            };
+            Some(HostMaskGuard {
+                slot,
+                bound,
+                node: node.id,
+                arms: [when_false, when_true],
+            })
+        })
+        .collect()
+}
+
+impl HostMaskGuard {
+    fn choose(&self, inputs: &[TensorView<'_>]) -> Option<bool> {
+        let input = inputs.get(self.slot)?;
+        if !input.device.is_host_accessible()
+            || !input.is_contiguous()
+            || input.dtype != DataType::Int64
+        {
+            return None;
+        }
+        let count = input.validate().ok()?;
+        if count == 0 {
+            return None;
+        }
+        // SAFETY: the validated contiguous INT64 view has count elements.
+        let get = |index| unsafe { input.data_ptr::<i64>().add(index).read_unaligned() };
+        let choice = get(0) <= self.bound;
+        (1..count)
+            .all(|index| (get(index) <= self.bound) == choice)
+            .then_some(choice)
+    }
+}
+
+#[test]
+fn host_mask_guard_selects_only_uniform_values() {
+    use onnx_runtime_ep_api::DevicePtr;
+    use onnx_runtime_ir::DeviceId;
+    let guard = HostMaskGuard {
+        slot: 0,
+        bound: 11,
+        node: NodeId(0),
+        arms: [ValueId(0), ValueId(1)],
+    };
+    for (positions, expected) in [
+        ([10_i64, 11], Some(true)),
+        ([12, 13], Some(false)),
+        ([11, 12], None),
+    ] {
+        let input = TensorView::new(
+            DevicePtr(positions.as_ptr().cast()),
+            DataType::Int64,
+            &[1, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        assert_eq!(guard.choose(&[input]), expected);
+    }
+}
+
+fn specialize_host_masks(
+    graph: &mut Graph,
+    guards: &[HostMaskGuard],
+    choices: &[Option<bool>],
+) -> Result<()> {
+    let mut changed = false;
+    for (guard, choice) in guards.iter().zip(choices) {
+        let Some(choice) = choice else { continue };
+        let value = guard.arms[usize::from(*choice)];
+        let Some(out) = graph.node(guard.node).output_values().next() else {
+            continue;
+        };
+        if graph.value(value).dtype != graph.value(out).dtype
+            || logical_shape(graph, value)? != logical_shape(graph, out)?
+        {
+            continue;
+        }
+        let node = Node::new(guard.node, "Identity", vec![Some(value)], vec![out]);
+        graph.replace_node(guard.node, node);
+        changed = true;
+    }
+    if changed {
+        DeadNodeElimination
+            .run(graph, &PassContext::new())
+            .map_err(|error| invalid(format!("pruning a specialized Drift mask: {error}")))?;
+    }
+    Ok(())
+}
+
 impl Kernel for SymbolicGraph {
     fn mapped_input_slots(&self) -> &[usize] {
         &self.mapped_slots
@@ -5199,13 +5340,19 @@ impl Kernel for SymbolicGraph {
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
+        let choices: Vec<_> = self
+            .mask_guards
+            .iter()
+            .map(|guard| guard.choose(inputs))
+            .collect();
         if let Some(current) = cache.current.as_ref()
+            && current.mask_choices == choices
             && current.matches(inputs.iter().map(|input| input.shape))
         {
             return current.kernel.execute(inputs, outputs);
         }
 
-        let mut next = if let Some(next) = cache.take(inputs) {
+        let mut next = if let Some(next) = cache.take(inputs, &choices) {
             if graph_timer().is_some() {
                 eprintln!(
                     "drift-graph-cache-hit single_query={}",
@@ -5220,7 +5367,7 @@ impl Kernel for SymbolicGraph {
                 .collect();
             let started = graph_timer();
             let bindings = self.bindings(&metadata)?;
-            let graph = if let Some(pending) = cache.pending.take()
+            let mut graph = if let Some(pending) = cache.pending.take()
                 && same_geometry(&pending.inputs, inputs.iter().map(|input| input.shape))
             {
                 if graph_timer().is_some() {
@@ -5242,6 +5389,7 @@ impl Kernel for SymbolicGraph {
                 }
                 graph
             };
+            specialize_host_masks(&mut graph, &self.mask_guards, &choices)?;
             let device = match cache.current.as_mut() {
                 Some(profile) => profile
                     .kernel
@@ -5254,6 +5402,7 @@ impl Kernel for SymbolicGraph {
             };
             Specialization {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
+                mask_choices: choices,
                 decode_past: single_query_past(&graph),
                 kernel: prepare_graph_kernel(
                     device,
