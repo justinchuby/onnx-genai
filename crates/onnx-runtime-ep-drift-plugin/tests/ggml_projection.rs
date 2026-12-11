@@ -5918,3 +5918,39 @@ fn ggml_low_bit_packed_add_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_fp4_packed_add_cpu() -> anyhow::Result<()> {
+    let mut mx = [0.0; 32];
+    mx[0] = 6.0;
+    mx[1] = 0.75;
+    mx[16] = -6.0;
+    let mut nv = [0.0; 64];
+    nv[0] = 6.0;
+    nv[8] = -6.0;
+    nv[16] = 3.0;
+    nv[32] = 6.0 / 1024.0;
+    nv[48] = 1920.0;
+    let mut mx_bytes = vec![0; 17];
+    mx_bytes[..3].copy_from_slice(&[127, 0xf7, 1]);
+    let mut nv_bytes = vec![0; 36];
+    nv_bytes[..5].copy_from_slice(&[0x38, 0x30, 1, 0x7e, 0xf7]);
+    nv_bytes[12] = 7;
+    nv_bytes[20] = 5;
+    nv_bytes[28] = 6;
+    for (format, values, expected) in [
+        ("gguf:mxfp4", mx.as_slice(), mx_bytes),
+        ("gguf:nvfp4", nv.as_slice(), nv_bytes),
+    ] {
+        let mut session = packed_add_session(format, expected.len(), &[values.len()])?;
+        let a = Tensor::from_raw(
+            DataType::Uint8,
+            vec![expected.len()],
+            &vec![0; expected.len()],
+        )?;
+        let b = Tensor::from_f32(&[values.len()], values)?;
+        let out = session.run(&[("a", &a), ("b", &b)])?;
+        assert_eq!(out[0].as_bytes(), expected, "{format}");
+    }
+    Ok(())
+}

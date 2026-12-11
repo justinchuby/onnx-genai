@@ -572,3 +572,7 @@ Packed output currently runs on Native CPU.
 Run `"$FIXTURE/ggml_projection" --low-bit-packed-add` to check 156
 output bytes across Q1_0, Q2_0, TQ1_0 and TQ2_0. The fixture exercises
 sign packing, two-bit lanes, base-three digits and the scale fields.
+
+Run `"$FIXTURE/ggml_projection" --fp4-packed-add` to check 53 output
+bytes across MXFP4 and NVFP4, including E2M1 midpoint selection, subnormal
+and saturated UE4M3 scales, and independent 16-lane NVFP4 groups.

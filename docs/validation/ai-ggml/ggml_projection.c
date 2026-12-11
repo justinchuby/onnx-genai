@@ -1103,7 +1103,53 @@ static void low_bit_packed_add_reference(void) {
     ggml_free(ctx);
 }
 
+static void fp4_packed_add_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize FP4 packed Add graph");
+    const enum ggml_type formats[] = { GGML_TYPE_MXFP4, GGML_TYPE_NVFP4 };
+    for (int f = 0; f < 2; ++f) {
+        const int width = ggml_blck_size(formats[f]);
+        struct ggml_tensor *a = ggml_new_tensor_1d(ctx, formats[f], width);
+        struct ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        memset(a->data, 0, ggml_nbytes(a));
+        memset(b->data, 0, ggml_nbytes(b));
+        float *rhs = b->data;
+        uint8_t expected[36] = {0};
+        rhs[0] = 6.f;
+        if (f == 0) {
+            rhs[1] = .75f;
+            rhs[16] = -6.f;
+            expected[0] = 127;
+            expected[1] = 0xf7;
+            expected[2] = 1;
+        } else {
+            rhs[8] = -6.f;
+            rhs[16] = 3.f;
+            rhs[32] = 6.f / 1024.f;
+            rhs[48] = 1920.f;
+            const uint8_t header[] = { 0x38, 0x30, 1, 0x7e, 0xf7 };
+            memcpy(expected, header, sizeof(header));
+            expected[12] = 7;
+            expected[20] = 5;
+            expected[28] = 6;
+        }
+        struct ggml_tensor *sum = ggml_add(ctx, a, b);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, sum);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU FP4 packed Add failed");
+        require(memcmp(sum->data, expected, ggml_nbytes(sum)) == 0,
+                "ggml FP4 packed Add bytes differed");
+    }
+    puts("ggml FP4 packed Add matched all 53 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--fp4-packed-add") == 0) {
+        fp4_packed_add_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--low-bit-packed-add") == 0) {
         low_bit_packed_add_reference();
         return 0;

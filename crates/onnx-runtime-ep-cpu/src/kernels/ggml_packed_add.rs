@@ -1,4 +1,7 @@
-use super::dequantize_packed::decoder;
+use super::{
+    block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale},
+    dequantize_packed::decoder,
+};
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node,
@@ -114,6 +117,33 @@ fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         }
         return true;
     }
+    if format == Format::Mxfp4 {
+        let exponent = if peak == 0.0 {
+            0
+        } else {
+            let field = peak.abs().log2().floor() as i32 + 125;
+            let Ok(field) = u8::try_from(field) else {
+                return false;
+            };
+            field
+        };
+        bytes[0] = exponent;
+        encode_fp4_lanes(values, &mut bytes[1..], decode_e8m0_scale(exponent));
+        return true;
+    }
+    if format == Format::Nvfp4 {
+        let (scales, payload) = bytes.split_at_mut(4);
+        for ((scale, lanes), encoded) in scales
+            .iter_mut()
+            .zip(values.chunks_exact(16))
+            .zip(payload.chunks_exact_mut(8))
+        {
+            let max = lanes.iter().map(|x| x.abs()).fold(0.0, f32::max);
+            *scale = ggml_ue4m3(max / 6.0);
+            encode_fp4_lanes(lanes, encoded, decode_e4m3fn(*scale));
+        }
+        return true;
+    }
     let scale = match format {
         Format::Q2_0 | Format::Tq1_0 | Format::Tq2_0 => peak.abs(),
         Format::Q4_0 => peak / -8.0,
@@ -203,4 +233,40 @@ fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         header[high_offset..].copy_from_slice(&high_bits.to_le_bytes());
     }
     true
+}
+
+// Scan in code order so equal reconstruction errors keep the first code.
+fn encode_fp4_lanes(values: &[f32], bytes: &mut [u8], scale: f32) {
+    let code = |value: f32| {
+        let mut best = 0;
+        let mut error = value.abs();
+        for candidate in 1..16 {
+            let distance = (decode_e2m1(candidate) * scale - value).abs();
+            if distance < error {
+                best = candidate;
+                error = distance;
+            }
+        }
+        best
+    };
+    let lanes = bytes.len();
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = code(values[i]) | (code(values[i + lanes]) << 4);
+    }
+}
+
+// Pinned ggml UE4M3 rounds halfway up, clamps subnormals to seven,
+// and saturates at exponent field 15, including a carry into that field.
+fn ggml_ue4m3(value: f32) -> u8 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 255) as i32 - 120;
+    if exponent <= 0 {
+        return ((value * 512.0 + 0.5) as u8).min(7);
+    }
+    if exponent >= 15 {
+        return 0x7e;
+    }
+    let rounded = ((exponent as u8) << 3) | ((bits >> 20) as u8 & 7);
+    let rounded = rounded + ((bits >> 19) as u8 & 1);
+    if rounded >= 0x78 { 0x7e } else { rounded }
 }
