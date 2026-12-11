@@ -290,3 +290,13 @@ across four V sequences. The replay case has one pending token for two
 of those sequences and a separate pending K bank with two heads. The
 pinned ggml CPU operator independently matched each output and final
 state, accounting for ggml's fixed scale and transposed state layout.
+
+### Gated Delta Net per-channel decay and snapshots
+
+The fixture checks per-key-channel decay with a nonzero, nonsymmetric
+prior and compares the final state and the most recent one or two
+snapshots. A scalar case requests more snapshots than tokens to verify
+that only initialized states are returned. A separate replay case uses
+different decay factors for the two state rows and checks both keep
+modes. Standalone probes against the pinned ggml CPU implementation
+matched all output tokens and initialized states.

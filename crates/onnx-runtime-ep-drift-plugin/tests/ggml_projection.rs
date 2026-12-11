@@ -1842,15 +1842,42 @@ fn ggml_gated_delta_replay_metal() -> anyhow::Result<()> {
 }
 
 fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
-    for keep in [false, true] {
+    for (keep, vector) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut graph = Graph::new();
         graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let factors = [0.5_f32.ln(), 0.25_f32.ln()];
+        let current_gate = factors.repeat(2);
+        let pending_gate = factors.repeat(4);
         let ports: [(&str, &[usize], &[f32]); 10] = [
-            ("q", &[2, 1, 2], &[1., 0., 1., 0.]),
+            (
+                "q",
+                &[2, 1, 2],
+                if vector {
+                    &[1., 1., 1., 1.]
+                } else {
+                    &[1., 0., 1., 0.]
+                },
+            ),
             ("k", &[2, 1, 2], &[1., 0., 1., 0.]),
             ("v", &[2, 1, 2], &[2., 4., 2., 4.]),
-            ("prior", &[2, 1, 2, 2], &[4., 8., 0., 0., 8., 12., 0., 0.]),
-            ("log_decay", &[2, 1, 1], &[0.5_f32.ln(); 2]),
+            (
+                "prior",
+                &[2, 1, 2, 2],
+                if vector {
+                    &[4., 8., 4., 8., 8., 12., 4., 8.]
+                } else {
+                    &[4., 8., 0., 0., 8., 12., 0., 0.]
+                },
+            ),
+            (
+                "log_decay",
+                if vector { &[2, 1, 1, 2] } else { &[2, 1, 1] },
+                if vector {
+                    &current_gate
+                } else {
+                    &[0.5_f32.ln(); 2]
+                },
+            ),
             ("beta", &[2, 1, 1], &[0.5; 2]),
             (
                 "pending_k",
@@ -1862,7 +1889,15 @@ fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
                 &[2, 2, 2],
                 &[100., 200., 300., 400., 2., 4., 6., 8.],
             ),
-            ("pending_log_decay", &[2, 2, 1], &[0.5_f32.ln(); 4]),
+            (
+                "pending_log_decay",
+                if vector { &[2, 2, 1, 2] } else { &[2, 2, 1] },
+                if vector {
+                    &pending_gate
+                } else {
+                    &[0.5_f32.ln(); 4]
+                },
+            ),
             ("pending_beta", &[2, 2, 1], &[0.5; 4]),
         ];
         let mut inputs = Vec::new();
@@ -1940,11 +1975,16 @@ fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
         let mut feeds = inputs;
         feeds.push(("counts", &counts));
         let result = build()?.run(&feeds)?;
-        let expected_y = [2., 4., 1.9375, 3.3125];
-        let expected_state = if keep {
-            [4., 8., 0., 0., 3.75, 5.25, 0., 0.]
+        let expected_y = if vector {
+            [3., 6., 2., 3.4375]
         } else {
-            [2., 4., 0., 0., 1.9375, 3.3125, 0., 0.]
+            [2., 4., 1.9375, 3.3125]
+        };
+        let expected_state = match (keep, vector) {
+            (true, false) => [4., 8., 0., 0., 3.75, 5.25, 0., 0.],
+            (false, false) => [2., 4., 0., 0., 1.9375, 3.3125, 0., 0.],
+            (true, true) => [4., 8., 4., 8., 3.75, 5.25, 0.25, 0.5],
+            (false, true) => [2., 4., 1., 2., 1.9375, 3.3125, 0.0625, 0.125],
         };
         for (actual, expected) in result
             .iter()
@@ -2711,6 +2751,136 @@ fn check_delta_broadcast(
         }
         assert_eq!(result[0].to_vec_f32(), expected_y, "replay={replay}");
         assert_eq!(result[1].to_vec_f32(), expected_state, "replay={replay}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_delta_scan_cpu() -> anyhow::Result<()> {
+    check_delta_scan(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_delta_scan_metal() -> anyhow::Result<()> {
+    check_delta_scan(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_delta_scan(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (vector, snapshots) in [
+        (true, None),
+        (true, Some(1)),
+        (true, Some(2)),
+        (false, Some(4)),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let q = [1., 0.5, 0., 1., 2., -1.];
+        let k = [0.5, 1., 1., -0.5, 0.5, 0.5];
+        let v = [1., 2., 3., -1., 0., 2.];
+        let prior = [1., -1., 3., 2.];
+        let beta = [0.5, 1., 0.25];
+        let factors = if vector {
+            vec![0.5, 0.25, 0.25, 0.5, 1., 0.5]
+        } else {
+            vec![0.5, 0.25, 1.]
+        };
+        let gates: Vec<_> = factors.iter().map(|x: &f32| x.ln()).collect();
+        let gate_shape = if vector {
+            vec![1, 3, 1, 2]
+        } else {
+            vec![1, 3, 1]
+        };
+        let mut feeds = Vec::new();
+        let mut inputs = Vec::new();
+        for (name, shape, values) in [
+            ("q", &[1, 3, 2][..], &q[..]),
+            ("k", &[1, 3, 2], &k),
+            ("v", &[1, 3, 2], &v),
+            ("prior", &[1, 1, 2, 2], &prior),
+            ("gate", gate_shape.as_slice(), gates.as_slice()),
+            ("beta", &[1, 3, 1], &beta),
+        ] {
+            let port = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(shape.iter().copied()),
+            );
+            graph.add_input(port);
+            inputs.push(Some(port));
+            feeds.push((name, Tensor::from_f32(shape, values)?));
+        }
+        let count = snapshots.unwrap_or(1).min(3);
+        let state_shape = if snapshots.is_some() {
+            vec![count, 1, 1, 2, 2]
+        } else {
+            vec![1, 1, 2, 2]
+        };
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3, 2]));
+        let s = graph.create_named_value(
+            "states",
+            DataType::Float32,
+            static_shape(state_shape.iter().copied()),
+        );
+        graph.add_output(y);
+        graph.add_output(s);
+        let mut node = Node::new(NodeId(0), ai_ggml::GATED_DELTA_NET, inputs, vec![y, s]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(1));
+        node.attributes
+            .insert("scale".into(), Attribute::Float(0.5));
+        if let Some(count) = snapshots {
+            node.attributes
+                .insert("snapshot_count".into(), Attribute::Int(count as i64));
+        }
+        let mut bad = node.clone();
+        bad.attributes
+            .insert("snapshot_count".into(), Attribute::Int(0));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &bad)
+                .unwrap_err()
+                .contains("positive INT32-sized integer")
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let feeds: Vec<_> = feeds.iter().map(|(name, t)| (*name, t)).collect();
+        let got = session.run(&feeds)?;
+        assert_eq!(got[1].shape, state_shape);
+        let mut expected_y = vec![0.; 6];
+        let mut trajectory = Vec::new();
+        let mut state = prior;
+        for t in 0..3 {
+            for j in 0..2 {
+                let mut prediction = 0.;
+                for i in 0..2 {
+                    state[2 * i + j] *= factors[if vector { 2 * t + i } else { t }];
+                    prediction += state[2 * i + j] * k[2 * t + i];
+                }
+                let error = beta[t] * (v[2 * t + j] - prediction);
+                for i in 0..2 {
+                    state[2 * i + j] += k[2 * t + i] * error;
+                    expected_y[2 * t + j] += 0.5 * q[2 * t + i] * state[2 * i + j];
+                }
+            }
+            trajectory.push(state);
+        }
+        let expected_s: Vec<_> = trajectory.into_iter().rev().take(count).flatten().collect();
+        for (actual, expected) in got.iter().zip([expected_y, expected_s]) {
+            let actual = actual.to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.into_iter().zip(expected) {
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "actual {a}, expected {b}, vector {vector}, snapshots {snapshots:?}"
+                );
+            }
+        }
     }
     Ok(())
 }

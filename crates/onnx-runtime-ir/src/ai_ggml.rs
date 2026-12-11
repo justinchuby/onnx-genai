@@ -5,6 +5,7 @@ use crate::{
     dequantize_packed::Metadata, packed_matmul, quantized_grouped,
 };
 
+mod delta_scan;
 mod quantized;
 mod recurrent;
 mod ssm_scan;
@@ -595,10 +596,10 @@ fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String>
     if node.attributes.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "num_heads" | "q_num_heads" | "k_num_heads" | "scale"
+            "num_heads" | "q_num_heads" | "k_num_heads" | "scale" | "snapshot_count"
         )
     }) {
-        return Err("remove unsupported GatedDeltaNet attributes; use num_heads, optional q_num_heads and k_num_heads, and scale".into());
+        return Err("remove unsupported GatedDeltaNet attributes; use num_heads, optional q_num_heads and k_num_heads, scale, and optional snapshot_count".into());
     }
     let heads = node
         .attr("num_heads")
@@ -611,15 +612,32 @@ fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String>
     if !scale.is_finite() || *scale <= 0. {
         return Err("set GatedDeltaNet scale to a finite positive FLOAT".into());
     }
+    let vector_gate = graph
+        .value(*decay)
+        .tensor_shape()
+        .is_some_and(|shape| shape.len() == 4);
+    let snapshots = match node.attr("snapshot_count") {
+        None => None,
+        Some(Attribute::Int(count)) if (1..=i64::from(i32::MAX)).contains(count) => Some(*count),
+        _ => {
+            return Err(
+                "set GatedDeltaNet snapshot_count to a positive INT32-sized integer".into(),
+            );
+        }
+    };
     for (id, name, rank) in [
         (*q, "Q", 3),
         (*k, "K", 3),
         (*v, "V", 3),
         (*state, "prior state", 4),
-        (*decay, "log_decay", 3),
+        (*decay, "log_decay", if vector_gate { 4 } else { 3 }),
         (*beta, "beta", 3),
         (*y, "Y", 3),
-        (*present, "present state", 4),
+        (
+            *present,
+            "present state",
+            if snapshots.is_some() { 5 } else { 4 },
+        ),
     ] {
         let port = graph.value(id);
         if !matches!(port.dtype, DataType::Float32 | DataType::Undefined) {
@@ -646,6 +664,9 @@ fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String>
             depth,
         )?);
         lowered.attributes.remove(attr);
+    }
+    if vector_gate || snapshots.is_some() {
+        return delta_scan::lower(graph, &lowered, heads, *scale, vector_gate, snapshots);
     }
     lowered.domain.clear();
     lowered.op_type = "LinearAttention".into();
@@ -764,6 +785,17 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
     else {
         return Err("provide the six GatedDeltaNet inputs followed by pending K, V, log_decay, beta, and replay counts".into());
     };
+    let [
+        Some(_),
+        Some(_),
+        Some(_),
+        Some(prior),
+        Some(current_gate),
+        Some(_),
+    ] = current
+    else {
+        return Err("provide all six current GatedDeltaNet inputs before replay operands".into());
+    };
     let mut next = node.clone();
     next.inputs = current.to_vec();
     let keep = match next.attributes.remove("keep") {
@@ -771,6 +803,13 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         Some(Attribute::Int(1)) => true,
         _ => return Err("set GatedDeltaNetReplay keep to integer 0 or 1".into()),
     };
+    if next.attr("snapshot_count").is_some() {
+        return Err("remove snapshot_count from GatedDeltaNetReplay; it returns one state".into());
+    }
+    let vector_gate = graph
+        .value(*current_gate)
+        .tensor_shape()
+        .is_some_and(|s| s.len() == 4);
     let heads = next
         .attr("num_heads")
         .and_then(Attribute::as_int)
@@ -786,7 +825,6 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         .and_then(|id| graph.value(id).tensor_shape())
         .and_then(|s| s.get(2))
         .and_then(|d| d.as_static());
-    let mut next = lower_gated_delta_net(graph, &next)?;
     let counts_port = graph.value(*counts);
     if counts_port.dtype != DataType::Int32
         || !counts_port
@@ -802,15 +840,20 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         .and_then(|dim| dim.as_static())
         .filter(|&p| p > 0 && p < i32::MAX as usize)
         .ok_or("declare GatedDeltaNetReplay pending K with a positive static token dimension")?;
-    for (name, port) in [("K", *pk), ("V", *pv), ("log_decay", *pg), ("beta", *pb)] {
+    for (name, port, rank) in [
+        ("K", *pk, 3),
+        ("V", *pv, 3),
+        ("log_decay", *pg, if vector_gate { 4 } else { 3 }),
+        ("beta", *pb, 3),
+    ] {
         let value = graph.value(port);
         if value.dtype != DataType::Float32
             || !value
                 .tensor_shape()
-                .is_some_and(|dims| dims.len() == 3 && dims[1].as_static() == Some(capacity))
+                .is_some_and(|dims| dims.len() == rank && dims[1].as_static() == Some(capacity))
         {
             return Err(format!(
-                "declare GatedDeltaNetReplay pending {name} as FLOAT [batch,{capacity},width]"
+                "declare GatedDeltaNetReplay pending {name} as rank-{rank} FLOAT with token dimension {capacity}"
             ));
         }
         if let (Some(batch), Some(count_batch)) = (
@@ -888,13 +931,42 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
     );
     let zero = glu_scalar(graph, 0.0);
     let pending_k = expand_delta_input(graph, *pk, *pv, heads, pending_heads, depth)?;
-    let [k, v, decay, beta] = [pending_k, *pv, *pg, *pb].map(|port| {
-        emit_float_node(
+    let gate_active = if vector_gate {
+        let axes = int64_vector(graph, &[-1]);
+        let [positions, counts] = [positions, counts].map(|value| {
+            emit_node(
+                graph,
+                "Unsqueeze",
+                13,
+                vec![Some(value), Some(axes)],
+                DataType::Int32,
+                [],
+            )
+        });
+        emit_node(
             graph,
-            "Where",
-            16,
-            vec![Some(active), Some(port), Some(zero)],
+            "Less",
+            13,
+            vec![Some(positions), Some(counts)],
+            DataType::Bool,
+            [],
         )
+    } else {
+        active
+    };
+    let [k, v, decay, beta] = [
+        (pending_k, active),
+        (*pv, active),
+        (*pg, gate_active),
+        (*pb, active),
+    ]
+    .map(|(port, mask)| {
+        let masked = emit_float_node(graph, "Where", 16, vec![Some(mask), Some(port), Some(zero)]);
+        if let Some(shape) = graph.value(port).tensor_shape().cloned() {
+            graph.value_mut(masked).shape = shape;
+            graph.mark_value_shape_known(masked);
+        }
+        masked
     });
 
     let scratch = |graph: &mut Graph| {
@@ -903,28 +975,42 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         value
     };
     let replay_y = scratch(graph);
-    let replay_state = if keep {
-        let final_state = scratch(graph);
-        next.outputs[1]
-            .replace(final_state)
-            .ok_or("provide a present state output")?
-    } else {
-        scratch(graph)
+    let replay_state = match graph.value(*prior).tensor_shape().cloned() {
+        Some(shape) => graph.create_value(DataType::Float32, shape),
+        None => scratch(graph),
     };
     let mut replay = next.clone();
     replay.name.clear();
+    replay.attributes.remove("q_num_heads");
+    replay.attributes.remove("k_num_heads");
     replay.inputs = vec![
         Some(k),
         Some(k),
         Some(v),
-        next.inputs[3],
+        Some(*prior),
         Some(decay),
         Some(beta),
     ];
     replay.outputs = vec![Some(replay_y), Some(replay_state)];
+    let replay = lower_gated_delta_net(graph, &replay)?;
     graph.insert_node(replay);
+    if keep {
+        let final_state = scratch(graph);
+        let committed = next
+            .outputs
+            .get_mut(1)
+            .and_then(|slot| slot.replace(final_state))
+            .ok_or("provide a present state output")?;
+        let identity = Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(replay_state)],
+            vec![committed],
+        );
+        graph.insert_node(identity);
+    }
     next.inputs[3] = Some(replay_state);
-    Ok(next)
+    lower_gated_delta_net(graph, &next)
 }
 
 struct AttentionExtras {
