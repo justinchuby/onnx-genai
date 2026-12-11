@@ -1305,13 +1305,11 @@ impl NativeDecodeSession {
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
         .transpose()?;
-        let shared_pool = if self.shared_state_allocator.is_some()
-            && std::env::var_os("NXRT_DRIFT_REUSE_STATE_SCRATCH").is_some()
-        {
-            Some(&*self.shared_state_pool.get_or_insert_with(Default::default))
-        } else {
-            None
-        };
+        let shared_pool = (scoped_inputs.is_none()
+            && self.has_plugin_fused
+            && self.shared_state_allocator.is_some()
+            && self.semantic_payload_scope.is_some())
+        .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
             let mut run = || match (purpose, &scoped_inputs) {
