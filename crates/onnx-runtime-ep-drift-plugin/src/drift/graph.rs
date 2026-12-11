@@ -357,8 +357,15 @@ fn pair_ordered_matmuls(
     }
     let mut paired = HashMap::new();
     for group in by_activation.into_values() {
-        let [(wid, wide), (gid, gate)] = group.as_slice() else {
+        let [(first, a), (second, b)] = group.as_slice() else {
             continue;
+        };
+        // The two projections share a ready activation and independent weights.
+        // Emit both at the first projection, whichever output is ordered first.
+        let (wide, gate) = if tensor(graph, a.output)?.shape()[3] == 1 {
+            (b, a)
+        } else {
+            (a, b)
         };
         let [1, 1, rows, columns] = tensor(graph, wide.output)?.shape() else {
             continue;
@@ -388,10 +395,10 @@ fn pair_ordered_matmuls(
         {
             continue;
         }
-        paired.insert(*wid, [*wide, ProjectionPort { output: *output, ..*gate }]);
-        separate.remove(wid);
-        separate.remove(gid);
-        skipped.extend([*gid, *sigmoid]);
+        paired.insert(*first, [*wide, ProjectionPort { output: *output, ..*gate }]);
+        separate.remove(first);
+        separate.remove(second);
+        skipped.extend([*second, *sigmoid]);
     }
     if graph_timer().is_some() {
         eprintln!("drift-ordered-pairs count={}", paired.len());
