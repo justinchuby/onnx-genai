@@ -198,7 +198,8 @@ impl IndexedSparseAttention {
     ) -> Result<IndexedSparseAttentionOutputs> {
         // Complete groups consume the budget. An unfinished tail is always
         // visible, up to one position before the next group becomes complete.
-        let all_visible = contiguous_context.is_some_and(|(ceiling, _)| self.all_groups_visible(ceiling));
+        let all_visible =
+            contiguous_context.is_some_and(|(ceiling, _)| self.all_groups_visible(ceiling));
         // Every outside handle is checked BEFORE the first indexer projection/node.
         for value in [
             &input.indexer.hidden,

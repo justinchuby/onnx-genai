@@ -172,7 +172,8 @@ pub(crate) fn emit_unit_i64_graph(
     use crate::drift::builder::{Scalar, Tensor};
 
     let [x, y, z] = crate::region::builder::word_grid(2 * count as usize);
-    let source = format!(r#"
+    let source = format!(
+        r#"
 MAIN_FUNCTION($0) {{
   int gx = ucl::GetGlobalId<0>();
   int gy = ucl::GetGlobalId<1>();
@@ -202,14 +203,18 @@ MAIN_FUNCTION($0) {{
     args.failed.Write(ucl::Init<float4>(bad ? 1.0f : 0.0f), 0, 0, 0);
   }}
 }}
-"#);
+"#
+    );
     // SAFETY: every invocation owns a distinct pair of INT64 output
     // lanes. Slice zero also publishes the scalar shape check.
     let result = unsafe {
         builder.shader(
             &source,
             &[(c"start", start), (c"limit", limit)],
-            &[(c"output", target), (c"failed", Tensor::new([1; 4], Scalar::F32)?)],
+            &[
+                (c"output", target),
+                (c"failed", Tensor::new([1; 4], Scalar::F32)?),
+            ],
             Some([x as u32, y as u32, z as u32]),
             None,
         )

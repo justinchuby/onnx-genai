@@ -551,10 +551,16 @@ fn flat_cache_read(
 ) -> String {
     match storage {
         super::FlatCache::Float32 => {
-            format!("args.{tensor}.Read(0, 0, ({row}) * {} + {slice}, 0)", channels / 4)
+            format!(
+                "args.{tensor}.Read(0, 0, ({row}) * {} + {slice}, 0)",
+                channels / 4
+            )
         }
         super::FlatCache::PackedF16 => {
-            let words = format!("args.{tensor}.Read(0, 0, ({row}) * {} + {slice} / 2, 0)", channels / 8);
+            let words = format!(
+                "args.{tensor}.Read(0, 0, ({row}) * {} + {slice} / 2, 0)",
+                channels / 8
+            );
             format!(
                 "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({slice} & 1) == 0) ? {words}.xy : {words}.zw))"
             )
@@ -592,9 +598,9 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
         code.push_str("if (slice >= args.limit.Read(0, 0, 0, 0).x) return;\n");
     }
     if reuse_query
-        && o.mask.as_ref().is_some_and(|mask| {
-            mask.boolean && !mask.scalar && B::shape(&mask.tensor)[3] == k
-        })
+        && o.mask
+            .as_ref()
+            .is_some_and(|mask| mask.boolean && !mask.scalar && B::shape(&mask.tensor)[3] == k)
     {
         let mask = o.mask.expect("reuse query requires a boolean mask");
         inputs.push((c"mask", mask.tensor));
@@ -602,14 +608,25 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
         let score_scale = literal(if o.split_scale { 1.0 } else { o.scale });
         let neg_inf = literal(f32::NEG_INFINITY);
         let mb = if mask.batches == 1 { "0" } else { "batch" };
-        let mh = if mask.heads == 1 { "0" } else { "head % args.query_heads" };
+        let mh = if mask.heads == 1 {
+            "0"
+        } else {
+            "head % args.query_heads"
+        };
         let read_key = flat_key.map_or_else(
             || "args.key.Read(kpos, key_head, d, 0)".to_owned(),
             |(_, storage)| {
-                flat_cache_read("key", &format!("key_head * {k} + kpos"), "d", key_width, storage)
+                flat_cache_read(
+                    "key",
+                    &format!("key_head * {k} + kpos"),
+                    "d",
+                    key_width,
+                    storage,
+                )
             },
         );
-        code.push_str(&format!(r#"
+        code.push_str(&format!(
+            r#"
   int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);
   float4 result = ucl::Init<float4>(0.0f);
   if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
@@ -630,11 +647,17 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
   }}
   args.output.Write(result, qpos, head, slice, 0);
 }}
-"#));
-        code = specialize(code, &[
-            ("query_heads", o.query_heads), ("head_group", h / kh),
-            ("causal_offset", 0), ("mask_heads", mask.heads),
-        ]);
+"#
+        ));
+        code = specialize(
+            code,
+            &[
+                ("query_heads", o.query_heads),
+                ("head_group", h / kh),
+                ("causal_offset", 0),
+                ("mask_heads", mask.heads),
+            ],
+        );
         return builder.emit_attention(&inputs, [b, h, q, k], None, &code);
     }
     if let Some(lengths) = o.lengths {
@@ -746,7 +769,13 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
     if let Some((_, storage)) = flat_key {
         code = code.replace(
             "args.key.Read(kpos, key_head, d, 0)",
-            &flat_cache_read("key", &format!("key_head * {k} + kpos"), "d", key_width, storage),
+            &flat_cache_read(
+                "key",
+                &format!("key_head * {k} + kpos"),
+                "d",
+                key_width,
+                storage,
+            ),
         );
     }
     builder.emit_attention(&inputs, [b, h, q, k], None, &code)
@@ -862,7 +891,15 @@ pub(crate) fn score_softmax_value_decode(
     let negative_infinity = literal(f32::NEG_INFINITY);
     let read_key = flat_key.map_or_else(
         || "args.key.Read(token, value_head, d, 0)".to_owned(),
-        |(_, storage)| flat_cache_read("key", &format!("value_head * {keys} + token"), "d", depth, storage),
+        |(_, storage)| {
+            flat_cache_read(
+                "key",
+                &format!("value_head * {keys} + token"),
+                "d",
+                depth,
+                storage,
+            )
+        },
     );
     let head_group = heads / kh;
     let group = ((width / 4 + 31) / 32) * 32;
@@ -873,7 +910,8 @@ pub(crate) fn score_softmax_value_decode(
         blocks.to_string()
     };
     let max_pass = SOFTMAX_MAX.replace("args.scores.Slices()", "active_blocks");
-    let start = format!(r#"
+    let start = format!(
+        r#"
 MAIN_FUNCTION($0) {{
   threadgroup float4 probabilities[{blocks}];
   threadgroup int used_blocks;
@@ -910,9 +948,11 @@ MAIN_FUNCTION($0) {{
     bool any = false;
     bool nonfinite = false;
     float nan_value = 0.0f;
-"#);
+"#
+    );
     // Keep each exponential in the shared row for the normalization pass.
-    let softmax_end = format!(r#"
+    let softmax_end = format!(
+        r#"
     for (int block = 0; block < active_blocks; ++block) {{
       float4 scores = probabilities[block];
       float4 factors = float4(0.0f);
@@ -937,12 +977,22 @@ MAIN_FUNCTION($0) {{
     if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = block + 1;
   }}
 }}
-"#);
+"#
+    );
     let read_value = flat_value.map_or_else(
         || "args.values.Read(token, value_head, slice, 0)".to_owned(),
-        |(_, storage)| flat_cache_read("values", &format!("value_head * {keys} + token"), "slice", width, storage),
+        |(_, storage)| {
+            flat_cache_read(
+                "values",
+                &format!("value_head * {keys} + token"),
+                "slice",
+                width,
+                storage,
+            )
+        },
     );
-    let end = format!(r#"
+    let end = format!(
+        r#"
   ucl::SyncThreads<WorkGroup, Local>();
   if (slice >= {width} / 4) return;
   float4 sum = ucl::Init<float4>(0.0f);
@@ -955,20 +1005,31 @@ MAIN_FUNCTION($0) {{
   }}
   args.output.Write(sum, x, y, slice, 0);
 }}
-"#);
-    let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end].concat()
+"#
+    );
+    let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end]
+        .concat()
         .replace("args.scores.Channels()", &keys.to_string())
         .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
     // One workgroup owns one head, and each active lane writes one output slice.
-    let mut inputs = vec![(c"query", &query), (c"key", &key), (c"mask", &mask), (c"values", &value)];
+    let mut inputs = vec![
+        (c"query", &query),
+        (c"key", &key),
+        (c"mask", &mask),
+        (c"values", &value),
+    ];
     if let Some(limit) = &mask_limit {
         inputs.push((c"limit", limit));
     }
     let outputs = unsafe {
-        builder.shader(&source, &inputs,
-            &[(c"output", output)], Some([group as u32, heads as u32, 1]),
-            Some([group as u32, 1, 1]))?
+        builder.shader(
+            &source,
+            &inputs,
+            &[(c"output", output)],
+            Some([group as u32, heads as u32, 1]),
+            Some([group as u32, 1, 1]),
+        )?
     };
     Ok(outputs[0].clone())
 }
@@ -1027,7 +1088,13 @@ pub(crate) fn values_with_bound<B: AttentionBuilder>(
         code.replace("args.values.Width()", &keys.to_string())
             .replace(
                 "args.values.Read(token, value_head, slice, 0)",
-                &flat_cache_read("values", &format!("value_head * {keys} + token"), "slice", width, storage),
+                &flat_cache_read(
+                    "values",
+                    &format!("value_head * {keys} + token"),
+                    "slice",
+                    width,
+                    storage,
+                ),
             )
     } else {
         code

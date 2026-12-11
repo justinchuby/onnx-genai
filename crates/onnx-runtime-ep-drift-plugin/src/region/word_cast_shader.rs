@@ -26,9 +26,12 @@ pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3],
 // Produce one packed vector at an already-validated aligned slice. The
 // same integer rounding routine is used by the standalone FP16 Cast.
 pub(crate) fn pack_f16_scatter_slice() -> String {
-    let read = PACK_VALUE.replace("args.src.Read(0, 0, index / 4)[index % 4]",
-        "args.values.Read(0, 0, 2 * source_slice + index / 4)[index % 4]");
-    format!(r#"
+    let read = PACK_VALUE.replace(
+        "args.src.Read(0, 0, index / 4)[index % 4]",
+        "args.values.Read(0, 0, 2 * source_slice + index / 4)[index % 4]",
+    );
+    format!(
+        r#"
     for (int lane = 0; lane < 4; ++lane) {{
       uint packed_bits = 0u;
       for (int part = 0; part < 2; ++part) {{
@@ -39,7 +42,8 @@ pub(crate) fn pack_f16_scatter_slice() -> String {
       }}
       replacement[lane] = ucl::Reinterpret<uint, int>(packed_bits);
     }}
-"#)
+"#
+    )
 }
 
 pub(super) const I64_TO_F32: &str = r#"

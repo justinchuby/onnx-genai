@@ -352,7 +352,13 @@ mod tests {
         // SAFETY: all ABI pointers refer to live storage for the call.
         let status = unsafe {
             allocate_shared(
-                context, dtype, 6, &mut owner, &mut data, error.as_mut_ptr(), error.len(),
+                context,
+                dtype,
+                6,
+                &mut owner,
+                &mut data,
+                error.as_mut_ptr(),
+                error.len(),
             )
         };
         assert_eq!(status, 0);

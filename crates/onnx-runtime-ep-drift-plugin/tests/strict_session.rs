@@ -1214,7 +1214,14 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    for (rows, value) in [(1, 1.0), (1, -1.0), (2, 1.0), (16, 0.25), (17, -0.25), (1, 0.5)] {
+    for (rows, value) in [
+        (1, 1.0),
+        (1, -1.0),
+        (2, 1.0),
+        (16, 0.25),
+        (17, -0.25),
+        (1, 0.5),
+    ] {
         let x = Tensor::from_f32(&[rows, depth], &vec![value; rows * depth])?;
         let outputs = session.run(&[("x", &x)])?;
         assert_eq!(outputs[0].shape, [rows, width]);
@@ -20823,9 +20830,16 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     assert_eq!(session.graph().nodes.len(), 1);
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
-        ("w", &Tensor::from_f32(&[4, 5], &[
-            1., 2., 3., 4., 5., 5., 4., 3., 2., 1., 1., 1., 1., 1., 1., -1., -1., -1., -1., -1.,
-        ])?),
+        (
+            "w",
+            &Tensor::from_f32(
+                &[4, 5],
+                &[
+                    1., 2., 3., 4., 5., 5., 4., 3., 2., 1., 1., 1., 1., 1., 1., -1., -1., -1., -1.,
+                    -1.,
+                ],
+            )?,
+        ),
         ("g", &Tensor::from_f32(&[1, 5], &[2., -1., 0., 0., 0.])?),
     ])?;
     assert_eq!(outputs[0].to_vec_f32(), [55., 35., 15., -15.]);

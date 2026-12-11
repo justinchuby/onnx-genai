@@ -110,16 +110,7 @@ pub(super) fn separate_swiglu(
             true,
         )
     } else {
-        let gate = dot(
-            gate_format,
-            k,
-            gate_bytes,
-            0,
-            0,
-            &["gate"],
-            subgroup,
-            false,
-        );
+        let gate = dot(gate_format, k, gate_bytes, 0, 0, &["gate"], subgroup, false);
         let up = dot(up_format, k, up_bytes, 0, 0, &["up"], subgroup, false)
             .replace("args.weights.", "args.up_weights.");
         format!("{gate}\n{up}")
@@ -127,9 +118,16 @@ pub(super) fn separate_swiglu(
     projection_source(&projections, true, 1, n, k, route_row, subgroup)
 }
 
-pub(super) fn split_swiglu(format: Format, bytes: usize, n: usize, k: usize, groups: usize) -> String {
+pub(super) fn split_swiglu(
+    format: Format,
+    bytes: usize,
+    n: usize,
+    k: usize,
+    groups: usize,
+) -> String {
     let projections = dot(format, k, bytes, 0, 0, &["gate", "up"], true, true);
-    format!(r#"
+    format!(
+        r#"
 MAIN_FUNCTION($0) {{
   threadgroup float gates[{groups}][4];
   threadgroup float ups[{groups}][4];
@@ -170,7 +168,8 @@ MAIN_FUNCTION($0) {{
     args.output.Write(result, row, 0, slice);
   }}
 }}
-"#)
+"#
+    )
 }
 
 // Preserve a four-lane multiply-add per selection, as in the separate mixture shader.
@@ -409,7 +408,9 @@ fn dot(
         ""
     };
     let load_header = if direct_q4 {
-        format!("{direct_base}\nfloat delta = float(*reinterpret_cast<device const half*>(packed));\nfloat minimum = float(*reinterpret_cast<device const half*>(packed + 2));")
+        format!(
+            "{direct_base}\nfloat delta = float(*reinterpret_cast<device const half*>(packed));\nfloat minimum = float(*reinterpret_cast<device const half*>(packed + 2));"
+        )
     } else {
         read_header(0)
     };
@@ -421,7 +422,9 @@ fn dot(
         }
     };
     let read_codes = if direct_q4 {
-        format!("int base = block_base + bank * {bank_stride};\n              {direct_base}\n              uint codes = *reinterpret_cast<device const uint*>(packed + 16 + (sub / 2) * 32 + j);")
+        format!(
+            "int base = block_base + bank * {bank_stride};\n              {direct_base}\n              uint codes = *reinterpret_cast<device const uint*>(packed + 16 + (sub / 2) * 32 + j);"
+        )
     } else {
         let word = read_word("word");
         format!(
@@ -475,12 +478,14 @@ fn dot(
     let unpack = if direct_q4 {
         "float4 q = float4(as_type<uchar4>(codes >> shift) & uchar4(15));".to_owned()
     } else {
-        format!(r#"
+        format!(
+            r#"
               codes = codes >> shift;
               uint4 codes_by_byte = ucl::Init<uint4>(
                   codes, codes >> 8u, codes >> 16u, codes >> 24u);
               float4 q = ucl::Convert<float4>(
-                  codes_by_byte & ucl::Init<uint4>({code_mask}u));"#)
+                  codes_by_byte & ucl::Init<uint4>({code_mask}u));"#
+        )
     };
     let bank_count = results.len();
     let declarations = results

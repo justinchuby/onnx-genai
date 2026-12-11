@@ -236,18 +236,41 @@ impl IndexedMixer {
                 )?),
             };
             let [context, key, value] = self.attention.forward_fixed(
-                op, &query, &key, &value, &state.key, &state.value, positions, mask,
+                op,
+                &query,
+                &key,
+                &value,
+                &state.key,
+                &state.value,
+                positions,
+                mask,
             )?;
-            (context, IndexedState { key, value, ..state }, None)
+            (
+                context,
+                IndexedState {
+                    key,
+                    value,
+                    ..state
+                },
+                None,
+            )
         } else {
             let attention = self.attention.forward_with_context(
                 op,
                 IndexedSparseAttentionInputs {
                     indexer: PooledKeyIndexerInputs {
-                        hidden, cos: cos.clone(), sin: sin.clone(),
-                        boundary_counts: counts.clone(), tail: state.tail, pooled_keys: state.pooled_keys,
+                        hidden,
+                        cos: cos.clone(),
+                        sin: sin.clone(),
+                        boundary_counts: counts.clone(),
+                        tail: state.tail,
+                        pooled_keys: state.pooled_keys,
                     },
-                    query, key, value, past_key: state.key, past_value: state.value,
+                    query,
+                    key,
+                    value,
+                    past_key: state.key,
+                    past_value: state.value,
                 },
                 contiguous_context,
                 fixed_positions,
@@ -255,8 +278,10 @@ impl IndexedMixer {
             (
                 attention.context,
                 IndexedState {
-                    key: attention.present_key, value: attention.present_value,
-                    pooled_keys: attention.indexer_keys, tail: attention.indexer_tail,
+                    key: attention.present_key,
+                    value: attention.present_value,
+                    pooled_keys: attention.indexer_keys,
+                    tail: attention.indexer_tail,
                 },
                 Some(IndexedDiagnostics {
                     physical_indices: attention.physical_indices,
@@ -536,12 +561,7 @@ impl HybridBackbone {
                         DataType::Float32
                     };
                     tensor(&state.key, cache_dtype, 4, Some(c.head_width as i64))?;
-                    tensor(
-                        &state.value,
-                        cache_dtype,
-                        4,
-                        Some(c.head_width as i64),
-                    )?;
+                    tensor(&state.value, cache_dtype, 4, Some(c.head_width as i64))?;
                     tensor(
                         &state.pooled_keys,
                         cache_dtype,

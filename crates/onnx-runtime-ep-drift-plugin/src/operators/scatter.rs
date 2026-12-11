@@ -108,7 +108,10 @@ pub(crate) fn emit_checked(
     output: crate::drift::builder::Tensor,
     report_invalid: bool,
     narrow_updates: bool,
-) -> Result<(crate::drift::builder::Value, Option<crate::drift::builder::Value>)> {
+) -> Result<(
+    crate::drift::builder::Value,
+    Option<crate::drift::builder::Value>,
+)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let invalid = || {
@@ -120,7 +123,10 @@ pub(crate) fn emit_checked(
     let axis = elements_axis(node, shape.len()).ok_or_else(invalid)?;
     if shape.len() != index_shape.len()
         || index_shape.len() != update_shape.len()
-        || index_shape.iter().zip(update_shape).any(|(&i, &u)| i != 1 && i != u)
+        || index_shape
+            .iter()
+            .zip(update_shape)
+            .any(|(&i, &u)| i != 1 && i != u)
         || shape
             .iter()
             .zip(update_shape)
@@ -176,7 +182,9 @@ pub(crate) fn emit_checked(
     let single_vector_add =
         aligned_update && dtype == DataType::Float32 && reduction == ScatterReduction::Add;
     let update = match (dtype, reduction) {
-        (DataType::Float32 | DataType::Float16 | DataType::BFloat16, ScatterReduction::None) if vector_update => {
+        (DataType::Float32 | DataType::Float16 | DataType::BFloat16, ScatterReduction::None)
+            if vector_update =>
+        {
             "result = args.values.Read(0, 0, element / 4);".to_owned()
         }
         (DataType::Float32, ScatterReduction::None) => {
@@ -229,7 +237,10 @@ pub(crate) fn emit_checked(
         let data = graph.reshape(data, flat.shape())?;
         let indices = graph.reshape(indices, [1, 1, 1, 2])?;
         let update_width = if narrow_updates {
-            update_count.checked_mul(2).filter(|&n| n <= i32::MAX - 3).ok_or_else(invalid)?
+            update_count
+                .checked_mul(2)
+                .filter(|&n| n <= i32::MAX - 3)
+                .ok_or_else(invalid)?
         } else {
             update_count
         };
@@ -240,7 +251,8 @@ pub(crate) fn emit_checked(
             }
             crate::region::word_cast_shader::pack_f16_scatter_slice()
         } else if single_vector_add {
-            "replacement = args.data.Read(0, 0, slice) + args.values.Read(0, 0, source_slice);".to_owned()
+            "replacement = args.data.Read(0, 0, slice) + args.values.Read(0, 0, source_slice);"
+                .to_owned()
         } else {
             "replacement = args.values.Read(0, 0, source_slice);".to_owned()
         };
@@ -322,7 +334,10 @@ MAIN_FUNCTION($0) {{
     };
     let mut outputs = vec![(c"output", flat)];
     if report_invalid {
-        outputs.push((c"failed", Tensor::new([1, 1, 1, status_words], Scalar::F32)?));
+        outputs.push((
+            c"failed",
+            Tensor::new([1, 1, 1, status_words], Scalar::F32)?,
+        ));
     }
     let data = graph.reshape(data, flat.shape())?;
     let indices = graph.reshape(indices, [1, 1, 1, index_count * 2])?;
@@ -345,7 +360,10 @@ MAIN_FUNCTION($0) {{
     let mut shader = SCATTER_CHECKED
         .replace("READ_INDEX", &read_index)
         .replace("UPDATE_VALUE", &update)
-        .replace("WRITE_STATUS", if report_invalid { &write_status } else { "" })
+        .replace(
+            "WRITE_STATUS",
+            if report_invalid { &write_status } else { "" },
+        )
         .replace("RESULT_TYPE", ty)
         .replace("WORD_WIDTH", &word_width.to_string())
         .replace(

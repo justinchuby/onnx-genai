@@ -276,7 +276,11 @@ impl ResolvedDecoder {
             }
             ResolvedKind::Sequential(module) => module.build(task, limits),
             ResolvedKind::Lfm3(module) => module.build(task, limits),
-            ResolvedKind::Hybrid { facts, module, cache_dtype } => {
+            ResolvedKind::Hybrid {
+                facts,
+                module,
+                cache_dtype,
+            } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
@@ -365,7 +369,9 @@ fn resolve_header_topology(
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
         if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
-            return Err(MobiusError::InvalidArgument("hybrid text task requires F32 or fixed-capacity F16 K/V storage".into()));
+            return Err(MobiusError::InvalidArgument(
+                "hybrid text task requires F32 or fixed-capacity F16 K/V storage".into(),
+            ));
         }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
             index,

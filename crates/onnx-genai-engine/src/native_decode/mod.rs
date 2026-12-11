@@ -32,10 +32,10 @@ pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
+mod shared_state_pool;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
-mod shared_state_pool;
 use hidden::NativeConditioningOutputs;
 mod kv_commit;
 mod load;
@@ -151,7 +151,8 @@ pub struct NativeDecodeSession {
     physical_output_origin: Arc<()>,
     cpu_owner_isolation: bool,
     semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
-    shared_state_allocator: Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    shared_state_allocator:
+        Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
     session: InferenceSession,
     pub(crate) state_identity: Option<[u8; 32]>,

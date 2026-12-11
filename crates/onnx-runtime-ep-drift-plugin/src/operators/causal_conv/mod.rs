@@ -230,7 +230,11 @@ impl Spec {
 
     /// Append convolution and its raw-sample state update to an enclosing graph.
     pub(crate) fn supports_single_token_prefix(&self, taps: usize) -> bool {
-        !self.present || self.dilation.history_usize(taps).is_ok_and(|history| history > 1)
+        !self.present
+            || self
+                .dilation
+                .history_usize(taps)
+                .is_ok_and(|history| history > 1)
     }
 
     pub(crate) fn emit_graph(
@@ -263,17 +267,29 @@ impl Spec {
             ));
         }
         if let Some(parts) = parts
-            && (batch != 1 || length != 1 || parts.iter().map(|[columns, width]| columns * width).sum::<i32>() != channels
-                || parts.iter().any(|&[columns, width]| columns <= 0 || width <= 0 || width % 4 != 0))
+            && (batch != 1
+                || length != 1
+                || parts
+                    .iter()
+                    .map(|[columns, width]| columns * width)
+                    .sum::<i32>()
+                    != channels
+                || parts
+                    .iter()
+                    .any(|&[columns, width]| columns <= 0 || width <= 0 || width % 4 != 0))
         {
-            return Err(error("convolution output parts must cover one aligned channel row"));
+            return Err(error(
+                "convolution output parts must cover one aligned channel row",
+            ));
         }
         if part_norms.is_some()
             && !parts.is_some_and(|[[_, q], [_, k], _]| {
                 q == NORMALIZATION_HEAD_WIDTH && k == NORMALIZATION_HEAD_WIDTH
             })
         {
-            return Err(error("convolution L2 normalization requires one SIMD group per head"));
+            return Err(error(
+                "convolution L2 normalization requires one SIMD group per head",
+            ));
         }
         let flat = |count| [1, 1, 1, count];
         let count = batch * channels * length;
@@ -362,7 +378,9 @@ impl Spec {
             vec![builder.reshape(&output.next().expect("convolution result"), dims(length))?]
         };
         if fused_history {
-            results.push(builder.reshape(&output.next().expect("convolution history"), dims(history))?);
+            results.push(
+                builder.reshape(&output.next().expect("convolution history"), dims(history))?,
+            );
         } else if self.present {
             let tail = |builder: &mut crate::drift::builder::Builder, value, total, keep| {
                 let rows = builder.reshape(value, dims(total))?;

@@ -2,8 +2,8 @@
 //! Value-oriented modeling, with task-only named ports and source parameters.
 use crate::{MobiusError, Result, component::TensorBinding};
 use onnx_runtime_ir::{
-    AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints, TensorData, ValueId,
-    WeightRef,
+    AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
+    TensorData, ValueId, WeightRef,
 };
 use onnx_runtime_shape_inference::{
     DimExpr, InferenceRegistry, MergePolicy, NodeIo, ShapeData, SymbolInterner, TypeInfo,
@@ -674,11 +674,7 @@ impl OpBuilder<'_> {
         inputs: &[Input<'_>],
         attributes: &[(&str, Attribute)],
     ) -> Result<Value> {
-        self.op(
-            Operator::onnx(name),
-            inputs,
-            attributes,
-        )
+        self.op(Operator::onnx(name), inputs, attributes)
     }
     pub fn onnx_multi(
         &mut self,
@@ -699,46 +695,22 @@ impl OpBuilder<'_> {
         )
     }
     pub fn unary(&mut self, name: &str, x: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx(name),
-            &[x.into()],
-            &[],
-        )
+        self.op(Operator::onnx(name), &[x.into()], &[])
     }
     pub fn add(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Add"),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Add"), &[x.into(), y.into()], &[])
     }
     pub fn sub(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Sub"),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Sub"), &[x.into(), y.into()], &[])
     }
     pub fn mul(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Mul"),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Mul"), &[x.into(), y.into()], &[])
     }
     pub fn div(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Div"),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Div"), &[x.into(), y.into()], &[])
     }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("MatMul"),
-            &[x.into(), y.into()],
-            &[],
-        )
+        self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
     }
     /// Project through a matrix stored as [output, input].
     pub fn matmul_transposed_rhs(&mut self, x: &Value, weight: &Value) -> Result<Value> {
@@ -757,11 +729,7 @@ impl OpBuilder<'_> {
         )
     }
     pub fn reshape(&mut self, x: &Value, shape: &Value) -> Result<Value> {
-        self.op(
-            Operator::onnx("Reshape"),
-            &[x.into(), shape.into()],
-            &[],
-        )
+        self.op(Operator::onnx("Reshape"), &[x.into(), shape.into()], &[])
     }
     pub fn reshape_to(&mut self, x: &Value, shape: &[i64]) -> Result<Value> {
         self.op(
@@ -1047,7 +1015,10 @@ mod tests {
         let graph = builder.finish()?;
         assert_eq!(graph.opset_imports.len(), 1);
         assert_eq!(graph.opset_imports.get(""), Some(&ONNX_OPSET));
-        assert_eq!(graph.nodes.values().next().unwrap().version, Some(ONNX_OPSET as i64));
+        assert_eq!(
+            graph.nodes.values().next().unwrap().version,
+            Some(ONNX_OPSET as i64)
+        );
         Ok(())
     }
 

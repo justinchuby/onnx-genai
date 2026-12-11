@@ -579,7 +579,10 @@ impl<'a> HostKernelContext<'a> {
             }
         };
         let inputs = inputs.iter().map(caller).collect::<Result<Vec<_>>>()?;
-        let outputs = outputs.iter_mut().map(borrowed_output).collect::<Result<Vec<_>>>()?;
+        let outputs = outputs
+            .iter_mut()
+            .map(borrowed_output)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             input_views,
             inputs,
@@ -3886,7 +3889,10 @@ mod tests {
                 let fixed = fixed.expect("original external initializer is a fixed compute input");
                 let view = fixed.view();
                 assert_eq!(view.data.0 as usize, pointer);
-                assert_eq!(view.backing, crate::TensorBacking::ExternalMmap(fixed.region));
+                assert_eq!(
+                    view.backing,
+                    crate::TensorBacking::ExternalMmap(fixed.region)
+                );
                 assert_eq!(fixed.region.offset, 2);
                 assert_eq!(fixed.region.len, 4);
                 let resources = crate::resources::ExecutionResources::new(domain, vec![])
@@ -4578,18 +4584,19 @@ mod tests {
     fn dynamic_plugin_outputs_honor_bound_storage_and_validate_both_kinds() {
         let mut buffer = [0.0_f32; 2];
         let address = buffer.as_mut_ptr().cast();
-        let mut bound = [Some(TensorMut::new(
-            crate::DevicePtrMut(address),
-            DataType::Float32,
-            &[2],
-            &[1],
-            onnx_runtime_ir::DeviceId::cpu(),
-        )), None];
-        let mut context = HostKernelContext::dynamic(
-            &[],
-            &[DataType::Float32, DataType::Float32],
-            &[true, true],
-        ).unwrap();
+        let mut bound = [
+            Some(TensorMut::new(
+                crate::DevicePtrMut(address),
+                DataType::Float32,
+                &[2],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            )),
+            None,
+        ];
+        let mut context =
+            HostKernelContext::dynamic(&[], &[DataType::Float32, DataType::Float32], &[true, true])
+                .unwrap();
         context.bind_dynamic_outputs(&mut bound).unwrap();
         let context_ptr = (&raw mut context).cast::<ort::OrtKernelContext>();
         let mut value = ptr::null_mut();
@@ -4599,27 +4606,37 @@ mod tests {
         };
         assert!(!wrong.is_null());
         release_status(wrong);
-        assert!(unsafe {
-            host_kernel_context_get_output(context_ptr, 0, [2_i64].as_ptr(), 1, &mut value)
-        }.is_null());
+        assert!(
+            unsafe {
+                host_kernel_context_get_output(context_ptr, 0, [2_i64].as_ptr(), 1, &mut value)
+            }
+            .is_null()
+        );
         assert!(matches!(
             context.outputs[0].storage,
             HostOrtValueStorage::Borrowed { ptr, len: 8 } if ptr == address
         ));
-        assert!(unsafe {
-            host_kernel_context_get_output(context_ptr, 1, [1_i64].as_ptr(), 1, &mut value)
-        }.is_null());
+        assert!(
+            unsafe {
+                host_kernel_context_get_output(context_ptr, 1, [1_i64].as_ptr(), 1, &mut value)
+            }
+            .is_null()
+        );
         let outputs = context.into_dynamic_outputs().unwrap();
         assert!(outputs[0].is_none());
         assert_eq!(outputs[1].as_ref().unwrap().bytes.len(), 4);
 
-        let mut missing = HostKernelContext::dynamic(
-            &[],
-            &[DataType::Float32, DataType::Float32],
-            &[true, true],
-        ).unwrap();
+        let mut missing =
+            HostKernelContext::dynamic(&[], &[DataType::Float32, DataType::Float32], &[true, true])
+                .unwrap();
         missing.bind_dynamic_outputs(&mut bound).unwrap();
-        assert!(missing.into_dynamic_outputs().unwrap_err().to_string().contains("did not acquire"));
+        assert!(
+            missing
+                .into_dynamic_outputs()
+                .unwrap_err()
+                .to_string()
+                .contains("did not acquire")
+        );
     }
 
     #[test]

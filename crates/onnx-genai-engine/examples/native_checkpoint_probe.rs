@@ -91,7 +91,10 @@ fn main() -> anyhow::Result<()> {
                 args.drain(..3);
             }
             Some("--kv-storage") => {
-                ensure!(args.len() >= 2 && kv_storage.is_none(), "--kv-storage requires one storage type");
+                ensure!(
+                    args.len() >= 2 && kv_storage.is_none(),
+                    "--kv-storage requires one storage type"
+                );
                 kv_storage = Some(parse_kv_storage(&args[1])?);
                 args.drain(..2);
             }
@@ -104,7 +107,10 @@ fn main() -> anyhow::Result<()> {
                 args.remove(0);
             }
             Some("--prompt-text") => {
-                ensure!(args.len() >= 2 && prompt_text.is_none(), "--prompt-text requires one prompt");
+                ensure!(
+                    args.len() >= 2 && prompt_text.is_none(),
+                    "--prompt-text requires one prompt"
+                );
                 prompt_text = Some(args.remove(1));
                 args.remove(0);
             }
@@ -286,7 +292,10 @@ fn main() -> anyhow::Result<()> {
         );
         if let Some((_, _, steps)) = benchmark {
             ensure!(
-                prompt.len().checked_add(steps).is_some_and(|v| v <= context.get()),
+                prompt
+                    .len()
+                    .checked_add(steps)
+                    .is_some_and(|v| v <= context.get()),
                 "benchmark prompt and decode steps exceed context ceiling {context}"
             );
         }
@@ -316,13 +325,17 @@ fn main() -> anyhow::Result<()> {
     )?;
     let load_wall_s = load_begin.elapsed().as_secs_f64();
     let prompt = if let Some(text) = prompt_text {
-        let ids = engine.tokenize(&text).context("tokenize benchmark prompt")?;
+        let ids = engine
+            .tokenize(&text)
+            .context("tokenize benchmark prompt")?;
         validate_prompt(&ids)?;
         ids
     } else {
         prompt
     };
-    let teacher = *prompt.last().context("prompt must contain at least one token")?;
+    let teacher = *prompt
+        .last()
+        .context("prompt must contain at least one token")?;
     let provider = engine.execution_provider_status();
     let native = engine
         .native_decode_session_mut()
@@ -389,13 +402,17 @@ fn main() -> anyhow::Result<()> {
             "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
     }).collect();
     let state_ports = |ports: &[onnx_runtime_ir::ValueId], prefixes: &[&str]| {
-        ports.iter().filter_map(|&port| {
-            let value = graph.value(port);
-            let name = value.name.as_deref()?;
-            prefixes.iter().any(|prefix| name.starts_with(prefix)).then(|| {
-                serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype)})
+        ports
+            .iter()
+            .filter_map(|&port| {
+                let value = graph.value(port);
+                let name = value.name.as_deref()?;
+                prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    .then(|| serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype)}))
             })
-        }).collect::<Vec<_>>()
+            .collect::<Vec<_>>()
     };
     let state_inputs = state_ports(&graph.inputs, &["past_state.", "past_key_values."]);
     let state_outputs = state_ports(&graph.outputs, &["present_state.", "present."]);
@@ -425,7 +442,14 @@ fn main() -> anyhow::Result<()> {
             serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":prompt})
         );
         return benchmark_forward(
-            native, &prefix, &prompt, warmups, runs, steps, last_logits, greedy_feedback,
+            native,
+            &prefix,
+            &prompt,
+            warmups,
+            runs,
+            steps,
+            last_logits,
+            greedy_feedback,
         );
     }
     let mut next = prompt.clone();

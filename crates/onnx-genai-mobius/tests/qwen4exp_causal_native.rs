@@ -64,7 +64,9 @@ fn tensor_json(t: &Tensor) -> serde_json::Value {
     if t.dtype == DataType::Int64 {
         serde_json::json!({"dtype":"I64","shape":t.shape,"values":t.to_vec_i64()})
     } else if t.dtype == DataType::Float16 {
-        let bits = t.as_bytes().chunks_exact(2)
+        let bits = t
+            .as_bytes()
+            .chunks_exact(2)
             .map(|word| u16::from_le_bytes([word[0], word[1]]))
             .collect::<Vec<_>>();
         serde_json::json!({"dtype":"F16","shape":t.shape,"values":bits})
@@ -381,9 +383,11 @@ fn run_with_qsa_profiles(
                 } else if port.contract.dtype == "float16" {
                     assert_eq!(value.dtype, DataType::Float16);
                     assert_eq!(value.as_bytes().len(), numel * 2);
-                    assert!(value.as_bytes().chunks_exact(2).all(|pair| {
-                        u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00
-                    }));
+                    assert!(
+                        value.as_bytes().chunks_exact(2).all(|pair| {
+                            u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00
+                        })
+                    );
                 } else {
                     assert_eq!(port.contract.dtype, "float32");
                     assert_eq!(value.dtype, DataType::Float32);
@@ -484,8 +488,7 @@ fn qwen4exp_causal_attention_switches_at_the_first_over_budget_group() {
     let (_, selected_logits, _) = run_with_context(&path, &[4, 1, 1], Some(6));
     let (_, reference_logits, _) = run_with_context(&path, &[4, 1, 1], None);
     assert_eq!(selected_logits, reference_logits);
-    let (_, preferred_logits, _) =
-        run_with_cache_profile(&path, &[4, 1, 1], Some(6), None, true);
+    let (_, preferred_logits, _) = run_with_cache_profile(&path, &[4, 1, 1], Some(6), None, true);
     assert_eq!(preferred_logits, selected_logits);
 }
 
@@ -519,7 +522,15 @@ fn qwen4exp_fixed_sparse_qsa_matches_growing_cache_past_budget() {
     std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
     let (reference_hidden, reference_logits, _) = run_with_context(&path, &[4, 1, 1, 1], Some(7));
     for schedule in [&[7][..], &[4, 1, 1, 1][..]] {
-        let (hidden, logits, _) = run_with_qsa_profiles(&path, schedule, Some(7), None, true, true, DataType::Float32);
+        let (hidden, logits, _) = run_with_qsa_profiles(
+            &path,
+            schedule,
+            Some(7),
+            None,
+            true,
+            true,
+            DataType::Float32,
+        );
         assert_eq!(hidden.len(), reference_hidden.len());
         assert_eq!(logits.len(), reference_logits.len());
         for (actual, reference) in hidden
@@ -539,25 +550,49 @@ fn qwen4exp_fixed_f16_kv_keeps_prefill_and_decode_consistent() {
     std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
     for (limit, chunks, sparse) in [(5, &[3, 1, 1][..], false), (7, &[4, 1, 1, 1][..], true)] {
         let (_, whole, whole_steps) = run_with_qsa_profiles(
-            &path, &[limit], Some(limit), None, true, sparse, DataType::Float16,
+            &path,
+            &[limit],
+            Some(limit),
+            None,
+            true,
+            sparse,
+            DataType::Float16,
         );
         let (_, chunked, steps) = run_with_qsa_profiles(
-            &path, chunks, Some(limit), None, true, sparse, DataType::Float16,
+            &path,
+            chunks,
+            Some(limit),
+            None,
+            true,
+            sparse,
+            DataType::Float16,
         );
         assert_eq!(whole.len(), chunked.len());
         for (a, b) in whole.iter().zip(chunked) {
             assert!((a - b).abs() <= 2e-4 * (1. + a.abs()));
         }
-        let caches = if sparse { &["key", "value", "pooled"][..] } else { &["key", "value"][..] };
+        let caches = if sparse {
+            &["key", "value", "pooled"][..]
+        } else {
+            &["key", "value"][..]
+        };
         for &name in caches {
             let whole = &whole_steps[0]["outputs"][name];
             assert_eq!(whole["dtype"], "F16");
-            assert_eq!(whole["shape"], steps.last().unwrap()["outputs"][name]["shape"]);
+            assert_eq!(
+                whole["shape"],
+                steps.last().unwrap()["outputs"][name]["shape"]
+            );
         }
         if sparse {
             assert_eq!(whole_steps[0]["outputs"]["tail"]["dtype"], "F32");
             let pool = &steps.last().unwrap()["outputs"]["pooled"]["values"];
-            assert!(pool.as_array().unwrap().iter().any(|v| v.as_u64().unwrap() & 0x7fff != 0));
+            assert!(
+                pool.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.as_u64().unwrap() & 0x7fff != 0)
+            );
         }
     }
 }

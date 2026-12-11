@@ -1033,7 +1033,10 @@ mod tests {
                 assert_eq!(info.identity, id as u64);
                 assert_eq!(info.base, base.cast());
                 assert_eq!(info.backing_bytes, 8);
-                assert_eq!(info.import_backing_bytes, retained_rust.import_backing_len() as u64);
+                assert_eq!(
+                    info.import_backing_bytes,
+                    retained_rust.import_backing_len() as u64
+                );
                 if cfg!(target_os = "macos") {
                     assert!(info.import_backing_bytes > info.backing_bytes);
                 } else {

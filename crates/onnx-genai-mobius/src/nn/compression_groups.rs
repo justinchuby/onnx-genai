@@ -299,7 +299,11 @@ impl CompressionGroups {
         )?;
         let tail = if states.shape[0].as_const() == Some(1) && self.dtype == DataType::Float32 {
             // A single batch has one group index for the entire raw tail.
-            let index = op.onnx("Squeeze", &[(&completed_groups).into(), Input::Ints(&[0])], &[])?;
+            let index = op.onnx(
+                "Squeeze",
+                &[(&completed_groups).into(), Input::Ints(&[0])],
+                &[],
+            )?;
             op.onnx(
                 "Gather",
                 &[(&groups).into(), (&index).into()],

@@ -420,7 +420,9 @@ pub fn is_transposed_gemm(graph: &Graph, node: &Node) -> bool {
         && matches!(node.outputs.as_slice(), [Some(_)])
         && node.attributes.len() == 1
         && node.attr("transB").and_then(Attribute::as_int) == Some(1)
-        && graph.effective_opset(node).is_some_and(|v| v >= crate::gemm::ND_GEMM_OPSET)
+        && graph
+            .effective_opset(node)
+            .is_some_and(|v| v >= crate::gemm::ND_GEMM_OPSET)
 }
 
 fn projection_rhs(
@@ -446,9 +448,10 @@ fn projection_rhs(
         removed,
     )?);
     if transpose.op_type != "Transpose"
-        || !transpose.attributes.iter().all(|(key, attr)| {
-            key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0])
-        })
+        || !transpose
+            .attributes
+            .iter()
+            .all(|(key, attr)| key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0]))
     {
         return Err("expected a matrix transpose");
     }
@@ -473,7 +476,9 @@ pub fn recognize_half(
     };
     let mut removed = Vec::new();
     let (cast_output, consumer, slot) =
-        projection_rhs(graph, matmul, *rhs, captured, &mut removed, |node, _| Ok(node.id))?;
+        projection_rhs(graph, matmul, *rhs, captured, &mut removed, |node, _| {
+            Ok(node.id)
+        })?;
     let cast = private_fp32_producer(graph, cast_output, consumer, slot, captured)?;
     if cast.op_type != "Cast"
         || cast.attributes.len() != 1

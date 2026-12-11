@@ -205,12 +205,22 @@ pub(crate) fn emit_graph(
         let heads = groups
             .checked_mul(channels)
             .filter(|&heads| {
-                groups > 1 && channels > 1 && width > 0 && width % 4 == 0
-                    && heads.checked_mul(width).is_some_and(|count| count as usize == depth)
+                groups > 1
+                    && channels > 1
+                    && width > 0
+                    && width % 4 == 0
+                    && heads
+                        .checked_mul(width)
+                        .is_some_and(|count| count as usize == depth)
             })
             .ok_or_else(|| invalid("head view geometry does not match the projection width"))?;
-        if rows != 1 || matrix.weights != DataType::Uint8 || activation.shape() != [1, 1, heads, width] {
-            return Err(invalid("head view requires a single Q8_0 activation row in dense head storage"));
+        if rows != 1
+            || matrix.weights != DataType::Uint8
+            || activation.shape() != [1, 1, heads, width]
+        {
+            return Err(invalid(
+                "head view requires a single Q8_0 activation row in dense head storage",
+            ));
         }
         activation.clone()
     } else {
@@ -221,9 +231,16 @@ pub(crate) fn emit_graph(
             let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
             // The native sum combines sixteen partials in increasing order.
             // Keep those partials local for narrow, otherwise dispatch-bound projections.
-            let fused = partials == 16 && columns.div_ceil(4) <= 32
-                && subgroup && builder.supports_x_workgroup(16)?;
-            let partial_shape = [1, if fused { 1 } else { partials as i32 }, 1, columns as i32];
+            let fused = partials == 16
+                && columns.div_ceil(4) <= 32
+                && subgroup
+                && builder.supports_x_workgroup(16)?;
+            let partial_shape = [
+                1,
+                if fused { 1 } else { partials as i32 },
+                1,
+                columns as i32,
+            ];
             let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
             let group = fused.then_some([16, 1, 1]);
             // SAFETY: half_dot reads one row and indexes only validated packed words.
@@ -258,7 +275,8 @@ pub(crate) fn emit_graph(
                     Some([32, 1, columns.div_ceil(32) as u32]),
                     Some([32, 1, 1]),
                 )
-            }?[0].clone()
+            }?[0]
+                .clone()
         } else {
             // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
             let rhs = unsafe {
@@ -546,14 +564,7 @@ impl Kernel for PackedMatMul {
                             words,
                             output,
                             half_partials as i32,
-                            &half_dot(
-                                self.matrix.weights,
-                                columns,
-                                k,
-                                half_partials,
-                                false,
-                                false,
-                            ),
+                            &half_dot(self.matrix.weights, columns, k, half_partials, false, false),
                         )?
                     } else {
                         builder::transposed_half_matrix(
@@ -1011,7 +1022,8 @@ pub(super) fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str
 fn half_short_prefill(dtype: DataType, columns: usize, depth: usize, rows: usize) -> String {
     let vectors = depth / 4;
     let read_weight = read_half_weight_vector(dtype, &format!("column * {vectors} + k"), true);
-    format!(r#"
+    format!(
+        r#"
 MAIN_FUNCTION($0) {{
   int lane = ucl::GetLocalId<0>();
   int slice = ucl::GetGlobalId<2>() * 8 + lane / 4;
@@ -1033,7 +1045,8 @@ MAIN_FUNCTION($0) {{
     if (lane % 4 == 0 && slice < args.output.Slices()) args.output.Write(result, row, 0, slice);
   }}
 }}
-"#)
+"#
+    )
 }
 
 fn half_transpose(dtype: DataType, k: usize) -> String {
@@ -1090,14 +1103,16 @@ pub(crate) fn read_half_weight_vector(dtype: DataType, vector: &str, direct: boo
     ]
     .map(|(name, bits)| widen_weight(dtype, name, bits))
     .join("\n");
-    format!(r#"
+    format!(
+        r#"
       int word = 2 * ({vector});
       int4 packed = args.weights.Read(0, 0, word / 4);
       uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
       uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
       {decode}
       float4 weight = ucl::Init<float4>(w0, w1, w2, w3);
-"#)
+"#
+    )
 }
 
 // Decode reuses each packed weight once. Read four consecutive FP16/BF16
@@ -1112,7 +1127,8 @@ fn half_dot(
 ) -> String {
     let vectors = k / 4;
     let vectors_per_partial = vectors.div_ceil(partials);
-    let read_weight = read_half_weight_vector(dtype, &format!("column * {vectors} + index"), direct);
+    let read_weight =
+        read_half_weight_vector(dtype, &format!("column * {vectors} + index"), direct);
     let (geometry, write) = if fused {
         (
             "__local float4 sums[16]; int part = ucl::GetLocalId<0>(); int slice = ucl::GetGroupId<2>();",

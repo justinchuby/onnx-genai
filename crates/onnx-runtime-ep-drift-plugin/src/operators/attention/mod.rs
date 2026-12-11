@@ -220,7 +220,9 @@ impl AttentionSpec {
             .transpose()?;
         let bound = bool_mask && queries == 1 && (128..=65536).contains(&keys);
         let mask_limit = mask_limit.filter(|_| {
-            bound && past == 0 && batch == 1
+            bound
+                && past == 0
+                && batch == 1
                 && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
         });
         let value_layout = flat_value.map(|storage| ([1, batch * kh, keys, vd], storage));
@@ -228,7 +230,11 @@ impl AttentionSpec {
         let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
         // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
         // scratch row without scanning its invisible tail.
-        let max_keys = if mask_limit.is_some() { bounded_decode_keys } else { 256 };
+        let max_keys = if mask_limit.is_some() {
+            bounded_decode_keys
+        } else {
+            256
+        };
         let fuse_scores = metal_subgroup
             && batch == 1
             && queries == 1
@@ -281,8 +287,17 @@ impl AttentionSpec {
                 key_layout,
                 mask_limit.clone(),
             )?;
-            let probability = lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
-            lowering::values_with_bound(builder, probability, value.clone(), false, None, bound, value_layout)?
+            let probability =
+                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            lowering::values_with_bound(
+                builder,
+                probability,
+                value.clone(),
+                false,
+                None,
+                bound,
+                value_layout,
+            )?
         };
         if flags & 4 != 0 && queries > 1 && qh > 1 {
             output = builder.reshape(&output, [batch, qh, queries, vd])?;
@@ -603,7 +618,6 @@ impl Kernel for AttentionKernel {
         Ok(())
     }
 }
-
 
 /// One F32 score per key plus a shared i32 for the final value pass.
 /// Older backends did not report the limit and keep the existing bound.

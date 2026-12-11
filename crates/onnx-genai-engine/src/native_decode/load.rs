@@ -370,7 +370,9 @@ impl NativeDecodeSession {
             }
             // The Metal allocator exposes MTLStorageModeShared addresses.
             let host_shared_state = provider_name == "metal"
-                && registration_name.as_deref().is_none_or(|name| name == "ml_drift:metal");
+                && registration_name
+                    .as_deref()
+                    .is_none_or(|name| name == "ml_drift:metal");
             let ep = crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,

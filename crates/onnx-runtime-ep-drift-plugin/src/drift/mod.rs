@@ -14,15 +14,15 @@ use onnx_runtime_ep_api::{EpError, Result};
 
 pub(crate) mod builder;
 pub(crate) mod graph;
-mod rank_lookup;
 mod packed_rhs_matmul;
-mod visibility;
+mod rank_lookup;
+mod rotary_layout;
+mod row_binding;
+pub(crate) mod session_graph;
 mod share_indices;
 mod stream_writeback;
 mod tail_state;
-mod row_binding;
-mod rotary_layout;
-pub(crate) mod session_graph;
+mod visibility;
 use builder::{Executable, Tensor};
 
 fn invalid(message: impl std::fmt::Display) -> EpError {

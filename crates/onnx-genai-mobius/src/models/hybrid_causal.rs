@@ -47,7 +47,9 @@ impl HybridCausalLMTask {
             && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
         let fixed_kv = fixed_qsa || fixed_sparse_qsa;
         if cache_dtype == DataType::Float16 && !fixed_kv {
-            return Err(invalid("F16 QSA K/V requires a fixed-capacity cache profile"));
+            return Err(invalid(
+                "F16 QSA K/V requires a fixed-capacity cache profile",
+            ));
         }
         if g.context == 0 || i64::try_from(g.context).is_err() {
             return Err(invalid(
@@ -112,14 +114,20 @@ impl HybridCausalLMTask {
                     let capacity = i64::try_from(context)
                         .map_err(|_| invalid("fixed KV capacity exceeds INT64"))?;
                     let (key, mut k) = port(
-                        &mut graph, i, "fixed_key",
+                        &mut graph,
+                        i,
+                        "fixed_key",
                         &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                        cache_dtype, PortMode::Fixed(0),
+                        cache_dtype,
+                        PortMode::Fixed(0),
                     )?;
                     let (value, mut v) = port(
-                        &mut graph, i, "fixed_value",
+                        &mut graph,
+                        i,
+                        "fixed_value",
                         &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                        cache_dtype, PortMode::Fixed(0),
+                        cache_dtype,
+                        PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
                     v.role = Some(StatePortRole::Value);
@@ -447,7 +455,8 @@ impl HybridCausalLMTask {
             logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
-            kv_layout: (!kv_inputs.is_empty()).then_some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
+            kv_layout: (!kv_inputs.is_empty())
+                .then_some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
             kv_inputs: (!kv_inputs.is_empty()).then_some(kv_inputs),
             kv_outputs: (!kv_outputs.is_empty()).then_some(kv_outputs),
             state_pairs: Some(state_pairs),

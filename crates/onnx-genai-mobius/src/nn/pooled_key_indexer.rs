@@ -227,9 +227,13 @@ impl PooledKeyIndexer {
     ) -> Result<PooledKeyIndexerOutputs> {
         let query_window = logical_length.is_some();
         if let Some(length) = logical_length
-            && !op.type_info(length)?.is_some_and(|ty| ty.dtype == DataType::Int64 && ty.rank() == 0)
+            && !op
+                .type_info(length)?
+                .is_some_and(|ty| ty.dtype == DataType::Int64 && ty.rank() == 0)
         {
-            return Err(invalid("query-window boundaries require a scalar INT64 logical length"));
+            return Err(invalid(
+                "query-window boundaries require a scalar INT64 logical length",
+            ));
         }
         // Check all six origins before any graph mutation, including last old-state.
         let hidden = op.type_info(&input.hidden)?.cloned();
@@ -245,9 +249,8 @@ impl PooledKeyIndexer {
                 "pooled indexer requires actual rank/type contracts for hidden, position cos/sin, full counts and both histories",
             ));
         };
-        let half_pool = fixed_pool
-            && self.config.dtype == DataType::Float32
-            && old.dtype == DataType::Float16;
+        let half_pool =
+            fixed_pool && self.config.dtype == DataType::Float32 && old.dtype == DataType::Float16;
         if hidden.dtype != self.config.dtype
             || hidden.rank() != 3
             || hidden.shape[2].as_const() != Some(self.config.hidden as i64)
@@ -390,7 +393,9 @@ impl PooledKeyIndexer {
             && (self.config.count_layout != CompressionCountLayout::Batched
                 || hidden.shape[0].as_const() != Some(1))
         {
-            return Err(invalid("query-window boundaries require a single batched sequence"));
+            return Err(invalid(
+                "query-window boundaries require a single batched sequence",
+            ));
         }
         let grouped = self.grouping.forward_with_count_window(
             op,
@@ -478,7 +483,11 @@ impl PooledKeyIndexer {
             // For contiguous queries, floor(start / G) + ceil(query / G)
             // is at most ceil(end / G), so every candidate row fits the pool.
             let count = op.onnx("Squeeze", &[(&n).into(), Input::Ints(&[0])], &[])?;
-            let rows = op.onnx("Range", &[Input::I64(0), (&count).into(), Input::I64(1)], &[])?;
+            let rows = op.onnx(
+                "Range",
+                &[Input::I64(0), (&count).into(), Input::I64(1)],
+                &[],
+            )?;
             let rows = op.add(&rows, &grouped.past_groups)?;
             let rows = unsqueeze(op, &rows, 2)?;
             let indices = op.onnx("Expand", &[(&rows).into(), (&key_shape).into()], &[])?;
@@ -493,7 +502,8 @@ impl PooledKeyIndexer {
                 &[("axis", Attribute::Int(1))],
             )?
         } else {
-            let capacity_scalar = op.onnx("Squeeze", &[(&capacity).into(), Input::Ints(&[0])], &[])?;
+            let capacity_scalar =
+                op.onnx("Squeeze", &[(&capacity).into(), Input::Ints(&[0])], &[])?;
             let rows = op.onnx(
                 "Range",
                 &[Input::I64(0), (&capacity_scalar).into(), Input::I64(1)],

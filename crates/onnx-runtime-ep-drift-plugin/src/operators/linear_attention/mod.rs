@@ -1011,7 +1011,9 @@ impl Spec {
 
     pub(crate) fn admits_value_head_view(&self, groups: i32, channels: i32) -> bool {
         self.gates.groups[0] == 1
-            && groups.checked_mul(channels).and_then(|heads| usize::try_from(heads).ok())
+            && groups
+                .checked_mul(channels)
+                .and_then(|heads| usize::try_from(heads).ok())
                 == Some(self.heads.state)
     }
 
@@ -1131,10 +1133,15 @@ impl Spec {
         let mut gates = self.gates;
         let mut flat_value = false;
         if let Some(([groups, channels, width], flat)) = value_view {
-            if batch != 1 || sequence != 1 || geom.descriptor[6] != width
-                || groups.checked_mul(channels) != Some(heads) || gates.groups[0] != 1
+            if batch != 1
+                || sequence != 1
+                || geom.descriptor[6] != width
+                || groups.checked_mul(channels) != Some(heads)
+                || gates.groups[0] != 1
             {
-                return Err(error("recurrent value head view disagrees with attention geometry"));
+                return Err(error(
+                    "recurrent value head view disagrees with attention geometry",
+                ));
             }
             gates.groups[0] = groups;
             flat_value = flat;

@@ -486,7 +486,8 @@ MAIN_FUNCTION($0) {{
             };
             let retrieved_reduce = reduce("retrieved");
             let readout_reduce = reduce("readout");
-            let source = format!(r#"
+            let source = format!(
+                r#"
 MAIN_FUNCTION($0) {{
   int lane = ucl::GetLocalId<0>() % 32;
   int part = lane / {value_slices};
@@ -534,7 +535,8 @@ MAIN_FUNCTION($0) {{
     args.dst.Write(result, head, token_row, slice);
   }}
 }}
-"#);
+"#
+            );
             return Ok(RecurrentProgram {
                 inputs,
                 outputs,
@@ -663,14 +665,18 @@ MAIN_FUNCTION($0) {{
     if beta == 0 {
         source.push_str(&decay_state);
     }
-    source.push_str(&format!("      state[key_dim] += delta * {key_component};\n"));
+    source.push_str(&format!(
+        "      state[key_dim] += delta * {key_component};\n"
+    ));
     if query_group == 1 {
         let query_component = if reuse_qk {
             "q4[lane]"
         } else {
             "args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4]"
         };
-        source.push_str(&format!("      readout += state[key_dim] * {query_component};\n"));
+        source.push_str(&format!(
+            "      readout += state[key_dim] * {query_component};\n"
+        ));
     }
     if write_each_step {
         source.push_str(if flat_state {

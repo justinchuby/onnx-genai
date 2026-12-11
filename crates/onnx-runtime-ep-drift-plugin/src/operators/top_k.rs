@@ -1029,10 +1029,17 @@ MAIN_FUNCTION($0) {{
             &code,
             &[(c"src", scores)],
             &[
-                (c"weights", Tensor::new([1, 1, rows, k as i32], Scalar::F32)?),
-                (c"indices", Tensor::new([1, 1, rows, k as i32 * 2], Scalar::I32)?),
+                (
+                    c"weights",
+                    Tensor::new([1, 1, rows, k as i32], Scalar::F32)?,
+                ),
+                (
+                    c"indices",
+                    Tensor::new([1, 1, rows, k as i32 * 2], Scalar::I32)?,
+                ),
             ],
-            Some([32, rows as u32, 1]), Some([32, 1, 1]),
+            Some([32, rows as u32, 1]),
+            Some([32, 1, 1]),
         )
     }
 }

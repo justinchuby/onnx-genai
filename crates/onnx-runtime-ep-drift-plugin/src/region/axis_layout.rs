@@ -108,7 +108,7 @@ pub(crate) fn emit(
                 norm = builder.unary(norm, Unary::Sqrt)?;
             }
             let norm = builder.tile(norm, shape)?;
-            builder.named_shader([(c"input", input), (c"norm", norm)], shape, NORMALIZE)
+            builder.named_shader([(c"source", input), (c"norm", norm)], shape, NORMALIZE)
         }
         LayoutOp::MeanVarianceNormalization => {
             let mean = builder.reduce(input, Reduce::Mean, a as u32)?;
@@ -161,14 +161,14 @@ MAIN_FUNCTION($0) {
   int y = ucl::GetGlobalId<1>();
   int s = ucl::GetGlobalId<2>();
   if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
-  float4 input = args.input.Read(x, y, s, b);
+  float4 value = args.source.Read(x, y, s, b);
   float4 norm = args.norm.Read(x, y, s, b);
   float4 output;
   for (int lane = 0; lane < 4; ++lane) {
     float denominator = norm[lane];
     float tiny = ucl::Reinterpret<uint, float>(0x00800000u);
     if (denominator < tiny) denominator = tiny;
-    output[lane] = input[lane] / denominator;
+    output[lane] = value[lane] / denominator;
   }
   args.output.Write(output, x, y, s, b);
 }

@@ -444,9 +444,9 @@ MAIN_FUNCTION($0) {
             && let Some(flat_channels) = width.checked_mul(channels)
             && (left.source_shape == [1, 1, 1, flat_channels]
                 || right.source_shape == [1, 1, 1, flat_channels])
-            && [left, right].iter().all(|v| {
-                v.source_shape == [1, 1, 1, flat_channels] || v.source_shape == v.shape()
-            })
+            && [left, right]
+                .iter()
+                .all(|v| v.source_shape == [1, 1, 1, flat_channels] || v.source_shape == v.shape())
             && self.device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0
         {
             let port = |v: &Value| -> Result<Value> {

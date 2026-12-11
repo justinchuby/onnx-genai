@@ -351,7 +351,8 @@ MAIN_FUNCTION($0) {{
                 Some([(streams * slices) as u32, 1, 1]),
                 Some([32, 1, 1]),
             )
-        }?[0].clone())
+        }?[0]
+            .clone())
     }
 
     fn rms_layout_supported<D>(

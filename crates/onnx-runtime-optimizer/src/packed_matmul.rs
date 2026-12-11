@@ -39,7 +39,7 @@ impl OptimizationPass for PackedMatMulFusion {
             .filter_map(|(id, node)| {
                 (node.is_default_domain() && node.op_type == "MatMul"
                     || packed_matmul::is_transposed_gemm(graph, node))
-                    .then_some(id)
+                .then_some(id)
             })
             .collect();
         for id in anchors {
@@ -661,7 +661,8 @@ impl ParallelPackedMatMulFusion {
                 ) {
                 Some((Vec::new(), source.clone()))
             } else if source.is_default_domain() && source.op_type == "MatMul"
-                || packed_matmul::is_transposed_gemm(graph, source) {
+                || packed_matmul::is_transposed_gemm(graph, source)
+            {
                 projection(graph, source, &captured)
             } else {
                 continue;
@@ -830,14 +831,10 @@ impl ParallelPackedMatMulFusion {
             .iter()
             .flat_map(|proposal| proposal.source_nodes.iter().copied())
             .collect();
-        for node in graph
-            .nodes
-            .values()
-            .filter(|node| {
-                node.is_default_domain() && node.op_type == "MatMul"
-                    || packed_matmul::is_transposed_gemm(graph, node)
-            })
-        {
+        for node in graph.nodes.values().filter(|node| {
+            node.is_default_domain() && node.op_type == "MatMul"
+                || packed_matmul::is_transposed_gemm(graph, node)
+        }) {
             if taken.contains(&node.id) {
                 continue;
             }
@@ -1219,7 +1216,11 @@ mod tests {
     fn packed_projection_accepts_gemm_with_transposed_rhs() {
         for escaped in [None, Some("decoded")] {
             let mut graph = projection(escaped, false);
-            let matmul = graph.nodes.values().find(|node| node.op_type == "MatMul").unwrap();
+            let matmul = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == "MatMul")
+                .unwrap();
             let mut gemm = matmul.clone();
             let transpose = graph.value(matmul.inputs[1].unwrap()).producer.unwrap();
             gemm.op_type = "Gemm".into();
@@ -1231,7 +1232,10 @@ mod tests {
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             graph.validate().unwrap();
-            let fused = graph.nodes.values().find(|node| node.op_type == packed_matmul::OP);
+            let fused = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == packed_matmul::OP);
             assert_eq!(fused.is_some(), escaped.is_none());
             if let Some(fused) = fused {
                 assert!(fused.attr("transB").is_none());

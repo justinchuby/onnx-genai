@@ -1194,13 +1194,14 @@ impl NativeDecodeSession {
                 continue;
             };
             let fixed = matches!(state.update, onnx_genai_metadata::StateUpdate::Replace);
-            let buffer = shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
-                let funding = scope.reserve_external(
-                    u64::try_from(bytes)?,
-                    crate::ProcessorAllocationRole::SemanticState,
-                )?;
-                Ok((allocator.allocate(dtype, &shape)?, funding))
-            })?;
+            let buffer =
+                shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
+                    let funding = scope.reserve_external(
+                        u64::try_from(bytes)?,
+                        crate::ProcessorAllocationRole::SemanticState,
+                    )?;
+                    Ok((allocator.allocate(dtype, &shape)?, funding))
+                })?;
             scratch.push((slot, output.name.clone(), dtype, shape, buffer));
         }
         if scratch.is_empty() {
@@ -1330,10 +1331,18 @@ impl NativeDecodeSession {
                     NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken,
                     None,
                 ) => match (&self.shared_state_allocator, &self.semantic_payload_scope) {
-                    (Some(allocator), Some(scope)) if self.has_plugin_fused => Self::run_with_shared_state(
-                        &mut self.session, &bindings, allocator, scope,
-                        &self.present_to_past, &self.state_bindings, total_len, shared_pool,
-                    ),
+                    (Some(allocator), Some(scope)) if self.has_plugin_fused => {
+                        Self::run_with_shared_state(
+                            &mut self.session,
+                            &bindings,
+                            allocator,
+                            scope,
+                            &self.present_to_past,
+                            &self.state_bindings,
+                            total_len,
+                            shared_pool,
+                        )
+                    }
                     _ => self.session.run(&bindings).map_err(anyhow::Error::from),
                 },
             };

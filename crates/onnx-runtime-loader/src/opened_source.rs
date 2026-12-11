@@ -224,12 +224,12 @@ impl OpenedWeightSource {
             for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
                 check(&mut checkpoint)?;
                 let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
-                self.file().read_exact_at(block, offset as u64).map_err(|source| {
-                    LoaderError::OpenedSourceValidation {
+                self.file()
+                    .read_exact_at(block, offset as u64)
+                    .map_err(|source| LoaderError::OpenedSourceValidation {
                         label: self.logical_label().into(),
                         source: Box::new(source),
-                    }
-                })?;
+                    })?;
                 hash.update(block);
             }
         }

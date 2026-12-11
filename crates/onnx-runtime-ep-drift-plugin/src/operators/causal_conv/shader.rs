@@ -136,21 +136,28 @@ pub(super) fn convolution(
         }
         ((channels / 4).to_string(), channels.to_string(), write)
     } else {
-        ("args.dst.Slices()".into(), "args.dst.Channels()".into(),
-         "args.dst.Write(result, 0, 0, slice);".into())
+        (
+            "args.dst.Slices()".into(),
+            "args.dst.Channels()".into(),
+            "args.dst.Write(result, 0, 0, slice);".into(),
+        )
     };
-    let normalize = part_norms.zip(parts).map_or_else(String::new, |([q, k], parts)| {
-        let q_end = parts[0][0] * parts[0][1] / 4;
-        let k_end = q_end + parts[1][0] * parts[1][1] / 4;
-        format!(r#"
+    let normalize = part_norms
+        .zip(parts)
+        .map_or_else(String::new, |([q, k], parts)| {
+            let q_end = parts[0][0] * parts[0][1] / 4;
+            let k_end = q_end + parts[1][0] * parts[1][1] / 4;
+            format!(
+                r#"
   if (slice < {k_end}) {{
     float sum = simd_sum(dot(result, result));
     uint bits = slice >= {q_end} ? {k}u : {q}u;
     float epsilon = ucl::Reinterpret<uint, float>(bits);
     result /= sqrt(sum + epsilon);
   }}
-"#)
-    });
+"#
+            )
+        });
     let activate = if silu {
         "total / (1.0f + exp(-total))"
     } else {

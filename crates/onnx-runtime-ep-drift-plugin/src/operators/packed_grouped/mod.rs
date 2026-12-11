@@ -194,7 +194,10 @@ pub(crate) fn emit_graph(
     output: crate::drift::builder::Tensor,
     subgroup: bool,
     topk_index_limit: Option<usize>,
-) -> Result<(crate::drift::builder::Value, Option<crate::drift::builder::Value>)> {
+) -> Result<(
+    crate::drift::builder::Value,
+    Option<crate::drift::builder::Value>,
+)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let [activation, bank, indices, extra @ ..] = inputs else {
@@ -303,8 +306,8 @@ pub(crate) fn emit_graph(
     )?;
     let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
     let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
-    let local_topk = index_words == 2
-        && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
+    let local_topk =
+        index_words == 2 && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
     let (routes, failed) = if local_topk {
         // Local TopK already bounds every expert index and emits the same
         // paired words; its high word is zero. The projection derives token
@@ -408,7 +411,9 @@ pub(crate) fn emit_graph(
         && subgroup
         && layout.k / Format::Q4K.block().0 >= 8
         && metadata.format() == Format::Q4K
-        && up.as_ref().is_some_and(|(up, _)| up.format() == Format::Q4K)
+        && up
+            .as_ref()
+            .is_some_and(|(up, _)| up.format() == Format::Q4K)
         && graph.supports_x_workgroup(SPLIT_THREADS)?;
     let source = if split {
         shader::split_swiglu(metadata.format(), bytes, layout.n, layout.k, SPLIT_GROUPS)
@@ -443,7 +448,10 @@ pub(crate) fn emit_graph(
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
     let slices = (columns as u32).div_ceil(4);
     let (grid, group) = if split {
-        ([SPLIT_THREADS, rows as u32, slices], Some([SPLIT_THREADS, 1, 1]))
+        (
+            [SPLIT_THREADS, rows as u32, slices],
+            Some([SPLIT_THREADS, 1, 1]),
+        )
     } else if subgroup {
         ([32, rows as u32, slices], Some([32, 1, 1]))
     } else {
@@ -486,7 +494,10 @@ pub(crate) fn emit_graph(
                     workgroup,
                 )
             } else {
-                (shader::down_mixture(down.format(), width as usize, layout.n, bytes), 32)
+                (
+                    shader::down_mixture(down.format(), width as usize, layout.n, bytes),
+                    32,
+                )
             };
             // SAFETY: the checked route table bounds every expert and activation
             // row. Each subgroup initializes its assigned shared entries before
@@ -500,7 +511,10 @@ pub(crate) fn emit_graph(
                         (c"routes", &routes),
                         (c"coefficients", coefficients),
                     ],
-                    &[(c"output", Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?)],
+                    &[(
+                        c"output",
+                        Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?,
+                    )],
                     Some([threads, tokens as u32, (width as u32).div_ceil(4)]),
                     Some([threads, 1, 1]),
                 )
@@ -529,11 +543,7 @@ pub(crate) fn emit_graph(
         value = unsafe {
             graph.shader(
                 &source,
-                &[
-                    (c"x", &value),
-                    (c"weights", &weights),
-                    (c"routes", &routes),
-                ],
+                &[(c"x", &value), (c"weights", &weights), (c"routes", &routes)],
                 &[(c"output", Tensor::new([1, 1, rows, width], Scalar::F32)?)],
                 Some(grid),
                 group,

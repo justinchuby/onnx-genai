@@ -190,14 +190,24 @@ pub(super) fn emit_mask(
     let words = (width as u32).div_ceil(32);
     let bound_init = if bound {
         "threadgroup atomic_int last_block; int private_end = 0; if (local == 0) atomic_store_explicit(&last_block, 0, memory_order_relaxed);"
-    } else { "" };
-    let track = if bound { "private_end = max(private_end, rank / 4 + 1);" } else { "" };
+    } else {
+        ""
+    };
+    let track = if bound {
+        "private_end = max(private_end, rank / 4 + 1);"
+    } else {
+        ""
+    };
     let reduce = if bound {
         "int end = simd_max(private_end); if (local % 32 == 0) atomic_fetch_max_explicit(&last_block, end, memory_order_relaxed);"
-    } else { "" };
+    } else {
+        ""
+    };
     let publish = if bound {
         "if (local == 0) args.limit.Write(int4(atomic_load_explicit(&last_block, memory_order_relaxed)), 0, 0, 0);"
-    } else { "" };
+    } else {
+        ""
+    };
     let mut outputs = vec![(c"output", output)];
     if bound {
         outputs.push((c"limit", Tensor::new([1; 4], super::builder::Scalar::I32)?));

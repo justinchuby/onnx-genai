@@ -1013,27 +1013,27 @@ impl Executor {
                 ctx.execution_resources.map(Arc::as_ref),
             );
             let mut owned = requested.clone();
-            let bound_outputs: Vec<_> =
-                node.outputs
-                    .iter()
-                    .map(|slot| {
-                        let binding = external.outputs.get(&(*slot)?)?;
-                        if external.lifetime != RunBindingLifetime::Scoped
-                            || !kernel.supports_bound_kernel_sized_outputs()
-                            || !binding.device.is_host_accessible()
-                            || binding.accepts_subshape
-                            || binding.strides.as_ref().is_some_and(|strides| {
-                                !onnx_runtime_ir::is_contiguous(&binding.shape, strides)
-                            })
-                        {
-                            return None;
-                        }
-                        Some((
-                            binding,
-                            onnx_runtime_ir::compute_contiguous_strides(&binding.shape).ok()?,
-                        ))
-                    })
-                    .collect();
+            let bound_outputs: Vec<_> = node
+                .outputs
+                .iter()
+                .map(|slot| {
+                    let binding = external.outputs.get(&(*slot)?)?;
+                    if external.lifetime != RunBindingLifetime::Scoped
+                        || !kernel.supports_bound_kernel_sized_outputs()
+                        || !binding.device.is_host_accessible()
+                        || binding.accepts_subshape
+                        || binding.strides.as_ref().is_some_and(|strides| {
+                            !onnx_runtime_ir::is_contiguous(&binding.shape, strides)
+                        })
+                    {
+                        return None;
+                    }
+                    Some((
+                        binding,
+                        onnx_runtime_ir::compute_contiguous_strides(&binding.shape).ok()?,
+                    ))
+                })
+                .collect();
             let result = if bound_outputs.iter().any(Option::is_some) {
                 let mut bound: Vec<_> = bound_outputs
                     .iter()
