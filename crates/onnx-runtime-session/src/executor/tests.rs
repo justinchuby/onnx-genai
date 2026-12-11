@@ -13659,7 +13659,7 @@ fn scoped_shape_operands_follow_live_external_loans() {
                 })
                 .collect::<Vec<_>>();
             let outputs = exec.run_scoped_host_inputs(&inputs).unwrap();
-            assert_eq!(outputs[0].shape(), [expected.len()]);
+            assert_eq!(outputs[0].shape, [expected.len()]);
             assert_eq!(outputs[0].as_bytes(), encode(&expected));
             for value in [offset, width_input, delta] {
                 assert!(
