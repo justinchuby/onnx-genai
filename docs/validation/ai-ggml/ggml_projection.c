@@ -476,7 +476,72 @@ static void layout_reference(void) {
     ggml_free(ctx);
 }
 
+static void signal_reference(void) {
+    const float times[] = { 0, 1, -2 };
+    const float matrix[] = { 1, -0.f, 3, 4, -5, 6, 7, INFINITY };
+    const bool masks[][4] = {
+        { true, true, false, true }, { false, true, false, false },
+        { true, false, true, true }, { false, false, true, false },
+    };
+    const enum ggml_tri_type modes[] = {
+        GGML_TRI_TYPE_UPPER_DIAG, GGML_TRI_TYPE_UPPER,
+        GGML_TRI_TYPE_LOWER_DIAG, GGML_TRI_TYPE_LOWER,
+    };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 4 << 20 });
+    require(ctx != NULL, "cannot initialize signal graph");
+    struct ggml_tensor *steps = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    memcpy(steps->data, times, sizeof(times));
+    const int widths[] = { 5, 4, 1 };
+    for (int k = 0; k < 3; ++k) {
+        const int dim = widths[k];
+        struct ggml_tensor *y = ggml_timestep_embedding(ctx, steps, dim, 4);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU TimestepEmbedding failed");
+        for (int t = 0; t < 3; ++t) {
+            const float expected[] = { cosf(times[t]), cosf(times[t] * .5f),
+                                       sinf(times[t]), sinf(times[t] * .5f), 0 };
+            for (int j = 0; j < dim; ++j) {
+                float actual = ((const float *) y->data)[t * dim + j];
+                require(fabsf(actual - expected[dim == 1 ? 4 : j]) < 2e-6f,
+                        "ggml TimestepEmbedding frequency or layout differed");
+            }
+        }
+    }
+    const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    for (int type = 0; type < 3; ++type) {
+        struct ggml_tensor *x = ggml_new_tensor_3d(ctx, types[type], 2, 2, 2);
+        for (int j = 0; j < 8; ++j) {
+            if (type == 0) ((float *) x->data)[j] = matrix[j];
+            else if (type == 1) ((ggml_fp16_t *) x->data)[j] = ggml_fp32_to_fp16(matrix[j]);
+            else ((ggml_bf16_t *) x->data)[j] = ggml_fp32_to_bf16(matrix[j]);
+        }
+        for (int mode = 0; mode < 4; ++mode) {
+            struct ggml_tensor *y = ggml_tri(ctx, x, modes[mode]);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU Tri failed");
+            const size_t bytes = ggml_type_size(types[type]);
+            const uint32_t zero = 0;
+            for (int j = 0; j < 8; ++j) {
+                const char *source = (const char *) x->data + j * bytes;
+                const void *expected = masks[mode][j % 4] ? (const void *) source : &zero;
+                require(memcmp((const char *) y->data + j * bytes, expected, bytes) == 0,
+                        "ggml Tri mask or copied bits differed");
+            }
+        }
+    }
+    puts("ggml TimestepEmbedding and Tri matched all 126 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--signal") == 0) {
+        signal_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--layout") == 0) {
         layout_reference();
         return 0;

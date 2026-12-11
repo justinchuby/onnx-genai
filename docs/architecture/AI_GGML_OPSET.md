@@ -112,6 +112,21 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## TimestepEmbedding and Tri (version 1)
+
+`TimestepEmbedding` takes a FLOAT timestep vector of static length T
+and produces FLOAT `[T,dim]`. The positive integer attributes `dim`
+and `max_period` are required. Each output row stores cosine values
+followed by sine values, using frequencies
+`exp(-log(max_period) * j / floor(dim/2))`. An odd width ends in zero.
+Width one produces a column of zeros.
+
+`Tri` masks the final two axes of a rank two through four tensor with
+positive static square matrices. The required `mode` is
+`upper_diagonal`, `upper`, `lower_diagonal`, or `lower`. The output
+preserves the input shape and dtype (FLOAT, FLOAT16, or BFLOAT16).
+Selected values are copied and masked values become positive zero.
+
 ## PadReflect1d and Roll (version 1)
 
 Both operators accept FLOAT input with one to four positive static

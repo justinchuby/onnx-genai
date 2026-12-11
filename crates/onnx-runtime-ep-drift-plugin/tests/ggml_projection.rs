@@ -4482,3 +4482,134 @@ fn check_ggml_layout(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_signal_cpu() -> anyhow::Result<()> {
+    check_ggml_signal(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_signal_metal() -> anyhow::Result<()> {
+    check_ggml_signal(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_signal(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
+    graph.add_input(x);
+    for dim in [5, 4, 1] {
+        let y = graph.create_named_value(
+            format!("embed{dim}"),
+            DataType::Float32,
+            static_shape([3, dim]),
+        );
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::TIMESTEP_EMBEDDING,
+            vec![Some(x)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("dim".into(), Attribute::Int(dim as i64));
+        node.attributes
+            .insert("max_period".into(), Attribute::Int(4));
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider.clone())
+        .build()?;
+    let times = [0f32, 1., -2.];
+    let input = Tensor::from_f32(&[3], &times)?;
+    let actual = session.run(&[("x", &input)])?;
+    for (result, dim) in actual.iter().zip([5, 4, 1]) {
+        assert_eq!(result.shape, [3, dim]);
+        for (row, time) in result.to_vec_f32().chunks_exact(dim).zip(times) {
+            let values = [
+                time.cos(),
+                (time * 0.5).cos(),
+                time.sin(),
+                (time * 0.5).sin(),
+                0.,
+            ];
+            let expected = if dim == 1 {
+                &values[4..]
+            } else {
+                &values[..dim]
+            };
+            for (&value, &reference) in row.iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() < 2e-6,
+                    "embedding dim {dim}: got {value}, expected {reference}"
+                );
+            }
+        }
+    }
+
+    let data = [1., -0., 3., 4., -5., 6., 7., f32::INFINITY];
+    let encode = |dtype, values: &[f32]| -> Vec<u8> {
+        if dtype == DataType::Float32 {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        } else {
+            values
+                .iter()
+                .flat_map(|&value| {
+                    let bits = if dtype == DataType::Float16 {
+                        f16::from_f32(value).to_bits()
+                    } else {
+                        bf16::from_f32(value).to_bits()
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect()
+        }
+    };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", dtype, static_shape([2, 2, 2]));
+        graph.add_input(x);
+        let modes = [
+            ("upper_diagonal", [true, true, false, true]),
+            ("upper", [false, true, false, false]),
+            ("lower_diagonal", [true, false, true, true]),
+            ("lower", [false, false, true, false]),
+        ];
+        for (mode, _) in modes {
+            let y = graph.create_named_value(mode, dtype, static_shape([2, 2, 2]));
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), ai_ggml::TRI, vec![Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            graph.insert_node(node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let input = Tensor::from_raw(dtype, vec![2, 2, 2], &encode(dtype, &data))?;
+        let results = session.run(&[("x", &input)])?;
+        for (result, (mode, mask)) in results.iter().zip(modes) {
+            let expected: Vec<_> = data
+                .iter()
+                .zip(mask.into_iter().cycle())
+                .map(|(&v, keep)| if keep { v } else { 0. })
+                .collect();
+            assert_eq!(
+                result.as_bytes(),
+                encode(dtype, &expected),
+                "Tri {mode} {dtype:?}"
+            );
+        }
+    }
+    Ok(())
+}

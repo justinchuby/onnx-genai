@@ -416,3 +416,11 @@ negative maximums, negative infinity, and FLOAT/FLOAT16 input.
 Run `"$FIXTURE/ggml_projection" --layout` for the pinned ggml CPU
 reference. The fixture checks 30 outputs across asymmetric reflect
 padding, signed shifts on both axes, and an all-zero shift.
+
+
+### Timestep embeddings and triangular masks
+
+Run `"$FIXTURE/ggml_projection" --signal` for the pinned ggml CPU
+reference. It checks 30 embedding values across even, odd, and unit
+widths, and 96 Tri elements across four modes and three precisions,
+including signed zero and infinity.

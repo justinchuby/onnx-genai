@@ -20,6 +20,7 @@ mod recurrent;
 mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
+mod signal;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
 pub const DOMAIN: &str = "ai.ggml";
@@ -42,6 +43,8 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const TIMESTEP_EMBEDDING: &str = "TimestepEmbedding";
+pub const TRI: &str = "Tri";
 pub const PAD_REFLECT_1D: &str = "PadReflect1d";
 pub const ROLL: &str = "Roll";
 pub const POOL_1D: &str = "Pool1d";
@@ -96,6 +99,8 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        TIMESTEP_EMBEDDING => return signal::lower_embedding(graph, node),
+        TRI => return signal::lower_tri(graph, node),
         PAD_REFLECT_1D | ROLL => return layout::lower(graph, node),
         POOL_1D | POOL_2D => return pooling::lower(graph, node),
         COL2IM_1D => return col2im::lower(graph, node),
