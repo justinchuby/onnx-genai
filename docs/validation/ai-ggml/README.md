@@ -189,6 +189,10 @@ buffer and a shader whose grid covers just the updated rows.
   ggml reference for all 27 registered packed codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the
   selected rows. The test makes no claim about full-bank upload traffic.
+- `ggml_indexed_bias_cpu` and `ggml_indexed_bias_metal` check a distinct
+  bias table per batch, head, and query, with softcap before bias
+  application. Dense and indexed KV each match 16 output lanes from
+  the pinned ggml CPU implementation. Negative bin IDs are rejected.
 - `ggml_indexed_attention_cpu` and `ggml_indexed_attention_metal`
   check two batches sharing one cache with grouped heads, per-slot
   bias, duplicate rows, and negative padding. Pinned ggml CPU with

@@ -121,8 +121,24 @@ mark padding. Their logits are masked with negative infinity.
 Nonnegative indices must be less than `C`. The lowering materializes
 selected rows through standard ONNX Gather and runs Attention-24 with
 the supplied `scale` and optional `softcap`. Strict Drift Metal uses
-INT32 row IDs. The indexed form does not
-include attention sinks, ALiBi max bias, or ggml's indexed bias table.
+INT32 row IDs. Both attention forms support the optional indexed bias
+inputs below. Attention sinks and ALiBi max bias are outside these
+signatures.
+
+## Indexed attention bias
+
+Both attention forms accept an optional pair after their normal inputs.
+A FLOAT table has shape `[B,Hq,Tq,bins]` and INT32 bin indices have
+shape `[B,Tq,S]`. `S` is the mask's final dimension. For an unindexed KV
+cache it is the cache length. Every bin index is in `[0,bins)`,
+including slots reserved for KV padding. The same bin index applies
+across heads, and each head has its own table values.
+
+The required additive mask is combined with the selected bias after
+score scaling and softcap. KV padding still has negative-infinity
+logits. Native lowering uses checked batched GatherND and Add before
+Attention-24. A producer converting ggml's bias storage rearranges
+the flattened batch/query axis into the separate `B` and `Tq` axes.
 
 ## Packed decoding and row selection (version 1)
 
@@ -199,7 +215,7 @@ leaves backend fusion to the execution provider.
 ## Coverage gaps
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
-scales, indexed attention bias tables, and Gated Delta Net replay
+scales and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one

@@ -1639,3 +1639,144 @@ fn check_indexed_attention(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_indexed_bias_cpu() -> anyhow::Result<()> {
+    check_indexed_bias(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_indexed_bias_metal() -> anyhow::Result<()> {
+    check_indexed_bias(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_indexed_bias(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let queries = [1., -1., 0.5, -0.5, 1., 2., -2., 0.];
+    let keys = [-1., 0., 2.];
+    let values = [[2., -1.], [3., 2.], [5., 4.]];
+    let selected = [2i32, 0, -1, 1, 2, 0];
+    let bins = [3i32, 0, 1, 2, 3, 2, 0, 0, 2, 1, 2, 3];
+    let table: Vec<f32> = (0..32).map(|i| ((i * 7 % 19) as f32 - 9.) / 8.).collect();
+    let mask_values = [0., 0.25, 1., -0.5, 0., 1., 0., -0.75, 0.25, 2., 0., -0.25];
+    let int_tensor = |shape, values: &[i32]| {
+        Tensor::from_raw(
+            DataType::Int32,
+            shape,
+            &values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let q = Tensor::from_f32(&[2, 2, 2, 1], &queries)?;
+    let mask = Tensor::from_f32(&[2, 1, 2, 3], &mask_values)?;
+    let bias = Tensor::from_f32(&[2, 2, 2, 4], &table)?;
+    let ids = int_tensor(vec![2, 2, 3], &bins)?;
+    let rows = int_tensor(vec![2, 3], &selected)?;
+    for indexed in [false, true] {
+        let batches = if indexed { 1 } else { 2 };
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let q_id = graph.create_named_value("q", DataType::Float32, static_shape([2, 2, 2, 1]));
+        let k_id =
+            graph.create_named_value("k", DataType::Float32, static_shape([batches, 1, 3, 1]));
+        let v_id =
+            graph.create_named_value("v", DataType::Float32, static_shape([batches, 1, 3, 2]));
+        let m_id = graph.create_named_value("mask", DataType::Float32, static_shape([2, 1, 2, 3]));
+        let b_id = graph.create_named_value("bias", DataType::Float32, static_shape([2, 2, 2, 4]));
+        let i_id = graph.create_named_value("ids", DataType::Int32, static_shape([2, 2, 3]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2, 2]));
+        for id in [q_id, k_id, v_id, m_id, b_id, i_id] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut operands = vec![Some(q_id), Some(k_id), Some(v_id), Some(m_id)];
+        let op = if indexed {
+            let r_id = graph.create_named_value("rows", DataType::Int32, static_shape([2, 3]));
+            graph.add_input(r_id);
+            operands.push(Some(r_id));
+            ai_ggml::FLASH_ATTN_EXT_ROWS
+        } else {
+            ai_ggml::FLASH_ATTN_EXT
+        };
+        operands.extend([Some(b_id), Some(i_id)]);
+        let mut node = Node::new(NodeId(0), op, operands, vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("scale".into(), Attribute::Float(0.5));
+        node.attributes
+            .insert("softcap".into(), Attribute::Float(0.75));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile {op} with indexed bias"))?;
+        let k = Tensor::from_f32(&[batches, 1, 3, 1], &keys.repeat(batches))?;
+        let v = Tensor::from_f32(&[batches, 1, 3, 2], &values.as_flattened().repeat(batches))?;
+        let mut inputs = vec![
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("mask", &mask),
+            ("bias", &bias),
+            ("ids", &ids),
+        ];
+        if indexed {
+            inputs.push(("rows", &rows));
+        }
+        let actual = session
+            .run(&inputs)
+            .with_context(|| format!("run {op} with indexed bias"))?[0]
+            .to_vec_f32();
+        assert_eq!(actual.len(), 16);
+        for (i, &query) in queries.iter().enumerate() {
+            let batch = i / 4;
+            let query_row = i % 2;
+            let mut total = 0.;
+            let mut expected = [0.; 2];
+            for slot in 0..3 {
+                let row = if indexed {
+                    selected[batch * 3 + slot]
+                } else {
+                    slot as i32
+                };
+                if let Ok(row) = usize::try_from(row) {
+                    let position = (batch * 2 + query_row) * 3 + slot;
+                    let score = 0.75 * (0.5f32 * query * keys[row] / 0.75).tanh();
+                    let weight =
+                        (score + mask_values[position] + table[4 * i + bins[position] as usize])
+                            .exp();
+                    total += weight;
+                    for (sum, value) in expected.iter_mut().zip(values[row]) {
+                        *sum += weight * value;
+                    }
+                }
+            }
+            for (lane, sum) in expected.into_iter().enumerate() {
+                assert!(
+                    (actual[i * 2 + lane] - sum / total).abs() < 3e-5,
+                    "{op} lane {i}/{lane}: got {}, expected {}",
+                    actual[i * 2 + lane],
+                    sum / total
+                );
+            }
+        }
+        let mut invalid = bins;
+        invalid[0] = -1;
+        let invalid = int_tensor(vec![2, 2, 3], &invalid)?;
+        inputs
+            .iter_mut()
+            .find(|(name, _)| *name == "ids")
+            .unwrap()
+            .1 = &invalid;
+        let error = session.run(&inputs).unwrap_err().to_string();
+        assert!(error.contains("GatherND"), "{error}");
+    }
+    Ok(())
+}

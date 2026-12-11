@@ -511,7 +511,20 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
-fn lower_flash_attn_ext(graph: &Graph, node: &Node) -> Result<Node, String> {
+fn lower_flash_attn_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    match node.inputs.as_slice() {
+        [Some(q), Some(k), Some(v), Some(mask), Some(bias), Some(ids)] => {
+            let mut attention = node.clone();
+            attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
+            let mut attention = lower_attention(graph, &attention)?;
+            attention.inputs[3] = Some(indexed_attention_bias(graph, *q, *mask, *bias, *ids)?);
+            Ok(attention)
+        }
+        _ => lower_attention(graph, node),
+    }
+}
+
+fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
     let (q, k, v, mask) = match node.inputs.as_slice() {
         [Some(q), Some(k), Some(v)] | [Some(q), Some(k), Some(v), None] => (*q, *k, *v, None),
         [Some(q), Some(k), Some(v), Some(mask)] => (*q, *k, *v, Some(*mask)),
@@ -558,12 +571,15 @@ fn lower_flash_attn_ext(graph: &Graph, node: &Node) -> Result<Node, String> {
 }
 
 fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, String> {
-    let [Some(q), Some(k), Some(v), Some(mask), Some(rows)] = node.inputs.as_slice() else {
-        return Err("provide Q, shared K, shared V, additive mask, and KV row indices".into());
+    let (q, k, v, mask, rows, bias) = match node.inputs.as_slice() {
+        [Some(q), Some(k), Some(v), Some(mask), Some(rows)] => (q, k, v, mask, rows, None),
+        [Some(q), Some(k), Some(v), Some(mask), Some(rows), Some(table), Some(ids)] =>
+            (q, k, v, mask, rows, Some((*table, *ids))),
+        _ => return Err("provide Q, shared K, shared V, additive mask, KV row indices, and an optional bias table and index pair".into()),
     };
     let mut attention = node.clone();
     attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
-    let mut attention = lower_flash_attn_ext(graph, &attention)?;
+    let mut attention = lower_attention(graph, &attention)?;
     let indices = graph.value(*rows);
     let index_dtype = indices.dtype;
     let index_bytes = match index_dtype {
@@ -601,6 +617,10 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
         }
     }
 
+    let mask = match bias {
+        Some((table, ids)) => indexed_attention_bias(graph, *q, *mask, table, ids)?,
+        None => *mask,
+    };
     let zero = inline_constant(graph, index_dtype, vec![], vec![0; index_bytes]);
     let padding = emit_node(
         graph,
@@ -672,7 +692,126 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
         graph,
         "Where",
         16,
-        vec![Some(padding), Some(excluded), Some(*mask)],
+        vec![Some(padding), Some(excluded), Some(mask)],
     ));
     Ok(attention)
+}
+
+fn indexed_attention_bias(
+    graph: &mut Graph,
+    q: ValueId,
+    mask: ValueId,
+    table: ValueId,
+    ids: ValueId,
+) -> Result<ValueId, String> {
+    for (id, name, dtype, rank) in [
+        (table, "bias table", DataType::Float32, 4),
+        (ids, "bias indices", DataType::Int32, 3),
+    ] {
+        let value = graph.value(id);
+        if value.dtype != dtype
+            || value
+                .tensor_shape()
+                .is_some_and(|shape| shape.len() != rank)
+        {
+            return Err(format!("{name} must have type {dtype:?} and rank {rank}"));
+        }
+    }
+    let dim = |id, axis| {
+        graph
+            .value(id)
+            .tensor_shape()
+            .and_then(|shape| shape.get(axis))
+            .and_then(|dim: &crate::Dim| dim.as_static())
+    };
+    if dim(table, 3).is_some_and(|bins| bins == 0 || bins > i32::MAX as usize) {
+        return Err("bias table must have between 1 and 2^31-1 bins".into());
+    }
+    for (a, b, label) in [
+        (dim(table, 0), dim(q, 0), "bias and query batches"),
+        (dim(table, 1), dim(q, 1), "bias and query heads"),
+        (dim(table, 2), dim(q, 2), "bias and query rows"),
+        (dim(ids, 0), dim(table, 0), "bias index and table batches"),
+        (
+            dim(ids, 1),
+            dim(table, 2),
+            "bias index and table query rows",
+        ),
+        (dim(ids, 2), dim(mask, 3), "bias index and mask columns"),
+    ] {
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            return Err(format!("{label} must match, got {a} and {b}"));
+        }
+    }
+    // ONNX GatherND wraps negative indices, while ggml requires a nonnegative bin.
+    // Map negatives to an out-of-range positive value to preserve checked lookup.
+    let zero = inline_constant(graph, DataType::Int32, vec![], 0i32.to_le_bytes().to_vec());
+    let invalid = inline_constant(
+        graph,
+        DataType::Int32,
+        vec![],
+        i32::MAX.to_le_bytes().to_vec(),
+    );
+    let negative = emit_node(
+        graph,
+        "Less",
+        13,
+        vec![Some(ids), Some(zero)],
+        DataType::Bool,
+        [],
+    );
+    let ids = emit_node(
+        graph,
+        "Where",
+        16,
+        vec![Some(negative), Some(invalid), Some(ids)],
+        DataType::Int32,
+        [],
+    );
+    let axis = inline_constant(
+        graph,
+        DataType::Int64,
+        vec![1],
+        (-1i64).to_le_bytes().to_vec(),
+    );
+    let tuples = emit_node(
+        graph,
+        "Unsqueeze",
+        13,
+        vec![Some(ids), Some(axis)],
+        DataType::Int32,
+        [],
+    );
+    let transposed = emit_node(
+        graph,
+        "Transpose",
+        13,
+        vec![Some(table)],
+        DataType::Float32,
+        [("perm", Attribute::Ints(vec![0, 2, 3, 1]))],
+    );
+    let gathered = emit_node(
+        graph,
+        "GatherND",
+        29,
+        vec![Some(transposed), Some(tuples)],
+        DataType::Float32,
+        [("batch_dims", Attribute::Int(2))],
+    );
+    let bias = emit_node(
+        graph,
+        "Transpose",
+        13,
+        vec![Some(gathered)],
+        DataType::Float32,
+        [("perm", Attribute::Ints(vec![0, 3, 1, 2]))],
+    );
+    Ok(emit_float_node(
+        graph,
+        "Add",
+        14,
+        vec![Some(mask), Some(bias)],
+    ))
 }
