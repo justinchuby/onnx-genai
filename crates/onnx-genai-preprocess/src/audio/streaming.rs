@@ -2,7 +2,7 @@ use super::{
     AnalysisWindow, AudioPreprocessError, CenterPadding, Complex32, Fft, FftPlanner, LogMelConfig,
     LogMelExtractor, LogMelFeatures,
 };
-use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
 fn invalid(message: impl Into<String>) -> AudioPreprocessError {
     AudioPreprocessError::InvalidConfig(message.into())
@@ -185,6 +185,7 @@ impl StreamingLogMel {
 }
 
 /// Explicit overlap-add geometry and boundary trimming, independent of any model.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct StreamingIstftConfig {
     pub n_fft: usize,
     pub hop_length: usize,
@@ -194,17 +195,60 @@ pub struct StreamingIstftConfig {
     pub max_frames_per_call: NonZeroUsize,
 }
 
-/// Polar `[frames, 2*bins]` spectra to normalized mono PCM. The first half of
-/// each frame is log magnitude, the second is angle in radians.
-pub struct StreamingIstft {
+struct IstftSetup {
+    config: StreamingIstftConfig,
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
+}
+
+// Bound retention to one small plan per calling thread, not one per geometry
+// or conversation. This limits caching only, not admitted synthesis geometry.
+const MAX_CACHED_ISTFT_FFT_LEN: usize = 4096;
+
+thread_local! {
+    static ISTFT_SETUP: RefCell<Option<Arc<IstftSetup>>> = const { RefCell::new(None) };
+}
+
+impl IstftSetup {
+    fn new(config: StreamingIstftConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            fft: FftPlanner::<f32>::new().plan_fft_inverse(config.n_fft),
+            window: (0..config.n_fft)
+                .map(|i| config.window.coefficient(i, config.n_fft))
+                .collect(),
+        })
+    }
+
+    fn get(config: StreamingIstftConfig) -> Arc<Self> {
+        if config.n_fft > MAX_CACHED_ISTFT_FFT_LEN {
+            return Self::new(config);
+        }
+        ISTFT_SETUP
+            .try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some(setup) = slot.as_ref().filter(|setup| setup.config == config) {
+                    return Arc::clone(setup);
+                }
+                let setup = Self::new(config);
+                *slot = Some(Arc::clone(&setup));
+                setup
+            })
+            .unwrap_or_else(|_| Self::new(config))
+    }
+}
+
+/// Polar `[frames, 2*bins]` spectra to normalized mono PCM. The first half of
+/// each frame is log magnitude, the second is angle in radians.
+/// Streams keep their own overlap state and FFT work buffers, even when they
+/// reuse immutable setup on the same thread.
+pub struct StreamingIstft {
+    setup: Arc<IstftSetup>,
     overlap: Vec<f32>,
     envelope: Vec<f32>,
     spectrum: Vec<Complex32>,
     scratch: Vec<Complex32>,
     ready: VecDeque<(f32, f32)>,
-    config: StreamingIstftConfig,
     skip: usize,
     started: bool,
     finished: bool,
@@ -233,16 +277,17 @@ impl StreamingIstft {
     }
 
     pub fn restore(&mut self, state: StreamingIstftState) -> Result<(), AudioPreprocessError> {
-        if state.overlap.len() != self.config.n_fft
-            || state.envelope.len() != self.config.n_fft
+        let config = &self.setup.config;
+        if state.overlap.len() != config.n_fft
+            || state.envelope.len() != config.n_fft
             || state.overlap.iter().any(|v| !v.is_finite())
             || state.envelope.iter().any(|v| !v.is_finite() || *v < 0.)
-            || state.skip > self.config.trim_start
-            || (!state.started && state.skip != self.config.trim_start)
+            || state.skip > config.trim_start
+            || (!state.started && state.skip != config.trim_start)
         {
             return Err(invalid(format!(
                 "inverse STFT state requires {} finite overlap/envelope samples, nonnegative envelope and valid initial trim; restore the matching synthesis state or reset the response",
-                self.config.n_fft
+                config.n_fft
             )));
         }
         self.overlap = state.overlap;
@@ -266,20 +311,14 @@ impl StreamingIstft {
                 "streaming inverse STFT requires FFT >= 2, 1 <= hop <= FFT and boundary trims <= FFT-hop; correct the declared synthesis geometry",
             ));
         }
-        let fft = FftPlanner::<f32>::new().plan_fft_inverse(config.n_fft);
-        let window = (0..config.n_fft)
-            .map(|i| config.window.coefficient(i, config.n_fft))
-            .collect();
         Ok(Self {
-            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
-            fft,
-            window,
+            setup: IstftSetup::get(config),
             overlap: vec![0.; config.n_fft],
             envelope: vec![0.; config.n_fft],
-            spectrum: vec![Complex32::default(); config.n_fft],
+            spectrum: Vec::new(),
+            scratch: Vec::new(),
             ready: VecDeque::new(),
             skip: config.trim_start,
-            config,
             started: false,
             finished: false,
         })
@@ -289,7 +328,7 @@ impl StreamingIstft {
         self.overlap.fill(0.);
         self.envelope.fill(0.);
         self.ready.clear();
-        self.skip = self.config.trim_start;
+        self.skip = self.setup.config.trim_start;
         self.started = false;
         self.finished = false;
     }
@@ -335,16 +374,17 @@ impl StreamingIstft {
                 "inverse STFT stream is finalized or failed; reset synthesis before another response",
             ));
         }
-        let n = self.config.n_fft;
+        let config = self.setup.config;
+        let n = config.n_fft;
         let bins = n / 2 + 1;
         let width = 2 * bins;
         if !polar.len().is_multiple_of(width)
-            || polar.len() / width > self.config.max_frames_per_call.get()
+            || polar.len() / width > config.max_frames_per_call.get()
         {
             return Err(invalid(format!(
                 "inverse STFT received {} values; require complete {width}-value polar frames and at most {} frames per call; split or correct the spectrum",
                 polar.len(),
-                self.config.max_frames_per_call
+                config.max_frames_per_call
             )));
         }
         for frame in polar.chunks_exact(width) {
@@ -356,10 +396,17 @@ impl StreamingIstft {
                 ));
             }
         }
-        let hop = self.config.hop_length;
+        if !polar.is_empty() && self.spectrum.is_empty() {
+            self.spectrum.resize(n, Complex32::default());
+            self.scratch.resize(
+                self.setup.fft.get_inplace_scratch_len(),
+                Complex32::default(),
+            );
+        }
+        let hop = config.hop_length;
         let mut output = Vec::new();
         for frame in polar.chunks_exact(width) {
-            self.spectrum.fill(Complex32::default());
+            // The input bins and their mirrored partners overwrite every slot.
             for i in 0..bins {
                 self.spectrum[i] = Complex32::from_polar(frame[i].exp(), frame[bins + i]);
             }
@@ -370,11 +417,13 @@ impl StreamingIstft {
             for i in 1..n.div_ceil(2) {
                 self.spectrum[n - i] = self.spectrum[i].conj();
             }
-            self.fft
+            self.setup
+                .fft
                 .process_with_scratch(&mut self.spectrum, &mut self.scratch);
             for i in 0..n {
-                self.overlap[i] += self.spectrum[i].re / n as f32 * self.window[i];
-                self.envelope[i] += self.window[i] * self.window[i];
+                let window = self.setup.window[i];
+                self.overlap[i] += self.spectrum[i].re / n as f32 * window;
+                self.envelope[i] += window * window;
             }
 
             self.emit(hop);
@@ -389,7 +438,7 @@ impl StreamingIstft {
             if self.started {
                 self.emit(n - hop);
             }
-            self.drain_ready(&mut output, self.config.trim_end)?;
+            self.drain_ready(&mut output, config.trim_end)?;
             self.ready.clear();
             self.finished = true;
         }
@@ -561,16 +610,19 @@ mod tests {
             .collect()
     }
 
-    fn synthesizer(n: usize, hop: usize) -> StreamingIstft {
-        StreamingIstft::new(StreamingIstftConfig {
+    fn synthesis_config(n: usize, hop: usize) -> StreamingIstftConfig {
+        StreamingIstftConfig {
             n_fft: n,
             hop_length: hop,
             window: hann(),
             trim_start: (n - hop) / 2,
             trim_end: (n - hop) / 2,
             max_frames_per_call: NonZeroUsize::new(64).unwrap(),
-        })
-        .unwrap()
+        }
+    }
+
+    fn synthesizer(n: usize, hop: usize) -> StreamingIstft {
+        StreamingIstft::new(synthesis_config(n, hop)).unwrap()
     }
 
     #[test]
@@ -599,7 +651,15 @@ mod tests {
                 offset += values;
             }
             streamed.extend(synth.push(&[], true).unwrap());
-            assert_eq!(whole, streamed);
+            assert_eq!(streamed.len(), whole.len());
+            assert!(
+                streamed
+                    .iter()
+                    .zip(&whole)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(synth.spectrum.capacity(), 0);
+            assert_eq!(synth.scratch.capacity(), 0);
             assert!(
                 synth
                     .push(&[], true)
@@ -609,7 +669,94 @@ mod tests {
             );
             synth.reset();
             assert!(synth.push(&[], true).unwrap().is_empty());
+            synth.reset();
+            assert_eq!(whole, synth.push(&input, true).unwrap());
         }
+    }
+
+    #[test]
+    fn istft_shared_setup_keeps_interleaved_stream_state_independent() {
+        let n = 16;
+        let input_a = polar(5, n);
+        let mut input_b = polar(3, n);
+        input_b[0] += 1.;
+        let width = n + 2;
+        let mut a = synthesizer(n, 4);
+        let mut pcm_a = a.push(&input_a[..width], false).unwrap();
+
+        let mut b = synthesizer(n, 4);
+        assert!(Arc::ptr_eq(&a.setup, &b.setup));
+        let mut pcm_b = b.push(&input_b[..2 * width], false).unwrap();
+
+        let state_a = a.state();
+        a.reset();
+        assert!(a.push(&[], true).unwrap().is_empty());
+        a.restore(state_a).unwrap();
+        pcm_a.extend(a.push(&input_a[width..], true).unwrap());
+        pcm_b.extend(b.push(&input_b[2 * width..], true).unwrap());
+
+        assert_eq!(pcm_a.len(), 20);
+        assert_eq!(pcm_b.len(), 12);
+        assert_eq!(pcm_a, synthesizer(n, 4).push(&input_a, true).unwrap());
+        assert_eq!(pcm_b, synthesizer(n, 4).push(&input_b, true).unwrap());
+    }
+
+    #[test]
+    fn istft_setup_cache_requires_the_complete_contract_and_retains_one_small_plan() {
+        let base = synthesis_config(16, 4);
+        let variants = [
+            StreamingIstftConfig { n_fft: 18, ..base },
+            StreamingIstftConfig {
+                hop_length: 5,
+                ..base
+            },
+            StreamingIstftConfig {
+                trim_start: 5,
+                ..base
+            },
+            StreamingIstftConfig {
+                trim_end: 5,
+                ..base
+            },
+            StreamingIstftConfig {
+                max_frames_per_call: NonZeroUsize::new(1).unwrap(),
+                ..base
+            },
+            StreamingIstftConfig {
+                window: AnalysisWindow {
+                    function: WindowFunction::Hamming,
+                    ..base.window
+                },
+                ..base
+            },
+            StreamingIstftConfig {
+                window: AnalysisWindow {
+                    sampling: WindowSampling::Symmetric,
+                    ..base.window
+                },
+                ..base
+            },
+        ];
+        for variant in variants {
+            let original = StreamingIstft::new(base).unwrap();
+            let changed = StreamingIstft::new(variant).unwrap();
+            assert!(!Arc::ptr_eq(&original.setup, &changed.setup));
+            let matching = StreamingIstft::new(variant).unwrap();
+            assert!(Arc::ptr_eq(&changed.setup, &matching.setup));
+            let returned = StreamingIstft::new(base).unwrap();
+            assert!(!Arc::ptr_eq(&original.setup, &returned.setup));
+        }
+
+        let small = StreamingIstft::new(base).unwrap();
+        let large_config = StreamingIstftConfig {
+            n_fft: 2 * MAX_CACHED_ISTFT_FFT_LEN,
+            ..base
+        };
+        let large = StreamingIstft::new(large_config).unwrap();
+        let other_large = StreamingIstft::new(large_config).unwrap();
+        assert!(!Arc::ptr_eq(&large.setup, &other_large.setup));
+        let matching_small = StreamingIstft::new(base).unwrap();
+        assert!(Arc::ptr_eq(&small.setup, &matching_small.setup));
     }
 
     #[test]
