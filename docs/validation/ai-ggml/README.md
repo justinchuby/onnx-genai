@@ -173,18 +173,18 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
-- `ggml_codec_grouped_metal` checks the nine additional packed routed
+- `ggml_codec_grouped_metal` checks the 16 shared-decoder packed routed
   codecs using two experts and repeated selections.
   `ggml_mixed_codec_expert_metal` checks a fused MLP with Q4_0 gate,
   Q4_K up, and Q5_0 down banks. Both use dot products with ggml-decoded
   weights as references. The existing Q4_K real-weight fused tests also
   run against the rebuilt plugin.
-- `ggml_codec_mul_mat_metal` checks each of the ten codecs that reuse the
+- `ggml_codec_mul_mat_metal` checks each of the 17 codecs that reuse the
   block decoder inside a Drift projection. Expected dot products use
   ggml-decoded reference weights. The fixture covers one and two
   activation rows, with two blocks per weight row.
 - `ggml_get_rows_metal` checks selected FLOAT rows against the pinned
-  ggml reference for all 11 Drift-supported codecs. It covers negative,
+  ggml reference for all 18 Drift-supported codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the
   selected rows. The test makes no claim about full-bank upload traffic.
 - `ggml_per_route_projection_cpu` checks two different activation slots

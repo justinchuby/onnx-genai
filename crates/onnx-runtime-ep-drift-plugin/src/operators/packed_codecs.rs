@@ -31,6 +31,13 @@ pub(super) fn supports_format(format: Format) -> bool {
             | Format::Q4K
             | Format::Q5K
             | Format::Q6K
+            | Format::Q8K
+            | Format::Tq1_0
+            | Format::Tq2_0
+            | Format::Mxfp4
+            | Format::Nvfp4
+            | Format::Q1_0
+            | Format::Q2_0
     )
 }
 
@@ -640,6 +647,85 @@ pub(super) fn decode_program(format: i32) -> String {
             read(&mut code, "coeff_byte", "192 + i / 16");
             half(&mut code, "delta", 208);
             code.push_str(Q6K);
+        }
+        15 => {
+            for byte in 0..4 {
+                read(&mut code, &format!("d{byte}"), &byte.to_string());
+            }
+            code.push_str("    float delta = ucl::Reinterpret<uint, float>(d0 | (d1 << 8u) | (d2 << 16u) | (d3 << 24u));\n");
+            read(&mut code, "byte", "4 + i");
+            code.push_str(Q8);
+        }
+        34 => {
+            code.push_str(
+                r#"
+    int position = i % 32;
+    int digit = i / 32;
+    if (i >= 160 && i < 240) {
+      position = 32 + (i - 160) % 16;
+      digit = (i - 160) / 16;
+    }
+    if (i >= 240) {
+      position = 48 + (i - 240) % 4;
+      digit = (i - 240) / 4;
+    }
+    uint factor = 1u;
+    for (int t = 0; t < digit; ++t) factor *= 3u;
+"#,
+            );
+            read(&mut code, "byte", "position");
+            half(&mut code, "delta", 52);
+            code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((((byte * factor) & 255u) * 3u) >> 8u) - 1);\n");
+        }
+        35 => {
+            read(&mut code, "byte", "(i / 128) * 32 + i % 32");
+            half(&mut code, "delta", 64);
+            code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((byte >> ucl::Convert<uint>(2 * ((i / 32) % 4))) & 3u) - 1);\n");
+        }
+        39 | 40 => {
+            if format == 39 {
+                read(&mut code, "e", "0");
+                read(&mut code, "byte", "1 + i % 16");
+                code.push_str(
+                    r#"
+    uint bits = e < 2u ? (2097152u << e) : ((e - 1u) << 23u);
+    float scale = ucl::Reinterpret<uint, float>(bits);
+    uint q = (byte >> ucl::Convert<uint>(4 * (i / 16))) & 15u;
+"#,
+                );
+            } else {
+                read(&mut code, "e", "i / 16");
+                read(&mut code, "byte", "4 + (i / 16) * 8 + i % 8");
+                code.push_str(
+                    r#"
+    uint exponent = (e >> 3u) & 15u;
+    uint mantissa = e & 7u;
+    float scale = 0.0f;
+    if (e != 0u && e != 127u) {
+      scale = exponent == 0u
+        ? ucl::Convert<float>(mantissa) * 0.0009765625f
+        : ucl::Reinterpret<uint, float>(((exponent + 119u) << 23u) | (mantissa << 20u));
+    }
+    uint q = (byte >> ucl::Convert<uint>(4 * ((i / 8) % 2))) & 15u;
+"#,
+                );
+            }
+            code.push_str(r#"
+    uint magnitude = q & 7u;
+    uint digit = magnitude < 4u ? magnitude : (magnitude < 6u ? 2u * magnitude - 4u : 4u * (magnitude - 4u));
+    float signed_digit = q < 8u ? ucl::Convert<float>(digit) : -ucl::Convert<float>(digit);
+    result[lane] = scale * signed_digit;
+"#);
+        }
+        41 | 42 => {
+            half(&mut code, "delta", 0);
+            if format == 41 {
+                read(&mut code, "byte", "2 + i / 8");
+                code.push_str("    result[lane] = ((byte >> ucl::Convert<uint>(i % 8)) & 1u) == 0u ? -delta : delta;\n");
+            } else {
+                read(&mut code, "byte", "2 + i / 4");
+                code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((byte >> ucl::Convert<uint>(2 * (i % 4))) & 3u) - 1);\n");
+            }
         }
         _ => unreachable!("geometry accepts only supported GGUF codecs"),
     }

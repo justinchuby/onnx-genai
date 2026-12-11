@@ -1131,6 +1131,13 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
         Format::Q4K,
         Format::Q5K,
         Format::Q6K,
+        Format::Q8K,
+        Format::Tq1_0,
+        Format::Tq2_0,
+        Format::Mxfp4,
+        Format::Nvfp4,
+        Format::Q1_0,
+        Format::Q2_0,
     ] {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
@@ -1213,6 +1220,13 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
         Format::Q4K,
         Format::Q5K,
         Format::Q6K,
+        Format::Q8K,
+        Format::Tq1_0,
+        Format::Tq2_0,
+        Format::Mxfp4,
+        Format::Nvfp4,
+        Format::Q1_0,
+        Format::Q2_0,
     ] {
         let (width, bytes) = format.block();
         let depth = 2 * width;
@@ -1275,7 +1289,7 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
             assert_eq!(actual.len(), rows * 2);
             for (row, x) in activation.chunks_exact(depth).enumerate() {
                 for column in 0..2 {
-                    let expected: f64 = x
+                    let (expected, magnitude) = x
                         .iter()
                         .enumerate()
                         .map(|(i, &value)| {
@@ -1285,10 +1299,12 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
                             );
                             f64::from(value) * f64::from(weight)
                         })
-                        .sum();
+                        .fold((0.0f64, 0.0f64), |(sum, abs_sum), product| {
+                            (sum + product, abs_sum + product.abs())
+                        });
                     let value = f64::from(actual[row * 2 + column]);
                     assert!(
-                        (value - expected).abs() <= 2e-5 * expected.abs().max(1.0),
+                        (value - expected).abs() <= 2e-5 * magnitude.max(1e-30),
                         "{} row {row} col {column}: got {value}, expected {expected}",
                         format.name()
                     );
@@ -1352,6 +1368,13 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
         Format::Q3K,
         Format::Q5K,
         Format::Q6K,
+        Format::Q8K,
+        Format::Tq1_0,
+        Format::Tq2_0,
+        Format::Mxfp4,
+        Format::Nvfp4,
+        Format::Q1_0,
+        Format::Q2_0,
     ] {
         let depth = format.block().0;
         let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;
@@ -1368,13 +1391,15 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
         let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
         assert_eq!(actual.len(), 3);
         for (&actual, expert) in actual.iter().zip([1, 0, 1]) {
-            let expected: f32 = weights[expert]
+            let (expected, magnitude) = weights[expert]
                 .iter()
                 .zip(&activation)
                 .map(|(w, x)| w * x)
-                .sum();
+                .fold((0.0f32, 0.0f32), |(sum, abs_sum), product| {
+                    (sum + product, abs_sum + product.abs())
+                });
             assert!(
-                (actual - expected).abs() <= 2e-5 * expected.abs().max(1.),
+                (actual - expected).abs() <= 2e-5 * magnitude.max(1e-30),
                 "{}: got {actual}, expected {expected}",
                 format.name()
             );
