@@ -590,13 +590,16 @@ fn require_packed_weight<'a>(
     }
     if view.is_contiguous() {
         let geom = crate::strided::validate_host_storage::<u8>(op, name, view)?;
-        if geom.elements == 0 {
+        let elements = geom.elements();
+        if elements == 0 {
             return Ok(Cow::Borrowed(&[]));
         }
-        // SAFETY: `validate_host_storage::<u8>` proved `view` is a valid, live,
-        // Host-accessible contiguous `u8` span of `geom.elements` bytes, and
-        // `read_ranges` protects direct-write output eligibility against aliasing.
-        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), geom.elements) };
+        // SAFETY: `validate_host_storage::<u8>` only checked geometry: a
+        // Host-accessible contiguous `u8` view of `elements` bytes. Allocation
+        // bounds and liveness for the borrow remain the owning EP caller's
+        // contract (as for every Host input view); `read_ranges` protects
+        // direct-write output eligibility against aliasing.
+        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), elements) };
         return Ok(Cow::Borrowed(slice));
     }
     to_dense::<u8>(view).map(Cow::Owned)
