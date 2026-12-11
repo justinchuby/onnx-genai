@@ -310,8 +310,14 @@ impl NativeStateBindings {
     }
 }
 impl NativeStateBinding {
-    pub fn shared_output_shape(&self, logical_len: usize) -> Option<Vec<usize>> {
-        if self.dtype != DataType::Float32 {
+    pub fn shared_output_shape(
+        &self,
+        logical_len: usize,
+        allocator: &onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator,
+    ) -> Option<(DataType, Vec<usize>)> {
+        if !allocator.supports_dtype(self.dtype)
+            || (self.dtype != DataType::Float32 && !matches!(self.update, StateUpdate::Replace))
+        {
             return None;
         }
         match self.update {
@@ -340,6 +346,7 @@ impl NativeStateBinding {
             }
             _ => None,
         }
+        .map(|shape| (self.dtype, shape))
     }
 
     pub fn validate_shape(

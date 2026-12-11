@@ -81,6 +81,10 @@ impl SharedBackend {
                     "Metal shared cache cannot allocate FP32 shape {shape:?}"
                 ))
             })?;
+        self.allocate_bytes(shape, bytes)
+    }
+
+    fn allocate_bytes(self: &Arc<Self>, shape: Vec<usize>, bytes: usize) -> Result<SharedTensor> {
         let mut data = std::ptr::null_mut();
         let mut error = [0; 1024];
         // SAFETY: the backend writes only through the live output slots.
@@ -261,6 +265,20 @@ impl Drop for SharedScratch {
     }
 }
 
+fn shared_element_size(dtype: i32) -> Option<usize> {
+    match dtype {
+        dtype if dtype == DataType::Float32.to_onnx() => Some(size_of::<f32>()),
+        dtype if dtype == DataType::Float16.to_onnx() => Some(size_of::<u16>()),
+        _ => None,
+    }
+}
+
+/// Queries the storage types accepted by a discovered Drift Metal allocator.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_shared_tensor_supports_dtype(context: *mut c_void, dtype: i32) -> i32 {
+    i32::from(!context.is_null() && shared_element_size(dtype).is_some())
+}
+
 unsafe extern "C" fn allocate_shared(
     context: *mut c_void,
     dtype: i32,
@@ -271,12 +289,11 @@ unsafe extern "C" fn allocate_shared(
     capacity: usize,
 ) -> i32 {
     ffi_status(error, capacity, || {
-        let width = size_of::<f32>();
-        if dtype != DataType::Float32.to_onnx() || bytes == 0 || !bytes.is_multiple_of(width) {
-            return Err(format!(
-                "Drift Metal shared tensors require nonempty dense FP32 storage, got ONNX dtype {dtype} and {bytes} bytes"
-            ));
-        }
+        let width = shared_element_size(dtype)
+            .filter(|width| bytes != 0 && bytes.is_multiple_of(*width))
+            .ok_or_else(|| format!(
+                "Drift Metal shared tensors require nonempty dense FP32 or FP16 storage, got ONNX dtype {dtype} and {bytes} bytes"
+            ))?;
         if context.is_null() || owner.is_null() || data.is_null() {
             return Err(
                 "Drift shared tensor allocation requires a context and both output slots".into(),
@@ -285,7 +302,7 @@ unsafe extern "C" fn allocate_shared(
         // SAFETY: context is the live allocator owner transferred during discovery.
         let allocator = unsafe { &*context.cast::<Arc<SharedBackend>>() };
         let tensor = allocator
-            .allocate(vec![bytes / width])
+            .allocate_bytes(vec![bytes / width], bytes)
             .map_err(|error| error.to_string())?;
         let address = tensor.as_ptr().cast();
         // SAFETY: the ABI caller supplies these writable output slots.
@@ -314,6 +331,38 @@ unsafe extern "C" fn release_allocator(owner: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the primitive Drift Metal backend"]
+    fn metal_shared_allocator_advertises_and_allocates_fp16() -> Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| invalid("configure the Metal backend for this test"))?;
+        // SAFETY: the test runs with the configured, trusted Metal backend.
+        let allocator = unsafe { SharedBackend::load(Path::new(&path)) }?;
+        let context = std::ptr::from_ref(&allocator).cast_mut().cast();
+        let dtype = DataType::Float16.to_onnx();
+        assert_eq!(nxrt_shared_tensor_supports_dtype(context, dtype), 1);
+        assert_eq!(
+            nxrt_shared_tensor_supports_dtype(context, DataType::Int64.to_onnx()),
+            0
+        );
+        let mut owner = std::ptr::null_mut();
+        let mut data = std::ptr::null_mut();
+        let mut error = [0; 1024];
+        // SAFETY: all ABI pointers refer to live storage for the call.
+        let status = unsafe {
+            allocate_shared(
+                context, dtype, 6, &mut owner, &mut data, error.as_mut_ptr(), error.len(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert!(!owner.is_null() && !data.is_null());
+        // SAFETY: the successful call transferred exactly one owner.
+        let owner = unsafe { Box::from_raw(owner.cast::<SharedScratch>()) };
+        assert_eq!(owner.0.byte_len(), 6);
+        assert_eq!(owner.0.as_ptr().cast::<c_void>(), data);
+        Ok(())
+    }
 
     #[test]
     fn missing_backend_library_names_the_configured_path() {

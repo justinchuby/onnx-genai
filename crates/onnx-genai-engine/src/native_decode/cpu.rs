@@ -1178,7 +1178,6 @@ impl NativeDecodeSession {
         pool: Option<&shared_state_pool::Pool>,
     ) -> anyhow::Result<Vec<Tensor>> {
         let mut scratch = Vec::new();
-        let dtype = DataType::Float32;
         for (slot, output) in session.outputs().iter().enumerate() {
             let Some(state) = present_to_past
                 .get(&output.name)
@@ -1186,7 +1185,7 @@ impl NativeDecodeSession {
             else {
                 continue;
             };
-            let Some(shape) = state.shared_output_shape(total_len) else {
+            let Some((dtype, shape)) = state.shared_output_shape(total_len, allocator) else {
                 continue;
             };
             let Some(bytes) =
@@ -1202,15 +1201,15 @@ impl NativeDecodeSession {
                 )?;
                 Ok((allocator.allocate(dtype, &shape)?, funding))
             })?;
-            scratch.push((slot, output.name.clone(), shape, buffer));
+            scratch.push((slot, output.name.clone(), dtype, shape, buffer));
         }
         if scratch.is_empty() {
             return Ok(session.run(bindings)?);
         }
         let mut external: Vec<_> = scratch
             .iter_mut()
-            .map(|(_, name, shape, buffer)| {
-                onnx_runtime_session::ExternalTensorBinding::output(name, dtype, shape, buffer)
+            .map(|(_, name, dtype, shape, buffer)| {
+                onnx_runtime_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
             })
             .collect();
         // SAFETY: the selected plugin owns these fresh allocations and executes
@@ -1219,7 +1218,7 @@ impl NativeDecodeSession {
             unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
         drop(external);
         let host = session.host_tensor_allocator()?;
-        for (slot, name, shape, buffer) in scratch {
+        for (slot, name, dtype, shape, buffer) in scratch {
             let output = outputs
                 .get_mut(slot)
                 .with_context(|| format!("missing bound state slot '{name}'"))?;
