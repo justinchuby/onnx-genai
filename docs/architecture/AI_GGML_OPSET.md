@@ -87,7 +87,9 @@ Packed `MulMat` accepts optional STRING `activation_arithmetic`.
 The default `float32` computes against decoded weights. With `q8_0`,
 Native CPU quantizes each block of 32 FLOAT activation values to signed
 eight-bit codes and a FLOAT16 scale, then uses scaled integer block
-dots. This mode requires Q4_0 or Q8_0 weights, matching their ggml CPU
+dots. The portable ggml reference rule multiplies by a FLOAT reciprocal
+and rounds halfway values away from zero. Platform-specific llama.cpp
+SIMD quantizers can use a different tie rule. This mode requires Q4_0 or Q8_0 weights, matching their ggml CPU
 dot partners. The output remains FLOAT. Drift Metal does not implement
 this arithmetic mode. Both modes preserve the same input and output
 geometry.

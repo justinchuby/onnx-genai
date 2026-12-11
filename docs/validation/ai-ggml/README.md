@@ -745,8 +745,17 @@ FLOAT to Q8_0 with llama.cpp, producing GGUF SHA-256
 With the same GGUF in both engines and all 211 Native packed
 projections set to `q8_0` activation arithmetic, the prefill logits
 still differed from unmodified llama.cpp (maximum absolute error
-0.822, RMS 0.217). The operator fixture checks the local dot.
-Full-model Q8_0 activation parity remains open.
+0.822, RMS 0.217 in the initial probe). A follow-up at the same
+llama.cpp revision replaced only the ARM runtime Q8_0 quantizer
+with `quantize_row_q8_0_ref`. The two llama.cpp runs differed by
+0.529 maximum absolute and 0.121 RMS on the prefill row. The ARM
+quantizer rounds ties to even and the portable reference rounds
+them away from zero. After aligning Native's reciprocal multiplication
+with the reference, all seven first-layer projections matched the
+scalar-quantizer llama.cpp run within 0.000004 max absolute error.
+The full prefill row still differed by 0.665 maximum absolute and
+0.240 RMS against that scalar-quantizer build. Full-model Q8_0
+activation parity remains open.
 
 Run `"$FIXTURE/ggml_projection" --dense-mul-mat` for FLOAT, FLOAT16
 and BFLOAT16 weight references with FLOAT activations. The rank-four

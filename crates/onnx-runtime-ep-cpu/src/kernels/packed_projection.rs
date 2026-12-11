@@ -181,8 +181,12 @@ fn prepare_activations<'a>(
             target[..2].copy_from_slice(&stored.to_le_bytes());
             target[2..].fill(0);
             if maximum != 0. {
+                // ggml's reference quantizer rounds the FLOAT product with a
+                // reciprocal computed once per block. A division per lane can
+                // move values across a rounding boundary.
+                let inverse = scale.recip();
                 for (target, &value) in target[2..].iter_mut().zip(values) {
-                    *target = ((value / scale).round().clamp(-127., 127.) as i8) as u8;
+                    *target = ((value * inverse).round().clamp(-127., 127.) as i8) as u8;
                 }
             }
             #[cfg(test)]
