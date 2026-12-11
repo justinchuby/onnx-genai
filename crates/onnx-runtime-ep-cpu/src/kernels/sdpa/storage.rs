@@ -214,7 +214,7 @@ fn execute_plan(
     cfg: &SdpaConfig,
     bias: &dyn AttnBias,
     y: &mut [f32],
-    mut capture: Option<&mut QkCapture<'_>>,
+    capture: Option<&mut QkCapture<'_>>,
     bounds: &[(usize, usize)],
     workspace: Option<WorkspaceView>,
 ) -> Result<()> {
@@ -240,7 +240,7 @@ fn execute_plan(
                     bias,
                     0..plan.partitions.rows,
                     y,
-                    capture.as_deref_mut(),
+                    capture,
                     bounds,
                     scratch,
                 );
