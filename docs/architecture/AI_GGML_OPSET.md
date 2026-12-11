@@ -971,7 +971,9 @@ completed down projections for each token.
 
 See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
 for the positional stage attributes and ordering of outputs. The routed
-fusions share `MulMatId` routing semantics. Drift accepts the 28 codecs
+fusions share `MulMatId` routing semantics, including zero expert outputs
+for ID `-1`. A weighted mixture multiplies these zeros by the supplied
+coefficients before reducing. Drift accepts the 28 codecs
 listed under `GetRows` for shared-activation routed projections and
 expert fusions, including mixed-format banks. Q2_K and Q4_K retain
 their specialized sub-block dot products. The

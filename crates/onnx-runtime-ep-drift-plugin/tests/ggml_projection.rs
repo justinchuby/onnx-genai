@@ -1547,7 +1547,7 @@ fn check_mixed_codec_expert_metal(
         .map(|i| ((i % 17) as f32 - 8.) / 2048.)
         .collect();
     let x = Tensor::from_f32(&x_shape, &activation)?;
-    let routes = [1, 1, 0, 0, 0, 0, 1, 1];
+    let routes = [1, -1, 0, 0, 0, 0, 1, -1];
     let ids = Tensor::from_i64(&[2, 4], &routes)?;
     let weights = [0.125, 0.5, -0.25, 0.625, 0.75, 0.125, 0., 0.125];
     let coefficients = Tensor::from_f32(&[2, 4], &weights)?;
@@ -1560,6 +1560,15 @@ fn check_mixed_codec_expert_metal(
     assert_eq!(mixture.len(), 2);
     let mut combined = [0.0f32; 2];
     for (route, &expert) in routes.iter().enumerate() {
+        if expert == -1 {
+            assert_eq!(actual[route].to_bits(), 0);
+            assert!(
+                fused[route * hidden..(route + 1) * hidden]
+                    .iter()
+                    .all(|value| value.to_bits() == 0)
+            );
+            continue;
+        }
         let expert = expert as usize;
         let token = route / 4;
         let row = if per_route {
@@ -1591,6 +1600,26 @@ fn check_mixed_codec_expert_metal(
             "mixture got {value}, expected {expected}"
         );
     }
+    let skipped = Tensor::from_i64(&[2, 4], &[-1; 8])?;
+    let outputs = session.run(&[
+        ("x", &x),
+        ("ids", &skipped),
+        ("coefficients", &coefficients),
+    ])?;
+    for output in outputs {
+        assert!(output.to_vec_f32().iter().all(|value| value.to_bits() == 0));
+    }
+
+    let invalid = Tensor::from_i64(&[2, 4], &[-2, 1, 0, 0, 0, 0, 1, 1])?;
+    let error = session
+        .run(&[
+            ("x", &x),
+            ("ids", &invalid),
+            ("coefficients", &coefficients),
+        ])
+        .err()
+        .expect("reject a negative ID other than -1");
+    assert!(error.to_string().contains("-2"), "{error}");
     Ok(())
 }
 

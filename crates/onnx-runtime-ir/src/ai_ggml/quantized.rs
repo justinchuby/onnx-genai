@@ -159,6 +159,10 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
             MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP,
             [Some(x), Some(gate), Some(ids), Some(up), rest @ ..],
         ) => {
+            lowered.attributes.insert(
+                quantized_grouped::SKIP_MINUS_ONE.into(),
+                crate::Attribute::Int(1),
+            );
             let rank = super::routed_activation_rank(graph, *x, *ids)?;
             port(graph, *x, "activation", &[DataType::Float32], Some(rank))?;
             port(
