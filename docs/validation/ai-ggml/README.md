@@ -719,3 +719,9 @@ The complete mixed GGUF fixture runs with
 `cargo test --locked -p onnx-genai-mobius --test qwen4exp_mixed_native qwen4_mixed_ai_ggml_packed_projections_and_complete_state`.
 It uses the original keyed checkpoint and the independent NumPy oracle
 for both whole and cached chunked execution.
+
+Run `"$FIXTURE/ggml_projection" --dense-mul-mat` for FLOAT, FLOAT16
+and BFLOAT16 weight references with FLOAT activations. The rank-four
+fixture exercises grouped and singleton batch broadcasting. The
+activation values distinguish BFLOAT16 rounding from the FLOAT
+activation path used by FLOAT and FLOAT16 weights.

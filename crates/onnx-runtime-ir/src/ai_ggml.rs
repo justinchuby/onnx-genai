@@ -11,6 +11,7 @@ mod col2im;
 mod conv2d;
 mod conv_transpose;
 mod delta_scan;
+mod dense_projection;
 pub mod geometry;
 mod grouped_attention;
 mod hyper_connections;
@@ -239,6 +240,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
         _ => {}
+    }
+    if node.op_type == MUL_MAT && node.attr("format").is_none() {
+        return dense_projection::lower(graph, node);
     }
     let mut projection = lower_projection(graph, node)?;
     if node.op_type == MUL_MAT_ID {

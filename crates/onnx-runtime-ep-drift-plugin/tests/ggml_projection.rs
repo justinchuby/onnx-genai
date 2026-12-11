@@ -8657,3 +8657,101 @@ fn check_batched_packed_get_rows_reference(
     assert_eq!(verified, 56 * dtypes.len());
     Ok(())
 }
+
+#[test]
+fn ggml_dense_mul_mat_cpu() -> anyhow::Result<()> {
+    check_dense_mul_mat(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_dense_mul_mat_metal() -> anyhow::Result<()> {
+    check_dense_mul_mat(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_dense_mul_mat(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let x_shape = [4, 2, 1, 3];
+    let w_shape = [2, 1, 2, 3];
+    let y_shape = [4, 2, 1, 2];
+    let weights = [1., 2., -1., -3., 1., 0.5, 2., 0., 1., 0.5, -2., 3.];
+    let input: Vec<_> = (0..24).map(|i| (i as f32 - 10.) * 0.137).collect();
+    let activation = Tensor::from_f32(&x_shape, &input)?;
+    // ggml_projection --dense-mul-mat. All weight values are exactly
+    // representable in the three storage types, so the BF16 difference
+    // isolates rounding of the activation before the dot product.
+    let expected_float = [
+        -2.74, 2.329, -1.918, 1.7125, -1.096, 1.096, -0.274, 0.4795, 1.096, 0.959, 2.329, 1.5755,
+        3.562, 2.192, 4.795, 2.8085,
+    ];
+    let expected_bf16 = [
+        -2.7421875,
+        2.3203125,
+        -1.91796875,
+        1.720703125,
+        -1.09375,
+        1.09375,
+        -0.2734375,
+        0.478515625,
+        1.09375,
+        0.95703125,
+        2.328125,
+        1.583984375,
+        3.5546875,
+        2.1796875,
+        4.796875,
+        2.81640625,
+    ];
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
+        let w = graph.create_named_value("w", dtype, static_shape(w_shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(y_shape));
+        graph.add_input(x);
+        graph.add_input(w);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        let mut invalid = graph.clone();
+        invalid
+            .value_mut(w)
+            .set_tensor_facts(dtype, static_shape([3, 1, 2, 3]));
+        let error =
+            ai_ggml::lower(&mut invalid, &node).expect_err("reject fractional group broadcast");
+        assert!(error.contains("multiple of W axis"), "{error}");
+        graph.insert_node(node);
+
+        let bytes: Vec<_> = weights
+            .into_iter()
+            .flat_map(|value: f32| match dtype {
+                DataType::Float16 => half::f16::from_f32(value).to_le_bytes().to_vec(),
+                DataType::BFloat16 => half::bf16::from_f32(value).to_le_bytes().to_vec(),
+                _ => value.to_le_bytes().to_vec(),
+            })
+            .collect();
+        let weights = Tensor::from_raw(dtype, w_shape.to_vec(), &bytes)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile dense MulMat with {dtype:?} weights"))?;
+        let outputs = session
+            .run(&[("x", &activation), ("w", &weights)])
+            .with_context(|| format!("run dense MulMat with {dtype:?} weights"))?;
+        assert_eq!(outputs[0].shape, y_shape);
+        let expected = if dtype == DataType::BFloat16 {
+            expected_bf16
+        } else {
+            expected_float
+        };
+        for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 2e-6,
+                "{dtype:?}: {actual} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}

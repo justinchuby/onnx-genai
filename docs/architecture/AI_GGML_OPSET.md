@@ -74,7 +74,18 @@ product against the same packed bank. Lowering flattens the leading axes
 for the packed kernel and restores them on Y. Native CPU and Drift Metal
 decode weight blocks during projection. Metal supports the 28 registered
 codecs for FLOAT output and uses a dedicated vectorized path for Q8_0.
-Dense floating-point weights can use standard ONNX MatMul.
+Dense `MulMat(X, W)` uses no attributes. W has shape `[...,N,K]`
+with FLOAT, FLOAT16 or BFLOAT16 storage. X has shape `[...,K]` with
+the same types. BFLOAT16 weights require FLOAT or BFLOAT16 X.
+Like ggml's CPU dot products, FLOAT and FLOAT16 weights use FLOAT
+activations after widening, while BFLOAT16 weights round X to
+BFLOAT16 before multiplication. Results are FLOAT.
+
+Weight batch axes right-align to the batch axes of X. A singleton
+weight batch broadcasts, and larger corresponding X batch axes
+must be whole multiples of the weight extent. Repeated weights are
+placed in contiguous groups along each expanded axis. The final
+axes of X and Y are K and N respectively.
 
 ## OutProd (version 1)
 

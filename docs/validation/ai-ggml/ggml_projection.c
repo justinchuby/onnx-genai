@@ -2086,7 +2086,33 @@ static void packed_get_rows_codec_reference(void) {
     ggml_backend_free(cpu);
 }
 
+static void dense_mul_mat_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize dense MulMat graph");
+    const float weights[] = {1, 2, -1, -3, 1, .5f, 2, 0, 1, .5f, -2, 3};
+    struct ggml_tensor *x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 1, 2, 4);
+    for (int i = 0; i < 24; ++i) ((float *)x->data)[i] = (i - 10) * .137f;
+    const enum ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16};
+    for (int t = 0; t < 3; ++t) {
+        struct ggml_tensor *w = ggml_new_tensor_4d(ctx, types[t], 3, 2, 1, 2);
+        if (t == 0) memcpy(w->data, weights, sizeof(weights));
+        else ggml_get_type_traits(types[t])->from_float_ref(weights, w->data, 12);
+        struct ggml_tensor *out = ggml_mul_mat(ctx, w, x);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU dense MulMat failed");
+        for (int i = 0; i < 16; ++i) printf("%.9g, ", ((const float *)out->data)[i]);
+        puts("");
+    }
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--dense-mul-mat") == 0) {
+        dense_mul_mat_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--packed-get-rows-codecs") == 0) {
         packed_get_rows_codec_reference();
         return 0;
