@@ -1005,3 +1005,52 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
+    let weights: Vec<u8> = [1, 2, 3, 4]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    let provider = Arc::new(CpuExecutionProvider::new()?);
+    for (shape, scale, expected) in [
+        (&[][..], &[0.5][..], [48., 64., 16., 32., 48., 64.]),
+        (&[1][..], &[0.5][..], [48., 64., 16., 32., 48., 64.]),
+        (&[2][..], &[2., 0.5][..], [48., 64., 64., 128., 48., 64.]),
+        (
+            &[2, 2][..],
+            &[2., -1., 0.5, 3.][..],
+            [48., 384., 64., -64., 48., 384.],
+        ),
+    ] {
+        let mut graph = graph(weights.clone(), true, [2, 2, 32], 3, "gguf:q8_0");
+        let shape_ir = static_shape(shape.iter().copied());
+        let scale_id = graph.create_named_value("scale", DataType::Float32, shape_ir);
+        graph.add_input(scale_id);
+        let id = graph.nodes.keys().next().unwrap();
+        let mut node = graph.node(id).clone();
+        node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
+        assert!(
+            ai_ggml::lower(&mut graph, &node)
+                .unwrap_err()
+                .contains("weight scale")
+        );
+        node.inputs.push(Some(scale_id));
+        graph.replace_node(id, node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile MulMatIdExt with scale shape {shape:?}"))?;
+        let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+        let ids = Tensor::from_raw(
+            DataType::Int32,
+            vec![1, 3],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        )?;
+        let scale = Tensor::from_f32(shape, scale)?;
+        let actual = session.run(&[("x", &x), ("ids", &ids), ("scale", &scale)])?;
+        assert_eq!(actual[0].to_vec_f32(), expected, "scale shape {shape:?}");
+    }
+    Ok(())
+}

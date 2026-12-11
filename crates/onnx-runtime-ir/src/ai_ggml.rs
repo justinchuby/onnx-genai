@@ -15,6 +15,7 @@ pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
+pub const MUL_MAT_ID_EXT: &str = "MulMatIdExt";
 pub const REGLU: &str = "ReGLU";
 pub const SWIGLU_CLAMP: &str = "SwiGLUClamp";
 pub const SWIGLU_OAI: &str = "SwiGLUOai";
@@ -40,11 +41,16 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         REGLU | SWIGLU | SWIGLU_CLAMP | SWIGLU_OAI | GEGLU | GEGLU_ERF | GEGLU_QUICK => {
             return lower_glu(graph, node);
         }
+        MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
         _ => {}
     }
+    lower_projection(graph, node)
+}
+
+fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     let (x, bank, routes, op) = match (node.op_type.as_str(), node.inputs.as_slice()) {
         (MUL_MAT, [Some(x), Some(bank)]) => (*x, *bank, None, packed_matmul::OP),
         (MUL_MAT_ID, [Some(x), Some(bank), Some(routes)]) => {
@@ -142,6 +148,74 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
+fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let [Some(x), Some(bank), Some(ids), Some(scale)] = node.inputs.as_slice() else {
+        return Err("provide X, packed weights, expert IDs, and weight scale; activation scaling has no ai.ggml-1 signature".into());
+    };
+    let mut projection = node.clone();
+    projection.op_type = MUL_MAT_ID.into();
+    projection.inputs = vec![Some(*x), Some(*bank), Some(*ids)];
+    let mut projection = lower_projection(graph, &projection)?;
+    let metadata = Metadata::from_node(&projection)?;
+    let &[experts, channels, _] = metadata.shape() else {
+        unreachable!("validated routed projection has a rank-three bank");
+    };
+    let scale_value = graph.value(*scale);
+    if scale_value.dtype != DataType::Float32 {
+        return Err(format!(
+            "weight scale has type {:?}; bind FLOAT",
+            scale_value.dtype
+        ));
+    }
+    let shape = scale_value
+        .tensor_shape()
+        .ok_or("declare weight scale shape")?;
+    let scale_rank = match shape.as_slice() {
+        [] => 0,
+        [count] if count.as_static() == Some(1) => 0,
+        [count] if count.as_static() == Some(experts) => 1,
+        [count, width]
+            if count.as_static() == Some(experts) && width.as_static() == Some(channels) =>
+        {
+            2
+        }
+        _ => {
+            return Err(format!(
+                "weight scale shape {shape:?}; provide a scalar, [1], [{experts}], or [{experts}, {channels}]"
+            ));
+        }
+    };
+
+    let intermediate = graph.create_value(DataType::Float32, vec![]);
+    graph.mark_value_shape_unknown(intermediate);
+    projection.outputs = vec![Some(intermediate)];
+    graph
+        .opset_imports
+        .entry(RUNTIME_DOMAIN.into())
+        .or_insert(1);
+    graph.insert_node(projection);
+
+    let scale = if scale_rank == 0 {
+        *scale
+    } else {
+        let selected = emit_float_node(graph, "Gather", 13, vec![Some(*scale), Some(*ids)]);
+        if scale_rank == 1 {
+            let axis =
+                inline_constant(graph, DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec());
+            emit_float_node(graph, "Unsqueeze", 13, vec![Some(selected), Some(axis)])
+        } else {
+            selected
+        }
+    };
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    lowered.op_type = "Mul".into();
+    lowered.version = Some(14);
+    lowered.attributes.clear();
+    lowered.inputs = vec![Some(intermediate), Some(scale)];
+    Ok(lowered)
+}
+
 fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let ([Some(gate), Some(up)], [Some(output)]) =
         (node.inputs.as_slice(), node.outputs.as_slice())
@@ -199,21 +273,21 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     lowered.domain.clear();
     lowered.attributes.clear();
     if node.op_type == REGLU {
-        let activated = emit_glu_node(graph, "Relu", 14, vec![Some(gate_id)]);
+        let activated = emit_float_node(graph, "Relu", 14, vec![Some(gate_id)]);
         lowered.inputs[0] = Some(activated);
         lowered.op_type = "Mul".into();
         lowered.version = Some(14);
     } else if let Some(limit) = limit {
         let high = glu_scalar(graph, limit);
         let low = glu_scalar(graph, -limit);
-        let gate = emit_glu_node(graph, "Clip", 13, vec![Some(gate_id), None, Some(high)]);
-        let up = emit_glu_node(graph, "Clip", 13, vec![Some(up_id), Some(low), Some(high)]);
+        let gate = emit_float_node(graph, "Clip", 13, vec![Some(gate_id), None, Some(high)]);
+        let up = emit_float_node(graph, "Clip", 13, vec![Some(up_id), Some(low), Some(high)]);
         let up = if let Some(alpha) = alpha {
             lowered
                 .attributes
                 .insert("alpha".into(), Attribute::Float(alpha));
             let one = glu_scalar(graph, 1.);
-            emit_glu_node(graph, "Add", 14, vec![Some(up), Some(one)])
+            emit_float_node(graph, "Add", 14, vec![Some(up), Some(one)])
         } else {
             up
         };
@@ -240,7 +314,7 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
-fn emit_glu_node(
+fn emit_float_node(
     graph: &mut Graph,
     op: &str,
     version: i64,
@@ -255,16 +329,24 @@ fn emit_glu_node(
 }
 
 fn glu_scalar(graph: &mut Graph, value: f32) -> ValueId {
-    let scalar = graph.create_value(DataType::Float32, vec![]);
-    graph.initializers.insert(
-        scalar,
-        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
-            DataType::Float32,
-            vec![],
-            value.to_le_bytes().to_vec(),
-        ))),
+    inline_constant(
+        graph,
+        DataType::Float32,
+        vec![],
+        value.to_le_bytes().to_vec(),
+    )
+}
+
+fn inline_constant(graph: &mut Graph, dtype: DataType, dims: Vec<usize>, data: Vec<u8>) -> ValueId {
+    let value = graph.create_value(
+        dtype,
+        dims.iter().copied().map(crate::Dim::Static).collect(),
     );
-    scalar
+    graph.initializers.insert(
+        value,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(dtype, dims, data))),
+    );
+    value
 }
 
 // The wire contract is a value update. Physical aliasing still requires an

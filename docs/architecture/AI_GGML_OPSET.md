@@ -24,15 +24,25 @@ order. A backend may decline unsupported formats or geometries.
 
 This signature corresponds to ggml `MUL_MAT_ID` with one activation per token
 broadcast across all selections. It excludes per-selection activations,
-negative sentinel IDs, and the optional arithmetic scale operands of
-`ggml_mul_mat_id_ext`. Exporters must reject these forms when producing
-`MulMatId-1`. ggml enum values, pointers, strides, and opaque op parameter
+negative sentinel IDs, and arithmetic scaling. Use `MulMatIdExt-1`
+for a packed projection with weight scaling. ggml enum values, pointers, strides, and opaque op parameter
 arrays have no wire representation in this domain.
 
 The source loader retains the public operator. Native execution lowers it to the
 existing typed packed grouped projection with the same input and output values.
 Metal and CPU use their existing packed kernels. A future version can add other
 operators after their layout, state, and numerical contracts have been tested.
+
+## MulMatIdExt (version 1)
+
+Takes the three `MulMatId` operands followed by a required FLOAT weight
+scale. The scale is a scalar, `[1]`, `[E]`, or `[E,N]`. The latter two
+forms select one value or one output-channel row by expert ID for every
+route. The selected scale multiplies the completed FLOAT dot product.
+The lowering keeps the original packed projection and applies a
+standard ONNX Gather, Unsqueeze when needed, and Mul. Exporters must
+omit the ggml activation-scale form. The pinned ggml CPU implementation
+accepts that operand and leaves its value unused.
 
 ## MulMat (version 1)
 
@@ -153,7 +163,7 @@ leaves backend fusion to the execution provider.
 ## Coverage gaps
 
 The compact v1 signatures still leave per-selection input activations,
-scaled `MUL_MAT_ID_EXT`, indexed KV attention, and Gated Delta Net replay
+`MUL_MAT_ID_EXT` activation scales, indexed KV attention, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. Drift's packed
 rank-two projection path is currently Q8_0 and packed `GetRows` has no

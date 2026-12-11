@@ -173,6 +173,12 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_scaled_projection_cpu` checks scalar, singleton, per-expert,
+  and per-channel-per-expert scales using packed Q8_0 weights and a
+  repeated, nonmonotonic route sequence. Direct pinned ggml CPU
+  execution with the equivalent FLOAT weights returned the same
+  arrays for the three weight scale modes. Adding a scalar activation
+  scale in ggml CPU left the result unchanged.
 - `ggml_split_glu_cpu` checks all seven split GLU variants against
   analytic FLOAT values, including asymmetric gate clipping and the
   OpenAI-style offset. It also checks errors for a missing clip limit.
