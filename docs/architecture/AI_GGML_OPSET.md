@@ -87,7 +87,7 @@ upstream OutProd implementation.
 ## Conv2d and Conv2dDw (version 1)
 
 These operators correspond to ggml's direct 2D convolution. Inputs
-are weights W followed by FLOAT activations X in `[N,C,H,W]) layout.
+are weights W followed by FLOAT activations X in `[N,C,H,W]` layout.
 `Conv2d` accepts FLOAT or FLOAT16 weights in `[O,C,KH,KW]`.
 `Conv2dDw` accepts FLOAT, FLOAT16, or BFLOAT16 weights in
 `[C,1,KH,KW]` and has one output channel per input channel.
@@ -547,6 +547,9 @@ value. Native lowering uses versioned standard ONNX operators and
 leaves backend fusion to the execution provider.
 
 ## Coverage gaps
+
+See the [pinned upstream coverage audit](../validation/ai-ggml/COVERAGE.md)
+for operator, subtype, packed format, and backend verification status.
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales outside their scope. `SetRows` preserves functional output semantics. On

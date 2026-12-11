@@ -1,5 +1,8 @@
 # Qwen4 packed expert projection experiment
 
+See the [pinned upstream coverage audit](COVERAGE.md) for the operator
+inventory and its relation to these fixtures.
+
 Compare three paths with the same byte-encoded `blk.0.ffn_gate_exps.weight`
 bank, one fixed Float32 activation row, and eight fixed expert IDs.
 
