@@ -2435,11 +2435,31 @@ mod tests {
             sib_cached_graph.add_input(cmx);
             let cwq = add_packed_init(&mut sib_cached_graph, 64, 256, b"gguf:q4_k");
             let cwk = add_packed_init(&mut sib_cached_graph, 32, 256, b"gguf:q6_k");
-            let cyq = emit_typed_bqmm(&mut sib_cached_graph, dtype, cmx, cwq, 256, 64, b"gguf:q4_k", static_shape([2, 64]));
-            let cyk = emit_typed_bqmm(&mut sib_cached_graph, dtype, cmx, cwk, 256, 32, b"gguf:q6_k", static_shape([2, 32]));
+            let cyq = emit_typed_bqmm(
+                &mut sib_cached_graph,
+                dtype,
+                cmx,
+                cwq,
+                256,
+                64,
+                b"gguf:q4_k",
+                static_shape([2, 64]),
+            );
+            let cyk = emit_typed_bqmm(
+                &mut sib_cached_graph,
+                dtype,
+                cmx,
+                cwk,
+                256,
+                32,
+                b"gguf:q6_k",
+                static_shape([2, 32]),
+            );
             sib_cached_graph.add_output(cyq);
             sib_cached_graph.add_output(cyk);
-            CpuBlockQuantizedSiblingFusion.run(&mut sib_cached_graph, &ctx).unwrap();
+            CpuBlockQuantizedSiblingFusion
+                .run(&mut sib_cached_graph, &ctx)
+                .unwrap();
             assert_eq!(
                 sib_cached_graph.nodes.len(),
                 2,

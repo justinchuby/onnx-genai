@@ -1860,8 +1860,7 @@ mod gated {
                         Math::GeGlu { tanh } => {
                             for ((o, &xv), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
                                 let v = if tanh {
-                                    ((GELU_TANH_SCALE as f32)
-                                        * (xv + 0.044715_f32 * xv * xv * xv))
+                                    ((GELU_TANH_SCALE as f32) * (xv + 0.044715_f32 * xv * xv * xv))
                                         .tanh()
                                 } else {
                                     libm::erff(xv / (std::f64::consts::SQRT_2 as f32))

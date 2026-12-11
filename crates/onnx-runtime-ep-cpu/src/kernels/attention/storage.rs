@@ -180,7 +180,8 @@ impl<'a> Cache<'a> {
         self.shape
     }
 
-    pub(crate) fn dtype(&self) -> DataType {
+    #[cfg(test)]
+    fn dtype(&self) -> DataType {
         self.dtype
     }
 

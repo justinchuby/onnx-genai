@@ -4,10 +4,10 @@ use onnx_runtime_ep_api::{EpError, Result, TensorView};
 use onnx_runtime_ir::dequantize_packed::Metadata;
 use rayon::prelude::*;
 
-#[cfg(target_arch = "aarch64")]
-mod neon;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 pub(super) struct Prepared<'a> {
     view: &'a TensorView<'a>,

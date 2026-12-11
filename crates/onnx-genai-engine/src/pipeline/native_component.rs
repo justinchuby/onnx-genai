@@ -675,9 +675,13 @@ fn run_native_component_host(
     let input_span = trace
         .as_ref()
         .map(|trace| trace.span("native.input_bridge", "workflow"));
-    let borrow_inputs = matches!(input_lifetime, NativeHostInvocationStorage::CompletedReusable)
-        && matches!(&native.host_input_lifetime, NativeHostInputBinding::Ordinary)
-        && private_host_funding.is_none()
+    let borrow_inputs = matches!(
+        input_lifetime,
+        NativeHostInvocationStorage::CompletedReusable
+    ) && matches!(
+        &native.host_input_lifetime,
+        NativeHostInputBinding::Ordinary
+    ) && private_host_funding.is_none()
         && native.session.device_id().is_host_accessible()
         && native.session.heterogeneous_placement_report().is_none();
     let shapes = if borrow_inputs {

@@ -236,7 +236,9 @@ fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
             };
             assert!(
                 peer.adopt_shareable_constant_state(
-                    kernel.shareable_constant_state().expect("retain integer repacks")
+                    kernel
+                        .shareable_constant_state()
+                        .expect("retain integer repacks")
                 )
                 .unwrap()
             );

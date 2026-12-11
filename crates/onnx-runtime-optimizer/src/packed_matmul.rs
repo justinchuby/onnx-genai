@@ -432,8 +432,7 @@ fn extend_swiglu(
     graph: &Graph,
     captured: &std::collections::HashSet<ValueId>,
     siblings: &[Sibling],
-    projection_group: &Node,
-    members: &[NodeId],
+    proposal: &ClosedReplacement,
     matcher: &MatchSession<'_>,
     accepts: fn(&Node) -> bool,
     parallel_inputs: &std::collections::HashSet<ValueId>,
@@ -516,7 +515,7 @@ fn extend_swiglu(
                     {
                         continue;
                     }
-                    let mut fused = projection_group.clone();
+                    let mut fused = proposal.replacement.clone();
                     fused.id = down.id;
                     fused.inputs.push(Some(*bank));
                     fused.outputs = siblings
@@ -534,7 +533,7 @@ fn extend_swiglu(
                             i64::try_from(down_width).ok()?,
                         ]),
                     );
-                    let mut source_nodes = members.to_vec();
+                    let mut source_nodes = proposal.source_nodes.clone();
                     source_nodes.extend(down_nodes);
                     source_nodes.extend([swish.id, mul.id, down.id]);
                     source_nodes.sort_unstable();
@@ -811,23 +810,26 @@ impl ParallelPackedMatMulFusion {
                             .collect(),
                     ),
                 );
+                let proposal = ClosedReplacement {
+                    source_nodes: members,
+                    replacement: fused,
+                };
                 if let Some(chain) = extend_swiglu(
                     graph,
                     &captured,
                     siblings,
-                    &fused,
-                    &members,
+                    &proposal,
                     &matcher,
                     self.accepts,
                     &parallel_inputs,
                 ) {
                     return Some(chain);
                 }
-                (matcher.first_escaping_use(&members, &outputs).is_none() && (self.accepts)(&fused))
-                    .then_some(ClosedReplacement {
-                        source_nodes: members,
-                        replacement: fused,
-                    })
+                (matcher
+                    .first_escaping_use(&proposal.source_nodes, &outputs)
+                    .is_none()
+                    && (self.accepts)(&proposal.replacement))
+                .then_some(proposal)
             };
             for candidates in siblings.chunks(8) {
                 if candidates.len() > 4

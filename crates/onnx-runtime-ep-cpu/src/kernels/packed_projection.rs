@@ -1,6 +1,8 @@
 //! Shared explicit packed-projection arithmetic and caller-lane demand.
 use super::block_quantized_matmul::{BlockFormat, linear_packed_prepared, projection_plan};
-use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch, dispatch_decoded_columns};
+use super::decoded_projection::{
+    DecodedProjectionPlan, ProjectionScratch, dispatch_decoded_columns,
+};
 use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout};
 use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 

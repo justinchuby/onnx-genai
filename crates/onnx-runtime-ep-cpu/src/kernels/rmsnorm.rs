@@ -1689,8 +1689,8 @@ mod tests {
         for g in 0..groups {
             let base = g * norm_size;
             let row = &x_values[base..base + norm_size];
-            let inv_rms =
-                1.0 / (crate::kernels::simd_sumsq::sum_of_squares(row) / norm_size as f32 + 1e-5)
+            let inv_rms = 1.0
+                / (crate::kernels::simd_sumsq::sum_of_squares(row) / norm_size as f32 + 1e-5)
                     .sqrt();
             crate::kernels::simd_normalize::normalize_and_scale(
                 row,

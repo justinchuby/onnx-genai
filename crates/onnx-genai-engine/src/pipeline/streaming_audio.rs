@@ -1010,12 +1010,9 @@ mod tests {
             .flat_map(|offset| (0..12).map(move |book| (book + offset) % 8))
             .collect::<Vec<i64>>();
 
-        for (temperature, penalty, top_k) in [
-            (0., 2., 1),
-            (0.75, 2., 1),
-            (1.25, 0.5, 0),
-            (0.75, 2., 8),
-        ] {
+        for (temperature, penalty, top_k) in
+            [(0., 2., 1), (0.75, 2., 1), (1.25, 0.5, 0), (0.75, 2., 8)]
+        {
             let params = [
                 ("codebooks", ScalarValue::Integer(12)),
                 ("vocabulary", ScalarValue::Integer(8)),
@@ -1094,7 +1091,10 @@ mod tests {
                 "mask_sample",
                 &params,
                 BTreeMap::from([
-                    ("codes", Value::alias_with_shape(codes.clone(), &[3]).unwrap()),
+                    (
+                        "codes",
+                        Value::alias_with_shape(codes.clone(), &[3]).unwrap(),
+                    ),
                     ("order", integers(vec![0, 1, 2]).unwrap()),
                     ("schedule", integers(vec![2, 1]).unwrap()),
                     ("round", integer(0).unwrap()),

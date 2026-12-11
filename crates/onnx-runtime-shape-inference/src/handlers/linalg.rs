@@ -148,12 +148,13 @@ fn validate_fused_packed_metadata(
             detail,
         },
     )?;
-    let formats = ctx.node.attr("formats").ok_or_else(|| {
-        ShapeInferError::MissingAttribute {
+    let formats = ctx
+        .node
+        .attr("formats")
+        .ok_or_else(|| ShapeInferError::MissingAttribute {
             op: ctx.node.op_type.clone(),
             attr: "formats".into(),
-        }
-    })?;
+        })?;
     let Attribute::Strings(fmt_list) = formats else {
         return Err(ShapeInferError::Invalid {
             op: ctx.node.op_type.clone(),
@@ -189,9 +190,7 @@ fn validate_fused_packed_metadata(
             if !matches!(std::str::from_utf8(entry), Ok("float32" | "q8_0" | "q8_k")) {
                 return Err(ShapeInferError::Invalid {
                     op: ctx.node.op_type.clone(),
-                    detail: format!(
-                        "bank_arithmetics[{idx}] must be 'float32', 'q8_0', or 'q8_k'"
-                    ),
+                    detail: format!("bank_arithmetics[{idx}] must be 'float32', 'q8_0', or 'q8_k'"),
                 });
             }
         }
@@ -232,7 +231,10 @@ fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), Shape
         require_u8_weight_slot(ctx, 1 + 2 * bank_idx)?;
     }
 
-    let (Some(x_shape), Some(dtype)) = (ctx.input_shape(0).map(<[DimExpr]>::to_vec), ctx.input_dtype(0)) else {
+    let (Some(x_shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
         return Ok(());
     };
     let Some((last, prefix)) = x_shape.split_last() else {
@@ -288,7 +290,10 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
         require_u8_weight_slot(ctx, 3)?;
     }
 
-    let (Some(mut shape), Some(dtype)) = (ctx.input_shape(0).map(<[DimExpr]>::to_vec), ctx.input_dtype(0)) else {
+    let (Some(mut shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
         return Ok(());
     };
     let Some(last) = shape.last_mut() else {
@@ -349,10 +354,12 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             detail,
         },
     )?;
-    let history = dil.history(conv_kernel).map_err(|detail| ShapeInferError::Invalid {
-        op: ctx.node.op_type.clone(),
-        detail,
-    })?;
+    let history = dil
+        .history(conv_kernel)
+        .map_err(|detail| ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        })?;
     let expected_banks = if has_out_proj { 2 } else { 1 };
     validate_fused_packed_metadata(ctx, expected_banks)?;
     require_u8_weight_slot(ctx, 1)?;
@@ -360,7 +367,10 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
         require_u8_weight_slot(ctx, 4)?;
     }
 
-    let (Some(x_shape), Some(dtype)) = (ctx.input_shape(0).map(<[DimExpr]>::to_vec), ctx.input_dtype(0)) else {
+    let (Some(x_shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
         return Ok(());
     };
     if x_shape.len() != 3 {
@@ -382,7 +392,11 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
     ctx.set_output(
         0,
         dtype,
-        vec![x_shape[0].clone(), x_shape[1].clone(), DimExpr::constant(n_out)],
+        vec![
+            x_shape[0].clone(),
+            x_shape[1].clone(),
+            DimExpr::constant(n_out),
+        ],
     );
     if ctx.num_outputs() >= 2 {
         ctx.set_output(

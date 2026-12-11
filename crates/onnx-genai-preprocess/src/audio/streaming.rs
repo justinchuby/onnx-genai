@@ -2,7 +2,11 @@ use super::{
     AnalysisWindow, AudioPreprocessError, CenterPadding, Complex32, Fft, FftPlanner, LogMelConfig,
     LogMelExtractor, LogMelFeatures,
 };
-use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 
 fn invalid(message: impl Into<String>) -> AudioPreprocessError {
     AudioPreprocessError::InvalidConfig(message.into())
@@ -201,13 +205,13 @@ struct IstftSetup {
     window: Vec<f32>,
 }
 
-// Bound retention to one small plan per calling thread, not one per geometry
-// or conversation. This limits caching only, not admitted synthesis geometry.
+// Retain one small immutable plan process-wide, independent of worker count.
+// Active streams own their setup; larger geometries remain supported uncached.
 const MAX_CACHED_ISTFT_FFT_LEN: usize = 4096;
 
-thread_local! {
-    static ISTFT_SETUP: RefCell<Option<Arc<IstftSetup>>> = const { RefCell::new(None) };
-}
+struct IstftSetupCache(Mutex<Option<Arc<IstftSetup>>>);
+
+static ISTFT_SETUP: IstftSetupCache = IstftSetupCache(Mutex::new(None));
 
 impl IstftSetup {
     fn new(config: StreamingIstftConfig) -> Arc<Self> {
@@ -219,29 +223,29 @@ impl IstftSetup {
                 .collect(),
         })
     }
+}
 
-    fn get(config: StreamingIstftConfig) -> Arc<Self> {
+impl IstftSetupCache {
+    fn get(&self, config: StreamingIstftConfig) -> Result<Arc<IstftSetup>, AudioPreprocessError> {
         if config.n_fft > MAX_CACHED_ISTFT_FFT_LEN {
-            return Self::new(config);
+            return Ok(IstftSetup::new(config));
         }
-        ISTFT_SETUP
-            .try_with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if let Some(setup) = slot.as_ref().filter(|setup| setup.config == config) {
-                    return Arc::clone(setup);
-                }
-                let setup = Self::new(config);
-                *slot = Some(Arc::clone(&setup));
-                setup
-            })
-            .unwrap_or_else(|_| Self::new(config))
+        let mut slot = self.0.lock().map_err(|_| invalid(
+            "inverse STFT setup cache was poisoned by a failed setup; restart the runtime before retrying synthesis"
+        ))?;
+        if let Some(setup) = slot.as_ref().filter(|setup| setup.config == config) {
+            return Ok(Arc::clone(setup));
+        }
+        let setup = IstftSetup::new(config);
+        *slot = Some(Arc::clone(&setup));
+        Ok(setup)
     }
 }
 
 /// Polar `[frames, 2*bins]` spectra to normalized mono PCM. The first half of
 /// each frame is log magnitude, the second is angle in radians.
 /// Streams keep their own overlap state and FFT work buffers, even when they
-/// reuse immutable setup on the same thread.
+/// reuse immutable setup across threads.
 pub struct StreamingIstft {
     setup: Arc<IstftSetup>,
     overlap: Vec<f32>,
@@ -312,7 +316,7 @@ impl StreamingIstft {
             ));
         }
         Ok(Self {
-            setup: IstftSetup::get(config),
+            setup: ISTFT_SETUP.get(config)?,
             overlap: vec![0.; config.n_fft],
             envelope: vec![0.; config.n_fft],
             spectrum: Vec::new(),
@@ -631,6 +635,8 @@ mod tests {
             let input = polar(9, n);
             let expected = direct_inverse(&input, n, hop, (n - hop) / 2);
             let mut synth = synthesizer(n, hop);
+            assert_eq!(synth.spectrum.capacity(), 0);
+            assert_eq!(synth.scratch.capacity(), 0);
             let whole = synth.push(&input, true).unwrap();
             assert_eq!(whole.len(), expected.len());
             assert!(
@@ -658,8 +664,6 @@ mod tests {
                     .zip(&whole)
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
-            assert_eq!(synth.spectrum.capacity(), 0);
-            assert_eq!(synth.scratch.capacity(), 0);
             assert!(
                 synth
                     .push(&[], true)
@@ -685,7 +689,6 @@ mod tests {
         let mut pcm_a = a.push(&input_a[..width], false).unwrap();
 
         let mut b = synthesizer(n, 4);
-        assert!(Arc::ptr_eq(&a.setup, &b.setup));
         let mut pcm_b = b.push(&input_b[..2 * width], false).unwrap();
 
         let state_a = a.state();
@@ -703,6 +706,7 @@ mod tests {
 
     #[test]
     fn istft_setup_cache_requires_the_complete_contract_and_retains_one_small_plan() {
+        let cache = IstftSetupCache(Mutex::new(None));
         let base = synthesis_config(16, 4);
         let variants = [
             StreamingIstftConfig { n_fft: 18, ..base },
@@ -738,25 +742,47 @@ mod tests {
             },
         ];
         for variant in variants {
-            let original = StreamingIstft::new(base).unwrap();
-            let changed = StreamingIstft::new(variant).unwrap();
-            assert!(!Arc::ptr_eq(&original.setup, &changed.setup));
-            let matching = StreamingIstft::new(variant).unwrap();
-            assert!(Arc::ptr_eq(&changed.setup, &matching.setup));
-            let returned = StreamingIstft::new(base).unwrap();
-            assert!(!Arc::ptr_eq(&original.setup, &returned.setup));
+            let original = cache.get(base).unwrap();
+            let changed = cache.get(variant).unwrap();
+            assert!(!Arc::ptr_eq(&original, &changed));
+            let matching = cache.get(variant).unwrap();
+            assert!(Arc::ptr_eq(&changed, &matching));
+            let returned = cache.get(base).unwrap();
+            assert!(!Arc::ptr_eq(&original, &returned));
         }
 
-        let small = StreamingIstft::new(base).unwrap();
+        let small = cache.get(base).unwrap();
         let large_config = StreamingIstftConfig {
             n_fft: 2 * MAX_CACHED_ISTFT_FFT_LEN,
             ..base
         };
-        let large = StreamingIstft::new(large_config).unwrap();
-        let other_large = StreamingIstft::new(large_config).unwrap();
-        assert!(!Arc::ptr_eq(&large.setup, &other_large.setup));
-        let matching_small = StreamingIstft::new(base).unwrap();
-        assert!(Arc::ptr_eq(&small.setup, &matching_small.setup));
+        let large = cache.get(large_config).unwrap();
+        let other_large = cache.get(large_config).unwrap();
+        assert!(!Arc::ptr_eq(&large, &other_large));
+        let matching_small = cache.get(base).unwrap();
+        assert!(Arc::ptr_eq(&small, &matching_small));
+    }
+
+    #[test]
+    fn istft_setup_cache_shares_one_retained_plan_across_threads() {
+        let cache = IstftSetupCache(Mutex::new(None));
+        let config = synthesis_config(16, 4);
+        let original = cache.get(config).unwrap();
+        std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| scope.spawn(|| cache.get(config).unwrap()))
+                .collect::<Vec<_>>();
+            for worker in workers {
+                assert!(Arc::ptr_eq(&original, &worker.join().unwrap()));
+            }
+        });
+        let old = Arc::downgrade(&original);
+        drop(original);
+        cache.get(synthesis_config(18, 4)).unwrap();
+        assert!(
+            old.upgrade().is_none(),
+            "replacement must release the sole retained cache entry"
+        );
     }
 
     #[test]

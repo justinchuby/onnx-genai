@@ -672,10 +672,20 @@ fn is_target_root(dir: &Path) -> bool {
 /// expected `.../<profile>/deps/<bin>` shape (e.g. a binary copied elsewhere).
 pub fn build_layout() -> Option<BuildLayout> {
     let exe = std::env::current_exe().ok()?;
+    build_layout_from_exe(&exe)
+}
+
+fn build_layout_from_exe(exe: &Path) -> Option<BuildLayout> {
     let deps_dir = exe.parent()?;
     // Integration tests live in `deps/`; a plain `--bin` lives directly in the
     // profile dir. Accept both.
-    let profile_dir = if deps_dir.file_name().map(|n| n == "deps").unwrap_or(false) {
+    let profile_dir = if deps_dir.file_name().map(|n| n == "out").unwrap_or(false)
+        && deps_dir.parent()?.parent()?.parent()?.file_name()? == "build"
+    {
+        // Cargo's namespaced artifact layout is
+        // <profile>/build/<package>/<hash>/out/<test-binary>.
+        deps_dir.parent()?.parent()?.parent()?.parent()?
+    } else if deps_dir.file_name().map(|n| n == "deps").unwrap_or(false) {
         deps_dir.parent()?
     } else {
         deps_dir
@@ -1302,6 +1312,32 @@ mod tests {
                 layout.profile_dir_name, "release",
                 "a debug-assertions build cannot have come from target/release"
             );
+        }
+
+        #[test]
+        fn namespaced_test_artifacts_keep_the_real_profile_and_target() {
+            for profile in ["debug", "release", "custom"] {
+                for triple in [None, Some("aarch64-pc-windows-msvc")] {
+                    let target = PathBuf::from("fixture-target");
+                    let root = triple.map_or_else(|| target.clone(), |triple| target.join(triple));
+                    let profile_dir = root.join(profile);
+                    for tail in [
+                        PathBuf::from("deps").join("example-hash"),
+                        PathBuf::from("build")
+                            .join("example")
+                            .join("hash")
+                            .join("out")
+                            .join("example-hash"),
+                    ] {
+                        let layout = build_layout_from_exe(&profile_dir.join(tail)).unwrap();
+                        assert_eq!(layout.profile_dir, profile_dir);
+                        assert_eq!(layout.profile_dir_name, profile);
+                        assert_eq!(layout.target_dir, target);
+                        assert_eq!(layout.target_triple.as_deref(), triple);
+                        assert!(!layout.cargo_args().iter().any(|arg| arg == "out"));
+                    }
+                }
+            }
         }
     }
 

@@ -4104,7 +4104,11 @@ mod tests {
         for &rows in &[1usize, 3, 17] {
             let mut rows8_kernel = factory.create(&node, &[vec![rows, k]]).unwrap();
             if let Some(previous) = state.take() {
-                assert!(rows8_kernel.adopt_shareable_constant_state(previous).unwrap());
+                assert!(
+                    rows8_kernel
+                        .adopt_shareable_constant_state(previous)
+                        .unwrap()
+                );
             }
             rows8_kernel.set_constant_inputs(&[false, true, true, true, true, false, true]);
             let x = rand_f32(rows * k, 1800 + rows as u64);
@@ -4214,7 +4218,11 @@ mod tests {
             .attributes
             .insert("K".into(), Attribute::Int((k * 2) as i64));
         let mut different = factory.create(&different_geometry, &[]).unwrap();
-        assert!(!different.adopt_shareable_constant_state(state.clone()).unwrap());
+        assert!(
+            !different
+                .adopt_shareable_constant_state(state.clone())
+                .unwrap()
+        );
         assert!(
             foreign
                 .adopt_shareable_constant_state(state.clone())
