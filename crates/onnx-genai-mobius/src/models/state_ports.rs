@@ -33,6 +33,13 @@ pub(crate) fn port(
     dtype: DataType,
     mode: PortMode,
 ) -> Result<(Value, DecoderStatePort)> {
+    let contract_dtype = match dtype {
+        DataType::Int64 => "int64",
+        DataType::Float16 => "float16",
+        DataType::BFloat16 => "bfloat16",
+        DataType::Float32 => "float32",
+        _ => return Err(invalid(format!("unsupported state storage type {dtype:?}"))),
+    };
     let (variable, seed, append, kind) = match mode {
         PortMode::Fixed(seed) => (None, seed, false, None),
         PortMode::Bounded { axis, name, max } => (Some((axis, name, max)), 0, false, None),
@@ -66,7 +73,7 @@ pub(crate) fn port(
     }
     let tensor = graph.input(&input, dtype, dims)?;
     let contract = TensorContract {
-        dtype: crate::io::dtype_name(dtype).into(),
+        dtype: contract_dtype.into(),
         shape: contract_shape,
         optional: false,
         batch_layout: BatchLayout::RequestAligned { axis: 0 },

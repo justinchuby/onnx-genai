@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <utility>
 #include <span>
@@ -32,6 +33,27 @@ public:
   virtual uint64_t DeviceWrites() const = 0;
 };
 
+class HostImportBinding {
+public:
+  virtual ~HostImportBinding() = default;
+  virtual void Invalidate() noexcept = 0;
+};
+
+// Device-specific imported handles are owned by the immutable host buffer.
+struct HostImportCache {
+  std::mutex mutex;
+  std::map<std::pair<size_t, size_t>, std::shared_ptr<void>> ranges;
+  // Access is serialized by the owning FFI device.
+  std::map<HostImportBinding *, std::weak_ptr<HostImportBinding>> bindings;
+};
+
+struct MappedInput {
+  size_t input_index;
+  const void *base;
+  size_t bytes;
+  const std::shared_ptr<HostImportCache> *cache = nullptr;
+};
+
 class Backend;
 
 struct SharedGraphRun {
@@ -49,6 +71,7 @@ public:
                              "shared tensor allocations");
   }
   virtual const ml_drift::GpuInfo &Info() const = 0;
+  virtual uint32_t MaxWorkgroupBytes() const { return 0; }
   virtual void Compile(const ml_drift::CreateGpuModelInfo &,
                        ml_drift::GpuModel &) = 0;
   virtual void Run(const std::vector<TensorPort> &input_ports,
@@ -62,7 +85,7 @@ public:
                          const std::vector<ml_drift::ValueId> &input_ids,
                          const std::vector<ml_drift::ValueId> &output_ids,
                          const void *const *inputs, void *const *outputs,
-                         std::span<const NxrtDriftInputMapping>) {
+                         std::span<const MappedInput>) {
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
   virtual bool SupportsSharedBatch() const { return false; }
@@ -106,7 +129,6 @@ struct DeviceState;
 
 struct NxrtDriftExecutable {
   std::shared_ptr<nxrt_drift_ffi::DeviceState> device;
-  std::mutex run_lock;
   std::unique_ptr<nxrt_drift::Backend> backend;
   std::vector<nxrt_drift::TensorPort> input_ports;
   std::vector<nxrt_drift::TensorPort> output_ports;

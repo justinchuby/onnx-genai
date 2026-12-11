@@ -32,6 +32,7 @@ pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
+mod shared_state_pool;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
@@ -150,6 +151,9 @@ pub struct NativeDecodeSession {
     physical_output_origin: Arc<()>,
     cpu_owner_isolation: bool,
     semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
+    shared_state_allocator:
+        Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    shared_state_pool: Option<shared_state_pool::Pool>,
     session: InferenceSession,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
@@ -693,6 +697,7 @@ enum NativeStepInputSource {
     InputsEmbeds,
     AttentionMask,
     PositionIds,
+    LogitsIndices,
     Routed,
 }
 
@@ -2317,6 +2322,16 @@ impl NativeDecodeSession {
         <Self as DecodeBackend>::decode(self, token_ids, past_len)
     }
 
+    /// Run one step for next-token sampling. A decoder with a declared logits
+    /// index port evaluates only its final vocabulary projection row.
+    pub fn decode_next_logits(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+    ) -> anyhow::Result<LogitsBatch> {
+        self.decode_next_logits_with_step_inputs(token_ids, past_len, &[])
+    }
+
     /// Whether this decoder carries destructive recurrent/conv state (a hybrid
     /// GDN + attention model). Exposed for diagnostics (e.g. `verify_logits_probe`)
     /// so a caller that rewinds the attention KV can also restore the recurrent
@@ -2522,6 +2537,20 @@ impl NativeDecodeSession {
             past_len,
             step_inputs,
             cpu::NativeCpuForwardPurpose::Generation,
+        )
+    }
+
+    pub(crate) fn decode_next_logits_with_step_inputs(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        step_inputs: &[(String, Tensor)],
+    ) -> anyhow::Result<LogitsBatch> {
+        self.decode_with_cpu_purpose(
+            token_ids,
+            past_len,
+            step_inputs,
+            cpu::NativeCpuForwardPurpose::NextToken,
         )
     }
 
@@ -2786,7 +2815,9 @@ impl NativeDecodeSession {
             self.last_conditioning = None;
             return Ok(());
         }
-        self.rewind(0)
+        self.rewind(0)?;
+        self.shared_state_pool = None;
+        Ok(())
     }
 
     /// Generate through the engine's shared token loop, not a backend-local loop.

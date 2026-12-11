@@ -110,7 +110,9 @@ impl OptimizationPass for AffineMatMulFusion {
             .nodes
             .iter()
             .filter_map(|(id, node)| {
-                (node.is_default_domain() && node.op_type == "MatMul").then_some(id)
+                (node.is_default_domain() && node.op_type == "MatMul"
+                    || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node))
+                .then_some(id)
             })
             .collect();
         let captured: std::collections::HashSet<_> = graph

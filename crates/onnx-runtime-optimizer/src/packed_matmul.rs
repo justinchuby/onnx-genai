@@ -38,7 +38,9 @@ impl OptimizationPass for PackedMatMulFusion {
             .nodes
             .iter()
             .filter_map(|(id, node)| {
-                (node.is_default_domain() && node.op_type == "MatMul").then_some(id)
+                (node.is_default_domain() && node.op_type == "MatMul"
+                    || packed_matmul::is_transposed_gemm(graph, node))
+                .then_some(id)
             })
             .collect();
         for id in anchors {
@@ -566,12 +568,96 @@ impl ParallelPackedMatMulFusion {
     }
 }
 
-impl OptimizationPass for ParallelPackedMatMulFusion {
-    fn name(&self) -> &str {
-        "ParallelPackedMatMulFusion"
+/// Extend each closed Slice-Swish mean with a projection using that exact
+/// result. Keep the producer's outputs available to other consumers.
+fn compose_parallel_projections(
+    graph: &Graph,
+    proposals: Vec<ClosedReplacement>,
+    accepts: impl Fn(&Node) -> bool,
+) -> Vec<ClosedReplacement> {
+    let by_activation = proposals.iter().enumerate().fold(
+        BTreeMap::<_, Vec<_>>::new(),
+        |mut index, (slot, proposal)| {
+            index
+                .entry(proposal.replacement.inputs[0])
+                .or_default()
+                .push(slot);
+            index
+        },
+    );
+    let mut composed = BTreeMap::new();
+    let mut used = std::collections::HashSet::new();
+    for (index, producer) in proposals.iter().enumerate() {
+        if used.contains(&index) {
+            continue;
+        }
+        let Ok(metadata) = packed_matmul::parallel_metadata(&producer.replacement) else {
+            continue;
+        };
+        let Some(packed_matmul::ProjectionStage::SliceSwish(stage)) = metadata.stage else {
+            continue;
+        };
+        if stage.mean_groups <= 1 {
+            continue;
+        }
+        let Some(consumers) = by_activation.get(&producer.replacement.outputs[1]) else {
+            continue;
+        };
+        for &consumer_index in consumers {
+            let consumer = &proposals[consumer_index];
+            if consumer_index == index
+                || used.contains(&consumer_index)
+                || consumer
+                    .replacement
+                    .input_values()
+                    .skip(1)
+                    .any(|weight| graph.value(weight).producer.is_some())
+            {
+                continue;
+            }
+            let mut replacement = producer.replacement.clone();
+            replacement
+                .inputs
+                .extend_from_slice(&consumer.replacement.inputs[1..]);
+            replacement
+                .outputs
+                .extend_from_slice(&consumer.replacement.outputs);
+            replacement.attributes.extend(
+                consumer
+                    .replacement
+                    .attributes
+                    .iter()
+                    .map(|(name, value)| (format!("successor_{name}"), value.clone())),
+            );
+            if !accepts(&replacement) {
+                continue;
+            }
+            let mut source_nodes = producer.source_nodes.clone();
+            source_nodes.extend_from_slice(&consumer.source_nodes);
+            used.extend([index, consumer_index]);
+            composed.insert(
+                index,
+                ClosedReplacement {
+                    source_nodes,
+                    replacement,
+                },
+            );
+            break;
+        }
     }
+    proposals
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, proposal)| {
+            composed
+                .remove(&index)
+                .or_else(|| (!used.contains(&index)).then_some(proposal))
+        })
+        .collect()
+}
 
-    fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
+impl ParallelPackedMatMulFusion {
+    pub(crate) fn independent_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
         let matcher = MatchSession::new(graph)?;
         let captured = graph
             .captured_inputs_by_node()
@@ -586,7 +672,9 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                     packed_matmul::OP | packed_matmul::HALF_OP
                 ) {
                 Some((Vec::new(), source.clone()))
-            } else if source.is_default_domain() && source.op_type == "MatMul" {
+            } else if source.is_default_domain() && source.op_type == "MatMul"
+                || packed_matmul::is_transposed_gemm(graph, source)
+            {
                 projection(graph, source, &captured)
             } else {
                 continue;
@@ -755,11 +843,10 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
             .iter()
             .flat_map(|proposal| proposal.source_nodes.iter().copied())
             .collect();
-        for node in graph
-            .nodes
-            .values()
-            .filter(|node| node.is_default_domain() && node.op_type == "MatMul")
-        {
+        for node in graph.nodes.values().filter(|node| {
+            node.is_default_domain() && node.op_type == "MatMul"
+                || packed_matmul::is_transposed_gemm(graph, node)
+        }) {
             if taken.contains(&node.id) {
                 continue;
             }
@@ -807,6 +894,20 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
             }
         }
         Ok(proposals)
+    }
+}
+
+impl OptimizationPass for ParallelPackedMatMulFusion {
+    fn name(&self) -> &str {
+        "ParallelPackedMatMulFusion"
+    }
+
+    fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
+        Ok(compose_parallel_projections(
+            graph,
+            self.independent_replacements(graph)?,
+            self.accepts,
+        ))
     }
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
@@ -899,19 +1000,22 @@ mod tests {
         use std::sync::Arc;
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 29);
-        let input = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        let input = graph.create_value(DataType::Float32, static_shape([1, 64]));
         graph.add_input(input);
         let add_projection = |graph: &mut Graph, input, width: usize, dtype| {
+            let depth = graph.value(input).tensor_shape().unwrap()[1]
+                .as_static()
+                .unwrap();
             let packed = dtype == DataType::Uint8;
             let wire = if packed {
-                static_shape([width * 34])
+                static_shape([width * (depth / 32) * 34])
             } else {
-                static_shape([width, 32])
+                static_shape([width, depth])
             };
             let weight = graph.create_value(dtype, wire);
             graph.add_input(weight);
-            let decoded = graph.create_value(DataType::Float32, static_shape([width, 32]));
-            let rhs = graph.create_value(DataType::Float32, static_shape([32, width]));
+            let decoded = graph.create_value(DataType::Float32, static_shape([width, depth]));
+            let rhs = graph.create_value(DataType::Float32, static_shape([depth, width]));
             let output = graph.create_value(DataType::Float32, static_shape([1, width]));
             let op = if packed { "DequantizePacked" } else { "Cast" };
             let mut decode = Node::new(NodeId(0), op, vec![Some(weight)], vec![decoded]);
@@ -919,9 +1023,10 @@ mod tests {
                 decode
                     .attributes
                     .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-                decode
-                    .attributes
-                    .insert("shape".into(), Attribute::Ints(vec![width as i64, 32]));
+                decode.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![width as i64, depth as i64]),
+                );
             } else {
                 decode
                     .attributes
@@ -988,7 +1093,7 @@ mod tests {
             vec![Some(divided)],
             vec![activated],
         ));
-        let second = add_projection(&mut graph, activated, 32, DataType::BFloat16);
+        let second = add_projection(&mut graph, activated, 64, DataType::BFloat16);
         graph.set_outputs(vec![first, second]);
         let pass = ParallelPackedMatMulFusion::selecting(|_| true);
         let proposals = pass.closed_replacements(&graph).unwrap();
@@ -996,18 +1101,18 @@ mod tests {
         assert_eq!(proposals[0].source_nodes.len(), 9);
         let fused = &proposals[0].replacement;
         let metadata = packed_matmul::parallel_metadata(fused).unwrap();
-        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 32]);
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 64]);
         assert_eq!(metadata.stage.unwrap().down_dtype(), DataType::BFloat16);
         assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, second]);
 
-        let gate = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        let gate = graph.create_value(DataType::Float32, static_shape([1, 64]));
         graph.insert_node(Node::new(
             NodeId(0),
             "Sigmoid",
             vec![Some(second)],
             vec![gate],
         ));
-        let product = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        let product = graph.create_value(DataType::Float32, static_shape([1, 64]));
         graph.insert_node(Node::new(
             NodeId(0),
             "Mul",
@@ -1020,13 +1125,13 @@ mod tests {
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Int64,
                 vec![3],
-                [0i64, 2, 16]
+                [0i64, 2, 32]
                     .into_iter()
                     .flat_map(i64::to_le_bytes)
                     .collect(),
             ))),
         );
-        let groups = graph.create_value(DataType::Float32, static_shape([1, 2, 16]));
+        let groups = graph.create_value(DataType::Float32, static_shape([1, 2, 32]));
         graph.insert_node(Node::new(
             NodeId(0),
             "Reshape",
@@ -1034,7 +1139,7 @@ mod tests {
             vec![groups],
         ));
         let axis = axis(&mut graph, -2);
-        let output = graph.create_value(DataType::Float32, static_shape([1, 16]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 32]));
         let mut mean = Node::new(
             NodeId(0),
             "ReduceMean",
@@ -1049,11 +1154,33 @@ mod tests {
         assert_eq!(proposals[0].source_nodes.len(), 13);
         let fused = &proposals[0].replacement;
         let metadata = packed_matmul::parallel_metadata(fused).unwrap();
-        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 16]);
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [64, 32]);
         assert_eq!(fused.output_values().collect::<Vec<_>>(), [first, output]);
 
-        graph.add_output(activated);
-        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
+        let mut escaped = graph.clone();
+        escaped.add_output(activated);
+        assert!(pass.closed_replacements(&escaped).unwrap().is_empty());
+
+        let left = add_projection(&mut graph, output, 64, DataType::Uint8);
+        let right = add_projection(&mut graph, output, 32, DataType::BFloat16);
+        graph.set_outputs(vec![first, output, left, right]);
+        let claims = pass.closed_replacements(&graph).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].source_nodes.len(), graph.num_nodes());
+        pass.run(&mut graph, &PassContext::new()).unwrap();
+        let order = graph.topological_order().unwrap();
+        assert_eq!(order.len(), 1);
+        let fused = graph.node(order[0]);
+        assert_eq!(
+            fused.output_values().collect::<Vec<_>>(),
+            [first, output, left, right]
+        );
+        let metadata = packed_matmul::parallel_metadata(fused).unwrap();
+        let successor = packed_matmul::parallel_successor(fused, &metadata)
+            .unwrap()
+            .unwrap();
+        assert_eq!(successor.depth, 32);
+        assert_eq!(successor.output_widths().collect::<Vec<_>>(), [64, 32]);
     }
 
     #[test]
@@ -1095,6 +1222,38 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].source_nodes.len(), 4);
         assert_eq!(limited[0].replacement.outputs.len(), 4);
+    }
+
+    #[test]
+    fn packed_projection_accepts_gemm_with_transposed_rhs() {
+        for escaped in [None, Some("decoded")] {
+            let mut graph = projection(escaped, false);
+            let matmul = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == "MatMul")
+                .unwrap();
+            let mut gemm = matmul.clone();
+            let transpose = graph.value(matmul.inputs[1].unwrap()).producer.unwrap();
+            gemm.op_type = "Gemm".into();
+            gemm.inputs[1] = graph.node(transpose).inputs[0];
+            gemm.attributes.insert("transB".into(), Attribute::Int(1));
+            graph.replace_node(gemm.id, gemm);
+            graph.remove_node(transpose);
+            PackedMatMulFusion::selecting(|_| true)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            graph.validate().unwrap();
+            let fused = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == packed_matmul::OP);
+            assert_eq!(fused.is_some(), escaped.is_none());
+            if let Some(fused) = fused {
+                assert!(fused.attr("transB").is_none());
+                assert_eq!(graph.nodes.len(), 1);
+            }
+        }
     }
 
     #[test]

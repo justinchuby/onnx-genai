@@ -349,6 +349,8 @@ pub enum PortRole {
     AttentionMask,
     /// Per-position indices used by position embedding.
     PositionIds,
+    /// Query-relative rows requested before vocabulary projection.
+    LogitsIndices,
     /// Unnormalized next-token scores.
     Logits,
     /// Per-token hidden states exposed as a distinct output.

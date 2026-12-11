@@ -379,13 +379,13 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
     let baseline = gguf::inspect_headers(&index, options(false), None).unwrap();
     assert_eq!(
         logit_operator(&baseline),
-        "MatMul",
-        "source zero is identity, not a zero Mul"
+        "Gemm",
+        "source zero preserves the unscaled projection"
     );
     let old = index.metadata.remove("command-r.logit_scale").unwrap();
     let absent = gguf::inspect_headers(&index, options(false), None).unwrap();
     assert_eq!(baseline.graph().num_nodes(), absent.graph().num_nodes());
-    assert_eq!(logit_operator(&absent), "MatMul");
+    assert_eq!(logit_operator(&absent), "Gemm");
     index.metadata.insert("command-r.logit_scale", old);
     for (key, value, diagnostic) in [
         ("command-r.rope.dimension_count", M::Uint32(3), "rotary"),
@@ -442,7 +442,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
         index.metadata.insert("command-r.logit_scale", value);
         let inspected = gguf::inspect_headers(&index, options(false), None).unwrap();
         assert_eq!(inspected.graph().num_nodes(), baseline.graph().num_nodes());
-        assert_eq!(logit_operator(&inspected), "MatMul");
+        assert_eq!(logit_operator(&inspected), "Gemm");
     }
     for value in [M::Int32(-2), M::Uint32(2), M::Float64(-0.625)] {
         index.metadata.insert("command-r.logit_scale", value);

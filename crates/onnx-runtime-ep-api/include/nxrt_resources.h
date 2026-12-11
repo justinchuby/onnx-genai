@@ -52,6 +52,8 @@ typedef struct NxrtSourceInfo {
   uint64_t funded_bytes;
   uint32_t funding_tier;
   uint32_t funding_index;
+  /* OS padding permitted for imports. Keep view validation on backing_bytes. */
+  uint64_t import_backing_bytes;
 } NxrtSourceInfo;
 typedef enum NxrtDeviceKind {
   NXRT_DEVICE_CPU=0, NXRT_DEVICE_CUDA=1, NXRT_DEVICE_ROCM=2,

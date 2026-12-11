@@ -2,8 +2,12 @@
 
 use std::fmt::Write;
 
+use super::lowering_binary::ElementwiseOperation;
+
 #[derive(Clone, Copy)]
 pub(super) enum BinaryShader {
+    Arithmetic(ElementwiseOperation),
+    SigmoidMul(usize),
     Pow,
     Maximum,
     Minimum,
@@ -14,32 +18,36 @@ pub(super) enum BinaryShader {
 }
 
 impl BinaryShader {
-    /// The binding supplies two FP32 inputs named `left` and `right` and one
-    /// FP32 output named `output`. The left input has already been expanded.
-    pub(super) fn source(self, right: [i32; 4], output: [i32; 4]) -> String {
-        let [batch, height, width, channels] = right;
-        let scalar_channel = channels == 1 && output[3] != 1;
-        let coordinate = |size, index| if size == 1 { "0" } else { index };
-        let x = coordinate(width, "x");
-        let y = coordinate(height, "y");
-        let s = if scalar_channel { "0" } else { "s" };
-        let b = coordinate(batch, "b");
+    /// Both input coordinates are resolved in the shader, so broadcasting
+    /// does not require an expanded intermediate tensor.
+    pub(super) fn source(self, left: [i32; 4], right: [i32; 4], output: [i32; 4]) -> String {
         let mut source = GRID.to_owned();
-        if scalar_channel {
-            writeln!(
-                source,
-                "  float4 right = ucl::Init<float4>(args.right.Read({x}, {y}, {s}, {b}).x);"
-            )
-            .unwrap();
-            if output[3] % 4 != 0 {
-                source.push_str(SCALAR_TAIL);
+        for (name, [batch, height, width, channels]) in [("left", left), ("right", right)] {
+            let scalar_channel = channels == 1 && output[3] != 1;
+            let coord = |size, index| if size == 1 { "0" } else { index };
+            let (x, y, b) = (coord(width, "x"), coord(height, "y"), coord(batch, "b"));
+            if scalar_channel {
+                writeln!(
+                    source,
+                    "  float4 {name} = ucl::Init<float4>(args.{name}.Read({x}, {y}, 0, {b}).x);"
+                )
+                .unwrap();
+                if output[3] % 4 != 0 {
+                    writeln!(
+                        source,
+                        "  for (int lane = 0; lane < 4; ++lane) {{
+    if (s * 4 + lane >= args.output.Channels()) {name}[lane] = 0.0f;
+  }}"
+                    )
+                    .unwrap();
+                }
+            } else {
+                writeln!(
+                    source,
+                    "  float4 {name} = args.{name}.Read({x}, {y}, s, {b});"
+                )
+                .unwrap();
             }
-        } else {
-            writeln!(
-                source,
-                "  float4 right = args.right.Read({x}, {y}, {s}, {b});"
-            )
-            .unwrap();
         }
         source.push_str("  float4 result;\n");
         for lane in ['x', 'y', 'z', 'w'] {
@@ -55,6 +63,29 @@ impl BinaryShader {
         let result = format!("result.{lane}");
 
         match self {
+            Self::Arithmetic(op) => {
+                let symbol = match op {
+                    ElementwiseOperation::Add => "+",
+                    ElementwiseOperation::Mul => "*",
+                    ElementwiseOperation::Div => "/",
+                    ElementwiseOperation::Sub => "-",
+                };
+                writeln!(source, "  {result} = {a} {symbol} {b};").unwrap();
+            }
+            Self::SigmoidMul(slot) => {
+                let gate = if slot == 0 { &a } else { &b };
+                writeln!(
+                    source,
+                    "  float sigmoid_{lane} = 1.0f / (1.0f + exp(-{gate}));"
+                )
+                .unwrap();
+                let (left, right) = if slot == 0 {
+                    (format!("sigmoid_{lane}"), b)
+                } else {
+                    (a, format!("sigmoid_{lane}"))
+                };
+                writeln!(source, "  {result} = {left} * {right};").unwrap();
+            }
             Self::Pow => {
                 // WGSL pow is undefined for negative bases. Handle the sign
                 // and exceptional values before evaluating the magnitude.
@@ -112,13 +143,6 @@ MAIN_FUNCTION($0) {
   int s = ucl::GetGlobalId<2>();
   if (x >= args.output.Width() || y >= args.output.Height() ||
       s >= args.output.Slices()) return;
-  float4 left = args.left.Read(x, y, s, b);
-"#;
-
-const SCALAR_TAIL: &str = r#"
-  for (int lane = 0; lane < 4; ++lane) {
-    if (s * 4 + lane >= args.output.Channels()) right[lane] = 0.0f;
-  }
 "#;
 
 const POW: &str = r#"
@@ -165,12 +189,14 @@ mod tests {
 
     #[test]
     fn scalar_broadcast_zeros_only_padding_lanes() {
-        let shader = BinaryShader::Pow.source([1, 3, 1, 1], [2, 3, 5, 7]);
+        let shader = BinaryShader::Pow.source([2, 1, 5, 7], [1, 3, 1, 1], [2, 3, 5, 7]);
         assert!(shader.contains("ucl::Init<float4>(args.right.Read(0, y, 0, 0).x)"));
         assert!(shader.contains("s * 4 + lane >= args.output.Channels()) right[lane] = 0.0f"));
 
-        let shader = BinaryShader::Pow.source([2, 1, 5, 7], [2, 3, 5, 7]);
+        let shader = BinaryShader::Pow.source([1, 3, 1, 1], [2, 1, 5, 7], [2, 3, 5, 7]);
         assert!(shader.contains("float4 right = args.right.Read(x, 0, s, b);"));
         assert!(!shader.contains("right[lane] = 0.0f"));
+        assert!(shader.contains("ucl::Init<float4>(args.left.Read(0, y, 0, 0).x)"));
+        assert!(shader.contains("left[lane] = 0.0f"));
     }
 }

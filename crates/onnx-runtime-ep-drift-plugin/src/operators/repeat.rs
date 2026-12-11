@@ -18,15 +18,18 @@ pub(super) fn is_tile(node: &Node, opset: u64) -> bool {
         && node.attributes.is_empty()
 }
 
-pub(super) fn expand_input_shape(shapes: &[Vec<usize>]) -> Option<[i32; 4]> {
-    let [input, target] = shapes else { return None };
-    let [rank] = target.as_slice() else {
-        return None;
+pub(super) fn supports(tile: bool, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    let ([input, parameter], [dtype, DataType::Int64]) = (shapes, dtypes) else {
+        return false;
     };
-    if *rank > 5 {
-        return None;
-    }
-    expand_bhwc(input)
+    input.len() <= 5
+        && (input.len() != 5 || input[0].as_static().is_none_or(|extent| extent == 1))
+        && matches!(dtype, DataType::Float32 | DataType::Int64)
+        && (cfg!(target_endian = "little") || *dtype == DataType::Float32)
+        && parameter.len() == 1
+        && parameter[0]
+            .as_static()
+            .is_none_or(|rank| rank <= 5 && (!tile || rank == input.len()))
 }
 
 pub(super) fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
@@ -36,41 +39,95 @@ pub(super) fn expand_bhwc(shape: &[usize]) -> Option<[i32; 4]> {
     }
 }
 
+pub(super) fn compile(
+    backend: &Backend,
+    input: &[usize],
+    output: &[usize],
+    dtype: DataType,
+) -> Result<crate::drift::HostExecutable> {
+    let wire = |shape: &[usize]| {
+        let mut wire = shape.to_vec();
+        if dtype == DataType::Int64 {
+            if let Some(last) = wire.last_mut() {
+                *last = last.checked_mul(2)?;
+            } else {
+                wire.push(2);
+            }
+        }
+        expand_bhwc(&wire)
+    };
+    let invalid = || {
+        EpError::KernelFailed(format!(
+            "ML Drift cannot repeat {dtype:?} shape {input:?} as {output:?}"
+        ))
+    };
+    let mut builder = region::builder::Builder::new(&backend.builder_api)?;
+    let input = wire(input).ok_or_else(invalid)?;
+    let output = wire(output).ok_or_else(invalid)?;
+    let input = if dtype == DataType::Int64 {
+        builder.word_input(input)?
+    } else {
+        builder.float_input(input)?
+    };
+    let result = builder.tile(input, output)?;
+    builder.finish(&[result])
+}
+
 pub(super) struct RepeatKernel {
     pub(super) tile: bool,
     pub(super) backend: Arc<Backend>,
     pub(super) host: Box<dyn Kernel>,
-    pub(super) input_shape: Vec<usize>,
-    pub(super) input_dims: [i32; 4],
-    pub(super) rank: usize,
-    pub(super) compiled: Mutex<Option<DriftKernel>>,
+    pub(super) compiled: Mutex<Option<CompiledRepeat>>,
+}
+
+pub(super) struct CompiledRepeat {
+    input: Vec<usize>,
+    output: Vec<usize>,
+    dtype: DataType,
+    graph: DeviceGraph,
 }
 
 impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let operator = if self.tile { "Tile" } else { "Expand" };
-        let [input, target] = inputs else {
+        let ([input, target], [output]) = (inputs, &mut *outputs) else {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift {operator} requires data and an INT64 shape parameter"
+                "ML Drift {operator} requires data, shape and output"
             )));
         };
-        let data = target.data_ptr::<i64>();
-        if target.dtype != DataType::Int64
-            || target.shape != [self.rank]
-            || !target.device.device_type.is_host_accessible()
-            || !target.is_contiguous()
-            || target.is_absent()
-            || (self.rank > 0 && (data.is_null() || !data.is_aligned()))
+        let dense = |view: &TensorView<'_>| {
+            view.device.is_host_accessible() && view.is_contiguous() && !view.is_absent()
+        };
+        let &[rank] = target.shape else {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} needs a rank-one shape parameter"
+            )));
+        };
+        if !dense(input)
+            || !dense(target)
+            || target.dtype != DataType::Int64
+            || rank > 5
+            || !matches!(input.dtype, DataType::Float32 | DataType::Int64)
+            || output.dtype != input.dtype
+            || !output.is_contiguous()
+            || !output.device.is_host_accessible()
+            || output.is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift {operator} requires a dense rank-one INT64 parameter"
+                "ML Drift {operator} needs valid dense host tensor bindings"
             )));
         }
-        let values = if self.rank == 0 {
+        target.validate()?;
+        let data = target.data_ptr::<i64>();
+        let values = if rank == 0 {
             &[]
+        } else if data.is_null() || !data.is_aligned() {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} shape words are not aligned"
+            )));
         } else {
-            // SAFETY: the validated dense INT64 view provides exactly rank elements.
-            unsafe { std::slice::from_raw_parts(data, self.rank) }
+            // SAFETY: the validated dense rank-one tensor contains rank INT64 values.
+            unsafe { std::slice::from_raw_parts(data, rank) }
         };
         let target_shape = values
             .iter()
@@ -82,66 +139,87 @@ impl Kernel for RepeatKernel {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let output_shape = if self.tile {
-            if target_shape.len() != self.input_shape.len() {
+        let expected = if self.tile {
+            if rank != input.shape.len() {
                 return Err(EpError::KernelFailed(
-                    "ML Drift Tile repeat count must match the input rank".into(),
+                    "ML Drift Tile repeat count must match input rank".into(),
                 ));
             }
-            self.input_shape.iter().zip(&target_shape).map(|(&extent, &repeat)| {
-                extent.checked_mul(repeat).filter(|&value| value > 0).ok_or_else(|| {
-                    EpError::KernelFailed(format!("ML Drift Tile cannot repeat extent {extent} by {repeat} on this GPU"))
+            input
+                .shape
+                .iter()
+                .zip(&target_shape)
+                .map(|(&extent, &repeat)| {
+                    extent.checked_mul(repeat).ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "ML Drift Tile cannot repeat extent {extent} by {repeat}"
+                        ))
+                    })
                 })
-            }).collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?
         } else {
-            onnx_runtime_ir::broadcast_shapes(&self.input_shape, &target_shape)
-                .map_err(|error| EpError::KernelFailed(error.to_string()))?
+            onnx_runtime_ir::broadcast_shapes(input.shape, &target_shape)
+                .map_err(|error| EpError::KernelFailed(format!("ML Drift Expand: {error}")))?
         };
-        let output_dims = expand_bhwc(&output_shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "ML Drift {operator} needs positive dimensions and a leading singleton for rank five: {output_shape:?}"
-            ))
-        })?;
-        if let [output] = &*outputs
-            && input.shape == self.input_shape
-            && input.dtype == DataType::Float32
-            && output.dtype == input.dtype
-            && output.shape == output_shape
-            && input.device.is_host_accessible()
-            && output.device.is_host_accessible()
-            && input.is_contiguous()
-            && output.is_contiguous()
-            && !input.is_absent()
-            && !output.is_absent()
+        if output.shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} expects {expected:?}, got {:?}",
+                output.shape
+            )));
+        }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        if input.dtype == DataType::Float32
             && output
                 .checked_byte_size()
                 .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
             return self.host.execute(inputs, outputs);
         }
-        let mut cache = self
-            .compiled
-            .lock()
-            .map_err(|_| EpError::KernelFailed("ML Drift Expand graph lock was poisoned".into()))?;
-        if let Some(kernel) = cache.as_ref().filter(|kernel| {
-            kernel.output_shapes.first().and_then(Option::as_ref) == Some(&output_shape)
-        }) {
-            return kernel.execute(&inputs[..1], outputs);
+        input.validate()?;
+        output.validate()?;
+        let source = input.data_ptr::<u32>();
+        let destination = output.data_ptr_mut::<u32>();
+        if source.is_null()
+            || !source.is_aligned()
+            || destination.is_null()
+            || !destination.is_aligned()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {operator} requires aligned word storage"
+            )));
         }
-        let handle = if self.tile {
-            region::builder::layout(
-                &self.backend.builder_api,
-                self.input_dims,
-                region::builder::LayoutPrimitive::Tile(output_dims),
-            )?
-        } else {
-            region::builder::expand(&self.backend.builder_api, self.input_dims, output_dims)?
+        let mut cache = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(format!("ML Drift {operator} graph cache is poisoned"))
+        })?;
+        if cache.as_ref().is_none_or(|entry| {
+            entry.dtype != input.dtype || entry.input != input.shape || entry.output != expected
+        }) {
+            *cache = Some(CompiledRepeat {
+                dtype: input.dtype,
+                input: input.shape.to_vec(),
+                graph: DeviceGraph {
+                    handle: compile(&self.backend, input.shape, &expected, input.dtype)?,
+                    backend: Arc::clone(&self.backend),
+                },
+                output: expected,
+            });
+        }
+        let entry = cache
+            .as_ref()
+            .expect("graph compiled for validated Repeat geometry");
+        let mut error = [0; 1024];
+        // SAFETY: the input and output spans match the compiled graph ports.
+        let code = unsafe {
+            entry
+                .graph
+                .handle
+                .run(&[source.cast()], &[destination.cast()], &mut error)
         };
-        let kernel = cache.insert(DriftKernel {
-            handle,
-            output_shapes: vec![Some(output_shape)],
-            input_shapes: vec![self.input_shape.clone()],
-        });
-        kernel.execute(&inputs[..1], outputs)
+        if code != 0 {
+            return Err(diagnostic(operator, &error));
+        }
+        Ok(())
     }
 }

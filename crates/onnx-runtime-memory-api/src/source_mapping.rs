@@ -40,5 +40,14 @@ pub trait ExternalMappingAdmission: std::fmt::Debug + Send + Sync {
 pub unsafe trait ImmutableSourceMapping: std::fmt::Debug + Send + Sync {
     fn identity(&self) -> usize;
     fn bytes(&self) -> &[u8];
+    /// Readable extent, including OS-provided zero padding at the end of a
+    /// file mapping. This is a raw import bound, not a logical payload size.
+    ///
+    /// An override must certify that the extent starts at `bytes().as_ptr()`
+    /// and that every extra byte is readable, immutable, and retained with
+    /// the same lifetime. Callers must keep logical validation on `bytes()`.
+    fn import_backing_len(&self) -> usize {
+        self.bytes().len()
+    }
     fn admission_lease(&self) -> Option<&dyn ExternalMappingLease>;
 }

@@ -434,7 +434,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         }
         // These new conversion owners remain private across every shape/forward error.
         self.session
-            .decode_with_step_inputs(
+            .decode_next_logits_with_step_inputs(
                 &self.state.pending_tokens,
                 self.session.current_len(),
                 &tensors.0,
@@ -453,7 +453,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {
         let past_len = self.session.current_len();
         self.session
-            .decode(&self.state.pending_tokens, past_len)?
+            .decode_next_logits_with_step_inputs(&self.state.pending_tokens, past_len, &[])?
             .pop()
             .context("native decoder produced no logits")
     }

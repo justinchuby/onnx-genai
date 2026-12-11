@@ -28,301 +28,23 @@ pub(super) fn compile(
         query_heads,
         key_heads,
         state_heads,
-        key_width,
+        _,
         value_width,
-        decay,
-        beta,
-        past,
-        present,
-        trajectory,
-        window,
-        activation_storage,
-        state_storage,
+        ..,
     ] = geometry;
-    let format = |storage| match storage {
-        0 => Ok(None),
-        1 => Ok(Some(WordFormat::Float16)),
-        2 => Ok(Some(WordFormat::BFloat16)),
-        _ => Err(error("unsupported FP32, FP16 or BF16 shader port storage")),
-    };
-    let activation = format(activation_storage)?;
-    let state_format = format(state_storage)?;
-    let past = past != 0;
-    let present = present != 0;
-    let trajectory = trajectory != 0;
-    let product = |a: i32, b: i32| {
-        a.checked_mul(b)
-            .ok_or_else(|| error("shader grid exceeds INT32 geometry"))
-    };
-    let rows = product(batch_count, state_heads)?;
+    let RecurrentProgram {
+        mut inputs,
+        outputs,
+        grid,
+        source,
+        ..
+    } = recurrent_program(geometry, scale, gates)?;
+    let product = checked_product;
     let tokens = product(batch_count, sequence)?;
-    let window_rows = product(rows, window.max(1))?;
-    let past_row_offset = if window > 0 { window_rows - rows } else { 0 };
-    let slices = 1 + (value_width - 1) / 4;
-    let k_repeat = state_heads / key_heads;
-    let query_group = (query_heads / state_heads).max(1);
-    let query_repeat = (state_heads / query_heads).max(1);
-
-    let port = |name, shape, packed| ShaderPort {
-        name,
-        shape,
-        packed,
-        transform: None,
-    };
-    let mut inputs = vec![
-        port(c"q", [1, tokens, query_heads, key_width], activation),
-        port(c"k", [1, tokens, key_heads, key_width], activation),
-        port(c"v", [1, tokens, state_heads, value_width], activation),
-    ];
     let preprocess = input_l2.map(|epsilon| epsilon.map(l2_shader));
     for (port, shader) in inputs.iter_mut().zip(&preprocess) {
         port.transform = shader.as_deref();
     }
-    // An aligned flat FP32 state uses the same byte order on the host and
-    // in a Drift buffer. Prefill retains the spatial layout.
-    let flat_state = sequence == 1 && window == 0 && state_format.is_none() && value_width % 4 == 0;
-    let state = if flat_state {
-        [
-            1,
-            1,
-            1,
-            product(product(window_rows, key_width)?, value_width)?,
-        ]
-    } else {
-        [1, window_rows, key_width, value_width]
-    };
-    if past {
-        inputs.push(port(c"past", state, state_format));
-    }
-    if decay != 0 {
-        inputs.push(port(
-            c"decay",
-            [
-                1,
-                tokens,
-                state_heads,
-                if decay == 2 { key_width } else { 1 },
-            ],
-            activation,
-        ));
-    }
-    if beta != 0 {
-        inputs.push(port(
-            c"beta",
-            [1, tokens, if beta == 2 { state_heads } else { 1 }, 1],
-            activation,
-        ));
-    }
-    if gates.decay_softplus {
-        inputs.push(port(c"dt_bias", [1, 1, state_heads, 1], None));
-        inputs.push(port(c"decay_multiplier", [1, 1, state_heads, 1], None));
-    }
-    let mut outputs = vec![port(
-        c"dst",
-        [1, tokens, query_heads.max(state_heads), value_width],
-        activation,
-    )];
-    if present {
-        outputs.push(port(c"present", state, state_format));
-    }
-    if trajectory {
-        outputs.push(port(
-            c"history",
-            [1, product(tokens, state_heads)?, key_width, value_width],
-            state_format,
-        ));
-    }
-
-    let mut source = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  const int batch_count = {batch_count};
-  const int sequence = {sequence};
-  const int state_heads = {state_heads};
-  const int key_width = {key_width};
-  const int query_group = {query_group};
-  const int query_repeat = {query_repeat};
-  const int k_repeat = {k_repeat};
-  const int window = {window};
-  const int past_row_offset = {past_row_offset};
-  const float scale = {scale:e}f;
-"#
-    );
-    source.push_str(
-        r#"
-  int row = ucl::GetGlobalId<0>();
-  int slice = ucl::GetGlobalId<1>();
-  if (row >= batch_count * state_heads || slice >= args.dst.Slices()) return;
-  int batch_index = row / state_heads;
-  int head = row % state_heads;
-  int key_head = head / k_repeat;
-"#,
-    );
-    source.push_str(&format!("  float4 state[{key_width}];"));
-    source.push_str(
-        r#"
-  for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-"#,
-    );
-    source.push_str(if past && flat_state {
-        "    state[key_dim] = args.past.Read(0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
-    } else if past {
-        "    state[key_dim] = args.past.Read(key_dim, past_row_offset + row, slice);\n"
-    } else {
-        "    state[key_dim] = ucl::Init<float4>(0.0f);\n"
-    });
-    source.push_str("  }\n");
-    if window > 0 && present {
-        source.push_str(r#"
-  for (int slot = 0; slot < window - sequence; ++slot) {
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-      args.present.Write(ucl::Init<float4>(0.0f), key_dim, slot * batch_count * state_heads + row, slice);
-    }
-  }
-"#);
-    }
-    source.push_str("  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
-    let [value_head, decay_head, beta_head] = gates.groups.map(|group| {
-        if group == 1 {
-            "head".into()
-        } else {
-            format!("((head % {group}) * ({state_heads} / {group}) + head / {group})")
-        }
-    });
-    if gates.decay_softplus {
-        source.push_str(&format!(
-            r#"
-    int decay_index = {decay_head};
-    float alpha = args.decay.Read(decay_index, token_row, 0).x + args.dt_bias.Read(decay_index, 0, 0).x;
-    float tail = exp(-abs(alpha));
-    float correction = tail < 0.0001f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail);
-    float log_decay = (max(alpha, 0.0f) + correction) * args.decay_multiplier.Read(decay_index, 0, 0).x;
-    float factor = exp(log_decay);
-"#,
-        ));
-    } else if decay == 1 {
-        source.push_str(&format!(
-            "    float factor = exp(args.decay.Read({decay_head}, token_row, 0).x);\n"
-        ));
-    }
-    source.push_str(&format!(
-        "    float4 delta = args.v.Read({value_head}, token_row, slice);\n"
-    ));
-    let decay_state = match decay {
-        1 => "      state[key_dim] = state[key_dim] * factor;\n".into(),
-        2 => format!(
-            "      float g = args.decay.Read({decay_head}, token_row, key_dim / 4)[key_dim % 4];\n      state[key_dim] = state[key_dim] * exp(g);\n"
-        ),
-        _ => String::new(),
-    };
-    if beta != 0 {
-        source.push_str(&format!(
-            r#"
-    float4 retrieved = ucl::Init<float4>(0.0f);
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
-{decay_state}      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
-      retrieved += state[key_dim] * key;
-    }}
-"#,
-        ));
-        let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
-        source.push_str(&format!(
-            "    float rate = args.beta.Read({beta_head}, token_row, 0).x;\n"
-        ));
-        if gates.beta_sigmoid {
-            source.push_str(
-                "    float beta_exp = exp(-abs(rate));\n    rate = rate >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);\n",
-            );
-        }
-        source.push_str("    delta = (delta - retrieved) * rate;\n");
-    }
-    let write_each_step = window == 0 && present && query_group == 1;
-    if query_group == 1 {
-        source.push_str(
-            "    int query_head = head / query_repeat;\n    float4 readout = ucl::Init<float4>(0.0f);\n",
-        );
-    }
-    source.push_str("    for (int key_dim = 0; key_dim < key_width; ++key_dim) {\n");
-    if beta == 0 {
-        source.push_str(&decay_state);
-    }
-    source.push_str(
-        r#"
-      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
-      state[key_dim] += delta * key;
-"#,
-    );
-    if query_group == 1 {
-        source.push_str(
-            r#"
-      float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
-      readout += state[key_dim] * query;
-"#,
-        );
-    }
-    if write_each_step {
-        source.push_str(if flat_state {
-            "      args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
-        } else {
-            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n"
-        });
-    }
-    source.push_str("    }\n");
-    if query_group == 1 {
-        source.push_str("    args.dst.Write(readout * scale, head, token_row, slice);\n");
-    } else {
-        source.push_str(
-            r#"
-    for (int group = 0; group < query_group; ++group) {
-      int output_head = head * query_group + group;
-      int query_head = output_head / query_repeat;
-      float4 readout = ucl::Init<float4>(0.0f);
-      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-        float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
-        readout += state[key_dim] * query;
-      }
-      args.dst.Write(readout * scale, output_head, token_row, slice);
-    }
-"#,
-        );
-    }
-    if trajectory {
-        source.push_str(
-            r#"
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-      args.history.Write(state[key_dim], key_dim, token_row * state_heads + head, slice);
-    }
-"#,
-        );
-    }
-    if window > 0 && present {
-        source.push_str(
-            r#"
-    int slot = time + window - sequence;
-    if (slot >= 0) {
-      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
-        args.present.Write(state[key_dim], key_dim, slot * batch_count * state_heads + row, slice);
-      }
-    }
-"#,
-        );
-    }
-    source.push_str("  }\n");
-    if present && window == 0 && !write_each_step {
-        let write = if flat_state {
-            "args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);"
-        } else {
-            "args.present.Write(state[key_dim], key_dim, row, slice);"
-        };
-        source.push_str(&format!(
-            r#"
-  for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
-    {write}
-  }}
-"#,
-        ));
-    }
-    source.push_str("}\n");
     let readout_source = readout.map(readout_shader);
     let readout = readout_source
         .as_deref()
@@ -461,16 +183,7 @@ MAIN_FUNCTION($0) {{
     };
     let emit = |stream: Option<builder::StreamPrelude<'_>>| {
         builder::fixed_shader_graph(
-            api,
-            &inputs,
-            &outputs,
-            [rows, slices, 1],
-            &source,
-            readout,
-            projection,
-            fanout,
-            prelude,
-            stream,
+            api, &inputs, &outputs, grid, &source, readout, projection, fanout, prelude, stream,
         )
     };
     if let Some(stream) = stream {
@@ -481,6 +194,563 @@ MAIN_FUNCTION($0) {{
     } else {
         emit(None)
     }
+}
+
+const TILED_VALUE_SLICES: i32 = 8;
+const TILED_KEY_PARTS: i32 = 16;
+pub(super) const TILED_STATE_WORKGROUP: u32 = (TILED_VALUE_SLICES * TILED_KEY_PARTS) as u32;
+
+pub(super) struct RecurrentProgram {
+    pub(super) inputs: Vec<ShaderPort<'static>>,
+    pub(super) outputs: Vec<ShaderPort<'static>>,
+    pub(super) grid: [i32; 3],
+    pub(super) workgroup: Option<[u32; 3]>,
+    pub(super) source: String,
+}
+
+fn checked_product(a: i32, b: i32) -> Result<i32> {
+    a.checked_mul(b)
+        .ok_or_else(|| error("shader grid exceeds INT32 geometry"))
+}
+
+pub(super) fn recurrent_program(
+    geometry: [i32; 15],
+    scale: f32,
+    gates: GateInputs,
+) -> Result<RecurrentProgram> {
+    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GateStorage {
+    pub shape: [i32; 4],
+    pub transpose: Option<[i32; 2]>,
+    pub tokens_in_width: bool,
+}
+
+pub(super) fn recurrent_program_with_gate_storage(
+    geometry: [i32; 15],
+    scale: f32,
+    gates: GateInputs,
+    [decay_storage, beta_storage]: [Option<GateStorage>; 2],
+    flat_value: bool,
+    tiled_state: bool,
+) -> Result<RecurrentProgram> {
+    let [
+        batch_count,
+        sequence,
+        query_heads,
+        key_heads,
+        state_heads,
+        key_width,
+        value_width,
+        decay,
+        beta,
+        past,
+        present,
+        trajectory,
+        window,
+        activation_storage,
+        state_storage,
+    ] = geometry;
+    let format = |storage| match storage {
+        0 => Ok(None),
+        1 => Ok(Some(WordFormat::Float16)),
+        2 => Ok(Some(WordFormat::BFloat16)),
+        _ => Err(error("unsupported FP32, FP16 or BF16 shader port storage")),
+    };
+    let activation = format(activation_storage)?;
+    let state_format = format(state_storage)?;
+    let past = past != 0;
+    let present = present != 0;
+    let trajectory = trajectory != 0;
+    let product = checked_product;
+    let rows = product(batch_count, state_heads)?;
+    let tokens = product(batch_count, sequence)?;
+    let window_rows = product(rows, window.max(1))?;
+    let past_row_offset = if window > 0 { window_rows - rows } else { 0 };
+    let slices = 1 + (value_width - 1) / 4;
+    let k_repeat = state_heads / key_heads;
+    let query_group = (query_heads / state_heads).max(1);
+    let query_repeat = (state_heads / query_heads).max(1);
+
+    let port = |name, shape, packed| ShaderPort {
+        name,
+        shape,
+        packed,
+        transform: None,
+    };
+    let mut inputs = vec![
+        port(c"q", [1, tokens, query_heads, key_width], activation),
+        port(c"k", [1, tokens, key_heads, key_width], activation),
+        port(
+            c"v",
+            if flat_value {
+                [1, 1, 1, product(state_heads, value_width)?]
+            } else {
+                [1, tokens, state_heads, value_width]
+            },
+            activation,
+        ),
+    ];
+    // An aligned flat FP32 state uses the same byte order on the host and
+    // in a Drift buffer. Prefill retains the spatial layout.
+    let flat_state = sequence == 1 && window == 0 && state_format.is_none() && value_width % 4 == 0;
+    let state = if flat_state {
+        [
+            1,
+            1,
+            1,
+            product(product(window_rows, key_width)?, value_width)?,
+        ]
+    } else {
+        [1, window_rows, key_width, value_width]
+    };
+    if past {
+        inputs.push(port(c"past", state, state_format));
+    }
+    if decay != 0 {
+        inputs.push(port(
+            c"decay",
+            decay_storage.map(|storage| storage.shape).unwrap_or([
+                1,
+                tokens,
+                state_heads,
+                if decay == 2 { key_width } else { 1 },
+            ]),
+            activation,
+        ));
+    }
+    if beta != 0 {
+        inputs.push(port(
+            c"beta",
+            beta_storage.map(|storage| storage.shape).unwrap_or([
+                1,
+                tokens,
+                if beta == 2 { state_heads } else { 1 },
+                1,
+            ]),
+            activation,
+        ));
+    }
+    if gates.decay_softplus {
+        inputs.push(port(c"dt_bias", [1, 1, state_heads, 1], None));
+        inputs.push(port(c"decay_multiplier", [1, 1, state_heads, 1], None));
+    }
+    let mut outputs = vec![port(
+        c"dst",
+        [1, tokens, query_heads.max(state_heads), value_width],
+        activation,
+    )];
+    if present {
+        outputs.push(port(c"present", state, state_format));
+    }
+    if trajectory {
+        outputs.push(port(
+            c"history",
+            [1, product(tokens, state_heads)?, key_width, value_width],
+            state_format,
+        ));
+    }
+
+    let mut source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  const int batch_count = {batch_count};
+  const int sequence = {sequence};
+  const int state_heads = {state_heads};
+  const int key_width = {key_width};
+  const int query_group = {query_group};
+  const int query_repeat = {query_repeat};
+  const int k_repeat = {k_repeat};
+  const int window = {window};
+  const int past_row_offset = {past_row_offset};
+  const float scale = {scale:e}f;
+"#
+    );
+    source.push_str(
+        r#"
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<1>();
+  if (row >= batch_count * state_heads || slice >= args.dst.Slices()) return;
+  int batch_index = row / state_heads;
+  int head = row % state_heads;
+  int key_head = head / k_repeat;
+"#,
+    );
+    source.push_str(&format!("  float4 state[{key_width}];"));
+    source.push_str(
+        r#"
+  for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+"#,
+    );
+    source.push_str(if past && flat_state {
+        "    state[key_dim] = args.past.Read(0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
+    } else if past {
+        "    state[key_dim] = args.past.Read(key_dim, past_row_offset + row, slice);\n"
+    } else {
+        "    state[key_dim] = ucl::Init<float4>(0.0f);\n"
+    });
+    source.push_str("  }\n");
+    if window > 0 && present {
+        source.push_str(r#"
+  for (int slot = 0; slot < window - sequence; ++slot) {
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      args.present.Write(ucl::Init<float4>(0.0f), key_dim, slot * batch_count * state_heads + row, slice);
+    }
+  }
+"#);
+    }
+    source.push_str("  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
+    let [value_head, decay_head, beta_head] = gates.groups.map(|group| {
+        if group == 1 {
+            "head".into()
+        } else {
+            format!("((head % {group}) * ({state_heads} / {group}) + head / {group})")
+        }
+    });
+    let read_gate = |name: &str, head: &str, storage: Option<GateStorage>| {
+        let Some(storage) = storage else {
+            return format!("args.{name}.Read({head}, token_row, 0).x");
+        };
+        let index = storage.transpose.map_or_else(
+            || head.to_owned(),
+            |[groups, channels]| {
+                format!("((({head}) % {groups}) * {channels} + ({head}) / {groups})")
+            },
+        );
+        if storage.tokens_in_width {
+            format!("args.{name}.Read(token_row, 0, ({index}) / 4)[({index}) % 4]")
+        } else {
+            let [_, _, _, channels] = storage.shape;
+            format!(
+                "args.{name}.Read(({index}) / {channels}, token_row, (({index}) % {channels}) / 4)[(({index}) % {channels}) % 4]"
+            )
+        }
+    };
+    if gates.decay_softplus {
+        source.push_str(&format!(
+            r#"
+    int decay_index = {decay_head};
+    float alpha = args.decay.Read(decay_index, token_row, 0).x + args.dt_bias.Read(decay_index, 0, 0).x;
+    float tail = exp(-abs(alpha));
+    float correction = tail < 0.0001f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail);
+    float log_decay = (max(alpha, 0.0f) + correction) * args.decay_multiplier.Read(decay_index, 0, 0).x;
+    float factor = exp(log_decay);
+"#,
+        ));
+    } else if decay == 1 {
+        let read = read_gate("decay", &decay_head, decay_storage);
+        source.push_str(&format!("    float factor = exp({read});\n"));
+    }
+    let value_read = if flat_value {
+        format!("args.v.Read(0, 0, ({value_head}) * args.dst.Slices() + slice)")
+    } else {
+        format!("args.v.Read({value_head}, token_row, slice)")
+    };
+    if tiled_state
+        && flat_state
+        && past
+        && present
+        && !trajectory
+        && activation.is_none()
+        && key_width >= 4 * TILED_KEY_PARTS
+        && slices >= TILED_VALUE_SLICES
+        && decay == 1
+        && beta != 0
+        && query_group == 1
+        && !gates.decay_softplus
+        && !gates.beta_sigmoid
+    {
+        let parts = TILED_KEY_PARTS;
+        let value_slices = TILED_VALUE_SLICES;
+        let group = TILED_STATE_WORKGROUP as i32;
+        let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
+        let beta_read = read_gate("beta", beta_head, beta_storage);
+        let decay_read = read_gate("decay", &decay_head, decay_storage);
+        // Keep each value tile's prior state in registers and reduce the
+        // key axis within one SIMD group.
+        if key_width % TILED_KEY_PARTS == 0 && key_width / TILED_KEY_PARTS <= 16 {
+            let parts = TILED_KEY_PARTS;
+            let value_slices = 32 / parts;
+            let key_tiles = key_width / parts;
+            let tiles = (slices + value_slices - 1) / value_slices;
+            let workgroups = (tiles + 3) / 4;
+            let reduce = |value: &str| {
+                (0..parts.ilog2())
+                    .map(|bit| {
+                        let shift = value_slices << bit;
+                        format!("{value} += ucl::SubGroupShuffleDown({value}, {shift}u);\n")
+                    })
+                    .collect::<String>()
+            };
+            let retrieved_reduce = reduce("retrieved");
+            let readout_reduce = reduce("readout");
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>() % 32;
+  int part = lane / {value_slices};
+  int value_lane = lane % {value_slices};
+  int slice = (ucl::GetGlobalId<0>() / 32) * {value_slices} + value_lane;
+  int row = ucl::GetGlobalId<1>();
+  int token_row = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float4 state[{key_tiles}];
+  float factor = exp({decay_read});
+  float4 retrieved = float4(0.0f);
+  #pragma unroll
+  for (int tile = 0; tile < {key_tiles}; ++tile) {{
+    int dim = part + tile * {parts};
+    float4 prior = float4(0.0f);
+    if (slice < {slices}) {{
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      prior = args.past.Read(0, 0, offset) * factor;
+    }}
+    state[tile] = prior;
+    float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+    retrieved += prior * key;
+  }}
+  {retrieved_reduce}
+  retrieved = simd_shuffle(retrieved, ushort(value_lane));
+  float4 readout = float4(0.0f);
+  if (slice < {slices}) {{
+    float4 update = ({value_read} - retrieved) * {beta_read};
+    #pragma unroll
+    for (int tile = 0; tile < {key_tiles}; ++tile) {{
+      int dim = part + tile * {parts};
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+      float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+      float4 next = state[tile] + update * key;
+      readout += next * query;
+      args.present.Write(next, 0, 0, offset);
+    }}
+  }}
+  {readout_reduce}
+  if (part == 0 && slice < {slices}) {{
+    float4 result = readout * {scale:e}f;
+    args.dst.Write(result, head, token_row, slice);
+  }}
+}}
+"#
+            );
+            return Ok(RecurrentProgram {
+                inputs,
+                outputs,
+                grid: [product(workgroups, group)?, rows, 1],
+                workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+                source,
+            });
+        }
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  __local float4 partial[{group}];
+  __local float4 delta[{value_slices}];
+  int local = ucl::GetLocalId<0>();
+  int v_lane = local % {value_slices};
+  int part = local / {value_slices};
+  int slice = ucl::GetGroupId<0>() * {value_slices} + v_lane;
+  int row = ucl::GetGlobalId<1>();
+  int token_row = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float factor = exp({decay_read});
+  float4 retrieved = ucl::Init<float4>(0.0f);
+  if (slice < {slices}) {{
+    for (int key_dim = part; key_dim < {key_width}; key_dim += {parts}) {{
+      int offset = (row * {key_width} + key_dim) * {slices} + slice;
+      float4 prior = args.past.Read(0, 0, offset) * factor;
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      retrieved += prior * key;
+    }}
+  }}
+  partial[local] = retrieved;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0 && slice < {slices}) {{
+    for (int i = 1; i < {parts}; ++i) retrieved += partial[i * {value_slices} + v_lane];
+    delta[v_lane] = ({value_read} - retrieved) * {beta_read};
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  float4 readout = ucl::Init<float4>(0.0f);
+  if (slice < {slices}) {{
+    float4 update = delta[v_lane];
+    for (int key_dim = part; key_dim < {key_width}; key_dim += {parts}) {{
+      int offset = (row * {key_width} + key_dim) * {slices} + slice;
+      float4 state = args.past.Read(0, 0, offset) * factor;
+      float key = args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4];
+      float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+      state += update * key;
+      readout += state * query;
+      args.present.Write(state, 0, 0, offset);
+    }}
+  }}
+  partial[local] = readout;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0 && slice < {slices}) {{
+    for (int i = 1; i < {parts}; ++i) readout += partial[i * {value_slices} + v_lane];
+    float4 result = readout * {scale:e}f;
+    args.dst.Write(result, head, token_row, slice);
+  }}
+}}
+"#
+        );
+        let tiles = 1 + (slices - 1) / value_slices;
+        return Ok(RecurrentProgram {
+            inputs,
+            outputs,
+            grid: [product(tiles, group)?, rows, 1],
+            workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+            source,
+        });
+    }
+    source.push_str(&format!("    float4 delta = {value_read};\n"));
+    let decay_state = match decay {
+        1 => "      state[key_dim] = state[key_dim] * factor;\n".into(),
+        2 => format!(
+            "      float g = args.decay.Read({decay_head}, token_row, key_dim / 4)[key_dim % 4];\n      state[key_dim] = state[key_dim] * exp(g);\n"
+        ),
+        _ => String::new(),
+    };
+    let reuse_qk = flat_state && key_width % 4 == 0 && query_group == 1;
+    let key_loop = if reuse_qk {
+        "    for (int key_slice = 0; key_slice < key_width / 4; ++key_slice) {\n      float4 k4 = args.k.Read(key_head, token_row, key_slice);\n"
+    } else {
+        "    for (int key_dim = 0; key_dim < key_width; ++key_dim) {\n"
+    };
+    let inner_loop = "      for (int lane = 0; lane < 4; ++lane) {\n        int key_dim = key_slice * 4 + lane;\n";
+    let key_component = if reuse_qk {
+        "k4[lane]"
+    } else {
+        "args.k.Read(key_head, token_row, key_dim / 4)[key_dim % 4]"
+    };
+    if beta != 0 {
+        source.push_str("    float4 retrieved = ucl::Init<float4>(0.0f);\n");
+        source.push_str(key_loop);
+        if reuse_qk {
+            source.push_str(inner_loop);
+        }
+        source.push_str(&format!(
+            "{decay_state}      retrieved += state[key_dim] * {key_component};\n"
+        ));
+        if reuse_qk {
+            source.push_str("      }\n");
+        }
+        source.push_str("    }\n");
+        let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
+        let read = read_gate("beta", beta_head, beta_storage);
+        source.push_str(&format!("    float rate = {read};\n"));
+        if gates.beta_sigmoid {
+            source.push_str(
+                "    float beta_exp = exp(-abs(rate));\n    rate = rate >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);\n",
+            );
+        }
+        source.push_str("    delta = (delta - retrieved) * rate;\n");
+    }
+    let write_each_step = window == 0 && present && query_group == 1;
+    if query_group == 1 {
+        source.push_str(
+            "    int query_head = head / query_repeat;\n    float4 readout = ucl::Init<float4>(0.0f);\n",
+        );
+    }
+    source.push_str(key_loop);
+    if reuse_qk {
+        source.push_str("      float4 q4 = args.q.Read(query_head, token_row, key_slice);\n");
+        source.push_str(inner_loop);
+    }
+    if beta == 0 {
+        source.push_str(&decay_state);
+    }
+    source.push_str(&format!(
+        "      state[key_dim] += delta * {key_component};\n"
+    ));
+    if query_group == 1 {
+        let query_component = if reuse_qk {
+            "q4[lane]"
+        } else {
+            "args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4]"
+        };
+        source.push_str(&format!(
+            "      readout += state[key_dim] * {query_component};\n"
+        ));
+    }
+    if write_each_step {
+        source.push_str(if flat_state {
+            "      args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
+        } else {
+            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n"
+        });
+    }
+    if reuse_qk {
+        source.push_str("      }\n");
+    }
+    source.push_str("    }\n");
+    if query_group == 1 {
+        source.push_str("    args.dst.Write(readout * scale, head, token_row, slice);\n");
+    } else {
+        source.push_str(
+            r#"
+    for (int group = 0; group < query_group; ++group) {
+      int output_head = head * query_group + group;
+      int query_head = output_head / query_repeat;
+      float4 readout = ucl::Init<float4>(0.0f);
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+        float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+        readout += state[key_dim] * query;
+      }
+      args.dst.Write(readout * scale, output_head, token_row, slice);
+    }
+"#,
+        );
+    }
+    if trajectory {
+        source.push_str(
+            r#"
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      args.history.Write(state[key_dim], key_dim, token_row * state_heads + head, slice);
+    }
+"#,
+        );
+    }
+    if window > 0 && present {
+        source.push_str(
+            r#"
+    int slot = time + window - sequence;
+    if (slot >= 0) {
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+        args.present.Write(state[key_dim], key_dim, slot * batch_count * state_heads + row, slice);
+      }
+    }
+"#,
+        );
+    }
+    source.push_str("  }\n");
+    if present && window == 0 && !write_each_step {
+        let write = if flat_state {
+            "args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);"
+        } else {
+            "args.present.Write(state[key_dim], key_dim, row, slice);"
+        };
+        source.push_str(&format!(
+            r#"
+  for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
+    {write}
+  }}
+"#,
+        ));
+    }
+    source.push_str("}\n");
+    Ok(RecurrentProgram {
+        inputs,
+        outputs,
+        grid: [rows, slices, 1],
+        workgroup: None,
+        source,
+    })
 }
 
 fn projection_view_shader(offset: usize) -> String {

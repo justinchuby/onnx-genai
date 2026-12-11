@@ -10,7 +10,7 @@ pub(super) struct GatherShape {
 }
 
 impl GatherShape {
-    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+    pub(crate) fn axis(node: &Node, opset: u64, rank: usize) -> Option<usize> {
         if node.op_type != "Gather"
             || !node.is_default_domain()
             || opset < 1
@@ -21,12 +21,20 @@ impl GatherShape {
         {
             return None;
         }
-        let [data, indices] = shapes else { return None };
         let axis = match node.attr("axis") {
             Some(value) => value.as_int()?,
             None => 0,
         };
-        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], data.len()).ok()?[0];
+        Some(onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0])
+    }
+    pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+        matches!((shapes, dtypes), ([data, _], [dtype, DataType::Int32 | DataType::Int64])
+            if Self::axis(node, opset, data.len()).is_some() && words_per_element(*dtype).is_some())
+    }
+
+    pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let [data, indices] = shapes else { return None };
+        let axis = Self::axis(node, opset, data.len())?;
         let count = |dims: &[usize]| {
             let count = onnx_runtime_ir::checked_numel(dims)?;
             (count <= (i32::MAX - 3) as usize).then_some(count as i32)
@@ -67,6 +75,80 @@ impl GatherShape {
     }
 }
 
+/// Lower row selection without materializing a broadcast index tensor.
+pub(crate) fn emit_checked(
+    builder: &mut crate::drift::builder::Builder,
+    node: &Node,
+    opset: u64,
+    inputs: &[crate::drift::builder::Value],
+    shapes: &[Vec<usize>],
+    expected: &[usize],
+    output: crate::drift::builder::Tensor,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+    let invalid = || {
+        EpError::KernelFailed(format!(
+            "Drift graph Gather cannot select rows for input shapes {shapes:?}, output {expected:?}, opset {opset}, and attributes {:?}; expected nonempty FP32 data and INT64 indices with bounded geometry",
+            node.attributes,
+        ))
+    };
+    let [data, indices] = inputs else {
+        return Err(invalid());
+    };
+    let shape = GatherShape::parse(node, opset, shapes)
+        .filter(|shape| shape.output == expected)
+        .ok_or_else(invalid)?;
+    let [outer, rows, columns, count] = shape.geometry(DataType::Float32).ok_or_else(invalid)?;
+    if [outer, rows, columns, count].into_iter().any(|n| n <= 0) {
+        return Err(invalid());
+    }
+    let data = builder.reshape(data, [1, outer, rows, columns])?;
+    let indices = builder.reshape(
+        indices,
+        [1, 1, 1, count.checked_mul(2).ok_or_else(invalid)?],
+    )?;
+    let selected = Tensor::new([1, outer, count, columns], Scalar::F32)?;
+    let status = Tensor::new([1, 1, count, 1], Scalar::F32)?;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int row = ucl::GetGlobalId<0>();
+  int outer = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= {count} || outer >= {outer} || slice >= args.output.Slices()) return;
+  int4 pair = args.indices.Read(0, 0, row / 2);
+  int lane = (row % 2) * 2;
+  int index = pair[lane];
+  bool valid = pair[lane + 1] == (index < 0 ? -1 : 0) &&
+      index >= -{rows} && index < {rows};
+  float4 value = ucl::Init<float4>(0.0f);
+  if (valid) {{
+    if (index < 0) index += {rows};
+    value = args.data.Read(index, outer, slice);
+  }}
+  args.output.Write(value, row, outer, slice);
+  if (outer == 0 && slice == 0) {{
+    args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), row, 0, 0);
+  }}
+}}
+"#
+    );
+    // SAFETY: the checked grid owns every output row, and the shader validates
+    // both words of each index before reading the corresponding source row.
+    let values = unsafe {
+        builder.shader(
+            &source,
+            &[(c"data", &data), (c"indices", &indices)],
+            &[(c"output", selected), (c"failed", status)],
+            Some([count as u32, outer as u32, (columns as u32).div_ceil(4)]),
+            None,
+        )
+    }?;
+    let gathered = builder.reshape(&values[0], output.shape())?;
+    let failed = builder.reduce(Reduction::Max, &values[1], 1 << 2)?;
+    Ok((gathered, failed))
+}
+
 pub(super) struct GatherNd {
     pub(super) axes: Vec<usize>,
     pub(super) opset: u64,
@@ -79,7 +161,7 @@ pub(super) struct GatherNd {
 }
 
 impl GatherNd {
-    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+    pub(crate) fn batch_dims(node: &Node, opset: u64) -> Option<usize> {
         if node.op_type != "GatherND"
             || !node.is_default_domain()
             || opset < 11
@@ -89,11 +171,38 @@ impl GatherNd {
         {
             return None;
         }
-        let batch_dims = match node.attr("batch_dims") {
-            None => 0,
-            Some(value) if opset >= 12 => usize::try_from(value.as_int()?).ok()?,
-            _ => return None,
+        match node.attr("batch_dims") {
+            None => Some(0),
+            Some(value) if opset >= 12 => usize::try_from(value.as_int()?).ok(),
+            _ => None,
+        }
+    }
+    pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+        let ([data, indices], [dtype, index_dtype]) = (shapes, dtypes) else {
+            return false;
         };
+        let Some(batch) = Self::batch_dims(node, opset) else {
+            return false;
+        };
+        let Some((tuple, prefix)) = indices.split_last() else {
+            return false;
+        };
+        batch < data.len()
+            && batch <= prefix.len()
+            && tuple
+                .as_static()
+                .is_none_or(|tuple| tuple != 0 && tuple <= data.len() - batch)
+            && data[..batch]
+                .iter()
+                .zip(&prefix[..batch])
+                .all(|(a, b)| a.as_static().zip(b.as_static()).is_none_or(|(a, b)| a == b))
+            && words_per_element(*dtype).is_some()
+            && onnx_runtime_ir::scatter::validate_nd_index_type("GatherND", opset, *index_dtype)
+                .is_ok()
+    }
+
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let batch_dims = Self::batch_dims(node, opset)?;
         let [data, indices] = shapes else { return None };
         let (&tuple_width, index_prefix) = indices.split_last()?;
         let end = batch_dims.checked_add(tuple_width)?;
@@ -104,13 +213,16 @@ impl GatherNd {
         {
             return None;
         }
-        checked_dims(data)?;
-        checked_dims(indices)?;
+        let bounded = |shape| {
+            onnx_runtime_ir::checked_numel(shape).filter(|&count| count <= (i32::MAX - 3) as usize)
+        };
+        bounded(data)?;
+        bounded(indices)?;
         let axes = data[batch_dims..end].to_vec();
         let tuples = index_prefix.iter().product::<usize>();
         let mut output = index_prefix.to_vec();
         output.extend_from_slice(&data[end..]);
-        checked_dims(&output)?;
+        bounded(&output)?;
         Some(Self {
             opset,
             rows: data[..end].iter().product::<usize>() as i32,
@@ -187,6 +299,9 @@ impl Kernel for GatherNdKernel {
         data.validate()?;
         indices.validate()?;
         output.validate()?;
+        if output.shape.contains(&0) {
+            return Ok(());
+        }
         let source = data.data_ptr::<u32>();
         let destination = output.data_ptr_mut::<u32>();
         if !source.is_aligned() || !destination.is_aligned() {

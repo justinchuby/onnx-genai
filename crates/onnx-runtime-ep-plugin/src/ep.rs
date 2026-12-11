@@ -797,6 +797,21 @@ fn ep_get_capability_inner(
         return ok_status();
     }
 
+    let claims = if exported.host_accessible && !rewritten_nodes.is_empty() && claims.len() > 1 {
+        exported.ep.with(|ep| {
+            crate::compile_optimizer::coalesce_validated_claims(
+                &view,
+                claims,
+                reader.initializer_metadata(),
+                ep,
+                &exported.registry_entries,
+                exclusions,
+            )
+        })
+    } else {
+        claims
+    };
+
     // Partial-GPU-claim gate (default OFF) — see #982.
     //
     // Executing an interspersed CPU/GPU partition (some claimed nodes on this
@@ -1200,6 +1215,77 @@ fn ep_compile_inner(
                 return fail_status(&format!("Compile: failed to read subgraph {i}: {msg}"));
             }
         };
+
+        let source = reader.to_ir_graph();
+        // Keep ORT schema admission identical to the ordinary compilation path.
+        let partition_allowed = source.nodes.values().all(|node| {
+            !excludes_schema_revision(exported.operator_exclusions, node)
+                && exceeded_ort_schema_max(node, source.effective_opset(node).unwrap_or(0))
+                    .is_none()
+        });
+        if partition_allowed {
+            let prepared = exported.ep.with(|ep| {
+                let graph = crate::initializer_metadata::seed_metadata(
+                    source,
+                    reader.initializer_metadata(),
+                );
+                ep.compile_claimed_partition(graph.as_ref())
+            });
+            match prepared {
+                Ok(Some(kernel)) => {
+                    let output_shapes = source
+                        .outputs
+                        .iter()
+                        .map(|id| {
+                            source
+                                .value(*id)
+                                .tensor_shape()
+                                .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    let mut info =
+                        exported.wrap_compiled_kernels(vec![crate::compute::CompiledKernelEntry {
+                            kernel,
+                            num_inputs: source.inputs.len(),
+                            num_outputs: source.outputs.len(),
+                            output_dtypes: source
+                                .outputs
+                                .iter()
+                                .map(|id| source.value(*id).dtype)
+                                .collect(),
+                            absent_output_slots: Default::default(),
+                            shape_inference: output_shapes.map_or(
+                                crate::compute::ShapeInference::PartitionMetadata,
+                                crate::compute::ShapeInference::StaticOutputs,
+                            ),
+                            input_slots: (0..source.inputs.len()).map(Some).collect(),
+                        }]);
+                    if let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) =
+                        device_staging
+                    {
+                        info.set_device_staging(
+                            Arc::clone(copier),
+                            alloc_name,
+                            mem_dev_type,
+                            vendor_id,
+                        );
+                    }
+                    COMPILED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    COMPILED_GRAPH_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: the caller owns one writable output slot per partition.
+                    unsafe {
+                        *out_infos.add(i) =
+                            Box::into_raw(Box::new(info)).cast::<ort::OrtNodeComputeInfo>()
+                    };
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!("Compile: claimed partition {i}: {error}"));
+                }
+            }
+        }
 
         let optimized = match exported.ep.with(|ep| {
             crate::compile_optimizer::optimize(

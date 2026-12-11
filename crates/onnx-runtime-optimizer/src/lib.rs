@@ -46,6 +46,7 @@ pub mod packed_matmul;
 mod pass;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
+pub mod rank_histogram;
 pub mod recognition;
 pub mod routed_moe;
 pub mod transpose_matmul;

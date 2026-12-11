@@ -418,25 +418,30 @@ fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         return Err(invalid("activation must be FP32 with the declared depth"));
     }
     let axis = shape.len() - 1;
-    let down_dtype = geometry.stage.iter().map(|stage| stage.down_dtype());
-    let bank_dtypes = geometry
-        .banks
-        .iter()
-        .map(|&(_, dtype)| dtype)
-        .chain(down_dtype);
-    for (index, dtype) in bank_dtypes.enumerate() {
-        if ctx
-            .input_dtype(index + 1)
-            .is_some_and(|actual| actual != dtype)
+    let successor =
+        onnx_runtime_ir::packed_matmul::parallel_successor(ctx.node, &geometry).map_err(invalid)?;
+    let stages = std::iter::once(&geometry).chain(successor.as_ref());
+    let mut input = 1;
+    let mut output = 0;
+    for stage in stages {
+        for dtype in stage
+            .banks
+            .iter()
+            .map(|&(_, dtype)| dtype)
+            .chain(stage.stage.iter().map(|stage| stage.down_dtype()))
         {
-            return Err(invalid(
-                "packed weight dtype differs from the declared bank",
-            ));
+            if ctx.input_dtype(input).is_some_and(|actual| actual != dtype) {
+                return Err(invalid(
+                    "packed weight dtype differs from the declared bank",
+                ));
+            }
+            input += 1;
         }
-    }
-    for (index, width) in geometry.output_widths().enumerate() {
-        shape[axis] = DimExpr::constant(width as i64);
-        ctx.set_output(index, DataType::Float32, shape.clone());
+        for width in stage.output_widths() {
+            shape[axis] = DimExpr::constant(width as i64);
+            ctx.set_output(output, DataType::Float32, shape.clone());
+            output += 1;
+        }
     }
     Ok(())
 }

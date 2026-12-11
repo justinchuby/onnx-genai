@@ -680,6 +680,7 @@ mod tests {
             inputs_embeds_input: None,
             attention_mask_input: Some("attention_mask".into()),
             position_ids_input: Some("position_ids".into()),
+            logits_indices_input: None,
             logits_output: Some("logits".into()),
             hidden_output: None,
             kv_inputs: Some(vec![

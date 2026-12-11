@@ -182,8 +182,7 @@ impl Module for Linear {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let weight = op.transpose(&weight, &[1, 0])?;
-        let output = op.matmul(&input, &weight)?;
+        let output = op.matmul_transposed_rhs(&input, &weight)?;
         match &self.bias {
             None => Ok(output),
             Some(bias) => {

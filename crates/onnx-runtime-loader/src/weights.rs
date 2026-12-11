@@ -86,6 +86,7 @@ impl TensorByteStorage for MappedTensorBytes {
 struct MappedFile {
     id: usize,
     mmap: Mmap,
+    import_backing_len: usize,
     _opened_source: Option<crate::OpenedWeightSource>,
     // Last: unmap the backing before returning its authority/process capacity.
     _lease: Option<Box<dyn ExternalMappingLease>>,
@@ -145,6 +146,9 @@ unsafe impl ImmutableSourceMapping for RetainedExternalMapping {
     fn bytes(&self) -> &[u8] {
         self.bytes()
     }
+    fn import_backing_len(&self) -> usize {
+        self.0.import_backing_len
+    }
     fn admission_lease(&self) -> Option<&dyn ExternalMappingLease> {
         self.admission_lease()
     }
@@ -179,9 +183,22 @@ fn map_file(
                 "external mmap identity space exhausted; restart after releasing mappings".into(),
             )
         })?;
+    #[cfg(target_os = "macos")]
+    let import_backing_len = {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: getpagesize takes no arguments. The file mapping retains
+        // the complete final VM page, whose unused bytes are zero-filled.
+        let page = unsafe { getpagesize() } as usize;
+        length.checked_next_multiple_of(page).unwrap_or(length)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let import_backing_len = length;
     Ok(Arc::new(MappedFile {
         id,
         mmap,
+        import_backing_len,
         _opened_source: source_owner,
         _lease: mapping_lease,
         _admission: policy_owner,

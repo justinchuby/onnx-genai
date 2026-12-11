@@ -158,6 +158,7 @@ enum ResolvedKind {
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
+        cache_dtype: DataType,
     },
 }
 impl ResolvedDecoder {
@@ -220,6 +221,57 @@ impl ResolvedDecoder {
         sequence_source: onnx_genai_metadata::SequenceInputKind,
         limits: crate::builder::Limits,
     ) -> Result<BuiltModel> {
+        self.build_with_logits_indices(sequence_source, limits, None)
+    }
+
+    pub fn supports_logits_indices(&self) -> bool {
+        matches!(self.model, ResolvedKind::Hybrid { .. })
+    }
+
+    /// A declared index port selects query rows before the vocabulary
+    /// projection. Supply an INT64 vector of query-relative indices, in
+    /// output order. The default build returns every query row.
+    pub fn build_with_logits_indices(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
+        self.build_with_cache_profile(sequence_source, limits, logits_indices_input, false)
+    }
+
+    /// Prefer a fixed-capacity QSA cache when all causal groups are visible.
+    /// Other decoder geometries use their normal state layout.
+    pub fn build_with_cache_profile(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+    ) -> Result<BuiltModel> {
+        self.build_with_qsa_profiles(
+            sequence_source,
+            limits,
+            logits_indices_input,
+            prefer_fixed_qsa,
+            false,
+        )
+    }
+
+    /// Select fixed QSA state for contiguous short or sparse decoder profiles.
+    pub fn build_with_qsa_profiles(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+    ) -> Result<BuiltModel> {
+        if logits_indices_input.is_some() && !self.supports_logits_indices() {
+            return Err(MobiusError::InvalidArgument(
+                "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
+            ));
+        }
         let task = crate::models::decoder::TaskOptions {
             sequence_source,
             context_limit: self.context_limit,
@@ -230,11 +282,24 @@ impl ResolvedDecoder {
             }
             ResolvedKind::Sequential(module) => module.build(task, limits),
             ResolvedKind::Lfm3(module) => module.build(task, limits),
-            ResolvedKind::Hybrid { facts, module } => {
+            ResolvedKind::Hybrid {
+                facts,
+                module,
+                cache_dtype,
+            } => {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
-                crate::models::hybrid_causal::HybridCausalLMTask.build(facts, module, task, limits)
+                crate::models::hybrid_causal::HybridCausalLMTask.build(
+                    facts,
+                    module,
+                    task,
+                    limits,
+                    logits_indices_input,
+                    prefer_fixed_qsa,
+                    prefer_fixed_sparse_qsa,
+                    *cache_dtype,
+                )
             }
         }
     }
@@ -309,8 +374,10 @@ fn resolve_header_topology(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
-        if options.cache_dtype != DataType::Float32 {
-            return Err(MobiusError::InvalidArgument("hybrid text task currently declares F32 KV/recurrent/convolution state; select Float32 state storage instead of silently changing its numerical contract".into()));
+        if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
+            return Err(MobiusError::InvalidArgument(
+                "hybrid text task requires F32 or fixed-capacity F16 K/V storage".into(),
+            ));
         }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
             index,
@@ -326,6 +393,7 @@ fn resolve_header_topology(
             model: ResolvedKind::Hybrid {
                 facts: Box::new(facts),
                 module: Box::new(module),
+                cache_dtype: options.cache_dtype,
             },
         })
     } else {

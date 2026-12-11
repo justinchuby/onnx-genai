@@ -1,4 +1,4 @@
-//! Recognize low-precision row-major weights feeding a transposed MatMul.
+//! Recognize low-precision row-major weights feeding linear projections.
 
 use std::collections::HashSet;
 
@@ -63,6 +63,10 @@ impl ProjectionStage {
 }
 
 impl ParallelMetadata {
+    pub fn weight_count(&self) -> usize {
+        self.banks.len() + usize::from(self.stage.is_some())
+    }
+
     pub fn output_widths(&self) -> impl Iterator<Item = usize> + '_ {
         self.banks
             .iter()
@@ -79,14 +83,53 @@ impl ParallelMetadata {
 
 /// Depth and output widths for projections sharing one activation.
 pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> {
+    let metadata = parse_parallel_metadata(|name| node.attr(name))?;
+    let successor = parallel_successor(node, &metadata)?;
+    let input_count =
+        1 + metadata.weight_count() + successor.as_ref().map_or(0, ParallelMetadata::weight_count);
+    let output_count = metadata.output_widths().count()
+        + successor
+            .as_ref()
+            .map_or(0, |successor| successor.output_widths().count());
+    if node.inputs.len() != input_count
+        || node.outputs.len() != output_count
+        || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
+    {
+        return Err("parallel projection ports do not match its banks and dependent stages");
+    }
+    Ok(metadata)
+}
+
+/// The optional projection consuming the retained mean output of a Slice-Swish stage.
+pub fn parallel_successor(
+    node: &Node,
+    producer: &ParallelMetadata,
+) -> Result<Option<ParallelMetadata>, &'static str> {
+    if node.attr("successor_depth").is_none() {
+        return Ok(None);
+    }
+    let Some(ProjectionStage::SliceSwish(stage)) = &producer.stage else {
+        return Err("a successor projection requires a Slice-Swish producer");
+    };
+    let successor = parse_parallel_metadata(|name| node.attr(&format!("successor_{name}")))?;
+    if matches!(successor.stage, Some(ProjectionStage::SliceSwish(_))) {
+        return Err("successor projection requires one joined output group");
+    }
+    if stage.mean_groups <= 1 || successor.depth != stage.down_width / stage.mean_groups {
+        return Err("successor projection depth must match the Slice-Swish mean output");
+    }
+    Ok(Some(successor))
+}
+
+fn parse_parallel_metadata<'a>(
+    attr: impl Fn(&str) -> Option<&'a Attribute>,
+) -> Result<ParallelMetadata, &'static str> {
     let positive = |value: i64| usize::try_from(value).ok().filter(|&value| value != 0);
-    let depth = node
-        .attr("depth")
+    let depth = attr("depth")
         .and_then(Attribute::as_int)
         .and_then(positive)
         .ok_or("parallel projection requires a positive depth")?;
-    let widths = node
-        .attr("widths")
+    let widths = attr("widths")
         .and_then(Attribute::as_ints)
         .and_then(|values| {
             values
@@ -96,7 +139,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 .collect::<Option<Vec<_>>>()
         })
         .ok_or("parallel projection requires positive output widths")?;
-    let stage = match (node.attr("swiglu"), node.attr("slice_swish")) {
+    let stage = match (attr("swiglu"), attr("slice_swish")) {
         (None, None) => None,
         (Some(Attribute::Ints(values)), None) => {
             let [gate, up, down_width] = values.as_slice() else {
@@ -129,7 +172,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                 value if value == DataType::BFloat16 as i64 => DataType::BFloat16,
                 _ => return Err("Slice-Swish requires Q8, FLOAT16 or BFLOAT16 down weights"),
             };
-            let Some(Attribute::Float(divisor)) = node.attr("divisor") else {
+            let Some(Attribute::Float(divisor)) = attr("divisor") else {
                 return Err("Slice-Swish requires a floating-point divisor");
             };
             if !matches!(widths.as_slice(), [first] if start.checked_add(width).is_some_and(|end| end <= *first))
@@ -140,7 +183,7 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
                     "Slice-Swish requires a slice within one projection and a positive finite divisor",
                 );
             }
-            let mean_groups = match node.attr("sigmoid_mean_groups") {
+            let mean_groups = match attr("sigmoid_mean_groups") {
                 None => 1,
                 Some(attr) => attr.as_int().and_then(positive)
                     .filter(|&n| n > 1 && down_width == depth && depth.is_multiple_of(n))
@@ -162,23 +205,10 @@ pub fn parallel_metadata(node: &Node) -> Result<ParallelMetadata, &'static str> 
     } else {
         2
     };
-    let chained = usize::from(stage.is_some());
-    let consumed = if matches!(stage, Some(ProjectionStage::SwiGlu(_))) {
-        2
-    } else {
-        0
-    };
-    if widths.len() < minimum_banks
-        || widths.len() + chained - consumed != node.outputs.len()
-        || node.inputs.len() != widths.len() + 1 + chained
-        || node.inputs.iter().chain(&node.outputs).any(Option::is_none)
-    {
-        return Err(
-            "parallel projection ports do not match its banks and optional dependent stage",
-        );
+    if widths.len() < minimum_banks {
+        return Err("parallel projection has too few banks");
     }
-    let dtypes = node
-        .attr("weight_dtypes")
+    let dtypes = attr("weight_dtypes")
         .and_then(Attribute::as_ints)
         .ok_or("parallel projection requires one weight dtype per bank")?;
     if dtypes.len() != widths.len() {
@@ -257,13 +287,6 @@ impl PackedMatMul {
         let [Some(output)] = matmul.outputs.as_slice() else {
             return Err("MatMul requires one output");
         };
-        if !matmul.is_default_domain()
-            || !matmul.overload.is_empty()
-            || matmul.op_type != "MatMul"
-            || !matmul.attributes.is_empty()
-        {
-            return Err("expected standard MatMul without attributes");
-        }
         let private =
             |value, consumer, input| private_fp32_producer(graph, value, consumer, input, captured);
         let strip_cast = |producer: &Node, removed: &mut Vec<NodeId>| {
@@ -282,22 +305,9 @@ impl PackedMatMul {
             Ok(private(*input, producer.id, 0)?.id)
         };
         let mut removed = Vec::new();
-        let transpose = graph.node(strip_cast(private(*rhs, matmul.id, 1)?, &mut removed)?);
-        if transpose.op_type != "Transpose"
-            || !transpose.attributes.iter().all(|(key, attr)| {
-                key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0])
-            })
-        {
-            return Err("packed GGUF RHS must swap N and K before MatMul");
-        }
-        let [Some(decoded)] = transpose.inputs.as_slice() else {
-            return Err("Transpose requires one input");
-        };
-        removed.push(transpose.id);
-        let dq = graph.node(strip_cast(
-            private(*decoded, transpose.id, 0)?,
-            &mut removed,
-        )?);
+        let (decoded, consumer, slot) =
+            projection_rhs(graph, matmul, *rhs, captured, &mut removed, strip_cast)?;
+        let dq = graph.node(strip_cast(private(decoded, consumer, slot)?, &mut removed)?);
         if dq.op_type != "DequantizePacked"
             || graph.effective_opset(dq).unwrap_or(0) < 29
             || !dq.attributes.keys().all(|s| {
@@ -321,8 +331,13 @@ impl PackedMatMul {
         if n == 0 || k == 0 || metadata.dtype() != DataType::Float32 {
             return Err("packed GGUF fuse requires nonempty Float32 [N,K]");
         }
-        if as_static_shape(&graph.value(*decoded).shape).as_deref() != Some(&[n, k])
-            || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&[k, n])
+        let rhs_shape = if is_transposed_gemm(graph, matmul) {
+            [n, k]
+        } else {
+            [k, n]
+        };
+        if as_static_shape(&graph.value(decoded).shape).as_deref() != Some(&[n, k])
+            || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&rhs_shape)
         {
             return Err("decoded RHS must be a plain [N,K] to [K,N] transpose");
         }
@@ -401,7 +416,59 @@ fn private_fp32_producer<'a>(
     Ok(producer)
 }
 
-/// Recognize a private matrix transpose over a Float16 or BFloat16 widening cast.
+/// A bias-free projection with the right matrix supplied in [N,K] order.
+pub fn is_transposed_gemm(graph: &Graph, node: &Node) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Gemm"
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        && matches!(node.outputs.as_slice(), [Some(_)])
+        && node.attributes.len() == 1
+        && node.attr("transB").and_then(Attribute::as_int) == Some(1)
+        && graph
+            .effective_opset(node)
+            .is_some_and(|v| v >= crate::gemm::ND_GEMM_OPSET)
+}
+
+fn projection_rhs(
+    graph: &Graph,
+    node: &Node,
+    rhs: ValueId,
+    captured: &HashSet<ValueId>,
+    removed: &mut Vec<NodeId>,
+    strip_cast: impl FnOnce(&Node, &mut Vec<NodeId>) -> Result<NodeId, &'static str>,
+) -> Result<(ValueId, NodeId, u32), &'static str> {
+    if is_transposed_gemm(graph, node) {
+        return Ok((rhs, node.id, 1));
+    }
+    if !node.is_default_domain()
+        || node.op_type != "MatMul"
+        || !node.overload.is_empty()
+        || !node.attributes.is_empty()
+    {
+        return Err("expected standard MatMul or bias-free Gemm with transB=1");
+    }
+    let transpose = graph.node(strip_cast(
+        private_fp32_producer(graph, rhs, node.id, 1, captured)?,
+        removed,
+    )?);
+    if transpose.op_type != "Transpose"
+        || !transpose
+            .attributes
+            .iter()
+            .all(|(key, attr)| key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0]))
+    {
+        return Err("expected a matrix transpose");
+    }
+    let [Some(weight)] = transpose.inputs.as_slice() else {
+        return Err("Transpose requires one input");
+    };
+    removed.push(transpose.id);
+    Ok((*weight, transpose.id, 0))
+}
+
+/// Recognize a projection over a private Float16 or BFloat16 widening cast.
 pub fn recognize_half(
     graph: &Graph,
     matmul: &Node,
@@ -413,26 +480,12 @@ pub fn recognize_half(
     let [Some(output)] = matmul.outputs.as_slice() else {
         return Err("MatMul requires one output");
     };
-    if !matmul.is_default_domain()
-        || matmul.op_type != "MatMul"
-        || !matmul.overload.is_empty()
-        || !matmul.attributes.is_empty()
-    {
-        return Err("expected standard MatMul");
-    }
-    let transpose = private_fp32_producer(graph, *rhs, matmul.id, 1, captured)?;
-    if transpose.op_type != "Transpose"
-        || !transpose
-            .attributes
-            .iter()
-            .all(|(key, attr)| key == "perm" && matches!(attr, Attribute::Ints(p) if p == &[1, 0]))
-    {
-        return Err("expected a matrix transpose");
-    }
-    let [Some(cast_output)] = transpose.inputs.as_slice() else {
-        return Err("Transpose requires one input");
-    };
-    let cast = private_fp32_producer(graph, *cast_output, transpose.id, 0, captured)?;
+    let mut removed = Vec::new();
+    let (cast_output, consumer, slot) =
+        projection_rhs(graph, matmul, *rhs, captured, &mut removed, |node, _| {
+            Ok(node.id)
+        })?;
+    let cast = private_fp32_producer(graph, cast_output, consumer, slot, captured)?;
     if cast.op_type != "Cast"
         || cast.attributes.len() != 1
         || cast.attr("to").and_then(Attribute::as_int) != Some(1)
@@ -447,12 +500,17 @@ pub fn recognize_half(
     else {
         return Err("expected static [N,K] half weights");
     };
+    let rhs_shape = if is_transposed_gemm(graph, matmul) {
+        [*n, *k]
+    } else {
+        [*k, *n]
+    };
     let dtype = weights_value.tensor_dtype().ok_or("unknown weight dtype")?;
     if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
         || *n == 0
         || *k == 0
-        || as_static_shape(&graph.value(*cast_output).shape).as_deref() != Some(&[*n, *k])
-        || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&[*k, *n])
+        || as_static_shape(&graph.value(cast_output).shape).as_deref() != Some(&[*n, *k])
+        || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&rhs_shape)
         || graph.value(*activation).tensor_dtype() != Some(DataType::Float32)
         || graph.value(*output).tensor_dtype() != Some(DataType::Float32)
         || graph
@@ -467,6 +525,7 @@ pub fn recognize_half(
     replacement.domain = crate::RUNTIME_DOMAIN.into();
     replacement.op_type = HALF_OP.into();
     replacement.version = Some(1);
+    replacement.attributes.clear();
     replacement.inputs = vec![Some(*activation), Some(*weights)];
     replacement.attributes.insert(
         "shape".into(),
@@ -478,7 +537,8 @@ pub fn recognize_half(
     replacement
         .attributes
         .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
-    Ok((vec![transpose.id, cast.id], replacement))
+    removed.push(cast.id);
+    Ok((removed, replacement))
 }
 
 /// The private half projection carries its original [N,K] geometry and dtype.
