@@ -327,15 +327,26 @@ fn strict_metal(
 }
 
 #[test]
+fn ggml_mul_mat_cpu() -> anyhow::Result<()> {
+    check_batched_mul_mat(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
 #[ignore = "requires the Drift Metal plugin"]
 fn ggml_mul_mat_metal() -> anyhow::Result<()> {
+    check_batched_mul_mat(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_batched_mul_mat(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
         .opset_imports
         .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1, 2, 32]));
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1, 2, 2]));
     graph.add_input(x);
     graph.add_output(y);
     let bytes = [1, 3]
@@ -356,13 +367,26 @@ fn ggml_mul_mat_metal() -> anyhow::Result<()> {
         .insert("shape".into(), Attribute::Ints(vec![2, 32]));
     node.attributes
         .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    let wrong = graph.create_value(DataType::Float32, static_shape([2, 2, 1, 2]));
+    let mut invalid = node.clone();
+    invalid.outputs[0] = Some(wrong);
+    let error = ai_ggml::lower(&mut graph, &invalid).expect_err("reject swapped leading axes");
+    assert!(error.contains("X/Y axis 1"), "{error}");
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
-        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .execution_provider(provider)
         .build()?;
-    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
-    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [32., 96.]);
+    let x = Tensor::from_f32(
+        &[2, 1, 2, 32],
+        &[[1.; 32], [2.; 32], [-1.; 32], [0.5; 32]].concat(),
+    )?;
+    let result = session.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 1, 2, 2]);
+    assert_eq!(
+        result[0].to_vec_f32(),
+        [32., 96., 64., 192., -32., -96., 16., 48.]
+    );
     Ok(())
 }
 

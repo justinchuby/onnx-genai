@@ -108,9 +108,12 @@ fn qwen4_mixed_ai_ggml_packed_projections_and_complete_state() {
 // Exercise the wire boundary on the original packed GGUF bindings. This
 // fixture changes only equivalent packed operators in the generated graph.
 fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) {
-    use onnx_runtime_ir::{ai_ggml, quantized_grouped};
+    use onnx_runtime_ir::{
+        Attribute, Node, ai_ggml, dequantize_packed::Format, packed_matmul::PackedMatMul,
+        quantized_grouped,
+    };
 
-    let captured: BTreeSet<_> = graph
+    let captured: std::collections::HashSet<_> = graph
         .captured_inputs_by_node()
         .into_values()
         .flatten()
@@ -138,6 +141,38 @@ fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) {
             graph.remove_node(id);
         }
     }
+    let mut dense = 0;
+    for id in graph.nodes.keys().collect::<Vec<_>>() {
+        if !graph.nodes.contains(id) {
+            continue;
+        }
+        let root = graph.node(id);
+        let Ok(spec) = PackedMatMul::recognize_dynamic(graph, root, &captured, |name| {
+            Format::parse(name).map(Format::block)
+        }) else {
+            continue;
+        };
+        let mut wire = Node::new(
+            id,
+            ai_ggml::MUL_MAT,
+            vec![Some(spec.activation), Some(spec.weight)],
+            vec![spec.output],
+        );
+        wire.domain = ai_ggml::DOMAIN.into();
+        wire.name.clone_from(&root.name);
+        wire.attributes.extend([
+            ("format".into(), Attribute::String(spec.format.into_bytes())),
+            (
+                "shape".into(),
+                Attribute::Ints(vec![spec.n as i64, spec.k as i64]),
+            ),
+        ]);
+        graph.replace_node(id, wire);
+        for removed in spec.removed {
+            graph.remove_node(removed);
+        }
+        dense += 1;
+    }
     let mut decoded = 0;
     for id in graph.nodes.keys().collect::<Vec<_>>() {
         let node = graph.node(id);
@@ -153,6 +188,7 @@ fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) {
     graph
         .opset_imports
         .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    assert!(dense > 0, "fixture must exercise ai.ggml MulMat");
     assert!(grouped > 0, "fixture must exercise ai.ggml MulMatId");
     assert!(decoded > 0, "fixture must exercise ai.ggml Dequantize");
 }

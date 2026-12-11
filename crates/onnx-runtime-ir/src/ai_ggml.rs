@@ -246,7 +246,79 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             .attributes
             .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
     }
+    if node.op_type == MUL_MAT {
+        return reshape_packed_projection(graph, projection);
+    }
     Ok(projection)
+}
+
+fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<Node, String> {
+    let x = projection.inputs[0].ok_or("bind MulMat activation")?;
+    let y = projection.outputs[0].ok_or("bind MulMat output")?;
+    let Some(rank) = graph.value(x).rank().or_else(|| graph.value(y).rank()) else {
+        return Ok(projection);
+    };
+    if rank == 2 {
+        return Ok(projection);
+    }
+    let metadata = Metadata::from_node(&projection)?;
+    let [width, depth] = *metadata.shape() else {
+        return Err("MulMat needs packed shape [N,K]".into());
+    };
+    let extent = |n| i64::try_from(n).map_err(|_| "MulMat extent must fit INT64");
+    let width = extent(width)?;
+    let depth = extent(depth)?;
+    let leading = graph.value(x).tensor_shape().and_then(|dims| {
+        dims[..rank - 1]
+            .iter()
+            .map(|dim| extent(dim.as_static()?).ok())
+            .collect::<Option<Vec<_>>>()
+    });
+    let result_shape = if let Some(mut dims) = leading {
+        dims.push(width);
+        int64_vector(graph, &dims)
+    } else {
+        let leading = emit_node(
+            graph,
+            "Shape",
+            15,
+            vec![Some(x)],
+            DataType::Int64,
+            [("end", Attribute::Int(-1))],
+        );
+        let width = int64_vector(graph, &[width]);
+        emit_node(
+            graph,
+            "Concat",
+            13,
+            vec![Some(leading), Some(width)],
+            DataType::Int64,
+            [("axis", Attribute::Int(0))],
+        )
+    };
+    let matrix_shape = int64_vector(graph, &[-1, depth]);
+    let matrix = emit_float_node(graph, "Reshape", 14, vec![Some(x), Some(matrix_shape)]);
+    let value = graph.create_value(DataType::Float32, vec![]);
+    graph.mark_value_shape_unknown(value);
+    projection.inputs[0] = Some(matrix);
+    projection.outputs[0] = Some(value);
+    let mut result = Node::new(
+        projection.id,
+        "Reshape",
+        vec![Some(value), Some(result_shape)],
+        vec![y],
+    );
+    result.version = Some(14);
+    result
+        .attributes
+        .insert("allowzero".into(), Attribute::Int(1));
+    result.name.clone_from(&projection.name);
+    graph
+        .opset_imports
+        .entry(crate::RUNTIME_DOMAIN.into())
+        .or_insert(1);
+    graph.insert_node(projection);
+    Ok(result)
 }
 
 fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
@@ -294,7 +366,15 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     if width == 0 || depth == 0 {
         return Err("set every packed weight dimension to a positive extent".into());
     }
-    let output_rank = if routes.is_some() { 3 } else { 2 };
+    let dense_rank = graph
+        .value(x)
+        .rank()
+        .or_else(|| graph.value(*y).rank())
+        .unwrap_or(2);
+    if routes.is_none() && !(1..=4).contains(&dense_rank) {
+        return Err("MulMat requires one through four X and Y axes".into());
+    }
+    let output_rank = if routes.is_some() { 3 } else { dense_rank };
     let check_port = |id, name, dtypes: &[DataType], rank| {
         let value = graph.value(id);
         if value.dtype != DataType::Undefined && !dtypes.contains(&value.dtype) {
@@ -310,7 +390,7 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         Ok(())
     };
-    let x_rank = routes.map_or(Ok(2), |ids| routed_activation_rank(graph, x, ids))?;
+    let x_rank = routes.map_or(Ok(dense_rank), |ids| routed_activation_rank(graph, x, ids))?;
     check_port(x, "X", &[DataType::Float32], x_rank)?;
     check_port(bank, "weights", &[DataType::Uint8], 1)?;
     check_port(*y, "Y", &[DataType::Float32], output_rank)?;
@@ -322,7 +402,7 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
             .and_then(|shape| shape.get(axis))
             .and_then(|dim| dim.as_static())
     };
-    let check = |actual, expected, label| {
+    let check = |actual, expected, label: &str| {
         if let (Some(actual), Some(expected)) = (actual, expected)
             && actual != expected
         {
@@ -333,12 +413,16 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     check(dim(x, x_rank - 1), Some(depth), "X depth")?;
     check(dim(bank, 0), Some(metadata.packed_bytes()), "weight bytes")?;
     check(dim(*y, output_rank - 1), Some(width), "output width")?;
-    check(dim(x, 0), dim(*y, 0), "X/Y rows")?;
     if let Some(routes) = routes {
+        check(dim(x, 0), dim(*y, 0), "X/Y rows")?;
         check_port(routes, "expert_ids", &[DataType::Int32, DataType::Int64], 2)?;
         check(dim(x, 0), dim(routes, 0), "X/routes rows")?;
         check(dim(routes, 0), dim(*y, 0), "routes/Y rows")?;
         check(dim(routes, 1), dim(*y, 1), "routes/Y selections")?;
+    } else {
+        for axis in 0..dense_rank - 1 {
+            check(dim(x, axis), dim(*y, axis), &format!("X/Y axis {axis}"))?;
+        }
     }
 
     let mut lowered = node.clone();

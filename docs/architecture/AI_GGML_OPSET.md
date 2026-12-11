@@ -66,18 +66,15 @@ accepts that operand and leaves its value unused.
 
 ## MulMat (version 1)
 
-`X` is FLOAT `[M, K]`, `W` is a flat UINT8 bank of logical shape
-`[N, K]`, and `Y` is FLOAT `[M, N]`. The required `shape` and `format`
-attributes have the same byte-layout rules as `MulMatId`. Each result is
-the dot product of one activation row and one packed weight row, with
-the same Float32 arithmetic contract. This signature covers packed
-rank-two projections. Dense floating-point weights can use standard
-ONNX MatMul. Native lowering retains the packed primitive and requires
-an execution provider that supports it. Drift Metal supports the same 28 codecs listed under `GetRows` for
-FLOAT output. It decodes blocks inside the projection shader. Q8_0 uses
-its dedicated vectorized path. Native CPU supports all registered packed
-formats for rank-two FLOAT activations and decodes blocks during
-projection.
+`X` is FLOAT `[...,K]` with one to four axes. `W` is a flat UINT8 bank
+with logical shape `[N,K]`. `Y` is FLOAT `[...,N]` and preserves every
+leading activation axis. The required `shape` and `format` attributes
+have the same byte-layout rules as `MulMatId`. Each result is a dot
+product against the same packed bank. Lowering flattens the leading axes
+for the packed kernel and restores them on Y. Native CPU and Drift Metal
+decode weight blocks during projection. Metal supports the 28 registered
+codecs for FLOAT output and uses a dedicated vectorized path for Q8_0.
+Dense floating-point weights can use standard ONNX MatMul.
 
 ## OutProd (version 1)
 

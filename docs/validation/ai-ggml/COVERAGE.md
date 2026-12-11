@@ -78,7 +78,7 @@ scalar layouts. Removed IDs are excluded.
 | Consumer | Evidence | Remaining verification |
 | --- | --- | --- |
 | `Dequantize` and `GetRows` | The registry and Drift codec admission cover 28 encodings. Tests include independent ggml dequantization references, an all-code F8_E4M3 check, and batched row selection across all codecs at FLOAT, FLOAT16, and BFLOAT16 precision. Native CPU also covers DOUBLE output for batched row selection. | Verify additional layouts and full GGUF model parity. Drift's decode admits FLOAT, FLOAT16, and BFLOAT16. |
-| `MulMat` | Packed block metadata and Metal per-codec projection tests. | Verify additional activation ranks and dtypes, and complete GGUF model parity. |
+| `MulMat` | Packed block metadata, Metal per-codec projections, and rank-four CPU and strict Metal projections with matching leading axes. | Verify additional activation dtypes and real-checkpoint parity. |
 | `MulMatId` and fused expert operators | Grouped per-codec tests, route-slot and skipped-route tests, mixed bank formats, explicit fused expert fixtures, and a serialized biased expert subgraph. | Verify fused shapes, codec combinations, scales, and end-to-end GGUF paths. |
 | `OutProd` | Native CPU and strict Metal match ggml CPU reference outputs for all 26 admitted packed encodings, with two blocks per row, three contraction rows and two batch axes. Both tests reject Q8_1 and Q8_K, which have no pinned ggml OutProd kernel. | Full GGUF model parity remains separate from this operator fixture. |
 | `SetRows` | Functional row updates and device execution are tested. | Prove physical in-place Metal cache updates separately. |
@@ -87,8 +87,8 @@ scalar layouts. Removed IDs are excluded.
 
 `qwen4_mixed_ai_ggml_packed_projections_and_complete_state` builds the
 original synthetic Qwen4 GGUF with Q4_K, Q8_0 and IQ4_NL tensors. The
-fixture re-encodes recognized packed grouped projections as
-`ai.ggml::MulMatId` and remaining packed dequantizers as
+fixture re-encodes recognized packed grouped and dense projections as
+`ai.ggml::MulMatId` and `ai.ggml::MulMat`, and remaining packed dequantizers as
 `ai.ggml::Dequantize` before Native CPU import. Both the whole-prompt
 and chunked schedules compare every logit, hidden value and all eight
 state ports against the existing independent NumPy reference for the
