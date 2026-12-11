@@ -416,6 +416,20 @@ zero, as in the pinned ggml CPU implementation. The dot reduction follows
 the provider's FLOAT arithmetic, so rounding can differ from ggml's SIMD
 dot kernel.
 
+## Cross entropy (version 1)
+
+`CrossEntropyLoss(X, labels)` takes FLOAT logits and dense FLOAT labels
+of identical static shape, with one to four positive dimensions.
+The last axis holds classes. The other axes form `N` independent rows.
+The FLOAT result has shape `[1]` and equals
+`-sum(labels * log_softmax(X, axis=-1)) / N`.
+
+`CrossEntropyLossBack(DY, X, labels)` returns a FLOAT logits gradient
+with X's shape. FLOAT DY has scalar or `[1]` shape. The operator applies
+ggml's `(softmax(X, axis=-1) - labels) * (DY / N)` formula, which is
+the derivative for normalized target rows. Both operators have no
+attributes. The standard ONNX lowering uses provider FLOAT reductions.
+
 ## GetRelPos and AddRelPos (version 1)
 
 `GetRelPos` takes a static FLOAT16 table `[2*L-1,C]` for equal query

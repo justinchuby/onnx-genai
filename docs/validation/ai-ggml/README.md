@@ -676,3 +676,7 @@ input row exercises a nonzero epsilon.
 Run `"$FIXTURE/ggml_projection" --get-rows-back` for the FLOAT and FLOAT16
 update cases. Both results are FLOAT and include a repeated row and an
 untouched row.
+
+Run `"$FIXTURE/ggml_projection" --cross-entropy` for the scalar loss and
+twelve logits gradients from four rows of dense labels. The logits include
+large positive and negative offsets, and the upstream gradient is negative.

@@ -7942,3 +7942,97 @@ fn ggml_get_rows_back_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_cross_entropy_cpu() -> anyhow::Result<()> {
+    check_cross_entropy(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_cross_entropy_metal() -> anyhow::Result<()> {
+    check_cross_entropy(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_cross_entropy(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3]));
+    let labels = graph.create_named_value("labels", DataType::Float32, static_shape([2, 2, 3]));
+    let dy = graph.create_named_value("dy", DataType::Float32, static_shape([1]));
+    let loss = graph.create_named_value("loss", DataType::Float32, static_shape([1]));
+    let dx = graph.create_named_value("dx", DataType::Float32, static_shape([2, 2, 3]));
+    for id in [x, labels, dy] {
+        graph.add_input(id);
+    }
+    for (op, inputs, out) in [
+        (
+            ai_ggml::CROSS_ENTROPY_LOSS,
+            vec![Some(x), Some(labels)],
+            loss,
+        ),
+        (
+            ai_ggml::CROSS_ENTROPY_LOSS_BACK,
+            vec![Some(dy), Some(x), Some(labels)],
+            dx,
+        ),
+    ] {
+        graph.add_output(out);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        if op == ai_ggml::CROSS_ENTROPY_LOSS_BACK {
+            let mut invalid = graph.clone();
+            let mut wrong_grad = node.clone();
+            wrong_grad.inputs[0] = Some(invalid.create_value(DataType::Float32, static_shape([2])));
+            let error = ai_ggml::lower(&mut invalid, &wrong_grad).expect_err("reject nonscalar DY");
+            assert!(error.contains("DY with scalar or [1] shape"), "{error}");
+        }
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let shape = [2, 2, 3];
+    let logits = Tensor::from_f32(
+        &shape,
+        &[
+            1000., 1001., 1003., 0., 0., 0., -4., -2., 3., -1000., -1001., -1002.,
+        ],
+    )?;
+    let labels = Tensor::from_f32(
+        &shape,
+        &[0.125, 0.375, 0.5, 1., 0., 0., 0., 0.75, 0.25, 0.5, 0., 0.5],
+    )?;
+    let dy = Tensor::from_f32(&[1], &[-1.5])?;
+    let out = session.run(&[("x", &logits), ("labels", &labels), ("dy", &dy)])?;
+    assert_eq!(out[0].shape, [1]);
+    assert_eq!(out[1].shape, shape);
+    // ggml_projection --cross-entropy.
+    let expected_loss = 1.8896713;
+    let expected_dx = [
+        0.031121224,
+        0.097801805,
+        -0.12892303,
+        0.24999999,
+        -0.125,
+        -0.125,
+        -0.0003393597,
+        0.27874243,
+        -0.2784031,
+        -0.061965354,
+        -0.09177318,
+        0.15373853,
+    ];
+    let loss = out[0].to_vec_f32()[0];
+    assert!(
+        (loss - expected_loss).abs() <= 2e-6,
+        "{loss} != {expected_loss}"
+    );
+    for (actual, expected) in out[1].to_vec_f32().into_iter().zip(expected_dx) {
+        assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+    }
+    Ok(())
+}

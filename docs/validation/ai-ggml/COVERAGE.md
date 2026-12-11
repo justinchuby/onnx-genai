@@ -52,7 +52,8 @@ not infer model support from a standalone operator fixture.
 | Softmax gradient | `GGML_OP_SOFT_MAX_BACK` | `SoftMaxBack` lowers the last-axis FLOAT Jacobian-vector product with explicit scale and zero-only max_bias. The reference uses two independent rows. |
 | RMS normalization gradient | `GGML_OP_RMS_NORM_BACK` | `RmsNormBack` preserves Native CPU FLOAT products and DOUBLE summation. The two-row fixture exercises cancellation and epsilon on an all-zero input row. |
 | Row gather gradient | `GGML_OP_GET_ROWS_BACK` | `GetRowsBack` has Native CPU FLOAT and FLOAT16 update coverage for ordered duplicates, untouched rows and bounds rejection. |
-| Backward and training inventory | `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
+| Dense cross entropy | `GGML_OP_CROSS_ENTROPY_LOSS`, `GGML_OP_CROSS_ENTROPY_LOSS_BACK` | `CrossEntropyLoss` and `CrossEntropyLossBack` lower to standard ONNX with row-wise softmax and normalization by total row count. |
+| Backward and training inventory | `GGML_OP_IM2COL_BACK`, `GGML_OP_POOL_2D_BACK`, `GGML_OP_FLASH_ATTN_BACK`, `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | Listed separately from forward GGUF inference. No ai.ggml parity claim. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
 ## Subtypes

@@ -32,6 +32,7 @@ mod solve_tri;
 mod sparse_attention;
 mod ssm_scan;
 mod strided_update;
+mod training_loss;
 pub mod unary;
 mod windows;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
@@ -107,6 +108,8 @@ pub const SIGMOID_BACK: &str = "SigmoidBack";
 pub const LEAKY_RELU: &str = "LeakyRelu";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
+pub const CROSS_ENTROPY_LOSS: &str = "CrossEntropyLoss";
+pub const CROSS_ENTROPY_LOSS_BACK: &str = "CrossEntropyLossBack";
 pub const SOFT_MAX_BACK: &str = "SoftMaxBack";
 pub const SOFT_MAX: &str = "SoftMax";
 pub const GET_REL_POS: &str = "GetRelPos";
@@ -202,6 +205,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         ROPE | ROPE_BACK => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
+        CROSS_ENTROPY_LOSS | CROSS_ENTROPY_LOSS_BACK => return training_loss::lower(graph, node),
         SOFT_MAX_BACK => return softmax::lower_back(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),
         ADD_REL_POS => return relative_position::add(graph, node),

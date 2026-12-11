@@ -1863,7 +1863,35 @@ static void get_rows_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void cross_entropy_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize cross entropy graph");
+    const float x[] = {1000, 1001, 1003, 0, 0, 0, -4, -2, 3, -1000, -1001, -1002};
+    const float l[] = {.125f, .375f, .5f, 1.f, 0, 0, 0, .75f, .25f, .5f, 0, .5f};
+    struct ggml_tensor *logits = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 2, 2);
+    struct ggml_tensor *labels = ggml_dup_tensor(ctx, logits);
+    struct ggml_tensor *dy = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    memcpy(logits->data, x, sizeof(x));
+    memcpy(labels->data, l, sizeof(l));
+    *(float *)dy->data = -1.5f;
+    struct ggml_tensor *loss = ggml_cross_entropy_loss(ctx, logits, labels);
+    struct ggml_tensor *dx = ggml_cross_entropy_loss_back(ctx, dy, logits, labels);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, loss);
+    ggml_build_forward_expand(graph, dx);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU cross entropy failed");
+    printf("%.9g\n", *(float *)loss->data);
+    for (int i = 0; i < 12; ++i) printf("%.9g, ", ((const float *)dx->data)[i]);
+    puts("");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--cross-entropy") == 0) {
+        cross_entropy_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--get-rows-back") == 0) {
         get_rows_back_reference();
         return 0;
