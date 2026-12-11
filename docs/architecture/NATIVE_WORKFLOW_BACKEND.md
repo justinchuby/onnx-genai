@@ -149,6 +149,24 @@ The ORT implementation is a behaviour-preserving wrapper over the existing
 `Session::run` / `run_stable_component` paths. The native implementation wraps an
 `onnx-runtime-session::InferenceSession` and bridges values at the boundary.
 
+### Buffered workflow tracing
+
+With `ONNX_GENAI_TRACE` set, native component sessions join the existing buffered
+Perfetto timeline. `workflow.pass` contains `workflow.component` invocations;
+`native.component` identifies the selected graph and its process-local component
+session. CPU invocations contain sequential input-bridge, synchronous session,
+and output-bridge intervals. Session intervals include binding and arena setup
+and retirement; nested operator intervals include dispatch preparation, not just
+leaf kernels. Packed projection annotations identify compiled weight formats,
+activation arithmetic, row counts, and projection dimensions without tensor data.
+
+Export `/v1/debug/trace/perfetto` after the measured responses finish, with debug
+endpoints enabled. Leave `ONNX_GENAI_PROFILE_OPS` unset: its per-graph formatting
+and stderr writes perturb response wall time. Trace capture itself still adds
+diagnostic overhead. Compute exclusive wall time by subtracting the **union** of
+contained child intervals on the same thread, not by summing nested spans or
+worker lanes. An uncovered interval alone does not identify its cause.
+
 ### Fail-closed, never silent fallback (Rule 4)
 
 When `EngineDecodeBackend::Native` is selected, an unsupported construct fails

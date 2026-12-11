@@ -1754,6 +1754,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
+        let _pass_span = onnx_genai_ort::profile::Span::new("workflow.pass");
         #[cfg(not(feature = "native-backend"))]
         {
             self.execute_controlled_pass_inner(host, before_commit)
@@ -2822,6 +2823,10 @@ impl WorkflowRuntime {
                 ..
             } => {
                 let stage_started = std::time::Instant::now();
+                let mut component_span = onnx_genai_ort::profile::Span::new("workflow.component");
+                if component_span.is_tracing() {
+                    component_span.set_arg("component", component.clone());
+                }
                 telemetry.component_invocations += 1;
                 let declaration = workflow
                     .components

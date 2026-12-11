@@ -1132,7 +1132,7 @@ impl BlockQuantizedMultiMatMulKernel {
         if self.integer.iter().any(Option::is_some) {
             onnx_runtime_ep_api::record_kernel_variant!(
                 "block_quantized_fused.multi.integer",
-                "per-bank arithmetics [{}] with quantize-once shared activations: rows={rows}, K={}, ns={:?}, rows8 banks={:?}",
+                "per-bank arithmetics [{}] with quantize-once shared activations: rows={rows}, K={}, ns={:?}, formats={:?}, rows8 banks={:?}",
                 self.integer
                     .iter()
                     .map(|dot| dot.map_or("float32", |dot| dot.arithmetic().name()))
@@ -1140,6 +1140,7 @@ impl BlockQuantizedMultiMatMulKernel {
                     .join(", "),
                 self.k,
                 self.ns,
+                self.formats,
                 rows8_weights
                     .iter()
                     .map(Option::is_some)
@@ -1384,6 +1385,22 @@ impl BlockQuantizedSwiGluKernel {
         }
 
         let rows = checked_prefix_rows(OP_SWIGLU, x_view.shape, self.k)?;
+        onnx_runtime_ep_api::record_kernel_variant_stage!(
+            "projection",
+            "block_quantized_fused.swiglu",
+            "rows={rows}, K={}, Nff={}, N={}, formats={:?}/{:?}/{:?}, arithmetics=[{}]",
+            self.k,
+            self.n_ff,
+            self.n,
+            self.fmt_gate,
+            self.fmt_up,
+            self.fmt_down,
+            self.integer
+                .iter()
+                .map(|dot| dot.map_or("float32", |dot| dot.arithmetic().name()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let prefix = &x_view.shape[..x_view.shape.len() - 1];
         if outputs[0].shape.len() != x_view.shape.len()
             || &outputs[0].shape[..outputs[0].shape.len() - 1] != prefix

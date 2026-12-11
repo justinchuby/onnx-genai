@@ -1105,6 +1105,15 @@ impl BlockQuantizedMatMulKernel {
         )?;
 
         let m = self.projection_rows(a_shape)?;
+        onnx_runtime_ep_api::record_kernel_variant_stage!(
+            "projection",
+            "block_matmul.projection",
+            "format={:?}, arithmetic={}, rows={m}, K={}, N={}",
+            self.format,
+            self.arithmetic.name(),
+            self.k,
+            self.n
+        );
         let prepared = projection_plan.ok_or_else(|| error(
             "execution plan is absent or consumed; call workspace_requirement_for_execution in the selected execution context before workspace admission and launch"
         ))?;

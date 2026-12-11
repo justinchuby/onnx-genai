@@ -295,6 +295,8 @@ enum NativeHostInputBinding {
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
+    trace: Option<onnx_runtime_tracer::TraceContext>,
+    trace_session_id: onnx_runtime_tracer::TraceSessionId,
     host_allocator: onnx_runtime_session::HostTensorAllocator,
     // Some only for the actual governed ordinary Host payload authority.
     // Explicit unmanaged low-level graphs retain their existing SystemHost path.
@@ -596,6 +598,17 @@ impl NativeComponentSet {
                      was not present in the package's component model files"
                 )
             })?;
+            let _span = native
+                .trace
+                .as_ref()
+                .filter(|trace| trace.is_enabled())
+                .map(|trace| {
+                    trace.span("native.component", "workflow").with_args(
+                        onnx_runtime_tracer::Args::new()
+                            .with("component", component)
+                            .with("component_session", native.trace_session_id.get()),
+                    )
+                });
             match cuda_ordinal {
                 // A CUDA native device keeps intermediate and loop-carried/state
                 // tensors device-resident across the component boundary.
@@ -658,6 +671,10 @@ fn run_native_component_host(
     input_lifetime: NativeHostInvocationStorage,
     private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
+    let trace = native.trace.as_ref().filter(|trace| trace.is_enabled());
+    let input_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.input_bridge", "workflow"));
     let borrow_inputs = matches!(input_lifetime, NativeHostInvocationStorage::CompletedReusable)
         && matches!(&native.host_input_lifetime, NativeHostInputBinding::Ordinary)
         && private_host_funding.is_none()
@@ -703,6 +720,12 @@ fn run_native_component_host(
             })
             .collect::<anyhow::Result<Vec<_>>>()?
     };
+    drop(input_span);
+    // Synchronous caller wall, including binding/arena setup and retirement;
+    // nested op spans are inclusive dispatch intervals, not worker CPU time.
+    let session_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.session", "workflow"));
     let active = observation.map(super::execution_observation::ProviderObservation::start);
     let outputs = match private_host_funding {
         None => (match &native.host_input_lifetime {
@@ -784,6 +807,10 @@ fn run_native_component_host(
     if let Some(active) = active {
         active.completed();
     }
+    drop(session_span);
+    let _output_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.output_bridge", "workflow"));
 
     anyhow::ensure!(
         outputs.len() == native.output_names.len(),
@@ -1327,13 +1354,19 @@ fn load_native_component(
                 .execution_provider(Arc::new(ep));
         }
     }
-    let session = builder.build().with_context(|| {
+    let mut session = builder.build().with_context(|| {
         format!(
             "Native workflow component '{component}' failed to build its admitted graph; inspect the causal graph/input/source error and select an execution provider supporting its declared operators"
         )
     })?;
+    let trace = crate::runtime_trace::context();
+    if let Some(trace) = &trace {
+        session.set_trace_context(trace.clone());
+    }
     let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
     Ok(NativeComponent {
+        trace,
+        trace_session_id: onnx_runtime_tracer::TraceSessionId::next(),
         host_input_lifetime: NativeHostInputBinding::Ordinary,
         session,
         host_allocator,

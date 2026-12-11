@@ -67,6 +67,11 @@ fn keyed_component_runs_without_onnx_and_recovers_after_bad_source_geometry() ->
         },
     )]);
     let mut set = load(&models)?;
+    let (trace, collector) = onnx_runtime_tracer::TraceContext::in_memory();
+    for component in set.components.values_mut() {
+        component.session.set_trace_context(trace.clone());
+        component.trace = Some(trace.clone());
+    }
     for (input, expected) in [([1., 2., 3.], [22., 28.]), ([3., 2., 1.], [14., 20.])] {
         let input = Value::from_f32_slice_as(&input, &[1, 3], DataType::Float32)?;
         let output = set.run_component(
@@ -85,6 +90,57 @@ fn keyed_component_runs_without_onnx_and_recovers_after_bad_source_geometry() ->
         assert_eq!(output.to_vec_f32_lossy()?, expected);
     }
     assert_eq!(set.run_count(), 2);
+    let events = collector.events();
+    let component_events = events
+        .iter()
+        .filter(|event| event.name == "native.component")
+        .collect::<Vec<_>>();
+    assert_eq!(component_events.len(), 2);
+    assert_eq!(
+        component_events[0].args.as_ref().unwrap()["component_session"],
+        component_events[1].args.as_ref().unwrap()["component_session"]
+    );
+    for name in [
+        "native.input_bridge",
+        "native.session",
+        "native.output_bridge",
+        "MatMul",
+    ] {
+        assert_eq!(
+            events.iter().filter(|event| event.name == name).count(),
+            2,
+            "both actual component invocations must record {name}"
+        );
+    }
+    let mut run_start = 0;
+    for (index, component) in events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.name == "native.component")
+    {
+        assert_eq!(component.args.as_ref().unwrap()["component"], "projection");
+        let end = component.ts + component.dur.unwrap();
+        let phases = events[run_start..index]
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.name.as_str(),
+                    "native.input_bridge" | "native.session" | "native.output_bridge"
+                )
+            })
+            .collect::<Vec<_>>();
+        run_start = index + 1;
+        assert_eq!(phases.len(), 3);
+        assert_eq!(phases[0].name, "native.input_bridge");
+        assert_eq!(phases[1].name, "native.session");
+        assert_eq!(phases[2].name, "native.output_bridge");
+        assert!(phases[0].ts >= component.ts);
+        for pair in phases.windows(2) {
+            // Trace timestamps/durations are independently rounded to microseconds.
+            assert!(pair[0].ts + pair[0].dur.unwrap() <= pair[1].ts + 1);
+        }
+        assert!(phases[2].ts + phases[2].dur.unwrap() <= end + 1);
+    }
     assert!(!root.path().join("model.onnx").exists());
     Ok(())
 }
