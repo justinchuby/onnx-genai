@@ -112,6 +112,21 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## Pool1d and Pool2d (version 1)
+
+Pooling uses the final one or two axes and preserves all leading axes.
+Inputs are FLOAT or FLOAT16 and the result is FLOAT. Shapes are static
+with at most four axes. Set `mode` to `average` or `max`, and supply
+`kernel_shape` in spatial axis order. `strides` defaults to one and
+symmetric integer `pads` defaults to zero.
+
+One-dimensional average pooling divides by the number of in-bounds
+samples, returning zero for an empty window. Two-dimensional average
+pooling divides by the entire window area. Max pooling uses the ggml
+finite lower bound `-FLT_MAX`. Its NaN handling follows the selected
+ONNX pooling implementation. Ordered NaN behavior of the ggml CPU loop
+is outside this lowering's parity coverage.
+
 ## Im2Col (version 1)
 
 The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout

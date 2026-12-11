@@ -4302,3 +4302,112 @@ fn check_col2im(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> an
     }
     Ok(())
 }
+
+#[test]
+fn ggml_pool_cpu() -> anyhow::Result<()> {
+    check_ggml_pool(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_pool_metal() -> anyhow::Result<()> {
+    check_ggml_pool(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_pool(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::f16;
+
+    for (op, mode, input_shape, output_shape, kernel, pads, data, expected) in [
+        (
+            ai_ggml::POOL_1D,
+            "average",
+            vec![3],
+            vec![6],
+            vec![2],
+            vec![2],
+            vec![2., 4., 6.],
+            vec![0., 2., 3., 5., 6., 0.],
+        ),
+        (
+            ai_ggml::POOL_1D,
+            "max",
+            vec![2],
+            vec![4],
+            vec![1],
+            vec![1],
+            vec![f32::NEG_INFINITY, -2.],
+            vec![-f32::MAX, -f32::MAX, -2., -f32::MAX],
+        ),
+        (
+            ai_ggml::POOL_2D,
+            "average",
+            vec![1, 1, 2, 2],
+            vec![1, 1, 3, 3],
+            vec![2, 2],
+            vec![1, 1],
+            vec![1., 2., 3., 4.],
+            vec![0.25, 0.75, 0.5, 1., 2.5, 1.5, 0.75, 1.75, 1.],
+        ),
+        (
+            ai_ggml::POOL_2D,
+            "max",
+            vec![1, 1, 2, 2],
+            vec![1, 1, 3, 3],
+            vec![2, 2],
+            vec![1, 1],
+            vec![-1., -2., -3., -4.],
+            vec![-1., -1., -2., -1., -1., -2., -3., -3., -4.],
+        ),
+    ] {
+        for dtype in [DataType::Float32, DataType::Float16] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let x = graph.create_named_value("x", dtype, static_shape(input_shape.iter().copied()));
+            let y = graph.create_named_value(
+                "y",
+                DataType::Float32,
+                static_shape(output_shape.iter().copied()),
+            );
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("mode".into(), Attribute::String(mode.into()));
+            node.attributes
+                .insert("kernel_shape".into(), Attribute::Ints(kernel.clone()));
+            node.attributes
+                .insert("pads".into(), Attribute::Ints(pads.clone()));
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("mode".into(), Attribute::String("count".into()));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("mode")
+            );
+            graph.insert_node(node);
+
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let input = if dtype == DataType::Float32 {
+                Tensor::from_f32(&input_shape, &data)?
+            } else {
+                let bytes: Vec<_> = data
+                    .iter()
+                    .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+                    .collect();
+                Tensor::from_raw(dtype, input_shape.clone(), &bytes)?
+            };
+            let actual = session.run(&[("x", &input)])?;
+            assert_eq!(actual[0].shape, output_shape);
+            assert_eq!(actual[0].to_vec_f32(), expected, "{op} {mode} {dtype:?}");
+        }
+    }
+    Ok(())
+}

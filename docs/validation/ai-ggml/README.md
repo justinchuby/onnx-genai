@@ -402,3 +402,10 @@ Run `"$FIXTURE/ggml_projection" --col2im` for the pinned ggml CPU
 reference. The Native and strict Metal tests use the same 48 outputs,
 covering two-channel overlap with cropping and a single-channel case
 with gaps, each in FLOAT, FLOAT16, and BFLOAT16.
+
+
+### 1D and 2D window pooling
+
+Run `"$FIXTURE/ggml_projection" --pool` for the pinned ggml CPU reference.
+It checks 56 outputs across the two average divisors, empty 1D windows,
+negative maximums, negative infinity, and FLOAT/FLOAT16 input.

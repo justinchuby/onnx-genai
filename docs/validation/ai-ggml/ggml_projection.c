@@ -5,6 +5,7 @@
 #include "ggml-metal.h"
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -402,7 +403,57 @@ static void col2im_reference(void) {
     ggml_free(ctx);
 }
 
+static void pooling_reference(void) {
+    const struct {
+        bool two_dimensional;
+        enum ggml_op_pool mode;
+        int width, height, kernel, padding, output;
+        float data[4], expected[9];
+    } cases[] = {
+        { false, GGML_OP_POOL_AVG, 3, 1, 2, 2, 6,
+          { 2, 4, 6 }, { 0, 2, 3, 5, 6, 0 } },
+        { false, GGML_OP_POOL_MAX, 2, 1, 1, 1, 4,
+          { -INFINITY, -2 }, { -FLT_MAX, -FLT_MAX, -2, -FLT_MAX } },
+        { true, GGML_OP_POOL_AVG, 2, 2, 2, 1, 9,
+          { 1, 2, 3, 4 }, { .25f, .75f, .5f, 1, 2.5f, 1.5f, .75f, 1.75f, 1 } },
+        { true, GGML_OP_POOL_MAX, 2, 2, 2, 1, 9,
+          { -1, -2, -3, -4 }, { -1, -1, -2, -1, -1, -2, -3, -3, -4 } },
+    };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize pooling graph");
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        for (int half = 0; half <= 1; ++half) {
+            struct ggml_tensor *x = ggml_new_tensor_2d(ctx,
+                half ? GGML_TYPE_F16 : GGML_TYPE_F32, cases[c].width, cases[c].height);
+            for (int i = 0; i < ggml_nelements(x); ++i) {
+                if (half) ((ggml_fp16_t *) x->data)[i] = ggml_fp32_to_fp16(cases[c].data[i]);
+                else ((float *) x->data)[i] = cases[c].data[i];
+            }
+            const int k = cases[c].kernel;
+            const int p = cases[c].padding;
+            struct ggml_tensor *y = cases[c].two_dimensional
+                ? ggml_pool_2d(ctx, x, cases[c].mode, k, k, 1, 1, p, p)
+                : ggml_pool_1d(ctx, x, cases[c].mode, k, 1, p);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU pooling failed");
+            require(ggml_nelements(y) == cases[c].output, "ggml pooling output size mismatch");
+            for (int i = 0; i < cases[c].output; ++i) {
+                require(((const float *) y->data)[i] == cases[c].expected[i],
+                        "ggml pooling values differed from expected");
+            }
+        }
+    }
+    puts("ggml Pool1d and Pool2d matched all 56 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--pool") == 0) {
+        pooling_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--col2im") == 0) {
         col2im_reference();
         return 0;
