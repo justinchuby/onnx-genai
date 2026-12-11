@@ -4223,6 +4223,13 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 158
+                + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
+                + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
+                + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()
+                + onnx_runtime_ir::ai_ggml::unary::Kind::ALL
+                    .iter()
+                    .filter(|kind| !kind.direct())
+                    .count()
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()
