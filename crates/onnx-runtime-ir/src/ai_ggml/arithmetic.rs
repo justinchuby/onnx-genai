@@ -30,7 +30,7 @@ fn shape(graph: &Graph, id: ValueId, label: &str) -> Result<Vec<usize>, String> 
     validate_shape(shape, label)
 }
 
-fn validate_output(
+pub(super) fn validate_output(
     graph: &Graph,
     output: ValueId,
     op: &str,

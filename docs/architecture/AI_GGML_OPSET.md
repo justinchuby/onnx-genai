@@ -183,6 +183,26 @@ a FLOAT `negative_slope`. It evaluates
 `(x > 0 ? x : 0) + negative_slope * (x < 0 ? x : 0)`,
 including for zero and NaN inputs. The other operations take no attributes.
 
+## Reductions (version 1)
+
+The Native CPU reductions accept one through four positive static dimensions
+with the ggml innermost axis stored last. They take no attributes.
+
+- `Sum` returns one element as a vector of shape `[1]` with the input
+  dtype. FLOAT sums use FP64 row accumulators and an FP64 row-total
+  accumulator. FLOAT16 and BFLOAT16 sums use FLOAT for both stages.
+- `SumRows` and `Mean` accept FLOAT and keep the last axis as length one.
+  They round each row sum to FLOAT after portable FP64 accumulation.
+  Mean divides that FLOAT sum by the row width.
+- `CumSum` accepts FLOAT and returns inclusive prefix sums independently
+  for each row. The first lane copies the first input and the remaining
+  lanes accumulate in FLOAT in row order.
+- `ArgMax` takes rank-two FLOAT `[rows, columns]` and returns INT32
+  `[rows]`. It selects the last equal maximum and preserves the ggml
+  ordered comparison and index update when it encounters a NaN.
+- `CountEqual` takes equal-shaped INT32 A and B and returns one INT64
+  count as a vector of shape `[1]`.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

@@ -19,6 +19,7 @@ mod out_prod;
 mod pooling;
 mod quantized;
 mod recurrent;
+pub mod reduction;
 mod relative_position;
 mod rope;
 mod signal;
@@ -139,6 +140,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     if !node.overload.is_empty() {
         return Err("remove overload; ai.ggml-1 uses a single signature per operator".into());
+    }
+    if let Some(op) = reduction::Reduction::parse(&node.op_type) {
+        return reduction::lower(graph, node, op);
     }
     match node.op_type.as_str() {
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {

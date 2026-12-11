@@ -606,3 +606,9 @@ NaN, signed zero, infinities, and inverted bounds.
 Run `"$FIXTURE/ggml_projection" --elementwise-math` for 144 reference
 results from Sqr, Sqrt, Log, Sin, Cos and LeakyRelu across three dtypes.
 The fixture checks domain boundaries and the ggml ordered LeakyRelu masks.
+
+Run `"$FIXTURE/ggml_projection" --reductions` with the pinned ggml
+built using `-DGGML_ACCELERATE=OFF` for 24 portable CPU reference outputs.
+The fixture covers cancellation, cumulative signed zeros, low-precision
+sums, ArgMax ties and NaN, and integer equality counts. The Accelerate
+row-sum path can use a different accumulation order and precision.

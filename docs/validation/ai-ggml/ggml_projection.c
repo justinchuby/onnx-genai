@@ -1346,7 +1346,56 @@ static void elementwise_math_reference(void) {
     ggml_free(ctx);
 }
 
+static void reductions_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize ggml reduction graph");
+    struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+    struct ggml_tensor *m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 2);
+    struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 2);
+    struct ggml_tensor *h = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 1);
+    struct ggml_tensor *bf = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 4, 1);
+    const float values[] = { 16777216.f, 1.f, -16777216.f, 0.f, -0.f, -0.f, -0.f, -0.f, 2.f, 2.f, 1.f, 2.f };
+    const float arg_values[] = { 100.f, NAN, 2.f, 2.f, 4.f, 3.f, NAN, NAN };
+    const int32_t lhs[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const int32_t rhs[] = { 1, 0, 3, 0, 5, 6, 0, 8 };
+    const float half_values[] = { 2048.f, 1.f, -2048.f, 0.f };
+    memcpy(x->data, values, sizeof(values));
+    memcpy(m->data, arg_values, sizeof(arg_values));
+    memcpy(a->data, lhs, sizeof(lhs));
+    memcpy(b->data, rhs, sizeof(rhs));
+    ggml_fp32_to_fp16_row(half_values, h->data, 4);
+    ggml_fp32_to_bf16_row(values, bf->data, 4);
+    struct ggml_tensor *outputs[] = {
+        ggml_sum(ctx, x), ggml_sum_rows(ctx, x), ggml_mean(ctx, x), ggml_cumsum(ctx, x),
+        ggml_argmax(ctx, m), ggml_count_equal(ctx, a, b), ggml_sum(ctx, h), ggml_sum(ctx, bf),
+    };
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int op = 0; op < 8; ++op) ggml_build_forward_expand(graph, outputs[op]);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU reductions failed");
+    const float sum[] = { 8.f };
+    const float rows[] = { 1.f, 0.f, 7.f };
+    const float mean[] = { .25f, 0.f, 1.75f };
+    const float prefix[] = { 16777216.f, 16777216.f, 0.f, 0.f, -0.f, -0.f, -0.f, -0.f, 2.f, 4.f, 5.f, 7.f };
+    const int32_t indices[] = { 3, 0 };
+    const int64_t count[] = { 5 };
+    const uint16_t half_sum[] = { 0x3c00 };
+    const uint16_t bf_sum[] = { 0 };
+    const void *expected[] = { sum, rows, mean, prefix, indices, count, half_sum, bf_sum };
+    for (int op = 0; op < 8; ++op) {
+        require(memcmp(outputs[op]->data, expected[op], ggml_nbytes(outputs[op])) == 0,
+                "ggml reduction bytes differed");
+    }
+    puts("ggml reductions matched all 24 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--reductions") == 0) {
+        reductions_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--elementwise-math") == 0) {
         elementwise_math_reference();
         return 0;

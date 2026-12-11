@@ -6262,3 +6262,133 @@ fn check_elementwise_math(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_reductions_cpu() -> anyhow::Result<()> {
+    use ai_ggml::reduction::Reduction::*;
+    use half::{bf16, f16};
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 4]));
+    let a = graph.create_named_value("a", DataType::Int32, static_shape([2, 4]));
+    let b = graph.create_named_value("b", DataType::Int32, static_shape([2, 4]));
+    let h = graph.create_named_value("h", DataType::Float16, static_shape([1, 4]));
+    let bf = graph.create_named_value("bf", DataType::BFloat16, static_shape([1, 4]));
+    let m = graph.create_named_value("m", DataType::Float32, static_shape([2, 4]));
+    for id in [x, a, b, h, bf, m] {
+        graph.add_input(id);
+    }
+    for (name, op, inputs, dtype, shape) in [
+        ("sum", Sum, vec![Some(x)], DataType::Float32, vec![1]),
+        (
+            "rows",
+            SumRows,
+            vec![Some(x)],
+            DataType::Float32,
+            vec![3, 1],
+        ),
+        ("mean", Mean, vec![Some(x)], DataType::Float32, vec![3, 1]),
+        (
+            "cumulative",
+            CumSum,
+            vec![Some(x)],
+            DataType::Float32,
+            vec![3, 4],
+        ),
+        ("argmax", ArgMax, vec![Some(m)], DataType::Int32, vec![2]),
+        (
+            "count",
+            CountEqual,
+            vec![Some(a), Some(b)],
+            DataType::Int64,
+            vec![1],
+        ),
+        ("half_sum", Sum, vec![Some(h)], DataType::Float16, vec![1]),
+        ("bf_sum", Sum, vec![Some(bf)], DataType::BFloat16, vec![1]),
+    ] {
+        let out = graph.create_named_value(name, dtype, static_shape(shape));
+        graph.add_output(out);
+        let mut node = Node::new(NodeId(0), op.name(), inputs, vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+    }
+
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let int = |values: [i32; 8]| {
+        Tensor::from_raw(
+            DataType::Int32,
+            vec![2, 4],
+            &values
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let x = Tensor::from_f32(
+        &[3, 4],
+        &[
+            16777216., 1., -16777216., 0., -0., -0., -0., -0., 2., 2., 1., 2.,
+        ],
+    )?;
+    let m = Tensor::from_f32(
+        &[2, 4],
+        &[100., f32::NAN, 2., 2., 4., 3., f32::NAN, f32::NAN],
+    )?;
+    let a = int([1, 2, 3, 4, 5, 6, 7, 8])?;
+    let b = int([1, 0, 3, 0, 5, 6, 0, 8])?;
+    let h: Vec<_> = [2048., 1., -2048., 0.]
+        .into_iter()
+        .flat_map(|x| f16::from_f32(x).to_le_bytes())
+        .collect();
+    let h = Tensor::from_raw(DataType::Float16, vec![1, 4], &h)?;
+    let bf: Vec<_> = [16777216., 1., -16777216., 0.]
+        .into_iter()
+        .flat_map(|x| bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let bf = Tensor::from_raw(DataType::BFloat16, vec![1, 4], &bf)?;
+    let out = session.run(&[
+        ("x", &x),
+        ("a", &a),
+        ("b", &b),
+        ("h", &h),
+        ("bf", &bf),
+        ("m", &m),
+    ])?;
+    assert_eq!(out[0].to_vec_f32(), [8.]);
+    assert_eq!(out[1].to_vec_f32(), [1., 0., 7.]);
+    assert_eq!(out[2].to_vec_f32(), [0.25, 0., 1.75]);
+    assert_eq!(
+        out[3]
+            .to_vec_f32()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        [
+            16777216_f32,
+            16777216.,
+            0.,
+            0.,
+            -0.,
+            -0.,
+            -0.,
+            -0.,
+            2.,
+            4.,
+            5.,
+            7.
+        ]
+        .map(f32::to_bits)
+    );
+    assert_eq!(
+        out[4].as_bytes(),
+        [3_i32.to_le_bytes(), 0_i32.to_le_bytes()].concat()
+    );
+    assert_eq!(out[5].to_vec_i64(), [5]);
+    assert_eq!(out[6].as_bytes(), f16::ONE.to_le_bytes());
+    assert_eq!(out[7].as_bytes(), bf16::ZERO.to_le_bytes());
+    Ok(())
+}

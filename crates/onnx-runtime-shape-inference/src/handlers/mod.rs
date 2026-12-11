@@ -69,6 +69,14 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         dequantize_packed::infer_packed_add,
     );
+    for op in onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL {
+        registry.register(
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            op.name(),
+            1,
+            infer_ggml_reduction,
+        );
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -88,4 +96,36 @@ pub fn register_all(registry: &mut InferenceRegistry) {
 
 pub(crate) fn register_native_einsum(registry: &mut InferenceRegistry) {
     einsum::register_native(registry);
+}
+
+fn infer_ggml_reduction(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use onnx_runtime_ir::ai_ggml::reduction::Reduction;
+    let invalid = |detail| crate::error::ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    let op = Reduction::parse(&ctx.node.op_type)
+        .ok_or_else(|| invalid("use a registered ggml reduction".into()))?;
+    let (Some(dtype), Some(shape)) = (ctx.input_dtype(0), ctx.input_shape(0)) else {
+        return Ok(());
+    };
+    let Some(dims) = shape
+        .iter()
+        .map(|d| usize::try_from(d.as_const()?).ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let (dtype, output) = op.signature(dtype, &dims).map_err(invalid)?;
+    ctx.set_output(
+        0,
+        dtype,
+        output
+            .into_iter()
+            .map(|n| crate::dim_expr::DimExpr::constant(n as i64))
+            .collect(),
+    );
+    Ok(())
 }
