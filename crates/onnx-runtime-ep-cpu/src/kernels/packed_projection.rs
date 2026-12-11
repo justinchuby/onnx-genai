@@ -379,6 +379,71 @@ impl IntegerRowDot {
             IntegerKind::Q8K(format) => Ok(format.row_dot()(weights, activation)),
         }
     }
+    /// Integer outputs for features `features` over `rows` quantized
+    /// activation rows, reusing the same register tiles as
+    /// BlockQuantizedMatMul (q8_k: 4 weight rows per activation load; q8_0:
+    /// 4 activation rows per weight row). Every `emit(row, feature, dot)`
+    /// value is bit-identical to [`Self::dot`] (bias excluded).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strip(
+        self,
+        packed: &[u8],
+        row_bytes: usize,
+        activations: &[u8],
+        activation_stride: usize,
+        rows: usize,
+        features: std::ops::Range<usize>,
+        mut emit: impl FnMut(usize, usize, f32),
+    ) -> Result<()> {
+        let weights = |feature: usize| &packed[feature * row_bytes..(feature + 1) * row_bytes];
+        let activation =
+            |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        match self.kind {
+            IntegerKind::Q8K(format) => {
+                let tile_dot = format.tile_dot();
+                let row_dot = format.row_dot();
+                let mut feature = features.start;
+                while feature + q8_k::TILE <= features.end {
+                    let tile = std::array::from_fn(|lane| weights(feature + lane));
+                    for row in 0..rows {
+                        for (lane, dot) in tile_dot(tile, activation(row)).into_iter().enumerate() {
+                            emit(row, feature + lane, dot);
+                        }
+                    }
+                    feature += q8_k::TILE;
+                }
+                for feature in feature..features.end {
+                    for row in 0..rows {
+                        emit(row, feature, row_dot(weights(feature), activation(row)));
+                    }
+                }
+            }
+            IntegerKind::Q8_0(format) => {
+                for feature in features {
+                    let w = weights(feature);
+                    let mut row = 0;
+                    while row + TILE_ROWS <= rows {
+                        let tile = std::array::from_fn(|offset| activation(row + offset));
+                        for (offset, dot) in q8_0_rows4_dot(format, feature, w, tile)?
+                            .into_iter()
+                            .enumerate()
+                        {
+                            emit(row + offset, feature, dot);
+                        }
+                        row += TILE_ROWS;
+                    }
+                    for row in row..rows {
+                        emit(
+                            row,
+                            feature,
+                            q8_0_row_dot(format, feature, w, activation(row))?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

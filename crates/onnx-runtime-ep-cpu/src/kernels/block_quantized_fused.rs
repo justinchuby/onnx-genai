@@ -366,19 +366,21 @@ unsafe fn integer_col_strip(
     dst_col_offset: usize,
     dst_ptr: *mut f32,
 ) -> Result<()> {
-    for feature in col_start..col_start + col_len {
-        let weights = &packed[feature * row_bytes..(feature + 1) * row_bytes];
-        let bias = bias.map_or(0., |bias| bias[feature]);
-        for row in 0..rows {
-            let activation = &activations[row * activation_stride..(row + 1) * activation_stride];
-            let value = dot.dot(feature, weights, activation)? + bias;
+    dot.strip(
+        packed,
+        row_bytes,
+        activations,
+        activation_stride,
+        rows,
+        col_start..col_start + col_len,
+        |row, feature, value| {
+            let value = value + bias.map_or(0., |bias| bias[feature]);
             // SAFETY: the caller owns this row/column strip exclusively.
             unsafe {
                 *dst_ptr.add(row * dst_stride + dst_col_offset + feature - col_start) = value
             };
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn require_compute_dtype(op: &str, name: &str, got: DataType) -> Result<()> {
@@ -2846,6 +2848,54 @@ mod tests {
             Attribute::Strings(banks.iter().map(|m| m.as_bytes().to_vec()).collect()),
         );
         attrs
+    }
+
+    #[test]
+    fn integer_strip_tiles_match_row_dots_on_unaligned_features_and_row_tails() {
+        let k = 512usize;
+        let n = 13usize;
+        let rows = 7usize;
+        for (arithmetic, fmt) in [
+            (ActivationArithmetic::Q8K, BlockFormat::Onnx(Format::Q4K)),
+            (ActivationArithmetic::Q8K, BlockFormat::Q6K),
+            (ActivationArithmetic::Q8_0, BlockFormat::Q8_0),
+        ] {
+            let dot = IntegerRowDot::new(arithmetic, fmt).unwrap().unwrap();
+            let packed = rand_packed_finite(fmt, k, n, 2100);
+            let row_bytes = k.div_ceil(fmt.qk()) * fmt.block_bytes();
+            let x = rand_f32(rows * k, 2101);
+            let (acts, stride) = quantize_rows("test", dot, &x, rows, k).unwrap();
+            let mut seen = vec![None; rows * n];
+            dot.strip(
+                &packed,
+                row_bytes,
+                &acts,
+                stride,
+                rows,
+                1..n,
+                |row, feature, v| {
+                    assert!(seen[row * n + feature].replace(v).is_none());
+                },
+            )
+            .unwrap();
+            for row in 0..rows {
+                assert!(seen[row * n].is_none());
+                for feature in 1..n {
+                    let expected = dot
+                        .dot(
+                            feature,
+                            &packed[feature * row_bytes..][..row_bytes],
+                            &acts[row * stride..][..stride],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        seen[row * n + feature].map(f32::to_bits),
+                        Some(expected.to_bits()),
+                        "{arithmetic:?} {fmt:?} row={row} feature={feature}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
