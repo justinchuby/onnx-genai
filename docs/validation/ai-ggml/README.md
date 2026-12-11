@@ -359,3 +359,12 @@ right-side solve. A direct call to the pinned ggml CPU SolveTri
 operator matched all 24 solution entries for the nonsingular cases.
 Run `"$FIXTURE/ggml_projection" --solve-tri` with the reference generator
 built above. This mode runs on CPU and requires no model weights.
+
+
+### Image-to-column extraction
+
+Run `"$FIXTURE/ggml_projection" --im2col` for the pinned ggml CPU
+reference. It checks 28 patch elements across a two-channel 1D case
+with stride and dilation and a padded 2D case. The Native and strict
+Metal fixtures exercise both geometries with FLOAT input and FLOAT or
+FLOAT16 output, as well as FLOAT16 input and output.

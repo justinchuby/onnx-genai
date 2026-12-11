@@ -196,7 +196,43 @@ static void solve_tri_reference(void) {
     ggml_free(ctx);
 }
 
+static void im2col_reference(void) {
+    const float expected_1d[] = { 0, 2, 0, 7, 2, 4, 7, 9, 4, 0, 9, 0 };
+    const float expected_2d[] = { 0, 1, 0, 4, 1, 2, 4, 5, 2, 3, 5, 6, 3, 0, 6, 0 };
+
+    for (int spatial_rank = 1; spatial_rank <= 2; ++spatial_rank) {
+        const bool is_2d = spatial_rank == 2;
+        struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+        require(ctx != NULL, "cannot initialize Im2Col graph");
+        struct ggml_tensor *kernel = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 1, 1);
+        struct ggml_tensor *input = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, is_2d ? 3 : 5, 2, 1, 1);
+        float *data = input->data;
+        for (int i = 0; i < ggml_nelements(input); ++i) {
+            data[i] = (float) (i + 1);
+        }
+        const float *expected = is_2d ? expected_2d : expected_1d;
+        const size_t count = is_2d ? sizeof(expected_2d) / sizeof(float)
+                                   : sizeof(expected_1d) / sizeof(float);
+        struct ggml_tensor *output = ggml_im2col(
+            ctx, kernel, input, is_2d ? 1 : 2, 1, 1, 0, is_2d ? 1 : 2, 1,
+            is_2d, GGML_TYPE_F32);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, output);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU Im2Col failed");
+        require(ggml_nelements(output) == (int64_t) count, "ggml Im2Col output size mismatch");
+        require(memcmp(output->data, expected, count * sizeof(float)) == 0,
+                "ggml Im2Col patch order or values differed from expected");
+        ggml_free(ctx);
+    }
+    puts("ggml Im2Col matched all 28 patch values");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--im2col") == 0) {
+        im2col_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--solve-tri") == 0) {
         solve_tri_reference();
         return 0;

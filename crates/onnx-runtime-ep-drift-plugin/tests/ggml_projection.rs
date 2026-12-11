@@ -3807,3 +3807,101 @@ fn check_solve_tri(
     );
     Ok(())
 }
+
+#[test]
+fn ggml_im2col_cpu() -> anyhow::Result<()> {
+    check_im2col(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_im2col_metal() -> anyhow::Result<()> {
+    check_im2col(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_im2col(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> anyhow::Result<()> {
+    use half::f16;
+
+    for (shape, output, kernel, strides, pads, dilations, expected) in [
+        (
+            vec![1, 2, 5],
+            vec![1, 3, 4],
+            vec![2],
+            vec![2],
+            vec![1],
+            vec![2],
+            vec![0., 2., 0., 7., 2., 4., 7., 9., 4., 0., 9., 0.],
+        ),
+        (
+            vec![1, 1, 2, 3],
+            vec![1, 1, 4, 4],
+            vec![2, 2],
+            vec![1, 1],
+            vec![0, 1],
+            vec![1, 1],
+            vec![
+                0., 1., 0., 4., 1., 2., 4., 5., 2., 3., 5., 6., 3., 0., 6., 0.,
+            ],
+        ),
+    ] {
+        let input: Vec<_> = (1..=shape.iter().product::<usize>())
+            .map(|v| v as f32)
+            .collect();
+        let half_bytes = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        for (from, to) in [
+            (DataType::Float32, DataType::Float32),
+            (DataType::Float32, DataType::Float16),
+            (DataType::Float16, DataType::Float16),
+        ] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let x = graph.create_named_value("x", from, static_shape(shape.iter().copied()));
+            let y = graph.create_named_value("y", to, static_shape(output.iter().copied()));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), ai_ggml::IM2COL, vec![Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            for (key, value) in [
+                ("kernel_shape", &kernel),
+                ("strides", &strides),
+                ("pads", &pads),
+                ("dilations", &dilations),
+            ] {
+                node.attributes
+                    .insert(key.into(), Attribute::Ints(value.clone()));
+            }
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("strides".into(), Attribute::Ints(vec![0; kernel.len()]));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("strides")
+            );
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let tensor = if from == DataType::Float32 {
+                Tensor::from_f32(&shape, &input)?
+            } else {
+                Tensor::from_raw(from, shape.clone(), &half_bytes(&input))?
+            };
+            let actual = session.run(&[("x", &tensor)])?;
+            assert_eq!(actual[0].shape, output);
+            if to == DataType::Float32 {
+                assert_eq!(actual[0].to_vec_f32(), expected);
+            } else {
+                assert_eq!(actual[0].as_bytes(), half_bytes(&expected));
+            }
+        }
+    }
+    Ok(())
+}

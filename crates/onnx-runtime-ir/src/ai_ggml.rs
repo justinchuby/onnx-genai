@@ -8,6 +8,7 @@ use crate::{
 mod delta_scan;
 mod grouped_attention;
 mod hyper_connections;
+mod im2col;
 mod quantized;
 mod recurrent;
 mod solve_tri;
@@ -35,6 +36,7 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const IM2COL: &str = "Im2Col";
 pub const SOLVE_TRI: &str = "SolveTri";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
@@ -78,6 +80,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        IM2COL => return im2col::lower(graph, node),
         SOLVE_TRI => return solve_tri::lower(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),

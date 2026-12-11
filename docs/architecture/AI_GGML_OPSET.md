@@ -67,6 +67,21 @@ its dedicated vectorized path. Native CPU supports all registered packed
 formats for rank-two FLOAT activations and decodes blocks during
 projection.
 
+## Im2Col (version 1)
+
+The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout
+`[N,OW,C*KW]` or `[N,OH,OW,C*KH*KW]`, with channels first within each
+patch, followed by kernel height and width. `kernel_shape` specifies
+the spatial kernel dimensions. `strides` and `dilations` default to one.
+`pads` specifies symmetric padding per axis and defaults to zero.
+Negative padding crops the sampling window. Spatial attributes follow
+the input axis order. Samples outside the original input are zero.
+
+The kernel geometry is specified in attributes because ggml uses only the
+kernel tensor's shape. This lowering accepts positive static dimensions
+and FLOAT input with FLOAT or FLOAT16 output. FLOAT16 input requires
+FLOAT16 output and passes through FLOAT during patch extraction.
+
 ## SolveTri (version 1)
 
 Inputs and output are FLOAT. A has shape `[...,N,N]`, while B and X
