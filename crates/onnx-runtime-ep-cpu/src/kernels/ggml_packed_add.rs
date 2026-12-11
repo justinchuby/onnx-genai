@@ -1,3 +1,5 @@
+mod q6_k;
+
 use super::{
     block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale},
     dequantize_packed::decoder,
@@ -103,6 +105,9 @@ fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         if value > max {
             max = value;
         }
+    }
+    if format == Format::Q6K {
+        return q6_k::encode(values, bytes);
     }
     if format == Format::Q1_0 {
         let scale = values.iter().map(|value| value.abs()).sum::<f32>() / values.len() as f32;

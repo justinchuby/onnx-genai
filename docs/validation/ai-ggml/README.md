@@ -576,3 +576,8 @@ sign packing, two-bit lanes, base-three digits and the scale fields.
 Run `"$FIXTURE/ggml_projection" --fp4-packed-add` to check 53 output
 bytes across MXFP4 and NVFP4, including E2M1 midpoint selection, subnormal
 and saturated UE4M3 scales, and independent 16-lane NVFP4 groups.
+
+Run `"$FIXTURE/ggml_projection" --q6-k-packed-add` to produce the
+pinned ggml fingerprint for 630 output bytes. The three Q6_K blocks
+exercise varied signed local scales, the zero block, and preservation
+of fitted codes when the global FP16 scale underflows to zero.
