@@ -165,14 +165,16 @@ pub(crate) fn emit_checked(
     };
     // A channel-broadcast index selects the same destination for all four
     // words of an aligned FP32 slice.
-    let vector_update = (dtype == DataType::Float32 || packed_half)
-        && reduction == ScatterReduction::None
+    let aligned_update = (dtype == DataType::Float32 || packed_half)
         && axis + 1 < shape.len()
         && shape
             .last()
             .is_some_and(|channels| channels.is_multiple_of(4))
         && shape.last() == update_shape.last()
         && index_shape.last() == Some(&1);
+    let vector_update = aligned_update && reduction == ScatterReduction::None;
+    let single_vector_add =
+        aligned_update && dtype == DataType::Float32 && reduction == ScatterReduction::Add;
     let update = match (dtype, reduction) {
         (DataType::Float32 | DataType::Float16 | DataType::BFloat16, ScatterReduction::None) if vector_update => {
             "result = args.values.Read(0, 0, element / 4);".to_owned()
@@ -215,7 +217,7 @@ pub(crate) fn emit_checked(
     let update_count = count(update_shape, (i32::MAX - 3) as usize / word_width as usize)?;
     let flat = Tensor::new([1, 1, 1, output_count * word_width], scalar)?;
     let stride_words = source_shape[axis + 1..].iter().product::<i32>() * word_width;
-    if vector_update
+    if (vector_update || single_vector_add)
         && index_count == 1
         && length == 1
         && shape
@@ -237,6 +239,8 @@ pub(crate) fn emit_checked(
                 return Err(invalid());
             }
             crate::region::word_cast_shader::pack_f16_scatter_slice()
+        } else if single_vector_add {
+            "replacement = args.data.Read(0, 0, slice) + args.values.Read(0, 0, source_slice);".to_owned()
         } else {
             "replacement = args.values.Read(0, 0, source_slice);".to_owned()
         };

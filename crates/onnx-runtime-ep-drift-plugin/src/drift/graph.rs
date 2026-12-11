@@ -1568,9 +1568,11 @@ MAIN_FUNCTION($0) {{
                 continue;
             }
         }
-        if let Some((input, expanded)) = scatter_index_expand(graph, node, opset) {
+        if let Some((input, expanded, elide)) = scatter_index_expand(graph, node, opset) {
             broadcast_indices.insert(expanded, input);
-            continue;
+            if elide {
+                continue;
+            }
         }
         if crate::causal_conv::matches(node, opset)
             && node.overload.is_empty()
@@ -2043,7 +2045,10 @@ MAIN_FUNCTION($0) {{
                 continue;
             }
             let id = slot.ok_or_else(|| unsupported(node, "missing input slot"))?;
-            let id = broadcast_indices.get(&id).or_else(|| packed_update_casts.get(&id)).copied().unwrap_or(id);
+            let index_source = (index == 1 && reads_scatter_index(graph, node, id))
+                .then(|| broadcast_indices.get(&id))
+                .flatten();
+            let id = index_source.or_else(|| packed_update_casts.get(&id)).copied().unwrap_or(id);
             if !chunked.contains_key(&id) {
                 let mut value = bind_value(graph, &mut builder, &mut values, id)
                     .map_err(|error| unsupported(node, error))?;
@@ -2542,7 +2547,7 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             return None;
         }
         let expand = graph.node(graph.value(*indices).producer?);
-        let (index_source, _) = scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
+        let (index_source, _, _) = scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
         let index_shape = logical_shape(graph, index_source).ok()?;
         (index_shape.len() == update_shape.len() && index_shape.iter().all(|&n| n == 1))
             .then_some((*updates, *source))
@@ -2551,7 +2556,7 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
 
 // Scatter can address an immutable broadcast index view directly. Skip
 // materializing Expand only when every consumer uses it in the indices slot.
-fn scatter_index_expand(graph: &Graph, node: &Node, opset: u64) -> Option<(ValueId, ValueId)> {
+fn scatter_index_expand(graph: &Graph, node: &Node, opset: u64) -> Option<(ValueId, ValueId, bool)> {
     if !crate::repeat::is_expand(node, opset)
         || !node.overload.is_empty()
         || node.has_runtime_artifact()
@@ -2563,8 +2568,7 @@ fn scatter_index_expand(graph: &Graph, node: &Node, opset: u64) -> Option<(Value
     else {
         return None;
     };
-    if graph.outputs.contains(expanded)
-        || graph.value(*input).dtype != DataType::Int64
+    if graph.value(*input).dtype != DataType::Int64
         || graph.value(*expanded).dtype != DataType::Int64
     {
         return None;
@@ -2584,16 +2588,19 @@ fn scatter_index_expand(graph: &Graph, node: &Node, opset: u64) -> Option<(Value
         return None;
     }
     let consumers = graph.consumers(*expanded);
-    (!consumers.is_empty()
-        && consumers.into_iter().all(|id| {
-            let node = graph.node(id);
-            crate::scatter::is_scatter_elements(node, graph.effective_opset(node).unwrap_or(0))
-                && node.overload.is_empty()
-                && !node.has_runtime_artifact()
-                && matches!(node.inputs.as_slice(), [Some(data), Some(indices), Some(updates)]
-                    if indices == expanded && data != expanded && updates != expanded)
-        }))
-    .then_some((*input, *expanded))
+    let scatter_consumers = consumers.iter()
+        .filter(|&&id| reads_scatter_index(graph, graph.node(id), *expanded))
+        .count();
+    let elide = !graph.outputs.contains(expanded) && scatter_consumers == consumers.len();
+    (scatter_consumers != 0).then_some((*input, *expanded, elide))
+}
+
+fn reads_scatter_index(graph: &Graph, node: &Node, expanded: ValueId) -> bool {
+    crate::scatter::is_scatter_elements(node, graph.effective_opset(node).unwrap_or(0))
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && matches!(node.inputs.as_slice(), [Some(data), Some(indices), Some(updates)]
+            if *indices == expanded && *data != expanded && *updates != expanded)
 }
 
 // Use the same groups of four channel slices as the native 32-thread reduction.
@@ -5240,4 +5247,40 @@ fn flat_attention_cache_requires_a_single_layout_aware_consumer() {
     ));
     graph.add_output(other);
     assert!(flat_scatter_cache_layouts(&graph).unwrap().is_empty());
+}
+
+#[test]
+fn scatter_can_read_an_index_view_with_an_observable_expand() {
+    use onnx_runtime_ir::{Attribute, TensorData, static_shape};
+
+    let mut graph = Graph::default();
+    graph.opset_imports.insert(String::new(), 29);
+    let scalar = graph.create_value(DataType::Int64, static_shape([1, 1, 1]));
+    let shape = graph.create_value(DataType::Int64, static_shape([3]));
+    let expanded = graph.create_value(DataType::Int64, static_shape([1, 1, 8]));
+    let data = graph.create_value(DataType::Float16, static_shape([1, 4, 8]));
+    let update = graph.create_value(DataType::Float16, static_shape([1, 1, 8]));
+    let output = graph.create_value(DataType::Float16, static_shape([1, 4, 8]));
+    for input in [scalar, data, update] {
+        graph.add_input(input);
+    }
+    graph.set_initializer(
+        shape,
+        WeightRef::Inline(TensorData::from_raw(
+            DataType::Int64, vec![3],
+            [1_i64, 1, 8].into_iter().flat_map(i64::to_le_bytes).collect(),
+        ).into()),
+    );
+    graph.insert_node(Node::new(NodeId(0), "Expand", vec![Some(scalar), Some(shape)], vec![expanded]));
+    let mut scatter = Node::new(
+        NodeId(1), "ScatterElements", vec![Some(data), Some(expanded), Some(update)], vec![output],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(scatter);
+    graph.add_output(output);
+    assert_eq!(scatter_index_expand(&graph, graph.node(NodeId(0)), 29), Some((scalar, expanded, true)));
+
+    graph.add_output(expanded);
+    assert_eq!(scatter_index_expand(&graph, graph.node(NodeId(0)), 29), Some((scalar, expanded, false)));
+    assert!(reads_scatter_index(&graph, graph.node(NodeId(1)), expanded));
 }

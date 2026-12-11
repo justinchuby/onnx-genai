@@ -4658,6 +4658,11 @@ fn metal_packed_half_scatter_preserves_cache_words() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_scalar_scatter_updates_each_row_and_checks_signed_index() -> anyhow::Result<()> {
+    check_scalar_scatter(false)?;
+    check_scalar_scatter(true)
+}
+
+fn check_scalar_scatter(add: bool) -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
 
     let device = metal_device()?;
@@ -4670,6 +4675,9 @@ fn metal_scalar_scatter_updates_each_row_and_checks_signed_index() -> anyhow::Re
     ];
     let mut scatter = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
     scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    if add {
+        scatter.attributes.insert("reduction".into(), Attribute::String(b"add".to_vec()));
+    }
     let (updated, status) = crate::scatter::emit_checked(
         &mut builder,
         &scatter,
@@ -4690,8 +4698,10 @@ fn metal_scalar_scatter_updates_each_row_and_checks_signed_index() -> anyhow::Re
     ];
     host_run(&executable, &mut values, &[0, 1, 2], &[3, 4])?;
     let mut expected = values[0].clone();
-    expected[8..12].copy_from_slice(&values[2][..4]);
-    expected[20..24].copy_from_slice(&values[2][4..]);
+    for (index, update) in (8..12).chain(20..24).zip(&values[2]) {
+        let destination = &mut expected[index];
+        *destination = if add { *destination + *update } else { *update };
+    }
     assert_eq!(values[3], expected);
     assert_eq!(values[4], [0.0]);
 

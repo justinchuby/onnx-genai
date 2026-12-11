@@ -297,19 +297,29 @@ impl CompressionGroups {
             &[(&window).into(), (&group_shape).into()],
             &[("allowzero", Attribute::Int(1))],
         )?;
-        let tail_indices = unsqueeze(op, &completed_groups, &[2, 3])?;
-        let one = op.onnx("Identity", &[Input::Ints(&[1])], &[])?;
-        let tail_shape = concat(op, &[&batch, &one, &group, &width])?;
-        let tail_indices = op.onnx(
-            "Expand",
-            &[(&tail_indices).into(), (&tail_shape).into()],
-            &[],
-        )?;
-        let tail = op.onnx(
-            "GatherElements",
-            &[(&groups).into(), (&tail_indices).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
+        let tail = if states.shape[0].as_const() == Some(1) && self.dtype == DataType::Float32 {
+            // A single batch has one group index for the entire raw tail.
+            let index = op.onnx("Squeeze", &[(&completed_groups).into(), Input::Ints(&[0])], &[])?;
+            op.onnx(
+                "Gather",
+                &[(&groups).into(), (&index).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            let tail_indices = unsqueeze(op, &completed_groups, &[2, 3])?;
+            let one = op.onnx("Identity", &[Input::Ints(&[1])], &[])?;
+            let tail_shape = concat(op, &[&batch, &one, &group, &width])?;
+            let tail_indices = op.onnx(
+                "Expand",
+                &[(&tail_indices).into(), (&tail_shape).into()],
+                &[],
+            )?;
+            op.onnx(
+                "GatherElements",
+                &[(&groups).into(), (&tail_indices).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        };
         let tail = op.onnx("Squeeze", &[(&tail).into(), Input::Ints(&[1])], &[])?;
         let groups = op.onnx(
             "Slice",
