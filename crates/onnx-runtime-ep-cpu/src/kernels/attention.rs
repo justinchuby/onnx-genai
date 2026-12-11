@@ -44,7 +44,8 @@
 //!   other value errors.
 
 use onnx_runtime_ep_api::{
-    EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
+    EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
+    WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
 };
 use onnx_runtime_ir::storage_attention::Metadata as StorageMetadata;
@@ -52,7 +53,7 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
 use super::sdpa::{
-    AttnBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
+    AttnBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors, StoragePlan,
     StorageTensors, sdpa_f32, sdpa_f32_windowed, sdpa_storage,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
@@ -608,8 +609,51 @@ impl AttnBias for WindowMaskBias<'_> {
     }
 }
 
-impl Kernel for AttentionKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+impl AttentionKernel {
+    fn storage_plan(&self, inputs: &[TensorMetadata<'_>], capture: bool) -> Result<StoragePlan> {
+        if inputs.len() < 3 || inputs[..3].iter().any(|input| !input.present) {
+            return Err(EpError::KernelFailed(
+                "StorageAttention: workspace preparation requires present Q, K and V metadata; bind all three operands before preparing the operation".into()
+            ));
+        }
+        validate_attention_head_attributes(
+            u64::from(self.since_version),
+            Some(inputs[0].shape.len()),
+            self.q_num_heads.is_some(),
+            self.kv_num_heads.is_some(),
+        )?;
+        let q = storage::tensor_shape(inputs[0].shape, "Q", self.q_num_heads)?.0;
+        let has_key = inputs.get(4).is_some_and(|input| input.present);
+        let has_value = inputs.get(5).is_some_and(|input| input.present);
+        if has_key != has_value {
+            return Err(EpError::KernelFailed(
+                "StorageAttention: past_key/past_value metadata must be paired; bind both caches or omit both before workspace preparation".into()
+            ));
+        }
+        let cache_shape = |slot: usize, past: usize, name: &str| {
+            let current = storage::tensor_shape(inputs[slot].shape, name, self.kv_num_heads)?.0;
+            let previous = if has_key {
+                if inputs[slot].dtype != inputs[past].dtype {
+                    return Err(EpError::KernelFailed(format!(
+                        "StorageAttention: {name} and past cache dtypes {:?}/{:?} differ; retain the configured history dtype before workspace preparation",
+                        inputs[slot].dtype, inputs[past].dtype
+                    )));
+                }
+                Some(storage::tensor_shape(inputs[past].shape, name, self.kv_num_heads)?.0)
+            } else {
+                None
+            };
+            storage::joined_shape(current, previous, name)
+        };
+        StoragePlan::new(q, cache_shape(1, 4, "K")?, cache_shape(2, 5, "V")?, capture)
+    }
+
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
         if self.storage.is_some()
             && (inputs[0].dtype != DataType::Float32 || outputs[0].dtype != DataType::Float32)
@@ -900,7 +944,7 @@ impl Kernel for AttentionKernel {
                 } else {
                     &bias
                 };
-                sdpa_storage(&tensors, &cfg, bias, &mut y, qk_cap, &bounds)?;
+                sdpa_storage(&tensors, &cfg, bias, &mut y, qk_cap, &bounds, workspace)?;
             }
         }
 
@@ -930,6 +974,34 @@ impl Kernel for AttentionKernel {
             write_dense_f32_narrow("Attention", &mut outputs[3], &qk_out)?;
         }
         Ok(())
+    }
+}
+
+impl Kernel for AttentionKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let requirement = if self.storage.is_some() {
+            self.storage_plan(inputs, outputs.len() >= 4)?.requirement()
+        } else {
+            WorkspaceRequirement::NONE
+        };
+        Ok(WorkspacePreparation::Ready(requirement))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.run(inputs, outputs, context.workspace())
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {

@@ -31,6 +31,52 @@ struct StoredTensor<'a> {
     sequence_major: bool,
 }
 
+pub(super) fn tensor_shape(
+    shape: &[usize],
+    name: &str,
+    heads: Option<usize>,
+) -> Result<([usize; 4], bool)> {
+    match shape {
+        [batch, heads, seq, dim] => Ok(([*batch, *heads, *seq, *dim], false)),
+        [batch, seq, hidden] => {
+            let heads = heads.filter(|&heads| heads > 0).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "StorageAttention: rank-three {name} requires a positive q_num_heads (Q) or kv_num_heads (K/V) attribute; declare the source head geometry"
+                ))
+            })?;
+            if hidden % heads != 0 {
+                return Err(EpError::KernelFailed(format!(
+                    "StorageAttention: {name} hidden width {hidden} is not divisible by head count {heads}; correct the input shape or head metadata"
+                )));
+            }
+            Ok(([*batch, heads, *seq, hidden / heads], true))
+        }
+        shape => Err(EpError::KernelFailed(format!(
+            "StorageAttention: {name} has shape {shape:?}; bind rank-three BSH or rank-four BHSD storage"
+        ))),
+    }
+}
+
+pub(super) fn joined_shape(
+    mut current: [usize; 4],
+    past: Option<[usize; 4]>,
+    name: &str,
+) -> Result<[usize; 4]> {
+    if let Some(past) = past {
+        if [past[0], past[1], past[3]] != [current[0], current[1], current[3]] {
+            return Err(EpError::KernelFailed(format!(
+                "StorageAttention: past {name} shape {past:?} is incompatible with current shape {current:?}; preserve batch, KV heads and per-head width across a conversation"
+            )));
+        }
+        current[2] = current[2].checked_add(past[2]).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "StorageAttention: {name} cache sequence length overflows addressable storage; reduce retained context or the incoming chunk"
+            ))
+        })?;
+    }
+    Ok(current)
+}
+
 fn half_bits<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u16]>> {
     if view.numel() == 0 {
         return Ok(Cow::Borrowed(&[]));
@@ -62,27 +108,7 @@ fn half_bits<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u16]>> {
 impl<'a> StoredTensor<'a> {
     fn new(view: &'a TensorView<'_>, name: &str, heads: Option<usize>) -> Result<Self> {
         validate_f32_widen_input("StorageAttention", view)?;
-        let (shape, sequence_major) = match view.shape {
-            [batch, heads, seq, dim] => ([*batch, *heads, *seq, *dim], false),
-            [batch, seq, hidden] => {
-                let heads = heads.filter(|&heads| heads > 0).ok_or_else(|| {
-                    EpError::KernelFailed(format!(
-                        "StorageAttention: rank-three {name} requires a positive kv_num_heads attribute; declare the source head geometry"
-                    ))
-                })?;
-                if hidden % heads != 0 {
-                    return Err(EpError::KernelFailed(format!(
-                        "StorageAttention: {name} hidden width {hidden} is not divisible by kv_num_heads {heads}; correct the input shape or head metadata"
-                    )));
-                }
-                ([*batch, heads, *seq, hidden / heads], true)
-            }
-            shape => {
-                return Err(EpError::KernelFailed(format!(
-                    "StorageAttention: {name} has shape {shape:?}; bind rank-three BSH or rank-four BHSD storage"
-                )));
-            }
-        };
+        let (shape, sequence_major) = tensor_shape(view.shape, name, heads)?;
         let data = match view.dtype {
             DataType::Float16 => Storage::F16(half_bits(view)?),
             DataType::BFloat16 => Storage::Bf16(half_bits(view)?),
@@ -141,20 +167,7 @@ impl<'a> Cache<'a> {
         let past = past
             .map(|view| StoredTensor::new(view, name, heads))
             .transpose()?;
-        let mut shape = current.shape;
-        if let Some(past) = &past {
-            if [past.shape[0], past.shape[1], past.shape[3]] != [shape[0], shape[1], shape[3]] {
-                return Err(EpError::KernelFailed(format!(
-                    "StorageAttention: past {name} shape {:?} is incompatible with current shape {:?}; preserve batch, KV heads and per-head width across a conversation",
-                    past.shape, shape
-                )));
-            }
-            shape[2] = shape[2].checked_add(past.shape[2]).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "StorageAttention: {name} cache sequence length overflows addressable storage; reduce retained context or the incoming chunk"
-                ))
-            })?;
-        }
+        let shape = joined_shape(current.shape, past.as_ref().map(|past| past.shape), name)?;
         Ok(Self {
             current,
             past,
