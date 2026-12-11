@@ -1,3 +1,4 @@
+mod affine_k;
 mod q3_k;
 mod q6_k;
 
@@ -106,6 +107,9 @@ fn encode_block(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         if value > max {
             max = value;
         }
+    }
+    if matches!(format, Format::Q2K | Format::Q4K | Format::Q5K) {
+        return affine_k::encode(format, values, bytes);
     }
     if format == Format::Q3K {
         return q3_k::encode(values, bytes);

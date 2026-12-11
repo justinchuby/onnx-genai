@@ -1155,8 +1155,14 @@ static void k_packed_add_reference(enum ggml_type format) {
     if (format == GGML_TYPE_Q6_K) {
         memset(packed + 192, 1, 16);
         packed[209] = 0x3c;
-    } else {
+    } else if (format == GGML_TYPE_Q3_K) {
         packed[109] = 0xb4;
+    } else if (format == GGML_TYPE_Q2_K) {
+        memset(packed, 0x80, 16);
+        packed[83] = 0x44;
+    } else {
+        memset(packed + 8, 0xa0, 4);
+        packed[3] = 0x3c;
     }
     float *rhs = b->data;
     for (int lane = 0; lane < 256; ++lane) {
@@ -1182,6 +1188,12 @@ static void k_packed_add_reference(enum ggml_type format) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--affine-k-packed-add") == 0) {
+        k_packed_add_reference(GGML_TYPE_Q2_K);
+        k_packed_add_reference(GGML_TYPE_Q4_K);
+        k_packed_add_reference(GGML_TYPE_Q5_K);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--q3-k-packed-add") == 0) {
         k_packed_add_reference(GGML_TYPE_Q3_K);
         return 0;

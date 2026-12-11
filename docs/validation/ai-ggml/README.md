@@ -583,3 +583,8 @@ ggml fingerprints for 330 Q3_K and 630 Q6_K output bytes. The three
 blocks in each fixture
 exercise varied signed local scales, the zero block, and preservation
 of fitted codes when the global FP16 scale underflows to zero.
+
+Run `"$FIXTURE/ggml_projection" --affine-k-packed-add` for the pinned
+ggml fingerprints of 1,212 output bytes across Q2_K, Q4_K and Q5_K.
+These fixtures exercise the weighted affine fit, packed group minima
+and scales, Q5_K high bits, zero blocks, and FP16 scale underflow.

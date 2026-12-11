@@ -59,7 +59,21 @@ pub fn packed_add_can_encode(format: crate::dequantize_packed::Format) -> bool {
     use crate::dequantize_packed::Format::*;
     matches!(
         format,
-        Q1_0 | Q2_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Tq1_0 | Tq2_0 | Mxfp4 | Nvfp4 | Q3K | Q6K
+        Q1_0 | Q2_0
+            | Q4_0
+            | Q4_1
+            | Q5_0
+            | Q5_1
+            | Q8_0
+            | Tq1_0
+            | Tq2_0
+            | Mxfp4
+            | Nvfp4
+            | Q2K
+            | Q3K
+            | Q4K
+            | Q5K
+            | Q6K
     )
 }
 

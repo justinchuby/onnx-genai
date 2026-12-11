@@ -5859,12 +5859,12 @@ fn packed_add_session(
     let mut invalid = node.clone();
     invalid
         .attributes
-        .insert("format".into(), Attribute::String("gguf:q4_k".into()));
+        .insert("format".into(), Attribute::String("gguf:iq4_nl".into()));
     let mut invalid_graph = graph.clone();
-    invalid_graph.value_mut(a).shape = static_shape([144]);
+    invalid_graph.value_mut(a).shape = static_shape([18]);
     invalid
         .attributes
-        .insert("shape".into(), Attribute::Ints(vec![256]));
+        .insert("shape".into(), Attribute::Ints(vec![32]));
     assert!(
         ai_ggml::lower(&mut invalid_graph, &invalid)
             .unwrap_err()
@@ -5964,9 +5964,12 @@ fn ggml_k_packed_add_cpu() -> anyhow::Result<()> {
         rhs[512 + lane] = value / 1073741824.0;
     }
     let b = Tensor::from_f32(&[3, 256], &rhs)?;
-    for (format, block_bytes, expected) in [
-        ("gguf:q3_k", 110, 0x5ebd_cd62_2bf2_8961_u64),
-        ("gguf:q6_k", 210, 0x3664_974c_5953_5a41_u64),
+    for (format, block_bytes, scale_offset, expected) in [
+        ("gguf:q2_k", 84, 80, 0x9b49_3743_6a2e_4cdf_u64),
+        ("gguf:q3_k", 110, 108, 0x5ebd_cd62_2bf2_8961_u64),
+        ("gguf:q4_k", 144, 0, 0x21f2_4b3e_a955_5a8c_u64),
+        ("gguf:q5_k", 176, 0, 0xf9f2_4451_d387_0fbd_u64),
+        ("gguf:q6_k", 210, 208, 0x3664_974c_5953_5a41_u64),
     ] {
         let total = block_bytes * 3;
         let mut session = packed_add_session(format, total, &[3, 256])?;
@@ -5974,15 +5977,22 @@ fn ggml_k_packed_add_cpu() -> anyhow::Result<()> {
         if block_bytes == 210 {
             packed[192..208].fill(1);
             packed[209] = 0x3c;
-        } else {
+        } else if block_bytes == 110 {
             packed[109] = 0xb4;
+        } else if block_bytes == 84 {
+            packed[..16].fill(0x80);
+            packed[83] = 0x44;
+        } else {
+            packed[8..12].fill(0xa0);
+            packed[3] = 0x3c;
         }
         let a = Tensor::from_raw(DataType::Uint8, vec![total], &packed)?;
         let out = session.run(&[("a", &a), ("b", &b)])?;
         let bytes = out[0].as_bytes();
         assert_eq!(bytes.len(), total);
         assert_eq!(&bytes[block_bytes..2 * block_bytes], vec![0; block_bytes]);
-        assert_eq!(bytes[total - 2] | (bytes[total - 1] & 0x7f), 0);
+        let scale = 2 * block_bytes + scale_offset;
+        assert_eq!(bytes[scale] | (bytes[scale + 1] & 0x7f), 0);
         let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
         });
