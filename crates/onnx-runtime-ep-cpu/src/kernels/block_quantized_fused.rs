@@ -185,6 +185,15 @@ fn activation_arithmetic(mode: FusedBankArithmetic) -> ActivationArithmetic {
     }
 }
 
+/// Whether a fused bank may carry `arithmetic` for weight `format`; the same
+/// admission [`bank_integer_dots`] enforces when a fused kernel is created.
+pub(crate) fn bank_arithmetic_supported(
+    arithmetic: ActivationArithmetic,
+    format: BlockFormat,
+) -> bool {
+    IntegerRowDot::new(arithmetic, format).is_ok()
+}
+
 /// Per-bank integer executors (`None` = float32 bank). Every integer bank must
 /// pair its arithmetic with a weight format that arithmetic implements
 /// (`q8_k`: Q4_K/Q6_K, `q8_0`: Q4_0/Q8_0), otherwise admission fails closed.
@@ -2895,6 +2904,216 @@ mod tests {
                         "{arithmetic:?} {fmt:?} row={row} feature={feature}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Real import route: `DequantizePacked -> Transpose -> MatMul` with
+    /// per-projection source arithmetic declarations, lowered by the CPU
+    /// compute pipeline. The selected MultiMatMul must keep each source
+    /// projection's arithmetic as its bank arithmetic and execute the integer
+    /// arms bit-identically to standalone projections; an unimplemented
+    /// declaration stays a standalone projection.
+    #[test]
+    fn cpu_pipeline_fuses_declared_integer_projections_with_per_bank_arithmetic() {
+        use onnx_runtime_ir::graph_rewrite::PassContext;
+        use onnx_runtime_ir::{Graph, NodeId, TensorData, WeightRef, static_shape};
+
+        let k = 512usize;
+        let rows = 3usize;
+        let banks = [
+            (
+                "gguf:q4_k",
+                BlockFormat::Onnx(Format::Q4K),
+                48usize,
+                ActivationArithmetic::Q8K,
+            ),
+            ("gguf:q6_k", BlockFormat::Q6K, 32, ActivationArithmetic::Q8K),
+            (
+                "gguf:q8_0",
+                BlockFormat::Q8_0,
+                40,
+                ActivationArithmetic::Q8_0,
+            ),
+            (
+                "gguf:q4_k",
+                BlockFormat::Onnx(Format::Q4K),
+                24,
+                ActivationArithmetic::Float32,
+            ),
+        ];
+        // q8_0 does not implement Q4_K: never fused, left for the factory to refuse.
+        let refused = (
+            "gguf:q4_k",
+            BlockFormat::Onnx(Format::Q4K),
+            16usize,
+            ActivationArithmetic::Q8_0,
+        );
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, k]));
+        graph.add_input(x);
+        let mut projections = Vec::new();
+        for (idx, &(format, fmt, n, arithmetic)) in banks.iter().chain([&refused]).enumerate() {
+            let packed = rand_packed_finite(fmt, k, n, 4100 + idx as u64);
+            let weight = graph.create_named_value(
+                &format!("w{idx}"),
+                DataType::Uint8,
+                static_shape([packed.len()]),
+            );
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![packed.len()], packed.clone())
+                        .into(),
+                ),
+            );
+            let decoded = graph.create_value(DataType::Float32, static_shape([n, k]));
+            let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
+            let y = graph.create_named_value(
+                &format!("y{idx}"),
+                DataType::Float32,
+                static_shape([rows, n]),
+            );
+            graph.add_output(y);
+            let mut dq = Node::new(
+                NodeId(0),
+                "DequantizePacked",
+                vec![Some(weight)],
+                vec![decoded],
+            );
+            dq.attributes.insert(
+                "format".into(),
+                Attribute::String(format.as_bytes().to_vec()),
+            );
+            dq.attributes
+                .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+            dq.attributes.insert(
+                "activation_arithmetic".into(),
+                Attribute::String(arithmetic.name().as_bytes().to_vec()),
+            );
+            if arithmetic != ActivationArithmetic::Float32 {
+                dq.attributes.insert(
+                    "block_layout_version".into(),
+                    Attribute::Int(arithmetic.layout_version()),
+                );
+            }
+            graph.insert_node(dq);
+            let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(decoded)], vec![rhs]);
+            transpose
+                .attributes
+                .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+            graph.insert_node(transpose);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(x), Some(rhs)],
+                vec![y],
+            ));
+            projections.push((y, fmt, n, arithmetic, packed));
+        }
+
+        let ctx = PassContext::new();
+        for pass in crate::optimizer::cpu_compute_optimization_passes() {
+            pass.run(&mut graph, &ctx)
+                .unwrap_or_else(|e| panic!("{} failed: {e}", pass.name()));
+        }
+
+        let multi: Vec<&Node> = graph
+            .nodes
+            .values()
+            .filter(|n| n.op_type == OP_MULTI)
+            .collect();
+        assert_eq!(multi.len(), 1, "expected one fused MultiMatMul");
+        let multi = multi[0];
+        let standalone: Vec<&Node> = graph
+            .nodes
+            .values()
+            .filter(|n| n.op_type == "BlockQuantizedMatMul")
+            .collect();
+        assert_eq!(standalone.len(), 1);
+        assert_eq!(standalone[0].outputs, vec![Some(projections[4].0)]);
+        assert_eq!(
+            ActivationArithmetic::from_node(standalone[0]).unwrap(),
+            ActivationArithmetic::Q8_0
+        );
+
+        let bank_of: Vec<usize> = multi
+            .outputs
+            .iter()
+            .map(|y| projections.iter().position(|p| Some(p.0) == *y).unwrap())
+            .collect();
+        let mut sorted = bank_of.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2, 3]);
+        let Some(Attribute::Strings(declared)) = multi.attr(BANK_ARITHMETICS_ATTR) else {
+            panic!("mixed banks must carry explicit {BANK_ARITHMETICS_ATTR}");
+        };
+        let declared: Vec<&str> = declared
+            .iter()
+            .map(|b| std::str::from_utf8(b).unwrap())
+            .collect();
+        let expected: Vec<&str> = bank_of.iter().map(|&p| projections[p].3.name()).collect();
+        assert_eq!(declared, expected);
+        assert_eq!(
+            ActivationArithmetic::from_node(multi).unwrap(),
+            ActivationArithmetic::Float32
+        );
+        assert!(multi.attr("_nxrt_stream_decoded_rows").is_none());
+
+        let factory = BlockQuantizedMultiMatMulFactory;
+        assert_eq!(factory.unsupported_reason(multi, 21, &[], &[]), None);
+        let kernel = factory.create(multi, &[]).unwrap();
+        let x_values = rand_f32(rows * k, 4200);
+        let x_shape = [rows, k];
+        let x_strides = [k as i64, 1];
+        let shapes: Vec<[usize; 3]> = bank_of
+            .iter()
+            .map(|&p| {
+                let fmt = projections[p].1;
+                [projections[p].2, k.div_ceil(fmt.qk()), fmt.block_bytes()]
+            })
+            .collect();
+        let strides: Vec<[i64; 3]> = shapes
+            .iter()
+            .map(|s| [(s[1] * s[2]) as i64, s[2] as i64, 1])
+            .collect();
+        let mut inputs = vec![TensorView::from_slice(&x_values, &x_shape, &x_strides)];
+        for (b, &p) in bank_of.iter().enumerate() {
+            inputs.push(TensorView::from_slice(
+                &projections[p].4,
+                &shapes[b],
+                &strides[b],
+            ));
+            inputs.push(TensorView::absent());
+        }
+        inputs.pop();
+        let mut outs: Vec<Vec<f32>> = bank_of
+            .iter()
+            .map(|&p| vec![f32::NAN; rows * projections[p].2])
+            .collect();
+        let out_shapes: Vec<[usize; 2]> =
+            bank_of.iter().map(|&p| [rows, projections[p].2]).collect();
+        {
+            let mut outputs: Vec<TensorMut> = outs
+                .iter_mut()
+                .zip(&out_shapes)
+                .map(|(out, shape)| TensorMut::from_slice(out, shape))
+                .collect();
+            kernel.execute(&inputs, &mut outputs).unwrap();
+        }
+        for (b, &p) in bank_of.iter().enumerate() {
+            let (_, fmt, n, arithmetic, ref packed) = projections[p];
+            let reference =
+                ref_project_arithmetic(arithmetic, fmt, packed, &x_values, rows, k, n, None);
+            for (idx, (e, g)) in reference.iter().zip(&outs[b]).enumerate() {
+                assert_eq!(
+                    e.to_bits(),
+                    g.to_bits(),
+                    "bank {b} ({}) idx={idx}: expected {e} got {g}",
+                    arithmetic.name()
+                );
             }
         }
     }

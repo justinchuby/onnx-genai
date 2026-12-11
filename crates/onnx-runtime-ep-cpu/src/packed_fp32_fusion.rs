@@ -1,10 +1,14 @@
 //! Arithmetic-preserving FP32 packed-quantized operator fusions for CPU EP.
 //!
-//! All five passes operate strictly on `pkg.nxrt._private::BlockQuantizedMatMul`
+//! Bias and epilogue folding operate strictly on `pkg.nxrt._private::BlockQuantizedMatMul`
 //! nodes whose canonical [`ActivationArithmetic::from_node`] resolves to
-//! [`ActivationArithmetic::Float32`], emitting explicit canonical metadata
-//! (`activation_arithmetic = "float32"`, `block_layout_version = 1`) on every
-//! rewritten or fused node while refusing `q8_0` / `q8_k` integer nodes.
+//! [`ActivationArithmetic::Float32`] and refuse `q8_0` / `q8_k` integer nodes.
+//! The ShortConv, SwiGLU, and sibling fusions are arithmetic-preserving: every
+//! source projection keeps its own explicit arithmetic as one fused bank
+//! (canonical node-level metadata when all banks agree, otherwise
+//! `activation_arithmetic = "float32"` plus per-bank `bank_arithmetics`), and an
+//! integer projection is only fused when the fused kernels implement its
+//! arithmetic for its weight format.
 //!
 //! Pass order inside `cpu_compute_optimization_passes()`:
 //! 1. [`CpuBlockQuantizedBiasFusion`]: folds `Add(BlockQuantizedMatMul, [N]-init)`
@@ -39,7 +43,10 @@ use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, ModelFunctionKey, Node, NodeId, RUNTIME_DOMAIN, ValueId,
 };
 
-use crate::kernels::block_quantized_fused::{MAX_MULTI_BANKS, OP_MULTI, OP_SHORTCONV, OP_SWIGLU};
+use crate::kernels::block_quantized_fused::{
+    BANK_ARITHMETICS_ATTR, MAX_MULTI_BANKS, OP_MULTI, OP_SHORTCONV, OP_SWIGLU,
+    bank_arithmetic_supported,
+};
 use crate::kernels::block_quantized_matmul::BlockFormat;
 
 /// ABI tag of canonical float32 activations (`ActivationArithmetic::Float32.layout_version()`).
@@ -147,6 +154,36 @@ fn stamp_canonical_fp32_attrs(attrs: &mut HashMap<String, Attribute>, stream_dec
     }
 }
 
+/// Stamp the arithmetic of each fused bank, in bank order. Uniform banks use
+/// canonical node-level metadata; mixed banks keep a float32 node default and
+/// spell out every bank explicitly so no source projection changes arithmetic.
+fn stamp_fused_bank_arithmetics(
+    attrs: &mut HashMap<String, Attribute>,
+    banks: &[ActivationArithmetic],
+    stream_decoded_rows: bool,
+) {
+    let all_float32 = banks.iter().all(|&a| a == ActivationArithmetic::Float32);
+    stamp_canonical_fp32_attrs(attrs, stream_decoded_rows && all_float32);
+    let Some(&first) = banks.first() else {
+        return;
+    };
+    if banks.iter().all(|&a| a == first) {
+        attrs.insert(
+            ACTIVATION_ARITHMETIC_ATTR.to_string(),
+            Attribute::String(first.name().as_bytes().to_vec()),
+        );
+        attrs.insert(
+            BLOCK_LAYOUT_VERSION_ATTR.to_string(),
+            Attribute::Int(first.layout_version()),
+        );
+    } else {
+        attrs.insert(
+            BANK_ARITHMETICS_ATTR.to_string(),
+            Attribute::Strings(banks.iter().map(|a| a.name().as_bytes().to_vec()).collect()),
+        );
+    }
+}
+
 fn cleanup_orphan_initializer(graph: &mut Graph, value: ValueId, protected: &HashSet<ValueId>) {
     if !graph.has_uses(value) && !graph.inputs.contains(&value) && !protected.contains(&value) {
         graph.initializers.remove(&value);
@@ -166,10 +203,19 @@ struct ParsedFp32Bqmm {
     n: usize,
     format_bytes: Vec<u8>,
     stream_decoded_rows: bool,
+    arithmetic: ActivationArithmetic,
 }
 
 impl ParsedFp32Bqmm {
+    /// Float32-only projection (bias and epilogue folding).
     fn parse(graph: &Graph, node_id: NodeId) -> Option<Self> {
+        Self::parse_bank(graph, node_id)
+            .filter(|parsed| parsed.arithmetic == ActivationArithmetic::Float32)
+    }
+
+    /// Projection usable as a fused bank: float32, or an explicit integer
+    /// arithmetic that the fused kernels implement for this weight format.
+    fn parse_bank(graph: &Graph, node_id: NodeId) -> Option<Self> {
         let node = graph.try_node(node_id)?;
         if node.domain != RUNTIME_DOMAIN
             || node.op_type != "BlockQuantizedMatMul"
@@ -181,10 +227,8 @@ impl ParsedFp32Bqmm {
         {
             return None;
         }
-        // Fail closed on non-FP32 canonical arithmetic (`q8_0`, `q8_k`, or invalid).
-        if ActivationArithmetic::from_node(node).ok()? != ActivationArithmetic::Float32 {
-            return None;
-        }
+        // Fail closed on invalid canonical arithmetic metadata.
+        let arithmetic = ActivationArithmetic::from_node(node).ok()?;
         // Skip nodes that already carry an epilogue or unknown private attributes.
         for key in node.attributes.keys() {
             if !matches!(
@@ -214,6 +258,9 @@ impl ParsedFp32Bqmm {
         };
         let fmt_str = std::str::from_utf8(format_bytes).ok()?;
         let fmt = BlockFormat::parse_projection(fmt_str).ok()?;
+        if !bank_arithmetic_supported(arithmetic, fmt) {
+            return None;
+        }
         let (block_elems, block_bytes) = fmt.geometry();
         if !k.is_multiple_of(block_elems) {
             return None;
@@ -258,6 +305,7 @@ impl ParsedFp32Bqmm {
             n,
             format_bytes: format_bytes.clone(),
             stream_decoded_rows,
+            arithmetic,
         })
     }
 }
@@ -737,7 +785,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             let Some(in_proj_id) = graph.value(bcx_out).producer else {
                 continue;
             };
-            let Some(in_proj) = ParsedFp32Bqmm::parse(graph, in_proj_id) else {
+            let Some(in_proj) = ParsedFp32Bqmm::parse_bank(graph, in_proj_id) else {
                 continue;
             };
             if in_proj.n % 3 != 0 || graph.value(in_proj.x).rank() != Some(3) {
@@ -834,7 +882,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 let gated_consumers = graph.consumers(gated);
                 if gated_consumers.len() == 1 {
                     let cand_id = gated_consumers[0];
-                    if let Some(out_proj) = ParsedFp32Bqmm::parse(graph, cand_id)
+                    if let Some(out_proj) = ParsedFp32Bqmm::parse_bank(graph, cand_id)
                         && out_proj.x == gated
                         && out_proj.k == h
                         && out_proj.x_dtype == in_proj.x_dtype
@@ -919,7 +967,9 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             fused
                 .attributes
                 .insert("formats".to_string(), Attribute::Strings(formats));
-            stamp_canonical_fp32_attrs(&mut fused.attributes, stream_rows);
+            let mut banks = vec![in_proj.arithmetic];
+            banks.extend(folded_out_proj.as_ref().map(|out_p| out_p.arithmetic));
+            stamp_fused_bank_arithmetics(&mut fused.attributes, &banks, stream_rows);
 
             if let Some(ref out_p) = folded_out_proj {
                 graph.remove_node(out_p.node_id);
@@ -1040,8 +1090,8 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                     continue;
                 }
                 let (Some(gate), Some(up)) = (
-                    ParsedFp32Bqmm::parse(graph, gate_id),
-                    ParsedFp32Bqmm::parse(graph, up_id),
+                    ParsedFp32Bqmm::parse_bank(graph, gate_id),
+                    ParsedFp32Bqmm::parse_bank(graph, up_id),
                 ) else {
                     continue;
                 };
@@ -1065,7 +1115,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 let consumers = graph.consumers(mul_out);
                 if consumers.len() == 1 {
                     let cand_id = consumers[0];
-                    if let Some(down) = ParsedFp32Bqmm::parse(graph, cand_id)
+                    if let Some(down) = ParsedFp32Bqmm::parse_bank(graph, cand_id)
                         && down.x == mul_out
                         && down.k == gate.n
                         && down.x_dtype == gate.x_dtype
@@ -1135,7 +1185,9 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
             fused
                 .attributes
                 .insert("formats".to_string(), Attribute::Strings(formats));
-            stamp_canonical_fp32_attrs(&mut fused.attributes, stream_rows);
+            let mut banks = vec![gate.arithmetic, up.arithmetic];
+            banks.extend(folded_down.as_ref().map(|down| down.arithmetic));
+            stamp_fused_bank_arithmetics(&mut fused.attributes, &banks, stream_rows);
 
             if let Some(ref down) = folded_down {
                 graph.remove_node(down.node_id);
@@ -1200,7 +1252,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
         let mut group_idx: HashMap<(ValueId, usize, DataType), usize> = HashMap::new();
 
         for (node_id, _) in graph.nodes.iter() {
-            let Some(bqmm) = ParsedFp32Bqmm::parse(graph, node_id) else {
+            let Some(bqmm) = ParsedFp32Bqmm::parse_bank(graph, node_id) else {
                 continue;
             };
             if excluded.contains(&bqmm.y) {
@@ -1228,6 +1280,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
                 let mut outputs = Vec::with_capacity(num_banks);
                 let mut ns = Vec::with_capacity(num_banks);
                 let mut formats = Vec::with_capacity(num_banks);
+                let mut arithmetics = Vec::with_capacity(num_banks);
                 let mut all_stream = true;
 
                 for bank in slice {
@@ -1236,6 +1289,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
                     outputs.push(Some(bank.y));
                     ns.push(bank.n as i64);
                     formats.push(bank.format_bytes.clone());
+                    arithmetics.push(bank.arithmetic);
                     all_stream &= bank.stream_decoded_rows;
                 }
 
@@ -1251,7 +1305,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
                 fused
                     .attributes
                     .insert("formats".to_string(), Attribute::Strings(formats));
-                stamp_canonical_fp32_attrs(&mut fused.attributes, all_stream);
+                stamp_fused_bank_arithmetics(&mut fused.attributes, &arithmetics, all_stream);
 
                 for bank in slice {
                     graph.remove_node(bank.node_id);
@@ -1474,9 +1528,11 @@ mod tests {
                 ACTIVATION_ARITHMETIC_ATTR.to_string(),
                 Attribute::String(a.to_vec()),
             );
+            let layout = ActivationArithmetic::parse(std::str::from_utf8(a).unwrap())
+                .map_or(BLOCK_LAYOUT_VERSION, ActivationArithmetic::layout_version);
             node.attributes.insert(
                 BLOCK_LAYOUT_VERSION_ATTR.to_string(),
-                Attribute::Int(BLOCK_LAYOUT_VERSION),
+                Attribute::Int(layout),
             );
         }
         graph.insert_node(node);
@@ -1567,167 +1623,13 @@ mod tests {
         assert_eq!(dyn_graph.nodes.len(), 2);
     }
 
-    #[test]
-    fn sibling_swiglu_and_shortconv_fusions_match_lfm3_patterns_and_refuse_integer_mode() {
-        // 1. Mixed Q4_K + Q6_K QKV+gate sibling group -> 1 BlockQuantizedMultiMatMul
-        let mut qkv_graph = Graph::new();
-        let x = qkv_graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
-        qkv_graph.add_input(x);
-        let wq = add_packed_init(&mut qkv_graph, 64, 256, b"gguf:q4_k");
-        let wk = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q4_k");
-        let wv = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q6_k");
-        let wg = add_packed_init(&mut qkv_graph, 64, 256, b"gguf:q4_k");
-        let w_int = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q8_0");
-
-        let yq = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            wq,
-            256,
-            64,
-            b"gguf:q4_k",
-            None,
-            static_shape([1, 4, 64]),
-        );
-        let yk = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            wk,
-            256,
-            32,
-            b"gguf:q4_k",
-            None,
-            static_shape([1, 4, 32]),
-        );
-        let yv = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            wv,
-            256,
-            32,
-            b"gguf:q6_k",
-            None,
-            static_shape([1, 4, 32]),
-        );
-        let yg = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            wg,
-            256,
-            64,
-            b"gguf:q4_k",
-            None,
-            static_shape([1, 4, 64]),
-        );
-        // Integer-tagged q8_0 sibling must NOT be absorbed into FP32 MultiMatMul!
-        let y_int = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            w_int,
-            256,
-            32,
-            b"gguf:q8_0",
-            Some(b"q8_0"),
-            static_shape([1, 4, 32]),
-        );
-        // Parameter-overlay base must ALSO remain standalone!
-        let w_lora = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q8_0");
-        let y_lora = emit_bqmm(
-            &mut qkv_graph,
-            x,
-            w_lora,
-            256,
-            32,
-            b"gguf:q8_0",
-            None,
-            static_shape([1, 4, 32]),
-        );
-        qkv_graph.value_mut(y_lora).name = Some("__nxrt.parameter.0.base".to_string());
-        for out in [yq, yk, yv, yg, y_int, y_lora] {
-            qkv_graph.add_output(out);
-        }
-
-        let ctx = PassContext::new();
-        CpuBlockQuantizedSiblingFusion
-            .run(&mut qkv_graph, &ctx)
-            .unwrap();
-        assert_eq!(qkv_graph.nodes.len(), 3);
-        let multi = qkv_graph
-            .nodes
-            .values()
-            .find(|n| n.op_type == OP_MULTI)
-            .expect("4 FP32 siblings must fuse into BlockQuantizedMultiMatMul");
-        assert_eq!(
-            multi.attr("ns").and_then(Attribute::as_ints),
-            Some(&[64, 32, 32, 64][..])
-        );
-        assert_eq!(
-            ActivationArithmetic::from_node(multi).unwrap(),
-            ActivationArithmetic::Float32
-        );
-
-        // 2. SwiGLU (gate + up + Swish + Mul + down) -> 1 BlockQuantizedSwiGLU
-        let mut ffn_graph = Graph::new();
-        let fx = ffn_graph.create_value(DataType::Float32, static_shape([2, 256]));
-        ffn_graph.add_input(fx);
-        let f_gate_w = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
-        let f_up_w = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
-        let f_down_w = add_packed_init(&mut ffn_graph, 256, 128, b"gguf:q8_0");
-        let gate_y = emit_bqmm(
-            &mut ffn_graph,
-            fx,
-            f_gate_w,
-            256,
-            128,
-            b"gguf:q4_k",
-            None,
-            static_shape([2, 128]),
-        );
-        let up_y = emit_bqmm(
-            &mut ffn_graph,
-            fx,
-            f_up_w,
-            256,
-            128,
-            b"gguf:q4_k",
-            None,
-            static_shape([2, 128]),
-        );
-        let swish_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
-        ffn_graph.insert_node(Node::new(
-            NodeId(0),
-            "Swish",
-            vec![Some(gate_y)],
-            vec![swish_y],
-        ));
-        let prod_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
-        ffn_graph.insert_node(Node::new(
-            NodeId(0),
-            "Mul",
-            vec![Some(swish_y), Some(up_y)],
-            vec![prod_y],
-        ));
-        let down_y = emit_bqmm(
-            &mut ffn_graph,
-            prod_y,
-            f_down_w,
-            128,
-            256,
-            b"gguf:q8_0",
-            None,
-            static_shape([2, 256]),
-        );
-        ffn_graph.add_output(down_y);
-
-        CpuBlockQuantizedSwiGluFusion
-            .run(&mut ffn_graph, &ctx)
-            .unwrap();
-        assert_eq!(ffn_graph.nodes.len(), 1);
-        let (_, swiglu) = ffn_graph.nodes.iter().next().unwrap();
-        assert_eq!(swiglu.op_type, OP_SWIGLU);
-        assert_eq!(swiglu.attr("has_down").and_then(Attribute::as_int), Some(1));
-
-        // 3. LFM3 ShortConv ([B|C|X] + 3x Slice + Mul + Transpose + Reshape + CausalConvWithState + Transpose + Mul + out_proj)
+    /// LFM3 ShortConv chain (`[B|C|X]` Q8_0 in_proj + 3x Slice + Mul +
+    /// Transpose + Reshape + CausalConvWithState + Transpose + Mul + Q8_0
+    /// out_proj) with optional per-projection arithmetic declarations.
+    fn shortconv_graph(
+        in_arith: Option<&[u8]>,
+        out_arith: Option<&[u8]>,
+    ) -> (Graph, ValueId, ValueId, ValueId) {
         let mut sc_graph = Graph::new();
         sc_graph.opset_imports.insert(String::new(), 27);
         let sx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
@@ -1743,7 +1645,7 @@ mod tests {
             32,
             48,
             b"gguf:q8_0",
-            None,
+            in_arith,
             static_shape([1, 5, 48]),
         );
 
@@ -1822,11 +1724,178 @@ mod tests {
             16,
             32,
             b"gguf:q8_0",
-            None,
+            out_arith,
             static_shape([1, 5, 32]),
         );
         sc_graph.add_output(sy);
         sc_graph.add_output(spresent);
+        (sc_graph, raw_conv_w, sy, spresent)
+    }
+
+    #[test]
+    fn sibling_swiglu_and_shortconv_fusions_match_lfm3_patterns_and_refuse_integer_mode() {
+        // 1. Mixed Q4_K + Q6_K QKV+gate sibling group -> 1 BlockQuantizedMultiMatMul
+        let mut qkv_graph = Graph::new();
+        let x = qkv_graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
+        qkv_graph.add_input(x);
+        let wq = add_packed_init(&mut qkv_graph, 64, 256, b"gguf:q4_k");
+        let wk = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q4_k");
+        let wv = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q6_k");
+        let wg = add_packed_init(&mut qkv_graph, 64, 256, b"gguf:q4_k");
+        let w_int = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q4_k");
+
+        let yq = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            wq,
+            256,
+            64,
+            b"gguf:q4_k",
+            None,
+            static_shape([1, 4, 64]),
+        );
+        let yk = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            wk,
+            256,
+            32,
+            b"gguf:q4_k",
+            None,
+            static_shape([1, 4, 32]),
+        );
+        let yv = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            wv,
+            256,
+            32,
+            b"gguf:q6_k",
+            None,
+            static_shape([1, 4, 32]),
+        );
+        let yg = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            wg,
+            256,
+            64,
+            b"gguf:q4_k",
+            None,
+            static_shape([1, 4, 64]),
+        );
+        // q8_0 does not implement Q4_K: this sibling must stay standalone so
+        // the kernel factory refuses it instead of a fused bank changing it.
+        let y_int = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            w_int,
+            256,
+            32,
+            b"gguf:q4_k",
+            Some(b"q8_0"),
+            static_shape([1, 4, 32]),
+        );
+        // Parameter-overlay base must ALSO remain standalone!
+        let w_lora = add_packed_init(&mut qkv_graph, 32, 256, b"gguf:q8_0");
+        let y_lora = emit_bqmm(
+            &mut qkv_graph,
+            x,
+            w_lora,
+            256,
+            32,
+            b"gguf:q8_0",
+            None,
+            static_shape([1, 4, 32]),
+        );
+        qkv_graph.value_mut(y_lora).name = Some("__nxrt.parameter.0.base".to_string());
+        for out in [yq, yk, yv, yg, y_int, y_lora] {
+            qkv_graph.add_output(out);
+        }
+
+        let ctx = PassContext::new();
+        CpuBlockQuantizedSiblingFusion
+            .run(&mut qkv_graph, &ctx)
+            .unwrap();
+        assert_eq!(qkv_graph.nodes.len(), 3);
+        let multi = qkv_graph
+            .nodes
+            .values()
+            .find(|n| n.op_type == OP_MULTI)
+            .expect("4 FP32 siblings must fuse into BlockQuantizedMultiMatMul");
+        assert_eq!(
+            multi.attr("ns").and_then(Attribute::as_ints),
+            Some(&[64, 32, 32, 64][..])
+        );
+        assert_eq!(
+            ActivationArithmetic::from_node(multi).unwrap(),
+            ActivationArithmetic::Float32
+        );
+        assert!(multi.attr(BANK_ARITHMETICS_ATTR).is_none());
+
+        // 2. SwiGLU (gate + up + Swish + Mul + down) -> 1 BlockQuantizedSwiGLU
+        let mut ffn_graph = Graph::new();
+        let fx = ffn_graph.create_value(DataType::Float32, static_shape([2, 256]));
+        ffn_graph.add_input(fx);
+        let f_gate_w = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
+        let f_up_w = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
+        let f_down_w = add_packed_init(&mut ffn_graph, 256, 128, b"gguf:q8_0");
+        let gate_y = emit_bqmm(
+            &mut ffn_graph,
+            fx,
+            f_gate_w,
+            256,
+            128,
+            b"gguf:q4_k",
+            None,
+            static_shape([2, 128]),
+        );
+        let up_y = emit_bqmm(
+            &mut ffn_graph,
+            fx,
+            f_up_w,
+            256,
+            128,
+            b"gguf:q4_k",
+            None,
+            static_shape([2, 128]),
+        );
+        let swish_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
+        ffn_graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(gate_y)],
+            vec![swish_y],
+        ));
+        let prod_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
+        ffn_graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(swish_y), Some(up_y)],
+            vec![prod_y],
+        ));
+        let down_y = emit_bqmm(
+            &mut ffn_graph,
+            prod_y,
+            f_down_w,
+            128,
+            256,
+            b"gguf:q8_0",
+            None,
+            static_shape([2, 256]),
+        );
+        ffn_graph.add_output(down_y);
+
+        CpuBlockQuantizedSwiGluFusion
+            .run(&mut ffn_graph, &ctx)
+            .unwrap();
+        assert_eq!(ffn_graph.nodes.len(), 1);
+        let (_, swiglu) = ffn_graph.nodes.iter().next().unwrap();
+        assert_eq!(swiglu.op_type, OP_SWIGLU);
+        assert_eq!(swiglu.attr("has_down").and_then(Attribute::as_int), Some(1));
+
+        // 3. LFM3 ShortConv ([B|C|X] + 3x Slice + Mul + Transpose + Reshape + CausalConvWithState + Transpose + Mul + out_proj)
+        let (mut sc_graph, raw_conv_w, sy, spresent) = shortconv_graph(None, None);
 
         CpuBlockQuantizedShortConvFusion
             .run(&mut sc_graph, &ctx)
@@ -1839,6 +1908,130 @@ mod tests {
         assert_eq!(
             sc_node.attr("piece_order").and_then(Attribute::as_ints),
             Some(&[0, 2, 1][..])
+        );
+    }
+
+    fn bank_arithmetic_names(node: &Node) -> Option<Vec<String>> {
+        match node.attr(BANK_ARITHMETICS_ATTR)? {
+            Attribute::Strings(values) => Some(
+                values
+                    .iter()
+                    .map(|v| String::from_utf8(v.clone()).unwrap())
+                    .collect(),
+            ),
+            other => panic!("{BANK_ARITHMETICS_ATTR} must be Strings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shortconv_and_swiglu_fusions_preserve_declared_bank_arithmetics() {
+        let ctx = PassContext::new();
+
+        // Uniform integer banks: node-level arithmetic, no per-bank override.
+        let (mut uniform, _, _, _) = shortconv_graph(Some(b"q8_0"), Some(b"q8_0"));
+        CpuBlockQuantizedShortConvFusion
+            .run(&mut uniform, &ctx)
+            .unwrap();
+        assert_eq!(uniform.nodes.len(), 1);
+        let (_, node) = uniform.nodes.iter().next().unwrap();
+        assert_eq!(node.op_type, OP_SHORTCONV);
+        assert_eq!(
+            ActivationArithmetic::from_node(node).unwrap(),
+            ActivationArithmetic::Q8_0
+        );
+        assert_eq!(
+            node.attr(BLOCK_LAYOUT_VERSION_ATTR)
+                .and_then(Attribute::as_int),
+            Some(ActivationArithmetic::Q8_0.layout_version())
+        );
+        assert!(bank_arithmetic_names(node).is_none());
+        assert!(node.attr("_nxrt_stream_decoded_rows").is_none());
+
+        // Mixed banks: float32 base with explicit per-bank choices.
+        let (mut mixed, _, _, _) = shortconv_graph(Some(b"q8_0"), None);
+        CpuBlockQuantizedShortConvFusion
+            .run(&mut mixed, &ctx)
+            .unwrap();
+        assert_eq!(mixed.nodes.len(), 1);
+        let (_, node) = mixed.nodes.iter().next().unwrap();
+        assert_eq!(
+            ActivationArithmetic::from_node(node).unwrap(),
+            ActivationArithmetic::Float32
+        );
+        assert_eq!(bank_arithmetic_names(node).unwrap(), ["q8_0", "float32"]);
+
+        // Unimplemented pairing (q8_k on Q8_0) must not fuse.
+        let (mut refused, _, _, _) = shortconv_graph(Some(b"q8_k"), None);
+        let before = refused.nodes.len();
+        CpuBlockQuantizedShortConvFusion
+            .run(&mut refused, &ctx)
+            .unwrap();
+        assert_eq!(refused.nodes.len(), before);
+
+        // SwiGLU: q8_k gate/up on Q4_K, q8_0 down on Q8_0.
+        let mut ffn = Graph::new();
+        let fx = ffn.create_value(DataType::Float32, static_shape([2, 256]));
+        ffn.add_input(fx);
+        let gate_w = add_packed_init(&mut ffn, 128, 256, b"gguf:q4_k");
+        let up_w = add_packed_init(&mut ffn, 128, 256, b"gguf:q4_k");
+        let down_w = add_packed_init(&mut ffn, 256, 128, b"gguf:q8_0");
+        let gate_y = emit_bqmm(
+            &mut ffn,
+            fx,
+            gate_w,
+            256,
+            128,
+            b"gguf:q4_k",
+            Some(b"q8_k"),
+            static_shape([2, 128]),
+        );
+        let up_y = emit_bqmm(
+            &mut ffn,
+            fx,
+            up_w,
+            256,
+            128,
+            b"gguf:q4_k",
+            Some(b"q8_k"),
+            static_shape([2, 128]),
+        );
+        let swish_y = ffn.create_value(DataType::Float32, static_shape([2, 128]));
+        ffn.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(gate_y)],
+            vec![swish_y],
+        ));
+        let prod_y = ffn.create_value(DataType::Float32, static_shape([2, 128]));
+        ffn.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(swish_y), Some(up_y)],
+            vec![prod_y],
+        ));
+        let down_y = emit_bqmm(
+            &mut ffn,
+            prod_y,
+            down_w,
+            128,
+            256,
+            b"gguf:q8_0",
+            Some(b"q8_0"),
+            static_shape([2, 256]),
+        );
+        ffn.add_output(down_y);
+        CpuBlockQuantizedSwiGluFusion.run(&mut ffn, &ctx).unwrap();
+        assert_eq!(ffn.nodes.len(), 1);
+        let (_, swiglu) = ffn.nodes.iter().next().unwrap();
+        assert_eq!(swiglu.op_type, OP_SWIGLU);
+        assert_eq!(swiglu.attr("has_down").and_then(Attribute::as_int), Some(1));
+        assert_eq!(
+            ActivationArithmetic::from_node(swiglu).unwrap(),
+            ActivationArithmetic::Float32
+        );
+        assert_eq!(
+            bank_arithmetic_names(swiglu).unwrap(),
+            ["q8_k", "q8_k", "q8_0"]
         );
     }
 }
