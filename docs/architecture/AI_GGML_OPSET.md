@@ -108,6 +108,22 @@ output axes into the declared ONNX layout.
 
 See the [projection and state experiments](../validation/ai-ggml/README.md).
 
+## FlashAttnExtRows (version 1)
+
+Inputs are FLOAT query `[B,Hq,Tq,Dk]`, shared FLOAT key
+`[1,Hkv,C,Dk]` and value `[1,Hkv,C,Dv]` caches, FLOAT additive mask
+broadcastable to `[B,Hq,Tq,S]`, and INT32 or INT64 row indices
+`[B,S]`. `C` is positive. The output is `[B,Hq,Tq,Dv]`.
+
+Each batch gathers its cache rows in index order. Repeated indices
+retain their slots and each slot has its own bias. Negative indices
+mark padding. Their logits are masked with negative infinity.
+Nonnegative indices must be less than `C`. The lowering materializes
+selected rows through standard ONNX Gather and runs Attention-24 with
+the supplied `scale` and optional `softcap`. Strict Drift Metal uses
+INT32 row IDs. The indexed form does not
+include attention sinks, ALiBi max bias, or ggml's indexed bias table.
+
 ## Packed decoding and row selection (version 1)
 
 `Dequantize(W)` takes a rank-one UINT8 tensor containing the original GGUF
@@ -183,7 +199,7 @@ leaves backend fusion to the execution provider.
 ## Coverage gaps
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
-scales, indexed KV attention, and Gated Delta Net replay
+scales, indexed attention bias tables, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one

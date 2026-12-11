@@ -1830,7 +1830,7 @@ impl ExecutionProvider for DriftProvider {
                 return bitwise.supports(dtypes);
             }
             if let Some(select) = SelectOp::for_node(node, opset) {
-                return dtypes == select.inputs() && select_shape(shapes).is_some();
+                return select.accepts(dtypes) && select_shape(shapes).is_some();
             }
             if let Some(trilu) = Trilu::for_node(node, opset) {
                 return trilu.accepts_dtypes(dtypes)
@@ -2280,16 +2280,11 @@ impl ExecutionProvider for DriftProvider {
                     EpError::KernelFailed(format!("ML Drift cannot broadcast {shapes:?}"))
                 })?;
             return Ok(Box::new(SelectKernel {
-                graph: DeviceGraph {
-                    handle: select_shader::compile(
-                        &self.backend.builder_api,
-                        select_shader::Operation::Predicate(select),
-                        &input_dims,
-                        output_dims,
-                    )?,
-                    backend: Arc::clone(&self.backend),
-                },
+                graph: std::sync::Mutex::new(None),
+                backend: Arc::clone(&self.backend),
                 select,
+                input_dims,
+                output_dims,
                 input_shapes: shapes.to_vec(),
                 output_shape,
             }));

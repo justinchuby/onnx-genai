@@ -1546,3 +1546,96 @@ fn check_mixed_codec_expert_metal(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_indexed_attention_cpu() -> anyhow::Result<()> {
+    check_indexed_attention(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_indexed_attention_metal() -> anyhow::Result<()> {
+    check_indexed_attention(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_indexed_attention(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    let q = graph.create_named_value("q", DataType::Float32, static_shape([2, 2, 2, 1]));
+    let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 1]));
+    let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 2]));
+    let mask = graph.create_named_value("mask", DataType::Float32, static_shape([2, 1, 2, 4]));
+    let rows = graph.create_named_value("rows", DataType::Int32, static_shape([2, 4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2, 2]));
+    for id in [q, k, v, mask, rows] {
+        graph.add_input(id);
+    }
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::FLASH_ATTN_EXT_ROWS,
+        vec![Some(q), Some(k), Some(v), Some(mask), Some(rows)],
+        vec![y],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("scale".into(), Attribute::Float(0.5));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let queries = [1., -1., 0.5, -0.5, 1., 2., -2., 0.];
+    let keys = [-1., 0., 2.];
+    let values = [[2., -1.], [3., 2.], [5., 4.]];
+    let mask_values = [
+        0., 0.25, 9., -0.5, 0., 1., 0., -0.75, 0.25, 2., 0., -0.25, 1., 0., -0.25, 0.5,
+    ];
+    let selected = [2i32, 0, -1, 2, 1, -3, 0, 1];
+    let q = Tensor::from_f32(&[2, 2, 2, 1], &queries)?;
+    let k = Tensor::from_f32(&[1, 1, 3, 1], &keys)?;
+    let v = Tensor::from_f32(&[1, 1, 3, 2], values.as_flattened())?;
+    let mask = Tensor::from_f32(&[2, 1, 2, 4], &mask_values)?;
+    let rows = Tensor::from_raw(
+        DataType::Int32,
+        vec![2, 4],
+        &selected
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let actual = session.run(&[
+        ("q", &q),
+        ("k", &k),
+        ("v", &v),
+        ("mask", &mask),
+        ("rows", &rows),
+    ])?[0]
+        .to_vec_f32();
+    assert_eq!(actual.len(), 16);
+    for (i, &query) in queries.iter().enumerate() {
+        let batch = i / 4;
+        let query_row = i % 2;
+        let mut total = 0.;
+        let mut expected = [0.; 2];
+        for (slot, &row) in selected[batch * 4..batch * 4 + 4].iter().enumerate() {
+            if let Ok(row) = usize::try_from(row) {
+                let weight = (0.5f32 * query * keys[row]
+                    + mask_values[(batch * 2 + query_row) * 4 + slot])
+                    .exp();
+                total += weight;
+                for (sum, value) in expected.iter_mut().zip(values[row]) {
+                    *sum += weight * value;
+                }
+            }
+        }
+        for (lane, sum) in expected.into_iter().enumerate() {
+            assert!((actual[i * 2 + lane] - sum / total).abs() < 2e-5);
+        }
+    }
+    Ok(())
+}

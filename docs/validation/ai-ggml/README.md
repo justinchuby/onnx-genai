@@ -189,6 +189,11 @@ buffer and a shader whose grid covers just the updated rows.
   ggml reference for all 27 registered packed codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the
   selected rows. The test makes no claim about full-bank upload traffic.
+- `ggml_indexed_attention_cpu` and `ggml_indexed_attention_metal`
+  check two batches sharing one cache with grouped heads, per-slot
+  bias, duplicate rows, and negative padding. Pinned ggml CPU with
+  aligned cache rows and a negative-infinity padding mask agreed on
+  all 16 compared output lanes.
 - `ggml_per_route_projection_cpu` and `ggml_per_route_projection_metal`
   check two slots across four routes and 12 slots across 24 routes per
   token. The latter has two tokens and crosses a modulo wrap inside a

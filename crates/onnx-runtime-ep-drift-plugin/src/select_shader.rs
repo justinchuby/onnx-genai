@@ -21,7 +21,7 @@ pub(super) struct Words {
 }
 
 pub(super) enum Operation {
-    Predicate(SelectOp),
+    Predicate(SelectOp, bool),
     Words(Words),
 }
 
@@ -31,9 +31,10 @@ pub(super) fn compile(
     inputs: &[Shape],
     output: Shape,
 ) -> Result<crate::drift::HostExecutable> {
+    let integer_predicate = matches!(operation, Operation::Predicate(_, true));
     let (count, word_inputs, select, paired) = match operation {
-        Operation::Predicate(op) => match op {
-            SelectOp::Where => (3, false, true, false),
+        Operation::Predicate(op, integer) => match op {
+            SelectOp::Where => (3, integer, true, false),
             SelectOp::And | SelectOp::Or | SelectOp::Xor => (2, true, false, false),
             SelectOp::Not => (1, true, false, false),
             SelectOp::IsNaN
@@ -41,7 +42,7 @@ pub(super) fn compile(
             | SelectOp::IsPositiveInf
             | SelectOp::IsNegativeInf
             | SelectOp::IsNeitherInf => (1, false, false, false),
-            _ => (2, false, false, false),
+            _ => (2, integer, false, false),
         },
         Operation::Words(words) => (
             if words.code == 18 { 1 } else { 2 },
@@ -82,7 +83,7 @@ pub(super) fn compile(
         source.push_str("  args.right::type c = args.right.Read(x, y, s, b);\n");
     }
     match operation {
-        Operation::Predicate(predicate) => {
+        Operation::Predicate(predicate, _) => {
             if select {
                 source.push_str(SELECT);
             } else {
@@ -92,7 +93,7 @@ pub(super) fn compile(
         Operation::Words(words) => word_source(&mut source, words)?,
     }
     source.push_str(SHADER_END);
-    let result = if select {
+    let result = if select && !integer_predicate {
         builder.named_shader(&operands, output, &source)?
     } else {
         builder.named_word_shader(&operands, output, None, &source)?

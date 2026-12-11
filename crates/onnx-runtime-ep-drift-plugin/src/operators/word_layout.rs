@@ -163,7 +163,7 @@ impl WordLayout {
 
 pub(super) fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
     let words = match dtype {
-        DataType::Float32 => elements,
+        DataType::Float32 | DataType::Int32 => elements,
         DataType::Int64 => elements.checked_mul(2)?,
         _ => return None,
     };
@@ -249,7 +249,7 @@ impl Kernel for WordLayoutKernel {
             )));
         }
         let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift layout copy requires FP32 or INT64 data".into())
+            EpError::KernelFailed("ML Drift layout copy requires FP32, INT32, or INT64 data".into())
         })?;
         // Both ends of a layout-only copy are host-accessible. For a short
         // span, copying the preserved words avoids a synchronous GPU round trip.

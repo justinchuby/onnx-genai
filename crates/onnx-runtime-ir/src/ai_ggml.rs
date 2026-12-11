@@ -11,6 +11,7 @@ pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, 
 pub const DOMAIN: &str = "ai.ggml";
 pub const VERSION: u64 = 1;
 pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
+pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
 pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
@@ -43,6 +44,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
+        FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
         _ => {}
@@ -338,10 +340,23 @@ fn emit_float_node(
     version: i64,
     inputs: Vec<Option<ValueId>>,
 ) -> ValueId {
-    let output = graph.create_value(DataType::Float32, vec![]);
+    emit_node(graph, op, version, inputs, DataType::Float32, [])
+}
+
+fn emit_node<const N: usize>(
+    graph: &mut Graph,
+    op: &str,
+    version: i64,
+    inputs: Vec<Option<ValueId>>,
+    dtype: DataType,
+    attrs: [(&str, Attribute); N],
+) -> ValueId {
+    let output = graph.create_value(dtype, vec![]);
     graph.mark_value_shape_unknown(output);
     let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
     node.version = Some(version);
+    node.attributes
+        .extend(attrs.into_iter().map(|(name, attr)| (name.into(), attr)));
     graph.insert_node(node);
     output
 }
@@ -540,4 +555,124 @@ fn lower_flash_attn_ext(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.op_type = "Attention".into();
     lowered.version = Some(24);
     Ok(lowered)
+}
+
+fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let [Some(q), Some(k), Some(v), Some(mask), Some(rows)] = node.inputs.as_slice() else {
+        return Err("provide Q, shared K, shared V, additive mask, and KV row indices".into());
+    };
+    let mut attention = node.clone();
+    attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
+    let mut attention = lower_flash_attn_ext(graph, &attention)?;
+    let indices = graph.value(*rows);
+    let index_dtype = indices.dtype;
+    let index_bytes = match index_dtype {
+        DataType::Int32 => 4,
+        DataType::Int64 => 8,
+        _ => return Err("KV row indices must be INT32 or INT64".into()),
+    };
+    if indices.tensor_shape().is_some_and(|shape| shape.len() != 2) {
+        return Err("KV row indices must have shape [batch, selected_rows]".into());
+    }
+    let dim = |id, axis| {
+        graph
+            .value(id)
+            .tensor_shape()
+            .and_then(|shape| shape.get(axis))
+            .and_then(|dim: &crate::Dim| dim.as_static())
+    };
+    for id in [*k, *v] {
+        if dim(id, 0).is_some_and(|batch| batch != 1) {
+            return Err("share K/V across batches using a leading singleton axis".into());
+        }
+        if dim(id, 2) == Some(0) {
+            return Err("provide at least one shared KV cache row".into());
+        }
+    }
+    for (a, b, label) in [
+        (dim(*rows, 0), dim(*q, 0), "query and index batches"),
+        (dim(*k, 2), dim(*v, 2), "shared cache row counts"),
+        (dim(*mask, 3), dim(*rows, 1), "mask and index columns"),
+    ] {
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            return Err(format!("{label} must match, got {a} and {b}"));
+        }
+    }
+
+    let zero = inline_constant(graph, index_dtype, vec![], vec![0; index_bytes]);
+    let padding = emit_node(
+        graph,
+        "Less",
+        13,
+        vec![Some(*rows), Some(zero)],
+        DataType::Bool,
+        [],
+    );
+    let safe_rows = emit_node(
+        graph,
+        "Where",
+        16,
+        vec![Some(padding), Some(zero), Some(*rows)],
+        index_dtype,
+        [],
+    );
+    let squeeze_axis =
+        inline_constant(graph, DataType::Int64, vec![1], 0i64.to_le_bytes().to_vec());
+    for (slot, bank) in [(1, *k), (2, *v)] {
+        let shared = emit_float_node(graph, "Squeeze", 13, vec![Some(bank), Some(squeeze_axis)]);
+        let indexed = emit_node(
+            graph,
+            "Gather",
+            13,
+            vec![Some(shared), Some(safe_rows)],
+            DataType::Float32,
+            [("axis", Attribute::Int(1))],
+        );
+        let selected = emit_node(
+            graph,
+            "Transpose",
+            13,
+            vec![Some(indexed)],
+            DataType::Float32,
+            [("perm", Attribute::Ints(vec![1, 0, 2, 3]))],
+        );
+        attention.inputs[slot] = Some(selected);
+    }
+    let padding_axes = inline_constant(
+        graph,
+        DataType::Int64,
+        vec![2],
+        [1i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+    );
+    let mask_rows = emit_node(
+        graph,
+        "Unsqueeze",
+        13,
+        vec![Some(*rows), Some(padding_axes)],
+        index_dtype,
+        [],
+    );
+    let padding = emit_node(
+        graph,
+        "Less",
+        13,
+        vec![Some(mask_rows), Some(zero)],
+        DataType::Bool,
+        [],
+    );
+    let excluded = inline_constant(
+        graph,
+        DataType::Float32,
+        vec![],
+        f32::NEG_INFINITY.to_le_bytes().to_vec(),
+    );
+    attention.inputs[3] = Some(emit_float_node(
+        graph,
+        "Where",
+        16,
+        vec![Some(padding), Some(excluded), Some(*mask)],
+    ));
+    Ok(attention)
 }
