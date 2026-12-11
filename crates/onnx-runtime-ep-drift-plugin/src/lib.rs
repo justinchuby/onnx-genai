@@ -1381,6 +1381,19 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if packed_codecs::is_gather(node, opset) {
+            if !packed_codecs::gather_admit(node, shapes, dtypes) {
+                return KernelMatch::unsupported(
+                    "ML Drift packed row gather needs a supported rank-two GGUF bank and integer vector indices",
+                );
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: onnx_runtime_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); 2]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if packed_codecs::is_dequantize(node, opset) {
             if !packed_codecs::dequantize_admit(node, shapes, dtypes) {
                 return KernelMatch::unsupported(
@@ -2108,6 +2121,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_grouped::matches(node) {
             return packed_grouped::prepare(node, Arc::clone(&self.backend));
+        }
+        if packed_codecs::is_gather(node, opset) {
+            return packed_codecs::prepare_gather(node, Arc::clone(&self.backend));
         }
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));

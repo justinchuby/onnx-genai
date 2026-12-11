@@ -1106,3 +1106,88 @@ fn ggml_per_route_projection_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and ggml codec reference files"]
+fn ggml_get_rows_metal() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
+    );
+    let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+    let ids = Tensor::from_i64(&[3], &[-1, 0, 1])?;
+    let bad = Tensor::from_i64(&[3], &[-3, 0, 1])?;
+    for format in [
+        Format::Q4_0,
+        Format::Q4_1,
+        Format::Q5_0,
+        Format::Q5_1,
+        Format::Q8_0,
+        Format::Q8_1,
+        Format::Q2K,
+        Format::Q3K,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+    ] {
+        let (width, bytes) = format.block();
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([2 * bytes]));
+        let indices = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
+        let output =
+            graph.create_named_value("output", DataType::Float32, static_shape([3, width]));
+        graph.add_input(bank);
+        graph.add_input(indices);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::GET_ROWS,
+            vec![Some(bank), Some(indices)],
+            vec![output],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, width as i64]));
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile packed GetRows {}", format.name()))?;
+        let packed: Vec<u8> = (0..2 * bytes)
+            .map(|i| 0x20 + ((17 * i + i / bytes) % 31) as u8)
+            .collect();
+        let bank = Tensor::from_raw(DataType::Uint8, vec![2 * bytes], &packed)?;
+        let result = session
+            .run(&[("bank", &bank), ("ids", &ids)])
+            .with_context(|| format!("execute packed GetRows {}", format.name()))?;
+        let actual = result[0].to_vec_f32();
+        let reference = std::fs::read(directory.join(format!("ggml-quant-{}.f32", format as u8)))?;
+        assert_eq!(reference.len(), 2 * width * size_of::<f32>());
+        assert_eq!(actual.len(), 3 * width);
+        for (slot, row) in [1, 0, 1].into_iter().enumerate() {
+            for lane in 0..width {
+                let offset = (row * width + lane) * size_of::<f32>();
+                let expected = f32::from_le_bytes(reference[offset..offset + 4].try_into()?);
+                let value = actual[slot * width + lane];
+                assert!(
+                    (value - expected).abs() <= 2e-6 * expected.abs().max(1e-30),
+                    "{} slot {slot} lane {lane}: got {value}, expected {expected}",
+                    format.name(),
+                );
+            }
+        }
+        let error = session.run(&[("bank", &bank), ("ids", &bad)]).unwrap_err();
+        assert!(error.to_string().contains("outside"));
+    }
+    Ok(())
+}

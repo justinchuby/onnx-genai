@@ -117,6 +117,11 @@ rank-one INT32 or INT64 indices. It returns `[len(ids),width]`. Rows are
 returned in index order, including repetitions. Negative indices count
 from the end under the ONNX gather convention. The Native CPU provider
 can decode only the requested rows through DequantizePackedGather.
+Drift handles rank-two banks in Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1,
+and Q2_K through Q6_K. It validates and normalizes indices on the host,
+then reads selected blocks and emits decoded rows in one Metal shader.
+The packed bank enters the shader through the existing host-buffer
+binding.
 
 The packed metadata table admits 27 encodings across the Q, IQ, TQ,
 MXFP4, and NVFP4 families. See
@@ -168,7 +173,7 @@ The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
 scales, indexed KV attention, and Gated Delta Net replay
 outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. Drift's packed
-rank-two projection path is currently Q8_0 and packed `GetRows` has no
-Drift lowering. `SetRows` preserves functional output semantics. On
+rank-two projection path is currently Q8_0. `SetRows` preserves
+functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.

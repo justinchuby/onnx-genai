@@ -173,6 +173,10 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_get_rows_metal` checks selected FLOAT rows against the pinned
+  ggml reference for all 11 Drift-supported codecs. It covers negative,
+  repeated, and out-of-range indices. The shader only decodes the
+  selected rows. The test makes no claim about full-bank upload traffic.
 - `ggml_per_route_projection_cpu` checks two different activation slots
   reused across four routes. Both packed CPU results, with and without
   per-expert scaling, match pinned ggml CPU with equivalent FLOAT
