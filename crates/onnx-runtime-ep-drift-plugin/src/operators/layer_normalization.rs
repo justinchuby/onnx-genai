@@ -176,6 +176,18 @@ impl Spec {
         wire_axes: &[usize],
         subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
+        self.emit_graph_gated_rms(builder, x, scale, None, wire_axes, subgroup)
+    }
+
+    pub(crate) fn emit_graph_gated_rms(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        scale: &crate::drift::builder::Value,
+        gate: Option<(&crate::drift::builder::Value, Option<&str>)>,
+        wire_axes: &[usize],
+        subgroup: bool,
+    ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Binary, Reduction, Scalar, Tensor, Unary};
         if !matches!(
             self.kind,
@@ -201,6 +213,26 @@ impl Spec {
             && builder.supports_x_workgroup(32)?
             && let Some(planes) = batch.checked_mul(height)
         {
+            let epilogue = if let Some((_, read)) = gate {
+                let read = read.unwrap_or("float4 gate = args.gate.Read(x, y, slice, batch);");
+                // These were separate FP32 outputs before fusion. Retain each
+                // original rounding point under Metal's fast-math compilation.
+                format!(
+                    r#"
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float4 normalized = (value / ucl::Init<float4>(rms)) * scale;
+      {read}
+      float4 sigmoid = 1.0f / (1.0f + exp(-gate));
+      result = normalized * sigmoid;
+    }}
+"#
+                )
+            } else {
+                "float4 result = (value / ucl::Init<float4>(rms)) * scale;".to_owned()
+            };
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -219,25 +251,37 @@ MAIN_FUNCTION($0) {{
   for (int slice = lane; slice < {channels} / 4; slice += 32) {{
     float4 value = args.input.Read(x, y, slice, batch);
     float4 scale = args.scale.Read(0, 0, slice);
-    float4 result = (value / ucl::Init<float4>(rms)) * scale;
+    {epilogue}
     args.output.Write(result, x, y, slice, batch);
   }}
 }}
 "#,
                 epsilon = self.epsilon.to_bits()
             );
+            let mut inputs = vec![(c"input", x), (c"scale", scale)];
+            if let Some((gate, read)) = gate {
+                if read.is_none() && gate.shape() != x.shape() {
+                    return Err(
+                        self.failure("gated RMS expects the same gate and activation extents")
+                    );
+                }
+                inputs.push((c"gate", gate));
+            }
             // SAFETY: each subgroup owns exactly one row, with disjoint
             // channel slices and matched scale and activation extents.
             return Ok(unsafe {
                 builder.shader(
                     &source,
-                    &[(c"input", x), (c"scale", scale)],
+                    &inputs,
                     &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
                     Some([32, width as u32, planes as u32]),
                     Some([32, 1, 1]),
                 )
             }?[0]
                 .clone());
+        }
+        if gate.is_some() {
+            return Err(self.failure("gated RMS requires subgroup normalization"));
         }
         let square = builder.binary(Binary::Mul, x, x)?;
         let mean = if axes == 0 {

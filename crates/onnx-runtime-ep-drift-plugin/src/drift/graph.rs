@@ -1290,6 +1290,36 @@ fn compile_graph(
         }
     }
     let fused_visibility_bound = parallel_mask_bounds && builder.supports_x_workgroup(128)?;
+    let mut gated_norms = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for node in graph.nodes.values() {
+            if let Some(mut fusion) = match_gated_rms(graph, node) {
+                if skipped_views.contains(&node.id) || skipped_views.contains(&fusion.norm) {
+                    continue;
+                }
+                if let Some(&(source, _, _, [groups, channels, width], _)) =
+                    permuted_gates.get(&node.id)
+                {
+                    let Some(heads) = groups.checked_mul(channels) else {
+                        continue;
+                    };
+                    if tensor(graph, fusion.input)?.shape() != [1, 1, heads, width] {
+                        continue;
+                    }
+                    permuted_gates.remove(&node.id);
+                    fusion.gate = source;
+                    fusion.permuted = Some([groups, channels, width]);
+                } else if skipped_views.contains(&fusion.sigmoid) {
+                    continue;
+                }
+                skipped_views.extend([fusion.norm, fusion.sigmoid]);
+                gated_norms.insert(node.id, fusion);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!("drift-gated-rms count={}", gated_norms.len());
+        }
+    }
     let mut visibility_bounds = HashMap::new();
     for id in order {
         let node = graph.node(id);
@@ -1462,6 +1492,67 @@ MAIN_FUNCTION($0) {{
         if skipped_views.contains(&id)
             || matches!(node.outputs.as_slice(), [Some(output)] if packed_cache_casts.contains_key(output) || packed_update_casts.contains_key(output))
         {
+            continue;
+        }
+        if let Some(fusion) = gated_norms.remove(&id) {
+            let norm = graph.node(fusion.norm);
+            let shape = logical_shape(graph, fusion.input)?;
+            let scale_shape = logical_shape(graph, fusion.scale)?;
+            let spec = crate::layer_normalization::Spec::rms(
+                norm,
+                graph.effective_opset(norm).unwrap_or(0),
+                shape.len(),
+            )
+            .expect("matched RMSNormalization");
+            let wire = aligned_wire(&scale_shape, &shape)
+                .ok_or_else(|| unsupported(node, "gated RMS scale exceeds BHWC limits"))?;
+            let input = bind_value(graph, &mut builder, &mut values, fusion.input)?;
+            let scale = bind_value(graph, &mut builder, &mut values, fusion.scale)?;
+            let scale = builder.reshape(&scale, wire)?;
+            let gate = bind_value(graph, &mut builder, &mut values, fusion.gate)?;
+            let (gate, gate_read) = if let Some([groups, channels, width]) = fusion.permuted {
+                let heads = groups * channels;
+                let layout = [1, 1, heads, width];
+                if input.shape() != layout {
+                    return Err(unsupported(
+                        node,
+                        "permuted gated RMS requires a single row of heads",
+                    ));
+                }
+                let gate = gate.storage_view()?;
+                let (gate, read) = match gate.shape() {
+                    [1, 1, 1, words] if heads.checked_mul(width) == Some(words) => (
+                        gate,
+                        "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)",
+                    ),
+                    [1, h, w, c] if [h, w, c] == [groups, channels, width] => (
+                        gate,
+                        "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)",
+                    ),
+                    _ => (
+                        builder.reshape(&gate, layout)?,
+                        "args.gate.Read(source_head, 0, slice)",
+                    ),
+                };
+                let read = read.replace("CHANNELS", &channels.to_string());
+                (
+                    gate,
+                    Some(format!(
+                        "int source_head = (x % {groups}) * {channels} + x / {groups}; float4 gate = {read};"
+                    )),
+                )
+            } else {
+                (gate, None)
+            };
+            let result = spec.emit_graph_gated_rms(
+                &mut builder,
+                &input,
+                &scale,
+                Some((&gate, gate_read.as_deref())),
+                &retained_axes(&shape),
+                subgroup,
+            )?;
+            values.insert(fusion.output, result);
             continue;
         }
         if let Some((conv, view, source, full)) = conv_input_prefix(graph, node) {
@@ -3433,6 +3524,101 @@ fn emit_selection(
     // and emit one matching result with the declared word or FP32 storage.
     let result = unsafe { builder.shader(&source, &bindings, &[(c"output", tensor)], None, None) }?;
     Ok(Some(result[0].clone()))
+}
+
+struct GatedRms {
+    norm: NodeId,
+    sigmoid: NodeId,
+    input: ValueId,
+    scale: ValueId,
+    gate: ValueId,
+    output: ValueId,
+    permuted: Option<[i32; 3]>,
+}
+
+fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
+    if !node.is_default_domain()
+        || node.op_type != "Mul"
+        || !node.attributes.is_empty()
+        || node.has_runtime_artifact()
+        || !node.overload.is_empty()
+    {
+        return None;
+    }
+    let [Some(left), Some(right)] = node.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(output)] = node.outputs.as_slice() else {
+        return None;
+    };
+    let producer = |value| {
+        if graph.outputs.contains(&value) || graph.uses(value).len() != 1 {
+            return None;
+        }
+        let node = graph.node(graph.value(value).producer?);
+        (node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact())
+            .then_some(node)
+    };
+    let (norm, sigmoid) = match (producer(*left)?, producer(*right)?) {
+        (left, right) if left.op_type == "RMSNormalization" && right.op_type == "Sigmoid" => {
+            (left, right)
+        }
+        (left, right) if left.op_type == "Sigmoid" && right.op_type == "RMSNormalization" => {
+            (right, left)
+        }
+        _ => return None,
+    };
+    let [Some(input), Some(scale)] = norm.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(gate)] = sigmoid.inputs.as_slice() else {
+        return None;
+    };
+    let shape = logical_shape(graph, *input).ok()?;
+    let &[channels] = logical_shape(graph, *scale).ok()?.as_slice() else {
+        return None;
+    };
+    let rank = i64::try_from(shape.len()).ok()?;
+    if !graph
+        .effective_opset(node)
+        .is_some_and(|version| version >= 7)
+        || !graph
+            .effective_opset(sigmoid)
+            .is_some_and(|version| version >= 6)
+        || channels < 4
+        || channels > 2048
+        || channels % 4 != 0
+    {
+        return None;
+    }
+    let axis = norm
+        .attr("axis")
+        .and_then(|axis| axis.as_int())
+        .unwrap_or(-1);
+    if !sigmoid.attributes.is_empty()
+        || norm
+            .attr("stash_type")
+            .is_some_and(|stash| stash.as_int() != Some(1))
+        || (axis != -1 && axis != rank - 1)
+        || shape.last() != Some(&channels)
+        || [*input, *scale, *gate, *output]
+            .into_iter()
+            .any(|id| graph.value(id).dtype != DataType::Float32)
+        || logical_shape(graph, *gate).ok()? != shape
+        || logical_shape(graph, *output).ok()? != shape
+    {
+        return None;
+    }
+    crate::layer_normalization::Spec::rms(norm, graph.effective_opset(norm)?, shape.len())?;
+    Some(GatedRms {
+        norm: norm.id,
+        sigmoid: sigmoid.id,
+        input: *input,
+        scale: *scale,
+        gate: *gate,
+        output: *output,
+        permuted: None,
+    })
 }
 
 // Recognize a swap of two adjacent head axes followed by a flatten. The

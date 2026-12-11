@@ -5090,3 +5090,52 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let shape = static_shape([1, 1, 2, 128]);
+    let x = graph.create_value(DataType::Float32, shape.clone());
+    let scale = graph.create_value(DataType::Float32, static_shape([128]));
+    let gate = graph.create_value(DataType::Float32, shape.clone());
+    let normalized = graph.create_value(DataType::Float32, shape.clone());
+    let activation = graph.create_value(DataType::Float32, shape.clone());
+    let output = graph.create_value(DataType::Float32, shape);
+    for input in [x, scale, gate] {
+        graph.add_input(input);
+    }
+    for (id, op, inputs, output) in [
+        (0, "RMSNormalization", vec![x, scale], normalized),
+        (1, "Sigmoid", vec![gate], activation),
+        (2, "Mul", vec![normalized, activation], output),
+    ] {
+        graph.insert_node(Node::new(
+            NodeId(id),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![output],
+        ));
+    }
+    graph.add_output(output);
+    let fused = crate::drift::graph::compile(&device, &graph)?;
+    graph.add_output(normalized);
+    let reference = crate::drift::graph::compile(&device, &graph)?;
+
+    let mut values = vec![
+        (0..256).map(|i| (i % 23) as f32 / 13.0 - 0.8).collect(),
+        (0..128).map(|i| 0.5 + (i % 7) as f32 / 11.0).collect(),
+        (0..256).map(|i| (i % 61) as f32 / 9.0 - 4.0).collect(),
+        vec![0.0; 256],
+        vec![0.0; 256],
+        vec![0.0; 256],
+    ];
+    host_run(&fused, &mut values, &[0, 1, 2], &[3])?;
+    host_run(&reference, &mut values, &[0, 1, 2], &[4, 5])?;
+    assert_eq!(values[3], values[4]);
+    Ok(())
+}
