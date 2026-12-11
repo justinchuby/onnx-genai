@@ -1,0 +1,140 @@
+# Experimental ai.ggml operator set
+
+An ONNX model imports domain `ai.ggml` at version **1**. This project-owned
+experiment preserves selected ggml operation boundaries while leaving placement,
+fusion, scheduling, and storage to the runtime. The import is explicit. Ordinary
+ONNX arithmetic continues to use the standard ONNX domain.
+
+## MulMatId (version 1)
+
+| Port | Type | Shape and meaning |
+|---|---|---|
+| `X` | FLOAT | `[M, K]` activation rows, one row per token |
+| `W` | UINT8 | Flat original GGUF blocks of a logical `[E, N, K]` expert bank, contiguous in K-major rows |
+| `ids` | INT32 or INT64 | `[M, S]` zero-based expert IDs in `[0, E)` |
+| `Y` | FLOAT | `[M, S, N]` results in the order of the provided IDs |
+
+The required `shape` attribute is `[E, N, K]` with positive extents. The
+required `format` attribute is a supported `gguf:*` block format as defined by
+the runtime's `DequantizePacked` metadata. K is a whole number of blocks. The
+encoded byte count is exact. Each output element is the dot product of its input
+row and the decoded row of its selected expert. Duplicate expert selections
+preserve their slots. Arithmetic is Float32, subject to backend accumulation
+order. A backend may decline unsupported formats or geometries.
+
+This signature corresponds to ggml `MUL_MAT_ID` with one activation per token
+broadcast across all selections. It excludes per-selection activations,
+negative sentinel IDs, and the optional arithmetic scale operands of
+`ggml_mul_mat_id_ext`. Exporters must reject these forms when producing
+`MulMatId-1`. ggml enum values, pointers, strides, and opaque op parameter
+arrays have no wire representation in this domain.
+
+The source loader retains the public operator. Native execution lowers it to the
+existing typed packed grouped projection with the same input and output values.
+Metal and CPU use their existing packed kernels. A future version can add other
+operators after their layout, state, and numerical contracts have been tested.
+
+## MulMat (version 1)
+
+`X` is FLOAT `[M, K]`, `W` is a flat UINT8 bank of logical shape
+`[N, K]`, and `Y` is FLOAT `[M, N]`. The required `shape` and `format`
+attributes have the same byte-layout rules as `MulMatId`. Each result is
+the dot product of one activation row and one packed weight row, with
+the same Float32 arithmetic contract. This signature covers packed
+rank-two projections. Dense floating-point weights can use standard
+ONNX MatMul. Native lowering retains the packed primitive and requires
+an execution provider that supports it. The Metal conformance case
+uses Q8_0. The Native CPU provider currently has no handler for this
+private dense packed primitive.
+
+## SetRows (version 1)
+
+Inputs, in order, are FLOAT cache `[C, D]`, INT64 indices `[R, 1]`, and
+FLOAT replacements `[R, D]`. The result is FLOAT `[C, D]`. Each index
+addresses one whole row along axis 0. Rows outside the update retain
+their input values. Attribute-free row replacement is the only mode.
+The exporter must supply distinct indices in `[0, C)`, as required by
+ggml for destination rows. The lowering uses ScatterND-18. Distinct
+nonnegative indices give the same row selection with both schemas.
+The physical destination is an executor choice. The serialized result
+does not grant permission to mutate the input buffer.
+
+## GatedDeltaNet (version 1)
+
+All six inputs and two outputs are FLOAT. Q, K and V use `[B, T, H*D]`.
+Prior and present state use `[B, H, D, D]`, in key-major then value-major
+order. Scalar log decay and beta use `[B, T, H]`. The output is
+`[B, T, H*D]`. Required attributes are positive integer `num_heads=H`
+and finite positive FLOAT `scale`. For each head and token, the recurrence is
+`S0 = exp(log_decay) * prior`, `delta = beta * (v - k^T * S0)`,
+`present = S0 + k * delta^T`, and `y = scale * q^T * present`.
+Later prompt tokens consume the preceding state in the same way.
+
+The importer selects LinearAttention-29 with the gated-delta update rule
+and equal Q/K/V head counts. An exporter converting raw ggml state must
+transpose its stored value-major state and separate the packed output
+and final state. For ggml parity, set `scale = 1/sqrt(D)`. This v1
+signature covers equal heads, scalar decay, and final state. Per-channel
+gates, replay inputs, and snapshot trajectories are outside this signature.
+
+## FlashAttnExt (version 1)
+
+Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V
+`[B, Hkv, Tk, Dv]`, and an optional rank-four FLOAT bias broadcastable
+to `[B, Hq, Tq, Tk]`. The FLOAT output is `[B, Hq, Tq, Dv]`.
+Require `Hq` to be an integer multiple of `Hkv`. The FLOAT `scale`
+is explicit, finite and positive. Optional finite nonnegative FLOAT
+`softcap` defaults to zero. The lowering uses Attention-24 with the
+supplied additive bias. Encode visibility in that bias. This subset
+covers ordinary packed-head layouts, without ggml ALiBi max bias,
+attention sinks, or indexed KV-row extensions. Exporters reorder ggml's
+output axes into the declared ONNX layout.
+
+See the [projection and state experiments](../validation/ai-ggml/README.md).
+
+## Packed decoding and row selection (version 1)
+
+`Dequantize(W)` takes a rank-one UINT8 tensor containing the original GGUF
+blocks in row order. Required attributes `format` and `shape` specify a
+`gguf:*` encoding and the logical decoded shape. Optional `output_dtype`
+selects FLOAT (default), DOUBLE, FLOAT16, or BFLOAT16. Native lowers this operator
+to DequantizePacked-29.
+
+`GetRows(W, ids)` uses the same attributes with `shape=[rows,width]` and
+rank-one INT32 or INT64 indices. It returns `[len(ids),width]`. Rows are
+returned in index order, including repetitions. Negative indices count
+from the end under the ONNX gather convention. The Native CPU provider
+can decode only the requested rows through DequantizePackedGather.
+
+The packed metadata table admits 27 encodings across the Q, IQ, TQ,
+MXFP4, and NVFP4 families. See
+[`Format`](../../crates/onnx-runtime-ir/src/dequantize_packed.rs) for exact
+block sizes and registered names. Plain scalar types use ordinary typed
+ONNX tensors. Backend support for a packed consumer is checked separately
+from whether a byte layout can be decoded.
+
+## Fused projections (version 1)
+
+| Operator | Inputs in order | Result and attributes |
+|---|---|---|
+| `MulMatIdSwiGLU` | `X, gate, ids, up` | `silu(gate_projection) * up_projection`, `[M,S,H]`. Gate/up logical shape `[E,H,K]`. Required `shape`, `format`, `up_format`. |
+| `PackedExpertMlp` | `X, gate, ids, up, down[, weights]` | Adds the selected expert's down projection. Required gate/up attributes as above, plus `down_format` and `down_shape=[E,N,H]`. Without weights, output `[M*S,1,N]` flattens routes in token-major order. With FLOAT weights `[M,S]` and `mixture_selections=S`, returns the weighted route sum `[M,N]`. |
+| `ParallelMulMat` | `X, W0, …, Wn[, down]` | Shared FLOAT activation `[M,depth]`. Required scalar `depth` plus `widths` and `weight_dtypes` arrays describing the banks. Each bank is a rank-two FLOAT/FLOAT16/BFLOAT16 `[width,depth]` or flat UINT8 Q8_0. Optional `swiglu` consumes the gate and up outputs and appends a dependent down projection. Optional `slice_swish` preserves the first output and appends a dependent projection. |
+
+See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
+for the positional stage attributes and ordering of outputs. The routed
+fusions share `MulMatId` routing semantics. Drift's packed routed kernels
+currently accept Q2_K and Q4_K subject to their capability checks. The
+fused names describe graph contracts in this domain, including compositions
+built from several ggml operations.
+
+## Coverage gaps
+
+The compact v1 signatures still leave per-selection input activations,
+scaled `MUL_MAT_ID_EXT`, indexed KV attention, and Gated Delta Net replay
+outside their scope. Other ggml fused families, including SSM, RWKV and
+additional GLU variants, have no dedicated v1 signature. Drift's packed
+rank-two projection path is currently Q8_0 and packed `GetRows` has no
+Drift lowering. `SetRows` preserves functional output semantics. On
+Drift the current shader writes the full result even when updating one
+row. See the validation notes for which contracts ran on each backend.

@@ -1,0 +1,308 @@
+//! Versioned, serialized ggml graph operations and their execution lowering.
+
+use crate::{
+    Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, dequantize_packed::Metadata, packed_matmul,
+    quantized_grouped,
+};
+
+mod quantized;
+pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
+
+pub const DOMAIN: &str = "ai.ggml";
+pub const VERSION: u64 = 1;
+pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
+pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
+pub const SET_ROWS: &str = "SetRows";
+pub const MUL_MAT: &str = "MulMat";
+pub const MUL_MAT_ID: &str = "MulMatId";
+
+/// Preserve the encoded expert bank and routing operand across the import boundary.
+pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
+    if graph.opset_imports.get(DOMAIN) != Some(&VERSION)
+        || graph.effective_opset(node) != Some(VERSION)
+    {
+        return Err("import ai.ggml opset 1 and use its operator signatures".into());
+    }
+    if !node.overload.is_empty() {
+        return Err("remove overload; ai.ggml-1 uses a single signature per operator".into());
+    }
+    match node.op_type.as_str() {
+        DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
+            return quantized::lower(graph, node);
+        }
+        FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
+        SET_ROWS => return lower_set_rows(graph, node),
+        GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
+        _ => {}
+    }
+    let (x, bank, routes, op) = match (node.op_type.as_str(), node.inputs.as_slice()) {
+        (MUL_MAT, [Some(x), Some(bank)]) => (*x, *bank, None, packed_matmul::OP),
+        (MUL_MAT_ID, [Some(x), Some(bank), Some(routes)]) => {
+            (*x, *bank, Some(*routes), quantized_grouped::PACKED_OP)
+        }
+        (MUL_MAT | MUL_MAT_ID, _) => {
+            return Err(format!(
+                "{} requires X and packed weights, plus expert IDs for MulMatId",
+                node.op_type
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "unsupported ai.ggml-1 operator {}; export a supported operator or a standard ONNX decomposition",
+                node.op_type
+            ));
+        }
+    };
+    let [Some(y)] = node.outputs.as_slice() else {
+        return Err("provide one FLOAT output".into());
+    };
+    if let Some(key) = node
+        .attributes
+        .keys()
+        .find(|key| !matches!(key.as_str(), "format" | "shape"))
+    {
+        return Err(format!(
+            "remove unsupported projection attribute {key:?}; use format and shape"
+        ));
+    }
+    let metadata = Metadata::from_node(node)?;
+    let (width, depth) = match (routes, metadata.shape()) {
+        (None, &[width, depth]) => (width, depth),
+        (Some(_), &[experts, width, depth]) if experts != 0 => (width, depth),
+        (None, _) => return Err("set MulMat shape to [output_width, input_width]".into()),
+        (Some(_), _) => {
+            return Err(
+                "set MulMatId shape to [positive_experts, output_width, input_width]".into(),
+            );
+        }
+    };
+    if width == 0 || depth == 0 {
+        return Err("set every packed weight dimension to a positive extent".into());
+    }
+    let output_rank = if routes.is_some() { 3 } else { 2 };
+    let check_port = |id, name, dtypes: &[DataType], rank| {
+        let value = graph.value(id);
+        if value.dtype != DataType::Undefined && !dtypes.contains(&value.dtype) {
+            return Err(format!("{name} has {:?}; provide {dtypes:?}", value.dtype));
+        }
+        if let Some(shape) = value.tensor_shape()
+            && shape.len() != rank
+        {
+            return Err(format!(
+                "{name} has rank {}; provide rank {rank}",
+                shape.len()
+            ));
+        }
+        Ok(())
+    };
+    check_port(x, "X", &[DataType::Float32], 2)?;
+    check_port(bank, "weights", &[DataType::Uint8], 1)?;
+    check_port(*y, "Y", &[DataType::Float32], output_rank)?;
+
+    let dim = |id, axis: usize| {
+        graph
+            .value(id)
+            .tensor_shape()
+            .and_then(|shape| shape.get(axis))
+            .and_then(|dim| dim.as_static())
+    };
+    let check = |actual, expected, label| {
+        if let (Some(actual), Some(expected)) = (actual, expected)
+            && actual != expected
+        {
+            return Err(format!("{label} is {actual}; expected {expected}"));
+        }
+        Ok(())
+    };
+    check(dim(x, 1), Some(depth), "X depth")?;
+    check(dim(bank, 0), Some(metadata.packed_bytes()), "weight bytes")?;
+    check(dim(*y, output_rank - 1), Some(width), "output width")?;
+    check(dim(x, 0), dim(*y, 0), "X/Y rows")?;
+    if let Some(routes) = routes {
+        check_port(routes, "expert_ids", &[DataType::Int32, DataType::Int64], 2)?;
+        check(dim(x, 0), dim(routes, 0), "X/routes rows")?;
+        check(dim(routes, 0), dim(*y, 0), "routes/Y rows")?;
+        check(dim(routes, 1), dim(*y, 1), "routes/Y selections")?;
+    }
+
+    let mut lowered = node.clone();
+    lowered.domain = RUNTIME_DOMAIN.into();
+    lowered.op_type = op.into();
+    lowered.version = Some(1);
+    Ok(lowered)
+}
+
+// The wire contract is a value update. Physical aliasing still requires an
+// executor ownership proof, so the default lowering uses ordinary ScatterND.
+fn lower_set_rows(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let [Some(cache), Some(indices), Some(updates)] = node.inputs.as_slice() else {
+        return Err("SetRows requires cache, row IDs, and replacement rows".into());
+    };
+    let [Some(output)] = node.outputs.as_slice() else {
+        return Err("SetRows requires exactly one updated cache output".into());
+    };
+    if !node.attributes.is_empty() {
+        return Err("remove SetRows attributes; version 1 uses row replacement".into());
+    }
+    for (id, name, dtypes) in [
+        (*cache, "cache", &[DataType::Float32][..]),
+        (*indices, "row IDs", &[DataType::Int64][..]),
+        (*updates, "updates", &[DataType::Float32][..]),
+        (*output, "output", &[DataType::Float32][..]),
+    ] {
+        let value = graph.value(id);
+        if value.dtype != DataType::Undefined && !dtypes.contains(&value.dtype) {
+            return Err(format!(
+                "SetRows {name} has {:?}; provide {dtypes:?}",
+                value.dtype
+            ));
+        }
+        if let Some(shape) = value.tensor_shape()
+            && shape.len() != 2
+        {
+            return Err(format!(
+                "SetRows {name} has rank {}; provide rank 2",
+                shape.len()
+            ));
+        }
+    }
+    let dim = |id, axis: usize| {
+        graph
+            .value(id)
+            .tensor_shape()
+            .and_then(|shape| shape.get(axis))
+            .and_then(|dim| dim.as_static())
+    };
+    for (actual, expected, label) in [
+        (dim(*indices, 1), Some(1), "row ID tuple width"),
+        (dim(*cache, 1), dim(*updates, 1), "cache/update width"),
+        (dim(*indices, 0), dim(*updates, 0), "index/update row count"),
+        (dim(*output, 0), dim(*cache, 0), "output/cache row count"),
+        (dim(*output, 1), dim(*cache, 1), "output/cache width"),
+    ] {
+        if let (Some(actual), Some(expected)) = (actual, expected)
+            && actual != expected
+        {
+            return Err(format!("SetRows {label} is {actual}; expected {expected}"));
+        }
+    }
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    lowered.op_type = "ScatterND".into();
+    lowered.version = Some(18);
+    Ok(lowered)
+}
+
+fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let [
+        Some(q),
+        Some(k),
+        Some(v),
+        Some(state),
+        Some(decay),
+        Some(beta),
+    ] = node.inputs.as_slice()
+    else {
+        return Err("GatedDeltaNet requires Q, K, V, prior state, log_decay, and beta".into());
+    };
+    let [Some(y), Some(present)] = node.outputs.as_slice() else {
+        return Err("GatedDeltaNet requires Y and present state outputs".into());
+    };
+    if node
+        .attributes
+        .keys()
+        .any(|key| !matches!(key.as_str(), "num_heads" | "scale"))
+    {
+        return Err("remove unsupported GatedDeltaNet attributes; use num_heads and scale".into());
+    }
+    let heads = node
+        .attr("num_heads")
+        .and_then(Attribute::as_int)
+        .filter(|&h| h > 0)
+        .ok_or("set GatedDeltaNet num_heads to a positive integer")?;
+    let Some(Attribute::Float(scale)) = node.attr("scale") else {
+        return Err("set GatedDeltaNet scale to an explicit positive FLOAT".into());
+    };
+    if !scale.is_finite() || *scale <= 0. {
+        return Err("set GatedDeltaNet scale to a finite positive FLOAT".into());
+    }
+    for (id, name, rank) in [
+        (*q, "Q", 3),
+        (*k, "K", 3),
+        (*v, "V", 3),
+        (*state, "prior state", 4),
+        (*decay, "log_decay", 3),
+        (*beta, "beta", 3),
+        (*y, "Y", 3),
+        (*present, "present state", 4),
+    ] {
+        let port = graph.value(id);
+        if !matches!(port.dtype, DataType::Float32 | DataType::Undefined) {
+            return Err(format!("GatedDeltaNet {name} must be FLOAT"));
+        }
+        if port.tensor_shape().is_some_and(|shape| shape.len() != rank) {
+            return Err(format!("GatedDeltaNet {name} must have rank {rank}"));
+        }
+    }
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    lowered.op_type = "LinearAttention".into();
+    lowered.version = Some(29);
+    lowered.attributes.remove("num_heads");
+    for name in ["q_num_heads", "kv_num_heads", "v_num_heads"] {
+        lowered
+            .attributes
+            .insert(name.into(), Attribute::Int(heads));
+    }
+    lowered.attributes.insert(
+        "update_rule".into(),
+        Attribute::String(b"gated_delta".to_vec()),
+    );
+    Ok(lowered)
+}
+
+fn lower_flash_attn_ext(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let (q, k, v, mask) = match node.inputs.as_slice() {
+        [Some(q), Some(k), Some(v)] | [Some(q), Some(k), Some(v), None] => (*q, *k, *v, None),
+        [Some(q), Some(k), Some(v), Some(mask)] => (*q, *k, *v, Some(*mask)),
+        _ => return Err("FlashAttnExt requires Q, K, V and an optional additive mask".into()),
+    };
+    let [Some(y)] = node.outputs.as_slice() else {
+        return Err("FlashAttnExt requires one attention output".into());
+    };
+    if node
+        .attributes
+        .keys()
+        .any(|key| !matches!(key.as_str(), "scale" | "softcap"))
+    {
+        return Err(
+            "remove unsupported FlashAttnExt attributes; use scale and optional softcap".into(),
+        );
+    }
+    if !matches!(node.attr("scale"), Some(Attribute::Float(scale)) if scale.is_finite() && *scale > 0.)
+    {
+        return Err("set FlashAttnExt scale to a finite positive FLOAT".into());
+    }
+    if let Some(softcap) = node.attr("softcap")
+        && !matches!(softcap, Attribute::Float(value) if value.is_finite() && *value >= 0.)
+    {
+        return Err("set FlashAttnExt softcap to a finite nonnegative FLOAT".into());
+    }
+    for (id, name) in [(q, "Q"), (k, "K"), (v, "V"), (*y, "Y")]
+        .into_iter()
+        .chain(mask.map(|id| (id, "additive mask")))
+    {
+        let value = graph.value(id);
+        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
+            return Err(format!("FlashAttnExt {name} must be FLOAT"));
+        }
+        if value.tensor_shape().is_some_and(|shape| shape.len() != 4) {
+            return Err(format!("FlashAttnExt {name} must have rank 4"));
+        }
+    }
+    let mut lowered = node.clone();
+    lowered.domain.clear();
+    lowered.op_type = "Attention".into();
+    lowered.version = Some(24);
+    Ok(lowered)
+}

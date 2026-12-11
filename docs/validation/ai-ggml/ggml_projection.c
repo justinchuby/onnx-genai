@@ -1,0 +1,183 @@
+/* Emit a direct ggml Metal MUL_MAT_ID reference for the packed Qwen4 bank. */
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-metal.h"
+#include "ggml-cpu.h"
+#include <string.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+static void require(int ok, const char *message) {
+    if (!ok) {
+        fprintf(stderr, "%s\n", message);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static FILE *open_file(const char *name, const char *mode) {
+    FILE *file = fopen(name, mode);
+    if (!file) {
+        perror(name);
+        exit(EXIT_FAILURE);
+    }
+    return file;
+}
+
+static void write_all(const char *name, const void *data, size_t bytes) {
+    FILE *file = open_file(name, "wb");
+    require(fwrite(data, 1, bytes, file) == bytes, "write incomplete");
+    require(fclose(file) == 0, "close failed");
+}
+
+static int compare_double(const void *a, const void *b) {
+    double left = *(const double *)a;
+    double right = *(const double *)b;
+    return (left > right) - (left < right);
+}
+
+static void load_bank(struct ggml_tensor *bank, const char *path, int cpu) {
+    const size_t packed_bytes = ggml_row_size(GGML_TYPE_Q4_K, bank->ne[0])
+        * bank->ne[1] * bank->ne[2];
+    unsigned char *packed = malloc(packed_bytes);
+    require(packed != NULL, "cannot allocate packed weight input");
+    FILE *file = open_file(path, "rb");
+    require(fread(packed, 1, packed_bytes, file) == packed_bytes && fgetc(file) == EOF,
+            "bank file must contain exactly one Qwen4 expert bank");
+    fclose(file);
+    if (cpu) {
+        float *decoded = malloc(ggml_nbytes(bank));
+        require(decoded != NULL, "cannot allocate decoded CPU reference weights");
+        ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(packed, decoded, ggml_nelements(bank));
+        ggml_backend_tensor_set(bank, decoded, 0, ggml_nbytes(bank));
+        free(decoded);
+    } else {
+        ggml_backend_tensor_set(bank, packed, 0, packed_bytes);
+    }
+    free(packed);
+}
+
+static void set_rows_reference(void) {
+    enum { width = 256 };
+    for (int capacity = 256; capacity <= 2048; capacity *= 8) {
+        struct ggml_context *ctx = ggml_init((struct ggml_init_params) {
+            .mem_size = 1 << 20, .no_alloc = true,
+        });
+        require(ctx != NULL, "cannot initialize SetRows graph");
+        struct ggml_tensor *cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, capacity);
+        struct ggml_tensor *row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 1);
+        struct ggml_tensor *index = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        struct ggml_tensor *present = ggml_set_rows(ctx, cache, row, index);
+        require(present->view_src == cache, "ggml SetRows must alias its destination tensor");
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, present);
+        ggml_backend_t backend = ggml_backend_metal_init();
+        require(backend != NULL && ggml_backend_supports_op(backend, present),
+                "ggml Metal rejected SetRows");
+        ggml_backend_buffer_t buffers = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        require(buffers != NULL && cache->data == present->data,
+                "ggml SetRows must reuse the physical buffer");
+        const size_t bytes = ggml_nbytes(cache);
+        float *data = malloc(bytes);
+        require(data != NULL, "cannot allocate SetRows fixture");
+        for (int i = 0; i < width * capacity; ++i) data[i] = (float)(i % 251);
+        float update[width];
+        for (int i = 0; i < width; ++i) update[i] = -1.f;
+        const int64_t selected = capacity / 2;
+        ggml_backend_tensor_set(cache, data, 0, bytes);
+        ggml_backend_tensor_set(row, update, 0, sizeof(update));
+        ggml_backend_tensor_set(index, &selected, 0, sizeof(selected));
+        require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
+                "ggml Metal SetRows compute failed");
+        ggml_backend_tensor_get(cache, data, 0, bytes);
+        for (int i = 0; i < width * capacity; ++i) {
+            require(data[i] == (i / width == selected ? -1.f : (float)(i % 251)),
+                    "SetRows altered a non-selected row or did not update the selected row");
+        }
+        printf("SetRows rows=%d same_buffer=yes updated_row_bytes=%zu cache_bytes=%zu\n",
+               capacity, sizeof(update), bytes);
+        free(data);
+        ggml_backend_buffer_free(buffers);
+        ggml_backend_free(backend);
+        ggml_free(ctx);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--set-rows") == 0) {
+        set_rows_reference();
+        return EXIT_SUCCESS;
+    }
+    int cpu = 0, mlp = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--cpu-f32") == 0) cpu = 1;
+        else if (strcmp(argv[i], "--expert-mlp") == 0) mlp = 1;
+        else require(0, "usage: ggml_projection [--cpu-f32] [--expert-mlp] or ggml_projection --set-rows");
+    }
+    enum { depth = 2048, width = 512, experts = 256, selections = 8, repeats = 20 };
+    struct ggml_init_params params = { .mem_size = 1 << 20, .no_alloc = true };
+    struct ggml_context *ctx = ggml_init(params);
+    require(ctx != NULL, "cannot initialize ggml graph");
+    struct ggml_tensor *bank = ggml_new_tensor_3d(ctx, cpu ? GGML_TYPE_F32 : GGML_TYPE_Q4_K, depth, width, experts);
+    struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, depth, 1, 1);
+    struct ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, selections, 1);
+    struct ggml_tensor *y = ggml_mul_mat_id(ctx, bank, x, ids);
+    struct ggml_tensor *up = NULL, *down = NULL, *gate_up = NULL;
+    if (mlp) {
+        up = ggml_new_tensor_3d(ctx, bank->type, depth, width, experts);
+        down = ggml_new_tensor_3d(ctx, bank->type, width, depth, experts);
+        gate_up = ggml_swiglu_split(ctx, y, ggml_mul_mat_id(ctx, up, x, ids));
+        ggml_set_output(gate_up);
+        y = ggml_mul_mat_id(ctx, down, gate_up, ids);
+    }
+    ggml_set_name(y, mlp ? "qwen4_expert_mlp" : "qwen4_ffn_gate_projection");
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_t backend = cpu ? ggml_backend_cpu_init() : ggml_backend_metal_init();
+    require(backend != NULL, "cannot open ggml backend");
+    require(ggml_backend_supports_op(backend, y), "selected ggml backend rejected MUL_MAT_ID");
+    ggml_backend_buffer_t buffers = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    require(buffers != NULL, "cannot allocate ggml Metal buffers");
+
+    load_bank(bank, "bank.q4k", cpu);
+    if (mlp) {
+        load_bank(up, "up.q4k", cpu);
+        load_bank(down, "down.q4k", cpu);
+    }
+
+    float activation[depth];
+    for (int i = 0; i < depth; ++i) {
+        activation[i] = (float)((101 * i + 13) % 251 - 125) / 128.0f;
+    }
+    const int32_t routes[selections] = { 0, 7, 31, 63, 127, 155, 201, 255 };
+    ggml_backend_tensor_set(x, activation, 0, sizeof(activation));
+    ggml_backend_tensor_set(ids, routes, 0, sizeof(routes));
+    double ms[repeats];
+    for (int i = 0; i <= repeats; ++i) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
+                "ggml graph compute failed");
+        if (i > 0) ms[i - 1] = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1e6;
+    }
+    qsort(ms, repeats, sizeof(*ms), compare_double);
+    printf("ggml %s graph_nodes=%d warm compute median_ms=%.6f\n",
+           cpu ? "CPU F32 reference" : "Metal",
+           ggml_graph_n_nodes(graph), (ms[9] + ms[10]) / 2.0);
+
+    float result[selections * depth];
+    const size_t result_bytes = ggml_nbytes(y);
+    ggml_backend_tensor_get(y, result, 0, result_bytes);
+    write_all("activation.f32", activation, sizeof(activation));
+    write_all("routes.i32", routes, sizeof(routes));
+    write_all(mlp ? "ggml_mlp.f32" : "ggml.f32", result, result_bytes);
+    if (mlp) {
+        const size_t gate_bytes = ggml_nbytes(gate_up);
+        ggml_backend_tensor_get(gate_up, result, 0, gate_bytes);
+        write_all("ggml_swiglu.f32", result, gate_bytes);
+    }
+    ggml_backend_buffer_free(buffers);
+    ggml_backend_free(backend);
+    ggml_free(ctx);
+}

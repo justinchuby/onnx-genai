@@ -1,0 +1,176 @@
+# Qwen4 packed expert projection experiment
+
+Compare three paths with the same byte-encoded `blk.0.ffn_gate_exps.weight`
+bank, one fixed Float32 activation row, and eight fixed expert IDs.
+
+- ggml `MUL_MAT_ID` provides the independent reference.
+- Standard ONNX `DequantizePacked-29 → GroupedMatMul-29` exercises existing
+  packed graph recognition on strict Metal.
+- `ai.ggml::MulMatId-1` directly imports the packed projection. Run it on both
+  Native CPU and strict Metal.
+
+This is an operator comparison using original Qwen4 weights and synthetic
+activations and routes. It measures neither complete decoder throughput nor
+production route distribution. Record timings with tracing disabled and
+measure Metal graph nodes separately with tracing enabled.
+
+## Inputs and reproduction
+
+Use `ggml-org/Qwen4-35B-A3B-GGUF` at
+`06c1bf24df22f0045948928730f4ac8169a81f30`. Read only
+`blk.0.ffn_gate_exps.weight` from the second original Q4_K_M shard. Derive the
+byte range by adding the tensor offset to `header_bytes` in the
+[archived shard header](../2026-12-05-qwen4-full-native/reference-generation/headers/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.json).
+The expected extent is 150,994,944 bytes and the SHA-256 of this extracted range
+is `7d72095fe1a47f1eaa98ea6278958bce032e232de2bc6a668afacbb6cc61264d`.
+Name the extract `bank.q4k`.
+
+Build ggml from llama.cpp `d3178706c44cca43ac5f4c37b60715f9aa254938` with
+Metal enabled. From the nxrt checkout, compile the reference generator:
+
+```sh
+cc -O2 -I "$LLAMA_SRC/ggml/include" docs/validation/ai-ggml/ggml_projection.c \
+  -L "$GGML_BUILD/bin" -Wl,-rpath,"$GGML_BUILD/bin" \
+  -lggml -lggml-base -lggml-metal -lggml-cpu -o "$FIXTURE/ggml_projection"
+(cd "$FIXTURE" && ./ggml_projection)
+```
+
+On a host whose Metal capability checks decline the op, run
+`./ggml_projection --cpu-f32` in that directory. This uses ggml to decode the
+same Q4_K data before computing Float32 `MUL_MAT_ID` on CPU. Use that arm for
+numerical comparison only. The generator emits `activation.f32`, `routes.i32`,
+and `ggml.f32`.
+
+Build the plugin and Metal backend following the
+[Drift provider README](../../../crates/onnx-runtime-ep-drift-plugin/README.md).
+Under the shared host lock run:
+
+```sh
+NXRT_GGML_PROJECTION_DIR="$FIXTURE" \
+NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" \
+NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
+  cargo test --release --locked -p onnx-runtime-ep-drift-plugin \
+  --test ggml_projection ggml_projection_metal -- --exact --ignored --nocapture
+```
+
+Repeat with `NXRT_DRIFT_METAL_TIMING=1` for dispatch evidence. Each output
+must satisfy `abs(actual - reference) <= 0.0002 * (1 + abs(reference))`.
+The Metal arms must match each other exactly. The test binds the strict
+provider without CPU fallback.
+
+## Observed on Apple Paravirtual Metal
+
+nxrt baseline source: `43d2fa038`. ML Drift backend source:
+`a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a`.
+
+| Path | Graph nodes observed | Maximum normalized error vs ggml CPU Float32 |
+|---|---:|---:|
+| ggml CPU Float32 | 1 | Reference |
+| nxrt Native CPU, ai.ggml | 1 lowered packed projection | 1.92e-6 |
+| Drift Metal, standard ONNX control | 1 Metal shader node | 4.94e-7 |
+| Drift Metal, ai.ggml | 1 Metal shader node | 4.94e-7 |
+
+Each Metal arm produced 4,096 Float32 results and matched the other arm
+bit-for-bit. Every traced invocation had one `drift_ffi_shader` node. Thus the
+standard ONNX matcher already recognizes the same packed route for this
+projection. The explicit boundary avoids relying on that pattern at import,
+but did not remove GPU nodes here. The test order was fixed and same-arm
+timings varied. These measurements do not qualify a latency improvement.
+
+On this VM unmodified ggml declined the packed Metal operation because the
+virtual device did not advertise the necessary SIMD-group capability. For a
+diagnostic run only, allowing SIMD-group reduction in the isolated ggml
+checkout enabled `kernel_mul_mv_id_q4_K_f32_nsg=2_split=0`, with one graph node
+and 0.290 ms warm compute median. No BF16 or matrix SIMD capabilities were
+overridden. Both strict Drift arms matched that output within 2.34e-7
+normalized error. This diagnostic ggml compute timing excludes Session output
+readback and is not directly comparable with Drift Session wall time.
+
+## Full routed expert body
+
+Extract two more ranges from the same shard using the archived tensor header.
+Both ranges have length 150,994,944 bytes.
+
+| File | Tensor | SHA-256 of range |
+|---|---|---|
+| `up.q4k` | `blk.0.ffn_up_exps.weight` | `e22af3b379104bf8c7ec6d10f767147c6e53f4cfbf5ceff21034bbb29df01ef5` |
+| `down.q4k` | `blk.0.ffn_down_exps.weight` | `f52993778dadb181a9f6ebbf0830e01151e3cf346e8772252b15dd0a35723959` |
+
+Add `--expert-mlp` to the reference generator and run
+`ggml_expert_mlp_metal` instead of `ggml_projection_metal`. This checks
+gate and up projection, SwiGLU, and down projection for eight matched
+routes. It retains all expert outputs and excludes router scoring, final
+expert mixture, the shared expert, and other decoder layers.
+
+| Route | Observed graph nodes | Maximum normalized error vs ggml Metal |
+|---|---:|---:|
+| ggml Metal with the VM capability override above | 4 ggml nodes | Reference |
+| nxrt Native CPU, ai.ggml | — | 9.56e-7 |
+| Drift strict Metal, standard ONNX control | 2 Metal shader nodes | 4.87e-7 |
+| Drift strict Metal, ai.ggml | 2 Metal shader nodes | 4.87e-7 |
+
+Both Drift graphs used two shader nodes on all 21 traced invocations per
+arm. Their 16,384 outputs matched bit-for-bit and also passed against the
+independent CPU Float32 reference. The untraced Drift Session medians were
+0.458 and 0.455 ms, respectively, from a fixed-order diagnostic run.
+The already-fused standard ONNX path reached the same executable graph.
+The 4 ggml nodes describe its graph structure, while Drift's trace counts
+compiled Metal shader nodes. These numbers do not qualify a speedup or
+establish the number of ggml GPU dispatches.
+
+## Cache row update
+
+The `ggml_projection --set-rows` reference needs no weights. On ordinary
+ggml Metal without overriding device capabilities, it checks the input
+and output addresses match, mutates a single FLOAT row, and validates
+every untouched cell. The input cache is `[capacity, 256]` and the row
+update is 1,024 bytes for both tested capacities.
+
+Run `ggml_set_rows_metal` with the same strict plugin and trace configuration.
+Both the direct domain and the ScatterND control return the same updated
+value and preserve their input cache. Each produced one Metal shader node.
+The Drift scatter shader reads old slices and writes the full output.
+Counting just destination writes, the tensor extent is 262,144 bytes at
+capacity 256 and 2,097,152 bytes at 2,048. These are logical write extents
+from the execution contract and shader, not measured memory-controller
+traffic. ggml only addresses the selected row. The difference is a physical
+buffer ownership and execution issue, and persists with an explicit operator
+boundary.
+
+The composed `ggml_stateful_attention_metal` test adds a reshape and masked
+attention consuming the updated cache, and also returns that cache for the
+next step. Both import paths returned the same expected state and attention
+values. Both traces have the same one-node row-update region and three-node
+attention region. A separate `ggml_gated_delta_net_metal` test fed present
+state from one decode into the next and checked both steps against the
+recurrence. It passed for both import paths. These are controlled state
+tests, separate from the real-weight expert-body test and full-model
+latency. The isolated fixture produced two passing CPU cases and six
+passing strict Metal cases.
+
+The versioned domain gives producers an explicit way to carry packed
+operands and state transitions into nxrt. In the covered cases the standard
+ONNX path reached the same Drift execution. The remaining SetRows
+difference requires executor authorization to reuse the physical input
+buffer and a shader whose grid covers just the updated rows.
+
+## Explicit quantized and fused contracts
+
+- `ggml_quantized_formats_cpu` iterates the 27 registered GGUF block
+  encodings and verifies selected rows against full materialization.
+  Both paths share the portable decoder. This tests format admission and
+  row offsets without independently checking each codec against ggml.
+- `ggml_explicit_fused_experts_metal` uses the same real Qwen4 Q4_K bank
+  slices as the projection fixture. The CPU reference fixture also emits
+  `ggml_swiglu.f32`. The explicit SwiGLU body, complete expert MLP, and
+  weighted route sum matched the ggml-based reference with maximum
+  normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
+  Their strict Metal traces recorded one, two, and three shader nodes.
+- `ggml_parallel_mul_mat_metal` exercises shared-input Q8_0 projections,
+  a dependent SwiGLU projection, and a dependent Slice-Swish projection
+  with deterministic synthetic weights and analytic reference values.
+
+With the weights and reference files from the earlier steps in one
+fixture directory, run the full suite by omitting the positional test
+filter from the command above and passing
+`-- --ignored --nocapture --test-threads=1`.

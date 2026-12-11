@@ -413,7 +413,7 @@ fn build_from_bytes_with_weights(
 /// present output; absent trailing outputs do not require kernel buffers.
 /// Newly introduced scratch metadata is inferred, never copied from another slot.
 pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError> {
-    fn lower(graph: &mut Graph) -> bool {
+    fn lower(graph: &mut Graph) -> Result<bool, LoaderError> {
         let mut changed = false;
         if graph.ir_version.is_some_and(|version| version < 4) {
             let inputs: Vec<_> = graph
@@ -427,6 +427,24 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
         }
         let nodes: Vec<_> = graph.nodes.keys().collect();
         for id in nodes {
+            let node = graph.node(id);
+            if node.domain == onnx_runtime_ir::ai_ggml::DOMAIN {
+                let lowered = onnx_runtime_ir::ai_ggml::lower(graph, node).map_err(|detail| {
+                    LoaderError::InvalidGgml {
+                        node: format!("#{} ({}) {:?}", id.0, node.op_type, node.name),
+                        detail,
+                    }
+                })?;
+                // The node-local version selects the lowered schema. Keep
+                // any original domain import for unrelated serialized nodes.
+                graph.opset_imports.entry(lowered.domain.clone()).or_insert(
+                    lowered
+                        .local_opset()
+                        .expect("ai.ggml lowering sets a version"),
+                );
+                *graph.node_mut(id) = lowered;
+                changed = true;
+            }
             let outputs = &graph.node(id).outputs;
             let count = outputs
                 .iter()
@@ -447,10 +465,10 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
             }
             for attribute in graph.node_mut(id).attributes.values_mut() {
                 match attribute {
-                    onnx_runtime_ir::Attribute::Graph(body) => changed |= lower(body),
+                    onnx_runtime_ir::Attribute::Graph(body) => changed |= lower(body)?,
                     onnx_runtime_ir::Attribute::Graphs(bodies) => {
                         for body in bodies {
-                            changed |= lower(body);
+                            changed |= lower(body)?;
                         }
                     }
                     _ => {}
@@ -458,16 +476,16 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
             }
         }
         for body in graph.subgraphs.values_mut() {
-            changed |= lower(body);
+            changed |= lower(body)?;
         }
         if changed && graph.ir_version.is_some_and(|version| version < 4) {
             graph.ir_version = Some(4);
         }
-        changed
+        Ok(changed)
     }
 
     validate_einsum_nodes_with_policy(graph, EinsumValidationPolicy::NativeRuntime)?;
-    if lower(graph) {
+    if lower(graph)? {
         infer_shapes(graph)?;
     }
     Ok(())

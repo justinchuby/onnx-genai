@@ -47,6 +47,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine_gather;
+pub mod ai_ggml;
 mod arena;
 pub mod attention_vjp;
 pub mod causal_conv_with_state;

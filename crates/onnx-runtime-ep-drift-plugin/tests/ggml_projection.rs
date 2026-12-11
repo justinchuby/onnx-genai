@@ -1,0 +1,897 @@
+//! Compare a routed packed projection with the equivalent standard ONNX graph.
+#![allow(clippy::result_large_err)]
+
+use std::{path::PathBuf, sync::Arc, time::Instant};
+
+use anyhow::Context as _;
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_ir::{
+    Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, ai_ggml, static_shape,
+};
+use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
+
+fn graph(
+    bytes: Vec<u8>,
+    direct: bool,
+    shape: [usize; 3],
+    selections: usize,
+    format: &str,
+) -> Graph {
+    let [_, width, depth] = shape;
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, depth]));
+    let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, selections]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, selections, width]));
+    graph.add_input(x);
+    graph.add_input(ids);
+    graph.add_output(y);
+    add_projection(&mut graph, bytes, direct, shape, format, [x, ids, y]);
+    graph
+}
+
+fn add_projection(
+    graph: &mut Graph,
+    bytes: Vec<u8>,
+    direct: bool,
+    shape: [usize; 3],
+    format: &str,
+    [x, ids, y]: [ValueId; 3],
+) {
+    let [experts, width, depth] = shape;
+    let bank = graph.create_value(DataType::Uint8, static_shape([bytes.len()]));
+    graph.initializers.insert(
+        bank,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        ))),
+    );
+    let packed_attributes = [
+        (
+            "format".into(),
+            Attribute::String(format.as_bytes().to_vec()),
+        ),
+        (
+            "shape".into(),
+            Attribute::Ints(shape.map(|dim| dim as i64).to_vec()),
+        ),
+    ];
+    if direct {
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::MUL_MAT_ID,
+            vec![Some(x), Some(bank), Some(ids)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.extend(packed_attributes);
+        graph.insert_node(node);
+    } else {
+        let decoded = graph.create_value(DataType::Float32, static_shape([experts, width, depth]));
+        let mut dq = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(bank)],
+            vec![decoded],
+        );
+        dq.attributes.extend(packed_attributes);
+        graph.insert_node(dq);
+        let mut matmul = Node::new(
+            NodeId(0),
+            "GroupedMatMul",
+            vec![Some(x), Some(decoded), Some(ids)],
+            vec![y],
+        );
+        matmul.attributes.insert("transB".into(), Attribute::Int(1));
+        graph.insert_node(matmul);
+    }
+}
+
+#[test]
+fn ggml_projection_cpu() -> anyhow::Result<()> {
+    let mut weights = Vec::new();
+    for code in [1, 2, 3, 4] {
+        weights.extend_from_slice(&[0, 60]); // fp16 1.0
+        weights.extend_from_slice(&[code; 32]);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(
+            graph(weights, true, [2, 2, 32], 2, "gguf:q8_0"),
+            Arc::new(Default::default()),
+        )
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_raw(DataType::Int32, vec![1, 2], &[1, 0, 0, 0, 0, 0, 0, 0])?;
+    assert_eq!(
+        session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32(),
+        [96., 128., 32., 64.]
+    );
+    Ok(())
+}
+
+fn expert_mlp(directory: &std::path::Path, direct: bool) -> anyhow::Result<Graph> {
+    let mut graph = graph(
+        std::fs::read(directory.join("bank.q4k"))?,
+        direct,
+        [256, 512, 2048],
+        8,
+        "gguf:q4_k",
+    );
+    let [x, ids] = graph.inputs.as_slice().try_into()?;
+    let gate = graph.outputs[0];
+    let up = graph.create_value(DataType::Float32, static_shape([1, 8, 512]));
+    add_projection(
+        &mut graph,
+        std::fs::read(directory.join("up.q4k"))?,
+        direct,
+        [256, 512, 2048],
+        "gguf:q4_k",
+        [x, ids, up],
+    );
+    let activated = graph.create_value(DataType::Float32, static_shape([1, 8, 512]));
+    let intermediate = graph.create_value(DataType::Float32, static_shape([1, 8, 512]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Swish",
+        vec![Some(gate)],
+        vec![activated],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(activated), Some(up)],
+        vec![intermediate],
+    ));
+    let mut reshape = |input, dtype, width| {
+        let shape = graph.create_value(DataType::Int64, static_shape([2]));
+        let bytes = [-1_i64, width as i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        graph.initializers.insert(
+            shape,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                bytes,
+            ))),
+        );
+        let result = graph.create_value(dtype, static_shape([8, width]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(input), Some(shape)],
+            vec![result],
+        ));
+        result
+    };
+    let hidden = reshape(intermediate, DataType::Float32, 512);
+    let down_ids = reshape(ids, DataType::Int32, 1);
+    let result = graph.create_named_value(
+        "expert_output",
+        DataType::Float32,
+        static_shape([8, 1, 2048]),
+    );
+    add_projection(
+        &mut graph,
+        std::fs::read(directory.join("down.q4k"))?,
+        direct,
+        [256, 2048, 512],
+        "gguf:q4_k",
+        [hidden, down_ids, result],
+    );
+    graph.set_outputs(vec![result]);
+    Ok(graph)
+}
+
+#[test]
+#[ignore = "requires Qwen4 Q4_K bank, ggml reference output, and a Drift Metal plugin"]
+fn ggml_projection_metal() -> anyhow::Result<()> {
+    compare_metal(false)
+}
+
+#[test]
+#[ignore = "requires three Qwen4 Q4_K banks, ggml reference, and a Drift Metal plugin"]
+fn ggml_expert_mlp_metal() -> anyhow::Result<()> {
+    compare_metal(true)
+}
+
+fn compare_metal(mlp: bool) -> anyhow::Result<()> {
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the experiment inputs")?,
+    );
+    let activation = std::fs::read(directory.join("activation.f32"))?;
+    let routes = std::fs::read(directory.join("routes.i32"))?;
+    let reference = std::fs::read(directory.join(if mlp { "ggml_mlp.f32" } else { "ggml.f32" }))?;
+    let reference = reference
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let x = Tensor::from_raw(DataType::Float32, vec![1, 2048], &activation)?;
+    let ids = Tensor::from_raw(DataType::Int32, vec![1, 8], &routes)?;
+
+    let mut previous = None;
+    for (name, direct, metal) in [
+        ("cpu", true, false),
+        ("onnx-control", false, true),
+        ("ai.ggml", true, true),
+    ] {
+        eprintln!("projection arm={name}");
+        let cpu = Arc::new(CpuExecutionProvider::new()?);
+        let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> =
+            if metal { strict_metal(cpu)? } else { cpu };
+        let graph = if mlp {
+            expert_mlp(&directory, direct)?
+        } else {
+            graph(
+                std::fs::read(directory.join("bank.q4k"))?,
+                direct,
+                [256, 512, 2048],
+                8,
+                "gguf:q4_k",
+            )
+        };
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider)
+            .build()?;
+        let mut ms = Vec::new();
+        for step in 0..21 {
+            let start = Instant::now();
+            let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
+            if step != 0 {
+                ms.push(start.elapsed().as_secs_f64() * 1000.);
+                continue;
+            }
+            assert_eq!(actual.len(), reference.len());
+            let max_error = actual
+                .iter()
+                .zip(&reference)
+                .map(|(&actual, &expected)| {
+                    assert!(actual.is_finite() && expected.is_finite());
+                    (actual - expected).abs() / (1. + expected.abs())
+                })
+                .fold(0f32, f32::max);
+            eprintln!("{name} ggml max normalized error={max_error}");
+            assert!(
+                max_error <= 2e-4,
+                "{name}: normalized error {max_error} exceeded tolerance"
+            );
+            if metal {
+                if let Some(control) = previous.take() {
+                    assert_eq!(
+                        actual, control,
+                        "different outputs from direct and standard ONNX Metal routes"
+                    );
+                } else {
+                    previous = Some(actual);
+                }
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name} warm Session wall median_ms={:.6}",
+            (ms[9] + ms[10]) / 2.
+        );
+    }
+    Ok(())
+}
+
+fn strict_metal(
+    cpu: Arc<CpuExecutionProvider>,
+) -> anyhow::Result<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> {
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
+    );
+    Ok(Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            cpu,
+            Default::default(),
+        )?
+        .without_cpu_fallback(),
+    ))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_mul_mat_metal() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let bytes = [1, 3]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    graph.initializers.insert(
+        w,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![68],
+            bytes,
+        ))),
+    );
+    let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+    node.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .build()?;
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [32., 96.]);
+    Ok(())
+}
+
+fn set_rows_graph(capacity: usize, width: usize, direct: bool) -> Graph {
+    let mut graph = Graph::new();
+    let domain = if direct { ai_ggml::DOMAIN } else { "" };
+    graph
+        .opset_imports
+        .insert(domain.into(), if direct { 1 } else { 18 });
+    let cache =
+        graph.create_named_value("cache", DataType::Float32, static_shape([capacity, width]));
+    let ids = graph.create_named_value("rows", DataType::Int64, static_shape([1, 1]));
+    let row = graph.create_named_value("update", DataType::Float32, static_shape([1, width]));
+    let present = graph.create_named_value(
+        "present",
+        DataType::Float32,
+        static_shape([capacity, width]),
+    );
+    for id in [cache, ids, row] {
+        graph.add_input(id);
+    }
+    graph.add_output(present);
+    let mut node = Node::new(
+        NodeId(0),
+        if direct {
+            ai_ggml::SET_ROWS
+        } else {
+            "ScatterND"
+        },
+        vec![Some(cache), Some(ids), Some(row)],
+        vec![present],
+    );
+    node.domain = domain.into();
+    graph.insert_node(node);
+    graph
+}
+
+#[test]
+fn ggml_set_rows_cpu() -> anyhow::Result<()> {
+    let provider = Arc::new(CpuExecutionProvider::new()?);
+    let mut session = InferenceSession::builder()
+        .model_graph(set_rows_graph(3, 2, true), Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let cache = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
+    let update = Tensor::from_f32(&[1, 2], &[7., 8.])?;
+    let run = |session: &mut InferenceSession, index| {
+        let ids = Tensor::from_i64(&[1, 1], &[index])?;
+        session.run(&[("cache", &cache), ("rows", &ids), ("update", &update)])
+    };
+    assert_eq!(
+        run(&mut session, 1)?[0].to_vec_f32(),
+        [1., 2., 7., 8., 5., 6.]
+    );
+    assert!(run(&mut session, 3).is_err());
+    assert_eq!(
+        run(&mut session, 2)?[0].to_vec_f32(),
+        [1., 2., 3., 4., 7., 8.]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_set_rows_metal() -> anyhow::Result<()> {
+    const WIDTH: usize = 256;
+    for capacity in [256, 2048] {
+        let initial = (0..capacity * WIDTH)
+            .map(|i| (i % 251) as f32)
+            .collect::<Vec<_>>();
+        let mut expected = initial.clone();
+        expected[(capacity / 2) * WIDTH..(capacity / 2 + 1) * WIDTH].fill(-1.);
+        let cache = Tensor::from_f32(&[capacity, WIDTH], &initial)?;
+        let rows = Tensor::from_i64(&[1, 1], &[(capacity / 2) as i64])?;
+        let update = Tensor::from_f32(&[1, WIDTH], &[-1.; WIDTH])?;
+        for direct in [false, true] {
+            eprintln!("set_rows capacity={capacity} direct={direct}");
+            let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+            let mut session = InferenceSession::builder()
+                .model_graph(
+                    set_rows_graph(capacity, WIDTH, direct),
+                    Arc::new(Default::default()),
+                )
+                .execution_provider(provider)
+                .build()?;
+            let outputs =
+                session.run(&[("cache", &cache), ("rows", &rows), ("update", &update)])?;
+            assert_eq!(outputs[0].to_vec_f32(), expected);
+            assert_eq!(cache.to_vec_f32(), initial);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_stateful_attention_metal() -> anyhow::Result<()> {
+    for direct in [false, true] {
+        let mut graph = set_rows_graph(4, 2, direct);
+        graph.opset_imports.entry(String::new()).or_insert(24);
+        let domain = if direct { ai_ggml::DOMAIN } else { "" };
+        let updated = graph.outputs[0];
+        let shape = graph.create_value(DataType::Int64, static_shape([4]));
+        let shape_bytes = [1i64, 1, 4, 2]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        graph.initializers.insert(
+            shape,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![4],
+                shape_bytes,
+            ))),
+        );
+        let kv = graph.create_value(DataType::Float32, static_shape([1, 1, 4, 2]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(updated), Some(shape)],
+            vec![kv],
+        ));
+        let q = graph.create_named_value("query", DataType::Float32, static_shape([1, 1, 1, 2]));
+        let mask = graph.create_named_value("mask", DataType::Float32, static_shape([1, 1, 1, 4]));
+        let y = graph.create_named_value("output", DataType::Float32, static_shape([1, 1, 1, 2]));
+        graph.add_input(q);
+        graph.add_input(mask);
+        graph.add_output(y);
+        let mut attention = Node::new(
+            NodeId(0),
+            if direct {
+                ai_ggml::FLASH_ATTN_EXT
+            } else {
+                "Attention"
+            },
+            vec![Some(q), Some(kv), Some(kv), Some(mask)],
+            vec![y],
+        );
+        attention.domain = domain.into();
+        attention.version = Some(if direct { 1 } else { 24 });
+        attention
+            .attributes
+            .insert("scale".into(), Attribute::Float(1.));
+        graph.insert_node(attention);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+            .build()?;
+        let cache = Tensor::from_f32(&[4, 2], &[2., 4., 6., 8., 50., 50., 60., 60.])?;
+        let row = Tensor::from_i64(&[1, 1], &[0])?;
+        let update = Tensor::from_f32(&[1, 2], &[10., 12.])?;
+        let query = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.])?;
+        let mask = Tensor::from_f32(
+            &[1, 1, 1, 4],
+            &[0., 0., f32::NEG_INFINITY, f32::NEG_INFINITY],
+        )?;
+        eprintln!("SetRows plus attention direct={direct}");
+        let outputs = session.run(&[
+            ("cache", &cache),
+            ("rows", &row),
+            ("update", &update),
+            ("query", &query),
+            ("mask", &mask),
+        ])?;
+        assert_eq!(
+            outputs[0].to_vec_f32(),
+            [10., 12., 6., 8., 50., 50., 60., 60.]
+        );
+        assert_eq!(outputs[1].to_vec_f32(), [8., 10.]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_gated_delta_net_metal() -> anyhow::Result<()> {
+    for direct in [false, true] {
+        let mut graph = Graph::new();
+        let domain = if direct { ai_ggml::DOMAIN } else { "" };
+        graph
+            .opset_imports
+            .insert(domain.into(), if direct { 1 } else { 29 });
+        let (inputs, outputs) = {
+            let mut port = |name, shape: &[usize]| {
+                graph.create_named_value(
+                    name,
+                    DataType::Float32,
+                    static_shape(shape.iter().copied()),
+                )
+            };
+            (
+                [
+                    port("q", &[1, 1, 2]),
+                    port("k", &[1, 1, 2]),
+                    port("v", &[1, 1, 2]),
+                    port("prior", &[1, 1, 2, 2]),
+                    port("decay", &[1, 1, 1]),
+                    port("beta", &[1, 1, 1]),
+                ],
+                [port("y", &[1, 1, 2]), port("present", &[1, 1, 2, 2])],
+            )
+        };
+        for input in inputs {
+            graph.add_input(input);
+        }
+        for output in outputs {
+            graph.add_output(output);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            if direct {
+                ai_ggml::GATED_DELTA_NET
+            } else {
+                "LinearAttention"
+            },
+            inputs.into_iter().map(Some).collect(),
+            outputs.to_vec(),
+        );
+        node.domain = domain.into();
+        node.attributes.insert("scale".into(), Attribute::Float(1.));
+        if direct {
+            node.attributes
+                .insert("num_heads".into(), Attribute::Int(1));
+        } else {
+            for name in ["q_num_heads", "kv_num_heads", "v_num_heads"] {
+                node.attributes.insert(name.into(), Attribute::Int(1));
+            }
+            node.attributes.insert(
+                "update_rule".into(),
+                Attribute::String(b"gated_delta".to_vec()),
+            );
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+            .build()?;
+        let qk = Tensor::from_f32(&[1, 1, 2], &[1., 0.])?;
+        let v = Tensor::from_f32(&[1, 1, 2], &[2., 4.])?;
+        let decay = Tensor::from_f32(&[1, 1, 1], &[0.5_f32.ln()])?;
+        let beta = Tensor::from_f32(&[1, 1, 1], &[0.5])?;
+        let mut prior = Tensor::from_f32(&[1, 1, 2, 2], &[0.; 4])?;
+        eprintln!("GatedDeltaNet direct={direct}");
+        for expected in [[1., 2.], [1.25, 2.5]] {
+            let result = session.run(&[
+                ("q", &qk),
+                ("k", &qk),
+                ("v", &v),
+                ("prior", &prior),
+                ("decay", &decay),
+                ("beta", &beta),
+            ])?;
+            let [y, state]: [Tensor; 2] = result
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("expected output and present state"))?;
+            for (actual, expected) in y.to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6);
+            }
+            for (actual, expected) in
+                state
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip([expected[0], expected[1], 0., 0.])
+            {
+                assert!((actual - expected).abs() < 1e-6);
+            }
+            prior = state;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_quantized_formats_cpu() -> anyhow::Result<()> {
+    use onnx_runtime_ir::dequantize_packed::Format;
+
+    let indices = Tensor::from_i64(&[3], &[1, 0, 1])?;
+    let provider = Arc::new(CpuExecutionProvider::new()?);
+    for &format in Format::ALL {
+        let (width, bytes) = format.block();
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([2 * bytes]));
+        let ids = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
+        let full = graph.create_named_value("full", DataType::Float32, static_shape([2, width]));
+        let selected =
+            graph.create_named_value("selected", DataType::Float32, static_shape([3, width]));
+        graph.add_input(bank);
+        graph.add_input(ids);
+        graph.add_output(full);
+        graph.add_output(selected);
+        for (op, inputs, output) in [
+            (ai_ggml::DEQUANTIZE, vec![Some(bank)], full),
+            (ai_ggml::GET_ROWS, vec![Some(bank), Some(ids)], selected),
+        ] {
+            let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![2, width as i64]));
+            node.attributes.insert(
+                "format".into(),
+                Attribute::String(format.name().as_bytes().to_vec()),
+            );
+            graph.insert_node(node);
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile {}", format.name()))?;
+        // The byte patterns are deterministic and finite for the formats
+        // whose blocks carry binary16/32 scales, while differing by row.
+        let mut packed = vec![0x34; 2 * bytes];
+        packed[bytes..].fill(0x28);
+        let bank = Tensor::from_raw(DataType::Uint8, vec![2 * bytes], &packed)?;
+        let outputs = session
+            .run(&[("bank", &bank), ("ids", &indices)])
+            .with_context(|| format!("execute {}", format.name()))?;
+        let full = outputs[0].to_vec_f32();
+        let selected = outputs[1].to_vec_f32();
+        assert_eq!(selected.len(), 3 * width);
+        let expected = full[width..]
+            .iter()
+            .chain(&full[..width])
+            .chain(&full[width..]);
+        assert!(
+            selected
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "GetRows differs from the decoded bank for {}",
+            format.name(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires three original Qwen4 Q4_K banks and a Drift Metal plugin"]
+fn ggml_explicit_fused_experts_metal() -> anyhow::Result<()> {
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR").context("set NXRT_GGML_PROJECTION_DIR")?,
+    );
+    let mut graph = Graph::new();
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2048]));
+    let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, 8]));
+    let coefficients =
+        graph.create_named_value("coefficients", DataType::Float32, static_shape([1, 8]));
+    let gate_up = graph.create_named_value("gate_up", DataType::Float32, static_shape([1, 8, 512]));
+    let down_out =
+        graph.create_named_value("down_out", DataType::Float32, static_shape([8, 1, 2048]));
+    let mixture = graph.create_named_value("mixture", DataType::Float32, static_shape([1, 2048]));
+    for id in [x, ids, coefficients] {
+        graph.add_input(id);
+    }
+    for id in [gate_up, down_out, mixture] {
+        graph.add_output(id);
+    }
+    let mut bank = |name| -> anyhow::Result<ValueId> {
+        let bytes = std::fs::read(directory.join(name))?;
+        let id = graph.create_value(DataType::Uint8, static_shape([bytes.len()]));
+        graph.initializers.insert(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![bytes.len()],
+                bytes,
+            ))),
+        );
+        Ok(id)
+    };
+    let (gate, up, down) = (bank("bank.q4k")?, bank("up.q4k")?, bank("down.q4k")?);
+    for (op, output) in [
+        (ai_ggml::MUL_MAT_ID_SWIGLU, gate_up),
+        (ai_ggml::PACKED_EXPERT_MLP, down_out),
+        (ai_ggml::PACKED_EXPERT_MLP, mixture),
+    ] {
+        let mut inputs = vec![Some(x), Some(gate), Some(ids), Some(up)];
+        if output != gate_up {
+            inputs.push(Some(down));
+        }
+        if output == mixture {
+            inputs.push(Some(coefficients));
+        }
+        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![256, 512, 2048]));
+        for name in ["format", "up_format"] {
+            node.attributes
+                .insert(name.into(), Attribute::String(b"gguf:q4_k".to_vec()));
+        }
+        if output != gate_up {
+            node.attributes
+                .insert("down_shape".into(), Attribute::Ints(vec![256, 2048, 512]));
+            node.attributes.insert(
+                "down_format".into(),
+                Attribute::String(b"gguf:q4_k".to_vec()),
+            );
+        }
+        if output == mixture {
+            node.attributes
+                .insert("mixture_selections".into(), Attribute::Int(8));
+        }
+        graph.insert_node(node);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .build()?;
+    let x = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 2048],
+        &std::fs::read(directory.join("activation.f32"))?,
+    )?;
+    let ids = Tensor::from_raw(
+        DataType::Int32,
+        vec![1, 8],
+        &std::fs::read(directory.join("routes.i32"))?,
+    )?;
+    let weights = [0., 0.125, 0.25, 0., 0.0625, 0.375, 0.125, 0.0625];
+    let coefficients = Tensor::from_f32(&[1, 8], &weights)?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("coefficients", &coefficients)])?;
+    let reference = |name| -> anyhow::Result<Vec<f32>> {
+        let bytes = std::fs::read(directory.join(name))?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+            .collect())
+    };
+    let gate_up = reference("ggml_swiglu.f32")?;
+    let down_out = reference("ggml_mlp.f32")?;
+    let mixture = (0..2048)
+        .map(|column| {
+            weights
+                .iter()
+                .enumerate()
+                .map(|(expert, weight)| down_out[expert * 2048 + column] * weight)
+                .sum::<f32>()
+        })
+        .collect::<Vec<_>>();
+    for (actual, expected) in outputs.iter().zip([gate_up, down_out, mixture]) {
+        let actual = actual.to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        let error = actual
+            .iter()
+            .zip(expected)
+            .map(|(&a, b)| {
+                assert!(a.is_finite() && b.is_finite());
+                (a - b).abs() / (1. + b.abs())
+            })
+            .fold(0.0f32, f32::max);
+        eprintln!("explicit fused output max normalized error={error}");
+        assert!(error < 2e-4);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_parallel_mul_mat_metal() -> anyhow::Result<()> {
+    use half::f16;
+    let swish = |x: f32| x / (1. + (-x).exp());
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+    for (stage, codes, banks, expected) in [
+        (None, vec![1, 2], 2, vec![1., 2.]),
+        (
+            Some(("swiglu", vec![0, 1, 32])),
+            vec![1, 2, 3],
+            2,
+            vec![swish(1.) * 6.],
+        ),
+        (
+            Some(("slice_swish", vec![0, 32, 32, 2])),
+            vec![2, 3],
+            1,
+            vec![2., swish(1.) * 3.],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph
+            .opset_imports
+            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+        graph.add_input(input);
+        let mut inputs = vec![Some(input)];
+        for code in codes {
+            let bank = graph.create_value(DataType::Uint8, static_shape([32 * 34]));
+            let mut bytes = Vec::with_capacity(32 * 34);
+            for _ in 0..32 {
+                bytes.extend_from_slice(&f16::from_f32(1. / 32.).to_le_bytes());
+                bytes.extend_from_slice(&[code; 32]);
+            }
+            graph.initializers.insert(
+                bank,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![bytes.len()],
+                    bytes,
+                ))),
+            );
+            inputs.push(Some(bank));
+        }
+        let outputs = (0..expected.len())
+            .map(|i| {
+                let id = graph.create_named_value(
+                    &format!("out{i}"),
+                    DataType::Float32,
+                    static_shape([1, 32]),
+                );
+                graph.add_output(id);
+                id
+            })
+            .collect::<Vec<_>>();
+        let mut node = Node::new(NodeId(0), ai_ggml::PARALLEL_MUL_MAT, inputs, outputs);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes.insert("depth".into(), Attribute::Int(32));
+        node.attributes
+            .insert("widths".into(), Attribute::Ints(vec![32; banks]));
+        node.attributes.insert(
+            "weight_dtypes".into(),
+            Attribute::Ints(vec![DataType::Uint8 as i64; banks]),
+        );
+        if let Some((key, values)) = stage {
+            node.attributes.insert(key.into(), Attribute::Ints(values));
+            if key == "slice_swish" {
+                node.attributes
+                    .insert("divisor".into(), Attribute::Float(2.));
+            }
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let outputs = session.run(&[("x", &x)])?;
+        assert_eq!(outputs.len(), expected.len());
+        for (actual, expected) in outputs.iter().zip(expected) {
+            let values = actual.to_vec_f32();
+            assert_eq!(values.len(), 32);
+            assert!(
+                values
+                    .into_iter()
+                    .all(|value| (value - expected).abs() < 1e-5)
+            );
+        }
+    }
+    Ok(())
+}

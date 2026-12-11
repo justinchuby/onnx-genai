@@ -81,6 +81,8 @@ pub enum LoaderError {
 
     #[error("unsupported opset: domain={domain}, version={version}")]
     UnsupportedOpset { domain: String, version: u64 },
+    #[error("invalid ai.ggml node {node}: {detail}")]
+    InvalidGgml { node: String, detail: String },
 
     #[error(
         "illegal ONNX model: operator {domain}::{op_type} at node {node} uses domain \
