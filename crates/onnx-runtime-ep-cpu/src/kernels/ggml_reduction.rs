@@ -118,3 +118,83 @@ impl Kernel for Reduce {
         }
     }
 }
+
+pub(super) struct RepeatBackFactory;
+struct RepeatBack {
+    source: Vec<usize>,
+    target: Vec<usize>,
+}
+
+impl KernelFactory for RepeatBackFactory {
+    fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let [source] = input_shapes else {
+            return Err(repeat_back_error("bind one input X"));
+        };
+        let target =
+            onnx_runtime_ir::ai_ggml::reduction::repeat_back_shape(node, DataType::Float32, source)
+                .map_err(repeat_back_error)?;
+        Ok(Box::new(RepeatBack {
+            source: source.clone(),
+            target,
+        }))
+    }
+}
+
+fn repeat_back_error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("RepeatBack: {detail}"))
+}
+
+impl Kernel for RepeatBack {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([x], [out]) = (inputs, outputs) else {
+            return Err(repeat_back_error(
+                "bind one FLOAT input X and one FLOAT output",
+            ));
+        };
+        if x.dtype != DataType::Float32
+            || out.dtype != DataType::Float32
+            || x.shape != self.source
+            || out.shape != self.target
+        {
+            return Err(repeat_back_error(format!(
+                "bind FLOAT X with shape {:?} and FLOAT output with shape {:?}",
+                self.source, self.target,
+            )));
+        }
+        let values = to_dense_f32_widen("RepeatBack", x)?;
+        let source_width = self.source[self.source.len() - 1];
+        let target_width = self.target[self.target.len() - 1];
+        let mut result = Vec::new();
+        let elements = self.target.iter().product();
+        result
+            .try_reserve_exact(elements)
+            .map_err(|_| repeat_back_error("cannot allocate output; reduce the target shape"))?;
+        result.resize(elements, 0_f32);
+
+        // For each output lane, source row-major order visits its repeat
+        // factors in the same order as ggml's outer-to-inner repeat loops.
+        for (row, values) in values.chunks_exact(source_width).enumerate() {
+            let mut index = row;
+            let mut offset = 0;
+            let mut stride = target_width;
+            for (&source, &target) in self
+                .source
+                .iter()
+                .rev()
+                .skip(1)
+                .zip(self.target.iter().rev().skip(1))
+            {
+                offset += (index % source % target) * stride;
+                stride *= target;
+                index /= source;
+            }
+            let output = &mut result[offset..offset + target_width];
+            for tile in values.chunks_exact(target_width) {
+                for (acc, &x) in output.iter_mut().zip(tile) {
+                    *acc += x;
+                }
+            }
+        }
+        write_dense(out, &result)
+    }
+}

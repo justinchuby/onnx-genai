@@ -7639,3 +7639,38 @@ fn check_activation_back(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_repeat_back_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4, 6]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), ai_ggml::REPEAT_BACK, vec![Some(x)], vec![y]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 4]));
+    let error = ai_ggml::lower(&mut graph, &node).expect_err("reject fractional repeat factors");
+    assert!(error.contains("whole multiples"), "{error}");
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 3]));
+    graph.insert_node(node);
+
+    let mut samples: Vec<_> = (0..48).map(|i| i as f32 - 20.0).collect();
+    samples[0] = 1e20;
+    samples[3] = 1.0;
+    samples[12] = -1e20;
+    samples[15] = 3.0;
+    let x = Tensor::from_f32(&[2, 4, 6], &samples)?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let output = session.run(&[("x", &x)])?;
+    // ggml_projection --repeat-back, with cancellation sensitive to sum order.
+    let expected = Tensor::from_f32(&[2, 3], &[49., 4., 12., 44., 52., 60.])?;
+    assert_eq!(output[0].as_bytes(), expected.as_bytes());
+    Ok(())
+}

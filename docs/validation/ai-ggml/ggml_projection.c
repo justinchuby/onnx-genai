@@ -1745,7 +1745,32 @@ static void activation_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void repeat_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize RepeatBack graph");
+    struct ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 6, 4, 2);
+    struct ggml_tensor *target = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 2);
+    float *values = input->data;
+    for (int i = 0; i < 48; ++i) values[i] = i - 20;
+    values[0] = 1e20f;
+    values[3] = 1.f;
+    values[12] = -1e20f;
+    values[15] = 3.f;
+    struct ggml_tensor *out = ggml_repeat_back(ctx, input, target);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU RepeatBack graph failed");
+    for (int i = 0; i < 6; ++i) printf("%.9g, ", ((const float *)out->data)[i]);
+    puts("");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--repeat-back") == 0) {
+        repeat_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--activation-back") == 0) {
         activation_back_reference();
         return 0;

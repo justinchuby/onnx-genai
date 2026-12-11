@@ -652,3 +652,7 @@ operations that reuse standard elementwise kernels.
 Run `"$FIXTURE/ggml_projection" --activation-back` for four rows of six
 reference gradients. Rows are ordered by FLOAT and FLOAT16, then SiLU and
 Sigmoid. The upstream invocation uses `(DY, X)` with distinct inputs.
+
+Run `"$FIXTURE/ggml_projection" --repeat-back` for six FLOAT sums.
+The reference folds input shape `[2, 4, 6]` to `[2, 3]` in slowest-to-fastest
+dimension order. The first lane includes cancellation-sensitive values.

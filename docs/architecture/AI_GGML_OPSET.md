@@ -132,6 +132,14 @@ must be a positive integer multiple of the source extent. Output
 indices wrap modulo the source dimension. The operator preserves FLOAT,
 FLOAT16, BFLOAT16, INT16, or INT32 element bits.
 
+`RepeatBack(X)` takes FLOAT X and the target `shape` as an integer list.
+X and the target have one to four positive static dimensions. The target
+rank may be smaller, with implicit leading dimensions of one. Each X
+extent must be an integer multiple of the aligned target extent.
+Native CPU maps each X index modulo the target dimensions and sums
+the matching elements in FLOAT, in source index order. The output has
+the target shape and FLOAT type.
+
 `Add`, `Sub`, `Mul`, and `Div` take FLOAT, FLOAT16 or BFLOAT16 A.
 B has A's type or is FLOAT. They repeat B using the same modulo rule
 before computing in FLOAT in A, B order. Singleton and equal axes use

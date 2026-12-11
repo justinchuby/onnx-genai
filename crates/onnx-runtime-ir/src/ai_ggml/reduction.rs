@@ -120,3 +120,48 @@ pub(super) fn lower(graph: &Graph, node: &Node, op: Reduction) -> Result<Node, S
     lowered.version = Some(1);
     Ok(lowered)
 }
+
+/// Parse the target geometry and validate exact right-aligned repeat factors.
+pub fn repeat_back_shape(
+    node: &Node,
+    dtype: DataType,
+    source: &[usize],
+) -> Result<Vec<usize>, String> {
+    if dtype != DataType::Float32 {
+        return Err("RepeatBack requires FLOAT X".into());
+    }
+    let target = node
+        .attr("shape")
+        .and_then(crate::Attribute::as_ints)
+        .filter(|_| node.attributes.len() == 1)
+        .and_then(|shape| shape.iter().map(|&n| usize::try_from(n).ok()).collect())
+        .ok_or("RepeatBack requires one integer list attribute shape")?;
+    let target = super::arithmetic::validate_shape(target, "RepeatBack target shape")?;
+    super::arithmetic::validate_shape(source.to_vec(), "RepeatBack X")?;
+    if target.len() > source.len()
+        || source
+            .iter()
+            .rev()
+            .zip(target.iter().rev())
+            .any(|(&s, &t)| s % t != 0)
+    {
+        return Err(format!(
+            "RepeatBack X shape {source:?} must be whole multiples of right-aligned target {target:?}"
+        ));
+    }
+    Ok(target)
+}
+
+pub(super) fn lower_repeat_back(graph: &Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(x)], [Some(out)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return Err("provide RepeatBack one input X and one output".into());
+    };
+    let dtype = graph.value(*x).dtype;
+    let source = super::arithmetic::shape(graph, *x, "RepeatBack X")?;
+    let target = repeat_back_shape(node, dtype, &source)?;
+    super::arithmetic::validate_output(graph, *out, super::REPEAT_BACK, dtype, &target)?;
+    let mut lowered = node.clone();
+    lowered.domain = RUNTIME_DOMAIN.into();
+    lowered.version = Some(1);
+    Ok(lowered)
+}
