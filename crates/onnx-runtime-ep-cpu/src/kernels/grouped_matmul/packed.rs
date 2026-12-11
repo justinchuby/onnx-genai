@@ -18,6 +18,7 @@ use onnx_runtime_ir::{
 mod tiles;
 
 pub(super) struct Packed {
+    pub(super) skip_minus_one: bool,
     pub(super) metadata: Metadata,
 }
 fn error(detail: impl std::fmt::Display) -> EpError {
@@ -103,12 +104,25 @@ impl Packed {
             plan.with_buffers(workspace, |[output, row_scratch], indices| {
                 let (routes, order) = indices.split_at_mut(l.routes);
                 route_source
-                    .copy_into(l.groups, routes)
+                    .copy_with_skip(l.groups, routes, self.skip_minus_one)
                     .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                 if let Some(rows) = rows {
                     let bank = bank.read();
                     let mut values = [0f32; 256];
-                    if let Some(slots) = slots {
+                    if self.skip_minus_one && routes.contains(&usize::MAX) {
+                        let slots = slots.unwrap_or(1);
+                        for (route, (&expert, out)) in
+                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        {
+                            if expert == usize::MAX {
+                                continue;
+                            }
+                            let token = route / l.selections;
+                            let slot = (route % l.selections) % slots;
+                            let activation = rows.get(token * slots + slot, row_scratch)?;
+                            bank.project(expert * l.n, activation, out);
+                        }
+                    } else if let Some(slots) = slots {
                         for (route, (&expert, out)) in
                             routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
                         {

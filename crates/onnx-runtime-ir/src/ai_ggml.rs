@@ -61,7 +61,13 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
         _ => {}
     }
-    lower_projection(graph, node)
+    let mut projection = lower_projection(graph, node)?;
+    if node.op_type == MUL_MAT_ID {
+        projection
+            .attributes
+            .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
+    }
+    Ok(projection)
 }
 
 fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
@@ -221,23 +227,53 @@ fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
     let intermediate = graph.create_value(DataType::Float32, vec![]);
     graph.mark_value_shape_unknown(intermediate);
     projection.outputs = vec![Some(intermediate)];
+    projection
+        .attributes
+        .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
     graph
         .opset_imports
         .entry(RUNTIME_DOMAIN.into())
         .or_insert(1);
     graph.insert_node(projection);
 
-    let scale = if scale_rank == 0 {
-        *scale
+    let per_expert_scale = if scale_rank == 0 {
+        let extent = int64_vector(
+            graph,
+            &[i64::try_from(experts).map_err(|_| "weight scale expert count must fit INT64")?],
+        );
+        emit_float_node(graph, "Expand", 13, vec![Some(*scale), Some(extent)])
     } else {
-        let selected = emit_float_node(graph, "Gather", 13, vec![Some(*scale), Some(*ids)]);
-        if scale_rank == 1 {
-            let axis =
-                inline_constant(graph, DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec());
-            emit_float_node(graph, "Unsqueeze", 13, vec![Some(selected), Some(axis)])
-        } else {
-            selected
-        }
+        *scale
+    };
+    // Gather wraps -1 to the final row. Bind a unit scale there so
+    // a skipped zero survives even nonfinite scales for real experts.
+    let unit_shape = if scale_rank == 2 {
+        vec![1, channels]
+    } else {
+        vec![1]
+    };
+    let unit = inline_constant(
+        graph,
+        DataType::Float32,
+        unit_shape.clone(),
+        std::iter::repeat_n(1.0f32.to_le_bytes(), unit_shape.into_iter().product())
+            .flatten()
+            .collect(),
+    );
+    let table = emit_node(
+        graph,
+        "Concat",
+        13,
+        vec![Some(per_expert_scale), Some(unit)],
+        DataType::Float32,
+        [("axis", Attribute::Int(0))],
+    );
+    let selected = emit_float_node(graph, "Gather", 13, vec![Some(table), Some(*ids)]);
+    let scale = if scale_rank == 2 {
+        selected
+    } else {
+        let axis = int64_vector(graph, &[2]);
+        emit_float_node(graph, "Unsqueeze", 13, vec![Some(selected), Some(axis)])
     };
     let mut lowered = node.clone();
     lowered.domain.clear();

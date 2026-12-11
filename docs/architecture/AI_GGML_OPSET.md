@@ -28,7 +28,9 @@ For `[M,K]`, each route uses the token's shared activation. For
 support both layouts for `MulMatId` and `MulMatIdExt`. Metal borrows
 a contiguous window of activation rows when it fits the batch budget.
 If modulo reuse makes the window too wide, it stages the referenced
-rows within that budget. Expert IDs remain nonnegative. Use `MulMatIdExt-1` for weight scaling. ggml enum
+rows within that budget. ID `-1` skips the route and writes an all-zero
+output row. All other IDs must be in `[0,E)`. Use `MulMatIdExt-1` for
+weight scaling. ggml enum
 values, pointers, strides, and opaque op parameter arrays have no wire
 representation in this domain.
 
@@ -44,7 +46,9 @@ scale. The scale is a scalar, `[1]`, `[E]`, or `[E,N]`. The latter two
 forms select one value or one output-channel row by expert ID for every
 route. The selected scale multiplies the completed FLOAT dot product.
 The lowering keeps the original packed projection and applies a
-standard ONNX Gather, Unsqueeze when needed, and Mul. Exporters must
+standard ONNX Gather, Unsqueeze when needed, and Mul. The scale table
+ends with a unit row reserved for ID `-1`, so skipped output stays zero
+even when a real expert has a nonfinite scale. Exporters must
 omit the ggml activation-scale form. The pinned ggml CPU implementation
 accepts that operand and leaves its value unused.
 

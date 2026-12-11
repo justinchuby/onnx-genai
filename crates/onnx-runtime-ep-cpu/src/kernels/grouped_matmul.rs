@@ -100,6 +100,9 @@ impl<'view, 'storage> RouteSource<'view, 'storage> {
         Ok(Self { op, view, count })
     }
     fn copy_into(&self, groups: usize, out: &mut [usize]) -> Result<()> {
+        self.copy_with_skip(groups, out, false)
+    }
+    fn copy_with_skip(&self, groups: usize, out: &mut [usize], skip: bool) -> Result<()> {
         let op = self.op;
         if out.len() != self.count {
             return Err(fail(
@@ -112,13 +115,24 @@ impl<'view, 'storage> RouteSource<'view, 'storage> {
             ));
         }
         let mut convert = |i, value| {
+            if skip && value == -1 {
+                out[i] = usize::MAX;
+                return Ok(());
+            }
             out[i] = usize::try_from(value)
                 .ok()
                 .filter(|&g| g < groups)
                 .ok_or_else(|| {
                     fail(
                         op,
-                        format!("group_indices[{i}] is {value}; select a group in [0, {groups})"),
+                        format!(
+                            "group_indices[{i}] is {value}; select a group in [0, {groups}){}",
+                            if skip {
+                                " or use -1 to skip this route"
+                            } else {
+                                ""
+                            }
+                        ),
                     )
                 })?;
             Ok(())
@@ -203,7 +217,10 @@ impl KernelFactory for PackedFactory {
             .flatten()
             .and_then(|id| graph.value(id).tensor_shape())
             .is_some_and(|shape| shape.len() == 3);
-        if metadata.shape().contains(&0) || per_route {
+        if metadata.shape().contains(&0)
+            || per_route
+            || onnx_runtime_ir::quantized_grouped::skips_negative_one(node)
+        {
             return Ok(None);
         }
         dispatch::builder(graph, node).map(Some)
@@ -224,6 +241,7 @@ impl KernelFactory for PackedFactory {
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(Packed {
+            skip_minus_one: onnx_runtime_ir::quantized_grouped::skips_negative_one(node),
             metadata: Metadata::from_node(node).map_err(|detail| {
                 EpError::KernelFailed(format!("PackedGroupedMatMul: {detail}"))
             })?,
@@ -245,6 +263,7 @@ mod packed_host_tests {
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![1, 1, 32]));
         Packed {
+            skip_minus_one: false,
             metadata: Metadata::from_node(&node).unwrap(),
         }
     }

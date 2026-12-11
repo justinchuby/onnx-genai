@@ -271,3 +271,13 @@ formula. It isolates the additive logits by setting Q and K to zero
 and compares plain masks, indexed bias, and indexed KV rows with one
 skipped row. The pinned ggml CPU attention operators independently
 matched all three cases.
+
+### Skipped expert routes
+
+The Q8_0 fixture checks mixed and all-skipped routes with INT32 and
+INT64 IDs, then rejects IDs below -1 and IDs beyond the bank. The
+activation slots used only by skipped routes contain NaNs. A separate
+weight-scale case checks that skipped output remains zero with a NaN
+scalar scale. The pinned ggml CPU reference returned the same skipped
+rows and route order for both `ggml_mul_mat_id` and
+`ggml_mul_mat_id_ext`.

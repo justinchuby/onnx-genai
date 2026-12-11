@@ -264,10 +264,33 @@ fn compare_metal(mlp: bool) -> anyhow::Result<()> {
                 max_error <= 2e-4,
                 "{name}: normalized error {max_error} exceeded tolerance"
             );
+            if mlp && direct && metal {
+                let mut masked = routes.clone();
+                for slot in [1, 6] {
+                    masked[4 * slot..4 * slot + 4].copy_from_slice(&(-1i32).to_le_bytes());
+                }
+                let masked = Tensor::from_raw(DataType::Int32, vec![1, 8], &masked)?;
+                let skipped = session.run(&[("x", &x), ("ids", &masked)])?[0].to_vec_f32();
+                let width = actual.len() / 8;
+                for (slot, (out, base)) in skipped
+                    .chunks_exact(width)
+                    .zip(actual.chunks_exact(width))
+                    .enumerate()
+                {
+                    if [1, 6].contains(&slot) {
+                        assert!(
+                            out.iter().all(|&v| v == 0.0),
+                            "skipped expert slot {slot} must be zero"
+                        );
+                    } else {
+                        assert!(out == base, "active expert slot {slot} changed");
+                    }
+                }
+            }
             if metal {
                 if let Some(control) = previous.take() {
-                    assert_eq!(
-                        actual, control,
+                    assert!(
+                        actual == control,
                         "different outputs from direct and standard ONNX Metal routes"
                     );
                 } else {
@@ -2455,6 +2478,113 @@ fn check_attention_max_bias(
                 result[4 * head]
             );
             assert_eq!(&result[4 * head + 1..4 * head + 4], &[0.; 3]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ggml_skipped_expert_cpu() -> anyhow::Result<()> {
+    check_skipped_experts(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_skipped_expert_metal() -> anyhow::Result<()> {
+    check_skipped_experts(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_skipped_experts(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (dtype, scaled) in [
+        (DataType::Int32, false),
+        (DataType::Int64, false),
+        (DataType::Int32, true),
+        (DataType::Int64, true),
+    ] {
+        let bank: Vec<u8> = [1, 2, 3, 4]
+            .into_iter()
+            .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+            .collect();
+        let mut graph = graph(bank, true, [2, 2, 32], 4, "gguf:q8_0");
+        let [x, ids] = graph.inputs.as_slice() else {
+            anyhow::bail!("expected activation and route inputs");
+        };
+        let (x, ids) = (*x, *ids);
+        graph.value_mut(ids).dtype = dtype;
+        graph.value_mut(x).shape = static_shape([1, 2, 32]);
+        if scaled {
+            let scale =
+                graph.create_named_value("weight_scale", DataType::Float32, static_shape([]));
+            graph.add_input(scale);
+            let node = graph.nodes.keys().next().unwrap();
+            let mut projection = graph.node(node).clone();
+            projection.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
+            projection.inputs.push(Some(scale));
+            graph.replace_node(node, projection);
+        }
+        let compile = || {
+            InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()
+        };
+        let x = Tensor::from_f32(
+            &[1, 2, 32],
+            &[2.; 32]
+                .into_iter()
+                .chain([f32::NAN; 32])
+                .collect::<Vec<_>>(),
+        )?;
+        let route = |ids: [i32; 4]| -> anyhow::Result<Tensor> {
+            Ok(if dtype == DataType::Int32 {
+                Tensor::from_raw(
+                    dtype,
+                    vec![1, 4],
+                    &ids.into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )?
+            } else {
+                Tensor::from_i64(&[1, 4], &ids.map(i64::from))?
+            })
+        };
+        let finite = Tensor::from_f32(&[], &[1.])?;
+        let nan = Tensor::from_f32(&[], &[f32::NAN])?;
+        let run = |session: &mut InferenceSession, ids: &Tensor, scale: &Tensor| {
+            let mut feeds = vec![("x", &x), ("ids", ids)];
+            if scaled {
+                feeds.push(("weight_scale", scale));
+            }
+            session.run(&feeds)
+        };
+        let mut session = compile()?;
+        for (routes, expected, scale) in [
+            (
+                [1, -1, 0, -1],
+                [192., 256., 0., 0., 64., 128., 0., 0.],
+                &finite,
+            ),
+            ([-1; 4], [0.; 8], &nan),
+        ] {
+            let ids = route(routes)?;
+            let result = run(&mut session, &ids, scale)?;
+            assert_eq!(
+                result[0].to_vec_f32(),
+                expected,
+                "routes {routes:?}, {dtype:?}, scaled {scaled}"
+            );
+        }
+        for invalid in [-2, 2] {
+            let ids = route([invalid, -1, 0, -1])?;
+            let Err(error) = run(&mut compile()?, &ids, &finite) else {
+                panic!("accepted invalid route {invalid} with {dtype:?}");
+            };
+            assert!(
+                error.to_string().contains("select a group in [0, 2)"),
+                "{error}"
+            );
         }
     }
     Ok(())

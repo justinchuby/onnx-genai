@@ -220,6 +220,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     } else {
         1
     };
+    let skip_minus_one = onnx_runtime_ir::quantized_grouped::skips_negative_one(node);
     let shader = shader::projection(
         gate.format(),
         up.as_ref().map(|metadata| (metadata.format(), segments)),
@@ -229,6 +230,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         expert_bytes,
         None,
         subgroup,
+        skip_minus_one,
     );
     let down_shader = down.as_ref().map(|down| {
         shader::projection(
@@ -240,11 +242,13 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             expert_bytes,
             Some(down_offset),
             subgroup,
+            skip_minus_one,
         )
     });
     Ok(Box::new(PackedGrouped {
         backend,
         immutable_weights: false,
+        skip_minus_one,
         subgroup,
         shader,
         reduction: (segments > 1).then(|| ((2 * segments) as i32, shader::reduce_swiglu())),
@@ -264,6 +268,7 @@ struct PackedGrouped {
     backend: Arc<Backend>,
     subgroup: bool,
     immutable_weights: bool,
+    skip_minus_one: bool,
     mixture: Option<usize>,
     metadata: Metadata,
     up: Option<Metadata>,
@@ -578,7 +583,7 @@ impl Kernel for PackedGrouped {
             .down
             .as_ref()
             .map_or(layout.n, |metadata| metadata.shape()[1]);
-        let routes = grouped_matmul::routes(OP, indices, layout)?;
+        let routes = grouped_matmul::routes(OP, indices, layout, self.skip_minus_one)?;
         if layout.lanes == 0 {
             return Ok(());
         }
@@ -621,6 +626,10 @@ impl Kernel for PackedGrouped {
                 chunk.len(),
             );
             for (offset, &expert) in chunk.iter().enumerate() {
+                if expert == -1 {
+                    route_slots.extend([-1, 0]);
+                    continue;
+                }
                 let slot = selected
                     .iter()
                     .position(|&id| id == expert)
@@ -629,6 +638,22 @@ impl Kernel for PackedGrouped {
                         selected.len() - 1
                     });
                 route_slots.extend([slot as i32, window.local_row(first + offset, offset) as i32]);
+            }
+            if selected.is_empty() && self.mixture.is_none() {
+                // All routes in this non-mixture batch were skipped. The
+                // validated dense output covers this byte interval.
+                unsafe {
+                    output
+                        .data_ptr_mut::<u8>()
+                        .add(first * output_width * 4)
+                        .write_bytes(0, chunk.len() * output_width * 4);
+                }
+                continue;
+            }
+            if selected.is_empty() {
+                // The mixture still evaluates its coefficients against zero
+                // expert outputs. The shader will not read this dummy bank.
+                selected.push(0);
             }
             let selected_bytes = selected.len() * self.expert_bytes;
             let token_count = end_token - first_token;

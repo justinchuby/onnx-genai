@@ -34,6 +34,7 @@ pub(super) fn projection(
     expert_bytes: usize,
     down_offset: Option<usize>,
     subgroup: bool,
+    skip_minus_one: bool,
 ) -> String {
     let segments = up.map_or(1, |(_, segments)| segments);
     let up = up.map(|(format, _)| format);
@@ -111,6 +112,13 @@ pub(super) fn projection(
             ),
         )
     };
+    let skip = if !skip_minus_one {
+        String::new()
+    } else if subgroup {
+        format!("if (expert < 0) {{ if (ucl::GetGlobalId<0>() == 0) {{ {write} }} return; }}")
+    } else {
+        format!("if (expert < 0) {{ {write} return; }}")
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -126,6 +134,7 @@ MAIN_FUNCTION($0) {{
   int token = {token};
   float4 result = ucl::Init<float4>(0.0f);
   {second}
+  {skip}
   {columns}
 }}
 "#

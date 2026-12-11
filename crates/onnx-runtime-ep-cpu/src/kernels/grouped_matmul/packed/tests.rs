@@ -11,6 +11,7 @@ fn kernel(format: Format, shape: [usize; 3]) -> Packed {
         Attribute::Ints(shape.map(|d| d as i64).to_vec()),
     );
     Packed {
+        skip_minus_one: false,
         metadata: Metadata::from_node(&node).unwrap(),
     }
 }
