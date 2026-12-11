@@ -173,8 +173,12 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
-- `ggml_split_glu_cpu` checks the split SwiGLU and tanh, erf, and
-  quick GeGLU outputs against analytic FLOAT values.
+- `ggml_split_glu_cpu` checks all seven split GLU variants against
+  analytic FLOAT values, including asymmetric gate clipping and the
+  OpenAI-style offset. It also checks errors for a missing clip limit.
+  A direct CPU check on the pinned ggml build with gate `[1,-1]` and up
+  `[2,-3]` agreed within 1e-6 for six variants. The ggml FLOAT tanh GeGLU
+  used an FP16 lookup table and differed by 2.34e-4 at the largest lane.
 - `ggml_parallel_mul_mat_metal` exercises shared-input Q8_0 projections,
   a dependent SwiGLU projection, and a dependent Slice-Swish projection
   with deterministic synthetic weights and analytic reference values.

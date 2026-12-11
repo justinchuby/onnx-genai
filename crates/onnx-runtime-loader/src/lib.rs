@@ -429,7 +429,8 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
         for id in nodes {
             let node = graph.node(id);
             if node.domain == onnx_runtime_ir::ai_ggml::DOMAIN {
-                let lowered = onnx_runtime_ir::ai_ggml::lower(graph, node).map_err(|detail| {
+                let node = node.clone();
+                let lowered = onnx_runtime_ir::ai_ggml::lower(graph, &node).map_err(|detail| {
                     LoaderError::InvalidGgml {
                         node: format!("#{} ({}) {:?}", id.0, node.op_type, node.name),
                         detail,
@@ -442,7 +443,7 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
                         .local_opset()
                         .expect("ai.ggml lowering sets a version"),
                 );
-                *graph.node_mut(id) = lowered;
+                graph.replace_node(id, lowered);
                 changed = true;
             }
             let outputs = &graph.node(id).outputs;

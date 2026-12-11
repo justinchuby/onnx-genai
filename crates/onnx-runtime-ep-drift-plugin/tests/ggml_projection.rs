@@ -954,11 +954,15 @@ fn ggml_parallel_mul_mat_metal() -> anyhow::Result<()> {
 #[test]
 fn ggml_split_glu_cpu() -> anyhow::Result<()> {
     let cpu = Arc::new(CpuExecutionProvider::new()?);
-    for (op, at_one) in [
-        (ai_ggml::SWIGLU, 0.7310586f32),
-        (ai_ggml::GEGLU, 0.841192f32),
-        (ai_ggml::GEGLU_ERF, 0.84134475f32),
-        (ai_ggml::GEGLU_QUICK, 0.8457958f32),
+    let gate_product = |at_one: f32| [2. * at_one, -3. * (at_one - 1.)];
+    for (op, expected) in [
+        (ai_ggml::SWIGLU, gate_product(0.7310586)),
+        (ai_ggml::GEGLU, gate_product(0.841192)),
+        (ai_ggml::GEGLU_ERF, gate_product(0.84134475)),
+        (ai_ggml::GEGLU_QUICK, gate_product(0.8457958)),
+        (ai_ggml::REGLU, [2., 0.]),
+        (ai_ggml::SWIGLU_CLAMP, [0.15561484, 0.13447072]),
+        (ai_ggml::SWIGLU_OAI, [0.5255827, -0.07710212]),
     ] {
         let mut graph = Graph::new();
         graph
@@ -972,6 +976,16 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(gate), Some(up)], vec![y]);
         node.domain = ai_ggml::DOMAIN.into();
+        if matches!(op, ai_ggml::SWIGLU_OAI | ai_ggml::SWIGLU_CLAMP) {
+            let err = ai_ggml::lower(&mut graph, &node).unwrap_err();
+            assert!(err.contains("limit"));
+            node.attributes
+                .insert("limit".into(), Attribute::Float(0.5));
+        }
+        if op == ai_ggml::SWIGLU_OAI {
+            node.attributes
+                .insert("alpha".into(), Attribute::Float(1.702));
+        }
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
@@ -979,9 +993,10 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
             .build()
             .with_context(|| format!("compile {op}"))?;
         let gate = Tensor::from_f32(&[2], &[1., -1.])?;
-        let up = Tensor::from_f32(&[2], &[2., 3.])?;
+        let up = Tensor::from_f32(&[2], &[2., -3.])?;
         let actual = session.run(&[("gate", &gate), ("up", &up)])?[0].to_vec_f32();
-        for (actual, expected) in actual.into_iter().zip([2. * at_one, 3. * (at_one - 1.)]) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.into_iter().zip(expected) {
             assert!(
                 (actual - expected).abs() < 1e-6,
                 "{op}: {actual} vs {expected}"

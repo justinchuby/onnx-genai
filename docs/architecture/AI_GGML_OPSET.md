@@ -130,19 +130,32 @@ built from several ggml operations.
 
 ## Split gated activations (version 1)
 
-`SwiGLU`, `GeGLU`, `GeGLUErf`, and `GeGLUQuick` take separate, equal-shaped FLOAT
-`gate` and `up` operands and return a FLOAT tensor of that shape.
-The result is `activation(gate) * up`. The variants use SiLU, tanh GELU,
-erf GELU, and `x * sigmoid(1.702 * x)` respectively. Native lowering uses ONNX SwiGLU-28 or
-GeGLU-29. Exporters split ggml's concatenated form and account for the
-swapped layout before emitting these signatures.
+All variants take separate, equal-shaped FLOAT `gate` and `up`
+operands and return one FLOAT tensor of that shape. Exporters split
+ggml's concatenated forms and account for swapped halves before emitting
+these signatures.
+
+| Operator | Result | Attributes |
+|---|---|---|
+| `ReGLU` | `relu(gate) * up` | None |
+| `SwiGLU` | `silu(gate) * up` | None |
+| `GeGLU` | `gelu_tanh(gate) * up` | None |
+| `GeGLUErf` | `gelu_erf(gate) * up` | None |
+| `GeGLUQuick` | `gate * sigmoid(1.702 * gate) * up` | None |
+| `SwiGLUClamp` | `silu(min(gate, limit)) * clip(up, -limit, limit)` | `limit` |
+| `SwiGLUOai` | `g * sigmoid(alpha * g) * (clip(up, -limit, limit) + 1)` where `g = min(gate, limit)` | `alpha`, `limit` |
+
+The attributed forms require positive finite FLOAT attributes. Clamping
+the gate applies an upper bound, so a gate below `-limit` retains its
+value. Native lowering uses versioned standard ONNX operators and
+leaves backend fusion to the execution provider.
 
 ## Coverage gaps
 
 The compact v1 signatures still leave per-selection input activations,
 scaled `MUL_MAT_ID_EXT`, indexed KV attention, and Gated Delta Net replay
-outside their scope. Other ggml fused families, including SSM, RWKV and
-ReGLU and clipped or OpenAI-style SwiGLU, have no dedicated v1 signature. Drift's packed
+outside their scope. Other ggml fused families, including SSM and RWKV, have no
+dedicated v1 signature. Drift's packed
 rank-two projection path is currently Q8_0 and packed `GetRows` has no
 Drift lowering. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one

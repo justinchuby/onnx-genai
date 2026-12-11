@@ -1,8 +1,8 @@
 //! Versioned, serialized ggml graph operations and their execution lowering.
 
 use crate::{
-    Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, dequantize_packed::Metadata, packed_matmul,
-    quantized_grouped,
+    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, TensorData, ValueId, WeightRef,
+    dequantize_packed::Metadata, packed_matmul, quantized_grouped,
 };
 
 mod quantized;
@@ -15,13 +15,16 @@ pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
+pub const REGLU: &str = "ReGLU";
+pub const SWIGLU_CLAMP: &str = "SwiGLUClamp";
+pub const SWIGLU_OAI: &str = "SwiGLUOai";
 pub const SWIGLU: &str = "SwiGLU";
 pub const GEGLU: &str = "GeGLU";
 pub const GEGLU_QUICK: &str = "GeGLUQuick";
 pub const GEGLU_ERF: &str = "GeGLUErf";
 
-/// Preserve the encoded expert bank and routing operand across the import boundary.
-pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
+/// Lower a validated wire operation, inserting any intermediate standard nodes.
+pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     if graph.opset_imports.get(DOMAIN) != Some(&VERSION)
         || graph.effective_opset(node) != Some(VERSION)
     {
@@ -34,7 +37,9 @@ pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
         DEQUANTIZE | GET_ROWS | MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP | PARALLEL_MUL_MAT => {
             return quantized::lower(graph, node);
         }
-        SWIGLU | GEGLU | GEGLU_ERF | GEGLU_QUICK => return lower_glu(graph, node),
+        REGLU | SWIGLU | SWIGLU_CLAMP | SWIGLU_OAI | GEGLU | GEGLU_ERF | GEGLU_QUICK => {
+            return lower_glu(graph, node);
+        }
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
@@ -137,16 +142,40 @@ pub fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     Ok(lowered)
 }
 
-fn lower_glu(graph: &Graph, node: &Node) -> Result<Node, String> {
+fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let ([Some(gate), Some(up)], [Some(output)]) =
         (node.inputs.as_slice(), node.outputs.as_slice())
     else {
         return Err("provide separate gate and up inputs and one output".into());
     };
-    if !node.attributes.is_empty() {
-        return Err("remove attributes; ai.ggml GLU variants use a fixed activation".into());
+    let (gate_id, up_id) = (*gate, *up);
+    let allowed: &[&str] = match node.op_type.as_str() {
+        SWIGLU_CLAMP => &["limit"],
+        SWIGLU_OAI => &["alpha", "limit"],
+        _ => &[],
+    };
+    if let Some(attr) = node
+        .attributes
+        .keys()
+        .find(|name| !allowed.contains(&name.as_str()))
+    {
+        return Err(format!("remove unsupported attribute {attr:?}"));
     }
-    let gate = graph.value(*gate);
+    let positive_float = |name: &str| {
+        node.attr(name)
+            .and_then(Attribute::as_float)
+            .filter(|value| value.is_finite() && *value > 0.)
+            .ok_or_else(|| format!("provide a positive finite FLOAT {name:?}"))
+    };
+    let limit = allowed
+        .contains(&"limit")
+        .then(|| positive_float("limit"))
+        .transpose()?;
+    let alpha = allowed
+        .contains(&"alpha")
+        .then(|| positive_float("alpha"))
+        .transpose()?;
+    let gate = graph.value(gate_id);
     for (name, value) in [
         ("gate", gate),
         ("up", graph.value(*up)),
@@ -168,7 +197,30 @@ fn lower_glu(graph: &Graph, node: &Node) -> Result<Node, String> {
     }
     let mut lowered = node.clone();
     lowered.domain.clear();
-    if matches!(node.op_type.as_str(), SWIGLU | GEGLU_QUICK) {
+    lowered.attributes.clear();
+    if node.op_type == REGLU {
+        let activated = emit_glu_node(graph, "Relu", 14, vec![Some(gate_id)]);
+        lowered.inputs[0] = Some(activated);
+        lowered.op_type = "Mul".into();
+        lowered.version = Some(14);
+    } else if let Some(limit) = limit {
+        let high = glu_scalar(graph, limit);
+        let low = glu_scalar(graph, -limit);
+        let gate = emit_glu_node(graph, "Clip", 13, vec![Some(gate_id), None, Some(high)]);
+        let up = emit_glu_node(graph, "Clip", 13, vec![Some(up_id), Some(low), Some(high)]);
+        let up = if let Some(alpha) = alpha {
+            lowered
+                .attributes
+                .insert("alpha".into(), Attribute::Float(alpha));
+            let one = glu_scalar(graph, 1.);
+            emit_glu_node(graph, "Add", 14, vec![Some(up), Some(one)])
+        } else {
+            up
+        };
+        lowered.inputs = vec![Some(gate), Some(up)];
+        lowered.op_type = SWIGLU.into();
+        lowered.version = Some(28);
+    } else if matches!(node.op_type.as_str(), SWIGLU | GEGLU_QUICK) {
         lowered.op_type = SWIGLU.into();
         lowered.version = Some(28);
         if node.op_type == GEGLU_QUICK {
@@ -186,6 +238,33 @@ fn lower_glu(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
     }
     Ok(lowered)
+}
+
+fn emit_glu_node(
+    graph: &mut Graph,
+    op: &str,
+    version: i64,
+    inputs: Vec<Option<ValueId>>,
+) -> ValueId {
+    let output = graph.create_value(DataType::Float32, vec![]);
+    graph.mark_value_shape_unknown(output);
+    let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+    node.version = Some(version);
+    graph.insert_node(node);
+    output
+}
+
+fn glu_scalar(graph: &mut Graph, value: f32) -> ValueId {
+    let scalar = graph.create_value(DataType::Float32, vec![]);
+    graph.initializers.insert(
+        scalar,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            value.to_le_bytes().to_vec(),
+        ))),
+    );
+    scalar
 }
 
 // The wire contract is a value update. Physical aliasing still requires an
