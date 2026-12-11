@@ -6,6 +6,7 @@ pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
+    pub(super) single_slot_alias: bool,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
     dtype: DataType,
@@ -17,6 +18,63 @@ enum SeedBytes {
     Scalar(Vec<u8>),
     Elements(Tensor),
 }
+// Admit only an actual compiled partition whose state output is a Scatter
+// of its own input. The only source of indices is the decoder's position port.
+fn fixed_slot_partition(
+    graph: &onnx_runtime_ir::Graph,
+    past: &str,
+    present: &str,
+    positions: &str,
+) -> Option<()> {
+    use onnx_runtime_ir::Attribute;
+    let past_id = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some(past))?;
+    let present_id = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
+    let producer = graph.value(present_id).producer?;
+    let consumers = &graph.value(past_id).consumers;
+    if consumers.len() != 1 || !consumers.uses().iter().any(|&(id, _)| id == producer) {
+        return None;
+    }
+    let body = onnx_runtime_session::plugin_shape_graph(graph.node(producer))?;
+    let input = body
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| body.value(id).name.as_deref() == Some(past))?;
+    let output = body
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| body.value(id).name.as_deref() == Some(present))?;
+    let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
+    let scatter = producer_of(output)?;
+    if !scatter.domain.is_empty()
+        || scatter.op_type != "ScatterElements"
+        || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
+        || scatter.attributes.get("reduction").is_some()
+        || scatter.inputs.first().copied().flatten() != Some(input)
+    {
+        return None;
+    }
+    let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
+    let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
+    let slot = unsqueeze.inputs.first().copied().flatten()?;
+    (expand.domain.is_empty()
+        && expand.op_type == "Expand"
+        && unsqueeze.domain.is_empty()
+        && unsqueeze.op_type == "Unsqueeze"
+        && body.inputs.contains(&slot)
+        && body.value(slot).name.as_deref() == Some(positions))
+    .then_some(())
+}
+
 impl NativeStateBindings {
     pub fn resolve(
         session: &InferenceSession,
@@ -264,9 +322,29 @@ impl NativeStateBindings {
                     "state '{input}' append sequence axis is outside its actual rank"
                 );
             }
+            let single_slot_alias = declared.is_some_and(|(group, port)| {
+                group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
+                    && group.kind == StateKind::FullAttention
+                    && matches!(
+                        port.role,
+                        Some(
+                            onnx_genai_metadata::StatePortRole::Key
+                                | onnx_genai_metadata::StatePortRole::Value
+                        )
+                    )
+                    && group.layout == "head_major_bnsh"
+                    && matches!(update, StateUpdate::Replace)
+                    && io
+                        .and_then(|io| io.position_ids_input.as_deref())
+                        .is_some_and(|positions| {
+                            fixed_slot_partition(session.graph(), input, output, positions)
+                                .is_some()
+                        })
+            });
             let binding = NativeStateBinding {
                 update,
                 sequence_axis,
+                single_slot_alias,
                 batch_axis,
                 shape: effective_shape,
                 dtype: meta.dtype,
