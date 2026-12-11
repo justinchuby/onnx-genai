@@ -64,6 +64,7 @@ mod einsum;
 mod error;
 pub mod eye_like;
 pub mod gemm;
+pub mod gguf_functions;
 mod graph;
 mod graph_extraction;
 pub mod graph_io;

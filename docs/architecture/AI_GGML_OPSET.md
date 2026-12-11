@@ -5,6 +5,28 @@ experiment preserves selected ggml operation boundaries while leaving placement,
 fusion, scheduling, and storage to the runtime. The import is explicit. Ordinary
 ONNX arithmetic continues to use the standard ONNX domain.
 
+## Portable GGUF model functions
+
+`onnx_runtime_loader::encode_gguf_model` emits supported top-level GGUF
+projection calls in `pkg.gguf` opset 1, with their standard ONNX
+`FunctionProto` bodies bundled in the same model. The initial exports
+are packed FLOAT-arithmetic `MulMat` and weighted `PackedExpertMlp`
+with shared rank-two activation. The overload identifies the fixed
+bank formats, geometry, and routing count when applicable. Function
+bodies import ONNX opset 29.
+
+The loader preserves candidates for a provider that recognizes their
+declarations. Drift verifies the exported declaration and its live
+round-trip body before recognizing a call. It checks the bindings
+before claiming the node and dispatches the existing packed kernel.
+Unclaimed calls inline to the standard ONNX body. A plain CPU session
+also runs the inlined body.
+
+Other `ai.ggml` wire operators remain available, including explicit
+Q8_0 activation arithmetic, which needs a fallback preserving its
+quantization and integer dot semantics. The ordinary ONNX encoder
+keeps its existing serialization behavior.
+
 ## MulMatId (version 1)
 
 | Port | Type | Shape and meaning |

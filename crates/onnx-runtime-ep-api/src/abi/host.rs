@@ -701,6 +701,7 @@ pub(super) struct HostOpAttr {
 pub(super) struct HostNode {
     id: NodeId,
     pub(super) verified_function_specialization: Option<std::num::NonZeroU8>,
+    pub(super) function_overload: CString,
     name: CString,
     op_type: CString,
     domain: CString,
@@ -1077,6 +1078,7 @@ impl HostGraph {
             let mut host_node = Box::new(HostNode {
                 id: node_id,
                 verified_function_specialization: node.verified_function_specialization(),
+                function_overload: cstring_lossless(&node.overload, "function overload", node_id)?,
                 name: cstring_lossless(&node.name, "node name", node_id)?,
                 op_type: cstring_lossless(&node.op_type, "node op_type", node_id)?,
                 domain: cstring_lossless(&node.domain, "node domain", node_id)?,
@@ -1290,6 +1292,7 @@ impl HostNode {
         let mut node = Box::new(Self {
             id: NodeId(index as u32),
             verified_function_specialization: None,
+            function_overload: CString::default(),
             name: CString::new(format!("native_plugin_fused_{index}")).unwrap(),
             op_type: c"NativePluginFused".to_owned(),
             // Our own domain: this operator is invented here and Microsoft
@@ -3846,7 +3849,10 @@ mod tests {
                 let fixed = fixed.expect("original external initializer is a fixed compute input");
                 let view = fixed.view();
                 assert_eq!(view.data.0 as usize, pointer);
-                assert_eq!(view.backing, crate::TensorBacking::ExternalMmap(fixed.region));
+                assert_eq!(
+                    view.backing,
+                    crate::TensorBacking::ExternalMmap(fixed.region)
+                );
                 assert_eq!(fixed.region.offset, 2);
                 assert_eq!(fixed.region.len, 4);
                 let resources = crate::resources::ExecutionResources::new(domain, vec![])

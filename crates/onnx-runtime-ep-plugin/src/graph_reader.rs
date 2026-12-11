@@ -400,10 +400,22 @@ impl OutboundGraphReader {
             let mut node = Node::new_with_output_slots(NodeId(0), &op_type, inputs, outputs);
             node.name = name;
             node.domain = domain.clone();
-            if let Some(verified_function) = verified_function {
+            if let Some((verified_function, overload)) = verified_function {
                 // SAFETY: the node was returned by this same live host graph.
                 let tag = unsafe { verified_function(*ort_node) };
                 node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+                if tag != 0
+                    && let Some(overload) = overload
+                {
+                    // SAFETY: the callback borrows a NUL-terminated string from this live node.
+                    let value = unsafe { overload(*ort_node) };
+                    if !value.is_null() {
+                        node.overload = unsafe { std::ffi::CStr::from_ptr(value) }
+                            .to_str()
+                            .map_err(|_| "verified function overload is not UTF-8")?
+                            .into();
+                    }
+                }
             }
             if since_version > 0 {
                 node.version = Some(since_version as i64);

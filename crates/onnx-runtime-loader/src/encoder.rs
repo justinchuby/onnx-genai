@@ -256,6 +256,160 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
     Ok(encode_model_proto(model)?.encode_to_vec())
 }
 
+/// Serialize a graph with portable GGUF model-local functions for supported
+/// wire operators. Other operators retain their original wire representation.
+pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
+    use onnx_runtime_ir::{ai_ggml, dequantize_packed::Format, gguf_functions};
+
+    let mut proto = encode_model_proto(model)?;
+    let mut existing = proto
+        .functions
+        .iter()
+        .map(|function| {
+            (
+                onnx_runtime_ir::ModelFunctionKey::from_function(function),
+                function.clone(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let Some(graph) = proto.graph.as_mut() else {
+        return Ok(proto.encode_to_vec());
+    };
+    let ranks: HashMap<_, _> = graph
+        .input
+        .iter()
+        .chain(&graph.value_info)
+        .filter_map(|value| {
+            let Some(onnx::type_proto::Value::TensorType(tensor)) =
+                value.r#type.as_ref().and_then(|value| value.value.as_ref())
+            else {
+                return None;
+            };
+            Some((value.name.as_str(), tensor.shape.as_ref()?.dim.len()))
+        })
+        .collect();
+    let mut converted = false;
+    for node in &mut graph.node {
+        if node.domain != ai_ggml::DOMAIN || !node.overload.is_empty() || node.output.len() != 1 {
+            continue;
+        }
+        let attr = |name: &str| node.attribute.iter().find(|attr| attr.name == name);
+        if attr("activation_arithmetic").is_some_and(|attr| attr.s.as_slice() != b"float32") {
+            continue;
+        }
+        let format = |name| {
+            attr(name)
+                .and_then(|attr| std::str::from_utf8(&attr.s).ok())
+                .and_then(Format::parse)
+        };
+        let shape = |name| attr(name).map(|attr| attr.ints.as_slice());
+        let function = match node.op_type.as_str() {
+            ai_ggml::MUL_MAT
+                if node.input.len() == 2
+                    && node.attribute.iter().all(|attr| {
+                        matches!(
+                            attr.name.as_str(),
+                            "format" | "shape" | "activation_arithmetic"
+                        )
+                    }) =>
+            {
+                let (Some(format), Some([width, depth])) = (format("format"), shape("shape"))
+                else {
+                    continue;
+                };
+                gguf_functions::packed_mul_mat(format, *width, *depth)
+            }
+            ai_ggml::PACKED_EXPERT_MLP
+                if node.input.len() == 6
+                    && ranks.get(node.input[0].as_str()) == Some(&2)
+                    && node.attribute.iter().all(|attr| {
+                        matches!(
+                            attr.name.as_str(),
+                            "format"
+                                | "shape"
+                                | "up_format"
+                                | "down_format"
+                                | "down_shape"
+                                | "mixture_selections"
+                        )
+                    }) =>
+            {
+                let (
+                    Some(gate),
+                    Some(up),
+                    Some(down),
+                    Some([experts, hidden, depth]),
+                    Some([down_experts, width, down_hidden]),
+                    Some(selections),
+                ) = (
+                    format("format"),
+                    format("up_format"),
+                    format("down_format"),
+                    shape("shape"),
+                    shape("down_shape"),
+                    attr("mixture_selections"),
+                )
+                else {
+                    continue;
+                };
+                if experts != down_experts || hidden != down_hidden {
+                    continue;
+                }
+                gguf_functions::PackedExpertMlp {
+                    formats: [gate, up, down],
+                    experts: *experts,
+                    hidden: *hidden,
+                    depth: *depth,
+                    width: *width,
+                    selections: selections.i,
+                }
+                .function()
+            }
+            _ => None,
+        };
+        let Some(function) = function else { continue };
+        let key = onnx_runtime_ir::ModelFunctionKey::from_function(&function);
+        match existing.get(&key) {
+            Some(previous) if previous != &function => {
+                return Err(LoaderError::GraphBuild(format!(
+                    "model already defines a different {}::{} overload {:?}",
+                    function.domain, function.name, function.overload
+                )));
+            }
+            Some(_) => {}
+            None => {
+                existing.insert(key, function.clone());
+                proto.functions.push(function.clone());
+            }
+        }
+        node.domain = function.domain;
+        node.op_type = function.name;
+        node.overload = function.overload;
+        node.attribute.clear();
+        converted = true;
+    }
+    if converted {
+        if let Some(import) = proto
+            .opset_import
+            .iter()
+            .find(|import| import.domain == gguf_functions::DOMAIN)
+        {
+            if import.version != gguf_functions::VERSION {
+                return Err(LoaderError::GraphBuild(
+                    "pkg.gguf model functions require opset 1".into(),
+                ));
+            }
+        } else {
+            proto.opset_import.push(OperatorSetIdProto {
+                domain: gguf_functions::DOMAIN.into(),
+                version: gguf_functions::VERSION,
+            });
+        }
+        proto.ir_version = proto.ir_version.max(10);
+    }
+    Ok(proto.encode_to_vec())
+}
+
 /// Encode `model` and write the serialized bytes to `path`.
 pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderError> {
     let bytes = encode_model(model)?;

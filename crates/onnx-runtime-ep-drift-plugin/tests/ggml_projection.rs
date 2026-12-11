@@ -9547,3 +9547,183 @@ fn ggml_mul_mat_id_q8_activation_cpu() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gguf_local_mul_mat_cpu() -> anyhow::Result<()> {
+    check_gguf_local_mul_mat(Arc::new(CpuExecutionProvider::new()?), false, false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn gguf_local_mul_mat_metal() -> anyhow::Result<()> {
+    check_gguf_local_mul_mat(
+        strict_metal(Arc::new(CpuExecutionProvider::new()?))?,
+        true,
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn gguf_local_mul_mat_declined_metal() -> anyhow::Result<()> {
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
+    );
+    let provider = PluginExecutionProvider::new(
+        plugin,
+        Some("ml_drift:metal".into()),
+        "ml_drift",
+        "metal",
+        Arc::new(CpuExecutionProvider::new()?),
+        Default::default(),
+    )?;
+    check_gguf_local_mul_mat(Arc::new(provider), false, true)
+}
+
+fn check_gguf_local_mul_mat(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    direct: bool,
+    dynamic_depth: bool,
+) -> anyhow::Result<()> {
+    use onnx_runtime_ir::gguf_functions;
+    use onnx_runtime_loader::{Model, encode_gguf_model};
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.opset_imports.insert(String::new(), 29);
+    let depth = if dynamic_depth {
+        onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("depth"))
+    } else {
+        onnx_runtime_ir::Dim::Static(32)
+    };
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        vec![onnx_runtime_ir::Dim::Static(1), depth],
+    );
+    let w = graph.create_named_value("w", DataType::Uint8, static_shape([34]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(y);
+    let mut call = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
+    call.domain = ai_ggml::DOMAIN.into();
+    call.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    call.attributes
+        .insert("shape".into(), Attribute::Ints(vec![1, 32]));
+    graph.insert_node(call);
+    let mut session = InferenceSession::builder()
+        .model_bytes(encode_gguf_model(&Model::new(&graph))?)
+        .execution_provider(provider)
+        .option("optimization", "none")
+        .build()?;
+    let claimed_call = session
+        .graph()
+        .nodes
+        .values()
+        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .flat_map(|body| body.nodes.values())
+        .any(|node| {
+            node.domain == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_MUL_MAT
+        });
+    assert_eq!(claimed_call, direct);
+    if !direct {
+        assert!(
+            session
+                .graph()
+                .nodes
+                .values()
+                .all(|node| node.domain != gguf_functions::DOMAIN)
+        );
+    }
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let mut bytes = [2; 34];
+    bytes[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    let w = Tensor::from_raw(DataType::Uint8, vec![34], &bytes)?;
+    assert_eq!(session.run(&[("x", &x), ("w", &w)])?[0].to_vec_f32(), [64.]);
+    Ok(())
+}
+
+#[test]
+fn gguf_local_expert_mlp_cpu() -> anyhow::Result<()> {
+    check_gguf_local_expert_mlp(Arc::new(CpuExecutionProvider::new()?), false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn gguf_local_expert_mlp_metal() -> anyhow::Result<()> {
+    check_gguf_local_expert_mlp(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, true)
+}
+
+fn check_gguf_local_expert_mlp(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    direct: bool,
+) -> anyhow::Result<()> {
+    use onnx_runtime_loader::{Model, encode_gguf_model};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.opset_imports.insert(String::new(), 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let gate = graph.create_named_value("gate", DataType::Uint8, static_shape([2176]));
+    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([1, 2]));
+    let up = graph.create_named_value("up", DataType::Uint8, static_shape([2176]));
+    let down = graph.create_named_value("down", DataType::Uint8, static_shape([68]));
+    let mix = graph.create_named_value("mix", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    let inputs = [x, gate, ids, up, down, mix];
+    for id in inputs {
+        graph.add_input(id);
+    }
+    graph.add_output(y);
+    let mut call = Node::new(
+        NodeId(0),
+        ai_ggml::PACKED_EXPERT_MLP,
+        inputs.into_iter().map(Some).collect(),
+        vec![y],
+    );
+    call.domain = ai_ggml::DOMAIN.into();
+    for key in ["format", "up_format", "down_format"] {
+        call.attributes
+            .insert(key.into(), Attribute::String(b"gguf:q8_0".to_vec()));
+    }
+    call.attributes.extend([
+        ("shape".into(), Attribute::Ints(vec![2, 32, 32])),
+        ("down_shape".into(), Attribute::Ints(vec![2, 1, 32])),
+        ("mixture_selections".into(), Attribute::Int(2)),
+    ]);
+    graph.insert_node(call);
+    let mut session = InferenceSession::builder()
+        .model_bytes(encode_gguf_model(&Model::new(&graph))?)
+        .execution_provider(provider)
+        .option("optimization", "none")
+        .build()?;
+    let claimed = session
+        .graph()
+        .nodes
+        .values()
+        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .flat_map(|body| body.nodes.values())
+        .any(|node| {
+            node.domain == onnx_runtime_ir::gguf_functions::DOMAIN
+                && node.op_type == onnx_runtime_ir::gguf_functions::PACKED_EXPERT_MLP
+        });
+    assert_eq!(claimed, direct);
+    let mut block = [1; 34];
+    block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    let bank = Tensor::from_raw(DataType::Uint8, vec![2176], &block.repeat(64))?;
+    let down = Tensor::from_raw(DataType::Uint8, vec![68], &block.repeat(2))?;
+    let x = Tensor::from_f32(&[1, 32], &[1. / 32.; 32])?;
+    let ids = Tensor::from_i64(&[1, 2], &[0, -1])?;
+    let mix = Tensor::from_f32(&[1, 2], &[0.75, 0.25])?;
+    let y = session.run(&[
+        ("x", &x),
+        ("gate", &bank),
+        ("ids", &ids),
+        ("up", &bank),
+        ("down", &down),
+        ("mix", &mix),
+    ])?;
+    assert!((y[0].to_vec_f32()[0] - 24. / (1. + (-1.0_f32).exp())).abs() < 1e-5);
+    Ok(())
+}
