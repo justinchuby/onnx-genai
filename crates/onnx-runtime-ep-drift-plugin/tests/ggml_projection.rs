@@ -1057,52 +1057,86 @@ fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
 
 #[test]
 fn ggml_per_route_projection_cpu() -> anyhow::Result<()> {
+    check_per_route_projection(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_per_route_projection_metal() -> anyhow::Result<()> {
+    check_per_route_projection(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_per_route_projection(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
     let weights: Vec<u8> = [1, 2, 3, 4]
         .into_iter()
         .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
         .collect();
-    let provider = Arc::new(CpuExecutionProvider::new()?);
-    for scaled in [false, true] {
-        let mut graph = graph(weights.clone(), true, [2, 2, 32], 4, "gguf:q8_0");
-        let id = graph.nodes.keys().next().unwrap();
-        let mut node = graph.node(id).clone();
-        let x = node.inputs[0].unwrap();
-        graph.value_mut(x).shape = static_shape([1, 3, 32]);
-        assert!(
-            ai_ggml::lower(&mut graph, &node)
-                .unwrap_err()
-                .contains("divide the route count")
-        );
-        graph.value_mut(x).shape = static_shape([1, 2, 32]);
-        if scaled {
-            let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2]));
-            graph.add_input(scale);
-            node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
-            node.inputs.push(Some(scale));
-            graph.replace_node(id, node);
-        }
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(provider.clone())
-            .build()?;
-        let input: Vec<f32> = [1., 2.].into_iter().flat_map(|value| [value; 32]).collect();
-        let x = Tensor::from_f32(&[1, 2, 32], &input)?;
+    for (tokens, slots, selections) in [(1, 2, 4), (2, 12, 24)] {
+        // The larger case crosses the modulo wrap within an eight-route Metal batch.
+        let activation: Vec<f32> = (1..=tokens * slots)
+            .flat_map(|value| [value as f32; 32])
+            .collect();
+        let x = Tensor::from_f32(&[tokens, slots, 32], &activation)?;
+        let routes: Vec<i32> = (0..tokens * selections)
+            .map(|route| [1, 0, 0, 1][route % 4])
+            .collect();
         let ids = Tensor::from_raw(
             DataType::Int32,
-            vec![1, 4],
-            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            vec![tokens, selections],
+            &routes
+                .iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect::<Vec<_>>(),
         )?;
         let scale = Tensor::from_f32(&[2], &[2., 0.5])?;
-        let mut inputs = vec![("x", &x), ("ids", &ids)];
-        if scaled {
-            inputs.push(("scale", &scale));
+        for scaled in [false, true] {
+            let mut graph = graph(weights.clone(), true, [2, 2, 32], selections, "gguf:q8_0");
+            let id = graph.nodes.keys().next().unwrap();
+            let mut node = graph.node(id).clone();
+            let x_id = node.inputs[0].unwrap();
+            graph.value_mut(node.inputs[2].unwrap()).shape = static_shape([tokens, selections]);
+            graph.value_mut(node.outputs[0].unwrap()).shape = static_shape([tokens, selections, 2]);
+            graph.value_mut(x_id).shape = static_shape([tokens, slots + 1, 32]);
+            assert!(
+                ai_ggml::lower(&mut graph, &node)
+                    .unwrap_err()
+                    .contains("divide the route count")
+            );
+            graph.value_mut(x_id).shape = static_shape([tokens, slots, 32]);
+            if scaled {
+                let scale_id =
+                    graph.create_named_value("scale", DataType::Float32, static_shape([2]));
+                graph.add_input(scale_id);
+                node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
+                node.inputs.push(Some(scale_id));
+                graph.replace_node(id, node);
+            }
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let mut inputs = vec![("x", &x), ("ids", &ids)];
+            if scaled {
+                inputs.push(("scale", &scale));
+            }
+            let expected: Vec<f32> = routes
+                .iter()
+                .enumerate()
+                .flat_map(|(route, &expert)| {
+                    let row = route / selections * slots + route % selections % slots;
+                    let factor = if scaled {
+                        [2., 0.5][expert as usize]
+                    } else {
+                        1.
+                    };
+                    [2 * expert + 1, 2 * expert + 2]
+                        .map(|weight| 32. * (row + 1) as f32 * weight as f32 * factor)
+                })
+                .collect();
+            assert_eq!(session.run(&inputs)?[0].to_vec_f32(), expected);
         }
-        let expected = if scaled {
-            [48., 64., 128., 256., 64., 128., 96., 128.]
-        } else {
-            [96., 128., 64., 128., 32., 64., 192., 256.]
-        };
-        assert_eq!(session.run(&inputs)?[0].to_vec_f32(), expected);
     }
     Ok(())
 }

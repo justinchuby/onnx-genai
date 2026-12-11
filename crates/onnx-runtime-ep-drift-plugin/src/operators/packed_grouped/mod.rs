@@ -3,6 +3,7 @@
 mod shader;
 
 use std::{
+    borrow::Cow,
     ffi::c_void,
     mem::MaybeUninit,
     sync::{
@@ -13,7 +14,7 @@ use std::{
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
-    packed_routed::packed_group_metadata_layout,
+    packed_routed::{packed_group_metadata_layout, packed_group_slot_metadata_layout},
 };
 use onnx_runtime_ir::{
     DataType, Node, RUNTIME_DOMAIN, Shape,
@@ -181,14 +182,15 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         || !matches!(node.outputs.as_slice(), [Some(_)])
         || shapes.len() != input_count
         || !matches!(shapes.get(..bank_count), Some([x, weights, indices, remaining @ ..])
-            if x.len() == 2 && weights.len() == 1 && indices.len() == 2
+            if (x.len() == 2 || (node.op_type == PACKED_OP && x.len() == 3))
+            && weights.len() == 1 && indices.len() == 2
             && remaining.iter().all(|shape| shape.len() == 1))
         || dtypes.len() != input_count
         || !matches!(dtypes.get(..bank_count), Some([DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..])
             if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
     {
         return Err(invalid(
-            "bind FLOAT [M,K], packed UINT8 gate weights, integer [M,S] routes and packed up weights when fused",
+            "bind FLOAT [M,K] (or [M,A,K] for one routed projection), packed UINT8 weights, and integer [M,S] routes",
         ));
     }
     Ok(())
@@ -418,6 +420,70 @@ unsafe extern "C" fn fill_selected_experts(
     }
 }
 
+struct ActivationWindow<'a> {
+    bytes: Cow<'a, [u8]>,
+    rows: usize,
+    origin: usize,
+    selections: usize,
+    slots: usize,
+}
+
+impl<'a> ActivationWindow<'a> {
+    fn new(
+        activation: &'a [u8],
+        row_bytes: usize,
+        selections: usize,
+        slots: usize,
+        first: usize,
+        count: usize,
+    ) -> Self {
+        let row = |route| Self::input_row(route, selections, slots);
+        let (mut origin, mut last) = (row(first), row(first + count - 1));
+        if slots > 1 {
+            // Modulo reuse can wrap inside the first or last token.
+            for route in first..first + count {
+                origin = origin.min(row(route));
+                last = last.max(row(route));
+            }
+        }
+        let rows = last - origin + 1;
+        if rows <= count {
+            return Self {
+                bytes: Cow::Borrowed(&activation[origin * row_bytes..(last + 1) * row_bytes]),
+                rows,
+                origin,
+                selections,
+                slots,
+            };
+        }
+        // Sparse windows can occur when a batch splits a token at the wrap.
+        // Keep the staged activation within the existing per-route byte bound.
+        let mut dense = Vec::with_capacity(count * row_bytes);
+        for route in first..first + count {
+            let row = row(route);
+            dense.extend_from_slice(&activation[row * row_bytes..(row + 1) * row_bytes]);
+        }
+        Self {
+            bytes: Cow::Owned(dense),
+            rows: count,
+            origin,
+            selections,
+            slots,
+        }
+    }
+
+    fn input_row(route: usize, selections: usize, slots: usize) -> usize {
+        route / selections * slots + (route % selections) % slots
+    }
+
+    fn local_row(&self, route: usize, offset: usize) -> usize {
+        match self.bytes {
+            Cow::Borrowed(_) => Self::input_row(route, self.selections, self.slots) - self.origin,
+            Cow::Owned(_) => offset,
+        }
+    }
+}
+
 impl Kernel for PackedGrouped {
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_weights = constants.get(1) == Some(&true)
@@ -442,7 +508,12 @@ impl Kernel for PackedGrouped {
         } else {
             OutputMetadata::tensor(output.dtype, output.shape)
         };
-        let layout = packed_group_metadata_layout(
+        let geometry = if self.up.is_some() {
+            packed_group_metadata_layout
+        } else {
+            packed_group_slot_metadata_layout
+        };
+        let layout = geometry(
             &self.metadata,
             &[facts(x), facts(gate), facts(indices)],
             std::slice::from_ref(&projection_output),
@@ -517,6 +588,10 @@ impl Kernel for PackedGrouped {
             return Ok(());
         }
         let activation = grouped_matmul::input_bytes(OP, x, "activation")?;
+        let activation_slots = match x.shape {
+            [_, slots, _] => *slots,
+            _ => 1,
+        };
         let weights = borrow_bank(gate)?;
         let output = &mut outputs[0];
         if !output.is_contiguous() || !output.device.is_host_accessible() {
@@ -542,7 +617,14 @@ impl Kernel for PackedGrouped {
             let first_token = first / layout.selections;
             let end_token = (first + chunk.len() - 1) / layout.selections + 1;
             let row_bytes = layout.k * 4;
-            let activation_rows = &activation[first_token * row_bytes..end_token * row_bytes];
+            let window = ActivationWindow::new(
+                activation,
+                row_bytes,
+                layout.selections,
+                activation_slots,
+                first,
+                chunk.len(),
+            );
             for (offset, &expert) in chunk.iter().enumerate() {
                 let slot = selected
                     .iter()
@@ -551,18 +633,17 @@ impl Kernel for PackedGrouped {
                         selected.push(expert);
                         selected.len() - 1
                     });
-                let token = (first + offset) / layout.selections;
-                route_slots.extend([slot as i32, (token - first_token) as i32]);
+                route_slots.extend([slot as i32, window.local_row(first + offset, offset) as i32]);
             }
             let selected_bytes = selected.len() * self.expert_bytes;
             let token_count = end_token - first_token;
-            let key = [chunk.len(), selected_bytes, token_count];
+            let key = [chunk.len(), selected_bytes, window.rows];
             if compiled.as_ref().is_none_or(|tile| tile.key != key) {
                 let rows = chunk.len() as i32;
                 let handle = builder::packed_projection(
                     &self.backend.builder_api,
                     self.subgroup,
-                    [1, 1, token_count as i32, layout.k as i32],
+                    [1, 1, window.rows as i32, layout.k as i32],
                     [1, 1, 1, 2 * rows],
                     [1, 1, 1, (selected_bytes / 4) as i32],
                     [1, 1, rows, layout.n as i32],
@@ -602,7 +683,7 @@ impl Kernel for PackedGrouped {
             if self.immutable_weights {
                 tile.resident.retain_slots(&mut selected, &mut route_slots);
             }
-            let activation_words = WordInput::new(activation_rows);
+            let activation_words = WordInput::new(&window.bytes);
             let experts = SelectedExperts {
                 gate: weights,
                 up,

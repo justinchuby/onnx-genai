@@ -24,9 +24,11 @@ order. A backend may decline unsupported formats or geometries.
 
 For `[M,K]`, each route uses the token's shared activation. For
 `[M,A,K]`, route slot `s` reads activation slot `s % A`, matching ggml
-`MUL_MAT_ID`. `A` is positive and divides `S`. Native CPU supports
-both layouts. Drift currently accepts the rank-two layout. Expert IDs
-remain nonnegative. Use `MulMatIdExt-1` for weight scaling. ggml enum
+`MUL_MAT_ID`. `A` is positive and divides `S`. Native CPU and Drift Metal
+support both layouts for `MulMatId` and `MulMatIdExt`. Metal borrows
+a contiguous window of activation rows when it fits the batch budget.
+If modulo reuse makes the window too wide, it stages the referenced
+rows within that budget. Expert IDs remain nonnegative. Use `MulMatIdExt-1` for weight scaling. ggml enum
 values, pointers, strides, and opaque op parameter arrays have no wire
 representation in this domain.
 

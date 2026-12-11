@@ -187,11 +187,13 @@ buffer and a shader whose grid covers just the updated rows.
   ggml reference for all 27 registered packed codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the
   selected rows. The test makes no claim about full-bank upload traffic.
-- `ggml_per_route_projection_cpu` checks two different activation slots
-  reused across four routes. Both packed CPU results, with and without
-  per-expert scaling, match pinned ggml CPU with equivalent FLOAT
-  weights exactly. The loader rejects a slot count that does not divide
-  the route count.
+- `ggml_per_route_projection_cpu` and `ggml_per_route_projection_metal`
+  check two slots across four routes and 12 slots across 24 routes per
+  token. The latter has two tokens and crosses a modulo wrap inside a
+  Metal batch. The tests cover per-expert scaling and reject a slot
+  count that does not divide the route count. The four-route expected
+  values were checked against pinned ggml CPU with equivalent FLOAT
+  weights.
 - `ggml_scaled_projection_cpu` checks scalar, singleton, per-expert,
   and per-channel-per-expert scales using packed Q8_0 weights and a
   repeated, nonmonotonic route sequence. Direct pinned ggml CPU
