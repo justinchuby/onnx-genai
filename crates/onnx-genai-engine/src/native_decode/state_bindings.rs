@@ -82,11 +82,9 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
 
     let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
     let scatter = producer_of(output)?;
-    if !scatter.domain.is_empty()
-        || scatter.op_type != "ScatterElements"
+    if !scatter.is_default_domain()
         || !scatter.overload.is_empty()
-        || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
-        || scatter.attributes.get("reduction").is_some()
+        || !matches!(scatter.attr("axis"), Some(Attribute::Int(2)))
         || scatter.inputs.first().copied().flatten() != Some(input)
     {
         return None;
@@ -96,18 +94,68 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
     if private_incoming_use(body, input)? != (scatter.id, 0) {
         return None;
     }
-    let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
-    let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
-    let slot = unsqueeze.inputs.first().copied().flatten()?;
-    (expand.domain.is_empty()
-        && expand.op_type == "Expand"
-        && expand.overload.is_empty()
-        && unsqueeze.domain.is_empty()
-        && unsqueeze.op_type == "Unsqueeze"
-        && unsqueeze.overload.is_empty()
-        && body.inputs.contains(&slot)
-        && body.value(slot).name.as_deref() == Some(positions))
-    .then_some(())
+    let slot = match scatter.op_type.as_str() {
+        "TensorScatter" => {
+            if !body
+                .effective_opset(scatter)
+                .is_some_and(|version| version >= 24)
+                || scatter.attr("mode").is_some_and(
+                    |mode| !matches!(mode, Attribute::String(mode) if mode == b"linear"),
+                )
+            {
+                return None;
+            }
+            let [Some(_), Some(update), Some(indices)] = scatter.inputs.as_slice() else {
+                return None;
+            };
+            // Validate the writer's extent independently of the position shape:
+            // TensorScatter starts at one scalar but can write many rows.
+            if !matches!(
+                body.value(*update).tensor_shape()?.as_slice(),
+                [_, _, Dim::Static(1), _]
+            ) {
+                return None;
+            }
+            let gather = producer_of(*indices)?;
+            let [Some(slot), Some(index)] = gather.inputs.as_slice() else {
+                return None;
+            };
+            let Some(onnx_runtime_ir::WeightRef::Inline(index_value)) =
+                body.initializers.get(index)
+            else {
+                return None;
+            };
+            if !gather.is_default_domain()
+                || gather.op_type != "Gather"
+                || !gather.overload.is_empty()
+                || !matches!(gather.attr("axis"), Some(Attribute::Int(1)))
+                || !body.is_constant_initializer(*index)
+                || !index_value.dims.is_empty()
+                || index_value.dtype != DataType::Int64
+                || index_value.data.as_slice() != [0; 8]
+            {
+                return None;
+            }
+            *slot
+        }
+        "ScatterElements" if scatter.attr("reduction").is_none() => {
+            let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
+            let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
+            if !expand.is_default_domain()
+                || expand.op_type != "Expand"
+                || !expand.overload.is_empty()
+                || !unsqueeze.is_default_domain()
+                || unsqueeze.op_type != "Unsqueeze"
+                || !unsqueeze.overload.is_empty()
+            {
+                return None;
+            }
+            unsqueeze.inputs.first().copied().flatten()?
+        }
+        _ => return None,
+    };
+    (body.inputs.contains(&slot) && body.value(slot).name.as_deref() == Some(positions))
+        .then_some(())
 }
 
 impl NativeStateBindings {
@@ -707,7 +755,6 @@ mod fixed_slot_tests {
         ));
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
     }
-
     #[test]
     fn fixed_slot_scatter_rejects_lexical_reads_of_the_incoming_version() {
         let (mut body, past, present) = scatter_graph();
@@ -847,5 +894,62 @@ mod fixed_slot_tests {
         assert_eq!(session.run(&inputs)?[0].to_vec_f32(), [1., 2., 17., 4.]);
         assert_eq!(past.to_vec_f32(), history);
         Ok(())
+    }
+
+    #[test]
+    fn fixed_slot_tensor_scatter_checks_the_actual_write_extent_and_mode() {
+        for (rows, mode, index, expected) in [
+            (1, "linear", 0_i64, true),
+            (2, "linear", 0, false),
+            (1, "circular", 0, false),
+            (1, "linear", 1, false),
+        ] {
+            let mut body = Graph::new();
+            body.opset_imports.insert(String::new(), 29);
+            let past = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
+            let present = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
+            let positions =
+                body.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
+            let first = body.create_value(DataType::Int64, static_shape([]));
+            body.set_initializer(
+                first,
+                onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Int64,
+                        vec![],
+                        index.to_le_bytes().to_vec(),
+                    ),
+                )),
+            );
+            let offset = body.create_value(DataType::Int64, static_shape([1]));
+            let update = body.create_value(DataType::Float16, static_shape([1, 2, rows, 4]));
+            body.add_input(past);
+            body.add_input(positions);
+            body.add_input(update);
+            body.add_output(present);
+            let mut gather = Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(positions), Some(first)],
+                vec![offset],
+            );
+            gather.attributes.insert("axis".into(), Attribute::Int(1));
+            body.insert_node(gather);
+            let mut scatter = Node::new(
+                NodeId(1),
+                "TensorScatter",
+                vec![Some(past), Some(update), Some(offset)],
+                vec![present],
+            );
+            scatter.attributes.insert("axis".into(), Attribute::Int(2));
+            scatter
+                .attributes
+                .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+            body.insert_node(scatter);
+            assert_eq!(
+                fixed_slot_body(&body, past, present, "positions").is_some(),
+                expected
+            );
+        }
     }
 }
