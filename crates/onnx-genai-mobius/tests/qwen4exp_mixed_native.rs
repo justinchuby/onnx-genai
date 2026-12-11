@@ -95,6 +95,69 @@ fn qwen4_mixed_original_storage_task_native_whole_eos_chunks_all_states() {
     }
 }
 #[test]
+fn qwen4_mixed_ai_ggml_packed_projections_and_complete_state() {
+    let bytes = MixedQwen4Fixture::new().single_file();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let (_, _, whole) = task::run_with_graph(&path, &[7], &TOKENS, encode_packed_ops);
+    let (_, _, chunked) = task::run_with_graph(&path, &[2, 1, 2, 2], &TOKENS, encode_packed_ops);
+    check_independent_reference(&bytes, &whole, &chunked);
+}
+
+// Exercise the wire boundary on the original packed GGUF bindings. This
+// fixture changes only equivalent packed operators in the generated graph.
+fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) {
+    use onnx_runtime_ir::{ai_ggml, quantized_grouped};
+
+    let captured: BTreeSet<_> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    let mut grouped = 0;
+    let mut candidates = BTreeSet::new();
+    for id in graph.nodes.keys().collect::<Vec<_>>() {
+        let root = graph.node(id);
+        if let Ok((decoded, mut wire)) = quantized_grouped::recognize_packed(graph, root) {
+            wire.op_type = ai_ggml::MUL_MAT_ID.into();
+            wire.version = None;
+            wire.domain = ai_ggml::DOMAIN.into();
+            wire.attributes.remove("output_dtype");
+            graph.replace_node(id, wire);
+            candidates.extend(decoded);
+            grouped += 1;
+        }
+    }
+    for id in candidates {
+        if graph.node(id).output_values().all(|output| {
+            graph.uses(output).is_empty()
+                && !graph.outputs.contains(&output)
+                && !captured.contains(&output)
+        }) {
+            graph.remove_node(id);
+        }
+    }
+    let mut decoded = 0;
+    for id in graph.nodes.keys().collect::<Vec<_>>() {
+        let node = graph.node(id);
+        if node.op_type == "DequantizePacked" && node.is_default_domain() {
+            let mut wire = node.clone();
+            wire.op_type = ai_ggml::DEQUANTIZE.into();
+            wire.domain = ai_ggml::DOMAIN.into();
+            wire.version = None;
+            graph.replace_node(id, wire);
+            decoded += 1;
+        }
+    }
+    graph
+        .opset_imports
+        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+    assert!(grouped > 0, "fixture must exercise ai.ggml MulMatId");
+    assert!(decoded > 0, "fixture must exercise ai.ggml Dequantize");
+}
+
+#[test]
 fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
     let bytes = MixedQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();

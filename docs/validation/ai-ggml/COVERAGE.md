@@ -83,6 +83,17 @@ scalar layouts. Removed IDs are excluded.
 | `OutProd` | Native CPU and strict Metal match ggml CPU reference outputs for all 26 admitted packed encodings, with two blocks per row, three contraction rows and two batch axes. Both tests reject Q8_1 and Q8_K, which have no pinned ggml OutProd kernel. | Full GGUF model parity remains separate from this operator fixture. |
 | `SetRows` | Functional row updates and device execution are tested. | Prove physical in-place Metal cache updates separately. |
 
+## Complete mixed GGUF fixture
+
+`qwen4_mixed_ai_ggml_packed_projections_and_complete_state` builds the
+original synthetic Qwen4 GGUF with Q4_K, Q8_0 and IQ4_NL tensors. The
+fixture re-encodes recognized packed grouped projections as
+`ai.ggml::MulMatId` and remaining packed dequantizers as
+`ai.ggml::Dequantize` before Native CPU import. Both the whole-prompt
+and chunked schedules compare every logit, hidden value and all eight
+state ports against the existing independent NumPy reference for the
+same GGUF bytes. Real-checkpoint llama.cpp parity remains separate.
+
 ## Source-backed priorities
 
 - Exercise `AddId` within full MoE graph exports for the gate, up, and down

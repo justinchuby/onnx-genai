@@ -714,3 +714,8 @@ Run `"$FIXTURE/ggml_projection" --packed-get-rows` for eight row values
 from a four-batch Q4_0 table. Each value repeats across a full block.
 The Rust fixture also verifies rank-three selection, local negative
 indices and rejection of IDs that would spill into another batch.
+
+The complete mixed GGUF fixture runs with
+`cargo test --locked -p onnx-genai-mobius --test qwen4exp_mixed_native qwen4_mixed_ai_ggml_packed_projections_and_complete_state`.
+It uses the original keyed checkpoint and the independent NumPy oracle
+for both whole and cached chunked execution.
