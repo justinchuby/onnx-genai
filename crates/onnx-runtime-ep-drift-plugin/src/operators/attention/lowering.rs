@@ -911,11 +911,33 @@ MAIN_FUNCTION($0) {{
     bool nonfinite = false;
     float nan_value = 0.0f;
 "#);
-    let softmax_end = SOFTMAX_END
-        .replacen("slice < args.scores.Slices()", "slice < active_blocks", 1)
-        .replace("\n  for (int slice = 0; slice < args.scores.Slices();", "\n  int output_blocks = nonfinite ? args.scores.Slices() : active_blocks;\n  for (int slice = 0; slice < output_blocks;")
-        .replace("args.output::zero_value", "ucl::Init<float4>(0.0f)")
-        .replace("args.output.Write(result, x, y, slice, 0);", "probabilities[slice] = result; if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = slice + 1;");
+    // Keep each exponential in the shared row for the normalization pass.
+    let softmax_end = format!(r#"
+    for (int block = 0; block < active_blocks; ++block) {{
+      float4 scores = probabilities[block];
+      float4 factors = float4(0.0f);
+      for (int lane = 0; lane < 4; ++lane) {{
+        factors[lane] = maximum_infinite ? (scores[lane] == maximum ? 1.0f : 0.0f)
+                                        : exp(scores[lane] - maximum);
+        total += factors[lane];
+      }}
+      probabilities[block] = factors;
+    }}
+  }}
+  int output_blocks = nonfinite ? {blocks} : active_blocks;
+  for (int block = 0; block < output_blocks; ++block) {{
+    float4 result = float4(0.0f);
+    if (nonfinite) {{
+      result = float4(nan_value);
+    }} else if (total > 0.0f) {{
+      float4 factors = probabilities[block];
+      for (int lane = 0; lane < 4; ++lane) result[lane] = factors[lane] / total;
+    }}
+    probabilities[block] = result;
+    if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = block + 1;
+  }}
+}}
+"#);
     let read_value = flat_value.map_or_else(
         || "args.values.Read(token, value_head, slice, 0)".to_owned(),
         |(_, storage)| flat_cache_read("values", &format!("value_head * {keys} + token"), "slice", width, storage),
@@ -935,7 +957,6 @@ MAIN_FUNCTION($0) {{
 }}
 "#);
     let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end].concat()
-        .replace("args.scores.Slices()", &blocks.to_string())
         .replace("args.scores.Channels()", &keys.to_string())
         .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
