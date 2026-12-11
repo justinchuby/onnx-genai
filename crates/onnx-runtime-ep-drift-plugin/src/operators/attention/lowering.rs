@@ -572,11 +572,70 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
     let [_, kh, k, key_width] = flat_key.map_or_else(|| B::shape(&key), |(shape, _)| shape);
+    // A score slice covers four keys. Reuse the query read across valid
+    // lanes while retaining the order of the depth reduction for each key.
+    let reuse_query = q == 1
+        && key_width % 4 == 0
+        && k % 4 == 0
+        && o.lengths.is_none()
+        && !o.causal
+        && !o.bfloat
+        && !o.exporter_bias
+        && !o.empty_external_bias
+        && o.padding.is_none()
+        && o.window <= 0
+        && o.softcap == 0.0;
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let mut code = String::from(SCORE_START);
     if let Some(limit) = mask_limit {
         inputs.push((c"limit", limit));
         code.push_str("if (slice >= args.limit.Read(0, 0, 0, 0).x) return;\n");
+    }
+    if reuse_query
+        && o.mask.as_ref().is_some_and(|mask| {
+            mask.boolean && !mask.scalar && B::shape(&mask.tensor)[3] == k
+        })
+    {
+        let mask = o.mask.expect("reuse query requires a boolean mask");
+        inputs.push((c"mask", mask.tensor));
+        let scale = literal(if o.split_scale { o.scale.sqrt() } else { 1.0 });
+        let score_scale = literal(if o.split_scale { 1.0 } else { o.scale });
+        let neg_inf = literal(f32::NEG_INFINITY);
+        let mb = if mask.batches == 1 { "0" } else { "batch" };
+        let mh = if mask.heads == 1 { "0" } else { "head % args.query_heads" };
+        let read_key = flat_key.map_or_else(
+            || "args.key.Read(kpos, key_head, d, 0)".to_owned(),
+            |(_, storage)| {
+                flat_cache_read("key", &format!("key_head * {k} + kpos"), "d", key_width, storage)
+            },
+        );
+        code.push_str(&format!(r#"
+  int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);
+  float4 result = ucl::Init<float4>(0.0f);
+  if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
+    for (int d = 0; d < args.query.Slices(); ++d) {{
+      float4 q = args.query.Read(qpos, head, d, 0) * {scale};
+      #pragma unroll
+      for (int lane = 0; lane < 4; ++lane) {{
+        if (visible[lane] != 0) {{
+          int kpos = slice * 4 + lane;
+          float4 key = {read_key} * {scale};
+          result[lane] += dot(q, key);
+        }}
+      }}
+    }}
+  }}
+  for (int lane = 0; lane < 4; ++lane) {{
+    result[lane] = visible[lane] == 0 ? {neg_inf} : result[lane] * {score_scale};
+  }}
+  args.output.Write(result, qpos, head, slice, 0);
+}}
+"#));
+        code = specialize(code, &[
+            ("query_heads", o.query_heads), ("head_group", h / kh),
+            ("causal_offset", 0), ("mask_heads", mask.heads),
+        ]);
+        return builder.emit_attention(&inputs, [b, h, q, k], None, &code);
     }
     if let Some(lengths) = o.lengths {
         inputs.push((c"lengths", lengths));

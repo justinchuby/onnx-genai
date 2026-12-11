@@ -2747,6 +2747,64 @@ fn metal_v5_whole_graph_boolean_attention() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let q = value(&mut graph, 0, [1, 1, 1, 4]);
+    let k = value(&mut graph, 1, [1, 1, 8, 4]);
+    let v = value(&mut graph, 2, [1, 1, 8, 4]);
+    let visibility = value(&mut graph, 3, [1, 1, 1, 8]);
+    let zero = graph.create_value(DataType::Float32, static_shape([]));
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, 8]));
+    let output = value(&mut graph, 5, [1, 1, 1, 4]);
+    for id in [q, k, v, visibility, zero] {
+        graph.add_input(id);
+    }
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(visibility), Some(zero)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![output],
+    ));
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut buffers = vec![
+        vec![1., 0., 0., 0.],
+        vec![f32::NAN; 32],
+        vec![0.; 32],
+        vec![0.; 8],
+        vec![0.],
+        vec![0.; 4],
+    ];
+    buffers[1][4..8].copy_from_slice(&[1., 0., 0., 0.]);
+    buffers[1][24..28].copy_from_slice(&[-1., 0., 0., 0.]);
+    buffers[2][4..8].fill(2.);
+    buffers[2][24..28].fill(6.);
+    buffers[3][1] = 1.;
+    buffers[3][6] = 1.;
+    host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
+    let expected = (2.0 * 1.0_f32.exp() + 6.0) / (1.0_f32.exp() + 1.0);
+    assert!(buffers[5].iter().all(|x| (x - expected).abs() < 2e-6));
+    buffers[3][6] = 0.;
+    host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
+    assert_eq!(buffers[5], [2.; 4]);
+    buffers[3][1] = 0.;
+    host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
+    assert_eq!(buffers[5], [0.; 4]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
 
