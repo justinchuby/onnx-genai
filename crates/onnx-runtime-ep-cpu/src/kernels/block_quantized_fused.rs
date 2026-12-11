@@ -177,32 +177,6 @@ fn parse_bank_arithmetics(
     Ok((base, arithmetics))
 }
 
-/// Operators without an integer executor arm fail closed on any integer bank.
-fn parse_and_require_fp32_arithmetics(
-    op: &str,
-    node: &Node,
-    expected_banks: usize,
-) -> Result<Vec<FusedBankArithmetic>> {
-    let (base, arithmetics) = parse_bank_arithmetics(op, node, expected_banks)?;
-    if let Some((idx, mode)) = arithmetics
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|&(_, m)| m != FusedBankArithmetic::Float32)
-    {
-        return Err(op_err(
-            op,
-            format!(
-                "bank {idx} specifies integer activation arithmetic '{}' (node activation_arithmetic='{}'), \
-                 which is not supported by the FP32 executor arm; wire the matching integer executor arm or emit float32 arithmetic",
-                mode.as_str(),
-                base.name()
-            ),
-        ));
-    }
-    Ok(arithmetics)
-}
-
 fn activation_arithmetic(mode: FusedBankArithmetic) -> ActivationArithmetic {
     match mode {
         FusedBankArithmetic::Float32 => ActivationArithmetic::Float32,
@@ -257,26 +231,7 @@ impl QuantizedActivations {
             if entries.iter().any(|entry| entry.0 == dot.arithmetic()) {
                 continue;
             }
-            let overflow = || {
-                op_err(
-                    op,
-                    format!(
-                        "{} quantized activation storage for rows={rows}, K={k} overflows usize; reduce the batch or sequence length",
-                        dot.arithmetic().name()
-                    ),
-                )
-            };
-            let stride = dot.activation_bytes(k).ok_or_else(overflow)?;
-            let mut bytes = vec![0u8; stride.checked_mul(rows).ok_or_else(overflow)?];
-            if stride > 0 {
-                for (row, (values, target)) in x
-                    .chunks_exact(k)
-                    .zip(bytes.chunks_exact_mut(stride))
-                    .enumerate()
-                {
-                    dot.quantize(row, values, target)?;
-                }
-            }
+            let (bytes, stride) = quantize_rows(op, *dot, x, rows, k)?;
             entries.push((dot.arithmetic(), stride, bytes));
         }
         Ok(Self { entries })
@@ -292,12 +247,110 @@ impl QuantizedActivations {
     }
 }
 
+/// Quantize `rows` activation rows of depth `k` once under `dot`'s arithmetic;
+/// returns the bytes and the per-row stride.
+fn quantize_rows(
+    op: &str,
+    dot: IntegerRowDot,
+    x: &[f32],
+    rows: usize,
+    k: usize,
+) -> Result<(Vec<u8>, usize)> {
+    let overflow = || {
+        op_err(
+            op,
+            format!(
+                "{} quantized activation storage for rows={rows}, K={k} overflows usize; reduce the batch or sequence length",
+                dot.arithmetic().name()
+            ),
+        )
+    };
+    let stride = dot.activation_bytes(k).ok_or_else(overflow)?;
+    let mut bytes = vec![0u8; stride.checked_mul(rows).ok_or_else(overflow)?];
+    if stride > 0 {
+        for (row, (values, target)) in x
+            .chunks_exact(k)
+            .zip(bytes.chunks_exact_mut(stride))
+            .enumerate()
+        {
+            dot.quantize(row, values, target)?;
+        }
+    }
+    Ok((bytes, stride))
+}
+
+/// Run `strip(col_start, col_len)` over `0..n` in bounded parallel column tiles
+/// (or one serial strip), returning the first error.
+fn run_col_strips(
+    n: usize,
+    rows: usize,
+    k: usize,
+    shard_limit: usize,
+    strip: impl Fn(usize, usize) -> Result<()> + Sync,
+) -> Result<()> {
+    let Some(chunk_cols) = choose_fused_col_chunk(n, rows, k, shard_limit) else {
+        return strip(0, n);
+    };
+    let err_slot = std::sync::Mutex::new(None::<EpError>);
+    run_bounded_fused_tiles(shard_limit, n.div_ceil(chunk_cols), |idx| {
+        let col_start = idx * chunk_cols;
+        if let Err(e) = strip(col_start, (n - col_start).min(chunk_cols)) {
+            let mut guard = err_slot.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(e);
+            }
+        }
+    });
+    err_slot.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+/// Integer projection of a freshly produced `input [rows, k]` into
+/// `dst [rows, n]`: quantizes `input` once (after its producer finished),
+/// then every output equals standalone integer `dot + bias`.
+#[allow(clippy::too_many_arguments)]
+fn project_integer_bank(
+    op: &str,
+    dot: IntegerRowDot,
+    format: BlockFormat,
+    packed: &[u8],
+    input: &[f32],
+    rows: usize,
+    k: usize,
+    n: usize,
+    bias: Option<&[f32]>,
+    dst: SendMutPtr,
+    shard_limit: usize,
+) -> Result<()> {
+    let (activations, stride) = quantize_rows(op, dot, input, rows, k)?;
+    let row_bytes = k.div_ceil(format.qk()) * format.block_bytes();
+    run_col_strips(n, rows, k, shard_limit, |col_start, col_len| {
+        let ptr = dst;
+        // SAFETY: column strips are disjoint and `dst` owns `rows * n` floats.
+        unsafe {
+            integer_col_strip(
+                dot,
+                packed,
+                row_bytes,
+                &activations,
+                stride,
+                rows,
+                bias,
+                col_start,
+                col_len,
+                n,
+                col_start,
+                ptr.0,
+            )
+        }
+    })
+}
+
 /// Integer counterpart of `project_col_strip_serial`: each output equals the
 /// standalone BlockQuantizedMatMul integer result (`dot + bias`) bit for bit.
 ///
 /// # Safety
 /// `dst_ptr` must be valid for exclusive writes at
-/// `row * dst_stride + (col_start..col_start + col_len)` for every `row < rows`.
+/// `row * dst_stride + dst_col_offset + (0..col_len)` for every `row < rows`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn integer_col_strip(
     dot: IntegerRowDot,
@@ -310,6 +363,7 @@ unsafe fn integer_col_strip(
     col_start: usize,
     col_len: usize,
     dst_stride: usize,
+    dst_col_offset: usize,
     dst_ptr: *mut f32,
 ) -> Result<()> {
     for feature in col_start..col_start + col_len {
@@ -319,7 +373,9 @@ unsafe fn integer_col_strip(
             let activation = &activations[row * activation_stride..(row + 1) * activation_stride];
             let value = dot.dot(feature, weights, activation)? + bias;
             // SAFETY: the caller owns this row/column strip exclusively.
-            unsafe { *dst_ptr.add(row * dst_stride + feature) = value };
+            unsafe {
+                *dst_ptr.add(row * dst_stride + dst_col_offset + feature - col_start) = value
+            };
         }
     }
     Ok(())
@@ -719,6 +775,7 @@ impl BlockQuantizedMultiMatMulKernel {
                             col_start,
                             col_len,
                             self.ns[b],
+                            col_start,
                             ptr.0,
                         )
                     }
@@ -848,6 +905,7 @@ struct SwiGluConfig {
     n: usize,
     has_down: bool,
     formats: Vec<BlockFormat>,
+    integer: Vec<Option<IntegerRowDot>>,
 }
 
 fn parse_swiglu_config(node: &Node) -> Result<SwiGluConfig> {
@@ -872,13 +930,15 @@ fn parse_swiglu_config(node: &Node) -> Result<SwiGluConfig> {
     }
     let expected_banks = if has_down { 3 } else { 2 };
     let formats = parse_formats_attr(OP_SWIGLU, node, expected_banks)?;
-    let _arith = parse_and_require_fp32_arithmetics(OP_SWIGLU, node, expected_banks)?;
+    let (_, arithmetics) = parse_bank_arithmetics(OP_SWIGLU, node, expected_banks)?;
+    let integer = bank_integer_dots(OP_SWIGLU, &arithmetics, &formats)?;
     Ok(SwiGluConfig {
         k,
         n_ff,
         n,
         has_down,
         formats,
+        integer,
     })
 }
 
@@ -890,6 +950,8 @@ pub struct BlockQuantizedSwiGluKernel {
     fmt_gate: BlockFormat,
     fmt_up: BlockFormat,
     fmt_down: Option<BlockFormat>,
+    /// Per-bank integer executors `[gate, up, down?]`; `None` = float32 bank.
+    integer: Vec<Option<IntegerRowDot>>,
 }
 
 pub struct BlockQuantizedSwiGluFactory;
@@ -919,6 +981,7 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
             } else {
                 None
             },
+            integer: cfg.integer,
         }))
     }
 }
@@ -1115,6 +1178,68 @@ impl BlockQuantizedSwiGluKernel {
         const ROW_STEP: usize = 16;
         const SUB_COLS: usize = 64; // Multiple of `COL_ALIGN = 16` and `NC = 8`.
         let force_multirow = rows >= 3;
+        let gate_int = self.integer[0];
+        let up_int = self.integer[1];
+        // `x` is quantized once per distinct arithmetic shared by gate and up.
+        let x_quant = QuantizedActivations::new(OP_SWIGLU, &self.integer[..2], &x, rows, self.k)?;
+        let gate_row_bytes = self.k.div_ceil(self.fmt_gate.qk()) * self.fmt_gate.block_bytes();
+        let up_row_bytes = self.k.div_ceil(self.fmt_up.qk()) * self.fmt_up.block_bytes();
+        // Writes one `mr x sub` gate/up tile from float32 or quantized `x` rows.
+        let project_tile = |dot: Option<IntegerRowDot>,
+                            fmt: BlockFormat,
+                            meta: PackedProjectionRows,
+                            packed: &[u8],
+                            row_bytes: usize,
+                            bias: Option<&[f32]>,
+                            row_base: usize,
+                            mr: usize,
+                            c0: usize,
+                            sub: usize,
+                            tile: *mut f32|
+         -> Result<()> {
+            match dot {
+                Some(dot) => {
+                    let (acts, stride) = x_quant.rows(dot.arithmetic());
+                    // SAFETY: `tile` holds `mr * sub` floats; row slice starts at `row_base`.
+                    unsafe {
+                        integer_col_strip(
+                            dot,
+                            packed,
+                            row_bytes,
+                            &acts[row_base * stride..],
+                            stride,
+                            mr,
+                            bias,
+                            c0,
+                            sub,
+                            sub,
+                            0,
+                            tile,
+                        )
+                    }
+                }
+                None => {
+                    let x_sub = &x[row_base * self.k..(row_base + mr) * self.k];
+                    // SAFETY: `tile` holds `mr * sub` floats.
+                    unsafe {
+                        project_col_strip_serial(
+                            fmt,
+                            meta,
+                            x_sub,
+                            mr,
+                            force_multirow,
+                            self.k,
+                            bias,
+                            c0,
+                            sub,
+                            sub,
+                            0,
+                            tile,
+                        )
+                    }
+                }
+            }
+        };
 
         let compute_swiglu_strip = |col_start: usize, col_len: usize| -> Result<()> {
             let mut gate_tile = [0.0f32; ROW_STEP * SUB_COLS];
@@ -1124,43 +1249,38 @@ impl BlockQuantizedSwiGluKernel {
 
             for row_base in (0..rows).step_by(ROW_STEP) {
                 let mr = (rows - row_base).min(ROW_STEP);
-                let x_sub = &x[row_base * self.k..(row_base + mr) * self.k];
                 let mut c0 = col_start;
                 let col_end = col_start + col_len;
                 while c0 < col_end {
                     let sub = (col_end - c0).min(SUB_COLS);
                     let tile_elems = mr * sub;
-                    // SAFETY: `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
-                    unsafe {
-                        project_col_strip_serial(
-                            self.fmt_gate,
-                            gate_meta,
-                            x_sub,
-                            mr,
-                            force_multirow,
-                            self.k,
-                            b_gate.as_deref(),
-                            c0,
-                            sub,
-                            sub,
-                            0,
-                            gate_tile.as_mut_ptr(),
-                        )?;
-                        project_col_strip_serial(
-                            self.fmt_up,
-                            up_meta,
-                            x_sub,
-                            mr,
-                            force_multirow,
-                            self.k,
-                            b_up.as_deref(),
-                            c0,
-                            sub,
-                            sub,
-                            0,
-                            up_tile.as_mut_ptr(),
-                        )?;
-                    }
+                    // `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
+                    project_tile(
+                        gate_int,
+                        self.fmt_gate,
+                        gate_meta,
+                        &w_gate[..],
+                        gate_row_bytes,
+                        b_gate.as_deref(),
+                        row_base,
+                        mr,
+                        c0,
+                        sub,
+                        gate_tile.as_mut_ptr(),
+                    )?;
+                    project_tile(
+                        up_int,
+                        self.fmt_up,
+                        up_meta,
+                        &w_up[..],
+                        up_row_bytes,
+                        b_up.as_deref(),
+                        row_base,
+                        mr,
+                        c0,
+                        sub,
+                        up_tile.as_mut_ptr(),
+                    )?;
                     silu_f32_chunk(&gate_tile[..tile_elems], &mut silu_tile[..tile_elems]);
                     for r in 0..mr {
                         // SAFETY: Each tile owns disjoint columns `c0..c0 + sub` in every row.
@@ -1205,7 +1325,26 @@ impl BlockQuantizedSwiGluKernel {
         }
 
         // Stage 2: Optional `down` projection directly from L2-hot `hidden_slice` into `out_ptr`.
-        if let (Some(fmt_down), Some(w_down_bytes)) = (self.fmt_down, w_down.as_deref()) {
+        // An integer down bank quantizes the freshly produced hidden intermediate.
+        if let (Some(fmt_down), Some(w_down_bytes), Some(Some(down_dot))) = (
+            self.fmt_down,
+            w_down.as_deref(),
+            self.integer.get(2).copied(),
+        ) {
+            project_integer_bank(
+                OP_SWIGLU,
+                down_dot,
+                fmt_down,
+                w_down_bytes,
+                hidden_slice,
+                rows,
+                self.n_ff,
+                self.n,
+                b_down.as_deref(),
+                SendMutPtr(out_ptr),
+                shard_limit,
+            )?;
+        } else if let (Some(fmt_down), Some(w_down_bytes)) = (self.fmt_down, w_down.as_deref()) {
             let down_meta = PackedProjectionRows::new(
                 fmt_down,
                 w_down_bytes,
@@ -1333,6 +1472,7 @@ struct ShortConvConfig {
     has_out_proj: bool,
     conv_activation: ShortConvActivation,
     formats: Vec<BlockFormat>,
+    integer: Vec<Option<IntegerRowDot>>,
 }
 
 fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
@@ -1414,7 +1554,8 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
 
     let expected_banks = if has_out_proj { 2 } else { 1 };
     let formats = parse_formats_attr(OP_SHORTCONV, node, expected_banks)?;
-    let _arith = parse_and_require_fp32_arithmetics(OP_SHORTCONV, node, expected_banks)?;
+    let (_, arithmetics) = parse_bank_arithmetics(OP_SHORTCONV, node, expected_banks)?;
+    let integer = bank_integer_dots(OP_SHORTCONV, &arithmetics, &formats)?;
 
     Ok(ShortConvConfig {
         k,
@@ -1427,6 +1568,7 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
         has_out_proj,
         conv_activation,
         formats,
+        integer,
     })
 }
 
@@ -1442,6 +1584,9 @@ pub struct BlockQuantizedShortConvKernel {
     conv_activation: ShortConvActivation,
     fmt_in: BlockFormat,
     fmt_out: Option<BlockFormat>,
+    /// Per-bank integer executors `[in, out?]`; `None` = float32 bank. The
+    /// depthwise conv and recurrent state always stay float32.
+    integer: Vec<Option<IntegerRowDot>>,
 }
 
 pub struct BlockQuantizedShortConvFactory;
@@ -1475,6 +1620,7 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
             } else {
                 None
             },
+            integer: cfg.integer,
         }))
     }
 }
@@ -1793,7 +1939,22 @@ impl BlockQuantizedShortConvKernel {
             b_in.as_deref(),
         )?;
         let bcx_send = SendMutPtr(bcx_slice.as_mut_ptr());
-        if let Some(chunk_cols) = choose_fused_col_chunk(three_h, rows, self.k, shard_limit) {
+        if let Some(in_dot) = self.integer[0] {
+            project_integer_bank(
+                OP_SHORTCONV,
+                in_dot,
+                self.fmt_in,
+                &w_in[..],
+                &x,
+                rows,
+                self.k,
+                three_h,
+                b_in.as_deref(),
+                bcx_send,
+                shard_limit,
+            )?;
+        } else if let Some(chunk_cols) = choose_fused_col_chunk(three_h, rows, self.k, shard_limit)
+        {
             let num_tiles = three_h.div_ceil(chunk_cols);
             let err_slot = std::sync::Mutex::new(None::<EpError>);
             run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
@@ -2029,7 +2190,24 @@ impl BlockQuantizedShortConvKernel {
         }
 
         // Step 3: Optional packed `out_proj` from L2-hot `gated_slice [rows, H]` into `y_ptr`.
-        if let (Some(fmt_out), Some(w_out_bytes)) = (self.fmt_out, w_out.as_deref()) {
+        // An integer out bank quantizes the freshly gated intermediate after step 2.
+        if let (Some(fmt_out), Some(w_out_bytes), Some(Some(out_dot))) =
+            (self.fmt_out, w_out.as_deref(), self.integer.get(1).copied())
+        {
+            project_integer_bank(
+                OP_SHORTCONV,
+                out_dot,
+                fmt_out,
+                w_out_bytes,
+                gated_slice,
+                rows,
+                self.h,
+                self.n_out,
+                b_out.as_deref(),
+                SendMutPtr(y_ptr),
+                shard_limit,
+            )?;
+        } else if let (Some(fmt_out), Some(w_out_bytes)) = (self.fmt_out, w_out.as_deref()) {
             let out_meta = PackedProjectionRows::new(
                 fmt_out,
                 w_out_bytes,
@@ -2273,7 +2451,7 @@ mod tests {
                 .is_err()
         );
 
-        // Composite per-bank `bank_arithmetics` containing `q8_k` must also fail closed.
+        // Composite per-bank `bank_arithmetics` pairing `q8_0` with K-quant weights fails closed.
         let mut comp_attrs = BTreeMap::new();
         comp_attrs.insert("K".into(), Attribute::Int(256));
         comp_attrs.insert("N_ff".into(), Attribute::Int(128));
@@ -2290,14 +2468,14 @@ mod tests {
         comp_attrs.insert("block_layout_version".into(), Attribute::Int(1));
         comp_attrs.insert(
             BANK_ARITHMETICS_ATTR.into(),
-            Attribute::Strings(vec![b"q8_k".to_vec(), b"q8_k".to_vec(), b"q8_k".to_vec()]),
+            Attribute::Strings(vec![b"q8_k".to_vec(), b"q8_0".to_vec(), b"q8_k".to_vec()]),
         );
         let comp_node = make_node(OP_SWIGLU, comp_attrs);
         let comp_reason = BlockQuantizedSwiGluFactory
             .unsupported_reason(&comp_node, 21, &[], &[])
-            .expect("q8_k bank_arithmetics must fail closed until integer arm exists");
+            .expect("q8_0 on a Q4_K up bank must fail closed");
         assert!(
-            comp_reason.contains("q8_k"),
+            comp_reason.contains("bank 1") && comp_reason.contains("q8_0"),
             "unexpected reason: {comp_reason}"
         );
     }
@@ -2635,6 +2813,278 @@ mod tests {
                     "SwiGLU rows={rows} idx={idx}: expected {e} got {g}"
                 );
             }
+        }
+    }
+
+    /// Random packed weights whose Q6_K f16 super-block scales are finite.
+    fn rand_packed_finite(fmt: BlockFormat, k: usize, n: usize, seed: u64) -> Vec<u8> {
+        let mut packed = rand_packed(fmt, k, n, seed);
+        if fmt == BlockFormat::Q6K {
+            for block in packed.chunks_exact_mut(fmt.block_bytes()) {
+                let tail = block.len() - 2;
+                block[tail..].copy_from_slice(&0x2c00u16.to_le_bytes());
+            }
+        }
+        packed
+    }
+
+    fn integer_node_attrs(
+        base: ActivationArithmetic,
+        banks: &[&str],
+    ) -> BTreeMap<String, Attribute> {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(base.name().as_bytes().to_vec()),
+        );
+        attrs.insert(
+            "block_layout_version".into(),
+            Attribute::Int(base.layout_version()),
+        );
+        attrs.insert(
+            BANK_ARITHMETICS_ATTR.into(),
+            Attribute::Strings(banks.iter().map(|m| m.as_bytes().to_vec()).collect()),
+        );
+        attrs
+    }
+
+    #[test]
+    fn swiglu_integer_banks_match_standalone_chain_with_float32_precedence() {
+        let k = 512usize;
+        let n_ff = 256usize;
+        let n = 48usize;
+        let fmt_g = BlockFormat::Onnx(Format::Q4K);
+        let fmt_u = BlockFormat::Onnx(Format::Q4K);
+        let fmt_d = BlockFormat::Q6K;
+        // Node default q8_k with an explicit float32 `up` bank override.
+        let mut attrs = integer_node_attrs(ActivationArithmetic::Q8K, &["q8_k", "float32", "q8_k"]);
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert("N_ff".into(), Attribute::Int(n_ff as i64));
+        attrs.insert("N".into(), Attribute::Int(n as i64));
+        attrs.insert("has_down".into(), Attribute::Int(1));
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"Q4_K".to_vec(), b"Q4_K".to_vec(), b"Q6_K".to_vec()]),
+        );
+        let node = make_node(OP_SWIGLU, attrs);
+        assert_eq!(
+            BlockQuantizedSwiGluFactory.unsupported_reason(&node, 21, &[], &[]),
+            None
+        );
+        let kernel = BlockQuantizedSwiGluFactory.create(&node, &[]).unwrap();
+
+        let wg = rand_packed_finite(fmt_g, k, n_ff, 1701);
+        let wu = rand_packed_finite(fmt_u, k, n_ff, 1702);
+        let wd = rand_packed_finite(fmt_d, n_ff, n, 1703);
+        let b_gate = rand_f32(n_ff, 1704);
+        let b_down = rand_f32(n, 1705);
+
+        for &rows in &[1usize, 3, 17] {
+            let x = rand_f32(rows * k, 1800 + rows as u64);
+            let gate = ref_project_arithmetic(
+                ActivationArithmetic::Q8K,
+                fmt_g,
+                &wg,
+                &x,
+                rows,
+                k,
+                n_ff,
+                Some(&b_gate),
+            );
+            let up = ref_project(fmt_u, &wu, &x, rows, k, n_ff, None);
+            let mut silu = vec![0.0f32; gate.len()];
+            silu_f32_slice(&gate, &mut silu);
+            let hidden: Vec<f32> = silu.iter().zip(&up).map(|(&s, &u)| s * u).collect();
+            // The down bank quantizes the freshly produced hidden intermediate.
+            let expected = ref_project_arithmetic(
+                ActivationArithmetic::Q8K,
+                fmt_d,
+                &wd,
+                &hidden,
+                rows,
+                n_ff,
+                n,
+                Some(&b_down),
+            );
+
+            let x_shape = [rows, k];
+            let s_wg = [n_ff, k.div_ceil(fmt_g.qk()), fmt_g.block_bytes()];
+            let s_wu = [n_ff, k.div_ceil(fmt_u.qk()), fmt_u.block_bytes()];
+            let s_wd = [n, n_ff.div_ceil(fmt_d.qk()), fmt_d.block_bytes()];
+            let st_x = [k as i64, 1];
+            let st_w = |s: &[usize; 3]| [(s[1] * s[2]) as i64, s[2] as i64, 1i64];
+            let (st_wg, st_wu, st_wd) = (st_w(&s_wg), st_w(&s_wu), st_w(&s_wd));
+            let s_bg = [n_ff];
+            let s_bd = [n];
+            let st_b = [1i64];
+            let inputs = [
+                TensorView::from_slice(&x, &x_shape, &st_x),
+                TensorView::from_slice(&wg, &s_wg, &st_wg),
+                TensorView::from_slice(&wu, &s_wu, &st_wu),
+                TensorView::from_slice(&wd, &s_wd, &st_wd),
+                TensorView::from_slice(&b_gate, &s_bg, &st_b),
+                TensorView::absent(),
+                TensorView::from_slice(&b_down, &s_bd, &st_b),
+            ];
+            let mut actual = vec![0.0f32; rows * n];
+            let y_shape = [rows, n];
+            let mut outputs = [TensorMut::from_slice(&mut actual, &y_shape)];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+            for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(
+                    e.to_bits(),
+                    g.to_bits(),
+                    "integer SwiGLU rows={rows} idx={idx}: expected {e} got {g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortconv_integer_banks_keep_float32_conv_and_quantize_gated_intermediate() {
+        let k = 512usize;
+        let h = 64usize;
+        let three_h = 3 * h;
+        let n_out = 40usize;
+        let k_conv = 3usize;
+        let pad = k_conv - 1;
+        let fmt_in = BlockFormat::Onnx(Format::Q4K);
+        let fmt_out = BlockFormat::Q8_0;
+        let node = |banks: &[&str], has_out: bool| {
+            let mut attrs = integer_node_attrs(ActivationArithmetic::Q8K, banks);
+            attrs.insert("K".into(), Attribute::Int(k as i64));
+            attrs.insert("H".into(), Attribute::Int(h as i64));
+            attrs.insert(
+                "N_out".into(),
+                Attribute::Int(if has_out { n_out } else { h } as i64),
+            );
+            attrs.insert("conv_kernel".into(), Attribute::Int(k_conv as i64));
+            attrs.insert("has_out_proj".into(), Attribute::Int(i64::from(has_out)));
+            let formats = if has_out {
+                vec![b"Q4_K".to_vec(), b"Q8_0".to_vec()]
+            } else {
+                vec![b"Q4_K".to_vec()]
+            };
+            attrs.insert("formats".into(), Attribute::Strings(formats));
+            make_node(OP_SHORTCONV, attrs)
+        };
+        // q8_k cannot drive the Q8_0 out bank.
+        let refused = node(&["q8_k", "q8_k"], true);
+        let reason = BlockQuantizedShortConvFactory
+            .unsupported_reason(&refused, 21, &[], &[])
+            .expect("q8_k on a Q8_0 out bank must fail closed");
+        assert!(
+            reason.contains("bank 1") && reason.contains("q8_k"),
+            "{reason}"
+        );
+
+        let full_node = node(&["q8_k", "q8_0"], true);
+        assert_eq!(
+            BlockQuantizedShortConvFactory.unsupported_reason(&full_node, 21, &[], &[]),
+            None
+        );
+        let full = BlockQuantizedShortConvFactory
+            .create(&full_node, &[])
+            .unwrap();
+        let gated_only = BlockQuantizedShortConvFactory
+            .create(&node(&["q8_k"], false), &[])
+            .unwrap();
+
+        let w_in = rand_packed_finite(fmt_in, k, three_h, 1901);
+        let w_out = rand_packed_finite(fmt_out, h, n_out, 1902);
+        let conv_w = rand_f32(h * k_conv, 1903);
+        let s_win = [three_h, k.div_ceil(fmt_in.qk()), fmt_in.block_bytes()];
+        let s_wout = [n_out, h.div_ceil(fmt_out.qk()), fmt_out.block_bytes()];
+        let s_cw = [h, 1, k_conv];
+        let st_w = |s: &[usize; 3]| [(s[1] * s[2]) as i64, s[2] as i64, 1i64];
+        let (st_win, st_wout) = (st_w(&s_win), st_w(&s_wout));
+        let st_cw = [k_conv as i64, k_conv as i64, 1];
+
+        for &seq in &[1usize, 5] {
+            let x = rand_f32(seq * k, 2000 + seq as u64);
+            let x_shape = [1, seq, k];
+            let st_x = [(seq * k) as i64, k as i64, 1];
+            let p_s = [1, h, pad];
+
+            // Reference: integer in-projection, then the float32 conv in kernel order.
+            let bcx = ref_project_arithmetic(
+                ActivationArithmetic::Q8K,
+                fmt_in,
+                &w_in,
+                &x,
+                seq,
+                k,
+                three_h,
+                None,
+            );
+            let mut gated_ref = vec![0.0f32; seq * h];
+            for c in 0..h {
+                let bx: Vec<f32> = (0..seq)
+                    .map(|t| bcx[t * three_h + c] * bcx[t * three_h + 2 * h + c])
+                    .collect();
+                for t in 0..seq {
+                    let mut acc = 0.0f32;
+                    for k_i in 0..k_conv {
+                        let pos = t + k_i;
+                        let val = if pos < pad { 0.0 } else { bx[pos - pad] };
+                        acc += conv_w[c * k_conv + k_i] * val;
+                    }
+                    gated_ref[t * h + c] = bcx[t * three_h + h + c] * acc;
+                }
+            }
+
+            let mut gated = vec![0.0f32; seq * h];
+            let mut state_a = vec![0.0f32; h * pad];
+            {
+                let inputs = [
+                    TensorView::from_slice(&x, &x_shape, &st_x),
+                    TensorView::from_slice(&w_in, &s_win, &st_win),
+                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                ];
+                let y_s = [1, seq, h];
+                let mut outputs = [
+                    TensorMut::from_slice(&mut gated, &y_s),
+                    TensorMut::from_slice(&mut state_a, &p_s),
+                ];
+                gated_only.execute(&inputs, &mut outputs).unwrap();
+            }
+            for (idx, (&e, &g)) in gated_ref.iter().zip(&gated).enumerate() {
+                assert_eq!(e.to_bits(), g.to_bits(), "gated seq={seq} idx={idx}");
+            }
+
+            // The out bank quantizes the freshly gated intermediate.
+            let expected = ref_project_arithmetic(
+                ActivationArithmetic::Q8_0,
+                fmt_out,
+                &w_out,
+                &gated,
+                seq,
+                h,
+                n_out,
+                None,
+            );
+            let mut actual = vec![0.0f32; seq * n_out];
+            let mut state_b = vec![0.0f32; h * pad];
+            {
+                let inputs = [
+                    TensorView::from_slice(&x, &x_shape, &st_x),
+                    TensorView::from_slice(&w_in, &s_win, &st_win),
+                    TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                    TensorView::absent(),
+                    TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                ];
+                let y_s = [1, seq, n_out];
+                let mut outputs = [
+                    TensorMut::from_slice(&mut actual, &y_s),
+                    TensorMut::from_slice(&mut state_b, &p_s),
+                ];
+                full.execute(&inputs, &mut outputs).unwrap();
+            }
+            for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(e.to_bits(), g.to_bits(), "out seq={seq} idx={idx}");
+            }
+            // Recurrent state stays float32 and independent of the out bank.
+            assert_eq!(state_a, state_b);
         }
     }
 

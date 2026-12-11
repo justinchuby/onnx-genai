@@ -492,7 +492,7 @@ fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmeti
         return Err(error(format!(
             "BlockQuantizedMatMul epilogue {:?} currently requires activation_arithmetic='float32', got '{}'; integer epilogue executor is not wired",
             epilogue,
-            arithmetic.as_str()
+            arithmetic.name()
         )));
     }
     Ok((format, arithmetic, epilogue))
