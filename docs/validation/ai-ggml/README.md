@@ -227,3 +227,14 @@ With the weights and reference files from the earlier steps in one
 fixture directory, run the full suite by omitting the positional test
 filter from the command above and passing
 `-- --ignored --nocapture --test-threads=1`.
+
+### Gated Delta Net replay
+
+The replay fixture uses two sequences with counts 0 and 2 at capacity 2.
+The slots skipped by the first sequence contain NaN keys. Both keep modes
+produce the same current-chunk output, and the returned state is compared
+with the committed and final states respectively. The fixture also submits
+counts of -1 and 3 and checks that both fail. A direct reference run through
+the pinned llama.cpp `ggml_gated_delta_net_ext` CPU operator independently
+confirmed both states and the current output after accounting for ggml's
+state layout and fixed attention scale.

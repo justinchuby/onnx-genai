@@ -13,6 +13,7 @@ pub const VERSION: u64 = 1;
 pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
 pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
 pub const GATED_DELTA_NET: &str = "GatedDeltaNet";
+pub const GATED_DELTA_NET_REPLAY: &str = "GatedDeltaNetReplay";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
@@ -46,6 +47,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
+        GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),
         _ => {}
     }
@@ -509,6 +511,165 @@ fn lower_gated_delta_net(graph: &Graph, node: &Node) -> Result<Node, String> {
         Attribute::String(b"gated_delta".to_vec()),
     );
     Ok(lowered)
+}
+
+fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let [
+        current @ ..,
+        Some(pk),
+        Some(pv),
+        Some(pg),
+        Some(pb),
+        Some(counts),
+    ] = node.inputs.as_slice()
+    else {
+        return Err("provide the six GatedDeltaNet inputs followed by pending K, V, log_decay, beta, and replay counts".into());
+    };
+    let mut next = node.clone();
+    next.inputs = current.to_vec();
+    let keep = match next.attributes.remove("keep") {
+        None | Some(Attribute::Int(0)) => false,
+        Some(Attribute::Int(1)) => true,
+        _ => return Err("set GatedDeltaNetReplay keep to integer 0 or 1".into()),
+    };
+    let mut next = lower_gated_delta_net(graph, &next)?;
+    let counts_port = graph.value(*counts);
+    if counts_port.dtype != DataType::Int32
+        || !counts_port
+            .tensor_shape()
+            .is_some_and(|dims| dims.len() == 1)
+    {
+        return Err("declare GatedDeltaNetReplay replay counts as INT32 [batch]".into());
+    }
+    let capacity = graph
+        .value(*pk)
+        .tensor_shape()
+        .and_then(|shape| shape.get(1))
+        .and_then(|dim| dim.as_static())
+        .filter(|&p| p > 0 && p < i32::MAX as usize)
+        .ok_or("declare GatedDeltaNetReplay pending K with a positive static token dimension")?;
+    for (name, port) in [("K", *pk), ("V", *pv), ("log_decay", *pg), ("beta", *pb)] {
+        let value = graph.value(port);
+        if value.dtype != DataType::Float32
+            || !value
+                .tensor_shape()
+                .is_some_and(|dims| dims.len() == 3 && dims[1].as_static() == Some(capacity))
+        {
+            return Err(format!(
+                "declare GatedDeltaNetReplay pending {name} as FLOAT [batch,{capacity},width]"
+            ));
+        }
+        if let (Some(batch), Some(count_batch)) = (
+            value.tensor_shape().and_then(|shape| shape[0].as_static()),
+            counts_port
+                .tensor_shape()
+                .and_then(|shape| shape[0].as_static()),
+        ) && batch != count_batch
+        {
+            return Err(format!(
+                "GatedDeltaNetReplay pending {name} batch {batch} must match replay counts batch {count_batch}"
+            ));
+        }
+    }
+
+    // Gather checks the replay count against the capacity. Map negatives
+    // outside the table because ONNX permits negative indices.
+    let integer = |graph: &mut Graph, value: i32| {
+        inline_constant(graph, DataType::Int32, vec![], value.to_le_bytes().to_vec())
+    };
+    let zero = integer(graph, 0);
+    let invalid = integer(graph, i32::MAX);
+    let negative = emit_node(
+        graph,
+        "Less",
+        13,
+        vec![Some(*counts), Some(zero)],
+        DataType::Bool,
+        [],
+    );
+    let indices = emit_node(
+        graph,
+        "Where",
+        16,
+        vec![Some(negative), Some(invalid), Some(*counts)],
+        DataType::Int32,
+        [],
+    );
+    let table = inline_constant(
+        graph,
+        DataType::Int32,
+        vec![capacity + 1],
+        (0..=capacity as i32).flat_map(i32::to_le_bytes).collect(),
+    );
+    let checked_counts = emit_node(
+        graph,
+        "Gather",
+        13,
+        vec![Some(table), Some(indices)],
+        DataType::Int32,
+        [],
+    );
+    let axes = int64_vector(graph, &[1, 2]);
+    let counts = emit_node(
+        graph,
+        "Unsqueeze",
+        13,
+        vec![Some(checked_counts), Some(axes)],
+        DataType::Int32,
+        [],
+    );
+    let positions = inline_constant(
+        graph,
+        DataType::Int32,
+        vec![1, capacity, 1],
+        (0..capacity as i32).flat_map(i32::to_le_bytes).collect(),
+    );
+    let active = emit_node(
+        graph,
+        "Less",
+        13,
+        vec![Some(positions), Some(counts)],
+        DataType::Bool,
+        [],
+    );
+    let zero = glu_scalar(graph, 0.0);
+    let [k, v, decay, beta] = [*pk, *pv, *pg, *pb].map(|port| {
+        emit_float_node(
+            graph,
+            "Where",
+            16,
+            vec![Some(active), Some(port), Some(zero)],
+        )
+    });
+
+    let scratch = |graph: &mut Graph| {
+        let value = graph.create_value(DataType::Float32, vec![]);
+        graph.mark_value_shape_unknown(value);
+        value
+    };
+    let replay_y = scratch(graph);
+    let replay_state = if keep {
+        let final_state = scratch(graph);
+        next.outputs[1]
+            .replace(final_state)
+            .ok_or("provide a present state output")?
+    } else {
+        scratch(graph)
+    };
+    let mut replay = next.clone();
+    replay.name.clear();
+    replay.inputs = vec![
+        Some(k),
+        Some(k),
+        Some(v),
+        next.inputs[3],
+        Some(decay),
+        Some(beta),
+    ];
+    replay.outputs = vec![Some(replay_y), Some(replay_state)];
+    graph.insert_node(replay);
+    next.inputs[3] = Some(replay_state);
+    Ok(next)
 }
 
 struct AttentionExtras {

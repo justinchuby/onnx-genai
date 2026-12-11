@@ -93,6 +93,19 @@ and final state. For ggml parity, set `scale = 1/sqrt(D)`. This v1
 signature covers equal heads, scalar decay, and final state. Per-channel
 gates, replay inputs, and snapshot trajectories are outside this signature.
 
+## GatedDeltaNetReplay (version 1)
+
+Append pending K and V `[B, P, H*D]`, pending log decay and beta
+`[B, P, H]`, and INT32 replay counts `[B]` to the six GatedDeltaNet
+inputs. All pending tensors use the same positive static capacity `P`.
+Each sequence replays its first `count` pending tokens before evaluating the
+current chunk. Counts must lie in `[0, P]`. Pending token outputs are discarded.
+`Y` contains only the current chunk. With `keep=1` the state output is the
+committed state immediately after replay. With `keep=0` (default) it is the
+state after the current chunk. This signature uses scalar gates and equal head
+counts. Exporters split ggml's packed pending gates and beta into separate
+tensors and transpose state as described for GatedDeltaNet.
+
 ## FlashAttnExt (version 1)
 
 Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V
@@ -229,8 +242,8 @@ leaves backend fusion to the execution provider.
 ## Coverage gaps
 
 The compact v1 signatures still leave `MUL_MAT_ID_EXT` activation
-scales and Gated Delta Net replay
-outside their scope. Other ggml fused families, including SSM and RWKV, have no
+scales and Gated Delta Net per-channel gates, head broadcasting, and snapshot
+trajectories outside their scope. Other ggml fused families, including SSM and RWKV, have no
 dedicated v1 signature. `SetRows` preserves functional output semantics. On
 Drift the current shader writes the full result even when updating one
 row. See the validation notes for which contracts ran on each backend.

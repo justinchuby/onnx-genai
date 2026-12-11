@@ -1806,3 +1806,136 @@ fn check_indexed_bias(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_gated_delta_replay_cpu() -> anyhow::Result<()> {
+    check_gated_delta_replay(false)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_gated_delta_replay_metal() -> anyhow::Result<()> {
+    check_gated_delta_replay(true)
+}
+
+fn check_gated_delta_replay(metal: bool) -> anyhow::Result<()> {
+    for keep in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let ports: [(&str, &[usize], &[f32]); 10] = [
+            ("q", &[2, 1, 2], &[1., 0., 1., 0.]),
+            ("k", &[2, 1, 2], &[1., 0., 1., 0.]),
+            ("v", &[2, 1, 2], &[2., 4., 2., 4.]),
+            ("prior", &[2, 1, 2, 2], &[4., 8., 0., 0., 8., 12., 0., 0.]),
+            ("log_decay", &[2, 1, 1], &[0.5_f32.ln(); 2]),
+            ("beta", &[2, 1, 1], &[0.5; 2]),
+            (
+                "pending_k",
+                &[2, 2, 2],
+                &[f32::NAN, f32::NAN, f32::NAN, f32::NAN, 1., 0., 1., 0.],
+            ),
+            (
+                "pending_v",
+                &[2, 2, 2],
+                &[100., 200., 300., 400., 2., 4., 6., 8.],
+            ),
+            ("pending_log_decay", &[2, 2, 1], &[0.5_f32.ln(); 4]),
+            ("pending_beta", &[2, 2, 1], &[0.5; 4]),
+        ];
+        let mut inputs = Vec::new();
+        let mut tensors = Vec::new();
+        for (name, shape, values) in ports {
+            let value = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(shape.iter().copied()),
+            );
+            graph.add_input(value);
+            inputs.push(Some(value));
+            tensors.push((name, Tensor::from_f32(shape, values)?));
+        }
+        let counts = graph.create_named_value("counts", DataType::Int32, static_shape([2]));
+        graph.add_input(counts);
+        inputs.push(Some(counts));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1, 2]));
+        let state =
+            graph.create_named_value("state", DataType::Float32, static_shape([2, 1, 2, 2]));
+        graph.add_output(y);
+        graph.add_output(state);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::GATED_DELTA_NET_REPLAY,
+            inputs,
+            vec![y, state],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(1));
+        node.attributes.insert("scale".into(), Attribute::Float(1.));
+        node.attributes
+            .insert("keep".into(), Attribute::Int(i64::from(keep)));
+        graph.insert_node(node);
+        let build = || -> anyhow::Result<InferenceSession> {
+            let cpu = Arc::new(CpuExecutionProvider::new()?);
+            let builder = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::new(Default::default()));
+            if metal {
+                Ok(builder.execution_provider(strict_metal(cpu)?).build()?)
+            } else {
+                Ok(builder.execution_provider(cpu).build()?)
+            }
+        };
+        let inputs: Vec<_> = tensors
+            .iter()
+            .map(|(name, tensor)| (*name, tensor))
+            .collect();
+        let replay_counts = |counts: [i32; 2]| {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![2],
+                &counts
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for counts in [[-1, 2], [0, 3]] {
+            let counts = replay_counts(counts)?;
+            let mut feeds = inputs.clone();
+            feeds.push(("counts", &counts));
+            let result = build()?.run(&feeds);
+            let Err(error) = result else {
+                panic!("invalid count accepted, metal={metal}, keep={keep}");
+            };
+            let diagnostic = error.to_string().to_lowercase();
+            assert!(
+                diagnostic.contains("index") && diagnostic.contains("range"),
+                "{error}"
+            );
+        }
+        let counts = replay_counts([0, 2])?;
+        let mut feeds = inputs;
+        feeds.push(("counts", &counts));
+        let result = build()?.run(&feeds)?;
+        let expected_y = [2., 4., 1.9375, 3.3125];
+        let expected_state = if keep {
+            [4., 8., 0., 0., 3.75, 5.25, 0., 0.]
+        } else {
+            [2., 4., 0., 0., 1.9375, 3.3125, 0., 0.]
+        };
+        for (actual, expected) in result
+            .iter()
+            .zip([expected_y.as_slice(), expected_state.as_slice()])
+        {
+            let actual = actual.to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "actual={actual} expected={expected} metal={metal} keep={keep}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
