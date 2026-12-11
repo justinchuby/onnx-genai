@@ -1820,6 +1820,7 @@ MAIN_FUNCTION($0) {{
                         }
                     }),
                     limit,
+                    subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
             for (output, result) in node.output_values().zip(results) {

@@ -2800,6 +2800,15 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
     buffers[3][1] = 0.;
     host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
     assert_eq!(buffers[5], [0.; 4]);
+    buffers[3][1] = 1.;
+    buffers[3][6] = 1.;
+    buffers[1][4] = f32::INFINITY;
+    buffers[1][24] = f32::INFINITY;
+    host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
+    assert_eq!(buffers[5], [4.; 4]);
+    buffers[1][4] = f32::NAN;
+    host_run(&executable, &mut buffers, &[0, 1, 2, 3, 4], &[5])?;
+    assert!(buffers[5].iter().all(|x| x.is_nan()));
     Ok(())
 }
 

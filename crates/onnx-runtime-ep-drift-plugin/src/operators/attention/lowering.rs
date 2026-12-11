@@ -843,6 +843,101 @@ pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
     builder.emit_attention(&inputs, shape, Some([queries, heads, 1]), &code)
 }
 
+/// Single-query attention with scores and probabilities in workgroup storage.
+pub(crate) fn score_softmax_value_decode(
+    builder: &mut crate::drift::builder::Builder,
+    query: crate::drift::builder::Value,
+    key: crate::drift::builder::Value,
+    mask: crate::drift::builder::Value,
+    scale: f32,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
+    value: crate::drift::builder::Value,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [b, heads, q, depth] = query.shape();
+    let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
+    let root_scale = literal(scale.sqrt());
+    let negative_infinity = literal(f32::NEG_INFINITY);
+    let read_key = flat_key.map_or_else(
+        || "args.key.Read(token, value_head, d, 0)".to_owned(),
+        |(_, storage)| flat_cache_read("key", &format!("value_head * {keys} + token"), "d", depth, storage),
+    );
+    let head_group = heads / kh;
+    let group = ((width / 4 + 31) / 32) * 32;
+    let blocks = keys / 4;
+    let start = format!(r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 probabilities[{blocks}];
+  threadgroup int used_blocks;
+  int x = 0;
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetLocalId<0>();
+  int value_head = y / {head_group};
+  for (int block = slice; block < {blocks}; block += {group}) {{
+    int4 visible = args.mask.Read(0, 0, block, 0);
+    float4 score = float4(0.0f);
+    if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
+      for (int d = 0; d < args.query.Slices(); ++d) {{
+        float4 q = args.query.Read(0, y, d, 0) * {root_scale};
+        #pragma unroll
+        for (int lane = 0; lane < 4; ++lane) {{
+          if (visible[lane] != 0) {{
+            int token = block * 4 + lane;
+            float4 k = {read_key} * {root_scale};
+            score[lane] += dot(q, k);
+          }}
+        }}
+      }}
+    }}
+    for (int lane = 0; lane < 4; ++lane) {{
+      if (visible[lane] == 0) score[lane] = {negative_infinity};
+    }}
+    probabilities[block] = score;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice == 0) {{
+    used_blocks = 0;
+    float maximum = 0.0f;
+    bool any = false;
+    bool nonfinite = false;
+    float nan_value = 0.0f;
+"#);
+    let softmax_end = SOFTMAX_END
+        .replace("args.output::zero_value", "ucl::Init<float4>(0.0f)")
+        .replace("args.output.Write(result, x, y, slice, 0);", "probabilities[slice] = result; if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = slice + 1;");
+    let read_value = flat_value.map_or_else(
+        || "args.values.Read(token, value_head, slice, 0)".to_owned(),
+        |(_, storage)| flat_cache_read("values", &format!("value_head * {keys} + token"), "slice", width, storage),
+    );
+    let end = format!(r#"
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice >= {width} / 4) return;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int block = 0; block < used_blocks; ++block) {{
+    float4 prob = probabilities[block];
+    for (int lane = 0; lane < 4; ++lane) {{
+      int token = block * 4 + lane;
+      if (prob[lane] != 0.0f) sum += prob[lane] * {read_value};
+    }}
+  }}
+  args.output.Write(sum, x, y, slice, 0);
+}}
+"#);
+    let source = [start.as_str(), SOFTMAX_MAX, SOFTMAX_TOTAL, &softmax_end, &end].concat()
+        .replace("args.scores.Slices()", &blocks.to_string())
+        .replace("args.scores.Channels()", &keys.to_string())
+        .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
+    let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
+    // One workgroup owns one head, and each active lane writes one output slice.
+    let outputs = unsafe {
+        builder.shader(&source, &[(c"query", &query), (c"key", &key), (c"mask", &mask), (c"values", &value)],
+            &[(c"output", output)], Some([group as u32, heads as u32, 1]),
+            Some([group as u32, 1, 1]))?
+    };
+    Ok(outputs[0].clone())
+}
+
 pub(crate) fn values<B: AttentionBuilder>(
     builder: &mut B,
     probabilities: B::Port,

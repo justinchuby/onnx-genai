@@ -151,6 +151,7 @@ impl AttentionSpec {
         bool_mask: bool,
         [flat_key, flat_value]: [Option<FlatCache>; 2],
         mask_limit: Option<crate::drift::builder::Value>,
+        metal_subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         let fail = || {
             EpError::KernelFailed("ML Drift whole-graph Attention needs concrete Q/K/V, an optional FP32 bias and paired cache inputs".into())
@@ -221,39 +222,65 @@ impl AttentionSpec {
             bound && past == 0 && batch == 1
                 && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
         });
-        let logits = lowering::scores_with_flat_key(
-            builder,
-            query,
-            key.clone(),
-            lowering::ScoreOptions {
-                query_heads: qh,
-                lengths: None,
-                mask,
-                causal: self.causal,
-                causal_offset: past,
-                scale: f32::from_bits(scale as u32),
-                softcap: f32::from_bits(softcap as u32),
-                split_scale: true,
-                window,
-                padding: None,
-                finite_causal_fill: false,
-                bfloat: false,
-                exporter_bias: false,
-                empty_external_bias: false,
-            },
-            flat_key.map(|storage| ([1, batch * kh, keys, depth], storage)),
-            mask_limit.clone(),
-        )?;
-        let probability = lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
-        let mut output = lowering::values_with_bound(
-            builder,
-            probability,
-            value.clone(),
-            false,
-            None,
-            bound,
-            flat_value.map(|storage| ([1, batch * kh, keys, vd], storage)),
-        )?;
+        let value_layout = flat_value.map(|storage| ([1, batch * kh, keys, vd], storage));
+        let key_layout = flat_key.map(|storage| ([1, batch * kh, keys, depth], storage));
+        let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
+        // Bound the serial softmax scan and the shared score row to 1 KiB.
+        let fuse_scores = metal_subgroup
+            && batch == 1
+            && queries == 1
+            && past == 0
+            && !self.causal
+            && bool_mask
+            && mask_limit.is_none()
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.0
+            && scalar == 0
+            && depth % 4 == 0
+            && (4..=256).contains(&keys)
+            && keys % 4 == 0
+            && (4..=512).contains(&vd)
+            && vd % 4 == 0
+            && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
+            && builder.supports_x_workgroup(workspace)?;
+        let mut output = if fuse_scores {
+            lowering::score_softmax_value_decode(
+                builder,
+                query,
+                key.clone(),
+                mask.expect("fused decode needs a bool mask").tensor,
+                f32::from_bits(scale as u32),
+                key_layout,
+                value.clone(),
+                value_layout,
+            )?
+        } else {
+            let logits = lowering::scores_with_flat_key(
+                builder,
+                query,
+                key.clone(),
+                lowering::ScoreOptions {
+                    query_heads: qh,
+                    lengths: None,
+                    mask,
+                    causal: self.causal,
+                    causal_offset: past,
+                    scale: f32::from_bits(scale as u32),
+                    softcap: f32::from_bits(softcap as u32),
+                    split_scale: true,
+                    window,
+                    padding: None,
+                    finite_causal_fill: false,
+                    bfloat: false,
+                    exporter_bias: false,
+                    empty_external_bias: false,
+                },
+                key_layout,
+                mask_limit.clone(),
+            )?;
+            let probability = lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            lowering::values_with_bound(builder, probability, value.clone(), false, None, bound, value_layout)?
+        };
         if flags & 4 != 0 && queries > 1 && qh > 1 {
             output = builder.reshape(&output, [batch, qh, queries, vd])?;
             output = builder.transpose(&output, [0, 2, 1, 3])?;
