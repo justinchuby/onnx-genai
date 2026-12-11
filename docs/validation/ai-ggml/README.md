@@ -678,6 +678,12 @@ Run `"$FIXTURE/ggml_projection" --repeat-back` for six FLOAT sums.
 The reference folds input shape `[2, 4, 6]` to `[2, 3]` in slowest-to-fastest
 dimension order. The first lane includes cancellation-sensitive values.
 
+Run `"$FIXTURE/ggml_projection" --flash-attn-back` for unmasked and
+causally masked FLOAT gradients with four query heads, two KV heads,
+two query tokens and four key tokens. The generator reproduces the
+legacy result layout around the retained ggml CPU kernel and prints
+the three contiguous gradient segments in wire output order.
+
 Run `"$FIXTURE/ggml_projection" --softmax-back` for two rows of three
 FLOAT gradients with `scale = 0.625` and `max_bias = 0`.
 

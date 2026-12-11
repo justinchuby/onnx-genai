@@ -819,6 +819,23 @@ shape `[B,H,N*G,capacity]`. Padded queries have no visible cells.
 The lowering uses dense per-query candidate membership while building
 the grouped lists.
 
+## FlashAttnBack (version 1)
+
+Takes finite FLOAT `Q[B,H,N,D]`, `K[B,G,M,D]`,
+`V[B,G,D,M]`, and `DY[B,H,N,D]`. Returns separate FLOAT
+`DQ`, `DK`, and `DV` tensors in the corresponding input layouts.
+All dimensions are static and positive, `H` is a multiple of `G`,
+and `M >= N`. Query head `h` uses KV head `h % G`. The backward
+pass sums KV gradients across all query heads sharing that KV head.
+
+The scale is `1/sqrt(D)`. The optional integer `masked` defaults to
+0. With `masked=1`, query row `i` attends through key column
+`M-N+i`, inclusive. This wire form follows the retained legacy ggml
+CPU kernel's transposed V layout and causal offset. The pinned ggml
+public constructor currently aborts while awaiting adaptation to
+`FlashAttnExt`. The fixture assembles the legacy CPU node directly
+and reads its three gradient segments.
+
 ## FlashAttnExt (version 1)
 
 Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V

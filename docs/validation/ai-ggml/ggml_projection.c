@@ -2133,7 +2133,47 @@ static void dense_mul_mat_id_reference(void) {
     ggml_free(ctx);
 }
 
+static int flash_attn_back_reference(void) {
+    struct ggml_init_params params = { .mem_size = 8 * 1024 * 1024 };
+    struct ggml_context *ctx = ggml_init(params);
+    require(ctx != NULL, "allocate legacy attention fixture");
+    struct ggml_tensor *q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 2, 4, 1);
+    struct ggml_tensor *k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 4, 2, 1);
+    struct ggml_tensor *v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 3, 2, 1);
+    struct ggml_tensor *dy = ggml_dup_tensor(ctx, q);
+    struct ggml_tensor *inputs[] = { q, k, v, dy };
+    for (int input = 0; input < 4; ++input) {
+        for (int i = 0; i < ggml_nelements(inputs[input]); ++i) {
+            ((float *) inputs[input]->data)[i] = ((i * (input + 3) + input) % 19 - 9) / 16.0f;
+        }
+    }
+    // Construct the layout of the disabled public constructor and execute
+    // the retained CPU kernel. Each 24-float segment already meets alignment.
+    require(24 * sizeof(float) % GGML_MEM_ALIGN == 0, "legacy gradient alignment");
+    for (int masked = 0; masked < 2; ++masked) {
+        struct ggml_tensor *out = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 72);
+        out->op = GGML_OP_FLASH_ATTN_BACK;
+        for (int i = 0; i < 4; ++i) {
+            out->src[i] = inputs[i];
+        }
+        out->op_params[0] = masked;
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "compute legacy attention gradient");
+        for (int i = 0; i < 72; ++i) {
+            printf("%.9ef, ", ((float *) out->data)[i]);
+            if ((i + 1) % 6 == 0) putchar('\n');
+        }
+    }
+    ggml_free(ctx);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--flash-attn-back") == 0) {
+        return flash_attn_back_reference();
+    }
     if (argc == 2 && strcmp(argv[1], "--dense-mul-mat-id") == 0) {
         dense_mul_mat_id_reference();
         return 0;

@@ -7,6 +7,7 @@ use crate::{
 
 mod add_id;
 mod arithmetic;
+mod attention_back;
 mod col2im;
 mod conv2d;
 mod conv_transpose;
@@ -42,6 +43,7 @@ pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, 
 
 pub const DOMAIN: &str = "ai.ggml";
 pub const VERSION: u64 = 1;
+pub const FLASH_ATTN_BACK: &str = "FlashAttnBack";
 pub const FLASH_ATTN_EXT: &str = "FlashAttnExt";
 pub const FLASH_ATTN_EXT_ROWS: &str = "FlashAttnExtRows";
 pub const FLASH_ATTN_EXT_GROUPED_ROWS: &str = "FlashAttnExtGroupedRows";
@@ -195,6 +197,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             return lower_glu(graph, node);
         }
         MUL_MAT_ID_EXT => return lower_mul_mat_id_ext(graph, node),
+        FLASH_ATTN_BACK => return attention_back::lower(graph, node),
         FLASH_ATTN_EXT => return lower_flash_attn_ext(graph, node),
         FLASH_ATTN_EXT_GROUPED_ROWS => return grouped_attention::lower(graph, node),
         FLASH_ATTN_EXT_ROWS => return lower_flash_attn_ext_rows(graph, node),

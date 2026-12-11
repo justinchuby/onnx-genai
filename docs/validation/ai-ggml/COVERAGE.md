@@ -56,7 +56,7 @@ not infer model support from a standalone operator fixture.
 | Pooling gradients | `GGML_OP_POOL_2D_BACK` | `Pool2dBack` has Native CPU FLOAT coverage for max ties, overlapping windows, and padded average gradients over two planes. |
 | Patch extraction gradient | `GGML_OP_IM2COL_BACK` | `Im2ColBack` covers 1D and 2D FLOAT Native CPU layouts with batch and channel axes, overlapping taps, padding, stride and dilation. |
 | Optimizer updates | `GGML_OP_OPT_STEP_ADAMW`, `GGML_OP_OPT_STEP_SGD` | `OptStepAdamW` and `OptStepSgd` expose updated weights and AdamW moments. The reference captures two updates with different gradients and learning rates. |
-| Attention gradient inventory | `GGML_OP_FLASH_ATTN_BACK` | The pinned ggml graph constructor aborts before constructing the node, pending adaptation to FlashAttnExt. The legacy CPU kernel remains in the source tree. |
+| Attention gradient | `GGML_OP_FLASH_ATTN_BACK` | `FlashAttnBack` covers legacy FLOAT attention gradients with grouped KV heads and optional causal masking. Native CPU and strict Metal match the independent ggml fixture. It constructs the packed gradient result directly and calls the retained CPU kernel because the pinned public constructor aborts. |
 | Runtime or process-local | `GGML_OP_NONE`, `GGML_OP_MAP_CUSTOM1`, `GGML_OP_MAP_CUSTOM2`, `GGML_OP_MAP_CUSTOM3`, `GGML_OP_CUSTOM`, `GGML_OP_SLEEP` | Graph input and parameter marker, process-local callbacks, and timing operation. No serialized ai.ggml contract. |
 
 ## Subtypes

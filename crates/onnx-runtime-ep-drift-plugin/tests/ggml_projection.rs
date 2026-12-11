@@ -8918,3 +8918,237 @@ fn check_dense_mul_mat_id(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_flash_attn_back_cpu() -> anyhow::Result<()> {
+    check_flash_attn_back(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn ggml_flash_attn_back_metal() -> anyhow::Result<()> {
+    check_flash_attn_back(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_flash_attn_back(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    // ggml_projection --flash-attn-back. Each block packs DQ, DK, then DV.
+    let expected: [[f32; 72]; 2] = [
+        [
+            -3.393220901e-02,
+            1.959979348e-02,
+            4.728483036e-03,
+            -3.868119791e-02,
+            2.158334106e-02,
+            2.025775146e-03,
+            -9.738777764e-03,
+            2.437711135e-02,
+            1.044746861e-02,
+            -9.581569582e-03,
+            3.176105022e-02,
+            1.799637266e-02,
+            1.677754335e-02,
+            -2.318252809e-03,
+            4.096586257e-03,
+            9.710887447e-03,
+            -2.868102165e-04,
+            2.960065380e-03,
+            1.633545849e-03,
+            -4.061604850e-03,
+            -1.642572694e-03,
+            -2.172205132e-03,
+            7.093878463e-03,
+            3.828779329e-03,
+            -1.957410388e-02,
+            8.383257315e-03,
+            9.435093030e-03,
+            -9.403512813e-03,
+            9.219297790e-04,
+            4.832534119e-03,
+            -3.367591882e-03,
+            -9.180437773e-03,
+            -7.687115576e-04,
+            3.234520927e-02,
+            -1.247518812e-04,
+            -1.349891629e-02,
+            4.467030056e-03,
+            -2.537202556e-03,
+            1.969174016e-03,
+            -7.821207982e-04,
+            -1.489241113e-04,
+            -3.900635755e-03,
+            -1.042295154e-02,
+            5.519454833e-03,
+            -6.958878599e-03,
+            6.738041528e-03,
+            -2.833327278e-03,
+            8.890340105e-03,
+            3.240638971e-02,
+            6.774763018e-02,
+            3.962098062e-02,
+            1.102249920e-01,
+            -1.524590105e-01,
+            -1.498520076e-01,
+            -1.538288742e-01,
+            -1.688601226e-01,
+            2.365816087e-01,
+            2.017007917e-01,
+            2.226605564e-01,
+            2.140570730e-01,
+            -5.765695870e-02,
+            -5.935541913e-02,
+            -5.751755834e-02,
+            -7.547013462e-02,
+            -2.699724436e-01,
+            -2.740626633e-01,
+            -3.111295402e-01,
+            -2.698353231e-01,
+            9.072321653e-02,
+            8.615821600e-02,
+            1.097325236e-01,
+            8.838605136e-02,
+        ],
+        [
+            0.000000000e+00,
+            0.000000000e+00,
+            0.000000000e+00,
+            -3.868119791e-02,
+            2.158334106e-02,
+            2.025775146e-03,
+            -8.681023493e-03,
+            2.123271674e-02,
+            -6.485203747e-03,
+            -9.581569582e-03,
+            3.176105022e-02,
+            1.799637266e-02,
+            8.224164136e-03,
+            8.224164136e-03,
+            7.617398165e-03,
+            9.710887447e-03,
+            -2.868102165e-04,
+            2.960065380e-03,
+            1.456549158e-03,
+            -3.533439245e-03,
+            1.067336299e-03,
+            -2.172205132e-03,
+            7.093878463e-03,
+            3.828779329e-03,
+            -1.096388139e-02,
+            1.657731645e-02,
+            1.371616591e-02,
+            5.972568179e-04,
+            2.661667997e-03,
+            5.332844798e-03,
+            1.141901407e-02,
+            -1.024972741e-02,
+            -2.122883219e-03,
+            -1.052389271e-03,
+            -8.989258669e-03,
+            -1.692612842e-02,
+            1.019452047e-02,
+            -6.583638024e-03,
+            -2.446501167e-04,
+            2.275684848e-03,
+            -2.305025700e-03,
+            -5.079130176e-03,
+            -8.692257106e-03,
+            4.305318929e-03,
+            -7.620858960e-03,
+            -3.777948441e-03,
+            4.583344795e-03,
+            1.294463780e-02,
+            5.851794779e-02,
+            1.089694053e-01,
+            6.865856051e-02,
+            1.385404915e-02,
+            -1.790912896e-01,
+            -1.786717027e-01,
+            -1.790011227e-01,
+            -8.823588490e-02,
+            2.837088406e-01,
+            2.397331446e-01,
+            2.628466487e-01,
+            8.871138096e-02,
+            -6.358475983e-02,
+            -6.429640949e-02,
+            -6.469006836e-02,
+            -5.742881820e-02,
+            -3.014225960e-01,
+            -3.015916646e-01,
+            -3.531914949e-01,
+            -1.687942296e-01,
+            1.072211415e-01,
+            1.005033106e-01,
+            1.315047145e-01,
+            3.577085584e-02,
+        ],
+    ];
+    let shapes = [[1, 4, 2, 3], [1, 2, 4, 3], [1, 2, 3, 4], [1, 4, 2, 3]];
+    let names = ["q", "k", "v", "dy"];
+    let inputs = shapes
+        .iter()
+        .enumerate()
+        .map(|(input, shape)| {
+            let data = (0..24)
+                .map(|i| (((i * (input + 3) + input) % 19) as i32 - 9) as f32 / 16.)
+                .collect::<Vec<_>>();
+            Tensor::from_f32(shape, &data)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (masked, expected) in expected.into_iter().enumerate() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let inputs_wire = names
+            .iter()
+            .zip(shapes)
+            .map(|(&name, shape)| {
+                let id = graph.create_named_value(name, DataType::Float32, static_shape(shape));
+                graph.add_input(id);
+                Some(id)
+            })
+            .collect();
+        let outputs_wire = ["dq", "dk", "dv"]
+            .into_iter()
+            .zip(shapes)
+            .map(|(name, shape)| {
+                let id = graph.create_named_value(name, DataType::Float32, static_shape(shape));
+                graph.add_output(id);
+                id
+            })
+            .collect();
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::FLASH_ATTN_BACK,
+            inputs_wire,
+            outputs_wire,
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("masked".into(), Attribute::Int(masked as i64));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let bindings = names.into_iter().zip(&inputs).collect::<Vec<_>>();
+        let outputs = session.run(&bindings)?;
+        assert_eq!(outputs.len(), 3);
+        for (port, ((actual, shape), expected)) in outputs
+            .iter()
+            .zip(shapes)
+            .zip(expected.chunks_exact(24))
+            .enumerate()
+        {
+            assert_eq!(actual.shape, shape);
+            for (lane, (&actual, &expected)) in actual.to_vec_f32().iter().zip(expected).enumerate()
+            {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "masked={masked}, output={port}, lane={lane}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
