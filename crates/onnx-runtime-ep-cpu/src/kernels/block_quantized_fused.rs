@@ -948,25 +948,24 @@ impl BlockQuantizedMultiMatMulKernel {
         let quantized_len = quantized_bytes(OP_MULTI, &self.integer, rows, self.k)?;
         let mut fallback_staging = Vec::new();
         let mut fallback_quantized = Vec::new();
-        let (staging_base, quantized_storage): (*mut f32, &mut [u8]) =
-            if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
-                let [staging, quantized] = ws_layout.bind(Some(ws))?;
-                // SAFETY: both regions are disjoint, exclusively owned for this call,
-                // and hold `rows * total_n >= staged_elems` floats and `quantized_len` bytes.
-                unsafe {
-                    (
-                        init_workspace_f32(staging, staged_elems).as_mut_ptr(),
-                        init_workspace_bytes(quantized, quantized_len),
-                    )
-                }
-            } else {
-                fallback_staging.resize(staged_elems, 0.0);
-                fallback_quantized.resize(quantized_len, 0);
+        let (staging_base, quantized_storage): (*mut f32, &mut [u8]) = if let Some(ws) = workspace {
+            let [staging, quantized] = ws_layout.bind(Some(ws))?;
+            // SAFETY: both regions are disjoint, exclusively owned for this call,
+            // and hold `rows * total_n >= staged_elems` floats and `quantized_len` bytes.
+            unsafe {
                 (
-                    fallback_staging.as_mut_ptr(),
-                    fallback_quantized.as_mut_slice(),
+                    init_workspace_f32(staging, staged_elems).as_mut_ptr(),
+                    init_workspace_bytes(quantized, quantized_len),
                 )
-            };
+            }
+        } else {
+            fallback_staging.resize(staged_elems, 0.0);
+            fallback_quantized.resize(quantized_len, 0);
+            (
+                fallback_staging.as_mut_ptr(),
+                fallback_quantized.as_mut_slice(),
+            )
+        };
         let staging_base = if staged_elems == 0 {
             std::ptr::NonNull::<f32>::dangling().as_ptr()
         } else {
@@ -1235,6 +1234,12 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(self.build(node)?))
+    }
+}
+
+impl BlockQuantizedSwiGluFactory {
+    fn build(&self, node: &Node) -> Result<BlockQuantizedSwiGluKernel> {
         let cfg = parse_swiglu_config(node)?;
         let dims = [(cfg.k, cfg.n_ff), (cfg.k, cfg.n_ff), (cfg.n_ff, cfg.n)];
         let rows8 = rows8_banks(
@@ -1243,7 +1248,7 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
             &cfg.formats,
             &dims[..cfg.formats.len()],
         );
-        Ok(Box::new(BlockQuantizedSwiGluKernel {
+        Ok(BlockQuantizedSwiGluKernel {
             k: cfg.k,
             n_ff: cfg.n_ff,
             n: cfg.n,
@@ -1258,7 +1263,7 @@ impl KernelFactory for BlockQuantizedSwiGluFactory {
             integer: cfg.integer,
             rows8,
             constant_inputs: Vec::new(),
-        }))
+        })
     }
 }
 
@@ -1455,7 +1460,7 @@ impl BlockQuantizedSwiGluKernel {
             &mut [f32],
             Option<&mut [f32]>,
             &mut [u8],
-        ) = if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+        ) = if let Some(ws) = workspace {
             let [h_reg, o_reg, q_reg] = ws_layout.bind(Some(ws))?;
             // SAFETY: `WorkspaceLayout::bind` provides disjoint aligned regions.
             let h = unsafe { init_workspace_f32(h_reg, hidden_elems) };
@@ -1964,6 +1969,12 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(self.build(node)?))
+    }
+}
+
+impl BlockQuantizedShortConvFactory {
+    fn build(&self, node: &Node) -> Result<BlockQuantizedShortConvKernel> {
         let cfg = parse_shortconv_config(node)?;
         let three_h = cfg
             .h
@@ -1976,7 +1987,7 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
             &cfg.formats,
             &dims[..cfg.formats.len()],
         );
-        Ok(Box::new(BlockQuantizedShortConvKernel {
+        Ok(BlockQuantizedShortConvKernel {
             k: cfg.k,
             h: cfg.h,
             n_out: cfg.n_out,
@@ -1995,7 +2006,7 @@ impl KernelFactory for BlockQuantizedShortConvFactory {
             integer: cfg.integer,
             rows8,
             constant_inputs: Vec::new(),
-        }))
+        })
     }
 }
 
@@ -2283,7 +2294,7 @@ impl BlockQuantizedShortConvKernel {
             Option<&mut [f32]>,
             Option<&mut [f32]>,
             &mut [u8],
-        ) = if let Some(ws) = workspace.filter(|w| w.bytes() >= ws_layout.bytes()) {
+        ) = if let Some(ws) = workspace {
             let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
             // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
             let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
@@ -3560,7 +3571,8 @@ mod tests {
     }
 
     /// Quantized activations live in the declared workspace region: a bound
-    /// exact-size workspace gives the same bits as the owned fallback.
+    /// exact-size workspace gives the same bits as the owned fallback, and a
+    /// present one-byte-short workspace is refused.
     #[test]
     fn multi_integer_quantized_activations_use_declared_workspace() {
         let k = 512usize;
@@ -3612,7 +3624,7 @@ mod tests {
             TensorView::from_slice(&weights[1], &shapes[1], &strides[1]),
         ];
         let out_shape = [rows, 32usize];
-        let run = |workspace: Option<WorkspaceView>| -> Vec<u32> {
+        let run = |workspace: Option<WorkspaceView>| -> Result<Vec<u32>> {
             let mut a = vec![f32::NAN; rows * ns[0]];
             let mut b = vec![f32::NAN; rows * ns[1]];
             {
@@ -3620,21 +3632,46 @@ mod tests {
                     TensorMut::from_slice(&mut a, &out_shape),
                     TensorMut::from_slice(&mut b, &out_shape),
                 ];
-                kernel
-                    .execute_impl(&inputs, &mut outputs, workspace)
-                    .unwrap();
+                kernel.execute_impl(&inputs, &mut outputs, workspace)?;
             }
-            a.iter().chain(&b).map(|v| v.to_bits()).collect()
+            Ok(a.iter().chain(&b).map(|v| v.to_bits()).collect())
         };
-        let owned = run(None);
-        // Poisoned backing proves every used quantized byte is rewritten.
-        let mut backing = vec![f32::from_bits(0x7fc0_dead); layout.bytes().div_ceil(4)];
-        let view = WorkspaceView::new(
-            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-            layout.bytes(),
-        );
-        assert_eq!(run(Some(view)), owned);
+        let owned = run(None).unwrap();
+        assert_exact_workspace_and_short_refusal("multi", layout.bytes(), &owned, |view| {
+            run(Some(view))
+        });
         assert!(owned.iter().all(|&v| f32::from_bits(v).is_finite()));
+    }
+
+    /// Binds `run` to a poisoned exact-size workspace and to one that is one
+    /// byte short: the exact binding must reproduce the owned-scratch bits,
+    /// and a present undersized binding must be refused rather than silently
+    /// replaced by owned scratch.
+    fn assert_exact_workspace_and_short_refusal(
+        label: &str,
+        bytes: usize,
+        owned: &[u32],
+        mut run: impl FnMut(WorkspaceView) -> Result<Vec<u32>>,
+    ) {
+        assert!(bytes > 0, "{label}: the layout must declare workspace");
+        let mut backing = vec![f32::from_bits(0x7fc0_dead); bytes.div_ceil(4)];
+        let exact = WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            bytes,
+        );
+        assert_eq!(
+            run(exact).unwrap(),
+            owned,
+            "{label}: exact-size workspace must match owned scratch bits"
+        );
+        let short = WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            bytes - 1,
+        );
+        let err = run(short)
+            .expect_err("a present undersized workspace must be refused")
+            .to_string();
+        assert!(err.contains("workspace needs"), "{label}: {err}");
     }
 
     /// Real import route: `DequantizePacked -> Transpose -> MatMul` with
@@ -3870,9 +3907,7 @@ mod tests {
             BlockQuantizedSwiGluFactory::default().unsupported_reason(&node, 21, &[], &[]),
             None
         );
-        let kernel = BlockQuantizedSwiGluFactory::default()
-            .create(&node, &[])
-            .unwrap();
+        let kernel = BlockQuantizedSwiGluFactory::default().build(&node).unwrap();
         // Constant weights: the q8_k Q4_K gate bank uses its persistent rows8
         // repack (float32 up and Q6_K down stay on their own paths).
         let mut rows8_kernel = BlockQuantizedSwiGluFactory::default()
@@ -3952,6 +3987,22 @@ mod tests {
                 actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "rows8 SwiGLU rows={rows}"
             );
+            // Exact bound workspace: hidden + sequentially reused quantized region.
+            let owned: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            let layout = kernel.workspace_for_rows(rows).unwrap();
+            assert_exact_workspace_and_short_refusal(
+                &format!("SwiGLU rows={rows}"),
+                layout.bytes(),
+                &owned,
+                |view| {
+                    let mut y = vec![f32::NAN; rows * n];
+                    {
+                        let mut outputs = [TensorMut::from_slice(&mut y, &y_shape)];
+                        kernel.execute_impl(&inputs, &mut outputs, Some(view))?;
+                    }
+                    Ok(y.iter().map(|v| v.to_bits()).collect())
+                },
+            );
         }
     }
 
@@ -3999,7 +4050,7 @@ mod tests {
             None
         );
         let full = BlockQuantizedShortConvFactory::default()
-            .create(&full_node, &[])
+            .build(&full_node)
             .unwrap();
         let gated_only = BlockQuantizedShortConvFactory::default()
             .create(&node(&["q8_k"], false), &[])
@@ -4128,6 +4179,36 @@ mod tests {
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
                 assert_eq!(e.to_bits(), g.to_bits(), "out seq={seq} idx={idx}");
             }
+            // Exact bound workspace: bcx/gated regions plus the quantized region
+            // reused for x and then the gated intermediate; outputs and state
+            // must match the owned-scratch run bit for bit.
+            let owned: Vec<u32> = actual.iter().chain(&state_b).map(|v| v.to_bits()).collect();
+            let layout = full.workspace_for_batch_seq(1, seq).unwrap();
+            assert_exact_workspace_and_short_refusal(
+                &format!("ShortConv seq={seq}"),
+                layout.bytes(),
+                &owned,
+                |view| {
+                    let mut y = vec![f32::NAN; seq * n_out];
+                    let mut state = vec![f32::NAN; h * pad];
+                    {
+                        let inputs = [
+                            TensorView::from_slice(&x, &x_shape, &st_x),
+                            TensorView::from_slice(&w_in, &s_win, &st_win),
+                            TensorView::from_slice(&conv_w, &s_cw, &st_cw),
+                            TensorView::absent(),
+                            TensorView::from_slice(&w_out, &s_wout, &st_wout),
+                        ];
+                        let y_s = [1, seq, n_out];
+                        let mut outputs = [
+                            TensorMut::from_slice(&mut y, &y_s),
+                            TensorMut::from_slice(&mut state, &p_s),
+                        ];
+                        full.execute_impl(&inputs, &mut outputs, Some(view))?;
+                    }
+                    Ok(y.iter().chain(&state).map(|v| v.to_bits()).collect())
+                },
+            );
             // Recurrent state stays float32 and independent of the out bank.
             assert_eq!(state_a, state_b);
         }
