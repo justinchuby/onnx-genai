@@ -292,6 +292,26 @@ decoding or re-encoding. These operators expose value semantics.
 Physical storage identity and aliasing are governed by the executor.
 Low-precision and packed Concat currently run on Native CPU.
 
+### View and Cpy
+
+`View` reads row-major backing X using a positive static `shape`,
+nonnegative `strides` in axis order and an optional nonnegative
+`offset` defaulting to zero. The innermost stride is one. Dense strides
+and offset use element units. Packed UINT8 input supplies a GGUF
+`format`, logical backing `shape`, and logical `target_shape`.
+Packed outer strides and offset use whole-block units. The lowering
+checks the entire address range and gathers a value with the requested
+layout. Overlapping reads are allowed.
+
+`Cpy(A,B)` returns A's values with B's logical shape and storage dtype.
+It exposes a new output value and uses B for geometry and dtype.
+Dense copies allow identical types, conversions between FLOAT,
+FLOAT16 and BFLOAT16, and conversions between FLOAT and INT32.
+Packed A supplies `format` and logical `shape`. Packed B uses the
+same codec with `b_shape`; FLOAT B requests unpacking to its shape.
+The source and destination must contain equal logical element counts.
+Dense-to-packed encoding through Cpy remains open.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

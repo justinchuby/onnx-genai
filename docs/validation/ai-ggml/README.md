@@ -634,3 +634,7 @@ RMS-plus-multiply graph with periodic weights.
 Run `"$FIXTURE/ggml_projection" --movement` for 288 reference bytes
 covering non-self-inverse permutation, contiguous reshape, FP16
 payload preservation and Q4_0 row-block concatenation.
+
+Run `"$FIXTURE/ggml_projection" --view-copy` for 644 reference bytes
+from overlapping dense views, whole-block Q4_0 views, FP16-to-FLOAT
+copies, and packed copying and unpacking.

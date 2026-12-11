@@ -7019,3 +7019,157 @@ fn check_movement(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_view_copy_cpu() -> anyhow::Result<()> {
+    check_view_copy(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_view_copy_metal() -> anyhow::Result<()> {
+    check_view_copy(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_view_copy(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use ai_ggml::movement::{CPY, VIEW};
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float16, static_shape([4]));
+    let dest = graph.create_named_value("dest", DataType::Float32, static_shape([2, 2]));
+    let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([72]));
+    let packed_dest = graph.create_named_value("packed_dest", DataType::Uint8, static_shape([72]));
+    let unpacked_dest =
+        graph.create_named_value("unpacked_dest", DataType::Float32, static_shape([4, 32]));
+    for id in [x, dest, packed, packed_dest, unpacked_dest] {
+        graph.add_input(id);
+    }
+    let format = || Attribute::String("gguf:q4_0".into());
+    let ints = |dims: &[i64]| Attribute::Ints(dims.to_vec());
+    for (name, kind, inputs, dtype, dims, attrs) in [
+        (
+            "view",
+            VIEW,
+            vec![Some(x)],
+            DataType::Float16,
+            vec![2, 2],
+            vec![
+                ("shape", ints(&[2, 2])),
+                ("strides", ints(&[1, 1])),
+                ("offset", Attribute::Int(1)),
+            ],
+        ),
+        (
+            "copy",
+            CPY,
+            vec![Some(x), Some(dest)],
+            DataType::Float32,
+            vec![2, 2],
+            vec![],
+        ),
+        (
+            "packed_view",
+            VIEW,
+            vec![Some(packed)],
+            DataType::Uint8,
+            vec![36],
+            vec![
+                ("format", format()),
+                ("shape", ints(&[4, 32])),
+                ("target_shape", ints(&[2, 32])),
+                ("strides", ints(&[2, 1])),
+                ("offset", Attribute::Int(1)),
+            ],
+        ),
+        (
+            "packed_copy",
+            CPY,
+            vec![Some(packed), Some(packed_dest)],
+            DataType::Uint8,
+            vec![72],
+            vec![
+                ("format", format()),
+                ("shape", ints(&[4, 32])),
+                ("b_shape", ints(&[2, 64])),
+            ],
+        ),
+        (
+            "unpacked_copy",
+            CPY,
+            vec![Some(packed), Some(unpacked_dest)],
+            DataType::Float32,
+            vec![4, 32],
+            vec![("format", format()), ("shape", ints(&[4, 32]))],
+        ),
+    ] {
+        let y = graph.create_named_value(name, dtype, static_shape(dims));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), kind, inputs, vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .extend(attrs.into_iter().map(|(n, v)| (n.into(), v)));
+        if kind == VIEW {
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("offset".into(), Attribute::Int(100));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("exceeds backing storage")
+            );
+        }
+        graph.insert_node(node);
+    }
+
+    let half = [0x8000_u16, 1, 0x3c00, 0xc000];
+    let x = Tensor::from_raw(
+        DataType::Float16,
+        vec![4],
+        &half.map(u16::to_le_bytes).concat(),
+    )?;
+    let storage: Vec<_> = [0x99, 0xaa, 0xbb, 0xcc]
+        .into_iter()
+        .flat_map(|byte| [0, 0x3c].into_iter().chain([byte; 16]))
+        .collect();
+    let packed = Tensor::from_raw(DataType::Uint8, vec![72], &storage)?;
+    let dest = Tensor::from_f32(&[2, 2], &[42.; 4])?;
+    let packed_dest = Tensor::from_raw(DataType::Uint8, vec![72], &[42; 72])?;
+    let unpacked_dest = Tensor::from_f32(&[4, 32], &[42.; 128])?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let out = session.run(&[
+        ("x", &x),
+        ("dest", &dest),
+        ("packed", &packed),
+        ("packed_dest", &packed_dest),
+        ("unpacked_dest", &unpacked_dest),
+    ])?;
+    assert_eq!(
+        out[0].as_bytes(),
+        [1_u16, 0x3c00, 0x3c00, 0xc000]
+            .map(u16::to_le_bytes)
+            .concat()
+    );
+    assert_eq!(
+        out[1].as_bytes(),
+        [-0., 1. / 16777216., 1., -2.]
+            .map(f32::to_le_bytes)
+            .concat()
+    );
+    assert_eq!(
+        out[2].as_bytes(),
+        [&storage[18..36], &storage[54..72]].concat()
+    );
+    assert_eq!(out[3].as_bytes(), storage);
+    assert_eq!(
+        out[4].to_vec_f32(),
+        [[1.; 32], [2.; 32], [3.; 32], [4.; 32]].concat()
+    );
+    assert_eq!(dest.to_vec_f32(), [42.; 4]);
+    Ok(())
+}

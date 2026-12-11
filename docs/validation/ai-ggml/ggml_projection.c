@@ -1600,7 +1600,50 @@ static void movement_reference(void) {
     ggml_free(ctx);
 }
 
+static void view_copy_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize View and Cpy graph");
+    struct ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 4);
+    struct ggml_tensor *packed = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 4);
+    const uint16_t input[] = {0x8000, 1, 0x3c00, 0xc000};
+    memcpy(x->data, input, sizeof(input));
+    uint8_t *storage = packed->data;
+    for (int block = 0; block < 4; ++block) {
+        storage[block * 18] = 0;
+        storage[block * 18 + 1] = 0x3c;
+        memset(storage + block * 18 + 2, 0x99 + block * 0x11, 16);
+    }
+    struct ggml_tensor *view = ggml_cont(ctx, ggml_view_2d(ctx, x, 2, 2, 2, 2));
+    struct ggml_tensor *copy = ggml_cpy(ctx, x, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2));
+    struct ggml_tensor *packed_view = ggml_cont(ctx, ggml_view_2d(ctx, packed, 32, 2, 36, 18));
+    struct ggml_tensor *packed_copy = ggml_cpy(ctx, packed, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 64, 2));
+    struct ggml_tensor *unpacked = ggml_cpy(ctx, packed, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 4));
+    struct ggml_tensor *outputs[] = {view, copy, packed_view, packed_copy, unpacked};
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int i = 0; i < 5; ++i) ggml_build_forward_expand(graph, outputs[i]);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU View and Cpy failed");
+    const uint16_t expected_view[] = {1, 0x3c00, 0x3c00, 0xc000};
+    const float expected_copy[] = {-0.f, 1.f / 16777216.f, 1.f, -2.f};
+    uint8_t picked[36];
+    memcpy(picked, storage + 18, 18);
+    memcpy(picked + 18, storage + 54, 18);
+    float expected_unpacked[128];
+    for (int i = 0; i < 128; ++i) expected_unpacked[i] = (float) (1 + i / 32);
+    const void *expected[] = {expected_view, expected_copy, picked, storage, expected_unpacked};
+    for (int i = 0; i < 5; ++i) {
+        require(memcmp(outputs[i]->data, expected[i], ggml_nbytes(outputs[i])) == 0,
+                "ggml View or Cpy output bytes differed");
+    }
+    puts("ggml View and Cpy matched all 644 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--view-copy") == 0) {
+        view_copy_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--movement") == 0) {
         movement_reference();
         return 0;
