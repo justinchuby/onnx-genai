@@ -31,7 +31,9 @@ impl RowBinding {
             return None;
         }
         let count = onnx_runtime_ir::checked_numel(&as_static_shape(output.tensor_shape()?)?)?;
-        if count == 0 || count.checked_mul(row_bytes)? > 1024 * 1024 {
+        // Bound host staging even when a long prompt selects many rows.
+        const MAX_COMPACT_BYTES: usize = 4 * 1024 * 1024;
+        if count == 0 || count.checked_mul(row_bytes)? > MAX_COMPACT_BYTES {
             return None;
         }
         let nodes = graph.nodes_between(&graph.inputs, &[indices]);
