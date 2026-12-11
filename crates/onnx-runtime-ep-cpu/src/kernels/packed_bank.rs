@@ -75,6 +75,11 @@ impl Bank<'_> {
         &self.data[row * stride..(row + 1) * stride]
     }
 
+    fn encoded_block(&self, row: usize, block: usize) -> &[u8] {
+        let source = (row * (self.depth / self.width) + block) * self.block_bytes;
+        &self.data[source..source + self.block_bytes]
+    }
+
     /// Borrow one canonical decoded block in caller-owned scratch. The row and
     /// block indices come from validated route/projection geometry.
     #[inline]
