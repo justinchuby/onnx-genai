@@ -286,6 +286,14 @@ be shorter. These signatures use portable ggml CPU rounding stages.
 during row writeout. W has X's row width. Its outer axes repeat modulo
 their extents, which must divide the corresponding right-aligned X axes.
 
+`RmsNormBack(DY, X)` returns FLOAT DX with the same static shape as
+both FLOAT inputs. The last axis is the normalization row. The required
+FLOAT `epsilon` is finite and nonnegative. For row width `N`, let
+`s = sum(X * X)` and `t = sum(X * DY)`. Native CPU multiplies in FLOAT,
+accumulates both sums in DOUBLE, and narrows before the scalar divisions.
+It computes `(DY + X * (-t / (s + epsilon * N))) * (1 / sqrt(s / N + epsilon))`
+in FLOAT with these operation boundaries.
+
 ## Tensor movement (version 1)
 
 Dense `Dup`, `Cont`, `Reshape`, `Permute`, `Transpose` and

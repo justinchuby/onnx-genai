@@ -120,6 +120,27 @@ fn fused_rms(
     }
 }
 
+fn rms_back(dy: &[f32], x: &[f32], dx: &mut [f32], width: usize, epsilon: f32) {
+    for ((dy, x), dx) in dy
+        .chunks_exact(width)
+        .zip(x.chunks_exact(width))
+        .zip(dx.chunks_exact_mut(width))
+    {
+        let sum_xx = squares(x) as f32;
+        let sum_xdy = x
+            .iter()
+            .zip(dy)
+            .fold(0.0_f64, |sum, (&x, &dy)| sum + f64::from(x * dy));
+        let mean_eps = sum_xx / width as f32 + epsilon;
+        let sum_eps = sum_xx + epsilon * width as f32;
+        let inverse_rms = mean_eps.sqrt().recip();
+        let scale_x = (-sum_xdy) as f32 / sum_eps;
+        for ((dx, &dy), &x) in dx.iter_mut().zip(dy).zip(x) {
+            *dx = (dy + x * scale_x) * inverse_rms;
+        }
+    }
+}
+
 impl Kernel for Normalize {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let spec = &self.0;
@@ -137,14 +158,18 @@ impl Kernel for Normalize {
                 x.shape, x.dtype
             )));
         }
-        let weights = match rest {
+        let second = match rest {
+            [input] if spec.kind == Kind::RmsNormBack => {
+                spec.validate_backward_input(input.dtype, input.shape, x.shape).map_err(invalid)?;
+                Some((to_dense_f32_widen(name, input)?, input.shape))
+            }
             [w] if spec.kind == Kind::RmsNormMul => {
                 spec.validate_weight(x.shape, w.dtype, w.shape)
                     .map_err(invalid)?;
                 Some((to_dense_f32_widen(name, w)?, w.shape))
             }
-            [] if spec.kind != Kind::RmsNormMul => None,
-            _ => return Err(invalid("bind W only for fused RmsNormMul".into())),
+            [] if !matches!(spec.kind, Kind::RmsNormMul | Kind::RmsNormBack) => None,
+            _ => return Err(invalid("bind DY and X for RmsNormBack, X and W for RmsNormMul, or one X for other normalization operations".into())),
         };
         let width = x.shape[x.shape.len() - 1];
         let input = to_dense_f32_widen(name, x)?;
@@ -153,13 +178,17 @@ impl Kernel for Normalize {
             invalid("cannot allocate normalization output; reduce the input shape".into())
         })?;
         result.resize(input.len(), 0.0);
-        if let Some((weights, weight_shape)) = weights {
+        if let Some((second, second_shape)) = second {
+            if spec.kind == Kind::RmsNormBack {
+                rms_back(&input, &second, &mut result, width, spec.epsilon);
+                return write_dense_f32_narrow(name, out, &result);
+            }
             fused_rms(
                 &input,
                 &mut result,
                 x.shape,
-                &weights,
-                weight_shape,
+                &second,
+                second_shape,
                 width,
                 spec.epsilon,
             );

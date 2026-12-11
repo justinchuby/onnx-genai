@@ -1818,7 +1818,31 @@ static void softmax_back_reference(void) {
     ggml_free(ctx);
 }
 
+static void rms_norm_back_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize RmsNormBack graph");
+    const float dy[] = {1e8f, 1.f, -1e8f, 3.f, 2.f, -1.f, .5f, 5.f};
+    const float x[] = {1.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+    struct ggml_tensor *grad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+    struct ggml_tensor *input = ggml_dup_tensor(ctx, grad);
+    memcpy(grad->data, dy, sizeof(dy));
+    memcpy(input->data, x, sizeof(x));
+    struct ggml_tensor *out = ggml_rms_norm_back(ctx, grad, input, .25f);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU RmsNormBack graph failed");
+    const float *dx = out->data;
+    for (int i = 0; i < 8; ++i) printf("%.9g, ", dx[i]);
+    puts("");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--rms-norm-back") == 0) {
+        rms_norm_back_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--softmax-back") == 0) {
         softmax_back_reference();
         return 0;

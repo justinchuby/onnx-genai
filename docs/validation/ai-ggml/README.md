@@ -668,3 +668,7 @@ dimension order. The first lane includes cancellation-sensitive values.
 
 Run `"$FIXTURE/ggml_projection" --softmax-back` for two rows of three
 FLOAT gradients with `scale = 0.625` and `max_bias = 0`.
+
+Run `"$FIXTURE/ggml_projection" --rms-norm-back` for eight FLOAT gradients.
+The first row exercises DOUBLE accumulation with cancellation. The zero
+input row exercises a nonzero epsilon.

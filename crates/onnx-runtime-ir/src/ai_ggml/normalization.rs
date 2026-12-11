@@ -6,15 +6,17 @@ pub enum Kind {
     Norm,
     RmsNorm,
     RmsNormMul,
+    RmsNormBack,
     GroupNorm,
     L2Norm,
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Norm,
         Self::RmsNorm,
         Self::RmsNormMul,
+        Self::RmsNormBack,
         Self::GroupNorm,
         Self::L2Norm,
     ];
@@ -24,6 +26,7 @@ impl Kind {
             Self::Norm => "Norm",
             Self::RmsNorm => "RmsNorm",
             Self::RmsNormMul => "RmsNormMul",
+            Self::RmsNormBack => "RmsNormBack",
             Self::GroupNorm => "GroupNorm",
             Self::L2Norm => "L2Norm",
         }
@@ -88,6 +91,20 @@ impl Normalization {
         Ok(())
     }
 
+    pub fn validate_backward_input(
+        &self,
+        dtype: DataType,
+        dims: &[usize],
+        gradient_shape: &[usize],
+    ) -> Result<(), String> {
+        if dtype != DataType::Float32 || dims != gradient_shape {
+            return Err(format!(
+                "RmsNormBack requires FLOAT X matching DY shape {gradient_shape:?}, got {dtype:?} {dims:?}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_weight(
         &self,
         dims: &[usize],
@@ -117,22 +134,26 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     let [Some(output)] = node.outputs.as_slice() else {
         return Err(format!("declare one {} output", spec.kind.name()));
     };
-    let (x, w) = match node.inputs.as_slice() {
-        [Some(x)] if spec.kind != Kind::RmsNormMul => (*x, None),
-        [Some(x), Some(w)] if spec.kind == Kind::RmsNormMul => (*x, Some(*w)),
-        _ => {
-            return Err(format!(
-                "bind X for {}, and W for fused RmsNormMul",
-                spec.kind.name()
-            ));
+    let (first, second) = match (spec.kind, node.inputs.as_slice()) {
+        (Kind::RmsNormBack | Kind::RmsNormMul, [Some(first), Some(second)]) => {
+            (*first, Some(*second))
         }
+        (Kind::RmsNormBack, _) => return Err("bind RmsNormBack inputs DY and X".into()),
+        (Kind::RmsNormMul, _) => return Err("bind RmsNormMul inputs X and W".into()),
+        (_, [Some(x)]) => (*x, None),
+        _ => return Err(format!("bind one X input for {}", spec.kind.name())),
     };
-    let dtype = graph.value(x).dtype;
-    let dims = arithmetic::shape(graph, x, "normalization X")?;
+    let dtype = graph.value(first).dtype;
+    let dims = arithmetic::shape(graph, first, "normalization first input")?;
     spec.validate_input(dtype, &dims)?;
-    if let Some(w) = w {
-        let shape = arithmetic::shape(graph, w, "RmsNormMul W")?;
-        spec.validate_weight(&dims, graph.value(w).dtype, &shape)?;
+    if let Some(second) = second {
+        let shape = arithmetic::shape(graph, second, "normalization second input")?;
+        let dtype = graph.value(second).dtype;
+        if spec.kind == Kind::RmsNormBack {
+            spec.validate_backward_input(dtype, &shape, &dims)?;
+        } else {
+            spec.validate_weight(&dims, dtype, &shape)?;
+        }
     }
     arithmetic::validate_output(graph, *output, spec.kind.name(), dtype, &dims)?;
     let mut lower = node.clone();

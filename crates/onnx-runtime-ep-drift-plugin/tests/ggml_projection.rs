@@ -7827,3 +7827,57 @@ fn check_packed_out_prod_reference(
     assert_eq!(covered, 26);
     Ok(())
 }
+
+#[test]
+fn ggml_rms_norm_back_cpu() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 4]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    let dx = graph.create_named_value("dx", DataType::Float32, static_shape([2, 4]));
+    graph.add_input(dy);
+    graph.add_input(x);
+    graph.add_output(dx);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::normalization::Kind::RmsNormBack.name(),
+        vec![Some(dy), Some(x)],
+        vec![dx],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.25));
+    let mut wrong = graph.clone();
+    node.inputs[1] = Some(wrong.create_value(DataType::Float32, static_shape([4, 2])));
+    let error = ai_ggml::lower(&mut wrong, &node).expect_err("reject mismatched X");
+    assert!(error.contains("matching DY shape"), "{error}");
+    node.inputs[1] = Some(x);
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    let dy = Tensor::from_f32(&[2, 4], &[1e8, 1., -1e8, 3., 2., -1., 0.5, 5.])?;
+    let x = Tensor::from_f32(&[2, 4], &[1., 1., 1., 1., 0., 0., 0., 0.])?;
+    let output = session.run(&[("dy", &dy), ("x", &x)])?;
+    // ggml_projection --rms-norm-back. FLOAT-only accumulation loses 1
+    // in the first dot product, changing both small gradients materially.
+    let expected = [
+        89_442_720.,
+        0.17888543,
+        -89_442_720.,
+        1.9677398,
+        4.,
+        -2.,
+        1.,
+        10.,
+    ];
+    assert_eq!(output[0].shape, [2, 4]);
+    for (actual, expected) in output[0].to_vec_f32().into_iter().zip(expected) {
+        assert!(
+            (actual - expected).abs() <= 2e-7 * expected.abs(),
+            "{actual} != {expected}"
+        );
+    }
+    Ok(())
+}
