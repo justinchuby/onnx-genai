@@ -597,7 +597,7 @@ fn rms_norm_into(
     // A contiguous suffix containing all normalized axes can vary by group
     // without requiring per-element multidimensional broadcast indexing.
     if scale_shape.len() >= x_shape.len() - axis && x_shape.ends_with(scale_shape) {
-        if stats.len() == 0 && groups > 1 && geometry.count >= 16 * 1024 {
+        if stats.as_slice().is_empty() && groups > 1 && geometry.count >= 16 * 1024 {
             let min_groups = (16 * 1024usize).div_ceil(norm_size.max(1)).max(1);
             crate::task_runtime::chunks_mut(y, norm_size, min_groups, |g, y_group| {
                 let base = g * norm_size;

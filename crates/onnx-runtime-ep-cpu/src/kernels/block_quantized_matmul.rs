@@ -82,7 +82,7 @@ const IQ4_NL_CODEBOOK: [i8; 16] = [
 // Vendored byte-for-byte from llama.cpp commit b15ca938, ggml-common.h.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum BlockFormat {
+pub(crate) enum BlockFormat {
     Onnx(onnx_runtime_ir::dequantize_packed::Format),
     Mxfp4,
     Iq4Nl,
@@ -102,7 +102,7 @@ pub(super) enum BlockFormat {
 }
 
 impl BlockFormat {
-    pub(super) fn parse_projection(value: &str) -> Result<Self> {
+    pub(crate) fn parse_projection(value: &str) -> Result<Self> {
         if let Some(format) = onnx_runtime_ir::dequantize_packed::Format::parse(value) {
             return Ok(
                 super::dequantize_packed::legacy_block_format(format).unwrap_or(Self::Onnx(format))
@@ -134,7 +134,7 @@ impl BlockFormat {
         }
     }
 
-    pub(super) fn qk(self) -> usize {
+    pub(crate) fn qk(self) -> usize {
         match self {
             Self::Onnx(format) => format.block().0,
             Self::Mxfp4 => MXFP4_QK,
@@ -155,7 +155,7 @@ impl BlockFormat {
         }
     }
 
-    pub(super) fn block_bytes(self) -> usize {
+    pub(crate) fn block_bytes(self) -> usize {
         match self {
             Self::Onnx(format) => format.block().1,
             Self::Mxfp4 => MXFP4_BLOCK_BYTES,
