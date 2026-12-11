@@ -419,7 +419,8 @@ pub(super) fn dispatch_decoded_columns(
             failure.lock().unwrap().get_or_insert(error);
         }
     });
-    onnx_runtime_ep_api::record_kernel_variant!(
+    onnx_runtime_ep_api::record_kernel_variant_stage!(
+        "dispatch",
         "decoded_projection.dispatch",
         "backend={backend:?}, rows={rows}, features={features}, planned_width={width}"
     );
