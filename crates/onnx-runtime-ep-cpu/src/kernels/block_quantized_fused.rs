@@ -235,13 +235,15 @@ fn require_packed_weight<'a>(
     }
     if view.is_contiguous() {
         let geom = crate::strided::validate_host_storage::<u8>(op, name, view)?;
-        if geom.elements == 0 {
+        if geom.elements() == 0 {
             return Ok(Cow::Borrowed(&[]));
         }
-        // SAFETY: `validate_host_storage::<u8>` proved `view` is a valid, live,
-        // Host-accessible contiguous `u8` span of `geom.elements` bytes, and
-        // `read_ranges` protects direct-write output eligibility against aliasing.
-        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), geom.elements) };
+        // SAFETY: `view.is_contiguous()` and `validate_host_storage::<u8>`
+        // verify Host-accessible `Uint8` descriptor geometry and representable
+        // byte span (`geom.elements()`); allocation bounds, initialization, and
+        // lifetime for `'a` remain obligations of the owning EP's `TensorView`
+        // backing contract, and `read_ranges` guards direct-write output aliasing.
+        let slice = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), geom.elements()) };
         return Ok(Cow::Borrowed(slice));
     }
     to_dense::<u8>(view).map(Cow::Owned)
@@ -2065,7 +2067,7 @@ mod tests {
         node.name = op_type.to_string();
         node.domain = RUNTIME_DOMAIN.to_string();
         node.version = Some(1);
-        node.attributes = attrs;
+        node.attributes.extend(attrs);
         node
     }
 
