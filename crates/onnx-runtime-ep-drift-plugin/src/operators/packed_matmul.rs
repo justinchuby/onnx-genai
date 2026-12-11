@@ -297,6 +297,24 @@ pub(crate) fn emit_graph(
     }
     let (block, block_bytes) = Format::Q8_0.block();
     let blocks = depth / block;
+    const GEMV_GROUP_WIDTH: u32 = 256;
+    if rows == 1
+        && subgroup
+        && head_view.is_none()
+        && builder.supports_x_workgroup(GEMV_GROUP_WIDTH)?
+    {
+        // The validated Q8_0 layout bounds the packed block and activation reads.
+        let result = unsafe {
+            builder.shader(
+                &llama_q8_gemv(blocks, columns),
+                &[(c"x", &activation), (c"weights", weights)],
+                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                Some([GEMV_GROUP_WIDTH, 1, columns.div_ceil(4) as u32]),
+                Some([GEMV_GROUP_WIDTH, 1, 1]),
+            )
+        }?;
+        return builder.reshape(&result[0], output_shape);
+    }
     // Spread each short row's packed dot across lanes. Larger tiles keep the
     // column-parallel path, which uses fewer workgroups per row.
     let ordered_rows = subgroup && (9..=ROW_TILE).contains(&rows);
@@ -743,6 +761,53 @@ MAIN_FUNCTION($0) {{
     result[lane] = {reduce};
   }}
   {write}
+}}
+"#
+    )
+}
+
+// Each two-column projection uses four SIMD groups. Pair two projections
+// in a workgroup to produce the four channels in Drift's output slice.
+fn llama_q8_gemv(blocks: usize, columns: usize) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; char values[32]; }};
+  device const Q8Block* weights =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  threadgroup float2 partials[8];
+  int local = ucl::GetLocalId<0>();
+  int group = local / 32;
+  int lane = local % 32;
+  int slice = ucl::GetGlobalId<2>();
+  int first_column = 4 * slice + 2 * (group / 4);
+  float2 totals = float2(0.0f);
+  for (int block = 8 * (group % 4) + lane / 4; block < {blocks}; block += 32) {{
+    int word = 2 * (lane % 4);
+    float4 x0 = args.x.Read(0, 0, 8 * block + word);
+    float4 x1 = args.x.Read(0, 0, 8 * block + word + 1);
+    for (int output = 0; output < 2; ++output) {{
+      int column = first_column + output;
+      if (column < {columns}) {{
+        device const Q8Block& packed = weights[column * {blocks} + block];
+        device const char* q = packed.values + 4 * word;
+        float dot = 0.0f;
+        for (int j = 0; j < 4; ++j) dot = fma(float(q[j]), x0[j], dot);
+        for (int j = 0; j < 4; ++j) dot = fma(float(q[j + 4]), x1[j], dot);
+        totals[output] = fma(float(packed.scale), dot, totals[output]);
+      }}
+    }}
+  }}
+  float sum0 = ucl::SubGroupReduceAdd(totals.x);
+  float sum1 = ucl::SubGroupReduceAdd(totals.y);
+  if (lane == 0) partials[group] = float2(sum0, sum1);
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float2 a = partials[0] + partials[1] + partials[2] + partials[3];
+    float2 b = partials[4] + partials[5] + partials[6] + partials[7];
+    float4 result = float4(a, b);
+    args.output.Write(result, 0, 0, slice);
+  }}
 }}
 "#
     )

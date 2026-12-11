@@ -118,6 +118,98 @@ pub(super) fn separate_swiglu(
     projection_source(&projections, true, 1, n, k, route_row, subgroup)
 }
 
+// One SIMD group projects two neighboring rows of each packed expert bank.
+// Eight lanes share a block, with four blocks in flight per SIMD group.
+pub(super) fn llama_q4k_swiglu(bytes: usize, n: usize, k: usize) -> String {
+    let blocks = k / 256;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float2 halves[2];
+  int local = ucl::GetLocalId<0>();
+  int group = local / 32;
+  int lane = local % 32;
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  int first_column = slice * 4 + group * 2;
+  int4 route = args.routes.Read(0, 0, row / 2);
+  int slot = 2 * (row % 2);
+  int expert = route[slot];
+  int token = route[slot + 1];
+  device const uchar* gate_bank = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
+  device const uchar* up_bank = reinterpret_cast<device const uchar*>(args.up_weights.GetHandle());
+  float2 gates = float2(0.0f);
+  float2 ups = float2(0.0f);
+  int quarter = (lane % 8) / 4;
+  int pair = (lane % 4) * 8;
+  for (int block = lane / 8; block < {blocks}; block += 4) {{
+    float4 low[4];
+    float4 high[4];
+    float4 sums;
+    #pragma unroll
+    for (int segment = 0; segment < 4; ++segment) {{
+      int sub = quarter * 2 + (segment / 2) * 4 + segment % 2;
+      int x_slice = block * 64 + sub * 8 + pair / 4;
+      low[segment] = args.x.Read(token, 0, x_slice);
+      high[segment] = args.x.Read(token, 0, x_slice + 1);
+      sums[segment] = dot(low[segment] + high[segment], float4(1.0f));
+    }}
+    #pragma unroll
+    for (int column = 0; column < 2; ++column) {{
+      if (first_column + column < {n}) {{
+        size_t offset = size_t(expert) * {bytes} + ((first_column + column) * {blocks} + block) * 144;
+        #pragma unroll
+        for (int matrix = 0; matrix < 2; ++matrix) {{
+          device const uchar* packed = (matrix == 0 ? gate_bank : up_bank) + offset;
+          float d = float(*reinterpret_cast<device const half*>(packed));
+          float m = float(*reinterpret_cast<device const half*>(packed + 2));
+          float scaled = 0.0f;
+          float bias = 0.0f;
+          #pragma unroll
+          for (int segment = 0; segment < 4; ++segment) {{
+            int sub = quarter * 2 + (segment / 2) * 4 + segment % 2;
+            uint scale = uint(packed[4 + sub % 4]);
+            uint min_code = uint(packed[8 + sub % 4]);
+            if (segment >= 2) {{
+              uint upper = uint(packed[12 + sub % 4]);
+              scale = (upper & 15u) | ((scale >> 6u) << 4u);
+              min_code = (upper >> 4u) | ((min_code >> 6u) << 4u);
+            }}
+            device const uint* codes = reinterpret_cast<device const uint*>(packed + 16 + (sub / 2) * 32 + pair);
+            uint shift = uint(4 * (segment % 2));
+            float4 q0 = float4(as_type<uchar4>(codes[0] >> shift) & uchar4(15));
+            float4 q1 = float4(as_type<uchar4>(codes[1] >> shift) & uchar4(15));
+            scaled += float(scale & 63u) * dot(low[segment] * q0 + high[segment] * q1, float4(1.0f));
+            bias += float(min_code & 63u) * sums[segment];
+          }}
+          float value = d * scaled - m * bias;
+          if (matrix == 0) gates[column] += value;
+          else ups[column] += value;
+        }}
+      }}
+    }}
+  }}
+  gates = simd_sum(gates);
+  ups = simd_sum(ups);
+  if (lane == 0) {{
+    float4 result;
+    for (int lane = 0; lane < 2; ++lane) {{
+      float gate = gates[lane];
+      float up = ups[lane];
+      {SWIGLU_LANE}
+    }}
+    halves[group] = result.xy;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 result = float4(halves[0], halves[1]);
+    args.output.Write(result, row, 0, slice);
+  }}
+}}
+"#
+    )
+}
+
 pub(super) fn split_swiglu(
     format: Format,
     bytes: usize,

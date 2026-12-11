@@ -415,7 +415,16 @@ pub(crate) fn emit_graph(
             .as_ref()
             .is_some_and(|(up, _)| up.format() == Format::Q4K)
         && graph.supports_x_workgroup(SPLIT_THREADS)?;
-    let source = if split {
+    let indexed_gemv = tokens == 1
+        && subgroup
+        && metadata.format() == Format::Q4K
+        && up
+            .as_ref()
+            .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
+        && graph.supports_x_workgroup(SPLIT_THREADS)?;
+    let source = if indexed_gemv {
+        shader::llama_q4k_swiglu(bytes, layout.n, layout.k)
+    } else if split {
         shader::split_swiglu(metadata.format(), bytes, layout.n, layout.k, SPLIT_GROUPS)
     } else if let Some((up, _)) = &up {
         shader::separate_swiglu(
@@ -447,7 +456,7 @@ pub(crate) fn emit_graph(
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
     let slices = (columns as u32).div_ceil(4);
-    let (grid, group) = if split {
+    let (grid, group) = if split || indexed_gemv {
         (
             [SPLIT_THREADS, rows as u32, slices],
             Some([SPLIT_THREADS, 1, 1]),
