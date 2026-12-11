@@ -4877,3 +4877,76 @@ fn check_ggml_volume(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_windows_cpu() -> anyhow::Result<()> {
+    check_ggml_windows(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_windows_metal() -> anyhow::Result<()> {
+    check_ggml_windows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_windows(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (h, w) in [(3usize, 5usize), (2, 4)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let x = graph.create_named_value("image", DataType::Float32, static_shape([h, w, 2]));
+        let window_shape = [h.div_ceil(2) * w.div_ceil(2), 2, 2, 2];
+        let windows =
+            graph.create_named_value("windows", DataType::Float32, static_shape(window_shape));
+        let y = graph.create_named_value("restored", DataType::Float32, static_shape([h, w, 2]));
+        graph.add_input(x);
+        graph.add_output(windows);
+        graph.add_output(y);
+        let mut part = Node::new(NodeId(0), ai_ggml::WIN_PART, vec![Some(x)], vec![windows]);
+        part.domain = ai_ggml::DOMAIN.into();
+        part.attributes
+            .insert("window_size".into(), Attribute::Int(2));
+        graph.insert_node(part);
+        let mut unpart = Node::new(NodeId(0), ai_ggml::WIN_UNPART, vec![Some(windows)], vec![y]);
+        unpart.domain = ai_ggml::DOMAIN.into();
+        for (key, value) in [
+            ("window_size", 2),
+            ("height", h as i64),
+            ("width", w as i64),
+        ] {
+            unpart.attributes.insert(key.into(), Attribute::Int(value));
+        }
+        let mut invalid = unpart.clone();
+        invalid
+            .attributes
+            .insert("width".into(), Attribute::Int((w + 2) as i64));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &invalid)
+                .unwrap_err()
+                .contains("window shape")
+        );
+        graph.insert_node(unpart);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let data: Vec<_> = (1..=h * w * 2).map(|i| i as f32).collect();
+        let image = Tensor::from_f32(&[h, w, 2], &data)?;
+        let mut expected = vec![0.0; window_shape.iter().product()];
+        for row in 0..h {
+            for column in 0..w {
+                let tile = row / 2 * w.div_ceil(2) + column / 2;
+                let offset = tile * 8 + (row % 2) * 4 + (column % 2) * 2;
+                let source = (row * w + column) * 2;
+                expected[offset..offset + 2].copy_from_slice(&data[source..source + 2]);
+            }
+        }
+        let results = session.run(&[("image", &image)])?;
+        assert_eq!(results[0].shape, window_shape);
+        assert_eq!(results[0].to_vec_f32(), expected);
+        assert_eq!(results[1].shape, [h, w, 2]);
+        assert_eq!(results[1].to_vec_f32(), data);
+    }
+    Ok(())
+}

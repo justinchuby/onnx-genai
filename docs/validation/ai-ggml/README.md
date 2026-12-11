@@ -453,3 +453,10 @@ Run `"$FIXTURE/ggml_projection" --volume` for the pinned ggml CPU
 reference. It checks 96 values across two batches, two input channels,
 two filters, and nonunit depth stride with padding. The cases cover
 FLOAT and FLOAT16 patch outputs and convolution weights.
+
+
+### Window partition and reconstruction
+
+Run `"$FIXTURE/ggml_projection" --windows` for the pinned ggml CPU
+reference. It checks 110 values across intermediate windows and restored
+images for both padded and aligned two-channel inputs.

@@ -124,6 +124,19 @@ to both spatial axes in 2D. Both operators have zero padding and
 unit dilation, matching the pinned ggml constructors. The runtime
 uses ONNX ConvTranspose with a size-one height dimension for 1D.
 
+## WinPart and WinUnpart (version 1)
+
+`WinPart` takes a static FLOAT `[H,W,C]` image and a positive integer
+`window_size`. It pads the bottom and right edges with zeros to a
+multiple of the window size, then outputs FLOAT
+`[ceil(H/window_size)*ceil(W/window_size),window_size,window_size,C]`.
+Windows use row-major order and preserve channel order within each pixel.
+
+`WinUnpart` takes that window tensor and requires `window_size`,
+`height`, and `width`. It restores FLOAT `[height,width,C]` and drops
+the bottom and right padding. The supplied window count and sizes must
+match the requested image dimensions.
+
 ## TimestepEmbedding and Tri (version 1)
 
 `TimestepEmbedding` takes a FLOAT timestep vector of static length T

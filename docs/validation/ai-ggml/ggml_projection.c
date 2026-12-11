@@ -651,7 +651,47 @@ static void volume_reference(void) {
     ggml_free(ctx);
 }
 
+static void windows_reference(void) {
+    const int sizes[][2] = { { 3, 5 }, { 2, 4 } };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize window graph");
+    for (int k = 0; k < 2; ++k) {
+        const int h = sizes[k][0], w = sizes[k][1];
+        const int columns = (w + 1) / 2;
+        struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, w, h);
+        for (int i = 0; i < h * w * 2; ++i) {
+            ((float *) x->data)[i] = (float) (i + 1);
+        }
+        struct ggml_tensor *part = ggml_win_part(ctx, x, 2);
+        struct ggml_tensor *y = ggml_win_unpart(ctx, part, w, h, 2);
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                "ggml CPU window graph failed");
+        float expected[48] = { 0 };
+        for (int row = 0; row < h; ++row) {
+            for (int col = 0; col < w; ++col) {
+                const int tile = row / 2 * columns + col / 2;
+                const int location = tile * 8 + row % 2 * 4 + col % 2 * 2;
+                memcpy(expected + location, (const float *) x->data + (row * w + col) * 2,
+                       2 * sizeof(float));
+            }
+        }
+        const size_t extent = (size_t) ((h + 1) / 2 * columns * 8) * sizeof(float);
+        require(ggml_nbytes(part) == extent && memcmp(part->data, expected, extent) == 0,
+                "ggml WinPart padding or order differed");
+        require(ggml_nbytes(y) == ggml_nbytes(x) && memcmp(y->data, x->data, ggml_nbytes(x)) == 0,
+                "ggml WinUnpart round trip differed");
+    }
+    puts("ggml WinPart and WinUnpart matched all 110 window and reconstruction values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--windows") == 0) {
+        windows_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--volume") == 0) {
         volume_reference();
         return 0;
