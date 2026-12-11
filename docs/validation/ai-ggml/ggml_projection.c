@@ -5,6 +5,7 @@
 #include "ggml-metal.h"
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
+#include <math.h>
 #include <string.h>
 
 #include <stdio.h>
@@ -154,7 +155,52 @@ static void quantized_reference(void) {
     ggml_backend_free(cpu);
 }
 
+static void solve_tri_reference(void) {
+    enum { rows = 3, columns = 2, batch_axis = 2, batches = batch_axis * batch_axis };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize SolveTri graph");
+    struct ggml_tensor *a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, rows, rows, batch_axis, batch_axis);
+    struct ggml_tensor *b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, columns, rows, batch_axis, batch_axis);
+    float expected[batches * rows * columns];
+    float *rhs = b->data;
+    for (int batch = 0; batch < batches; ++batch) {
+        const float matrix[] = { 2, NAN, NAN, batch + 1, -3, NAN, -1, 2, 4 };
+        const float solution[] = { batch + 1, 1 - batch, -2, 3, 4, batch - 1 };
+        memcpy((float *) a->data + batch * rows * rows, matrix, sizeof(matrix));
+        memcpy(expected + batch * rows * columns, solution, sizeof(solution));
+        for (int row = 0; row < rows; ++row) {
+            for (int column = 0; column < columns; ++column) {
+                float sum = 0;
+                for (int k = 0; k <= row; ++k) {
+                    sum += matrix[row * rows + k] * solution[k * columns + column];
+                }
+                rhs[(batch * rows + row) * columns + column] = sum;
+            }
+        }
+    }
+
+    struct ggml_tensor *x = ggml_solve_tri(ctx, a, b, true, true, false);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, x);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU SolveTri failed");
+    for (int i = 0; i < batches * rows * columns; ++i) {
+        const float actual = ((const float *) x->data)[i];
+        if (actual != expected[i]) {
+            fprintf(stderr, "ggml CPU SolveTri output %d: expected %g, got %g\n",
+                    i, expected[i], actual);
+            exit(EXIT_FAILURE);
+        }
+    }
+    puts("ggml SolveTri matched four batches and both RHS columns");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--solve-tri") == 0) {
+        solve_tri_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--quantized-reference") == 0) {
         quantized_reference();
         return EXIT_SUCCESS;

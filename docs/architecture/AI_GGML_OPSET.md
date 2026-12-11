@@ -67,6 +67,18 @@ its dedicated vectorized path. Native CPU supports all registered packed
 formats for rank-two FLOAT activations and decodes blocks during
 projection.
 
+## SolveTri (version 1)
+
+Inputs and output are FLOAT. A has shape `[...,N,N]`, while B and X
+have shape `[...,N,M]`. Up to two static batch axes must match between
+A and B. The operation solves `A * X = B` by forward substitution,
+reading only the diagonal and lower triangle of A. The optional integer
+attributes default to the values supported by the pinned ggml
+implementation, `left=1`, `lower=1`, and `unit_diagonal=0`.
+Positive and negative zero diagonals are rejected at execution time.
+The current lowering carries the solution through ONNX Scan, one
+substitution step per row.
+
 ## SetRows (version 1)
 
 Inputs, in order, are FLOAT cache `[C, D]`, INT64 indices `[R, 1]`, and

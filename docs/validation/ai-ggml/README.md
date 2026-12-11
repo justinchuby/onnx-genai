@@ -349,3 +349,13 @@ values per head, repeated selected rows, the partial final group,
 and the combination of indexed bias, ALiBi and sinks. A standalone
 probe reproduced the same grouping and attention outputs with the
 pinned ggml CPU operators.
+
+### Triangular solve
+
+The fixture solves non-unit lower triangular systems for four batch
+entries and two right hand sides. Upper triangle entries contain NaN
+and must be ignored. It rejects a zero diagonal and an unsupported
+right-side solve. A direct call to the pinned ggml CPU SolveTri
+operator matched all 24 solution entries for the nonsingular cases.
+Run `"$FIXTURE/ggml_projection" --solve-tri` with the reference generator
+built above. This mode runs on CPU and requires no model weights.

@@ -3723,3 +3723,87 @@ fn check_grouped_topk_rows(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_solve_tri_cpu() -> anyhow::Result<()> {
+    check_solve_tri(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_solve_tri_metal() -> anyhow::Result<()> {
+    check_solve_tri(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_solve_tri(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 2, 3, 3]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 2, 3, 2]));
+    let out = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3, 2]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(out);
+    let mut node = Node::new(
+        NodeId(0),
+        ai_ggml::SOLVE_TRI,
+        vec![Some(a), Some(b)],
+        vec![out],
+    );
+    node.domain = ai_ggml::DOMAIN.into();
+    let mut invalid = node.clone();
+    invalid.attributes.insert("left".into(), Attribute::Int(0));
+    assert!(
+        ai_ggml::lower(&mut graph.clone(), &invalid)
+            .unwrap_err()
+            .contains("use left=1")
+    );
+    graph.insert_node(node);
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+    };
+    let mut session = builder().build()?;
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut expected = Vec::new();
+    for batch in 0..4 {
+        let j = batch as f32;
+        a.extend([2., f32::NAN, f32::NAN, j + 1., -3., f32::NAN, -1., 2., 4.]);
+        let x = [j + 1., 1. - j, -2., 3., 4., j - 1.];
+        expected.extend(x);
+        for row in 0..3 {
+            for col in 0..2 {
+                b.push(
+                    (0..=row)
+                        .map(|i| a[9 * batch + 3 * row + i] * x[2 * i + col])
+                        .sum(),
+                );
+            }
+        }
+    }
+    let inputs = |a: &[f32], b: &[f32]| -> anyhow::Result<_> {
+        Ok((
+            Tensor::from_f32(&[2, 2, 3, 3], a)?,
+            Tensor::from_f32(&[2, 2, 3, 2], b)?,
+        ))
+    };
+    let (matrix, rhs) = inputs(&a, &b)?;
+    let result = session.run(&[("a", &matrix), ("b", &rhs)])?;
+    assert_eq!(result[0].shape, [2, 2, 3, 2]);
+    assert_eq!(result[0].to_vec_f32(), expected);
+    a[9 + 4] = -0.0;
+    let (matrix, rhs) = inputs(&a, &b)?;
+    let Err(error) = builder().build()?.run(&[("a", &matrix), ("b", &rhs)]) else {
+        panic!("SolveTri accepted a zero on the diagonal");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("diagonal") || error.contains("index"),
+        "{error}"
+    );
+    Ok(())
+}
