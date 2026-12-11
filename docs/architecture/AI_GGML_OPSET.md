@@ -127,6 +127,18 @@ kernel tensor's shape. This lowering accepts positive static dimensions
 and FLOAT input with FLOAT or FLOAT16 output. FLOAT16 input requires
 FLOAT16 output and passes through FLOAT during patch extraction.
 
+## Col2Im1d (version 1)
+
+Input columns have shape `[frames,C*K]` and store K consecutive taps per
+channel. The positive integer `channels` is required and must divide the
+patch width. Positive `stride` defaults to one. Nonnegative `padding`
+defaults to zero and crops that many samples from each end.
+
+The output shape is `[C,(frames-1)*stride+K-2*padding]`. Overlapping
+frames sum at the same sample, and uncovered samples are zero. Both
+tensors share FLOAT, FLOAT16, or BFLOAT16. The lowering accumulates in
+FLOAT before converting to the output dtype.
+
 ## SolveTri (version 1)
 
 Inputs and output are FLOAT. A has shape `[...,N,N]`, while B and X

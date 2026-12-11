@@ -394,3 +394,11 @@ Run `"$FIXTURE/ggml_projection" --conv-transpose` for the pinned ggml CPU
 reference. It checks 60 values across overlapping 1D windows and
 strided 2D output with FLOAT and FLOAT16 weights. Native and strict
 Metal fixtures use the same values and verify padding is rejected.
+
+
+### One-dimensional column-to-signal reconstruction
+
+Run `"$FIXTURE/ggml_projection" --col2im` for the pinned ggml CPU
+reference. The Native and strict Metal tests use the same 48 outputs,
+covering two-channel overlap with cropping and a single-channel case
+with gaps, each in FLOAT, FLOAT16, and BFLOAT16.

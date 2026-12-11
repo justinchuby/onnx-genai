@@ -4215,3 +4215,90 @@ fn check_ggml_conv_transpose(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_col2im_cpu() -> anyhow::Result<()> {
+    check_col2im(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_col2im_metal() -> anyhow::Result<()> {
+    check_col2im(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_col2im(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+
+    for (input, output, stride, padding, expected) in [
+        (
+            [3, 6],
+            [2, 5],
+            2,
+            1,
+            vec![2., 10., 8., 22., 14., 5., 16., 11., 28., 17.],
+        ),
+        ([2, 2], [1, 6], 4, 0, vec![1., 2., 0., 0., 3., 4.]),
+    ] {
+        let encode = |dtype, data: &[f32]| -> Vec<u8> {
+            data.iter()
+                .flat_map(|&v| {
+                    let bits = if dtype == DataType::Float16 {
+                        f16::from_f32(v).to_bits()
+                    } else {
+                        bf16::from_f32(v).to_bits()
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect()
+        };
+        let values: Vec<_> = (1..=input.iter().product::<usize>())
+            .map(|v| v as f32)
+            .collect();
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let x = graph.create_named_value("x", dtype, static_shape(input));
+            let y = graph.create_named_value("y", dtype, static_shape(output));
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), ai_ggml::COL2IM_1D, vec![Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            for (name, value) in [
+                ("stride", stride),
+                ("channels", output[0] as i64),
+                ("padding", padding),
+            ] {
+                node.attributes.insert(name.into(), Attribute::Int(value));
+            }
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("channels".into(), Attribute::Int(7));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("multiple of channels")
+            );
+            graph.insert_node(node);
+
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let columns = if dtype == DataType::Float32 {
+                Tensor::from_f32(&input, &values)?
+            } else {
+                Tensor::from_raw(dtype, input.to_vec(), &encode(dtype, &values))?
+            };
+            let actual = session.run(&[("x", &columns)])?;
+            assert_eq!(actual[0].shape, output);
+            if dtype == DataType::Float32 {
+                assert_eq!(actual[0].to_vec_f32(), expected);
+            } else {
+                assert_eq!(actual[0].as_bytes(), encode(dtype, &expected));
+            }
+        }
+    }
+    Ok(())
+}

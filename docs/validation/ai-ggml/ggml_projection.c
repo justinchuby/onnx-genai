@@ -364,7 +364,49 @@ static void conv_transpose_reference(void) {
     ggml_free(ctx);
 }
 
+static void col2im_reference(void) {
+    const float overlap_expected[] = { 2, 10, 8, 22, 14, 5, 16, 11, 28, 17 };
+    const float gaps_expected[] = { 1, 2, 0, 0, 3, 4 };
+    const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize Col2Im1d graph");
+    for (int overlap = 0; overlap <= 1; ++overlap) {
+        const int count = overlap ? 10 : 6;
+        const float *expected = overlap ? overlap_expected : gaps_expected;
+        for (size_t d = 0; d < sizeof(types) / sizeof(types[0]); ++d) {
+            const enum ggml_type type = types[d];
+            struct ggml_tensor *x = ggml_new_tensor_2d(ctx, type, overlap ? 6 : 2, overlap ? 3 : 2);
+            for (int i = 0; i < ggml_nelements(x); ++i) {
+                const float value = (float) (i + 1);
+                if (type == GGML_TYPE_F32) ((float *) x->data)[i] = value;
+                if (type == GGML_TYPE_F16) ((ggml_fp16_t *) x->data)[i] = ggml_fp32_to_fp16(value);
+                if (type == GGML_TYPE_BF16) ((ggml_bf16_t *) x->data)[i] = ggml_fp32_to_bf16(value);
+            }
+            struct ggml_tensor *y = ggml_col2im_1d(ctx, x, overlap ? 2 : 4, overlap ? 2 : 1,
+                                                   overlap ? 1 : 0);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU Col2Im1d failed");
+            require(ggml_nelements(y) == count, "ggml Col2Im1d output size mismatch");
+            for (int i = 0; i < count; ++i) {
+                float value;
+                if (type == GGML_TYPE_F32) value = ((const float *) y->data)[i];
+                else if (type == GGML_TYPE_F16) value = ggml_fp16_to_fp32(((const ggml_fp16_t *) y->data)[i]);
+                else value = ggml_bf16_to_fp32(((const ggml_bf16_t *) y->data)[i]);
+                require(value == expected[i], "ggml Col2Im1d values differed from expected");
+            }
+        }
+    }
+    puts("ggml Col2Im1d matched all 48 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--col2im") == 0) {
+        col2im_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--conv-transpose") == 0) {
         conv_transpose_reference();
         return 0;
