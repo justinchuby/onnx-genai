@@ -831,6 +831,21 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_logits_borrows_host_storage_and_preserves_dtype_errors() {
+        let value = Value::from_vec_f32(vec![1., -0., f32::NEG_INFINITY], &[1, 1, 3]).unwrap();
+        let logits = sampling_logits(&value).unwrap();
+        assert!(matches!(logits, Cow::Borrowed(_)));
+        assert_eq!(logits.as_ptr(), value.as_slice_f32().unwrap().as_ptr());
+        assert_eq!(logits[1].to_bits(), (-0.0f32).to_bits());
+        let wrong_dtype = integers(vec![1, 2, 3]).unwrap();
+        assert_eq!(
+            sampling_logits(&wrong_dtype).unwrap_err().to_string(),
+            wrong_dtype.to_vec_f32().unwrap_err().to_string()
+        );
+    }
+
     fn run(
         action: &str,
         parameters: &[(&str, ScalarValue)],
