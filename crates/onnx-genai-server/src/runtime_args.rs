@@ -23,7 +23,9 @@
 use std::num::NonZeroUsize;
 
 use clap::Args;
-use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, ResourceLimit, parse_resource_limit};
+use onnx_genai_engine::{
+    EngineConfig, EngineDecodeBackend, ImportedKvStorage, ResourceLimit, parse_resource_limit,
+};
 
 #[cfg(feature = "native-backend")]
 use onnx_genai_engine::NativeDecodeDevice;
@@ -49,6 +51,10 @@ pub struct EngineArgs {
     /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
     #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
+    /// Attention KV storage dtype in the graph built from a bare GGUF: f32 (default), f16 or bf16.
+    /// Distinct from --kv-cache-dtype (paged mirror codec), which must stay f32 for bare GGUF.
+    #[arg(long, value_name = "f32|f16|bf16", env = "ONNX_GENAI_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
+    pub gguf_kv_storage: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
@@ -212,6 +218,21 @@ pub fn parse_limit(input: &str) -> Result<ResourceLimit, String> {
     })
 }
 
+/// Parse a `--gguf-kv-storage` value.
+pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "f32" => Ok(ImportedKvStorage::Float32),
+        "f16" => Ok(ImportedKvStorage::Float16),
+        "bf16" => Ok(ImportedKvStorage::Bfloat16),
+        _ => Err(format!(
+            "What: {input:?} is not a bare-GGUF graph KV storage dtype. \
+             Why: the imported attention cache supports only f32, f16 or bf16 storage. \
+             How: pass --gguf-kv-storage f32 (default), f16 or bf16; quantized codecs such as int8 \
+             belong to --kv-cache-dtype, which bare GGUF requires to stay f32."
+        )),
+    }
+}
+
 fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf), String> {
     let (role, path) = value.split_once('=').ok_or_else(|| {
         "expected ROLE=PATH, e.g. --gguf-source-config processor=processor_config.json".to_string()
@@ -243,6 +264,9 @@ impl EngineArgs {
             ..EngineConfig::default()
         };
         config.gguf_import.hf_config = self.hf_config.clone();
+        if let Some(storage) = self.gguf_kv_storage {
+            config.gguf_import.kv_storage = storage;
+        }
         for (role, path) in &self.gguf_source_config {
             anyhow::ensure!(
                 config
@@ -813,6 +837,41 @@ mod model_config_cli_tests {
         );
         for malformed in ["=a", "processor=", "processor", "hf_config=a"] {
             assert!(parse(&["nxrt", "--gguf-source-config", malformed]).is_err());
+        }
+    }
+
+    #[test]
+    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_f32() {
+        let parse = |arguments: &[&str]| {
+            let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
+                .try_get_matches_from(arguments)?;
+            <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        let default = EngineArgs::default().to_config().unwrap();
+        assert_eq!(default.gguf_import.kv_storage, ImportedKvStorage::Float32);
+        assert_eq!(
+            default.kv_cache_dtype,
+            onnx_genai_engine::KvDType::F32,
+            "the paged mirror codec is a separate setting"
+        );
+        for (value, expected) in [
+            ("f32", ImportedKvStorage::Float32),
+            ("f16", ImportedKvStorage::Float16),
+            ("BF16", ImportedKvStorage::Bfloat16),
+        ] {
+            let config = parse(&["nxrt", "--gguf-kv-storage", value])
+                .unwrap()
+                .to_config()
+                .unwrap();
+            assert_eq!(config.gguf_import.kv_storage, expected, "{value}");
+            assert_eq!(config.kv_cache_dtype, onnx_genai_engine::KvDType::F32);
+        }
+        for bad in ["int8", "fp8_e4m3fn", "float16", "q8_0"] {
+            let error = parse(&["nxrt", "--gguf-kv-storage", bad])
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"))
+                .to_string();
+            assert!(error.contains("--kv-cache-dtype"), "{error}");
         }
     }
 }

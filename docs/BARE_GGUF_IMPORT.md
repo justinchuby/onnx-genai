@@ -44,7 +44,12 @@ not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
 Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
-to use half-precision backbone KV. The canonical attention graph currently
+(`--gguf-kv-storage f16` on `nxrt serve` and the other model-loading commands, or
+`ONNX_GENAI_GGUF_KV_STORAGE`) to use half-precision backbone KV. That flag sets
+the authored graph cache storage for every bare-GGUF model in the invocation;
+`models-preset` rejects it per model. It is distinct from `--kv-cache-dtype`,
+which selects the paged logical mirror codec and must remain `f32` for bare
+GGUF. The canonical attention graph currently
 widens stored KV for computation, so half-sized retained state does not imply
 a direct half-storage attention kernel or a measured speedup.
 

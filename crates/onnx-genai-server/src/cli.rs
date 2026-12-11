@@ -395,6 +395,7 @@ pub struct ServeArgs {
     /// Storage dtype for the host-side paged KV cache mirror.
     /// Accepted values: f32, int8, fp8_e4m3fn, fp8_e5m2.
     /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f32 (no quantisation).
+    /// Bare GGUF requires f32 here; select its graph KV storage with --gguf-kv-storage.
     #[arg(
         long,
         env = "ONNX_GENAI_KV_CACHE_DTYPE",
