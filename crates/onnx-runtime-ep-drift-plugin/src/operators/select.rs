@@ -88,12 +88,19 @@ impl SelectOp {
         types == self.inputs()
             || (cfg!(target_endian = "little")
                 && match self {
-                    Self::Where => matches!(types, [DataType::Bool, DataType::Int64, DataType::Int64] | [DataType::Bool, DataType::Int32, DataType::Int32]),
+                    Self::Where => matches!(
+                        types,
+                        [DataType::Bool, DataType::Int64, DataType::Int64]
+                            | [DataType::Bool, DataType::Int32, DataType::Int32]
+                    ),
                     Self::Equal
                     | Self::Less
                     | Self::LessOrEqual
                     | Self::Greater
-                    | Self::GreaterOrEqual => matches!(types, [DataType::Int64, DataType::Int64] | [DataType::Int32, DataType::Int32]),
+                    | Self::GreaterOrEqual => matches!(
+                        types,
+                        [DataType::Int64, DataType::Int64] | [DataType::Int32, DataType::Int32]
+                    ),
                     _ => false,
                 })
     }

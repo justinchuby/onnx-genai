@@ -1,5 +1,5 @@
 use super::{CONV_TRANSPOSE_1D, emit_float_node, emit_node, int64_vector};
-use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId, conv::Transpose2d};
+use crate::{Attribute, DataType, Graph, Node, ValueId, conv::Transpose2d};
 
 fn shape(graph: &Graph, id: ValueId, port: &str) -> Result<Vec<usize>, String> {
     graph
