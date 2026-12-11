@@ -5139,3 +5139,47 @@ fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::R
     assert_eq!(values[3], values[4]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_orders_shared_and_reused_intermediates() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    let shape = static_shape([4, 4]);
+    let input = graph.create_value(DataType::Float32, shape.clone());
+    let permutation = graph.create_value(DataType::Float32, shape.clone());
+    graph.add_input(input);
+    graph.add_input(permutation);
+
+    let mut a = input;
+    let mut b = input;
+    let mut node = 0;
+    for i in 0..143 {
+        let next = graph.create_value(DataType::Float32, shape.clone());
+        let branch = if i % 3 == 0 { &mut b } else { &mut a };
+        graph.insert_node(Op::MatMul.node(node, vec![*branch, permutation], next));
+        *branch = next;
+        node += 1;
+    }
+    let output = graph.create_value(DataType::Float32, shape);
+    graph.insert_node(Op::Add.node(node, vec![a, b], output));
+    graph.add_output(output);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        (0..16).map(|i| i as f32).collect(),
+        vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        vec![0.0; 16],
+    ];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    // The 48-step branch returns its input. The 95-step branch shifts
+    // the first three columns twice.
+    let expected: Vec<_> = values[0]
+        .chunks_exact(4)
+        .flat_map(|row| [row[0] + row[1], row[1] + row[2], row[2] + row[0], 2.0 * row[3]])
+        .collect();
+    assert_eq!(values[2], expected);
+    Ok(())
+}

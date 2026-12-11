@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1449,22 +1450,39 @@ private:
     const auto flush_window = [&] {
       if (window.empty()) return;
       const size_t first = batch_start;
-      std::vector<std::vector<size_t>> levels(window.size());
-      std::vector<size_t> depth(window.size());
-      for (size_t i = 0; i < window.size(); ++i) {
-        for (size_t j = 0; j < i; ++j) {
+      const size_t count = window.size();
+      std::vector<std::vector<size_t>> successors(count);
+      std::vector<size_t> indegree(count);
+      std::vector<size_t> height(count, 1);
+      for (size_t from = count; from-- > 0;) {
+        for (size_t to = from + 1; to < count; ++to) {
           // Preserve RAW, WAR and WAW ordering, including allocator reuse.
-          if (conflicts_with(window[i], window[j]))
-            depth[i] = std::max(depth[i], depth[j] + 1);
+          if (!conflicts_with(window[from], window[to])) continue;
+          successors[from].push_back(to);
+          ++indegree[to];
+          height[from] = std::max(height[from], height[to] + 1);
         }
-        levels[depth[i]].push_back(first + i);
       }
-      for (const auto &level : levels) {
-        for (size_t i = 0; i < level.size(); i += kConcurrentBatchSize) {
-          const size_t end = std::min(i + kConcurrentBatchSize, level.size());
-          concurrent_order_.insert(concurrent_order_.end(), level.begin() + i,
-                                   level.begin() + end);
-          finish(concurrent_order_.size());
+      const auto lower_priority = [&](size_t a, size_t b) {
+        return height[a] != height[b] ? height[a] < height[b] : a > b;
+      };
+      std::priority_queue<size_t, std::vector<size_t>, decltype(lower_priority)>
+          ready(lower_priority);
+      for (size_t i = 0; i < count; ++i)
+        if (!indegree[i]) ready.push(i);
+      while (!ready.empty()) {
+        const size_t begin = concurrent_order_.size();
+        const size_t size = std::min(kConcurrentBatchSize, ready.size());
+        for (size_t i = 0; i < size; ++i) {
+          concurrent_order_.push_back(first + ready.top());
+          ready.pop();
+        }
+        finish(concurrent_order_.size());
+        // A successor can run only after the selected batch's barrier.
+        for (size_t i = begin; i < begin + size; ++i) {
+          for (const size_t next : successors[concurrent_order_[i] - first]) {
+            if (!--indegree[next]) ready.push(next);
+          }
         }
       }
       window.clear();
