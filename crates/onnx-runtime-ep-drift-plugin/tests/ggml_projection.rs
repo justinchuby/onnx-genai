@@ -614,6 +614,20 @@ fn ggml_gated_delta_net_metal() -> anyhow::Result<()> {
 
 #[test]
 fn ggml_quantized_formats_cpu() -> anyhow::Result<()> {
+    check_quantized_formats(None)
+}
+
+#[test]
+#[ignore = "requires decoded reference blocks from the pinned ggml fixture generator"]
+fn ggml_quantized_reference_cpu() -> anyhow::Result<()> {
+    let directory = PathBuf::from(
+        std::env::var_os("NXRT_GGML_PROJECTION_DIR")
+            .context("set NXRT_GGML_PROJECTION_DIR to the ggml quantized reference directory")?,
+    );
+    check_quantized_formats(Some(&directory))
+}
+
+fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Result<()> {
     use onnx_runtime_ir::dequantize_packed::Format;
 
     let indices = Tensor::from_i64(&[3], &[1, 0, 1])?;
@@ -654,13 +668,30 @@ fn ggml_quantized_formats_cpu() -> anyhow::Result<()> {
             .with_context(|| format!("compile {}", format.name()))?;
         // The byte patterns are deterministic and finite for the formats
         // whose blocks carry binary16/32 scales, while differing by row.
-        let mut packed = vec![0x34; 2 * bytes];
-        packed[bytes..].fill(0x28);
+        let packed: Vec<u8> = (0..2 * bytes)
+            .map(|i| 0x20 + ((17 * i + i / bytes) % 31) as u8)
+            .collect();
         let bank = Tensor::from_raw(DataType::Uint8, vec![2 * bytes], &packed)?;
         let outputs = session
             .run(&[("bank", &bank), ("ids", &indices)])
             .with_context(|| format!("execute {}", format.name()))?;
         let full = outputs[0].to_vec_f32();
+        if let Some(directory) = reference
+            && format != Format::Q8_1
+        {
+            let path = directory.join(format!("ggml-quant-{}.f32", format as u8));
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("read ggml decoder reference {}", path.display()))?;
+            assert_eq!(bytes.len(), full.len() * size_of::<f32>());
+            for (lane, (actual, raw)) in full.iter().zip(bytes.chunks_exact(4)).enumerate() {
+                let expected = f32::from_le_bytes(raw.try_into()?);
+                assert!(
+                    (actual - expected).abs() <= 2e-6 * expected.abs().max(1e-30),
+                    "{} lane {lane} decoded to {actual}, ggml decoded to {expected}",
+                    format.name()
+                );
+            }
+        }
         let selected = outputs[1].to_vec_f32();
         assert_eq!(selected.len(), 3 * width);
         let expected = full[width..]

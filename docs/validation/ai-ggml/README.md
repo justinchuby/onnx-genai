@@ -29,7 +29,7 @@ Build ggml from llama.cpp `d3178706c44cca43ac5f4c37b60715f9aa254938` with
 Metal enabled. From the nxrt checkout, compile the reference generator:
 
 ```sh
-cc -O2 -I "$LLAMA_SRC/ggml/include" docs/validation/ai-ggml/ggml_projection.c \
+cc -O2 -I "$LLAMA_SRC/ggml/include" -I "$LLAMA_SRC/ggml/src" docs/validation/ai-ggml/ggml_projection.c \
   -L "$GGML_BUILD/bin" -Wl,-rpath,"$GGML_BUILD/bin" \
   -lggml -lggml-base -lggml-metal -lggml-cpu -o "$FIXTURE/ggml_projection"
 (cd "$FIXTURE" && ./ggml_projection)
@@ -159,7 +159,13 @@ buffer and a shader whose grid covers just the updated rows.
 - `ggml_quantized_formats_cpu` iterates the 27 registered GGUF block
   encodings and verifies selected rows against full materialization.
   Both paths share the portable decoder. This tests format admission and
-  row offsets without independently checking each codec against ggml.
+  row offsets.
+- `ggml_quantized_reference_cpu` compares Native CPU decoding against ggml
+  on two blocks with varying bytes and scales for each of 26 formats.
+  Q8_1 has no upstream row decoder at the pinned revision and remains
+  covered by the row-selection test. Generate the references with
+  `(cd "$FIXTURE" && ./ggml_projection --quantized-reference)` before
+  running the ignored tests.
 - `ggml_explicit_fused_experts_metal` uses the same real Qwen4 Q4_K bank
   slices as the projection fixture. The CPU reference fixture also emits
   `ggml_swiglu.f32`. The explicit SwiGLU body, complete expert MLP, and

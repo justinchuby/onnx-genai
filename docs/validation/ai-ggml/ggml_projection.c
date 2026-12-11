@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml-metal.h"
 #include "ggml-cpu.h"
+#include "ggml-quants.h"
 #include <string.h>
 
 #include <stdio.h>
@@ -105,7 +106,36 @@ static void set_rows_reference(void) {
     }
 }
 
+static void quantized_reference(void) {
+    for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
+        const struct ggml_type_traits *traits = ggml_get_type_traits(type);
+        if (!traits->is_quantized || (!traits->to_float && type != GGML_TYPE_Q8_K)) continue;
+        const size_t bytes = traits->type_size;
+        const int64_t width = traits->blck_size;
+        unsigned char *packed = malloc(2 * bytes);
+        float *decoded = malloc(2 * width * sizeof(float));
+        require(packed && decoded, "cannot allocate packed decoder fixture");
+        for (size_t i = 0; i < 2 * bytes; ++i) {
+            packed[i] = 0x20 + ((17 * i + i / bytes) % 31);
+        }
+        if (type == GGML_TYPE_Q8_K) {
+            dequantize_row_q8_K((const block_q8_K *) packed, decoded, 2 * width);
+        } else {
+            traits->to_float(packed, decoded, 2 * width);
+        }
+        char filename[64];
+        snprintf(filename, sizeof(filename), "ggml-quant-%d.f32", type);
+        write_all(filename, decoded, 2 * width * sizeof(float));
+        free(decoded);
+        free(packed);
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--quantized-reference") == 0) {
+        quantized_reference();
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && strcmp(argv[1], "--set-rows") == 0) {
         set_rows_reference();
         return EXIT_SUCCESS;
@@ -114,7 +144,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--cpu-f32") == 0) cpu = 1;
         else if (strcmp(argv[i], "--expert-mlp") == 0) mlp = 1;
-        else require(0, "usage: ggml_projection [--cpu-f32] [--expert-mlp] or ggml_projection --set-rows");
+        else require(0, "usage: ggml_projection [--cpu-f32] [--expert-mlp] or ggml_projection [--set-rows | --quantized-reference]");
     }
     enum { depth = 2048, width = 512, experts = 256, selections = 8, repeats = 20 };
     struct ggml_init_params params = { .mem_size = 1 << 20, .no_alloc = true };
