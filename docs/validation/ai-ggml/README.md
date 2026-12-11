@@ -697,3 +697,8 @@ Run `"$FIXTURE/ggml_projection" --dense-get-rows` for four batches of
 dense row selections with FLOAT, FLOAT16, BFLOAT16, and INT32 banks.
 The INT32 reference includes values that cannot round-trip through
 FLOAT. The Rust fixture also verifies the rank-two and rank-three slices.
+
+Run `"$FIXTURE/ggml_projection" --packed-get-rows` for eight row values
+from a four-batch Q4_0 table. Each value repeats across a full block.
+The Rust fixture also verifies rank-three selection, local negative
+indices and rejection of IDs that would spill into another batch.

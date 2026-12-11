@@ -8397,3 +8397,80 @@ fn check_dense_get_rows(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_batched_packed_get_rows_cpu() -> anyhow::Result<()> {
+    check_batched_packed_get_rows(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_batched_packed_get_rows_metal() -> anyhow::Result<()> {
+    check_batched_packed_get_rows(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_batched_packed_get_rows(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    // The positive equivalents of these indices are in ggml_projection --packed-get-rows.
+    let indices = [-1_i64, 0, 1, 1, 0, -1, 2, 1];
+    let expected = [-5_f32, -7., -3., -3., -1., 1., 4., 3.];
+    for rank in 3..=4 {
+        let bank = &[2, 2, 3, 32][4 - rank..];
+        let output = &[2, 2, 2, 32][4 - rank..];
+        let ids_shape = &output[..rank - 1];
+        let selections = ids_shape.iter().product::<usize>();
+        let bytes: Vec<_> = (0..selections / 2 * 3)
+            .flat_map(|row| [0, 60].into_iter().chain([(row as u8 + 1) * 17; 16]))
+            .collect();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let w = graph.create_named_value("w", DataType::Uint8, static_shape([bytes.len()]));
+        let ids = graph.create_named_value(
+            "ids",
+            DataType::Int64,
+            static_shape(ids_shape.iter().copied()),
+        );
+        let y =
+            graph.create_named_value("y", DataType::Float32, static_shape(output.iter().copied()));
+        graph.add_input(w);
+        graph.add_input(ids);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::GET_ROWS,
+            vec![Some(w), Some(ids)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(bank.iter().map(|&n| n as i64).collect()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let w = Tensor::from_raw(DataType::Uint8, vec![bytes.len()], &bytes)?;
+        let ids = Tensor::from_i64(ids_shape, &indices[..selections])?;
+        let outputs = session.run(&[("w", &w), ("ids", &ids)])?;
+        assert_eq!(outputs[0].shape, output);
+        let expected: Vec<_> = expected[..selections]
+            .iter()
+            .flat_map(|&v| [v; 32])
+            .collect();
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+        let mut invalid = indices;
+        invalid[0] = 3;
+        let invalid = Tensor::from_i64(ids_shape, &invalid[..selections])?;
+        let error = session
+            .run(&[("w", &w), ("ids", &invalid)])
+            .err()
+            .expect("reject rows past the local batch");
+        assert!(error.to_string().contains("index 3"), "{error}");
+    }
+    Ok(())
+}

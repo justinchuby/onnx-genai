@@ -898,17 +898,18 @@ blocks in row order. Required attributes `format` and `shape` specify a
 selects FLOAT (default), DOUBLE, FLOAT16, or BFLOAT16. Native lowers this operator
 to DequantizePacked-29.
 
-`GetRows(W, ids)` uses the same attributes with `shape=[rows,width]` and
-rank-one INT32 or INT64 indices. It returns `[len(ids),width]`. Rows are
-returned in index order, including repetitions. Negative indices count
-from the end under the ONNX gather convention. The Native CPU provider
-can decode only the requested rows through DequantizePackedGather.
-Drift handles rank-two banks in all 28 registered packed formats.
-The IQ decoders use read-only canonical grids. Drift validates and
-normalizes indices on the host,
-then reads selected blocks and emits decoded rows in one Metal shader.
-The packed bank enters the shader through the existing host-buffer
-binding.
+`GetRows(W, ids)` uses the same attributes with
+`shape=[...,rows,width]` and zero to two leading batch axes.
+The rank-one UINT8 payload stores all rows in batch order.
+INT32 or INT64 IDs have the same leading batch axes and a trailing
+selection axis. They select independently within each batch and the
+output has shape `[...,selections,width]`. Repetitions are preserved.
+Negative indices count from the end of the local batch under ONNX
+gather semantics. Native CPU and Drift Metal decode only selected rows.
+Drift handles all 28 registered packed formats, resolves local indices
+on the host, then reads selected blocks with one Metal shader.
+The IQ decoders use read-only canonical grids. The packed bank enters
+the shader through the existing host-buffer binding.
 
 Dense `GetRows(W, ids)` uses no attributes. W has shape
 `[...,rows,width]` with zero to two leading batch axes. INT32 or INT64

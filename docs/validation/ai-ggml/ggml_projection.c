@@ -2009,7 +2009,38 @@ static void dense_get_rows_reference(void) {
     ggml_free(ctx);
 }
 
+static void packed_get_rows_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize packed GetRows graph");
+    struct ggml_tensor *bank = ggml_new_tensor_4d(ctx, GGML_TYPE_Q4_0, 32, 3, 2, 2);
+    struct ggml_tensor *ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 2, 2, 2);
+    const int32_t selected[] = {2, 0, 1, 1, 0, 2, 2, 1};
+    memcpy(ids->data, selected, sizeof(selected));
+    for (int row = 0; row < 12; ++row) {
+        block_q4_0 *block = (block_q4_0 *)bank->data + row;
+        block->d = ggml_fp32_to_fp16(1.f);
+        memset(block->qs, (row + 1) * 17, sizeof(block->qs));
+    }
+    struct ggml_tensor *out = ggml_get_rows(ctx, bank, ids);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU packed GetRows failed");
+    const float *values = out->data;
+    for (int row = 0; row < 8; ++row) {
+        for (int i = 1; i < 32; ++i)
+            require(values[row * 32 + i] == values[row * 32], "expected a constant test row");
+        printf("%.9g, ", values[row * 32]);
+    }
+    puts("");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--packed-get-rows") == 0) {
+        packed_get_rows_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--dense-get-rows") == 0) {
         dense_get_rows_reference();
         return 0;

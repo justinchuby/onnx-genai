@@ -189,13 +189,17 @@ pub(super) fn gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -
     let Ok(metadata) = Metadata::from_node(node) else {
         return false;
     };
+    let Ok(batch_dims) = dequantize_packed_gather::batch_dims(node, &metadata) else {
+        return false;
+    };
     matches!(node.inputs.as_slice(), [Some(_), Some(_)])
         && matches!(node.outputs.as_slice(), [Some(_)])
         && matches!(dtypes, [DataType::Uint8, DataType::Int32 | DataType::Int64])
-        && matches!(shapes, [packed, indices] if packed.len() == 1 && indices.len() == 1
-            && packed[0].as_static().is_none_or(|bytes| bytes == metadata.packed_bytes()))
-        && metadata.shape().len() == 2
-        && dequantize_packed_gather::row_geometry(&metadata).is_ok()
+        && matches!(shapes, [packed, indices] if packed.len() == 1 && indices.len() == batch_dims + 1
+            && packed[0].as_static().is_none_or(|bytes| bytes == metadata.packed_bytes())
+            && indices[..batch_dims].iter().zip(metadata.shape()).all(|(dim, &n)| dim.as_static().is_none_or(|v| v == n)))
+        && metadata.shape().len() == batch_dims + 2
+        && dequantize_packed_gather::geometry(&metadata, batch_dims).is_ok()
         && dequantize_geometry(&metadata).is_some()
 }
 
@@ -204,8 +208,11 @@ pub(super) fn prepare_gather(node: &Node, backend: Arc<Backend>) -> Result<Box<d
     let geometry = dequantize_geometry(&metadata).ok_or_else(|| {
         EpError::KernelFailed("ML Drift packed row gather requires a supported GGUF codec".into())
     })?;
+    let batch_dims =
+        dequantize_packed_gather::batch_dims(node, &metadata).map_err(EpError::KernelFailed)?;
     Ok(Box::new(PackedGather {
         metadata,
+        batch_dims,
         geometry,
         backend,
         graph: Mutex::new(None),
@@ -214,6 +221,7 @@ pub(super) fn prepare_gather(node: &Node, backend: Arc<Backend>) -> Result<Box<d
 
 struct PackedGather {
     metadata: Metadata,
+    batch_dims: usize,
     geometry: [i32; 5],
     backend: Arc<Backend>,
     graph: Mutex<Option<(usize, DeviceGraph)>>,
@@ -228,6 +236,7 @@ impl Kernel for PackedGather {
         };
         let layout = dequantize_packed_gather::layout(
             &self.metadata,
+            self.batch_dims,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -249,9 +258,13 @@ impl Kernel for PackedGather {
             return Err(invalid("bind contiguous host tensors"));
         }
         let rows = i32::try_from(layout.rows).map_err(|_| invalid("use fewer than 2^31 rows"))?;
-        let selected = super::gather::normalize_indices(indices, rows)?;
+        let mut selected = super::gather::normalize_indices(indices, rows)?;
         if layout.lanes == 0 {
             return Ok(());
+        }
+        for (index, row) in selected.iter_mut().enumerate() {
+            let batch = index / layout.selections_per_batch;
+            *row += batch as i32 * rows;
         }
         checked_dims(&[layout.lanes]).ok_or_else(|| invalid("reduce the output element count"))?;
         let mut cache = self

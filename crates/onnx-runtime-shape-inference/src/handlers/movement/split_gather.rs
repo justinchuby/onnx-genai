@@ -213,7 +213,9 @@ pub fn dequantize_packed_gather(ctx: &mut InferenceContext) -> Result<(), ShapeI
     }
     let metadata =
         onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node).map_err(&invalid)?;
-    onnx_runtime_ir::dequantize_packed_gather::row_geometry(&metadata).map_err(&invalid)?;
+    let batch = onnx_runtime_ir::dequantize_packed_gather::batch_dims(ctx.node, &metadata)
+        .map_err(&invalid)?;
+    onnx_runtime_ir::dequantize_packed_gather::geometry(&metadata, batch).map_err(&invalid)?;
     if let Some(dtype) = ctx.input_dtype(0) {
         metadata.validate_input_dtype(dtype).map_err(&invalid)?;
     }
@@ -240,12 +242,24 @@ pub fn dequantize_packed_gather(ctx: &mut InferenceContext) -> Result<(), ShapeI
     let Some(indices) = ctx.input_shape(1) else {
         return Ok(());
     };
+    if batch != 0
+        && (indices.len() != batch + 1
+            || indices[..batch]
+                .iter()
+                .zip(metadata.shape())
+                .any(|(d, &n)| d.as_const().is_some_and(|v| v != n as i64)))
+    {
+        return Err(invalid(format!(
+            "packed row IDs must match batch axes {:?} and have one selection axis",
+            &metadata.shape()[..batch]
+        )));
+    }
     let mut shape = indices.to_vec();
     shape.extend(
         metadata
             .shape()
             .iter()
-            .skip(1)
+            .skip(batch + 1)
             .map(|&n| DimExpr::constant(n as i64)),
     );
     ctx.set_output(0, metadata.dtype(), shape);

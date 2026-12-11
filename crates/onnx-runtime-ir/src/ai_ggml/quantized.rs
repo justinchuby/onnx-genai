@@ -1,7 +1,7 @@
 //! Wire contracts for explicit GGUF decoding and fused expert bodies.
 
 use crate::{
-    DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, dequantize_packed::Metadata,
+    Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, dequantize_packed::Metadata,
     dequantize_packed_gather, packed_matmul, quantized_grouped,
 };
 
@@ -120,20 +120,39 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         (GET_ROWS, [Some(w), Some(ids)]) => {
             let meta = bank(graph, *w, node, "format", "shape")?;
-            let (_, width) = dequantize_packed_gather::row_geometry(&meta)?;
-            if meta.shape().len() != 2 {
-                return Err("GetRows requires bank shape [rows,width]".into());
+            let [batch @ .., _, width] = meta.shape() else {
+                return Err("GetRows requires bank shape [...,rows,width]".into());
+            };
+            if batch.len() > 2 {
+                return Err("GetRows bank supports up to two batch axes".into());
             }
             port(
                 graph,
                 *ids,
                 "indices",
                 &[DataType::Int32, DataType::Int64],
-                Some(1),
+                Some(batch.len() + 1),
             )?;
-            port(graph, *y, "output", &[meta.dtype()], Some(2))?;
-            same(dim(graph, *y, 0), dim(graph, *ids, 0), "output rows")?;
-            same(dim(graph, *y, 1), Some(width), "output width")?;
+            port(graph, *y, "output", &[meta.dtype()], Some(batch.len() + 2))?;
+            for (axis, &size) in batch.iter().enumerate() {
+                same(dim(graph, *ids, axis), Some(size), "indices batch extent")?;
+                same(dim(graph, *y, axis), Some(size), "output batch extent")?;
+            }
+            same(
+                dim(graph, *y, batch.len()),
+                dim(graph, *ids, batch.len()),
+                "output rows",
+            )?;
+            same(
+                dim(graph, *y, batch.len() + 1),
+                Some(*width),
+                "output width",
+            )?;
+            if !batch.is_empty() {
+                lowered
+                    .attributes
+                    .insert("batch_dims".into(), Attribute::Int(batch.len() as i64));
+            }
             lowered.op_type = dequantize_packed_gather::OP.into();
         }
         (

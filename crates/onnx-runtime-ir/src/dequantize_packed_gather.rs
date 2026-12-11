@@ -11,6 +11,7 @@ pub struct Layout {
     pub row_elements: usize,
     pub indices: usize,
     pub lanes: usize,
+    pub selections_per_batch: usize,
 }
 
 /// Validate and return `(rows, row_elements)` for an axis-0 packed row gather.
@@ -41,8 +42,29 @@ pub fn row_geometry(metadata: &Metadata) -> Result<(usize, usize), String> {
     Ok((rows, row_elements))
 }
 
+pub fn batch_dims(node: &Node, metadata: &Metadata) -> Result<usize, String> {
+    match node.attr("batch_dims") {
+        None => Ok(0),
+        Some(attr) => match attr.as_int() {
+            Some(n @ 1..=2) if metadata.shape().len() == n as usize + 2 => Ok(n as usize),
+            _ => Err("packed row gather batch_dims must be one or two, with one row and one width axis after the batch axes".into()),
+        },
+    }
+}
+
+pub fn geometry(metadata: &Metadata, batch_dims: usize) -> Result<(usize, usize), String> {
+    if batch_dims == 0 {
+        row_geometry(metadata)
+    } else if let [rows, width] = metadata.shape().get(batch_dims..).unwrap_or_default() {
+        Ok((*rows, *width))
+    } else {
+        Err("packed row gather requires rows and width after the batch axes".into())
+    }
+}
+
 pub fn layout(
     metadata: &Metadata,
+    batch_dims: usize,
     packed_dtype: DataType,
     packed_shape: &[usize],
     indices_dtype: DataType,
@@ -56,8 +78,17 @@ pub fn layout(
             "indices must be INT32 or INT64, got {indices_dtype:?}"
         ));
     }
-    let (rows, row_elements) = row_geometry(metadata)?;
-    let tail = &metadata.shape()[1..];
+    let (rows, row_elements) = geometry(metadata, batch_dims)?;
+    if batch_dims != 0
+        && (indices_shape.len() != batch_dims + 1
+            || indices_shape[..batch_dims] != metadata.shape()[..batch_dims])
+    {
+        return Err(format!(
+            "packed row IDs must match batch axes {:?} and have one selection axis",
+            &metadata.shape()[..batch_dims]
+        ));
+    }
+    let tail = &metadata.shape()[batch_dims + 1..];
     let product = |shape: &[usize], what: &str| {
         shape
             .iter()
@@ -83,6 +114,11 @@ pub fn layout(
         row_elements,
         indices,
         lanes,
+        selections_per_batch: if batch_dims == 0 {
+            indices.max(1)
+        } else {
+            indices_shape[batch_dims].max(1)
+        },
     })
 }
 

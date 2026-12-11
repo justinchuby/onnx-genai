@@ -19,6 +19,7 @@ pub(super) struct Factory;
 
 struct PackedGatherKernel {
     metadata: Metadata,
+    batch_dims: usize,
 }
 
 fn invalid(detail: impl Into<String>) -> EpError {
@@ -41,8 +42,11 @@ fn normalize_index(raw: i64, rows: usize) -> Result<usize> {
 
 impl KernelFactory for Factory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let metadata = Metadata::from_node(node).map_err(invalid)?;
+        let batch_dims = dequantize_packed_gather::batch_dims(node, &metadata).map_err(invalid)?;
         Ok(Box::new(PackedGatherKernel {
-            metadata: Metadata::from_node(node).map_err(invalid)?,
+            metadata,
+            batch_dims,
         }))
     }
 }
@@ -109,6 +113,7 @@ impl Kernel for PackedGatherKernel {
         };
         dequantize_packed_gather::layout(
             &self.metadata,
+            self.batch_dims,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -136,6 +141,7 @@ impl Kernel for PackedGatherKernel {
         };
         let geometry = dequantize_packed_gather::layout(
             &self.metadata,
+            self.batch_dims,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -167,6 +173,7 @@ impl Kernel for PackedGatherKernel {
         };
         let layout = dequantize_packed_gather::layout(
             &self.metadata,
+            self.batch_dims,
             packed.dtype,
             packed.shape,
             indices.dtype,
@@ -240,7 +247,11 @@ impl Kernel for PackedGatherKernel {
                     _ => unreachable!("validated index dtype"),
                 }
             };
-            selected.write(normalize_index(raw, layout.rows)?);
+            let local_row = normalize_index(raw, layout.rows)?;
+            if layout.lanes != 0 {
+                let batch = linear / layout.selections_per_batch;
+                selected.write(batch * layout.rows + local_row);
+            }
         }
         if layout.lanes == 0 {
             return Ok(());
