@@ -46,24 +46,29 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         vec![Some(residual), Some(factor)]
     } else {
         arithmetic::validate_output(graph, *dx, op, DataType::Float32, &[1])?;
+        let width = dims[dims.len() - 1] as i64;
+        let matrix_shape = int64_vector(graph, &[-1, width, 1]);
+        let logits = emit_float_node(graph, "Reshape", 14, vec![Some(x), Some(matrix_shape)]);
+        let labels = emit_float_node(graph, "Reshape", 14, vec![Some(labels), Some(matrix_shape)]);
         let log_probability = emit_node(
             graph,
             "LogSoftmax",
             13,
-            vec![Some(x)],
+            vec![Some(logits)],
             DataType::Float32,
-            [("axis", Attribute::Int(-1))],
+            [("axis", Attribute::Int(-2))],
         );
         let weighted = emit_float_node(graph, "Mul", 13, vec![Some(log_probability), Some(labels)]);
-        let axis = int64_vector(graph, &[-1]);
+        let classes = int64_vector(graph, &[-2]);
         let row_sum = emit_node(
             graph,
             "ReduceSum",
             13,
-            vec![Some(weighted), Some(axis)],
+            vec![Some(weighted), Some(classes)],
             DataType::Float32,
             [("keepdims", Attribute::Int(1))],
         );
+        let axis = int64_vector(graph, &[-1]);
         let flat_shape = int64_vector(graph, &[-1]);
         let flat = emit_float_node(graph, "Reshape", 14, vec![Some(row_sum), Some(flat_shape)]);
         let sum = emit_node(
