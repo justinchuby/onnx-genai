@@ -63,6 +63,14 @@ __device__ float decode_standalone(const unsigned char* b, int kind, int j) {
         return plane(b + 2, j, 1, 1) ? half_at(b, 0) : -half_at(b, 0);
     case 42:
         return half_at(b, 0) * (plane(b + 2, j, 2, 1) - 1);
+    case 43: {
+        const unsigned int byte = b[j], magnitude = byte & 127u;
+        const unsigned int exp = magnitude >> 3u, mantissa = magnitude & 7u;
+        if (magnitude == 127u) return __uint_as_float(0x7fc00000u);
+        const float value = exp == 0u ? mantissa * (1.0f / 512.0f)
+            : __uint_as_float(((exp + 120u) << 23u) | (mantissa << 20u));
+        return __uint_as_float(__float_as_uint(value) | ((byte & 128u) << 24u));
+    }
     }
     return __uint_as_float(0x7fc00000u);  // unreachable for validated formats
 }

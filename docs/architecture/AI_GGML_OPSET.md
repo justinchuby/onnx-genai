@@ -61,7 +61,7 @@ the dot product of one activation row and one packed weight row, with
 the same Float32 arithmetic contract. This signature covers packed
 rank-two projections. Dense floating-point weights can use standard
 ONNX MatMul. Native lowering retains the packed primitive and requires
-an execution provider that supports it. Drift Metal supports the same 27 codecs listed under `GetRows` for
+an execution provider that supports it. Drift Metal supports the same 28 codecs listed under `GetRows` for
 FLOAT output. It decodes blocks inside the projection shader. Q8_0 uses
 its dedicated vectorized path. Native CPU supports all registered packed
 formats for rank-two FLOAT activations and decodes blocks during
@@ -265,15 +265,18 @@ rank-one INT32 or INT64 indices. It returns `[len(ids),width]`. Rows are
 returned in index order, including repetitions. Negative indices count
 from the end under the ONNX gather convention. The Native CPU provider
 can decode only the requested rows through DequantizePackedGather.
-Drift handles rank-two banks in all 27 registered packed formats.
+Drift handles rank-two banks in all 28 registered packed formats.
 The IQ decoders use read-only canonical grids. Drift validates and
 normalizes indices on the host,
 then reads selected blocks and emits decoded rows in one Metal shader.
 The packed bank enters the shader through the existing host-buffer
 binding.
 
-The packed metadata table admits 27 encodings across the Q, IQ, TQ,
-MXFP4, and NVFP4 families. See
+The packed metadata table admits 28 encodings across the Q, IQ, TQ,
+MXFP4, NVFP4, and F8_E4M3 families. The ai.ggml profile
+`gguf:f8_e4m3` stores one OCP E4M3FN code per byte. It preserves signed
+zero and subnormals, and codes 0x7f and 0xff decode to NaN. GGUF keyed
+weights also support type 43 as ordinary typed FLOAT8E4M3FN storage. See
 [`Format`](../../crates/onnx-runtime-ir/src/dequantize_packed.rs) for exact
 block sizes and registered names. Plain scalar types use ordinary typed
 ONNX tensors. Backend support for a packed consumer is checked separately
@@ -295,7 +298,7 @@ completed down projections for each token.
 
 See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
 for the positional stage attributes and ordering of outputs. The routed
-fusions share `MulMatId` routing semantics. Drift accepts the 27 codecs
+fusions share `MulMatId` routing semantics. Drift accepts the 28 codecs
 listed under `GetRows` for shared-activation routed projections and
 expert fusions, including mixed-format banks. Q2_K and Q4_K retain
 their specialized sub-block dot products. The

@@ -65,7 +65,8 @@ pub(super) fn decoder_kind(format: Format) -> i32 {
         | Format::Tq1_0
         | Format::Tq2_0
         | Format::Mxfp4
-        | Format::Nvfp4 => return -(format as i32) - 1,
+        | Format::Nvfp4
+        | Format::F8E4M3 => return -(format as i32) - 1,
     }
     .kernel_id()
         + 32

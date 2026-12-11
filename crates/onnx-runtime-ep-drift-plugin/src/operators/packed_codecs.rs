@@ -44,6 +44,7 @@ pub(super) fn supports_format(format: Format) -> bool {
                 | Format::Nvfp4
                 | Format::Q1_0
                 | Format::Q2_0
+                | Format::F8E4M3
         )
 }
 
@@ -770,6 +771,24 @@ pub(super) fn decode_program(format: i32) -> String {
                 read(&mut code, "byte", "2 + i / 4");
                 code.push_str("    result[lane] = delta * ucl::Convert<float>(ucl::Convert<int>((byte >> ucl::Convert<uint>(2 * (i % 4))) & 3u) - 1);\n");
             }
+        }
+        43 => {
+            read(&mut code, "byte", "i");
+            code.push_str(
+                r#"
+    uint magnitude = byte & 127u;
+    uint exponent = magnitude >> 3u;
+    uint mantissa = magnitude & 7u;
+    uint bits = ((exponent + 120u) << 23u) | (mantissa << 20u);
+    float value = exponent == 0u
+      ? ucl::Convert<float>(mantissa) * 0.001953125f
+      : ucl::Reinterpret<uint, float>(bits);
+    uint sign = (byte & 128u) << 24u;
+    result[lane] = magnitude == 127u
+      ? ucl::Reinterpret<uint, float>(0x7fc00000u)
+      : ucl::Reinterpret<uint, float>(ucl::Reinterpret<float, uint>(value) | sign);
+"#,
+            );
         }
         _ => unreachable!("geometry accepts only supported GGUF codecs"),
     }

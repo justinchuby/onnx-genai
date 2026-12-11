@@ -128,7 +128,8 @@ static void quantized_reference(void) {
     require(cpu != NULL, "cannot initialize ggml CPU decoder reference");
     for (int type = 0; type < GGML_TYPE_COUNT; ++type) {
         const struct ggml_type_traits *traits = ggml_get_type_traits(type);
-        if (!traits->is_quantized || (!traits->to_float && type != GGML_TYPE_Q8_K && type != GGML_TYPE_Q8_1)) continue;
+        if ((!traits->is_quantized && type != GGML_TYPE_F8_E4M3) ||
+            (!traits->to_float && type != GGML_TYPE_Q8_K && type != GGML_TYPE_Q8_1)) continue;
         const size_t bytes = traits->type_size;
         const int64_t width = traits->blck_size;
         unsigned char *packed = malloc(2 * bytes);

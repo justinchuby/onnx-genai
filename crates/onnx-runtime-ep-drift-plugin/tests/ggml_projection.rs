@@ -2884,3 +2884,80 @@ fn check_delta_scan(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_f8_e4m3_all_codes_cpu() -> anyhow::Result<()> {
+    check_f8_e4m3_codes(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_f8_e4m3_all_codes_metal() -> anyhow::Result<()> {
+    check_f8_e4m3_codes(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_f8_e4m3_codes(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([256]));
+    let indices = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
+    let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 128]));
+    let rows = graph.create_named_value("rows", DataType::Float32, static_shape([3, 128]));
+    graph.add_input(bank);
+    graph.add_input(indices);
+    for (op, inputs, output) in [
+        (ai_ggml::DEQUANTIZE, vec![Some(bank)], decoded),
+        (ai_ggml::GET_ROWS, vec![Some(bank), Some(indices)], rows),
+    ] {
+        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .insert("format".into(), Attribute::String(b"gguf:f8_e4m3".to_vec()));
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![2, 128]));
+        graph.insert_node(node);
+        graph.add_output(output);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let bytes = (0..=u8::MAX).collect::<Vec<_>>();
+    let data = Tensor::from_raw(DataType::Uint8, vec![256], &bytes)?;
+    let ids = Tensor::from_i64(&[3], &[1, 0, 1])?;
+    let result = session.run(&[("bank", &data), ("ids", &ids)])?;
+    let selections = [
+        bytes.clone(),
+        [1, 0, 1]
+            .into_iter()
+            .flat_map(|row| bytes[128 * row..128 * (row + 1)].iter().copied())
+            .collect(),
+    ];
+    for (output, codes) in result.iter().zip(selections) {
+        let values = output.to_vec_f32();
+        assert_eq!(values.len(), codes.len());
+        for (value, code) in values.into_iter().zip(codes) {
+            let magnitude = code & 127;
+            if magnitude == 127 {
+                assert!(value.is_nan(), "code {code:#04x} got {value}");
+                continue;
+            }
+            let exponent = i32::from(magnitude / 8);
+            let mantissa = f32::from(magnitude % 8);
+            let magnitude = if exponent == 0 {
+                mantissa / 512.0
+            } else {
+                (1.0 + mantissa / 8.0) * 2.0_f32.powi(exponent - 7)
+            };
+            let expected = if code & 128 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+            assert_eq!(value.to_bits(), expected.to_bits(), "code {code:#04x}");
+        }
+    }
+    Ok(())
+}

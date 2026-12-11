@@ -156,13 +156,13 @@ buffer and a shader whose grid covers just the updated rows.
 
 ## Explicit quantized and fused contracts
 
-- `ggml_quantized_formats_cpu` iterates the 27 registered GGUF block
+- `ggml_quantized_formats_cpu` iterates the 28 registered GGUF block
   encodings and verifies selected rows against full materialization.
   It also compares packed rank-two MulMat with two independent activation
   rows against scalar dots using the materialized weights. These paths
   share the portable decoder.
 - `ggml_quantized_reference_cpu` compares Native CPU decoding against ggml
-  on two blocks with varying bytes and scales for all 27 formats.
+  on two blocks with varying bytes and scales for all 28 formats.
   Q8_1 has no upstream row decoder. Its reference uses ggml CPU dot
   products with one-hot Q4_1 operands to recover each decoded lane. Generate the references with
   `(cd "$FIXTURE" && ./ggml_projection --quantized-reference)` before
@@ -173,7 +173,7 @@ buffer and a shader whose grid covers just the updated rows.
   weighted route sum matched the ggml-based reference with maximum
   normalized errors of 4.73e-7, 3.87e-7, and 1.67e-7, respectively.
   Their strict Metal traces recorded one, two, and three shader nodes.
-- `ggml_codec_grouped_metal` checks all 27 packed routed
+- `ggml_codec_grouped_metal` checks all 28 packed routed
   codecs using two experts and repeated selections.
   `ggml_mixed_codec_expert_metal` checks fused MLPs with Q4_0/Q4_K/Q5_0
   and IQ2_XS/Q4_K/IQ3_S gate/up/down banks. The IQ case uses two
@@ -181,12 +181,12 @@ buffer and a shader whose grid covers just the updated rows.
   SwiGLU result, down projection, and weighted per-token mixture
   against dot products with ggml-decoded weights. The existing Q4_K real-weight fused tests also
   run against the rebuilt plugin.
-- `ggml_codec_mul_mat_metal` checks all 27 codecs that decode
+- `ggml_codec_mul_mat_metal` checks all 28 codecs that decode
   weight blocks inside a Drift projection. Expected dot products use
   ggml-decoded reference weights. The fixture covers one and two
   activation rows, with two blocks per weight row.
 - `ggml_get_rows_metal` checks selected FLOAT rows against the pinned
-  ggml reference for all 27 registered packed codecs. It covers negative,
+  ggml reference for all 28 registered packed codecs. It covers negative,
   repeated, and out-of-range indices. The shader only decodes the
   selected rows. The test makes no claim about full-bank upload traffic.
 - `ggml_indexed_bias_cpu` and `ggml_indexed_bias_metal` check a distinct
@@ -300,3 +300,11 @@ that only initialized states are returned. A separate replay case uses
 different decay factors for the two state rows and checks both keep
 modes. Standalone probes against the pinned ggml CPU implementation
 matched all output tokens and initialized states.
+
+### GGML F8_E4M3
+
+The standalone decoder and packed GetRows fixtures cover all 256 byte
+codes, including both signed zeros, subnormals and the two NaN codes.
+A direct row decode through the pinned ggml type traits validated the
+same code points. The shared projection fixtures also exercise this
+codec in packed MulMat and routed MulMatId.

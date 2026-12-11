@@ -47,7 +47,7 @@ pub fn validate_claim(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Res
 
 macro_rules! formats {
     ($($kind:ident = $tag:literal, $name:literal, $width:literal, $bytes:literal;)*) => {
-        /// A fixed ONNX packed layout. The discriminant is the GGML tensor ID.
+        /// A fixed packed layout. The discriminant is the GGML tensor ID.
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
         #[repr(u8)]
         pub enum Format { $($kind = $tag,)* }
@@ -99,6 +99,7 @@ formats! {
     Nvfp4 = 40, "gguf:nvfp4", 64, 36;
     Q1_0 = 41, "gguf:q1_0", 128, 18;
     Q2_0 = 42, "gguf:q2_0", 64, 18;
+    F8E4M3 = 43, "gguf:f8_e4m3", 1, 1;
 }
 
 /// Validated shape, dtype, and storage sizes for a DequantizePacked node.
