@@ -3181,3 +3181,256 @@ fn ggml_hyper_connection_bfloat16_cpu() -> anyhow::Result<()> {
     assert_eq!(got[0].as_bytes(), encode(&[1.25, 2.]));
     Ok(())
 }
+
+#[test]
+fn ggml_sparse_attention_cpu() -> anyhow::Result<()> {
+    check_sparse_attention(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_sparse_attention_metal() -> anyhow::Result<()> {
+    check_sparse_attention(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_sparse_attention(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for packed in [false, true] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let q = graph.create_named_value("q", DataType::Float32, static_shape([4, 1, 2, 32]));
+        let k = if packed {
+            graph.create_named_value("k", DataType::Uint8, static_shape([8 * 34]))
+        } else {
+            graph.create_named_value("k", DataType::Float32, static_shape([4, 2, 32]))
+        };
+        let w = graph.create_named_value("w", DataType::Float32, static_shape([4, 1, 2]));
+        let m = graph.create_named_value("m", DataType::Float16, static_shape([2, 1, 2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4, 1, 2]));
+        for port in [q, k, w, m] {
+            graph.add_input(port);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::LIGHTNING_INDEXER,
+            vec![Some(q), Some(k), Some(w), Some(m)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        if packed {
+            node.attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![4, 2, 32]));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let q = Tensor::from_f32(
+            &[4, 1, 2, 32],
+            &[1.; 32]
+                .into_iter()
+                .chain([-1.; 32])
+                .cycle()
+                .take(256)
+                .collect::<Vec<_>>(),
+        )?;
+        let codes = [1i8, -1, 2, -2, 3, -3, 4, -4];
+        let k = if packed {
+            let data: Vec<_> = codes
+                .into_iter()
+                .flat_map(|code| [0u8, 60].into_iter().chain([code as u8; 32]))
+                .collect();
+            Tensor::from_raw(DataType::Uint8, vec![data.len()], &data)?
+        } else {
+            Tensor::from_f32(
+                &[4, 2, 32],
+                &codes
+                    .into_iter()
+                    .flat_map(|code| [code as f32; 32])
+                    .collect::<Vec<_>>(),
+            )?
+        };
+        let w = Tensor::from_f32(&[4, 1, 2], &[0.5, 0.25].repeat(4))?;
+        let m: Vec<_> = [0xbc00u16, 0xfc00, 0x4000, 0xc000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let m = Tensor::from_raw(DataType::Float16, vec![2, 1, 2], &m)?;
+        let result = session.run(&[("q", &q), ("k", &k), ("w", &w), ("m", &m)])?;
+        assert_eq!(
+            result[0].to_vec_f32(),
+            [
+                15.,
+                f32::NEG_INFINITY,
+                34.,
+                14.,
+                47.,
+                f32::NEG_INFINITY,
+                66.,
+                30.
+            ]
+        );
+    }
+
+    for (with_blocks, with_scores, with_extra) in [
+        (false, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut inputs = Vec::new();
+        let mut feeds = Vec::new();
+        let mut bind = |name, dtype, shape: &[usize], tensor| {
+            let port = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+            graph.add_input(port);
+            inputs.push(Some(port));
+            feeds.push((name, tensor));
+        };
+        let ids = |shape: &[usize], values: &[i32]| {
+            Tensor::from_raw(
+                DataType::Int32,
+                shape.to_vec(),
+                &values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mask = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9.];
+        let half = [
+            0x0000u16, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800, 0x4880,
+        ];
+        let dtype = if with_blocks {
+            DataType::Float16
+        } else {
+            DataType::Float32
+        };
+        let mask_tensor = if with_blocks {
+            let data: Vec<_> = half.into_iter().flat_map(u16::to_le_bytes).collect();
+            Tensor::from_raw(dtype, vec![1, 1, 2, 5], &data)?
+        } else {
+            Tensor::from_f32(&[1, 1, 2, 5], &mask)?
+        };
+        bind("mask", dtype, &[1, 1, 2, 5], mask_tensor);
+        let picks = [0, 1, 1, 8, -1, 2, 0, 1, 2, 3, -1, 7, 4, 1, 0, 2];
+        bind(
+            "picks",
+            DataType::Int32,
+            &[1, 1, 4, 4],
+            ids(&[1, 1, 4, 4], &picks)?,
+        );
+        let scores = [
+            1.,
+            f32::NEG_INFINITY,
+            0.,
+            1.,
+            0.,
+            f32::NAN,
+            1.,
+            2.,
+            3.,
+            f32::NAN,
+            1.,
+            0.,
+        ];
+        if with_scores {
+            bind(
+                "scores",
+                DataType::Float32,
+                &[1, 1, 4, 3],
+                Tensor::from_f32(&[1, 1, 4, 3], &scores)?,
+            );
+        }
+        let blocks = [0, 2, 1, 5, 3, -1];
+        if with_blocks {
+            bind("blocks", DataType::Int32, &[3, 2], ids(&[3, 2], &blocks)?);
+        }
+        let extra = [4, -1, 4, 6, 1, 1, -1, 4];
+        if with_extra {
+            bind(
+                "extra",
+                DataType::Int32,
+                &[1, 1, 4, 2],
+                ids(&[1, 1, 4, 2], &extra)?,
+            );
+        }
+        if with_extra && !with_blocks {
+            inputs.insert(3, None);
+        }
+        let y = graph.create_named_value("y", dtype, static_shape([1, 1, 4, 5]));
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), ai_ggml::TOP_K_MASK, inputs, vec![y]);
+        node.domain = ai_ggml::DOMAIN.into();
+        let mask_id = node.inputs[0].unwrap();
+        let mut invalid = graph.clone();
+        invalid.value_mut(mask_id).shape = static_shape([1, 1, 3, 5]);
+        assert!(
+            ai_ggml::lower(&mut invalid, &node)
+                .unwrap_err()
+                .contains("row extents must divide")
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let feeds: Vec<_> = feeds.iter().map(|(n, t)| (*n, t)).collect();
+        let output = session.run(&feeds)?;
+        let mut expected = [f32::NEG_INFINITY; 20];
+        for row in 0..4 {
+            let mut keep = |cell: i32| {
+                if (0..5).contains(&cell) {
+                    expected[row * 5 + cell as usize] = mask[(row % 2) * 5 + cell as usize];
+                }
+            };
+            for &pick in &picks[4 * row..4 * (row + 1)] {
+                if !(0..if with_scores { 3 } else { 5 }).contains(&pick)
+                    || (with_scores
+                        && scores[row * 3 + pick as usize].partial_cmp(&f32::NEG_INFINITY)
+                            != Some(std::cmp::Ordering::Greater))
+                {
+                    continue;
+                }
+                if with_blocks {
+                    for &cell in &blocks[2 * pick as usize..2 * (pick as usize + 1)] {
+                        keep(cell);
+                    }
+                } else {
+                    keep(pick);
+                }
+            }
+            if with_extra {
+                for &cell in &extra[2 * row..2 * (row + 1)] {
+                    keep(cell);
+                }
+            }
+        }
+        if with_blocks {
+            let bytes: Vec<_> = expected
+                .into_iter()
+                .flat_map(|x| {
+                    (if x.is_infinite() {
+                        0xfc00
+                    } else {
+                        half[x as usize]
+                    })
+                    .to_le_bytes()
+                })
+                .collect();
+            assert_eq!(output[0].as_bytes(), bytes);
+        } else {
+            assert_eq!(
+                output[0].to_vec_f32(),
+                expected,
+                "blocks={with_blocks}, scores={with_scores}"
+            );
+        }
+    }
+    Ok(())
+}

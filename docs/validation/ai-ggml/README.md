@@ -317,3 +317,12 @@ The asymmetric four-stream case uses three normalization iterations
 and matches the pinned ggml CPU operators across all five outputs.
 A Native CPU BFLOAT16 fixture verifies the output rounding path and
 checks that mismatched stream extents produce a shape diagnostic.
+
+### Sparse attention
+
+The LightningIndexer fixture uses four streams with two repeating mask
+streams and checks dense and Q8_0 keys. The TopKMask fixture covers
+duplicate picks, invalid picks and member cells, NaN and negative
+infinity scores, extra cells, and cyclic mask rows. The pinned ggml
+CPU operators independently matched both indexer cases and all three
+mask configurations.

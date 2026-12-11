@@ -9,6 +9,7 @@ mod delta_scan;
 mod hyper_connections;
 mod quantized;
 mod recurrent;
+mod sparse_attention;
 mod ssm_scan;
 pub use quantized::{DEQUANTIZE, GET_ROWS, MUL_MAT_ID_SWIGLU, PACKED_EXPERT_MLP, PARALLEL_MUL_MAT};
 
@@ -27,6 +28,8 @@ pub const DSV4_HC_PRE_GATED: &str = "Dsv4HcPreGated";
 pub const DSV4_HC_POST: &str = "Dsv4HcPost";
 pub const SSM_SCAN: &str = "SsmScan";
 pub const SSM_CONV: &str = "SsmConv";
+pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
+pub const TOP_K_MASK: &str = "TopKMask";
 pub const SET_ROWS: &str = "SetRows";
 pub const MUL_MAT: &str = "MulMat";
 pub const MUL_MAT_ID: &str = "MulMatId";
@@ -65,6 +68,8 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
         SSM_SCAN => return ssm_scan::lower(graph, node),
         SSM_CONV => return lower_ssm_conv(graph, node),
+        LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
+        TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         SET_ROWS => return lower_set_rows(graph, node),
         GATED_DELTA_NET_REPLAY => return lower_gated_delta_net_replay(graph, node),
         GATED_DELTA_NET => return lower_gated_delta_net(graph, node),

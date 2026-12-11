@@ -202,6 +202,32 @@ same gate width and head mapping as GatedDeltaNet. Exporters split ggml's
 packed pending gates and beta into separate tensors and transpose state as
 described for GatedDeltaNet.
 
+## LightningIndexer (version 1)
+
+Inputs are FLOAT Q `[B,T,H,D]`, K `[B,S,D]`, prescaled FLOAT weights
+`[B,T,H]`, and FLOAT16 or FLOAT mask `[M,T,S]`. `M` divides `B`.
+The output is FLOAT `[B,T,S]`. Each candidate score is the sum over
+heads of `weight * relu(dot(Q,K))`, plus the mask for stream `b % M`.
+K can use FLOAT, FLOAT16, BFLOAT16, FLOAT8E4M3FN, or a flat UINT8 bank
+with explicit `format` and logical `shape`. The current lowering uses
+static shapes and materializes typed or packed K as FLOAT before MatMul.
+
+## TopKMask (version 1)
+
+Inputs are FLOAT or FLOAT16 mask `[Bm,Hm,Tm,C]`, INT32 picks
+`[B,H,T,P]`, optional FLOAT scores `[B,H,T,U]`, optional INT32 blocks
+`[U,L]`, and optional INT32 extra cells `[B,H,T,A]`. Omitted operands
+can leave empty positions. The result is `[B,H,T,C]` in the mask
+dtype. Mask row extents divide the corresponding result extents and
+are indexed modulo. Picks select block rows when blocks are supplied
+and individual cells otherwise. A score must be greater than negative
+infinity for a pick to be live. Invalid picks and cells are skipped,
+and valid extras are kept independently of scores. Each kept cell
+retains its mask value. Other cells become negative infinity.
+
+The lowering uses static shapes and scatter-max over binary indicators,
+so repeated picks and overlapping block memberships remain idempotent.
+
 ## FlashAttnExt (version 1)
 
 Inputs are FLOAT Q `[B, Hq, Tq, Dk]`, K `[B, Hkv, Tk, Dk]`, V
