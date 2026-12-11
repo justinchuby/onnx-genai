@@ -75,6 +75,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                     && crate::linear_attention::Spec::parse(node, version).is_ok())
                 || crate::gather_elements::is_gather_elements(node, version)
                 || crate::scatter::is_scatter_elements(node, version)
+                || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
                 || matches!(
                     node.op_type.as_str(),
                     "Shape"
@@ -830,8 +831,14 @@ fn compile_graph(
         .nodes
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "Reshape");
+    let transposed_gemms: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|node| onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node))
+        .map(|node| node.id)
+        .collect();
     let rewritten;
-    let graph = if fold_shapes || fuse_packed || fuse_writeback {
+    let graph = if fold_shapes || fuse_packed || fuse_writeback || !transposed_gemms.is_empty() {
         let mut candidate = graph.clone();
         let context = PassContext::new();
         if fuse_packed {
@@ -845,6 +852,33 @@ fn compile_graph(
                         "rewriting packed Drift expert projections: {error}"
                     ))
                 })?;
+        }
+        // Express unclaimed Gemm projections in the shared internal MatMul
+        // representation so the existing ordered projection and pairing passes
+        // can bind the original RHS storage.
+        for id in transposed_gemms {
+            let mut node = candidate.node(id).clone();
+            if !onnx_runtime_ir::packed_matmul::is_transposed_gemm(&candidate, &node) {
+                continue;
+            }
+            let right = node.inputs[1].expect("validated Gemm right input");
+            let info = candidate.value(right);
+            let mut shape = info.shape.clone();
+            if shape.len() != 2 {
+                return Err(unsupported(
+                    &node,
+                    "Gemm transB requires a rank-two weight matrix",
+                ));
+            }
+            shape.swap(0, 1);
+            let transposed = candidate.create_value(info.dtype, shape);
+            let transpose = Node::new(id, "Transpose", vec![Some(right)], vec![transposed]);
+            candidate.insert_node(transpose);
+            node.op_type = "MatMul".into();
+            node.version = None;
+            node.attributes.clear();
+            node.inputs[1] = Some(transposed);
+            candidate.replace_node(id, node);
         }
         PackedGroupedSwiGluFusion::selecting(crate::packed_grouped::accepts_graph)
             .run(&mut candidate, &context)

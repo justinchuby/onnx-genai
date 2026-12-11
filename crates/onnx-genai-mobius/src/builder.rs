@@ -742,6 +742,20 @@ impl OpBuilder<'_> {
             &[],
         )
     }
+    /// Project through a matrix stored as [output, input].
+    pub fn matmul_transposed_rhs(&mut self, x: &Value, weight: &Value) -> Result<Value> {
+        let opset = self.builder.default_onnx_opset;
+        if opset < onnx_runtime_ir::gemm::ND_GEMM_OPSET {
+            let rhs = self.transpose(weight, &[1, 0])?;
+            return self.matmul(x, &rhs);
+        }
+        self.op(
+            Operator::onnx("Gemm", opset),
+            &[x.into(), weight.into()],
+            &[("transB", Attribute::Int(1))],
+        )
+    }
+
     pub fn transpose(&mut self, x: &Value, permutation: &[i64]) -> Result<Value> {
         self.op(
             Operator::onnx("Transpose", self.builder.default_onnx_opset),
