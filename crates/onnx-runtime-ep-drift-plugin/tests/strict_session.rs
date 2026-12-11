@@ -274,8 +274,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             (3, DataType::Int64, 256, 8, true, true, false),
             (3, DataType::Int64, 256, 8, true, true, true),
             (1, DataType::Int64, 256, 8, true, true, true),
+            (33, DataType::Int64, 256, 2, true, true, true),
         ] {
-            if whole_graph && (rows != 1 || !mixture) {
+            let matrix_case = rows >= 32;
+            if matrix_case && (!whole_graph || format != Format::Q4K) {
+                continue;
+            }
+            if whole_graph && ((!matrix_case && rows != 1) || !mixture) {
                 continue;
             }
             let selections = if rows == 1 && mixture { 8 } else { 3 };
@@ -292,8 +297,11 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                     for (i, byte) in chunk.iter_mut().enumerate() {
                         *byte = (i * 73 + index * 17 + salt) as u8;
                     }
+                    // Use a power-of-two scale so matrix half fragments can
+                    // represent these decoded coefficients exactly.
+                    let scale = if matrix_case { [0, 0x20] } else { [1, 0x34] };
                     for offset in scales {
-                        chunk[offset..offset + 2].copy_from_slice(&[1, 0x34]);
+                        chunk[offset..offset + 2].copy_from_slice(&scale);
                     }
                 }
                 bank
@@ -620,7 +628,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 .map(|index| (index as i32 % 17 - 8) as f32 / 16.0)
                 .collect();
             let route_values: Vec<i64> = (0..rows * selections)
-                .map(|index| [3, 0, 3, 1, 2, 1, 0, 3, 2][index])
+                .map(|index| [3, 0, 3, 1, 2, 1, 0, 3, 2][index % 9])
                 .collect();
             let route_bytes: Vec<u8> = route_values
                 .iter()

@@ -422,7 +422,45 @@ pub(crate) fn emit_graph(
             .as_ref()
             .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
         && graph.supports_x_workgroup(SPLIT_THREADS)?;
-    let source = if indexed_gemv {
+    // Follow the indexed matrix path for multi-row routing. Pad only the
+    // permutation; projections scatter back into the original route order.
+    const EXPERT_ROUTE_TILE: u32 = 512;
+    let order = if tokens >= 32
+        && subgroup
+        && layout.n.is_multiple_of(8)
+        && layout.groups <= 1024
+        && metadata.format() == Format::Q4K
+        && up
+            .as_ref()
+            .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
+        && graph.supports_simdgroup_matrix()?
+        && graph.supports_x_workgroup(EXPERT_ROUTE_TILE)?
+    {
+        let padded = layout.routes.next_multiple_of(EXPERT_ROUTE_TILE as usize);
+        let padded = extent(padded)?;
+        // Each lane owns one key, with invalid tail rows sorted to the end.
+        // The grid writes exactly the padded permutation tensor.
+        let permuted = unsafe {
+            graph.shader(
+                &shader::expert_tile_order(layout.routes, EXPERT_ROUTE_TILE),
+                &[(c"routes", &routes)],
+                &[(c"output", Tensor::new([1, 1, 1, padded], Scalar::I32)?)],
+                Some([EXPERT_ROUTE_TILE, padded as u32 / EXPERT_ROUTE_TILE, 1]),
+                Some([EXPERT_ROUTE_TILE, 1, 1]),
+            )
+        }?;
+        Some(
+            permuted
+                .into_iter()
+                .next()
+                .expect("route permutation output"),
+        )
+    } else {
+        None
+    };
+    let source = if order.is_some() {
+        shader::indexed_matrix_swiglu(layout.n, layout.k, bytes, rows, route_row)
+    } else if indexed_gemv {
         shader::llama_q4k_swiglu(bytes, layout.n, layout.k)
     } else if split {
         shader::split_swiglu(metadata.format(), bytes, layout.n, layout.k, SPLIT_GROUPS)
@@ -454,9 +492,12 @@ pub(crate) fn emit_graph(
         (c"routes", &routes),
     ];
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
+    ports.extend(order.as_ref().map(|value| (c"order", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
     let slices = (columns as u32).div_ceil(4);
-    let (grid, group) = if split || indexed_gemv {
+    let (grid, group) = if order.is_some() {
+        ([32, (rows as u32).div_ceil(2), slices], Some([32, 1, 1]))
+    } else if split || indexed_gemv {
         (
             [SPLIT_THREADS, rows as u32, slices],
             Some([SPLIT_THREADS, 1, 1]),
