@@ -228,7 +228,64 @@ static void im2col_reference(void) {
     puts("ggml Im2Col matched all 28 patch values");
 }
 
+static void out_prod_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize OutProd graph");
+    struct ggml_tensor *a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 2, 1);
+    struct ggml_tensor *b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 2, 4, 2);
+    const float banks[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    memcpy(a->data, banks, sizeof(banks));
+    for (int i = 0; i < 16; ++i) {
+        ((float *) b->data)[i] = (float) (i + 1);
+    }
+
+    struct ggml_tensor *packed = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 2);
+    const uint8_t nibble[] = { 0x99, 0xaa };
+    for (int row = 0; row < 2; ++row) {
+        uint8_t *block = (uint8_t *) packed->data + row * ggml_row_size(GGML_TYPE_Q4_0, 32);
+        block[0] = 0;
+        block[1] = 0x3c;
+        memset(block + 2, nibble[row], 16);
+    }
+    struct ggml_tensor *half = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 1, 2);
+    ((ggml_fp16_t *) half->data)[0] = ggml_fp32_to_fp16(1.f);
+    ((ggml_fp16_t *) half->data)[1] = ggml_fp32_to_fp16(2.f);
+    struct ggml_tensor *rhs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
+    const float rhs_values[] = { 1, 2, 3, 4 };
+    memcpy(rhs->data, rhs_values, sizeof(rhs_values));
+
+    struct ggml_tensor *grouped_y = ggml_out_prod(ctx, a, b);
+    struct ggml_tensor *packed_y = ggml_out_prod(ctx, packed, rhs);
+    struct ggml_tensor *half_y = ggml_out_prod(ctx, half, rhs);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, grouped_y);
+    ggml_build_forward_expand(graph, packed_y);
+    ggml_build_forward_expand(graph, half_y);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+            "ggml CPU OutProd failed");
+    for (int i = 0; i < 8; ++i) {
+        const float *bank = banks + (i % 4 / 2) * 4;
+        for (int column = 0; column < 2; ++column) {
+            const float expected = (2 * i + 1) * bank[column] + (2 * i + 2) * bank[2 + column];
+            require(((const float *) grouped_y->data)[2 * i + column] == expected,
+                    "ggml OutProd FP32 batch grouping differed");
+        }
+    }
+    for (int i = 0; i < 64; ++i) {
+        require(((const float *) packed_y->data)[i] == (i < 32 ? 7.f : 10.f),
+                "ggml OutProd Q4_0 values differed");
+    }
+    require(((const float *) half_y->data)[0] == 7.f && ((const float *) half_y->data)[1] == 10.f,
+            "ggml OutProd FP16 values differed");
+    puts("ggml OutProd matched all 82 grouped FP32, Q4_0, and FP16 values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--out-prod") == 0) {
+        out_prod_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--im2col") == 0) {
         im2col_reference();
         return 0;

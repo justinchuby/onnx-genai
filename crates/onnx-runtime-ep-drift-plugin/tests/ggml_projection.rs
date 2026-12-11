@@ -3905,3 +3905,118 @@ fn check_im2col(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> an
     }
     Ok(())
 }
+
+#[test]
+fn ggml_out_prod_cpu() -> anyhow::Result<()> {
+    check_out_prod(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_out_prod_metal() -> anyhow::Result<()> {
+    check_out_prod(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_out_prod(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> anyhow::Result<()> {
+    use half::f16;
+
+    let run =
+        |a: Tensor, b: Tensor, out_shape: &[usize], packed: bool| -> anyhow::Result<Vec<f32>> {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let a_type = if packed { DataType::Uint8 } else { a.dtype };
+            let lhs = graph.create_named_value("a", a_type, static_shape(a.shape.iter().copied()));
+            let rhs = graph.create_named_value(
+                "b",
+                DataType::Float32,
+                static_shape(b.shape.iter().copied()),
+            );
+            let out = graph.create_named_value(
+                "y",
+                DataType::Float32,
+                static_shape(out_shape.iter().copied()),
+            );
+            graph.add_input(lhs);
+            graph.add_input(rhs);
+            graph.add_output(out);
+            let mut node = Node::new(
+                NodeId(0),
+                ai_ggml::OUT_PROD,
+                vec![Some(lhs), Some(rhs)],
+                vec![out],
+            );
+            node.domain = ai_ggml::DOMAIN.into();
+            if packed {
+                node.attributes
+                    .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+                node.attributes
+                    .insert("shape".into(), Attribute::Ints(vec![2, 32]));
+                let mut invalid = node.clone();
+                invalid
+                    .attributes
+                    .insert("shape".into(), Attribute::Ints(vec![1, 32]));
+                assert!(
+                    ai_ggml::lower(&mut graph.clone(), &invalid)
+                        .unwrap_err()
+                        .contains("18 bytes")
+                );
+            }
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let outputs = session.run(&[("a", &a), ("b", &b)])?;
+            assert_eq!(outputs[0].shape, out_shape);
+            Ok(outputs[0].to_vec_f32())
+        };
+    let banks = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let rhs: Vec<_> = (1..=16).map(|x| x as f32).collect();
+    let expected: Vec<_> = rhs
+        .chunks_exact(2)
+        .enumerate()
+        .flat_map(|(i, b)| {
+            let a = &banks[((i % 4) / 2) * 4..];
+            [b[0] * a[0] + b[1] * a[2], b[0] * a[1] + b[1] * a[3]]
+        })
+        .collect();
+    assert_eq!(
+        run(
+            Tensor::from_f32(&[1, 2, 2, 2], &banks)?,
+            Tensor::from_f32(&[2, 4, 2, 1], &rhs)?,
+            &[2, 4, 1, 2],
+            false,
+        )?,
+        expected
+    );
+
+    let rhs = || Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.]);
+    let mut packed = Vec::new();
+    for nibbles in [0x99, 0xaa] {
+        packed.extend(f16::ONE.to_bits().to_le_bytes());
+        packed.extend([nibbles; 16]);
+    }
+    assert_eq!(
+        run(
+            Tensor::from_raw(DataType::Uint8, vec![36], &packed)?,
+            rhs()?,
+            &[2, 32],
+            true
+        )?,
+        [[7.; 32], [10.; 32]].concat()
+    );
+    let half: Vec<_> = [1., 2.]
+        .into_iter()
+        .flat_map(|v| f16::from_f32(v).to_bits().to_le_bytes())
+        .collect();
+    assert_eq!(
+        run(
+            Tensor::from_raw(DataType::Float16, vec![2, 1], &half)?,
+            rhs()?,
+            &[2, 1],
+            false
+        )?,
+        [7., 10.]
+    );
+    Ok(())
+}

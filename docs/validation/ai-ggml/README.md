@@ -368,3 +368,12 @@ reference. It checks 28 patch elements across a two-channel 1D case
 with stride and dilation and a padded 2D case. The Native and strict
 Metal fixtures exercise both geometries with FLOAT input and FLOAT or
 FLOAT16 output, as well as FLOAT16 input and output.
+
+
+### Outer-product contraction
+
+Run `"$FIXTURE/ggml_projection" --out-prod` for the pinned ggml CPU
+reference. It verifies 82 values across two-axis grouped FLOAT
+broadcast, packed Q4_0 input, and FLOAT16 input. The Native and strict
+Metal fixtures use identical geometry and also reject a packed A with
+an inconsistent byte extent.

@@ -67,6 +67,23 @@ its dedicated vectorized path. Native CPU supports all registered packed
 formats for rank-two FLOAT activations and decodes blocks during
 projection.
 
+## OutProd (version 1)
+
+Inputs A and B have logical shapes `[...,K,M]` and `[...,K,N]`.
+The output is FLOAT `[...,N,M]` and contracts over K as
+`Transpose(B) * A`. Ranks two through four are supported with static
+dimensions. Leading axes are right-aligned. B determines the output
+batch shape. With FLOAT A, each B batch extent must be an integer
+multiple of A's extent along that axis. Consecutive groups of B
+batches select the same A batch, following ggml's grouped broadcast.
+
+B is always FLOAT. FLOAT16 A and packed A require matching logical
+batch extents in accordance with the pinned ggml CPU kernels. Packed A
+is a UINT8 byte vector with the `format` and logical `shape` attributes
+used by `Dequantize`. The lowering decodes A to FLOAT before matrix
+multiplication. It accepts registered ggml weight formats with an
+upstream OutProd implementation.
+
 ## Im2Col (version 1)
 
 The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout
