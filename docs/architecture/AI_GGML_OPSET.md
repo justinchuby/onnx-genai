@@ -180,6 +180,16 @@ layout.
 
 See the [projection and state experiments](../validation/ai-ggml/README.md).
 
+Optional finite nonnegative FLOAT `max_bias` defaults to zero and applies
+ggml's per-query-head ALiBi slope to the additive mask, after adding any
+indexed bias. With positive `max_bias` and a mask, declare a static
+positive query head count `Hq`. Let `P` be the largest power of two at
+most `Hq`. Head `h < P` uses `(2^(-max_bias/P))^(h+1)`. Remaining
+heads use `(2^(-max_bias/(2*P)))^(2*(h-P)+1)`. The importer broadcasts
+the slopes across batch, query positions, and key positions. The same
+rule applies to `FlashAttnExtRows` before excluding skipped KV rows.
+Sinks retain their own logits.
+
 ## FlashAttnExtRows (version 1)
 
 Inputs are FLOAT query `[B,Hq,Tq,Dk]`, shared FLOAT key
@@ -194,7 +204,7 @@ Nonnegative indices must be less than `C`. The lowering materializes
 selected rows through standard ONNX Gather and runs Attention-24 with
 the supplied `scale` and optional `softcap`. Strict Drift Metal uses
 INT32 row IDs. Both attention forms support the optional indexed bias
-and head sinks below. ALiBi max bias is outside these signatures.
+and head sinks below, along with the same `max_bias` attribute.
 
 ## Indexed attention bias
 

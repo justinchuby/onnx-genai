@@ -2325,3 +2325,137 @@ fn check_rwkv_and_gated_linear(metal: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ggml_attention_max_bias_cpu() -> anyhow::Result<()> {
+    check_attention_max_bias(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_attention_max_bias_metal() -> anyhow::Result<()> {
+    check_attention_max_bias(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_attention_max_bias(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    for (indexed, bias) in [(false, false), (false, true), (true, true)] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let mut ports = Vec::new();
+        let mut input = |name, dtype, dims: &[usize], value| {
+            let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
+            graph.add_input(id);
+            ports.push((name, value));
+            Some(id)
+        };
+        let q = input(
+            "q",
+            DataType::Float32,
+            &[1, 3, 1, 4],
+            Tensor::from_f32(&[1, 3, 1, 4], &[0.; 12])?,
+        );
+        let k = input(
+            "k",
+            DataType::Float32,
+            &[1, 1, 3, 4],
+            Tensor::from_f32(&[1, 1, 3, 4], &[0.; 12])?,
+        );
+        let v = input(
+            "v",
+            DataType::Float32,
+            &[1, 1, 3, 4],
+            Tensor::from_f32(
+                &[1, 1, 3, 4],
+                &[2., 0., 0., 0., 8., 0., 0., 0., 99., 0., 0., 0.],
+            )?,
+        );
+        let last = if indexed { 10. } else { f32::NEG_INFINITY };
+        let mask = input(
+            "mask",
+            DataType::Float32,
+            &[1, 1, 1, 3],
+            Tensor::from_f32(&[1, 1, 1, 3], &[0., if bias { 1. } else { 2. }, last])?,
+        );
+        let mut inputs = vec![q, k, v, mask];
+        let int_tensor = |shape: &[usize], values: [i32; 3]| {
+            Tensor::from_raw(
+                DataType::Int32,
+                shape.to_vec(),
+                &values
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if indexed {
+            inputs.push(input(
+                "rows",
+                DataType::Int32,
+                &[1, 3],
+                int_tensor(&[1, 3], [0, 1, -1])?,
+            ));
+        }
+        if bias {
+            inputs.push(input(
+                "bias",
+                DataType::Float32,
+                &[1, 3, 1, 2],
+                Tensor::from_f32(&[1, 3, 1, 2], &[0., 1., 0., 1., 0., 1.])?,
+            ));
+            inputs.push(input(
+                "bins",
+                DataType::Int32,
+                &[1, 1, 3],
+                int_tensor(&[1, 1, 3], [0, 1, 0])?,
+            ));
+        }
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3, 1, 4]));
+        graph.add_output(y);
+        let mut attention = Node::new(
+            NodeId(0),
+            if indexed {
+                ai_ggml::FLASH_ATTN_EXT_ROWS
+            } else {
+                ai_ggml::FLASH_ATTN_EXT
+            },
+            inputs,
+            vec![y],
+        );
+        attention.domain = ai_ggml::DOMAIN.into();
+        attention
+            .attributes
+            .insert("scale".into(), Attribute::Float(1.));
+        attention
+            .attributes
+            .insert("max_bias".into(), Attribute::Float(-1.));
+        assert!(
+            ai_ggml::lower(&mut graph.clone(), &attention)
+                .unwrap_err()
+                .contains("finite nonnegative FLOAT")
+        );
+        attention
+            .attributes
+            .insert("max_bias".into(), Attribute::Float(4.));
+        graph.insert_node(attention);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let feed: Vec<_> = ports.iter().map(|(n, t)| (*n, t)).collect();
+        let result = session.run(&feed)?[0].to_vec_f32();
+        assert_eq!(result.len(), 12);
+        for (head, slope) in [0.25f32, 0.0625, 0.5].into_iter().enumerate() {
+            let weight = (2. * slope).exp();
+            let expected = (2. + 8. * weight) / (1. + weight);
+            assert!(
+                (result[4 * head] - expected).abs() < 2e-5,
+                "head {head}: got {}, expected {expected}",
+                result[4 * head]
+            );
+            assert_eq!(&result[4 * head + 1..4 * head + 4], &[0.; 3]);
+        }
+    }
+    Ok(())
+}

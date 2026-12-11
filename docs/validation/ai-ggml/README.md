@@ -263,3 +263,11 @@ two sequences, two tokens per sequence, and two 16-wide heads. The
 pinned `ggml_rwkv_wkv6`, `ggml_rwkv_wkv7`, and `ggml_gated_linear_attn`
 CPU operators matched the scalar fixture, including the WKV7 state
 transpose and WKV6's distinct read and update paths.
+
+### Flash attention max bias
+
+The three-head fixture covers both branches of the ggml ALiBi slope
+formula. It isolates the additive logits by setting Q and K to zero
+and compares plain masks, indexed bias, and indexed KV rows with one
+skipped row. The pinned ggml CPU attention operators independently
+matched all three cases.

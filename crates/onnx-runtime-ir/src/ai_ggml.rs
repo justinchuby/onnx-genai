@@ -791,7 +791,9 @@ impl AttentionExtras {
 
 fn lower_flash_attn_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let [Some(q), Some(k), Some(v), mask, extras @ ..] = node.inputs.as_slice() else {
-        return lower_attention(graph, node);
+        let mut attention = lower_attention(graph, node)?;
+        apply_attention_max_bias(graph, node, &mut attention)?;
+        return Ok(attention);
     };
     let extras = AttentionExtras::parse(extras)?;
     let mut attention = node.clone();
@@ -801,6 +803,7 @@ fn lower_flash_attn_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
         let mask = mask.ok_or("provide an additive mask with the indexed bias table")?;
         attention.inputs[3] = Some(indexed_attention_bias(graph, *q, mask, table, ids)?);
     }
+    apply_attention_max_bias(graph, node, &mut attention)?;
     if let Some(sinks) = extras.sinks {
         let columns = graph
             .value(*k)
@@ -824,10 +827,10 @@ fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
     if node
         .attributes
         .keys()
-        .any(|key| !matches!(key.as_str(), "scale" | "softcap"))
+        .any(|key| !matches!(key.as_str(), "scale" | "softcap" | "max_bias"))
     {
         return Err(
-            "remove unsupported FlashAttnExt attributes; use scale and optional softcap".into(),
+            "remove unsupported FlashAttnExt attributes; use scale, softcap, and max_bias".into(),
         );
     }
     if !matches!(node.attr("scale"), Some(Attribute::Float(scale)) if scale.is_finite() && *scale > 0.)
@@ -855,7 +858,55 @@ fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.domain.clear();
     lowered.op_type = "Attention".into();
     lowered.version = Some(24);
+    lowered.attributes.remove("max_bias");
     Ok(lowered)
+}
+
+fn apply_attention_max_bias(
+    graph: &mut Graph,
+    wire: &Node,
+    attention: &mut Node,
+) -> Result<(), String> {
+    let max_bias = match wire.attr("max_bias") {
+        None => return Ok(()),
+        Some(Attribute::Float(value)) if value.is_finite() && *value >= 0.0 => *value,
+        _ => return Err("set FlashAttnExt max_bias to a finite nonnegative FLOAT".into()),
+    };
+    if max_bias == 0.0 {
+        return Ok(());
+    }
+    let Some(mask) = attention.inputs.get(3).copied().flatten() else {
+        return Ok(());
+    };
+    let q = attention.inputs[0].ok_or("provide Q for FlashAttnExt max_bias")?;
+    let heads = graph
+        .value(q)
+        .tensor_shape()
+        .and_then(|dims| dims.get(1))
+        .and_then(|dim| dim.as_static())
+        .filter(|&heads| heads > 0 && heads <= i32::MAX as usize)
+        .ok_or("declare a positive static query head count when using FlashAttnExt max_bias")?;
+    let power = 1usize << heads.ilog2();
+    let m0 = 2.0_f32.powf(-max_bias / power as f32);
+    let m1 = 2.0_f32.powf(-0.5 * max_bias / power as f32);
+    let slopes = (0..heads)
+        .flat_map(|head| {
+            if head < power {
+                m0.powf((head + 1) as f32)
+            } else {
+                m1.powf((2 * (head - power) + 1) as f32)
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    let slopes = inline_constant(graph, DataType::Float32, vec![1, heads, 1, 1], slopes);
+    attention.inputs[3] = Some(emit_float_node(
+        graph,
+        "Mul",
+        14,
+        vec![Some(mask), Some(slopes)],
+    ));
+    Ok(())
 }
 
 fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, String> {
@@ -911,10 +962,12 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
         }
     }
 
-    let mask = match extras.bias {
+    attention.inputs[3] = Some(match extras.bias {
         Some((table, ids)) => indexed_attention_bias(graph, *q, *mask, table, ids)?,
         None => *mask,
-    };
+    });
+    apply_attention_max_bias(graph, node, &mut attention)?;
+    let mask = attention.inputs[3].ok_or("provide a mask for indexed FlashAttnExt")?;
     let zero = inline_constant(graph, index_dtype, vec![], vec![0; index_bytes]);
     let padding = emit_node(
         graph,
