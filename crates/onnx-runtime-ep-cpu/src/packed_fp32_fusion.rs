@@ -6,6 +6,14 @@
 //! (`activation_arithmetic = "float32"`, `block_layout_version = 1`) on every
 //! rewritten or fused node while refusing `q8_0` / `q8_k` integer nodes.
 //!
+//! Precision-boundary contract: passes 1, 2, 3, and 5 eliminate intermediate
+//! tensor values between operators and therefore require `DataType::Float32`
+//! activations/outputs (failing closed on `Float16` / `BFloat16` so observable
+//! half/BF16 intermediate rounding boundaries are never deleted). Pass 4
+//! ([`CpuBlockQuantizedSiblingFusion`]) eliminates zero intermediate tensor
+//! boundaries and preserves per-bank `Float16` / `BFloat16` input widening and
+//! output narrowing bit-identically to standalone `BlockQuantizedMatMul`.
+//!
 //! Pass order inside `cpu_compute_optimization_passes()`:
 //! 1. [`CpuBlockQuantizedBiasFusion`]: folds `Add(BlockQuantizedMatMul, [N]-init)`
 //!    into `BlockQuantizedMatMul` input slot 2.
@@ -379,7 +387,10 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
                 let Some(bqmm) = ParsedFp32Bqmm::parse(graph, bqmm_id) else {
                     continue;
                 };
-                if bqmm.bias.is_some()
+                // Folding Add into BlockQuantizedMatMul eliminates the intermediate
+                // narrowing boundary on `proj_out` for Float16/BFloat16; fail closed on non-F32.
+                if bqmm.x_dtype != DataType::Float32
+                    || bqmm.bias.is_some()
                     || graph.value(add_out).dtype != bqmm.x_dtype
                     || !is_valid_const_bias(graph, bias_cand, bqmm.x_dtype, bqmm.n)
                 {
@@ -738,7 +749,10 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             let Some(in_proj) = ParsedFp32Bqmm::parse(graph, in_proj_id) else {
                 continue;
             };
-            if in_proj.n % 3 != 0
+            // ShortConv eliminates intermediate rounding boundaries across `[B|C|X]`,
+            // gating Muls, and CausalConvWithState; fail closed on Float16/BFloat16.
+            if in_proj.x_dtype != DataType::Float32
+                || in_proj.n % 3 != 0
                 || graph.value(in_proj.x).rank() != Some(3)
             {
                 continue;
@@ -1046,7 +1060,10 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 ) else {
                     continue;
                 };
-                if gate.x == up.x
+                // Fused SwiGLU computes gate/up + SiLU + product (+ optional down) in F32,
+                // which would delete observable Float16/BFloat16 intermediate rounding boundaries.
+                if gate.x_dtype == DataType::Float32
+                    && gate.x == up.x
                     && gate.k == up.k
                     && gate.n == up.n
                     && gate.x_dtype == up.x_dtype
@@ -1346,7 +1363,9 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
             let Some(bqmm) = ParsedFp32Bqmm::parse(graph, bqmm_id) else {
                 continue;
             };
-            if protected.contains(&bqmm.y) {
+            // Folding a trailing activation/BiasGelu epilogue deletes the intermediate
+            // narrowing boundary on `bqmm.y` for Float16/BFloat16; fail closed on non-F32.
+            if bqmm.x_dtype != DataType::Float32 || protected.contains(&bqmm.y) {
                 continue;
             }
             let consumers = graph.consumers(bqmm.y);
@@ -1728,5 +1747,190 @@ mod tests {
             sc_node.attr("piece_order").and_then(Attribute::as_ints),
             Some(&[0, 2, 1][..])
         );
+    }
+
+    fn add_typed_float_init(graph: &mut Graph, dtype: DataType, shape: &[usize]) -> ValueId {
+        let elems: usize = shape.iter().product();
+        let elem_bytes = match dtype {
+            DataType::Float32 => 4,
+            DataType::Float16 | DataType::BFloat16 => 2,
+            other => panic!("unsupported test float dtype {other:?}"),
+        };
+        let vid = graph.create_value(
+            dtype,
+            shape.iter().copied().map(Dim::Static).collect(),
+        );
+        graph.add_initializer(
+            vid,
+            WeightRef::Inline(TensorData::new(
+                dtype,
+                shape.to_vec(),
+                vec![0u8; elems * elem_bytes],
+            )),
+        );
+        vid
+    }
+
+    fn emit_typed_bqmm(
+        graph: &mut Graph,
+        dtype: DataType,
+        x: ValueId,
+        w: ValueId,
+        k: usize,
+        n: usize,
+        fmt: &[u8],
+        out_shape: Vec<Dim>,
+    ) -> ValueId {
+        let y = graph.create_value(dtype, out_shape);
+        let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![Some(x), Some(w)], vec![y]);
+        node.domain = RUNTIME_DOMAIN.to_string();
+        node.version = Some(1);
+        node.attributes
+            .insert("K".to_string(), Attribute::Int(k as i64));
+        node.attributes
+            .insert("N".to_string(), Attribute::Int(n as i64));
+        node.attributes
+            .insert("format".to_string(), Attribute::String(fmt.to_vec()));
+        graph.insert_node(node);
+        y
+    }
+
+    #[test]
+    fn non_f32_boundary_eliminating_fusions_fail_closed_while_sibling_admits_f16_bf16() {
+        let ctx = PassContext::new();
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            // 1. Bias + Gelu epilogue must BOTH fail closed on F16/BF16 so narrowed
+            // intermediate rounding boundaries are preserved.
+            let mut ep_graph = Graph::new();
+            let x = ep_graph.create_value(dtype, static_shape([2, 32]));
+            ep_graph.add_input(x);
+            let w = add_packed_init(&mut ep_graph, 16, 32, b"gguf:q8_0");
+            let bias = add_typed_float_init(&mut ep_graph, dtype, &[16]);
+            let y0 = emit_typed_bqmm(&mut ep_graph, dtype, x, w, 32, 16, b"gguf:q8_0", static_shape([2, 16]));
+            let y_bias = ep_graph.create_value(dtype, static_shape([2, 16]));
+            ep_graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(y0), Some(bias)],
+                vec![y_bias],
+            ));
+            let y_gelu = ep_graph.create_value(dtype, static_shape([2, 16]));
+            ep_graph.insert_node(Node::new(NodeId(0), "Gelu", vec![Some(y_bias)], vec![y_gelu]));
+            ep_graph.add_output(y_gelu);
+
+            CpuBlockQuantizedBiasFusion.run(&mut ep_graph, &ctx).unwrap();
+            CpuBlockQuantizedEpilogueFusion.run(&mut ep_graph, &ctx).unwrap();
+            assert_eq!(
+                ep_graph.nodes.len(),
+                3,
+                "{dtype:?}: Bias and Gelu epilogue must fail closed to preserve narrowing boundaries"
+            );
+
+            // Standalone Gelu directly after BQMM must also fail closed on F16/BF16.
+            let mut gelu_graph = Graph::new();
+            let gx = gelu_graph.create_value(dtype, static_shape([2, 32]));
+            gelu_graph.add_input(gx);
+            let gw = add_packed_init(&mut gelu_graph, 16, 32, b"gguf:q8_0");
+            let gy0 = emit_typed_bqmm(&mut gelu_graph, dtype, gx, gw, 32, 16, b"gguf:q8_0", static_shape([2, 16]));
+            let gy1 = gelu_graph.create_value(dtype, static_shape([2, 16]));
+            gelu_graph.insert_node(Node::new(NodeId(0), "Gelu", vec![Some(gy0)], vec![gy1]));
+            gelu_graph.add_output(gy1);
+            CpuBlockQuantizedEpilogueFusion.run(&mut gelu_graph, &ctx).unwrap();
+            assert_eq!(gelu_graph.nodes.len(), 2, "{dtype:?}: Epilogue must fail closed");
+
+            // 2. SwiGLU must fail closed on F16/BF16 (gate/up/Swish/Mul/down stay unfused).
+            let mut ffn_graph = Graph::new();
+            let fx = ffn_graph.create_value(dtype, static_shape([2, 256]));
+            ffn_graph.add_input(fx);
+            let fgw = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
+            let fuw = add_packed_init(&mut ffn_graph, 128, 256, b"gguf:q4_k");
+            let fdw = add_packed_init(&mut ffn_graph, 256, 128, b"gguf:q8_0");
+            let gate_y = emit_typed_bqmm(&mut ffn_graph, dtype, fx, fgw, 256, 128, b"gguf:q4_k", static_shape([2, 128]));
+            let up_y = emit_typed_bqmm(&mut ffn_graph, dtype, fx, fuw, 256, 128, b"gguf:q4_k", static_shape([2, 128]));
+            let swish_y = ffn_graph.create_value(dtype, static_shape([2, 128]));
+            ffn_graph.insert_node(Node::new(NodeId(0), "Swish", vec![Some(gate_y)], vec![swish_y]));
+            let prod_y = ffn_graph.create_value(dtype, static_shape([2, 128]));
+            ffn_graph.insert_node(Node::new(NodeId(0), "Mul", vec![Some(swish_y), Some(up_y)], vec![prod_y]));
+            let down_y = emit_typed_bqmm(&mut ffn_graph, dtype, prod_y, fdw, 128, 256, b"gguf:q8_0", static_shape([2, 256]));
+            ffn_graph.add_output(down_y);
+
+            CpuBlockQuantizedSwiGluFusion.run(&mut ffn_graph, &ctx).unwrap();
+            assert_eq!(
+                ffn_graph.nodes.len(),
+                5,
+                "{dtype:?}: SwiGLU must fail closed to preserve half/BF16 intermediate rounding"
+            );
+
+            // 3. ShortConv must fail closed on F16/BF16.
+            let mut sc_graph = Graph::new();
+            sc_graph.opset_imports.insert(String::new(), 27);
+            let sx = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
+            let spast = sc_graph.create_value(dtype, static_shape([1, 16, 2]));
+            sc_graph.add_input(sx);
+            sc_graph.add_input(spast);
+            let w_in = add_packed_init(&mut sc_graph, 48, 32, b"gguf:q8_0");
+            let bcx = emit_typed_bqmm(&mut sc_graph, dtype, sx, w_in, 32, 48, b"gguf:q8_0", static_shape([1, 5, 48]));
+            let axis_m1 = add_i64_init(&mut sc_graph, &[-1]);
+            let mut slice_outs = Vec::new();
+            for (s, e) in [(0, 16), (16, 32), (32, 48)] {
+                let st = add_i64_init(&mut sc_graph, &[s]);
+                let en = add_i64_init(&mut sc_graph, &[e]);
+                let piece = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+                sc_graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Slice",
+                    vec![Some(bcx), Some(st), Some(en), Some(axis_m1)],
+                    vec![piece],
+                ));
+                slice_outs.push(piece);
+            }
+            let bx = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            sc_graph.insert_node(Node::new(NodeId(0), "Mul", vec![Some(slice_outs[0]), Some(slice_outs[2])], vec![bx]));
+            let bx_t = sc_graph.create_value(dtype, static_shape([1, 16, 5]));
+            let mut pre_tr = Node::new(NodeId(0), "Transpose", vec![Some(bx)], vec![bx_t]);
+            pre_tr.attributes.insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
+            sc_graph.insert_node(pre_tr);
+            let conv_w_3d = add_typed_float_init(&mut sc_graph, dtype, &[16, 1, 3]);
+            let conv_raw = sc_graph.create_value(dtype, static_shape([1, 16, 5]));
+            let spresent = sc_graph.create_value(dtype, static_shape([1, 16, 2]));
+            let mut conv = Node::new(
+                NodeId(0),
+                "CausalConvWithState",
+                vec![Some(bx_t), Some(conv_w_3d), None, Some(spast)],
+                vec![conv_raw, spresent],
+            );
+            conv.attributes.insert("dilation".to_string(), Attribute::Int(1));
+            conv.attributes.insert("activation".to_string(), Attribute::String(b"none".to_vec()));
+            sc_graph.insert_node(conv);
+            let conv_t = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            let mut post_tr = Node::new(NodeId(0), "Transpose", vec![Some(conv_raw)], vec![conv_t]);
+            post_tr.attributes.insert("perm".to_string(), Attribute::Ints(vec![0, 2, 1]));
+            sc_graph.insert_node(post_tr);
+            let gated = sc_graph.create_value(dtype, static_shape([1, 5, 16]));
+            sc_graph.insert_node(Node::new(NodeId(0), "Mul", vec![Some(slice_outs[1]), Some(conv_t)], vec![gated]));
+            sc_graph.add_output(gated);
+            sc_graph.add_output(spresent);
+
+            let sc_nodes_before = sc_graph.nodes.len();
+            CpuBlockQuantizedShortConvFusion.run(&mut sc_graph, &ctx).unwrap();
+            assert_eq!(
+                sc_graph.nodes.len(),
+                sc_nodes_before,
+                "{dtype:?}: ShortConv must fail closed to preserve half/BF16 intermediate rounding"
+            );
+
+            // 4. Sibling MultiMatMul eliminates zero intermediate boundaries and remains eligible.
+            let mut sib_graph = Graph::new();
+            let mx = sib_graph.create_value(dtype, static_shape([2, 256]));
+            sib_graph.add_input(mx);
+            let wq = add_packed_init(&mut sib_graph, 64, 256, b"gguf:q4_k");
+            let wk = add_packed_init(&mut sib_graph, 32, 256, b"gguf:q6_k");
+            let yq = emit_typed_bqmm(&mut sib_graph, dtype, mx, wq, 256, 64, b"gguf:q4_k", static_shape([2, 64]));
+            let yk = emit_typed_bqmm(&mut sib_graph, dtype, mx, wk, 256, 32, b"gguf:q6_k", static_shape([2, 32]));
+            sib_graph.add_output(yq);
+            sib_graph.add_output(yk);
+            CpuBlockQuantizedSiblingFusion.run(&mut sib_graph, &ctx).unwrap();
+            assert_eq!(sib_graph.nodes.len(), 1, "{dtype:?}: Sibling MultiMatMul should fuse");
+        }
     }
 }
