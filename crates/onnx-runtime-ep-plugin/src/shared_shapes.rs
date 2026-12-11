@@ -102,6 +102,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             Some(
                 onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT_TAG
                     | onnx_runtime_ir::gguf_functions::PACKED_EXPERT_MLP_TAG
+                    | onnx_runtime_ir::gguf_functions::PACKED_ROUTED_TAG
             )
         )
     {

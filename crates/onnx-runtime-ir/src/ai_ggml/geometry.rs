@@ -208,3 +208,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     lowered.name.clone_from(&node.name);
     Ok(lowered)
 }
+
+pub fn cubic_weights(x: f32) -> [f32; 4] {
+    let a = -0.75;
+    let inner = |x| ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    let outer = |x| ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+    [outer(x + 1.0), inner(x), inner(1.0 - x), outer(2.0 - x)]
+}

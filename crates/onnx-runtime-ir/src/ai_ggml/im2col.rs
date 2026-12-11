@@ -477,3 +477,87 @@ pub(super) fn lower_back(graph: &Graph, node: &Node) -> Result<Node, String> {
     result.version = Some(1);
     Ok(result)
 }
+
+/// Reorder window-major GGML gradients into the standard Col2Im columns.
+pub fn expand_portable_back(graph: &mut Graph, node: &Node) -> Option<Node> {
+    use super::portable_body::Body;
+    let ([Some(gradient)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return None;
+    };
+    let spec = Backward::from_node(node).ok()?;
+    let [batch, _, spatial @ ..] = spec.output.as_slice() else {
+        return None;
+    };
+    let rank = spatial.len();
+    let kernel = patch_attribute(node, rank, "kernel_shape", 1, 1).ok()?;
+    let strides = patch_attribute(node, rank, "strides", 1, 1).ok()?;
+    let pads = patch_attribute(node, rank, "pads", 0, i64::from(i32::MIN)).ok()?;
+    let dilations = patch_attribute(node, rank, "dilations", 1, 1).ok()?;
+    let mut body = Body(graph);
+    let patch = *spec.gradient.last()? as i64;
+    let gradient = body.reshape(*gradient, &[*batch as i64, -1, patch], DataType::Float32);
+    let columns = body.op(
+        "Transpose",
+        &[gradient],
+        DataType::Float32,
+        [("perm", Attribute::Ints(vec![0, 2, 1]))],
+    );
+    let output_pads = [0, 0]
+        .into_iter()
+        .chain(pads.iter().map(|&pad| (-pad).max(0)))
+        .collect::<Vec<_>>();
+    let crop = spatial
+        .iter()
+        .zip(&pads)
+        .map(|(&size, &pad)| (size as i64).checked_add(2 * pad.min(0)).filter(|&n| n > 0))
+        .collect::<Option<Vec<_>>>()?;
+    let spatial_params = |values: Vec<i64>, singleton| {
+        if rank == 1 {
+            [vec![singleton], values].concat()
+        } else {
+            values
+        }
+    };
+    let image = body.vector(&spatial_params(crop, 1));
+    let block = body.vector(&spatial_params(kernel, 1));
+    let pads = spatial_params(pads.into_iter().map(|pad| pad.max(0)).collect(), 0);
+    let attrs = [
+        ("dilations", Attribute::Ints(spatial_params(dilations, 1))),
+        ("strides", Attribute::Ints(spatial_params(strides, 1))),
+        (
+            "pads",
+            Attribute::Ints([pads.as_slice(), pads.as_slice()].concat()),
+        ),
+    ];
+    let mut result = if rank == 1 || output_pads.iter().any(|&pad| pad > 0) {
+        let mut folded = body.op("Col2Im", &[columns, image, block], DataType::Float32, attrs);
+        if rank == 1 {
+            let axis = body.vector(&[2]);
+            folded = body.binary("Squeeze", folded, axis, DataType::Float32);
+        }
+        if output_pads.iter().any(|&pad| pad > 0) {
+            let pads = body.vector(&[output_pads.as_slice(), output_pads.as_slice()].concat());
+            Node::new(
+                node.id,
+                "Pad",
+                vec![Some(folded), Some(pads)],
+                vec![*output],
+            )
+        } else {
+            Node::new(node.id, "Identity", vec![Some(folded)], vec![*output])
+        }
+    } else {
+        let mut fold = Node::new(
+            node.id,
+            "Col2Im",
+            vec![Some(columns), Some(image), Some(block)],
+            vec![*output],
+        );
+        fold.attributes
+            .extend(attrs.into_iter().map(|(name, attr)| (name.into(), attr)));
+        fold
+    };
+    result.version = Some(29);
+    Some(result)
+}

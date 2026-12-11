@@ -960,6 +960,7 @@ fn gguf_local_projection(ctx: &mut InferenceContext) -> Result<(), ShapeInferErr
     use onnx_runtime_ir::{dequantize_packed::Metadata, gguf_functions};
     let Some(specialized) = gguf_functions::specialize_packed_mul_mat(ctx.node)
         .or_else(|| gguf_functions::specialize_packed_expert_mlp(ctx.node))
+        .or_else(|| gguf_functions::specialize_packed_routed(ctx.node))
     else {
         // The host must verify the function body before using its specialization.
         return Ok(());
@@ -979,6 +980,24 @@ fn gguf_local_projection(ctx: &mut InferenceContext) -> Result<(), ShapeInferErr
             .and_then(onnx_runtime_ir::Attribute::as_ints)
             .expect("verified expert projection has down geometry")[1];
         shape = vec![tokens.clone(), DimExpr::constant(width)];
+    } else if matches!(
+        specialized.op_type.as_str(),
+        onnx_runtime_ir::quantized_grouped::PACKED_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+    ) {
+        let Some([rows, selections]) = ctx.input_shape(2) else {
+            return Ok(());
+        };
+        let metadata =
+            Metadata::from_node(&specialized).map_err(|detail| ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail,
+            })?;
+        shape = vec![
+            rows.clone(),
+            selections.clone(),
+            DimExpr::constant(metadata.shape()[1] as i64),
+        ];
     } else {
         let metadata =
             Metadata::from_node(&specialized).map_err(|detail| ShapeInferError::Invalid {
@@ -1002,6 +1021,8 @@ pub fn register(reg: &mut InferenceRegistry) {
     for operator in [
         gguf_functions::PACKED_MUL_MAT,
         gguf_functions::PACKED_EXPERT_MLP,
+        onnx_runtime_ir::ai_ggml::MUL_MAT_ID,
+        onnx_runtime_ir::ai_ggml::MUL_MAT_ID_SWIGLU,
     ] {
         reg.register(gguf_functions::DOMAIN, operator, 1, gguf_local_projection);
     }

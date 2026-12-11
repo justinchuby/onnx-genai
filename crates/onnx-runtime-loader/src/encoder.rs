@@ -295,6 +295,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         .graph
         .topological_order_with_captured_inputs(&captures)
         .map_err(|error| LoaderError::GraphBuild(error.to_string()))?;
+    let mut shared_bodies = HashMap::new();
     let mut converted = false;
     for (node, id) in graph.node.iter_mut().zip(order) {
         if node.domain != ai_ggml::DOMAIN || !node.overload.is_empty() {
@@ -329,6 +330,31 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                         return None;
                     };
                     gguf_functions::packed_mul_mat(format, *width, *depth)
+                }
+                ai_ggml::MUL_MAT_ID | ai_ggml::MUL_MAT_ID_SWIGLU
+                    if ranks.get(node.input.first()?.as_str()) == Some(&2) =>
+                {
+                    let (ports, up) = if node.op_type == ai_ggml::MUL_MAT_ID {
+                        (3, None)
+                    } else {
+                        (4, Some(format("up_format")?))
+                    };
+                    if node.input.len() != ports
+                        || !node.attribute.iter().all(|attr| {
+                            matches!(attr.name.as_str(), "format" | "shape")
+                                || (up.is_some() && attr.name == "up_format")
+                                || (up.is_none() && attr.name == "activation_arithmetic")
+                        })
+                    {
+                        return None;
+                    }
+                    let shape = <[i64; 3]>::try_from(shape("shape")?).ok()?;
+                    gguf_functions::PackedRouted {
+                        gate: format("format")?,
+                        up,
+                        shape,
+                    }
+                    .function()
                 }
                 ai_ggml::PACKED_EXPERT_MLP
                     if node.input.len() == 6
@@ -380,7 +406,15 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
             }
         })()
         .or_else(|| standard_gguf_function(model.graph, model.graph.node(id)));
-        let Some(function) = function else { continue };
+        let Some(mut function) = function else {
+            continue;
+        };
+        if function.overload.starts_with("lowered_") {
+            let proposed = std::mem::take(&mut function.overload);
+            let signature = function.encode_to_vec();
+            function.overload = shared_bodies.entry(signature).or_insert(proposed).clone();
+        }
+
         let key = onnx_runtime_ir::ModelFunctionKey::from_function(&function);
         match existing.get(&key) {
             Some(previous) if previous != &function => {
@@ -426,13 +460,14 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
 }
 
 /// Materialize existing standard lowerings as call-local functions. The body
-/// has one ONNX import, so only exact-version-compatible lowerings qualify.
+/// has one ONNX import, so supported revisions must share a compatible import.
 fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> {
     use onnx_runtime_ir::{ai_ggml, gguf_functions};
 
     let mut body = Graph::new();
     body.opset_imports = source.opset_imports.clone();
     let mut lowered = call.clone();
+    lowered.name.clear();
     for (is_input, slots) in [(true, &mut lowered.inputs), (false, &mut lowered.outputs)] {
         for (index, slot) in slots.iter_mut().enumerate() {
             let Some(original) = *slot else { continue };
@@ -457,6 +492,8 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
             *slot = Some(id);
         }
     }
+    let owner = body.insert_node(lowered);
+    let lowered = body.node(owner).clone();
     let mut last = ai_ggml::lower(&mut body, &lowered).ok()?;
     if last.domain == onnx_runtime_ir::RUNTIME_DOMAIN
         && last.op_type == onnx_runtime_ir::dequantize_packed_gather::OP
@@ -526,23 +563,63 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
         }
         last.inputs = vec![Some(decoded), Some(indices)];
     }
-    body.insert_node(last);
-    if !body.subgraphs.is_empty() || !body.sparse_initializers.is_empty() {
-        return None;
+    if last.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && last.op_type == onnx_runtime_ir::packed_matmul::PARALLEL_OP
+    {
+        body.remove_node(owner);
+        ai_ggml::expand_portable_parallel(&mut body, &last)?;
+    } else {
+        body.replace_node(owner, last);
     }
-    let mut versions = body.nodes.values().map(|node| {
-        if node.is_default_domain() && node.overload.is_empty() {
-            body.effective_opset(node)
-        } else {
-            None
+    let projections: Vec<_> = body.nodes.keys().collect();
+    for id in projections {
+        let node = body.node(id);
+        if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN {
+            continue;
         }
-    });
-    let version = versions.next()??;
-    if !versions.all(|candidate| candidate == Some(version)) {
-        return None;
+        let node = node.clone();
+        let expanded = if node
+            .attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
+            .and_then(Attribute::as_str)
+            == Some("q8_0")
+        {
+            ai_ggml::expand_portable_q8(&mut body, &node)?
+        } else if onnx_runtime_ir::quantized_grouped::skips_negative_one(&node) {
+            ai_ggml::expand_portable_routed(&mut body, &node)?
+        } else if ai_ggml::unary::Kind::parse(&node.op_type).is_some() {
+            ai_ggml::expand_portable_unary(&mut body, &node)?
+        } else if ai_ggml::normalization::Kind::parse(&node.op_type).is_some() {
+            ai_ggml::expand_portable_norm(&mut body, &node)?
+        } else if ai_ggml::reduction::Reduction::parse(&node.op_type).is_some()
+            || matches!(
+                node.op_type.as_str(),
+                ai_ggml::REPEAT_BACK | ai_ggml::GET_ROWS_BACK
+            )
+        {
+            ai_ggml::expand_portable_reduce(&mut body, &node)?
+        } else if matches!(
+            node.op_type.as_str(),
+            ai_ggml::selection::TOP_K | ai_ggml::selection::ARG_SORT
+        ) {
+            ai_ggml::expand_portable_selection(&mut body, &node)?
+        } else if node.op_type == ai_ggml::geometry::UPSCALE {
+            ai_ggml::expand_portable_upscale(&mut body, &node)?
+        } else if node.op_type == ai_ggml::IM2COL_BACK {
+            ai_ggml::im2col::expand_portable_back(&mut body, &node)?
+        } else if node.op_type == ai_ggml::POOL_2D_BACK {
+            ai_ggml::expand_portable_pool(&mut body, &node)?
+        } else if matches!(
+            node.op_type.as_str(),
+            ai_ggml::PACKED_ADD | ai_ggml::movement::PACKED_CPY
+        ) {
+            ai_ggml::expand_portable_requantize(&mut body, &node)?
+        } else {
+            continue;
+        };
+        body.replace_node(id, expanded);
     }
-    body.opset_imports.clear();
-    body.opset_imports.insert(String::new(), version);
+    let version = gguf_body_version(&body)?;
+    set_gguf_body_version(&mut body, version)?;
     let proto = encode_model_proto(&Model::new(&body)).ok()?.graph?;
     let mut node = Vec::with_capacity(proto.initializer.len() + proto.node.len());
     for tensor in proto.initializer {
@@ -572,6 +649,66 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
         }],
         ..Default::default()
     })
+}
+
+fn gguf_body_version(graph: &Graph) -> Option<u64> {
+    if !graph.sparse_initializers.is_empty() {
+        return None;
+    }
+    let local = graph.nodes.values().try_fold(1, |max, node| {
+        if node.is_default_domain() && node.overload.is_empty() {
+            Some(max.max(graph.effective_opset(node)?))
+        } else {
+            None
+        }
+    })?;
+    graph
+        .subgraphs
+        .values()
+        .try_fold(local, |max, body| Some(max.max(gguf_body_version(body)?)))
+}
+
+fn set_gguf_body_version(graph: &mut Graph, version: u64) -> Option<()> {
+    let ids: Vec<_> = graph.nodes.keys().collect();
+    for id in ids {
+        let node = graph.node(id);
+        let from = graph.effective_opset(node)?;
+        if from != version && !portable_gguf_revision(node, from, version) {
+            return None;
+        }
+        graph.node_mut(id).version = Some(version as i64);
+    }
+    graph.opset_imports.clear();
+    graph.opset_imports.insert(String::new(), version);
+    for body in graph.subgraphs.values_mut() {
+        set_gguf_body_version(body, version)?;
+    }
+    Some(())
+}
+
+// These revisions preserve the signatures and arithmetic used by the lowering.
+// Expand, Gather and Unsqueeze use their tensor-input forms. Where and ReduceSum
+// use their existing input forms, including the latter's axes tensor.
+fn portable_gguf_revision(node: &Node, from: u64, to: u64) -> bool {
+    let baseline = match node.op_type.as_str() {
+        "Softplus" => 1,
+        // Elementwise operators with unchanged FLOAT arithmetic. Later revisions
+        // widen type support without changing the existing operands.
+        "Abs" | "Add" | "Div" | "Erf" | "Exp" | "Log" | "Mul" | "Neg" | "Sqrt" | "Sub" | "Tanh"
+        | "Cos" | "Sin" | "Sigmoid" => 7,
+        "MatMul" | "Max" | "Min" | "Where" => 9,
+        "AveragePool" | "Conv" | "ConvTranspose" | "MaxPool" | "Range" | "TopK" => 11,
+        "ArgMax" => 12,
+        "Cast" | "Clip" | "Concat" | "Equal" | "Expand" | "Gather" | "GatherND" | "Greater"
+        | "Less" | "Pad" | "ReduceSum" | "Relu" | "Slice" | "Softmax" | "Squeeze" | "Transpose"
+        | "Unsqueeze" | "Identity" | "GatherElements" | "LogSoftmax" | "Loop" | "Mod"
+        | "ScatterND" | "Tile" => 13,
+        "Reshape" | "Trilu" => 14,
+        "Shape" => 15,
+        "ReduceMax" | "ReduceMean" | "ReduceMin" | "Scan" | "ScatterElements" => 18,
+        _ => return false,
+    };
+    from >= baseline && to <= 29
 }
 
 /// Encode `model` and write the serialized bytes to `path`.

@@ -1112,6 +1112,7 @@ fn inline_graph(
         metadata_props: gp.metadata_props.clone(),
     };
     for node in &gp.node {
+        let first = out.node.len();
         expand_node(
             node,
             funcs,
@@ -1124,8 +1125,48 @@ fn inline_graph(
             budget,
             depth,
         )?;
+        if funcs.contains_key(&fn_key_of_call(node)) {
+            // FunctionProto uses Constant for literal tensors. Make their
+            // storage visible to providers before operator placement.
+            let expanded = out.node.split_off(first);
+            for node in expanded {
+                if let Some(tensor) = function_tensor_initializer(&node, &out.output) {
+                    out.initializer.push(tensor);
+                } else {
+                    out.node.push(node);
+                }
+            }
+        }
     }
     Ok(out)
+}
+
+fn function_tensor_initializer(
+    node: &NodeProto,
+    outputs: &[crate::proto::onnx::ValueInfoProto],
+) -> Option<crate::proto::onnx::TensorProto> {
+    let ([output], [attribute]) = (node.output.as_slice(), node.attribute.as_slice()) else {
+        return None;
+    };
+    if !onnx_runtime_ir::is_default_domain(&node.domain)
+        || node.op_type != "Constant"
+        || !node.overload.is_empty()
+        || !node.input.is_empty()
+        || output.is_empty()
+        || outputs.iter().any(|value| &value.name == output)
+        || attribute.name != "value"
+    {
+        return None;
+    }
+    let tensor = attribute.t.as_ref()?;
+    if !tensor.external_data.is_empty()
+        || tensor.data_location == crate::proto::onnx::tensor_proto::DataLocation::External as i32
+    {
+        return None;
+    }
+    let mut tensor = tensor.clone();
+    tensor.name.clone_from(output);
+    Some(tensor)
 }
 
 /// Append the fully-inlined form of `node` to `sink`. If `node` calls a

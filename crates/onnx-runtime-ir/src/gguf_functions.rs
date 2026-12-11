@@ -355,3 +355,199 @@ pub fn specialize_packed_expert_mlp(node: &Node) -> Option<Node> {
     ]);
     Some(lowered)
 }
+
+pub const PACKED_ROUTED_TAG: u8 = 16;
+
+/// FLOAT grouped banks sharing a rank-two activation across their routes.
+#[derive(Clone, Copy)]
+pub struct PackedRouted {
+    pub gate: Format,
+    pub up: Option<Format>,
+    pub shape: [i64; 3],
+}
+
+impl PackedRouted {
+    pub fn function(self) -> Option<FunctionProto> {
+        let [experts, width, depth] = self.shape;
+        if self.shape.iter().any(|&n| n <= 0)
+            || ![Some(self.gate), self.up]
+                .into_iter()
+                .flatten()
+                .all(|fmt| depth % fmt.block().0 as i64 == 0)
+        {
+            return None;
+        }
+        let attr_int = |name: &str, i| AttributeProto {
+            name: name.into(),
+            r#type: attribute_proto::AttributeType::Int as i32,
+            i,
+            ..Default::default()
+        };
+        let mut nodes = Vec::new();
+        let mut push = |op: &str, inputs: &[&str], output: &str, attribute| {
+            nodes.push(NodeProto {
+                op_type: op.into(),
+                input: inputs.iter().map(|name| (*name).into()).collect(),
+                output: vec![output.into()],
+                attribute,
+                ..Default::default()
+            });
+        };
+        push("Cast", &["Ids"], "ids", vec![attr_int("to", 7)]);
+        push(
+            "Constant",
+            &[],
+            "minus_one",
+            vec![attr_int("value_int", -1)],
+        );
+        push("Constant", &[], "zero_id", vec![attr_int("value_int", 0)]);
+        push("Equal", &["ids", "minus_one"], "skipped", vec![]);
+        push("Where", &["skipped", "zero_id", "ids"], "routes", vec![]);
+        for (input, bank, result, format) in [
+            ("W", "gate_bank", "gate", Some(self.gate)),
+            ("Up", "up_bank", "up", self.up),
+        ] {
+            if let Some(format) = format {
+                push(
+                    "DequantizePacked",
+                    &[input],
+                    bank,
+                    vec![
+                        AttributeProto {
+                            name: "format".into(),
+                            r#type: attribute_proto::AttributeType::String as i32,
+                            s: format.name().into(),
+                            ..Default::default()
+                        },
+                        ints("shape", self.shape.to_vec()),
+                    ],
+                );
+                push(
+                    "GroupedMatMul",
+                    &["X", bank, "routes"],
+                    result,
+                    vec![attr_int("transB", 1)],
+                );
+            }
+        }
+        let selected = if self.up.is_some() {
+            push("SwiGLU", &["gate", "up"], "activated", vec![]);
+            "activated"
+        } else {
+            "gate"
+        };
+        push("Constant", &[], "axis", vec![ints("value_ints", vec![-1])]);
+        push("Unsqueeze", &["skipped", "axis"], "skip_mask", vec![]);
+        push(
+            "Constant",
+            &[],
+            "zero",
+            vec![AttributeProto {
+                name: "value_float".into(),
+                r#type: attribute_proto::AttributeType::Float as i32,
+                f: 0.,
+                ..Default::default()
+            }],
+        );
+        push("Where", &["skip_mask", "zero", selected], "Y", vec![]);
+        let mut input = vec!["X".into(), "W".into(), "Ids".into()];
+        if self.up.is_some() {
+            input.push("Up".into());
+        }
+        Some(FunctionProto {
+            name: if self.up.is_some() {
+                crate::ai_ggml::MUL_MAT_ID_SWIGLU
+            } else {
+                crate::ai_ggml::MUL_MAT_ID
+            }
+            .into(),
+            domain: DOMAIN.into(),
+            overload: format!(
+                "{}__{}__{experts}__{width}__{depth}",
+                self.gate.name(),
+                self.up.map_or("-", Format::name)
+            ),
+            input,
+            output: vec!["Y".into()],
+            node: nodes,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 29,
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn parse(overload: &str) -> Option<Self> {
+        let parts: Vec<_> = overload.split("__").collect();
+        let [gate, up, experts, width, depth] = parts.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            gate: Format::parse(gate)?,
+            up: if *up == "-" {
+                None
+            } else {
+                Some(Format::parse(up)?)
+            },
+            shape: [
+                experts.parse().ok()?,
+                width.parse().ok()?,
+                depth.parse().ok()?,
+            ],
+        })
+    }
+}
+
+pub fn verifies_packed_routed(function: &FunctionProto) -> bool {
+    function.domain == DOMAIN
+        && matches!(
+            function.name.as_str(),
+            crate::ai_ggml::MUL_MAT_ID | crate::ai_ggml::MUL_MAT_ID_SWIGLU
+        )
+        && PackedRouted::parse(&function.overload)
+            .and_then(PackedRouted::function)
+            .is_some_and(|mut canonical| {
+                let mut actual = function.clone();
+                canonical
+                    .node
+                    .sort_unstable_by(|a, b| a.output.cmp(&b.output));
+                actual.node.sort_unstable_by(|a, b| a.output.cmp(&b.output));
+                canonical == actual
+            })
+}
+
+pub fn specialize_packed_routed(node: &Node) -> Option<Node> {
+    if node.domain != DOMAIN
+        || node.verified_function_specialization()?.get() != PACKED_ROUTED_TAG
+        || !node.attributes.is_empty()
+    {
+        return None;
+    }
+    let config = PackedRouted::parse(&node.overload)?;
+    let mut lowered = node.clone();
+    lowered.domain = RUNTIME_DOMAIN.into();
+    lowered.op_type = if let Some(up) = config.up {
+        lowered
+            .attributes
+            .insert("up_format".into(), Attribute::String(up.name().into()));
+        crate::quantized_grouped::PACKED_SWIGLU_OP
+    } else {
+        crate::quantized_grouped::PACKED_OP
+    }
+    .into();
+    lowered.version = Some(1);
+    lowered.overload.clear();
+    lowered.attributes.extend([
+        (
+            "format".into(),
+            Attribute::String(config.gate.name().into()),
+        ),
+        ("shape".into(), Attribute::Ints(config.shape.to_vec())),
+        (
+            crate::quantized_grouped::SKIP_MINUS_ONE.into(),
+            Attribute::Int(1),
+        ),
+    ]);
+    Some(lowered)
+}

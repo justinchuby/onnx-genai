@@ -1377,11 +1377,12 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node);
+        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if gguf_mlp.is_some() && shapes.first().is_none_or(|shape| shape.len() != 2) {
             return KernelMatch::unsupported(
-                "pkg.gguf PackedExpertMlp requires rank-two activation",
+                "pkg.gguf canonical expert projection requires rank-two activation",
             );
         }
         if packed_grouped::matches(expert_node) {
@@ -2269,7 +2270,8 @@ impl ExecutionProvider for DriftProvider {
         if packed_matmul::matches(packed_node) {
             return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node);
+        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if packed_grouped::matches(expert_node) {
             return packed_grouped::prepare(expert_node, Arc::clone(&self.backend));

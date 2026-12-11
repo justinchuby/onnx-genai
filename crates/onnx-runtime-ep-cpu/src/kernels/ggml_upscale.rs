@@ -1,7 +1,7 @@
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node,
-    ai_ggml::geometry::{Mode, Upscale},
+    ai_ggml::geometry::{Mode, Upscale, cubic_weights},
 };
 
 use crate::dtype::{to_dense_f32_widen, write_dense};
@@ -82,13 +82,6 @@ impl Plane<'_> {
         }
         if total > 0.0 { value / total } else { value }
     }
-}
-
-fn cubic_weights(x: f32) -> [f32; 4] {
-    let a = -0.75;
-    let inner = |x| ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
-    let outer = |x| ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
-    [outer(x + 1.0), inner(x), inner(1.0 - x), outer(2.0 - x)]
 }
 
 impl Kernel for Resize {

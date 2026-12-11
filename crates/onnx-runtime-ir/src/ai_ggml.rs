@@ -11,7 +11,7 @@ mod attention_back;
 mod col2im;
 mod conv2d;
 mod conv_transpose;
-mod delta_scan;
+mod delta_attention;
 mod dense_projection;
 pub mod geometry;
 mod grouped_attention;
@@ -23,6 +23,26 @@ pub mod normalization;
 mod optimizer_step;
 mod out_prod;
 pub mod pooling;
+mod portable_body;
+mod portable_norm;
+mod portable_parallel;
+mod portable_pool;
+pub use portable_pool::expand as expand_portable_pool;
+mod portable_reduce;
+pub use portable_norm::expand as expand_portable_norm;
+pub use portable_reduce::expand as expand_portable_reduce;
+mod portable_unary;
+mod portable_upscale;
+pub use portable_unary::expand as expand_portable_unary;
+pub use portable_upscale::expand as expand_portable_upscale;
+mod portable_q8;
+mod portable_requantize;
+pub use portable_requantize::expand as expand_portable_requantize;
+mod portable_routed;
+mod portable_selection;
+pub use portable_parallel::expand as expand_portable_parallel;
+pub use portable_q8::expand as expand_portable_q8;
+pub use portable_selection::expand as expand_portable_selection;
 mod quantized;
 mod recurrent;
 pub mod reduction;
@@ -31,6 +51,7 @@ mod rope;
 mod rows;
 pub mod selection;
 mod signal;
+pub use portable_routed::expand as expand_portable_routed;
 mod softmax;
 mod solve_tri;
 mod sparse_attention;
@@ -984,6 +1005,63 @@ fn lower_ssm_conv(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ));
     }
 
+    if let Some(window) = dim(*weights, 1) {
+        let weights_axis = int64_vector(graph, &[1]);
+        let filter = emit_float_node(
+            graph,
+            "Unsqueeze",
+            13,
+            vec![Some(*weights), Some(weights_axis)],
+        );
+        let history = window as i64 - 1;
+        let (input, past) = if history > 0 {
+            let start = int64_vector(graph, &[0]);
+            let split = int64_vector(graph, &[history]);
+            let end = int64_vector(graph, &[i64::MAX]);
+            let axis = int64_vector(graph, &[2]);
+            let past = emit_float_node(
+                graph,
+                "Slice",
+                13,
+                vec![Some(*x), Some(start), Some(split), Some(axis)],
+            );
+            let input = emit_float_node(
+                graph,
+                "Slice",
+                13,
+                vec![Some(*x), Some(split), Some(end), Some(axis)],
+            );
+            (input, Some(past))
+        } else {
+            (*x, None)
+        };
+        let mut inputs = vec![Some(input), Some(filter)];
+        if let Some(past) = past {
+            inputs.extend([None, Some(past)]);
+        }
+        let convolved = graph.create_value(DataType::Float32, vec![]);
+        let present = graph.create_value(DataType::Float32, vec![]);
+        graph.mark_value_shape_unknown(convolved);
+        graph.mark_value_shape_unknown(present);
+        let mut conv = Node::new(
+            node.id,
+            "CausalConvWithState",
+            inputs,
+            vec![convolved, present],
+        );
+        conv.version = Some(29);
+        graph.insert_node(conv);
+        let mut result = node.clone();
+        result.domain.clear();
+        result.op_type = "Transpose".into();
+        result.version = Some(13);
+        result.inputs = vec![Some(convolved)];
+        result
+            .attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+        return Ok(result);
+    }
+
     // A singleton spatial axis lets Drift reuse its grouped Conv2d path.
     let height_axis = int64_vector(graph, &[2]);
     let weight_axes = int64_vector(graph, &[1, 2]);
@@ -1107,7 +1185,7 @@ fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String>
         lowered.attributes.remove(attr);
     }
     if vector_gate || snapshots.is_some() {
-        return delta_scan::lower(graph, &lowered, heads, *scale, vector_gate, snapshots);
+        return delta_attention::lower(graph, &lowered, heads, *scale, vector_gate, snapshots);
     }
     lowered.domain.clear();
     lowered.op_type = "LinearAttention".into();

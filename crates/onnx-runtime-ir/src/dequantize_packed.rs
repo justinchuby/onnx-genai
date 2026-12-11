@@ -45,6 +45,11 @@ pub fn validate_claim(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Res
     Ok(())
 }
 
+// llama.cpp commit b15ca938, ggml-common.h::kvalues_iq4nl.
+pub const IQ4_NL_CODEBOOK: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 macro_rules! formats {
     ($($kind:ident = $tag:literal, $name:literal, $width:literal, $bytes:literal;)*) => {
         /// A fixed packed layout. The discriminant is the GGML tensor ID.

@@ -9,26 +9,26 @@ ONNX arithmetic continues to use the standard ONNX domain.
 
 `onnx_runtime_loader::encode_gguf_model` emits supported top-level GGUF
 calls in `pkg.gguf` opset 1, with their standard ONNX
-`FunctionProto` bodies bundled in the same model. The initial exports
-are packed FLOAT-arithmetic `MulMat` and weighted `PackedExpertMlp`
-with shared rank-two activation. The overload identifies the fixed
-bank formats, geometry, and routing count when applicable. Function
-bodies import ONNX opset 29. The exporter also bundles existing
-standard lowerings whose body can retain every node's exact opset
-under a single ONNX import. Packed `GetRows` uses `DequantizePacked`
-with `Gather` or batched `GatherND`. These additional exports
-inline through the ordinary model-function path.
+`FunctionProto` bodies bundled in the same model. Canonical
+FLOAT projection bodies cover packed `MulMat`, rank-two shared-activation
+`MulMatId`, `MulMatIdSwiGLU`, and weighted `PackedExpertMlp`. Their
+overloads identify the packed formats, geometry, and routing count when
+applicable. Drift verifies both the declaration and the live function body,
+then checks bindings before claiming a packed kernel.
 
-The loader preserves candidates for a provider that recognizes their
-declarations. Drift verifies the exported declaration and its live
-round-trip body before recognizing a call. It checks the bindings
-before claiming the node and dispatches the existing packed kernel.
-Unclaimed calls inline to the standard ONNX body. A plain CPU session
-also runs the inlined body.
+Other bodies reuse existing standard lowerings with a compatible ONNX
+opset import. They include packed row lookup and expert projections,
+normalization and reduction, interpolation, training gradients, and
+control flow with nested graph bodies. `GatedDeltaNet` uses
+`LinearAttention` at opset 29, including for per-channel gates and state
+snapshots. A static-window `SsmConv` uses `CausalConvWithState` at opset
+29. The ordinary model-function path inlines a function when no provider
+claims it.
 
-Other `ai.ggml` wire operators remain available, including explicit
-Q8_0 activation arithmetic, which needs a fallback preserving its
-quantization and integer dot semantics. The ordinary ONNX encoder
+Q8_0 activation arithmetic expands to rounded per-block integer codes,
+FLOAT16-stored scales, and integer block dot products for Q4_0 and Q8_0
+weight banks. The body checks routes and active block scales.
+The ordinary ONNX encoder
 keeps its existing serialization behavior.
 
 ## MulMatId (version 1)
@@ -739,8 +739,9 @@ count from at least one input. The kernel window has no padding and
 uses unit stride. For each batch, token and channel the result is
 `sum(X[b,c,t+i] * W[c,i], i=0..K-1)`. History includes the caller's
 `K-1` preceding samples when evaluating a streaming chunk. There are no
-attributes or bias. The importer uses a grouped ONNX Conv with a singleton
-spatial dimension, followed by a transpose into token-major order.
+attributes or bias. A static window uses CausalConvWithState-29 with the
+first `K-1` rows as history. A dynamic window uses grouped ONNX Conv.
+Both paths transpose the result into token-major order.
 
 ## SsmScan (version 1)
 
@@ -775,7 +776,7 @@ and finite positive FLOAT `scale`. For each head and token, the recurrence is
 `present = S0 + k * delta^T`, and `y = scale * q^T * present`.
 Later prompt tokens consume the preceding state in the same way.
 
-The importer selects LinearAttention-29 for scalar gates without snapshots
+The importer selects LinearAttention-29 for scalar and vector gates
 after expanding Q and K to the V head count when needed. Optional positive
 integer `q_num_heads` and `k_num_heads` default to `num_heads` and must
 divide it. Q and K are `[Bq,T,Hq*D]` and `[Bk,T,Hk*D]`. Each V head
@@ -788,7 +789,7 @@ and final state. For ggml parity, set `scale = 1/sqrt(D)`. With optional positiv
 `snapshot_count=K`, the second output is
 `[min(K,T),B,H,D,D]` newest first. Without that attribute, the second
 output is the rank-four final state. Per-channel gates or requested
-snapshots use ONNX Scan and require a positive static state depth. Multiple
+snapshots require a positive static state depth. Multiple
 snapshots currently materialize a
 trajectory before trimming its newest-first prefix.
 

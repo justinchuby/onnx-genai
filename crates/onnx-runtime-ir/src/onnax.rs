@@ -229,6 +229,9 @@ pub fn classify_verified_serialized_function(bytes: &[u8]) -> u8 {
     if crate::gguf_functions::verifies_packed_expert_mlp(&function) {
         return crate::gguf_functions::PACKED_EXPERT_MLP_TAG;
     }
+    if crate::gguf_functions::verifies_packed_routed(&function) {
+        return crate::gguf_functions::PACKED_ROUTED_TAG;
+    }
     if is_sum_to_shape_function(&function) {
         return 1;
     }
