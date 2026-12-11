@@ -174,6 +174,7 @@ impl Spec {
         x: &crate::drift::builder::Value,
         scale: &crate::drift::builder::Value,
         wire_axes: &[usize],
+        subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Binary, Reduction, Scalar, Tensor, Unary};
         if !matches!(
@@ -188,6 +189,56 @@ impl Spec {
         let axes = wire_axes.iter().enumerate().fold(0, |mask, (slot, &axis)| {
             mask | (u32::from(axis >= self.axis) << (4 - wire_axes.len() + slot))
         });
+        let [batch, height, width, channels] = x.shape();
+        // Keep very wide rows on the native tiled reduction. Within this
+        // range one subgroup can normalize a row without global scratch.
+        const MAX_SUBGROUP_CHANNELS: i32 = 2048;
+        if subgroup
+            && channels <= MAX_SUBGROUP_CHANNELS
+            && axes == 8
+            && channels % 4 == 0
+            && scale.shape() == [1, 1, 1, channels]
+            && builder.supports_x_workgroup(32)?
+            && let Some(planes) = batch.checked_mul(height)
+        {
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int plane = ucl::GetGlobalId<2>();
+  int y = plane % {height};
+  int batch = plane / {height};
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int slice = lane; slice < {channels} / 4; slice += 32) {{
+    float4 value = args.input.Read(x, y, slice, batch);
+    sum += value * value;
+  }}
+  float total = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
+  float rms = sqrt(total / float({channels}) + ucl::Reinterpret<uint, float>({epsilon}u));
+  for (int slice = lane; slice < {channels} / 4; slice += 32) {{
+    float4 value = args.input.Read(x, y, slice, batch);
+    float4 scale = args.scale.Read(0, 0, slice);
+    float4 result = (value / ucl::Init<float4>(rms)) * scale;
+    args.output.Write(result, x, y, slice, batch);
+  }}
+}}
+"#,
+                epsilon = self.epsilon.to_bits()
+            );
+            // SAFETY: each subgroup owns exactly one row, with disjoint
+            // channel slices and matched scale and activation extents.
+            return Ok(unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"input", x), (c"scale", scale)],
+                    &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                    Some([32, width as u32, planes as u32]),
+                    Some([32, 1, 1]),
+                )
+            }?[0]
+                .clone());
+        }
         let square = builder.binary(Binary::Mul, x, x)?;
         let mean = if axes == 0 {
             square

@@ -1097,7 +1097,7 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
 fn metal_v5_whole_graph_rms_before_projection() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, Node, NodeId};
     let device = metal_device()?;
-    for (axis, channels) in [(-1, 4), (-2, 4), (-1, 67)] {
+    for (axis, channels) in [(-1, 4), (-2, 4), (-1, 67), (-1, 260)] {
         let mut graph = ir();
         graph.opset_imports.insert(String::new(), 23);
         let shapes = [
@@ -3361,6 +3361,133 @@ fn metal_v5_whole_graph_softplus() -> anyhow::Result<()> {
     for (&input, &actual) in values[1].iter().zip(&values[2]) {
         assert!((actual - input.sqrt()).abs() <= 1e-6);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let q = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
+    let k = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
+    let v = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    let beta = graph.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let decay = graph.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let past = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
+    for id in [q, k, v, beta, decay, past] {
+        graph.add_input(id);
+    }
+    let mut normalize = |input, epsilon: f32| {
+        let constant = |graph: &mut onnx_runtime_ir::Graph, dtype, shape: Vec<usize>, bytes| {
+            let id = graph.create_value(dtype, static_shape(shape.iter().copied()));
+            graph.initializers.insert(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
+            );
+            id
+        };
+        let axes = constant(
+            &mut graph,
+            DataType::Int64,
+            vec![1],
+            (-1_i64).to_le_bytes().to_vec(),
+        );
+        let epsilon = constant(
+            &mut graph,
+            DataType::Float32,
+            vec![],
+            epsilon.to_le_bytes().to_vec(),
+        );
+        let shape = constant(
+            &mut graph,
+            DataType::Int64,
+            vec![3],
+            [1_i64, 1, 128]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        );
+        let square = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
+        let sum = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
+        let shifted = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
+        let norm = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
+        let divided = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, 1, 128]));
+        for (op, inputs, output) in [
+            ("Mul", vec![input, input], square),
+            ("ReduceSum", vec![square, axes], sum),
+            ("Add", vec![sum, epsilon], shifted),
+            ("Sqrt", vec![shifted], norm),
+            ("Div", vec![input, norm], divided),
+            ("Reshape", vec![divided, shape], output),
+        ] {
+            graph.insert_node(Node::new(
+                NodeId(0),
+                op,
+                inputs.into_iter().map(Some).collect(),
+                vec![output],
+            ));
+        }
+        output
+    };
+    let query = normalize(q, 0.25);
+    let key = normalize(k, 0.50);
+    let output = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    let present = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
+    let mut recurrence = Node::new(
+        NodeId(0),
+        "LinearAttention",
+        vec![
+            Some(query),
+            Some(key),
+            Some(v),
+            Some(past),
+            Some(decay),
+            Some(beta),
+        ],
+        vec![output, present],
+    );
+    for head in ["q_num_heads", "kv_num_heads"] {
+        recurrence.attributes.insert(head.into(), Attribute::Int(1));
+    }
+    recurrence
+        .attributes
+        .insert("scale".into(), Attribute::Float(1.0));
+    recurrence.attributes.insert(
+        "update_rule".into(),
+        Attribute::String(b"gated_delta".to_vec()),
+    );
+    graph.insert_node(recurrence);
+    graph.add_output(output);
+    graph.add_output(present);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![0.; 128],
+        vec![0.; 128],
+        vec![2., 4., 6., 8.],
+        vec![0.5],
+        vec![0.0],
+        vec![0.; 128 * 4],
+        vec![0.; 4],
+        vec![0.; 128 * 4],
+    ];
+    values[0][127] = 2.0;
+    values[1][127] = -3.0;
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7])?;
+    let query = 2.0 / 4.25_f32.sqrt();
+    let key = -3.0 / 9.5_f32.sqrt();
+    for lane in 0..4 {
+        let state = key * 0.5 * values[2][lane];
+        assert!((values[6][lane] - query * state).abs() < 1e-6);
+        assert!((values[7][127 * 4 + lane] - state).abs() < 1e-6);
+    }
+    assert!(values[7][..127 * 4].iter().all(|&x| x == 0.0));
     Ok(())
 }
 
