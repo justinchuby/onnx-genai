@@ -39,24 +39,25 @@ impl Packed {
             .map_err(|e| error(e.to_string()))?;
         Ok(Self { metadata, integer })
     }
-    /// Extra activation-row f32 words holding one quantized activation row.
-    fn integer_words(&self, k: usize) -> Result<usize> {
+    /// Quantize each token once before dispatching all selected banks together.
+    fn integer_words(&self, l: GroupLayout) -> Result<usize> {
         self.integer.map_or(Ok(0), |integer| {
             integer
-                .activation_bytes(k)
+                .activation_bytes(l.k)
+                .and_then(|bytes| bytes.checked_mul(l.routes / l.selections))
                 .map(|bytes| bytes.div_ceil(4))
                 .ok_or_else(|| {
                     error(format!(
-                        "{} activation row for K={k} overflows; reduce K",
-                        integer.arithmetic().name()
+                        "{} quantized activations for {} rows of K={} overflow; reduce the token count or K",
+                        integer.arithmetic().name(), l.routes / l.selections, l.k
                     ))
                 })
         })
     }
-    fn row_elements(&self, snapshot: usize, k: usize) -> Result<usize> {
+    fn row_elements(&self, snapshot: usize, l: GroupLayout) -> Result<usize> {
         snapshot
-            .checked_add(self.integer_words(k)?)
-            .ok_or_else(|| error("activation row workspace overflows; reduce K"))
+            .checked_add(self.integer_words(l)?)
+            .ok_or_else(|| error("activation workspace overflows; reduce the token count or K"))
     }
     fn plan(l: GroupLayout, row_elements: usize) -> Result<ValueIndexWorkspace<f32, 2>> {
         // The snapshot minimum uses scalar traversal, so only borrowable rows
@@ -113,7 +114,7 @@ impl Packed {
         let row_elements = rows.as_ref().map_or(0, Rows::scratch_len);
         let snapshot_elements = row_elements;
         let row_elements = if rows.is_some() {
-            self.row_elements(row_elements, l.k)?
+            self.row_elements(row_elements, l)?
         } else {
             row_elements
         };
@@ -142,14 +143,13 @@ impl Packed {
                 if let (Some(rows), Some(integer)) = (rows.as_ref(), self.integer) {
                     let bank = bank.read();
                     let (snapshot, words) = row_scratch.split_at_mut(snapshot_elements);
-                    let length = integer
-                        .activation_bytes(l.k)
-                        .expect("workspace sizing validated the quantized row");
                     // SAFETY: `words` is initialized exclusive f32 storage of
-                    // at least `length` bytes; every u8 write leaves valid f32
-                    // bit patterns and the view does not outlive this loan.
-                    let quantized =
-                        std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), length);
+                    // the declared quantized rows (plus word padding); every
+                    // u8 write leaves valid f32 bits and stays within this loan.
+                    let quantized = std::slice::from_raw_parts_mut(
+                        words.as_mut_ptr().cast::<u8>(),
+                        std::mem::size_of_val(words),
+                    );
                     Self::compute_integer(
                         l, integer, &bank, rows, snapshot, quantized, routes, output,
                     )?;
@@ -230,27 +230,53 @@ impl Packed {
         output: &mut [f32],
     ) -> Result<()> {
         use rayon::prelude::*;
-        let parallel = l.n.saturating_mul(l.k) >= 64 * 1024 && rayon::current_num_threads() > 1;
-        for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
+        let tokens = l.routes / l.selections;
+        let stride = integer
+            .activation_bytes(l.k)
+            .expect("workspace sizing validated the quantized rows");
+        for (token, target) in quantized.chunks_exact_mut(stride).take(tokens).enumerate() {
             let activation = rows.get(token, &mut *snapshot)?;
-            integer.quantize(token, activation, quantized)?;
-            let quantized = &*quantized;
-            for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
-                let first = routes[token * l.selections + selection] * l.n;
-                let compute = |start: usize, values: &mut [f32]| -> Result<()> {
-                    for (column, value) in values.iter_mut().enumerate() {
-                        let feature = first + start + column;
-                        *value = integer.dot(feature, bank.row_bytes(feature), quantized)?;
-                    }
-                    Ok(())
-                };
-                if parallel {
-                    row.par_chunks_mut(64)
-                        .enumerate()
-                        .try_for_each(|(chunk, values)| compute(chunk * 64, values))?;
-                } else {
-                    compute(0, row)?;
+            integer.quantize(token, activation, target)?;
+        }
+        let quantized = &*quantized;
+        let compute = |start: usize, values: &mut [f32]| -> Result<()> {
+            let mut offset = 0;
+            while offset < values.len() {
+                let position = start + offset;
+                let slot = position / l.n;
+                let column = position % l.n;
+                let count = (l.n - column).min(values.len() - offset);
+                let token = slot / l.selections;
+                let activation = &quantized[token * stride..(token + 1) * stride];
+                let first = routes[slot] * l.n + column;
+                for (column, value) in values[offset..offset + count].iter_mut().enumerate() {
+                    let feature = first + column;
+                    *value = integer.dot(feature, bank.row_bytes(feature), activation)?;
                 }
+                offset += count;
+            }
+            Ok(())
+        };
+        let parallel = l.lanes.saturating_mul(l.k) >= 64 * 1024
+            && crate::kernels::decoded_projection::active_projection_pool_width() > 1;
+        // Flatten across token/selection boundaries so all banks share one
+        // fan-out, including when a 64-value chunk crosses an output row.
+        if !parallel {
+            compute(0, output)?;
+        } else if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            output
+                .par_chunks_mut(64)
+                .enumerate()
+                .try_for_each(|(chunk, values)| compute(chunk * 64, values))?;
+        } else {
+            let failure = std::sync::Mutex::new(None);
+            crate::task_runtime::chunks_mut(output, 64, 1, |chunk, values| {
+                if let Err(error) = compute(chunk * 64, values) {
+                    failure.lock().unwrap().get_or_insert(error);
+                }
+            });
+            if let Some(error) = failure.into_inner().unwrap() {
+                return Err(error);
             }
         }
         let variant = match integer.arithmetic() {
@@ -259,7 +285,7 @@ impl Packed {
         };
         onnx_runtime_ep_api::record_kernel_variant!(
             variant,
-            "{} activation integer selected-bank dots: K={}, N={}, selections={}",
+            "{} activation integer selected-bank dots, flattened columns: rows={tokens}, K={}, N={}, selections={}, parallel={parallel}",
             integer.arithmetic().name(),
             l.k,
             l.n,
@@ -423,7 +449,7 @@ impl Kernel for Packed {
             Ok(WorkspacePreparation::Ready(Self::plan(l, 0)?.requirement()))
         } else {
             // Shape/dtype cannot prove final-origin alignment or row strides.
-            Self::plan(l, self.row_elements(l.k, l.k)?)?;
+            Self::plan(l, self.row_elements(l.k, l)?)?;
             Ok(WorkspacePreparation::Deferred)
         }
     }
@@ -460,7 +486,7 @@ impl Kernel for Packed {
             0
         } else {
             let snapshot = Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len();
-            self.row_elements(snapshot, l.k)?
+            self.row_elements(snapshot, l)?
         };
         let mut requirement = Self::plan(l, row_elements)?.requirement();
         if self.integer.is_some() {
