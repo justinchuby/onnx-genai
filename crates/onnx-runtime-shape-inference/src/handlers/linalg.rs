@@ -391,6 +391,14 @@ pub fn fused_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
 /// input 4). For 3D inputs the per-head sizes come from the `q_num_heads` /
 /// `kv_num_heads` attributes (`head_size = hidden / num_heads`).
 pub fn attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let key_dtype = ctx.input_dtype(0);
+    attention_with_key_dtype(ctx, key_dtype)
+}
+
+pub(super) fn attention_with_key_dtype(
+    ctx: &mut InferenceContext,
+    key_dtype: Option<DataType>,
+) -> Result<(), ShapeInferError> {
     let q = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let k = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
     let v = ctx.input_shape(2).map(<[DimExpr]>::to_vec);
@@ -474,10 +482,12 @@ pub fn attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ctx.set_output(0, dtype, y_shape);
 
     // present_key / present_value (4D), when those outputs exist.
-    if ctx.num_outputs() > 1 {
+    if ctx.num_outputs() > 1
+        && let Some(key_dtype) = key_dtype
+    {
         ctx.set_output(
             1,
-            dtype,
+            key_dtype,
             vec![
                 batch.clone(),
                 kv_heads.clone(),

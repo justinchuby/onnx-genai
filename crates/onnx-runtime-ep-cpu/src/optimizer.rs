@@ -108,7 +108,10 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
 }
 
 pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
-    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(CpuSiluFusion)];
+    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(CpuSiluFusion),
+        Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
+    ];
     let projection_fusion = ProjectionFusion::new();
     if projection_fusion.enabled() {
         passes.push(Box::new(projection_fusion));

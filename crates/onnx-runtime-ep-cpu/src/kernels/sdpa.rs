@@ -23,6 +23,9 @@ pub struct SdpaTensors<'a> {
     pub v_head_size: usize,
 }
 
+mod storage;
+pub(super) use storage::{StorageTensors, sdpa_storage};
+
 /// How the score `scale` is applied to the raw `Q·Kᵀ` dot product.
 #[derive(Clone, Copy, Debug)]
 pub enum ScaleMode {
