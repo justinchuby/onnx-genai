@@ -39,6 +39,14 @@ existing typed packed grouped projection with the same input and output values.
 Metal and CPU use their existing packed kernels. A future version can add other
 operators after their layout, state, and numerical contracts have been tested.
 
+Dense `MulMatId(X, W, ids)` uses no attributes and takes
+`[E,N,K]` FLOAT, FLOAT16 or BFLOAT16 weights. It follows the
+dense `MulMat` activation precision policy. The result is FLOAT.
+For `[M,A,K]` activations the slot count and route count must be
+statically known. Lowering uses GroupedMatMul and masks skipped
+rows to zero. IDs other than `-1` remain subject to GroupedMatMul's
+local expert bounds.
+
 ## AddId (version 1)
 
 `AddId(X, bias, ids)` adds the FLOAT expert bias selected independently

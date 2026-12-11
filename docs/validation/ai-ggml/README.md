@@ -725,3 +725,7 @@ and BFLOAT16 weight references with FLOAT activations. The rank-four
 fixture exercises grouped and singleton batch broadcasting. The
 activation values distinguish BFLOAT16 rounding from the FLOAT
 activation path used by FLOAT and FLOAT16 weights.
+
+Run `"$FIXTURE/ggml_projection" --dense-mul-mat-id` for FLOAT, FLOAT16
+and BFLOAT16 expert banks with FLOAT activations. The fixture uses
+multiple activation slots, reused experts and skipped routes.

@@ -244,6 +244,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     if node.op_type == MUL_MAT && node.attr("format").is_none() {
         return dense_projection::lower(graph, node);
     }
+    if node.op_type == MUL_MAT_ID && node.attr("format").is_none() {
+        return dense_projection::lower_routed(graph, node);
+    }
     let mut projection = lower_projection(graph, node)?;
     if node.op_type == MUL_MAT_ID {
         projection

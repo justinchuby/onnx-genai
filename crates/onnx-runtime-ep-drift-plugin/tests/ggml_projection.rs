@@ -8755,3 +8755,108 @@ fn check_dense_mul_mat(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_dense_mul_mat_id_cpu() -> anyhow::Result<()> {
+    check_dense_mul_mat_id(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_dense_mul_mat_id_metal() -> anyhow::Result<()> {
+    check_dense_mul_mat_id(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_dense_mul_mat_id(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    let x_shape = [2, 2, 3];
+    let y_shape = [2, 4, 2];
+    let weights = [1., 2., -1., -3., 1., 0.5, 2., 0., 1., 0.5, -2., 3.];
+    let activation = (0..12).map(|i| (i as f32 - 5.) * 0.137).collect::<Vec<_>>();
+    let x = Tensor::from_f32(&x_shape, &activation)?;
+    let ids = |values: [i32; 8]| {
+        let bytes: Vec<_> = values.into_iter().flat_map(i32::to_le_bytes).collect();
+        Tensor::from_raw(DataType::Int32, vec![2, 4], &bytes)
+    };
+    let routes = ids([1, 0, -1, 1, 0, -1, 1, 0])?;
+    let invalid = ids([1, 0, -2, 1, 0, -1, 1, 0])?;
+    // ggml_projection --dense-mul-mat-id.
+    let expected_float = [
+        -1.781, -0.4795, -0.548, 0.685, 0., 0., -0.548, 0.137, 0.274, 0.0685, 0., 0., 0.685,
+        0.7535, 1.096, -0.548,
+    ];
+    let expected_bf16 = [
+        -1.77734375,
+        -0.478515625,
+        -0.546875,
+        0.68359375,
+        0.,
+        0.,
+        -0.546875,
+        0.13671875,
+        0.2734375,
+        0.068359375,
+        0.,
+        0.,
+        0.68359375,
+        0.751953125,
+        1.09375,
+        -0.546875,
+    ];
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let a = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
+        let w = graph.create_named_value("w", dtype, static_shape([2, 2, 3]));
+        let ids = graph.create_named_value("ids", DataType::Int32, static_shape([2, 4]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(y_shape));
+        for input in [a, w, ids] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            ai_ggml::MUL_MAT_ID,
+            vec![Some(a), Some(w), Some(ids)],
+            vec![y],
+        );
+        node.domain = ai_ggml::DOMAIN.into();
+        graph.insert_node(node);
+        let bytes: Vec<_> = weights
+            .into_iter()
+            .flat_map(|x: f32| match dtype {
+                DataType::Float16 => half::f16::from_f32(x).to_le_bytes().to_vec(),
+                DataType::BFloat16 => half::bf16::from_f32(x).to_le_bytes().to_vec(),
+                _ => x.to_le_bytes().to_vec(),
+            })
+            .collect();
+        let w = Tensor::from_raw(dtype, vec![2, 2, 3], &bytes)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .with_context(|| format!("compile dense MulMatId {dtype:?}"))?;
+        let result = session
+            .run(&[("x", &x), ("w", &w), ("ids", &routes)])
+            .with_context(|| format!("execute dense MulMatId {dtype:?}"))?;
+        let expected = if dtype == DataType::BFloat16 {
+            expected_bf16
+        } else {
+            expected_float
+        };
+        assert_eq!(result[0].shape, y_shape);
+        for (actual, expected) in result[0].to_vec_f32().into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 2e-6,
+                "{dtype:?}: {actual} != {expected}"
+            );
+        }
+        let error = session
+            .run(&[("x", &x), ("w", &w), ("ids", &invalid)])
+            .err()
+            .expect("reject a negative ID other than -1");
+        assert!(error.to_string().contains("-2"), "{error}");
+    }
+    Ok(())
+}

@@ -1,4 +1,4 @@
-use super::{arithmetic, emit_node, int64_vector};
+use super::{arithmetic, emit_float_node, emit_node, glu_scalar, inline_constant, int64_vector};
 use crate::{Attribute, DataType, Graph, Node, ValueId};
 
 fn cast(graph: &mut Graph, value: ValueId, to: DataType) -> ValueId {
@@ -21,22 +21,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             "dense MulMat has no attributes; provide format and shape for packed weights".into(),
         );
     }
-    let weight_type = graph.value(*w).dtype;
-    let activation_type = graph.value(*x).dtype;
-    if !matches!(
-        weight_type,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || !matches!(
-        activation_type,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || (activation_type == DataType::Float16 && weight_type == DataType::BFloat16)
-        || !matches!(
-            graph.value(*y).dtype,
-            DataType::Float32 | DataType::Undefined
-        )
-    {
-        return Err("dense MulMat requires FLOAT, FLOAT16 or BFLOAT16 inputs and FLOAT Y; BFLOAT16 W accepts FLOAT or BFLOAT16 X".into());
-    }
+    let weight_type = validate_types(graph, *x, *w, *y, "MulMat")?;
     let weights = arithmetic::shape(graph, *w, "MulMat W")?;
     let [batch @ .., width, depth] = weights.as_slice() else {
         return Err("dense MulMat W must have shape [...,N,K]".into());
@@ -101,18 +86,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             [("axis", Attribute::Int(axis as i64))],
         );
     }
-    let mut x = *x;
-    // ggml uses F16 × F32 directly. The BF16 dot narrows FLOAT
-    // activations before multiplication.
-    if weight_type == DataType::BFloat16 && activation_type == DataType::Float32 {
-        x = cast(graph, x, DataType::BFloat16);
-    }
-    if activation_type != DataType::Float32 || weight_type == DataType::BFloat16 {
-        x = cast(graph, x, DataType::Float32);
-    }
-    if weight_type != DataType::Float32 {
-        w = cast(graph, w, DataType::Float32);
-    }
+    let (x, w) = compute_operands(graph, *x, w, weight_type);
     let mut perm: Vec<_> = (0..weights.len() as i64).collect();
     perm.swap(weights.len() - 1, weights.len() - 2);
     let w = emit_node(
@@ -125,6 +99,236 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     );
     let mut result = Node::new(node.id, "MatMul", vec![Some(x), Some(w)], vec![*y]);
     result.version = Some(13);
+    result.name.clone_from(&node.name);
+    Ok(result)
+}
+
+fn validate_types(
+    graph: &Graph,
+    x: ValueId,
+    w: ValueId,
+    y: ValueId,
+    op: &str,
+) -> Result<DataType, String> {
+    let weight_type = graph.value(w).dtype;
+    let activation_type = graph.value(x).dtype;
+    if !matches!(
+        weight_type,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || !matches!(
+        activation_type,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || (activation_type == DataType::Float16 && weight_type == DataType::BFloat16)
+        || !matches!(
+            graph.value(y).dtype,
+            DataType::Float32 | DataType::Undefined
+        )
+    {
+        return Err(format!(
+            "dense {op} requires FLOAT, FLOAT16 or BFLOAT16 inputs and FLOAT Y; BFLOAT16 W accepts FLOAT or BFLOAT16 X"
+        ));
+    }
+    Ok(weight_type)
+}
+
+fn compute_operands(
+    graph: &mut Graph,
+    mut x: ValueId,
+    mut w: ValueId,
+    weight_type: DataType,
+) -> (ValueId, ValueId) {
+    // ggml uses F16 × F32 directly. The BF16 dot narrows FLOAT
+    // activations before multiplication.
+    let activation_type = graph.value(x).dtype;
+    if weight_type == DataType::BFloat16 && activation_type == DataType::Float32 {
+        x = cast(graph, x, DataType::BFloat16);
+    }
+    if activation_type != DataType::Float32 || weight_type == DataType::BFloat16 {
+        x = cast(graph, x, DataType::Float32);
+    }
+    if weight_type != DataType::Float32 {
+        w = cast(graph, w, DataType::Float32);
+    }
+    (x, w)
+}
+
+pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, String> {
+    let ([Some(x), Some(w), Some(ids)], [Some(y)]) =
+        (node.inputs.as_slice(), node.outputs.as_slice())
+    else {
+        return Err("bind MulMatId activation X, weights W, IDs and output Y".into());
+    };
+    if !node.attributes.is_empty() {
+        return Err(
+            "dense MulMatId has no attributes; provide format and shape for packed weights".into(),
+        );
+    }
+    let weight_type = validate_types(graph, *x, *w, *y, "MulMatId")?;
+    let id_type = graph.value(*ids).dtype;
+    if !matches!(id_type, DataType::Int32 | DataType::Int64) {
+        return Err("dense MulMatId requires INT32 or INT64 IDs".into());
+    }
+    let bank = arithmetic::shape(graph, *w, "MulMatId W")?;
+    let [_, width, depth] = bank.as_slice() else {
+        return Err("dense MulMatId W must have shape [experts,N,K]".into());
+    };
+    let x_shape = graph
+        .value(*x)
+        .tensor_shape()
+        .ok_or("declare dense MulMatId X shape")?;
+    let ids_shape = graph
+        .value(*ids)
+        .tensor_shape()
+        .ok_or("declare dense MulMatId IDs shape")?;
+    let [tokens, selections] = ids_shape.as_slice() else {
+        return Err("dense MulMatId IDs must have shape [tokens,selections]".into());
+    };
+    if !matches!(x_shape.len(), 2 | 3)
+        || x_shape
+            .last()
+            .and_then(|d| d.as_static())
+            .is_some_and(|k| k != *depth)
+        || matches!((x_shape.first().and_then(|d| d.as_static()), tokens.as_static()), (Some(a), Some(b)) if a != b)
+    {
+        return Err(format!(
+            "dense MulMatId requires X [tokens,{depth}] or [tokens,slots,{depth}] matching IDs token count"
+        ));
+    }
+    let expected = [*tokens, *selections, crate::Dim::Static(*width)];
+    if graph.value(*y).tensor_shape().is_some_and(|dims| {
+        dims.len() != 3
+            || dims.iter().zip(expected).any(
+                |(a, b)| matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b),
+            )
+    }) {
+        return Err(format!("declare dense MulMatId Y with shape {expected:?}"));
+    }
+    let selection_extent = selections.as_static();
+    let route_slots = if x_shape.len() == 3 {
+        let slots = x_shape[1]
+            .as_static()
+            .filter(|&n| n > 0)
+            .ok_or("dense MulMatId X slots must have a positive static extent")?;
+        let count = selections
+            .as_static()
+            .filter(|&n| n > 0 && n <= i32::MAX as usize && n % slots == 0)
+            .ok_or("dense MulMatId route count must be a positive static multiple of X slots")?;
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(count)
+            .map_err(|_| "cannot allocate dense MulMatId slot indices")?;
+        indices.extend((0..count).map(|route| (route % slots) as i64));
+        Some(indices)
+    } else {
+        None
+    };
+    let (mut x, w) = compute_operands(graph, *x, *w, weight_type);
+    let skip_value = if id_type == DataType::Int32 {
+        (-1_i32).to_le_bytes().to_vec()
+    } else {
+        (-1_i64).to_le_bytes().to_vec()
+    };
+    let skip_id = inline_constant(graph, id_type, vec![], skip_value);
+    let safe_id = inline_constant(graph, id_type, vec![], vec![0; id_type.byte_size()]);
+    let skipped = emit_node(
+        graph,
+        "Equal",
+        13,
+        vec![Some(*ids), Some(skip_id)],
+        DataType::Bool,
+        [],
+    );
+    let mut routes = emit_node(
+        graph,
+        "Where",
+        16,
+        vec![Some(skipped), Some(safe_id), Some(*ids)],
+        id_type,
+        [],
+    );
+    let restore = if let Some(slots) = route_slots {
+        let selection_count = slots.len() as i64;
+        let slots = int64_vector(graph, &slots);
+        let selected = emit_node(
+            graph,
+            "Gather",
+            13,
+            vec![Some(x), Some(slots)],
+            DataType::Float32,
+            [("axis", Attribute::Int(1))],
+        );
+        let matrix = int64_vector(graph, &[-1, *depth as i64]);
+        x = emit_float_node(graph, "Reshape", 14, vec![Some(selected), Some(matrix)]);
+        let route_matrix = int64_vector(graph, &[-1, 1]);
+        routes = emit_node(
+            graph,
+            "Reshape",
+            14,
+            vec![Some(routes), Some(route_matrix)],
+            id_type,
+            [],
+        );
+        Some(int64_vector(graph, &[-1, selection_count, *width as i64]))
+    } else {
+        None
+    };
+    let projected = emit_node(
+        graph,
+        "GroupedMatMul",
+        29,
+        vec![Some(x), Some(w), Some(routes)],
+        DataType::Float32,
+        [("transB", Attribute::Int(1))],
+    );
+    let projected = if let Some(shape) = restore {
+        emit_node(
+            graph,
+            "Reshape",
+            14,
+            vec![Some(projected), Some(shape)],
+            DataType::Float32,
+            [("allowzero", Attribute::Int(1))],
+        )
+    } else {
+        projected
+    };
+    let extended_ids = if let Some(count) = selection_extent.filter(|&n| n > 0) {
+        let shape = int64_vector(graph, &[-1, count as i64, 1]);
+        emit_node(
+            graph,
+            "Reshape",
+            14,
+            vec![Some(*ids), Some(shape)],
+            id_type,
+            [],
+        )
+    } else {
+        let axes = int64_vector(graph, &[-1]);
+        emit_node(
+            graph,
+            "Unsqueeze",
+            13,
+            vec![Some(*ids), Some(axes)],
+            id_type,
+            [],
+        )
+    };
+    let mask = emit_node(
+        graph,
+        "Equal",
+        13,
+        vec![Some(extended_ids), Some(skip_id)],
+        DataType::Bool,
+        [],
+    );
+    let zero = glu_scalar(graph, 0.0);
+    let mut result = Node::new(
+        node.id,
+        "Where",
+        vec![Some(mask), Some(zero), Some(projected)],
+        vec![*y],
+    );
+    result.version = Some(16);
     result.name.clone_from(&node.name);
     Ok(result)
 }
