@@ -271,6 +271,27 @@ be shorter. These signatures use portable ggml CPU rounding stages.
 during row writeout. W has X's row width. Its outer axes repeat modulo
 their extents, which must divide the corresponding right-aligned X axes.
 
+## Tensor movement (version 1)
+
+Dense `Dup`, `Cont`, `Reshape`, `Permute`, `Transpose` and
+`Concat` preserve element bits and take one to four static dimensions
+in ONNX axis order. `Dup` and `Cont` preserve shape by default.
+`Cont` can take an integer list `shape` and `Reshape` requires it.
+The target shape must preserve element count. `Permute` takes an
+integer `axes` list that maps each **input** axis to an output axis.
+`Transpose` swaps the two innermost axes. `Concat` takes two inputs
+of the same dtype and an integer `axis`.
+
+Packed `Dup`, `Cont`, `Reshape`, and `Concat` take rank-one UINT8
+storage with a GGUF `format` and logical `shape`. Packed reshape
+uses `target_shape` and packed concat requires `b_shape` for the second
+input. Both shapes and resulting shapes contain complete blocks on
+the innermost axis. The output is raw UINT8 storage with logical shape
+described by the wire attributes. Concat moves row-wise bytes without
+decoding or re-encoding. These operators expose value semantics.
+Physical storage identity and aliasing are governed by the executor.
+Low-precision and packed Concat currently run on Native CPU.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

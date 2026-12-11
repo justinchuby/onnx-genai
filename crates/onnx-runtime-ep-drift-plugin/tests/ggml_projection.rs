@@ -6827,3 +6827,195 @@ fn ggml_normalization_cpu() -> anyhow::Result<()> {
     assert_eq!(out[5].as_bytes(), bf_expected);
     Ok(())
 }
+
+#[test]
+fn ggml_movement_cpu() -> anyhow::Result<()> {
+    check_movement(Arc::new(CpuExecutionProvider::new()?), true)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_movement_metal() -> anyhow::Result<()> {
+    check_movement(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, false)
+}
+
+fn check_movement(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    concat: bool,
+) -> anyhow::Result<()> {
+    use ai_ggml::movement::*;
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    let x = graph.create_named_value("x", DataType::Float16, static_shape([2, 3, 2]));
+    let perm = graph.create_named_value("perm", DataType::Float16, static_shape([2, 2, 3]));
+    let a = graph.create_named_value("a", DataType::Uint8, static_shape([36]));
+    let b = graph.create_named_value("b", DataType::Uint8, static_shape([72]));
+    // 1,831 Q4_0 blocks cross the host copy cutoff and leave a partial GPU word.
+    let blocks = 1831;
+    let long = graph.create_named_value("long", DataType::Uint8, static_shape([blocks * 18]));
+    for input in [x, a, b, long] {
+        graph.add_input(input);
+    }
+    graph.add_output(perm);
+    let mut node = Node::new(NodeId(0), PERMUTE, vec![Some(x)], vec![perm]);
+    node.domain = ai_ggml::DOMAIN.into();
+    node.attributes
+        .insert("axes".into(), Attribute::Ints(vec![1, 2, 0]));
+    let mut invalid = node.clone();
+    invalid
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![1, 1, 0]));
+    assert!(
+        ai_ggml::lower(&mut graph.clone(), &invalid)
+            .unwrap_err()
+            .contains("once")
+    );
+    graph.insert_node(node);
+
+    for (name, op, inputs, dtype, dims, attrs) in [
+        (
+            "dup",
+            DUP,
+            vec![Some(perm)],
+            DataType::Float16,
+            vec![2, 2, 3],
+            vec![],
+        ),
+        (
+            "cont",
+            CONT,
+            vec![Some(perm)],
+            DataType::Float16,
+            vec![4, 3],
+            vec![("shape", Attribute::Ints(vec![4, 3]))],
+        ),
+        (
+            "reshape",
+            RESHAPE,
+            vec![Some(x)],
+            DataType::Float16,
+            vec![3, 4],
+            vec![("shape", Attribute::Ints(vec![3, 4]))],
+        ),
+        (
+            "transpose",
+            TRANSPOSE,
+            vec![Some(x)],
+            DataType::Float16,
+            vec![2, 2, 3],
+            vec![],
+        ),
+        (
+            "concat",
+            CONCAT,
+            vec![Some(x), Some(x)],
+            DataType::Float16,
+            vec![2, 6, 2],
+            vec![("axis", Attribute::Int(1))],
+        ),
+        (
+            "packed_reshape",
+            RESHAPE,
+            vec![Some(a)],
+            DataType::Uint8,
+            vec![36],
+            vec![
+                ("format", Attribute::String("gguf:q4_0".into())),
+                ("shape", Attribute::Ints(vec![2, 32])),
+                ("target_shape", Attribute::Ints(vec![1, 64])),
+            ],
+        ),
+        (
+            "packed_concat",
+            CONCAT,
+            vec![Some(a), Some(b)],
+            DataType::Uint8,
+            vec![108],
+            vec![
+                ("format", Attribute::String("gguf:q4_0".into())),
+                ("shape", Attribute::Ints(vec![2, 32])),
+                ("b_shape", Attribute::Ints(vec![2, 64])),
+                ("axis", Attribute::Int(1)),
+            ],
+        ),
+    ] {
+        if !concat && op == CONCAT {
+            continue;
+        }
+        let out = graph.create_named_value(name, dtype, static_shape(dims));
+        graph.add_output(out);
+        let mut node = Node::new(NodeId(0), op, inputs, vec![out]);
+        node.domain = ai_ggml::DOMAIN.into();
+        node.attributes
+            .extend(attrs.into_iter().map(|(key, value)| (key.into(), value)));
+        graph.insert_node(node);
+    }
+    let long_out =
+        graph.create_named_value("long_out", DataType::Uint8, static_shape([blocks * 18]));
+    graph.add_output(long_out);
+    let mut long_dup = Node::new(NodeId(0), DUP, vec![Some(long)], vec![long_out]);
+    long_dup.domain = ai_ggml::DOMAIN.into();
+    long_dup
+        .attributes
+        .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+    long_dup
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![(blocks * 32) as i64]));
+    graph.insert_node(long_dup);
+
+    let bits = [
+        0x8000_u16, 0x7d21, 1, 0x3c00, 0x3c01, 0xfc00, 0x7e04, 0x7bff, 0x4500, 0x0500, 0x7700,
+        0x4800,
+    ];
+    let x = Tensor::from_raw(
+        DataType::Float16,
+        vec![2, 3, 2],
+        &bits.map(u16::to_le_bytes).concat(),
+    )?;
+    let aa: Vec<u8> = (0..36).collect();
+    let bb: Vec<u8> = (100..172).collect();
+    let a = Tensor::from_raw(DataType::Uint8, vec![36], &aa)?;
+    let b = Tensor::from_raw(DataType::Uint8, vec![72], &bb)?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    let data: Vec<_> = (0..blocks * 18).map(|i| i as u8).collect();
+    let long = Tensor::from_raw(DataType::Uint8, vec![data.len()], &data)?;
+    let out = session.run(&[("x", &x), ("a", &a), ("b", &b), ("long", &long)])?;
+    assert_eq!(out.last().unwrap().as_bytes(), data);
+    let perm_expected = [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]
+        .map(|i| bits[i])
+        .map(u16::to_le_bytes)
+        .concat();
+    for (value, dims) in out[..3].iter().zip([&[2, 2, 3][..], &[2, 2, 3], &[4, 3]]) {
+        assert_eq!(value.shape, dims);
+        assert_eq!(value.as_bytes(), perm_expected);
+    }
+    assert_eq!(out[3].as_bytes(), bits.map(u16::to_le_bytes).concat());
+    let transposed = [0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]
+        .map(|i| bits[i])
+        .map(u16::to_le_bytes)
+        .concat();
+    assert_eq!(out[4].as_bytes(), transposed);
+    let mut position = 5;
+    if concat {
+        assert_eq!(
+            out[position].as_bytes(),
+            [&bits[..6], &bits[..6], &bits[6..], &bits[6..]]
+                .concat()
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        position += 1;
+    }
+    assert_eq!(out[position].as_bytes(), aa);
+    if concat {
+        assert_eq!(
+            out[position + 1].as_bytes(),
+            [&aa[..18], &bb[..36], &aa[18..], &bb[36..]].concat()
+        );
+    }
+    Ok(())
+}

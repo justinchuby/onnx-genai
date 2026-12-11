@@ -1554,7 +1554,57 @@ static void normalization_reference(void) {
     ggml_free(ctx);
 }
 
+static void movement_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize movement graph");
+    struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 2, 3, 2);
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 2);
+    struct ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 64, 2);
+    const uint16_t bits[] = {0x8000, 0x7d21, 1, 0x3c00, 0x3c01, 0xfc00, 0x7e04, 0x7bff, 0x4500, 0x0500, 0x7700, 0x4800};
+    memcpy(x->data, bits, sizeof(bits));
+    for (int i = 0; i < 36; ++i) ((uint8_t *) a->data)[i] = (uint8_t) i;
+    for (int i = 0; i < 72; ++i) ((uint8_t *) b->data)[i] = (uint8_t) (100 + i);
+    struct ggml_tensor *perm = ggml_permute(ctx, x, 2, 0, 1, 3);
+    struct ggml_tensor *dup = ggml_dup(ctx, perm);
+    struct ggml_tensor *cont = ggml_cont_2d(ctx, perm, 3, 4);
+    struct ggml_tensor *reshape = ggml_reshape_2d(ctx, x, 4, 3);
+    struct ggml_tensor *transpose = ggml_cont(ctx, ggml_transpose(ctx, x));
+    struct ggml_tensor *concat = ggml_concat(ctx, x, x, 1);
+    struct ggml_tensor *packed_reshape = ggml_reshape_2d(ctx, a, 64, 1);
+    struct ggml_tensor *packed_concat = ggml_concat(ctx, a, b, 0);
+    struct ggml_tensor *outputs[] = {dup, cont, reshape, transpose, concat, packed_reshape, packed_concat};
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (int i = 0; i < 7; ++i) ggml_build_forward_expand(graph, outputs[i]);
+    require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+            "ggml CPU movement failed");
+
+    const int pi[] = {0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11};
+    const int ti[] = {0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11};
+    uint16_t p[12], tr[12], c[24];
+    for (int i = 0; i < 12; ++i) {
+        p[i] = bits[pi[i]];
+        tr[i] = bits[ti[i]];
+    }
+    for (int i = 0; i < 24; ++i) c[i] = bits[i / 12 * 6 + i % 6];
+    uint8_t joined[108];
+    for (int r = 0; r < 2; ++r) {
+        memcpy(joined + r*54, (const uint8_t *) a->data + r*18, 18);
+        memcpy(joined + r*54 + 18, (const uint8_t *) b->data + r*36, 36);
+    }
+    const void *expected[] = {p, p, bits, tr, c, a->data, joined};
+    for (int i = 0; i < 7; ++i) {
+        require(memcmp(outputs[i]->data, expected[i], ggml_nbytes(outputs[i])) == 0,
+                "ggml movement output bytes differed");
+    }
+    puts("ggml dense movement and Q4_0 block movement matched 288 output bytes");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--movement") == 0) {
+        movement_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--normalization") == 0) {
         normalization_reference();
         return 0;

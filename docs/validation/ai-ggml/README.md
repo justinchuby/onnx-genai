@@ -630,3 +630,7 @@ Run `"$FIXTURE/ggml_projection" --normalization` using
 `-DGGML_ACCELERATE=OFF` for 124 references. The fixture covers centered
 row normalization, RMS, uneven groups, L2 epsilon clamping, and the
 RMS-plus-multiply graph with periodic weights.
+
+Run `"$FIXTURE/ggml_projection" --movement` for 288 reference bytes
+covering non-self-inverse permutation, contiguous reshape, FP16
+payload preservation and Q4_0 row-block concatenation.

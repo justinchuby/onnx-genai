@@ -163,8 +163,10 @@ impl WordLayout {
 
 pub(super) fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
     let words = match dtype {
+        DataType::Uint8 | DataType::Int8 => elements.div_ceil(4),
+        DataType::Float16 | DataType::BFloat16 | DataType::Int16 => elements.div_ceil(2),
         DataType::Float32 | DataType::Int32 => elements,
-        DataType::Int64 => elements.checked_mul(2)?,
+        DataType::Float64 | DataType::Int64 => elements.checked_mul(2)?,
         _ => return None,
     };
     (words > 0 && words <= (i32::MAX - 3) as usize).then_some(words as i32)
@@ -217,8 +219,8 @@ impl Kernel for WordLayoutKernel {
             }
             _ => return Err(arity_error()),
         };
-        let source = data.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
+        let source = data.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
         if !valid(data)
             || data.shape != self.input_shape
             || output.dtype != data.dtype
@@ -226,9 +228,7 @@ impl Kernel for WordLayoutKernel {
             || !output.is_contiguous()
             || output.is_absent()
             || source.is_null()
-            || !source.is_aligned()
             || destination.is_null()
-            || !destination.is_aligned()
         {
             return Err(EpError::KernelFailed(
                 "ML Drift layout copy requires dense host tensors".into(),
@@ -249,16 +249,29 @@ impl Kernel for WordLayoutKernel {
             )));
         }
         let words = layout_words(self.elements, data.dtype).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift layout copy requires FP32, INT32, or INT64 data".into())
+            EpError::KernelFailed(format!(
+                "ML Drift layout copy cannot move {:?} with {} elements",
+                data.dtype, self.elements
+            ))
         })?;
+        let bytes = self.elements * data.dtype.byte_size();
+        data.validate()?;
+        output.validate()?;
         // Both ends of a layout-only copy are host-accessible. For a short
         // span, copying the preserved words avoids a synchronous GPU round trip.
-        if words as usize <= MAX_HOST_LAYOUT_BYTES / size_of::<u32>() {
-            data.validate()?;
-            output.validate()?;
+        let start = source as usize;
+        let dest = destination as usize;
+        let overflow = || {
+            EpError::KernelFailed(
+                "ML Drift layout copy byte span overflows its address; bind valid storage".into(),
+            )
+        };
+        let end = start.checked_add(bytes).ok_or_else(overflow)?;
+        let dest_end = dest.checked_add(bytes).ok_or_else(overflow)?;
+        if bytes <= MAX_HOST_LAYOUT_BYTES || (start < dest_end && dest < end) {
             // SAFETY: validation and the shape check above establish each
-            // dense span. Copy permits aliased source/output views.
-            unsafe { std::ptr::copy(source, destination, words as usize) };
+            // dense byte span. Copy permits aliased source/output views.
+            unsafe { std::ptr::copy(source, destination, bytes) };
             return Ok(());
         }
         let mut cache = self
@@ -281,18 +294,17 @@ impl Kernel for WordLayoutKernel {
                     .1
             }
         };
-        // SAFETY: these layouts preserve the number and physical order of all
-        // words. The backend copies exactly the compiled number of words.
-        let status = unsafe {
-            graph.handle.run(
-                &[source.cast::<c_void>()],
-                &[destination.cast::<c_void>()],
-                &mut error,
-            )
-        };
-        if status != 0 {
-            return Err(diagnostic("execute layout copy", &error));
+        // SAFETY: both dense spans are valid and disjoint. Partial words
+        // and unaligned views are staged without reading or writing past them.
+        unsafe {
+            let input = std::slice::from_raw_parts(source, bytes);
+            word_buffer::with_word_buffers(input, destination, bytes, |src, dst| {
+                let status = graph.handle.run(&[src.cast()], &[dst.cast()], &mut error);
+                if status != 0 {
+                    return Err(diagnostic("execute layout copy", &error));
+                }
+                Ok(())
+            })
         }
-        Ok(())
     }
 }
