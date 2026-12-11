@@ -1201,9 +1201,7 @@ fn compile_graph(
                 bindings.push((slot, window));
                 continue;
             }
-            if std::env::var_os("NXRT_DRIFT_COMPACT_PACKED_ROWS").is_some()
-                && let [consumer] = graph.consumers(id).as_slice()
-            {
+            if let [consumer] = graph.consumers(id).as_slice() {
                 let node = graph.node(*consumer);
                 let metadata = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node)
                     .map_err(|error| unsupported(node, error))?;
