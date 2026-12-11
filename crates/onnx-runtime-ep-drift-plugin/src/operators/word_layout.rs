@@ -56,22 +56,19 @@ impl WordLayout {
     }
 
     pub(super) fn supports(self, shapes: &[Shape], dtypes: &[DataType]) -> bool {
-        let data = match (self.has_parameters(), shapes, dtypes) {
-            (false, [data], [DataType::Float32 | DataType::Int64 | DataType::Bool]) => data,
-            (
-                true,
-                [data, params],
-                [
-                    DataType::Float32 | DataType::Int64 | DataType::Bool,
-                    DataType::Int64,
-                ],
-            ) if params.len() == 1
-                && (!matches!(self, Self::Unsqueeze) || params[0].as_static() != Some(0)) =>
+        let (data, dtype) = match (self.has_parameters(), shapes, dtypes) {
+            (false, [data], [dtype]) => (data, *dtype),
+            (true, [data, params], [dtype, DataType::Int64])
+                if params.len() == 1
+                    && (!matches!(self, Self::Unsqueeze) || params[0].as_static() != Some(0)) =>
             {
-                data
+                (data, *dtype)
             }
             _ => return false,
         };
+        if layout_words(1, dtype).is_none() {
+            return false;
+        }
         if let Self::Flatten { axis } = self {
             let Ok(rank) = i64::try_from(data.len()) else {
                 return false;
@@ -83,11 +80,7 @@ impl WordLayout {
         data.iter()
             .filter_map(|dim| dim.as_static())
             .try_fold(1usize, usize::checked_mul)
-            .is_some_and(|elements| {
-                elements == 0
-                    || dtypes[0] == DataType::Bool
-                    || layout_words(elements, dtypes[0]).is_some()
-            })
+            .is_some_and(|elements| elements == 0 || layout_words(elements, dtype).is_some())
     }
 
     pub(super) fn word_count(self, shapes: &[Vec<usize>], dtype: DataType) -> Option<i32> {
@@ -198,7 +191,7 @@ impl WordLayout {
 
 pub(super) fn layout_words(elements: usize, dtype: DataType) -> Option<i32> {
     let words = match dtype {
-        DataType::Uint8 | DataType::Int8 => elements.div_ceil(4),
+        DataType::Uint8 | DataType::Int8 | DataType::Bool => elements.div_ceil(4),
         DataType::Float16 | DataType::BFloat16 | DataType::Int16 => elements.div_ceil(2),
         DataType::Float32 | DataType::Int32 => elements,
         DataType::Float64 | DataType::Int64 => elements.checked_mul(2)?,
@@ -264,10 +257,7 @@ impl Kernel for WordLayoutKernel {
     ) -> Option<(usize, usize)> {
         let (data, params) = self.operands(inputs).ok()?;
         if !layout_input_valid(&data)
-            || !matches!(
-                data.dtype,
-                DataType::Float32 | DataType::Int64 | DataType::Bool
-            )
+            || layout_words(1, data.dtype).is_none()
             || data.validate().is_err()
             || self.layout.output_shape(data.shape, params)? != output_shape
         {
