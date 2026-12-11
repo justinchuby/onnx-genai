@@ -1023,6 +1023,9 @@ fn compile_graph(
             }
         }
     }
+    let conv_normalization =
+        subgroup && builder.supports_x_workgroup(crate::causal_conv::NORMALIZATION_WORKGROUP)?;
+    let mut conv_norm_pairs = HashMap::new();
     let paired_recurrent_l2: HashMap<_, _> = graph
         .nodes
         .values()
@@ -1064,6 +1067,22 @@ fn compile_graph(
             }
             for (norm, view) in [(q, q_view), (k, k_view)] {
                 skipped_views.extend([norm.reduce, norm.shift, norm.root, norm.divide, view]);
+            }
+            // Convolution may replace these values only when the L2 expression
+            // consumes every use of the unnormalized tensor.
+            let private_input = |norm: &L2Normalization| {
+                let uses = graph.uses(norm.input);
+                !graph.outputs.contains(&norm.input)
+                    && uses.len() == 3
+                    && uses.iter().all(|&(consumer, _)| {
+                        consumer == norm.square || consumer == norm.divide
+                    })
+            };
+            if conv_normalization && private_input(q) && private_input(k) {
+                conv_norm_pairs.insert(
+                    [q.input, k.input],
+                    ([q.epsilon_bits, k.epsilon_bits], [q_output, k_output]),
+                );
             }
             let q = (q.input, q.epsilon_bits, q_output);
             let k = (k.input, k.epsilon_bits, k_output);
@@ -1566,6 +1585,16 @@ MAIN_FUNCTION($0) {{
             let part_layouts = parts.zip(part_views).map(|((_, slots), views)| {
                 std::array::from_fn(|i| views[i].map_or([1, slots[i].2], |(_, _, layout)| layout))
             });
+            let part_norm = part_views.and_then(|[q, k, _]| {
+                let (_, q, [_, q_width]) = q?;
+                let (_, k, [_, k_width]) = k?;
+                let width = crate::causal_conv::NORMALIZATION_HEAD_WIDTH;
+                if q_width == width && k_width == width {
+                    conv_norm_pairs.get(&[q, k]).copied()
+                } else {
+                    None
+                }
+            });
             let mut results = spec
                 .emit_graph(
                     &mut builder,
@@ -1573,6 +1602,7 @@ MAIN_FUNCTION($0) {{
                     &shapes,
                     part_layouts,
                     prefix.is_some(),
+                    part_norm.map(|(epsilon, _)| epsilon),
                 )
                 .map_err(|error| unsupported(node, error))?
                 .into_iter();
@@ -1580,16 +1610,22 @@ MAIN_FUNCTION($0) {{
             if let Some(((transpose, parts), views)) = parts.zip(part_views) {
                 skipped_views.insert(transpose);
                 outputs.next();
-                for ((slice, mut value, _), view) in parts.into_iter().zip(views) {
+                for (index, ((slice, mut value, _), view)) in
+                    parts.into_iter().zip(views).enumerate()
+                {
                     skipped_views.insert(slice);
                     if let Some((reshape, output, _)) = view {
                         skipped_views.insert(reshape);
                         value = output;
                     }
-                    values.insert(
-                        value,
-                        results.next().expect("three convolution channel outputs"),
-                    );
+                    let mut result = results.next().expect("three convolution channel outputs");
+                    if let Some(output) =
+                        part_norm.and_then(|(_, outputs)| outputs.get(index).copied())
+                    {
+                        value = output;
+                        result = builder.reshape(&result, tensor(graph, output)?.shape())?;
+                    }
+                    values.insert(value, result);
                 }
             }
             for (id, value) in outputs.zip(results) {
@@ -1626,6 +1662,8 @@ MAIN_FUNCTION($0) {{
             }
             if let Some(&[(q, q_epsilon, q_out), (k, k_epsilon, k_out)]) =
                 paired_recurrent_l2.get(&node.id)
+                && !values.contains_key(&q_out)
+                && !values.contains_key(&k_out)
             {
                 let target = tensor(graph, q)?;
                 let q = bind_value(graph, &mut builder, &mut values, q)?;

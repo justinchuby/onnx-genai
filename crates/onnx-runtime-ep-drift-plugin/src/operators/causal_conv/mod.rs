@@ -104,6 +104,10 @@ pub(super) struct Spec {
     present: bool,
 }
 
+// A 32-lane SIMD group reduces one vector-aligned head without shared memory.
+pub(crate) const NORMALIZATION_HEAD_WIDTH: i32 = 4 * 32;
+pub(crate) const NORMALIZATION_WORKGROUP: u32 = 128;
+
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let standard = node.is_default_domain();
@@ -236,6 +240,7 @@ impl Spec {
         shapes: &[Vec<usize>],
         parts: Option<[[i32; 2]; 3]>,
         x_is_prefix: bool,
+        part_norms: Option<[u32; 2]>,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
 
@@ -262,6 +267,13 @@ impl Spec {
                 || parts.iter().any(|&[columns, width]| columns <= 0 || width <= 0 || width % 4 != 0))
         {
             return Err(error("convolution output parts must cover one aligned channel row"));
+        }
+        if part_norms.is_some()
+            && !parts.is_some_and(|[[_, q], [_, k], _]| {
+                q == NORMALIZATION_HEAD_WIDTH && k == NORMALIZATION_HEAD_WIDTH
+            })
+        {
+            return Err(error("convolution L2 normalization requires one SIMD group per head"));
         }
         let flat = |count| [1, 1, 1, count];
         let count = batch * channels * length;
@@ -304,7 +316,12 @@ impl Spec {
         let fused_history = self.present && length == 1 && length < history;
         let state_words = batch * channels * history;
         let work = if fused_history { state_words } else { count };
-        let grid = crate::region::builder::word_grid(work as usize);
+        let grid = if part_norms.is_some() {
+            let group = NORMALIZATION_WORKGROUP as i32;
+            [(1 + (work - 1) / (4 * group)) * group, 1, 1]
+        } else {
+            crate::region::builder::word_grid(work as usize)
+        };
         let source = shader::convolution(
             [channels, length, taps, history, dilation],
             bias.is_some(),
@@ -313,6 +330,7 @@ impl Spec {
             fused_history,
             channel_weights,
             parts,
+            part_norms,
             grid,
         );
         let mut targets = Vec::new();
@@ -333,7 +351,7 @@ impl Spec {
                 &ports,
                 &targets,
                 Some(grid.map(|n| n as u32)),
-                None,
+                part_norms.map(|_| [NORMALIZATION_WORKGROUP, 1, 1]),
             )
         }?;
         let dims = |time| [1, batch, channels, time];

@@ -3203,6 +3203,78 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_causal_conv_normalizes_two_parts_and_preserves_history() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, Node, NodeId, ValueId};
+
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let width = crate::causal_conv::NORMALIZATION_HEAD_WIDTH as usize;
+    let channels = 4 * width + 4;
+    let flat = |count| Tensor::new([1, 1, 1, count as i32], Scalar::F32);
+    let x = builder.input(flat(channels)?)?;
+    let weights = builder.input(Tensor::new([1, 1, channels as i32, 4], Scalar::F32)?)?;
+    let past = builder.input(flat(3 * channels)?)?;
+    let mut node = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(ValueId(0)), Some(ValueId(1)), None, Some(ValueId(2))],
+        vec![ValueId(3), ValueId(4)],
+    );
+    node.attributes
+        .insert("activation".into(), Attribute::String(b"silu".to_vec()));
+    let spec = crate::causal_conv::Spec::parse(&node, 29)?;
+    let outputs = spec.emit_graph(
+        &mut builder,
+        &[Some(x), Some(weights), None, Some(past)],
+        &[vec![1, channels, 1], vec![channels, 1, 4], vec![], vec![1, channels, 3]],
+        Some([[2, width as i32], [2, width as i32], [1, 4]]),
+        false,
+        Some([0.25_f32.to_bits(), 0.5_f32.to_bits()]),
+    )?;
+    let executable = builder.compile(&outputs)?;
+    let x: Vec<_> = (0..channels).map(|i| (i % 19) as f32 / 16.0 - 0.5).collect();
+    let history: Vec<_> = (0..3 * channels)
+        .map(|i| (i % 11) as f32 / 24.0 - 0.1)
+        .collect();
+    let mut buffers = vec![
+        x,
+        [0.25, -0.5, 0.75, 1.0].repeat(channels),
+        history,
+        vec![0.0; 2 * width],
+        vec![0.0; 2 * width],
+        vec![0.0; 4],
+        vec![0.0; channels * 3],
+    ];
+    host_run(&executable, &mut buffers, &[0, 1, 2], &[3, 4, 5, 6])?;
+    let convolved: Vec<_> = buffers[2]
+        .chunks_exact(3)
+        .zip(&buffers[0])
+        .map(|(past, x)| {
+            let total = 0.25 * past[0] - 0.5 * past[1] + 0.75 * past[2] + x;
+            total / (1.0 + (-total).exp())
+        })
+        .collect();
+    for (head, row) in convolved[..4 * width].chunks_exact(width).enumerate() {
+        let epsilon = if head < 2 { 0.25 } else { 0.5 };
+        let divisor = (row.iter().map(|x| x * x).sum::<f32>() + epsilon).sqrt();
+        let offset = (head % 2) * width;
+        let actual = &buffers[3 + head / 2][offset..offset + width];
+        for (&value, &result) in row.iter().zip(actual) {
+            assert!((value / divisor - result).abs() < 2e-6);
+        }
+    }
+    for (&expected, &actual) in convolved[4 * width..].iter().zip(&buffers[5]) {
+        assert!((expected - actual).abs() < 2e-6);
+    }
+    for (channel, result) in buffers[6].chunks_exact(3).enumerate() {
+        let start = channel * 3;
+        assert_eq!(result, [buffers[2][start + 1], buffers[2][start + 2], buffers[0][channel]]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;

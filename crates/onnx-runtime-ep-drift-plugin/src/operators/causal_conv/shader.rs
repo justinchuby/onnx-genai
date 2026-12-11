@@ -57,6 +57,7 @@ pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<crate::drift::
         false,
         false,
         None,
+        None,
         [1 + (count - 1) / 4, 1, 1],
     );
     builder::fixed_shader_graph(
@@ -81,6 +82,7 @@ pub(super) fn convolution(
     present: bool,
     channel_weights: bool,
     parts: Option<[[i32; 2]; 3]>,
+    part_norms: Option<[u32; 2]>,
     [grid_x, grid_y, _]: [i32; 3],
 ) -> String {
     let bias = if bias {
@@ -137,6 +139,18 @@ pub(super) fn convolution(
         ("args.dst.Slices()".into(), "args.dst.Channels()".into(),
          "args.dst.Write(result, 0, 0, slice);".into())
     };
+    let normalize = part_norms.zip(parts).map_or_else(String::new, |([q, k], parts)| {
+        let q_end = parts[0][0] * parts[0][1] / 4;
+        let k_end = q_end + parts[1][0] * parts[1][1] / 4;
+        format!(r#"
+  if (slice < {k_end}) {{
+    float sum = simd_sum(dot(result, result));
+    uint bits = slice >= {q_end} ? {k}u : {q}u;
+    float epsilon = ucl::Reinterpret<uint, float>(bits);
+    result /= sqrt(sum + epsilon);
+  }}
+"#)
+    });
     let activate = if silu {
         "total / (1.0f + exp(-total))"
     } else {
@@ -183,6 +197,7 @@ MAIN_FUNCTION($0) {{
     }}
     result[lane] = {activate};
   }}
+  {normalize}
   {write}
 }}
 "#
