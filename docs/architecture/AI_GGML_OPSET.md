@@ -99,6 +99,19 @@ Negative padding crops the corresponding axis. The runtime lowers
 these operators to standard Conv, promoting lower-precision weights
 to FLOAT and using one group per input channel for depthwise Conv.
 
+## ConvTranspose1d and ConvTranspose2d (version 1)
+
+Inputs are weights followed by FLOAT activations. Weights accept FLOAT
+or FLOAT16. `ConvTranspose1d` uses weights `[Cin,Cout,KW]` and a
+single `[Cin,W]` input, producing `[Cout,OW]`. `ConvTranspose2d`
+uses weights `[Cin,Cout,KH,KW]` and a batched `[N,Cin,H,W]` input,
+producing `[N,Cout,OH,OW]`. Output is FLOAT for both operators.
+
+The optional positive integer `stride` defaults to one and applies
+to both spatial axes in 2D. Both operators have zero padding and
+unit dilation, matching the pinned ggml constructors. The runtime
+uses ONNX ConvTranspose with a size-one height dimension for 1D.
+
 ## Im2Col (version 1)
 
 The input has layout `[N,C,W]` or `[N,C,H,W]`. The output has layout

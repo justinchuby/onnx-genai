@@ -386,3 +386,11 @@ reference. The two geometries exercise dense stride and padding,
 and depthwise dilation and cropping. The Native and strict Metal
 fixtures check the same 20 outputs across the supported weight
 precisions and reject a zero dilation.
+
+
+### Transposed convolution
+
+Run `"$FIXTURE/ggml_projection" --conv-transpose` for the pinned ggml CPU
+reference. It checks 60 values across overlapping 1D windows and
+strided 2D output with FLOAT and FLOAT16 weights. Native and strict
+Metal fixtures use the same values and verify padding is rejected.

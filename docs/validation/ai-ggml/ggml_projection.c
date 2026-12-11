@@ -318,7 +318,57 @@ static void conv2d_reference(void) {
     ggml_free(ctx);
 }
 
+static void conv_transpose_reference(void) {
+    const float weights_1d[] = { 1, 2, 3, 4, -1, 1, 2, -2 };
+    const float weights_2d[] = { 1, -1, 2, 1 };
+    const float expected_1d[] = { -2, 3, 8, 9, 12, 0 };
+    const float expected_2d[] = {
+        1, -1, 2, -2, 0, 0, 0, 0, 3, -3, 4, -4,
+        2, 1, 4, 2, 0, 0, 0, 0, 6, 3, 8, 4,
+    };
+    const float input[] = { 1, 2, 3, 4 };
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize transposed convolution graph");
+    for (int spatial_rank = 1; spatial_rank <= 2; ++spatial_rank) {
+        const bool one_dimensional = spatial_rank == 1;
+        const float *weights = one_dimensional ? weights_1d : weights_2d;
+        const float *expected = one_dimensional ? expected_1d : expected_2d;
+        const size_t count = one_dimensional ? 6 : 24;
+        for (int half = 0; half <= 1; ++half) {
+            const enum ggml_type type = half ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            struct ggml_tensor *w = one_dimensional
+                ? ggml_new_tensor_3d(ctx, type, 2, 2, 2)
+                : ggml_new_tensor_4d(ctx, type, 2, 1, 2, 1);
+            struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
+            memcpy(x->data, input, sizeof(input));
+            for (int i = 0; i < ggml_nelements(w); ++i) {
+                if (half) ((ggml_fp16_t *) w->data)[i] = ggml_fp32_to_fp16(weights[i]);
+                else ((float *) w->data)[i] = weights[i];
+            }
+            struct ggml_tensor *y = one_dimensional
+                ? ggml_conv_transpose_1d(ctx, w, x, 1, 0, 1)
+                : ggml_conv_transpose_2d_p0(ctx, w, x, 2);
+            struct ggml_cgraph *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, y);
+            require(ggml_graph_compute_with_ctx(ctx, graph, 2) == GGML_STATUS_SUCCESS,
+                    "ggml CPU transposed convolution failed");
+            require(ggml_nelements(y) == (int64_t) count,
+                    "ggml transposed convolution output size mismatch");
+            for (size_t i = 0; i < count; ++i) {
+                require(((const float *) y->data)[i] == expected[i],
+                        "ggml transposed convolution values differed from expected");
+            }
+        }
+    }
+    puts("ggml ConvTranspose1d and ConvTranspose2d matched all 60 output values");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--conv-transpose") == 0) {
+        conv_transpose_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--conv2d") == 0) {
         conv2d_reference();
         return 0;

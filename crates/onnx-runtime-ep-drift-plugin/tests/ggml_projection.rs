@@ -4123,3 +4123,95 @@ fn check_ggml_conv2d(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_conv_transpose_cpu() -> anyhow::Result<()> {
+    check_ggml_conv_transpose(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_conv_transpose_metal() -> anyhow::Result<()> {
+    check_ggml_conv_transpose(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_ggml_conv_transpose(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::f16;
+
+    for (op, xshape, wshape, yshape, stride, weights, expected) in [
+        (
+            ai_ggml::CONV_TRANSPOSE_1D,
+            vec![2, 2],
+            vec![2, 2, 2],
+            vec![2, 3],
+            1,
+            vec![1., 2., 3., 4., -1., 1., 2., -2.],
+            vec![-2., 3., 8., 9., 12., 0.],
+        ),
+        (
+            ai_ggml::CONV_TRANSPOSE_2D,
+            vec![1, 1, 2, 2],
+            vec![1, 2, 1, 2],
+            vec![1, 2, 3, 4],
+            2,
+            vec![1., -1., 2., 1.],
+            vec![
+                1., -1., 2., -2., 0., 0., 0., 0., 3., -3., 4., -4., 2., 1., 4., 2., 0., 0., 0., 0.,
+                6., 3., 8., 4.,
+            ],
+        ),
+    ] {
+        for dtype in [DataType::Float32, DataType::Float16] {
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            let w = graph.create_named_value("w", dtype, static_shape(wshape.iter().copied()));
+            let x = graph.create_named_value(
+                "x",
+                DataType::Float32,
+                static_shape(xshape.iter().copied()),
+            );
+            let y = graph.create_named_value(
+                "y",
+                DataType::Float32,
+                static_shape(yshape.iter().copied()),
+            );
+            graph.add_input(w);
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(w), Some(x)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            node.attributes
+                .insert("stride".into(), Attribute::Int(stride));
+            let mut invalid = node.clone();
+            invalid
+                .attributes
+                .insert("pads".into(), Attribute::Ints(vec![1]));
+            assert!(
+                ai_ggml::lower(&mut graph.clone(), &invalid)
+                    .unwrap_err()
+                    .contains("zero padding")
+            );
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(Default::default()))
+                .execution_provider(provider.clone())
+                .build()?;
+            let w = if dtype == DataType::Float32 {
+                Tensor::from_f32(&wshape, &weights)?
+            } else {
+                let bytes: Vec<_> = weights
+                    .iter()
+                    .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+                    .collect();
+                Tensor::from_raw(dtype, wshape.clone(), &bytes)?
+            };
+            let x = Tensor::from_f32(&xshape, &[1., 2., 3., 4.])?;
+            let actual = session.run(&[("w", &w), ("x", &x)])?;
+            assert_eq!(actual[0].shape, yshape, "{op} {dtype:?}");
+            assert_eq!(actual[0].to_vec_f32(), expected, "{op} {dtype:?}");
+        }
+    }
+    Ok(())
+}

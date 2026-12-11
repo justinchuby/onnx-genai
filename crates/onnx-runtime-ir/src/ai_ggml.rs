@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod conv2d;
+mod conv_transpose;
 mod delta_scan;
 mod grouped_attention;
 mod hyper_connections;
@@ -38,6 +39,8 @@ pub const LIGHTNING_INDEXER: &str = "LightningIndexer";
 pub const TOP_K_MASK: &str = "TopKMask";
 pub const TOP_K_ROWS: &str = "TopKRows";
 pub const TOP_K_ROWS_MASK: &str = "TopKRowsMask";
+pub const CONV_TRANSPOSE_1D: &str = "ConvTranspose1d";
+pub const CONV_TRANSPOSE_2D: &str = "ConvTranspose2d";
 pub const CONV_2D: &str = "Conv2d";
 pub const CONV_2D_DW: &str = "Conv2dDw";
 pub const OUT_PROD: &str = "OutProd";
@@ -85,6 +88,7 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         LIGHTNING_INDEXER => return sparse_attention::lower_indexer(graph, node),
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
+        CONV_TRANSPOSE_1D | CONV_TRANSPOSE_2D => return conv_transpose::lower(graph, node),
         CONV_2D | CONV_2D_DW => return conv2d::lower(graph, node),
         OUT_PROD => return out_prod::lower(graph, node),
         IM2COL => return im2col::lower(graph, node),
