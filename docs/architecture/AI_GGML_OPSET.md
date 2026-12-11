@@ -172,6 +172,17 @@ last bits.
 NaNs and inverted bounds. Both operators preserve X's dtype and shape
 and accept FLOAT, FLOAT16 or BFLOAT16 with one to four static dimensions.
 
+## Elementwise math (version 1)
+
+`Sqr`, `Sqrt`, `Log`, `Sin`, `Cos`, and `LeakyRelu` preserve
+the shape and dtype of FLOAT, FLOAT16 or BFLOAT16 X with one to four
+static dimensions. They compute in FLOAT before any final cast.
+`Sqr` multiplies each lane by itself. `Log` uses the natural logarithm
+and the trigonometric operations take radians. `LeakyRelu` requires
+a FLOAT `negative_slope`. It evaluates
+`(x > 0 ? x : 0) + negative_slope * (x < 0 ? x : 0)`,
+including for zero and NaN inputs. The other operations take no attributes.
+
 ## Rope and RopeBack (version 1)
 
 Scalar-position RoPE takes X `[T,H,D]` or `[B,T,H,D]`, INT32 positions

@@ -602,3 +602,7 @@ infinity saturation, and canonical NaNs.
 Run `"$FIXTURE/ggml_projection" --scalar-arithmetic` for 72 reference
 outputs from Scale with bias and Clamp. The fixture checks three dtypes,
 NaN, signed zero, infinities, and inverted bounds.
+
+Run `"$FIXTURE/ggml_projection" --elementwise-math` for 144 reference
+results from Sqr, Sqrt, Log, Sin, Cos and LeakyRelu across three dtypes.
+The fixture checks domain boundaries and the ggml ordered LeakyRelu masks.

@@ -86,6 +86,12 @@ pub const MUL: &str = "Mul";
 pub const DIV: &str = "Div";
 pub const SCALE: &str = "Scale";
 pub const CLAMP: &str = "Clamp";
+pub const SQR: &str = "Sqr";
+pub const SQRT: &str = "Sqrt";
+pub const LOG: &str = "Log";
+pub const SIN: &str = "Sin";
+pub const COS: &str = "Cos";
+pub const LEAKY_RELU: &str = "LeakyRelu";
 pub const ROPE_BACK: &str = "RopeBack";
 pub const ROPE: &str = "Rope";
 pub const SOFT_MAX: &str = "SoftMax";
@@ -155,7 +161,9 @@ pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         TOP_K_MASK => return sparse_attention::lower_mask(graph, node),
         TOP_K_ROWS | TOP_K_ROWS_MASK => return sparse_attention::lower_rows(graph, node),
         REPEAT | ADD | ADD_CAST | SUB | MUL | DIV => return arithmetic::lower(graph, node),
-        SCALE | CLAMP => return arithmetic::lower_scalar(graph, node),
+        SCALE | CLAMP | SQR | SQRT | LOG | SIN | COS | LEAKY_RELU => {
+            return arithmetic::lower_scalar(graph, node);
+        }
         ROPE | ROPE_BACK => return rope::lower(graph, node),
         SOFT_MAX => return softmax::lower(graph, node),
         GET_REL_POS => return relative_position::get(graph, node),

@@ -6166,3 +6166,99 @@ fn check_scalar_arithmetic(
     }
     Ok(())
 }
+
+#[test]
+fn ggml_elementwise_math_cpu() -> anyhow::Result<()> {
+    check_elementwise_math(Arc::new(CpuExecutionProvider::new()?))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn ggml_elementwise_math_metal() -> anyhow::Result<()> {
+    check_elementwise_math(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+}
+
+fn check_elementwise_math(
+    provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> anyhow::Result<()> {
+    use half::{bf16, f16};
+    let x = [
+        -2.,
+        -0.,
+        0.,
+        1.,
+        4.,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let operators: [(&str, fn(f32) -> f32); 6] = [
+        (ai_ggml::SQR, |x| x * x),
+        (ai_ggml::SQRT, f32::sqrt),
+        (ai_ggml::LOG, f32::ln),
+        (ai_ggml::SIN, f32::sin),
+        (ai_ggml::COS, f32::cos),
+        (ai_ggml::LEAKY_RELU, |x| {
+            (if x > 0. { x } else { 0. }) + 0.25 * (if x < 0. { x } else { 0. })
+        }),
+    ];
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        let input = graph.create_named_value("x", dtype, static_shape([x.len()]));
+        graph.add_input(input);
+        for (op, _) in operators {
+            let y = graph.create_named_value(op, dtype, static_shape([x.len()]));
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![y]);
+            node.domain = ai_ggml::DOMAIN.into();
+            if op == ai_ggml::LEAKY_RELU {
+                node.attributes
+                    .insert("negative_slope".into(), Attribute::Float(0.25));
+            }
+            graph.insert_node(node);
+        }
+        let bytes: Vec<_> = x
+            .into_iter()
+            .flat_map(|x| match dtype {
+                DataType::Float32 => x.to_le_bytes().to_vec(),
+                DataType::Float16 => f16::from_f32(x).to_le_bytes().to_vec(),
+                _ => bf16::from_f32(x).to_le_bytes().to_vec(),
+            })
+            .collect();
+        let input = Tensor::from_raw(dtype, vec![x.len()], &bytes)?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let out = session.run(&[("x", &input)])?;
+        for (tensor, (op, reference)) in out.iter().zip(operators) {
+            assert_eq!(tensor.dtype, dtype);
+            for (bytes, input) in tensor.as_bytes().chunks_exact(dtype.byte_size()).zip(x) {
+                let actual = match dtype {
+                    DataType::Float32 => f32::from_le_bytes(bytes.try_into()?),
+                    DataType::Float16 => f16::from_le_bytes(bytes.try_into()?).to_f32(),
+                    _ => bf16::from_le_bytes(bytes.try_into()?).to_f32(),
+                };
+                let want = reference(input);
+                let want = match dtype {
+                    DataType::Float32 => want,
+                    DataType::Float16 => f16::from_f32(want).to_f32(),
+                    _ => bf16::from_f32(want).to_f32(),
+                };
+                let agrees = if want.is_nan() {
+                    actual.is_nan()
+                } else if !want.is_finite() || want == 0.0 {
+                    actual.to_bits() == want.to_bits()
+                } else {
+                    (actual - want).abs() <= 2e-6
+                };
+                assert!(
+                    agrees,
+                    "{op} {dtype:?} on {input:?}: got {actual:?}, expected {want:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,6 +1,6 @@
 use super::{
-    ADD, ADD_CAST, PACKED_ADD, REPEAT, SCALE, emit_float_node, emit_node, glu_scalar,
-    inline_constant,
+    ADD, ADD_CAST, CLAMP, LEAKY_RELU, PACKED_ADD, REPEAT, SCALE, SQR, emit_float_node, emit_node,
+    glu_scalar, inline_constant,
 };
 use crate::{
     Attribute, DataType, Graph, Node, NodeId, ValueId, checked_numel,
@@ -345,18 +345,29 @@ pub(super) fn lower_scalar(graph: &mut Graph, node: &Node) -> Result<Node, Strin
     }
     let expected = shape(graph, *x, "X")?;
     validate_output(graph, *output, &node.op_type, dtype, &expected)?;
+    enum Operation {
+        Scale(f32, f32),
+        Clamp(f32, f32),
+        LeakyRelu(f32),
+        Unary,
+    }
     let attr = |key| node.attr(key).and_then(Attribute::as_float);
-    let params = if node.op_type == SCALE {
-        match (node.attributes.len(), attr("scale"), attr("bias")) {
-            (1, Some(scale), None) => (scale, 0.0),
-            (2, Some(scale), Some(bias)) => (scale, bias),
+    let op = match node.op_type.as_str() {
+        SCALE => match (node.attributes.len(), attr("scale"), attr("bias")) {
+            (1, Some(scale), None) => Operation::Scale(scale, 0.0),
+            (2, Some(scale), Some(bias)) => Operation::Scale(scale, bias),
             _ => return Err("Scale requires FLOAT attribute scale and optional FLOAT bias".into()),
-        }
-    } else {
-        match (node.attributes.len(), attr("min"), attr("max")) {
-            (2, Some(min), Some(max)) => (min, max),
+        },
+        CLAMP => match (node.attributes.len(), attr("min"), attr("max")) {
+            (2, Some(min), Some(max)) => Operation::Clamp(min, max),
             _ => return Err("Clamp requires FLOAT attributes min and max".into()),
-        }
+        },
+        LEAKY_RELU => match (node.attributes.len(), attr("negative_slope")) {
+            (1, Some(slope)) => Operation::LeakyRelu(slope),
+            _ => return Err("LeakyRelu requires FLOAT attribute negative_slope".into()),
+        },
+        _ if node.attributes.is_empty() => Operation::Unary,
+        _ => return Err(format!("remove attributes from {}", node.op_type)),
     };
 
     let cast_attr = |to: DataType| ("to", Attribute::Int(i64::from(to.to_onnx())));
@@ -374,38 +385,71 @@ pub(super) fn lower_scalar(graph: &mut Graph, node: &Node) -> Result<Node, Strin
         *x
     };
 
-    let first = glu_scalar(graph, params.0);
-    let (op, version, inputs) = if node.op_type == SCALE {
-        let mul = vec![Some(x), Some(first)];
-        if params.1 == 0.0 && !narrow {
-            ("Mul", 13, mul)
-        } else {
-            let product = emit_float_node(graph, "Mul", 13, mul);
-            let bias = glu_scalar(graph, params.1);
-            ("Add", 13, vec![Some(product), Some(bias)])
+    let (op, version, inputs) = match op {
+        Operation::Scale(scale, bias) => {
+            let scale = glu_scalar(graph, scale);
+            let mul = vec![Some(x), Some(scale)];
+            if bias == 0.0 && !narrow {
+                ("Mul", 13, mul)
+            } else {
+                let product = emit_float_node(graph, "Mul", 13, mul);
+                let bias = glu_scalar(graph, bias);
+                ("Add", 13, vec![Some(product), Some(bias)])
+            }
         }
-    } else {
-        // ggml evaluates MAX(MIN(x, max), min) with ordered comparisons.
-        // Equal or unordered operands select the right-hand value.
-        let max = glu_scalar(graph, params.1);
-        let less = emit_node(
-            graph,
-            "Less",
-            13,
-            vec![Some(x), Some(max)],
-            DataType::Bool,
-            [],
-        );
-        let upper = emit_float_node(graph, "Where", 9, vec![Some(less), Some(x), Some(max)]);
-        let greater = emit_node(
-            graph,
-            "Greater",
-            13,
-            vec![Some(upper), Some(first)],
-            DataType::Bool,
-            [],
-        );
-        ("Where", 9, vec![Some(greater), Some(upper), Some(first)])
+        Operation::Clamp(min, max) => {
+            // Equal or unordered operands select the right-hand value.
+            let min = glu_scalar(graph, min);
+            let max = glu_scalar(graph, max);
+            let less = emit_node(
+                graph,
+                "Less",
+                13,
+                vec![Some(x), Some(max)],
+                DataType::Bool,
+                [],
+            );
+            let upper = emit_float_node(graph, "Where", 9, vec![Some(less), Some(x), Some(max)]);
+            let greater = emit_node(
+                graph,
+                "Greater",
+                13,
+                vec![Some(upper), Some(min)],
+                DataType::Bool,
+                [],
+            );
+            ("Where", 9, vec![Some(greater), Some(upper), Some(min)])
+        }
+        Operation::LeakyRelu(slope) => {
+            // Use the two ordered masks from ggml. NaN selects zero in
+            // both masks, and zero passes through the full expression.
+            let zero = glu_scalar(graph, 0.0);
+            let positive = emit_node(
+                graph,
+                "Greater",
+                13,
+                vec![Some(x), Some(zero)],
+                DataType::Bool,
+                [],
+            );
+            let positive =
+                emit_float_node(graph, "Where", 9, vec![Some(positive), Some(x), Some(zero)]);
+            let negative = emit_node(
+                graph,
+                "Less",
+                13,
+                vec![Some(x), Some(zero)],
+                DataType::Bool,
+                [],
+            );
+            let negative =
+                emit_float_node(graph, "Where", 9, vec![Some(negative), Some(x), Some(zero)]);
+            let slope = glu_scalar(graph, slope);
+            let product = emit_float_node(graph, "Mul", 13, vec![Some(slope), Some(negative)]);
+            ("Add", 13, vec![Some(positive), Some(product)])
+        }
+        Operation::Unary if node.op_type == SQR => ("Mul", 13, vec![Some(x), Some(x)]),
+        Operation::Unary => (node.op_type.as_str(), 13, vec![Some(x)]),
     };
     let mut result = if narrow {
         let value = emit_float_node(graph, op, version, inputs);

@@ -1300,7 +1300,57 @@ static void scalar_arithmetic_reference(void) {
     ggml_free(ctx);
 }
 
+static void elementwise_math_reference(void) {
+    struct ggml_context *ctx = ggml_init((struct ggml_init_params) { .mem_size = 1 << 20 });
+    require(ctx != NULL, "cannot initialize elementwise math graph");
+    const enum ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    const float x[] = { -2, -0.f, 0, 1, 4, NAN, INFINITY, -INFINITY };
+    for (int t = 0; t < 3; ++t) {
+        const struct ggml_type_traits *traits = ggml_get_type_traits(types[t]);
+        struct ggml_tensor *input = ggml_new_tensor_1d(ctx, types[t], 8);
+        if (t == 0) memcpy(input->data, x, sizeof(x));
+        else traits->from_float_ref(x, input->data, 8);
+        struct ggml_tensor *outputs[] = {
+            ggml_sqr(ctx, input), ggml_sqrt(ctx, input), ggml_log(ctx, input),
+            ggml_sin(ctx, input), ggml_cos(ctx, input), ggml_leaky_relu(ctx, input, .25f, false),
+        };
+        struct ggml_cgraph *graph = ggml_new_graph(ctx);
+        for (int op = 0; op < 6; ++op) ggml_build_forward_expand(graph, outputs[op]);
+        require(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS,
+                "ggml CPU elementwise math failed");
+        for (int op = 0; op < 6; ++op) {
+            float got[8], want[8];
+            if (t == 0) memcpy(got, outputs[op]->data, sizeof(got));
+            else traits->to_float(outputs[op]->data, got, 8);
+            for (int lane = 0; lane < 8; ++lane) {
+                const float v = x[lane];
+                const float expected[] = {
+                    v*v, sqrtf(v), logf(v), sinf(v), cosf(v),
+                    (v > 0.f ? v : 0.f) + .25f * (v < 0.f ? v : 0.f),
+                };
+                want[lane] = expected[op];
+            }
+            if (t != 0) {
+                uint16_t narrow[8];
+                traits->from_float_ref(want, narrow, 8);
+                traits->to_float(narrow, want, 8);
+            }
+            for (int lane = 0; lane < 8; ++lane) {
+                require(isnan(want[lane]) ? isnan(got[lane])
+                                          : memcmp(&got[lane], &want[lane], sizeof(float)) == 0,
+                        "ggml elementwise math output differed");
+            }
+        }
+    }
+    puts("ggml elementwise math matched all 144 outputs");
+    ggml_free(ctx);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--elementwise-math") == 0) {
+        elementwise_math_reference();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--scalar-arithmetic") == 0) {
         scalar_arithmetic_reference();
         return 0;
