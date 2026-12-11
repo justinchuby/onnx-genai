@@ -368,7 +368,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     use std::sync::Arc;
 
     let case = |past: usize, shift: f32| {
-        let data = |len, phase| -> Vec<f32> {
+        let data = |len: usize, phase: f32| -> Vec<f32> {
             (0..len)
                 .map(|i| (i as f32 * 0.19 + shift + phase).sin())
                 .collect()
@@ -427,6 +427,11 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     };
     let mut first = allocate();
     let mut second = allocate();
+    // SAFETY: both live Host loans are exclusive and no kernel borrows them.
+    unsafe {
+        std::ptr::write_bytes(first.as_mut_ptr().cast::<u8>(), 0xa5, first.len());
+        std::ptr::write_bytes(second.as_mut_ptr().cast::<u8>(), 0x5a, second.len());
+    }
     let owners = [
         first.managed_owner().unwrap().identity(),
         second.managed_owner().unwrap().identity(),
@@ -456,8 +461,9 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
         WorkspaceView::new(DevicePtrMut(first.as_mut_ptr()), first.len()),
     );
     // SAFETY: this live exclusive Host allocation has completed its kernel borrow.
-    let first_bytes =
-        unsafe { std::slice::from_raw_parts(first.as_mut_ptr(), first.len()).to_vec() };
+    let first_bytes = unsafe {
+        std::slice::from_raw_parts(first.as_mut_ptr().cast::<u8>(), first.len()).to_vec()
+    };
     run(
         &cases[3],
         &mut outputs(37),
@@ -465,7 +471,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     );
     // SAFETY: the distinct second loan has returned; first remains exclusively owned.
     assert_eq!(
-        unsafe { std::slice::from_raw_parts(first.as_mut_ptr(), first.len()) },
+        unsafe { std::slice::from_raw_parts(first.as_mut_ptr().cast::<u8>(), first.len()) },
         first_bytes
     );
     let retained_bytes: Vec<_> = retained.iter().map(|x| x.bytes.clone()).collect();
@@ -483,7 +489,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
         // Poison reused bytes so stale queries, probabilities or accumulators are observable.
         // SAFETY: this live Host loan is exclusive and no kernel currently borrows it.
         unsafe {
-            std::ptr::write_bytes(loan.as_mut_ptr(), 0xff, loan.len());
+            std::ptr::write_bytes(loan.as_mut_ptr().cast::<u8>(), 0xff, loan.len());
         }
         let snapshots: Vec<_> = input.iter().map(|x| x.bytes.clone()).collect();
         run(
@@ -571,7 +577,7 @@ fn storage_attention_missing_short_or_misaligned_workspace_refuses_without_outpu
         .require_ready()
         .unwrap();
     let bytes = request.capacity.minimum() as usize;
-    let mut backing = vec![0xabab_abab_abab_ababu64; bytes.div_ceil(8)];
+    let mut backing = vec![0xabab_abab_abab_ababu64; (bytes + 1).div_ceil(8)];
     let mut out = Owned::f32(&[1, 4, 1, 2], &[91.; 8]);
     let before = out.bytes.clone();
     for workspace in [
@@ -581,7 +587,7 @@ fn storage_attention_missing_short_or_misaligned_workspace_refuses_without_outpu
             bytes - 1,
         )),
         Some(WorkspaceView::new(
-            DevicePtrMut(backing.as_mut_ptr().cast::<u8>().wrapping_add(1)),
+            DevicePtrMut(backing.as_mut_ptr().cast::<u8>().wrapping_add(1).cast()),
             bytes,
         )),
     ] {
