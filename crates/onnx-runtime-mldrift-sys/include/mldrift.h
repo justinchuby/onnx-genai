@@ -274,6 +274,13 @@ typedef struct NxrtDriftApiV5 {
 #define NXRT_DRIFT_FFI_EXPORT __attribute__((visibility("default")))
 #endif
 NXRT_DRIFT_FFI_EXPORT const NxrtDriftApiV5 *nxrt_drift_api_v5(void);
+// Borrow a host range without importing it as a certified immutable mapping.
+// writable=0 requires initialized, immutable storage; writable=1 requires
+// exclusive output storage. The caller keeps the memory live through release.
+NXRT_DRIFT_FFI_EXPORT NxrtDriftStatus nxrt_drift_borrow_host_buffer_v1(
+    NxrtDriftDevice *, void *data, size_t bytes, uint32_t writable, NxrtDriftBuffer **out,
+    NxrtDriftError);
+
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

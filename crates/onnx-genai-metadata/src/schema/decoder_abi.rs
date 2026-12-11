@@ -122,6 +122,11 @@ pub struct DecoderAbi {
     #[schemars(length(min = 1))]
     pub position_ids_input: Option<String>,
 
+    /// Query-relative INT64 row indices supplied before vocabulary projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub logits_indices_input: Option<String>,
+
     /// Logits output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]

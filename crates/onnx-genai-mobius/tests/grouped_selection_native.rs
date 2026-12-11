@@ -82,6 +82,22 @@ fn expected(
     ranks
 }
 #[test]
+fn static_candidate_width_only_pads_to_the_top_k_requirement() {
+    for (candidates, width) in [(0, 2), (1, 2), (2, 3), (6, 7)] {
+        let graph = graph(4, 8, candidates);
+        let top_k = graph
+            .topological_order()
+            .unwrap()
+            .into_iter()
+            .map(|id| graph.node(id))
+            .find(|node| node.op_type == "TopK")
+            .unwrap();
+        let scores = graph.value(top_k.inputs[0].unwrap());
+        assert_eq!(scores.shape[2].as_static(), Some(width));
+    }
+}
+
+#[test]
 fn standard_group_selection_matches_scalar_for_budget_tail_and_empty_candidates() {
     // Nontrivial exclusion, non-multiple budget, no complete-group budget,
     // group-size one, and a genuinely zero-length candidate axis.

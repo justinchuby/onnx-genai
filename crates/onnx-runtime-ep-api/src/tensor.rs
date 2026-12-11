@@ -183,6 +183,7 @@ pub struct TensorView<'a> {
     pub backing: TensorBacking,
     retained_backing: Option<&'a dyn RetainedInputBacking>,
     mapped_source: Option<&'a [u8]>,
+    mapped_source_retention: Option<crate::abi::resources::MappedSourceRetention<'a>>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -205,12 +206,18 @@ impl<'a> TensorView<'a> {
             backing: TensorBacking::Opaque,
             retained_backing: None,
             mapped_source: None,
+            mapped_source_retention: None,
             _marker: PhantomData,
         }
     }
 
     /// Attach a live, certified immutable mapping covering this dense view.
-    pub(crate) fn with_mapped_source(mut self, backing: &'a [u8], offset: usize) -> Self {
+    pub(crate) fn with_mapped_source(
+        mut self,
+        backing: &'a [u8],
+        offset: usize,
+        retention: crate::abi::resources::MappedSourceRetention<'a>,
+    ) -> Self {
         if self.device.is_host_accessible()
             && self.is_contiguous()
             && !self.is_absent()
@@ -220,6 +227,7 @@ impl<'a> TensorView<'a> {
             })
         {
             self.mapped_source = Some(backing);
+            self.mapped_source_retention = Some(retention);
         }
         self
     }
@@ -227,6 +235,21 @@ impl<'a> TensorView<'a> {
     /// Full immutable mapping proven by the host for this Compute input.
     pub fn mapped_source(&self) -> Option<&'a [u8]> {
         self.mapped_source
+    }
+
+    /// Stable identity of the mapped owner, when the host can retain it.
+    pub fn mapped_source_identity(&self) -> Option<u64> {
+        self.mapped_source_retention.map(|source| source.identity)
+    }
+
+    /// Acquire an owner only when a prepared device binding must outlive this call.
+    pub fn retain_mapped_source(
+        &self,
+    ) -> Result<Option<crate::abi::resources::RetainedMappedSource>> {
+        self.mapped_source_retention
+            .zip(self.mapped_source)
+            .map(|(source, backing)| source.retain(backing))
+            .transpose()
     }
 
     /// Construct an **absent** view: the positional placeholder an executor
@@ -247,6 +270,7 @@ impl<'a> TensorView<'a> {
             backing: TensorBacking::Opaque,
             retained_backing: None,
             mapped_source: None,
+            mapped_source_retention: None,
             _marker: PhantomData,
         }
     }

@@ -1,6 +1,20 @@
 use super::*;
 
-pub(super) fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
+pub(super) enum Fill {
+    Float(f32),
+    Int64(i64),
+}
+
+impl Fill {
+    fn dtype(&self) -> DataType {
+        match self {
+            Self::Float(_) => DataType::Float32,
+            Self::Int64(_) => DataType::Int64,
+        }
+    }
+}
+
+pub(super) fn constant_fill(node: &Node, opset: u64) -> Option<Fill> {
     if !node.is_default_domain()
         || node.op_type != "ConstantOfShape"
         || opset < 9
@@ -11,30 +25,29 @@ pub(super) fn constant_fill(node: &Node, opset: u64) -> Option<f32> {
         return None;
     }
     if node.attributes.is_empty() {
-        return Some(0.0);
+        return Some(Fill::Float(0.0));
     }
     let onnx_runtime_ir::Attribute::Tensor(value) = node.attr("value")? else {
         return None;
     };
-    if value.dtype != DataType::Float32 || value.dims != [1] {
+    if value.dims != [1] {
         return None;
     }
-    Some(f32::from_le_bytes((&value.data[..]).try_into().ok()?))
-}
-
-pub(super) fn fill_rank(shapes: &[Vec<usize>]) -> Option<usize> {
-    let [shape] = shapes else { return None };
-    let [rank] = shape.as_slice() else {
-        return None;
-    };
-    (*rank <= 4).then_some(*rank)
+    match value.dtype {
+        DataType::Float32 => Some(Fill::Float(f32::from_le_bytes(
+            value.data[..].try_into().ok()?,
+        ))),
+        DataType::Int64 if cfg!(target_endian = "little") => Some(Fill::Int64(i64::from_le_bytes(
+            value.data[..].try_into().ok()?,
+        ))),
+        _ => None,
+    }
 }
 
 pub(super) struct FillKernel {
     pub(super) backend: Arc<Backend>,
-    pub(super) rank: usize,
-    pub(super) value: f32,
-    pub(super) compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    pub(super) value: Fill,
+    pub(super) compiled: Mutex<Option<(Vec<usize>, DeviceGraph)>>,
 }
 
 // These bounded tensor movements already read and write host-accessible
@@ -47,28 +60,34 @@ impl Kernel for FillKernel {
                 "ML Drift ConstantOfShape requires one shape and one output".into(),
             ));
         };
+        let &[rank] = shape.shape else {
+            return Err(EpError::KernelFailed(
+                "ML Drift ConstantOfShape shape must be rank one".into(),
+            ));
+        };
         let source = shape.data_ptr::<i64>();
         if shape.dtype != DataType::Int64
-            || shape.shape != [self.rank]
+            || rank > 4
             || !shape.device.device_type.is_host_accessible()
             || !shape.is_contiguous()
             || shape.is_absent()
-            || (self.rank > 0 && (source.is_null() || !source.is_aligned()))
-            || output.shape.len() != self.rank
-            || output.dtype != DataType::Float32
+            || (rank > 0 && (source.is_null() || !source.is_aligned()))
+            || output.shape.len() != rank
+            || output.dtype != self.value.dtype()
             || !output.device.device_type.is_host_accessible()
             || !output.is_contiguous()
             || output.is_absent()
         {
             return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape requires dense INT64 shape and FP32 output".into(),
+                "ML Drift ConstantOfShape requires dense INT64 shape and matching fill output"
+                    .into(),
             ));
         }
-        let values = if self.rank == 0 {
+        let values = if rank == 0 {
             &[]
         } else {
             // SAFETY: the validated shape view spans the compiled number of INT64 values.
-            unsafe { std::slice::from_raw_parts(source, self.rank) }
+            unsafe { std::slice::from_raw_parts(source, rank) }
         };
         if !values
             .iter()
@@ -82,19 +101,26 @@ impl Kernel for FillKernel {
         if output.shape.contains(&0) {
             return Ok(());
         }
-        let dims = bhwc(output.shape).ok_or_else(|| {
-            EpError::KernelFailed(format!("ML Drift cannot fill output {:?}", output.shape))
-        })?;
-        let destination = output.data_ptr_mut::<f32>();
+        let destination = output.data_ptr_mut::<u32>();
         if destination.is_null() || !destination.is_aligned() {
             return Err(EpError::KernelFailed(
-                "ML Drift ConstantOfShape output is null or unaligned".into(),
+                "ML Drift ConstantOfShape requires aligned output".into(),
             ));
         }
-        let count = output.validate()?;
-        if count <= MAX_HOST_LAYOUT_BYTES / size_of::<f32>() {
-            // SAFETY: the validated dense FP32 output is exclusively borrowed.
-            unsafe { std::slice::from_raw_parts_mut(destination, count) }.fill(self.value);
+        output.validate()?;
+        let (value, width) = match &self.value {
+            Fill::Float(value) => (std::ptr::from_ref(value).cast::<u8>(), 4),
+            Fill::Int64(value) => (std::ptr::from_ref(value).cast::<u8>(), 8),
+        };
+        let bytes = output.byte_size();
+        if bytes <= MAX_HOST_LAYOUT_BYTES {
+            // SAFETY: the scalar and dense output are live and disjoint.
+            let scalar = unsafe { std::slice::from_raw_parts(value, width) };
+            let destination =
+                unsafe { std::slice::from_raw_parts_mut(destination.cast::<u8>(), bytes) };
+            for word in destination.chunks_exact_mut(width) {
+                word.copy_from_slice(scalar);
+            }
             return Ok(());
         }
         let mut cache = self.compiled.lock().map_err(|_| {
@@ -102,12 +128,13 @@ impl Kernel for FillKernel {
         })?;
         let mut error = [0; 1024];
         let graph = match cache.as_ref() {
-            Some((shape, graph)) if *shape == dims => graph,
+            Some((shape, graph)) if shape == output.shape => graph,
             _ => {
-                let handle = region::builder::expand(&self.backend.builder_api, [1; 4], dims)?;
+                let handle =
+                    super::repeat::compile(&self.backend, &[], output.shape, self.value.dtype())?;
                 &cache
                     .insert((
-                        dims,
+                        output.shape.to_vec(),
                         DeviceGraph {
                             handle,
                             backend: Arc::clone(&self.backend),
@@ -119,7 +146,7 @@ impl Kernel for FillKernel {
         // SAFETY: the fill scalar and the validated output view remain live throughout the call.
         let status = unsafe {
             graph.handle.run(
-                &[std::ptr::from_ref(&self.value).cast::<c_void>()],
+                &[value.cast::<c_void>()],
                 &[destination.cast::<c_void>()],
                 &mut error,
             )

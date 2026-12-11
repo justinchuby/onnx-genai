@@ -2,6 +2,7 @@
 
 use super::{ADD_CODE, SUB_CODE, binary_shader::BinaryShader};
 
+#[derive(Clone, Copy)]
 #[repr(u32)]
 pub(super) enum ElementwiseOperation {
     Add = 0,

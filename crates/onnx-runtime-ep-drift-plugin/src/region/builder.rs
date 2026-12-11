@@ -356,19 +356,19 @@ impl<'a> Builder<'a> {
         right: Value,
         output: Shape,
     ) -> Result<Value> {
-        let left = if expand_left(left.shape, right.shape, output).map_err(invalid)? {
-            self.tile(left, output)?
-        } else {
-            left
+        let left_broadcasts = expand_left(left.shape, right.shape, output).map_err(invalid)?;
+        let shader = match op {
+            Operation::Elementwise(op) if !left_broadcasts => {
+                return self.elementwise(op, left, right, output);
+            }
+            Operation::Elementwise(op) => crate::binary_shader::BinaryShader::Arithmetic(op),
+            Operation::Shader(shader) => shader,
         };
-        match op {
-            Operation::Elementwise(op) => self.elementwise(op, left, right, output),
-            Operation::Shader(shader) => self.named_shader(
-                [(c"left", left), (c"right", right)],
-                output,
-                &shader.source(right.shape, output),
-            ),
-        }
+        self.named_shader(
+            [(c"left", left), (c"right", right)],
+            output,
+            &shader.source(left.shape, right.shape, output),
+        )
     }
 
     pub(crate) fn transpose(
@@ -924,22 +924,6 @@ pub(crate) fn matrix_product(api: &Api, dims: [i32; 5]) -> Result<crate::drift::
     builder.finish(&[result])
 }
 
-pub(crate) fn concat(
-    api: &Api,
-    inputs: &[Shape],
-    output: Shape,
-    axis: usize,
-) -> Result<crate::drift::HostExecutable> {
-    let mut builder = Builder::new(api)?;
-    let inputs = inputs
-        .iter()
-        // SAFETY: runtime inputs have no bound constant storage.
-        .map(|&shape| unsafe { builder.input(shape, None) })
-        .collect::<Result<Vec<_>>>()?;
-    let result = builder.concat(&inputs, output, axis)?;
-    builder.finish(&[result])
-}
-
 pub(crate) enum LayoutPrimitive {
     Axis(crate::LayoutOp, Shape),
     Transpose(Shape),
@@ -971,23 +955,6 @@ pub(crate) fn layout(
         LayoutPrimitive::Tile(output) => builder.tile(input, output)?,
     };
     builder.finish(&[result])
-}
-
-pub(crate) fn expand(
-    api: &Api,
-    input: Shape,
-    output: Shape,
-) -> Result<crate::drift::HostExecutable> {
-    if input
-        .into_iter()
-        .zip(output)
-        .any(|(from, to)| from != 1 && from != to)
-    {
-        return Err(invalid(format!(
-            "cannot expand {input:?} to {output:?}; each source extent must match or be one"
-        )));
-    }
-    layout(api, input, LayoutPrimitive::Tile(output))
 }
 
 pub(crate) fn slice(
@@ -1093,7 +1060,7 @@ pub(crate) fn packed_matrix(
     builder.finish(&[result])
 }
 
-fn append_projection(
+pub(crate) fn append_projection(
     builder: &mut Builder<'_>,
     activation: Value,
     weights: Value,
@@ -1565,23 +1532,7 @@ pub(crate) fn fixed_shader_graph(
     builder.finish(&results)
 }
 
-pub(crate) fn packed_projection_chain(
-    api: &Api,
-    activation: Shape,
-    weights: Shape,
-    projection: (i32, &str),
-    stage: PackedProjectionStage<'_>,
-) -> Result<crate::drift::HostExecutable> {
-    let mut builder = Builder::new(api)?;
-    // SAFETY: the activation is an unbound runtime input.
-    let activation = unsafe { builder.input(activation, None)? };
-    let weights = builder.word_input(weights)?;
-    let outputs =
-        append_packed_projection_chain(&mut builder, activation, weights, projection, stage)?;
-    builder.finish(&outputs)
-}
-
-fn append_packed_projection_chain(
+pub(crate) fn append_packed_projection_chain(
     builder: &mut Builder<'_>,
     activation: Value,
     weights: Value,
@@ -1700,20 +1651,7 @@ pub(crate) fn packed_projection(
         builder.named_shader(
             [(c"experts", output), (c"coefficients", coefficients)],
             shape,
-            r#"
-MAIN_FUNCTION($0) {
-  int token = ucl::GetGlobalId<0>();
-  int slice = ucl::GetGlobalId<2>();
-  if (token >= args.output.Width() || slice >= args.output.Slices()) return;
-  float4 result = ucl::Init<float4>(0.0f);
-  int count = args.coefficients.Channels();
-  for (int selection = 0; selection < count; ++selection) {
-    float coefficient = args.coefficients.Read(token, 0, selection / 4)[selection % 4];
-    result += args.experts.Read(token * count + selection, 0, slice) * coefficient;
-  }
-  args.output.Write(result, token, 0, slice);
-}
-"#,
+            crate::packed_grouped::MIXTURE_SHADER,
         )?
     } else {
         output

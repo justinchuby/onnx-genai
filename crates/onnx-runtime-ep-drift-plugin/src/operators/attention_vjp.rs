@@ -496,6 +496,7 @@ fn compile(api: &Api, dims: [i32; 16]) -> Result<crate::drift::HostExecutable> {
             batches: mb,
             heads: mh,
             scalar: mk == 1,
+            boolean: false,
         })
     } else {
         None

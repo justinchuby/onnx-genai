@@ -123,7 +123,7 @@ impl Spec {
         }
     }
 
-    pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
+    pub(super) fn rms(node: &Node, opset: u64, rank: usize) -> Option<Self> {
         let simplified = match node.op_type.as_str() {
             "RMSNormalization" if node.is_default_domain() && opset >= 23 => false,
             "SimplifiedLayerNormalization"
@@ -146,24 +146,248 @@ impl Spec {
             Some(Some(16)) if !simplified => 2,
             _ => return None,
         };
+        let ([Some(_), Some(_)], [Some(_), stats @ ..]) =
+            (node.inputs.as_slice(), node.outputs.as_slice())
+        else {
+            return None;
+        };
+        if stats.len() > usize::from(simplified) || rank == 0 || (simplified && rank > 4) {
+            return None;
+        }
+        let axis = match node.attr("axis") {
+            Some(axis) => axis.as_int()?,
+            None => -1,
+        };
+        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
+        Some(Self {
+            kind: Kind::Rms { simplified, stash },
+            axis,
+            epsilon: Self::epsilon(node)?,
+            bias: false,
+            outputs: node.outputs.iter().map(Option::is_some).collect(),
+        })
+    }
+
+    pub(crate) fn emit_graph_rms(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        scale: &crate::drift::builder::Value,
+        wire_axes: &[usize],
+        subgroup: bool,
+    ) -> Result<crate::drift::builder::Value> {
+        self.emit_graph_gated_rms(builder, x, scale, None, wire_axes, subgroup)
+    }
+
+    pub(crate) fn emit_graph_gated_rms(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        scale: &crate::drift::builder::Value,
+        gate: Option<(&crate::drift::builder::Value, Option<&str>)>,
+        wire_axes: &[usize],
+        subgroup: bool,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Binary, Scalar, Tensor, Unary};
+        if !matches!(
+            self.kind,
+            Kind::Rms {
+                simplified: false,
+                stash: 0
+            }
+        ) {
+            return Err(self.failure("whole-graph RMS requires the FP32 stash type"));
+        }
+        let axes = wire_axes.iter().enumerate().fold(0, |mask, (slot, &axis)| {
+            mask | (u32::from(axis >= self.axis) << (4 - wire_axes.len() + slot))
+        });
+        let [batch, height, width, channels] = x.shape();
+        // Keep very wide rows on the native tiled reduction. Within this
+        // range one subgroup can normalize a row without global scratch.
+        const MAX_SUBGROUP_CHANNELS: i32 = 2048;
+        if subgroup
+            && channels <= MAX_SUBGROUP_CHANNELS
+            && axes == 8
+            && channels % 4 == 0
+            && scale.shape() == [1, 1, 1, channels]
+            && builder.supports_x_workgroup(32)?
+            && let Some(planes) = batch.checked_mul(height)
+        {
+            let epilogue = if let Some((_, read)) = gate {
+                let read = read.unwrap_or("float4 gate = args.gate.Read(x, y, slice, batch);");
+                // These were separate FP32 outputs before fusion. Retain each
+                // original rounding point under Metal's fast-math compilation.
+                format!(
+                    r#"
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float4 normalized = (value / ucl::Init<float4>(rms)) * scale;
+      {read}
+      float4 sigmoid = 1.0f / (1.0f + exp(-gate));
+      result = normalized * sigmoid;
+    }}
+"#
+                )
+            } else {
+                "float4 result = (value / ucl::Init<float4>(rms)) * scale;".to_owned()
+            };
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int plane = ucl::GetGlobalId<2>();
+  int y = plane % {height};
+  int batch = plane / {height};
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int slice = lane; slice < {channels} / 4; slice += 32) {{
+    float4 value = args.input.Read(x, y, slice, batch);
+    sum += value * value;
+  }}
+  float total = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
+  float rms = sqrt(total / float({channels}) + ucl::Reinterpret<uint, float>({epsilon}u));
+  for (int slice = lane; slice < {channels} / 4; slice += 32) {{
+    float4 value = args.input.Read(x, y, slice, batch);
+    float4 scale = args.scale.Read(0, 0, slice);
+    {epilogue}
+    args.output.Write(result, x, y, slice, batch);
+  }}
+}}
+"#,
+                epsilon = self.epsilon.to_bits()
+            );
+            let mut inputs = vec![(c"input", x), (c"scale", scale)];
+            if let Some((gate, read)) = gate {
+                if read.is_none() && gate.shape() != x.shape() {
+                    return Err(
+                        self.failure("gated RMS expects the same gate and activation extents")
+                    );
+                }
+                inputs.push((c"gate", gate));
+            }
+            // SAFETY: each subgroup owns exactly one row, with disjoint
+            // channel slices and matched scale and activation extents.
+            return Ok(unsafe {
+                builder.shader(
+                    &source,
+                    &inputs,
+                    &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                    Some([32, width as u32, planes as u32]),
+                    Some([32, 1, 1]),
+                )
+            }?[0]
+                .clone());
+        }
+        if gate.is_some() {
+            return Err(self.failure("gated RMS requires subgroup normalization"));
+        }
+        let deviation = self.rms_deviation(builder, x, axes)?;
+        let normalized = builder.binary(Binary::Div, x, &deviation)?;
+        builder.binary(Binary::Mul, &normalized, scale)
+    }
+
+    fn rms_deviation(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        axes: u32,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Binary, Reduction, Scalar, Tensor, Unary};
+        let square = builder.binary(Binary::Mul, x, x)?;
+        let mean = if axes == 0 {
+            square
+        } else {
+            builder.reduce(Reduction::Mean, &square, axes)?
+        };
+        let epsilon = builder.constant(
+            Tensor::new([1; 4], Scalar::F32)?,
+            &self.epsilon.to_le_bytes(),
+        )?;
+        let stable = builder.binary(Binary::Add, &mean, &epsilon)?;
+        builder.unary(Unary::Sqrt, &stable)
+    }
+
+    pub(crate) fn emit_flat_grouped_rms(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        scale: &crate::drift::builder::Value,
+        streams: i32,
+        width: i32,
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let grouped = builder.reshape(x, [1, 1, streams, width])?;
+        let deviation = self.rms_deviation(builder, &grouped, 1 << 3)?;
+        let slices = width / 4;
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= {streams} * {slices}) return;
+  int stream = slice / {slices};
+  float4 value = args.input.Read(0, 0, slice);
+  float rms = args.deviation.Read(stream, 0, 0).x;
+  float4 scale = args.scale.Read(stream, 0, slice % {slices});
+  float4 result;
+  {{
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float4 normalized = value / ucl::Init<float4>(rms);
+    result = normalized * scale;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+        );
+        // The matched graph has disjoint, float4-aligned groups and the
+        // original reduction supplies each group's deviation.
+        Ok(unsafe {
+            builder.shader(
+                &source,
+                &[(c"input", x), (c"deviation", &deviation), (c"scale", scale)],
+                &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                Some([(streams * slices) as u32, 1, 1]),
+                Some([32, 1, 1]),
+            )
+        }?[0]
+            .clone())
+    }
+
+    fn rms_layout_supported<D>(
+        &self,
+        input: &[D],
+        scale: &[D],
+        extent: impl Fn(&D) -> Option<usize>,
+    ) -> bool {
+        input.len() <= 4
+            || (self.axis + 1 == input.len()
+                && scale.iter().rev().skip(1).all(|dim| extent(dim) == Some(1)))
+    }
+
+    pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
         let ([Some(x), Some(scale)], [Some(y), stats @ ..]) =
             (node.inputs.as_slice(), node.outputs.as_slice())
         else {
             return None;
         };
-        if stats.len() > usize::from(simplified) {
-            return None;
-        }
         let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
+        let spec = Self::rms(node, opset, x.shape.len())?;
+        let Kind::Rms { simplified, stash } = spec.kind else {
+            return None;
+        };
         let x_storage = storage(x.dtype)?;
         let scale_storage = storage(scale.dtype)?;
         if x_storage == 0 && scale_storage == 0 && stash == 0 {
             // Use the existing FP32 normalization and fusion lane.
             return None;
         }
+        if !spec.rms_layout_supported(&x.shape, &scale.shape, |dim| dim.as_static()) {
+            return None;
+        }
         let expected_y = if simplified { x.dtype } else { scale.dtype };
         if y.dtype != expected_y
-            || !(1..=4).contains(&x.shape.len())
             || !bias_broadcasts(&scale.shape, &x.shape, |dim| dim.as_static())
             || stats
                 .iter()
@@ -172,18 +396,7 @@ impl Spec {
         {
             return None;
         }
-        let axis = match node.attr("axis") {
-            Some(axis) => axis.as_int()?,
-            None => -1,
-        };
-        let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], x.shape.len()).ok()?[0];
-        Some(Self {
-            kind: Kind::Rms { simplified, stash },
-            axis,
-            epsilon: Self::epsilon(node)?,
-            bias: false,
-            outputs: node.outputs.iter().map(Option::is_some).collect(),
-        })
+        Some(spec)
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
@@ -307,6 +520,29 @@ impl Spec {
             | i32::from(self.outputs.get(1) == Some(&true)) << 1
             | i32::from(self.outputs.get(2) == Some(&true)) << 2
     }
+}
+
+pub(super) fn supports_rms_fp32(
+    node: &Node,
+    opset: u64,
+    shapes: &[Shape],
+    dtypes: &[DataType],
+) -> bool {
+    let [x, scale] = shapes else {
+        return false;
+    };
+    dtypes == [DataType::Float32; 2]
+        && Spec::rms(node, opset, x.len()).is_some_and(|spec| {
+            spec.rms_layout_supported(x, scale, |dim| dim.as_static())
+                && matches!(
+                    spec.kind,
+                    Kind::Rms {
+                        simplified: false,
+                        stash: 0
+                    }
+                )
+        })
+        && bias_broadcasts(scale, x, |dim| dim.as_static())
 }
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
@@ -543,6 +779,21 @@ impl Kernel for Normalization {
             return Ok(());
         }
         let (input, scale_dims, bias_dims) = match self.spec.kind {
+            Kind::Rms { .. } if x.shape.len() > 4 => {
+                if !self
+                    .spec
+                    .rms_layout_supported(x.shape, scale.shape, |extent| Some(*extent))
+                {
+                    return Err(self.spec.failure(
+                        "high-rank RMS requires final-axis reduction and row-shared Scale",
+                    ));
+                }
+                (
+                    [1, 1, rows, columns],
+                    [1, 1, 1, count(scale.shape)?],
+                    [1; 4],
+                )
+            }
             Kind::Layer | Kind::Rms { .. } => (
                 concrete(x.shape)?,
                 concrete(scale.shape)?,

@@ -465,3 +465,14 @@ pub struct NxrtDriftApiV5 {
 unsafe extern "C" {
     pub fn nxrt_drift_api_v5() -> *const NxrtDriftApiV5;
 }
+
+unsafe extern "C" {
+    pub fn nxrt_drift_borrow_host_buffer_v1(
+        arg1: *mut NxrtDriftDevice,
+        data: *mut ::std::os::raw::c_void,
+        bytes: usize,
+        writable: u32,
+        out: *mut *mut NxrtDriftBuffer,
+        arg2: NxrtDriftError,
+    ) -> NxrtDriftStatus;
+}

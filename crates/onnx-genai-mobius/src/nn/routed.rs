@@ -441,7 +441,8 @@ mod tests {
         let flattened = producer(softmax.inputs[0].unwrap());
         assert_eq!(flattened.op_type, "Flatten");
         let router = producer(flattened.inputs[0].unwrap());
-        assert_eq!(router.op_type, "MatMul");
+        assert_eq!(router.op_type, "Gemm");
+        assert_eq!(router.attr("transB").and_then(Attribute::as_int), Some(1));
         assert_eq!(router.inputs[0], Some(graph.inputs[0]));
         assert_eq!(
             graph

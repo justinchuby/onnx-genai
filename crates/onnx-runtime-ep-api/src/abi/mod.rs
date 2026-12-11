@@ -713,14 +713,55 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         for node in supported {
             membership[node.as_usize()] = true;
         }
+        Ok(self.group_claimed_nodes(&membership, UnionFind::new(node_count)))
+    }
 
+    /// Coalesce already admitted, disjoint claims for the same provider.
+    /// Each source claim stays intact and the condensed graph stays acyclic.
+    /// The caller must revalidate the compiled boundary of expanded claims.
+    pub fn coalesce_claims(&self, claims: &[SubgraphClaim]) -> Option<Vec<SubgraphClaim>> {
+        let count = self.view.nodes().len();
+        let mut membership = vec![false; count];
+        let mut partitions = UnionFind::new(count);
+        let ep = claims.first()?.ep_id;
+        for claim in claims {
+            if claim.ep_id != ep || claim.meta_def.is_some() {
+                return None;
+            }
+            let (first, rest) = claim.node_ids.split_first()?;
+            let first = self.view.node_index(*first)?.as_usize();
+            if std::mem::replace(&mut membership[first], true) {
+                return None;
+            }
+            for &node in rest {
+                let node = self.view.node_index(node)?.as_usize();
+                if std::mem::replace(&mut membership[node], true) {
+                    return None;
+                }
+                partitions.union(first, node);
+            }
+        }
+        if !self.condensed_graph_is_acyclic(&partitions) {
+            return None;
+        }
+        let mut grouped = self.group_claimed_nodes(&membership, partitions);
+        for claim in &mut grouped {
+            claim.ep_id = ep;
+        }
+        Some(grouped)
+    }
+
+    fn group_claimed_nodes(
+        &self,
+        membership: &[bool],
+        mut partitions: UnionFind,
+    ) -> Vec<SubgraphClaim> {
         // Fuse adjacent supported nodes, but only when the merge keeps the
         // partition convex. Two supported nodes may share a claim only if
         // merging their partitions introduces no directed path that leaves the
         // claim, passes through an excluded (e.g. unsupported) node, and
         // re-enters it. Such a non-convex partition would form a dependency
         // cycle with the excluded node and be unschedulable.
-        let mut partitions = UnionFind::new(node_count);
         for node in self.view.nodes() {
             if !membership[node.as_usize()] {
                 continue;
@@ -754,14 +795,14 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             }
             component.push(node);
         }
-        Ok(order
+        order
             .into_iter()
             .map(|root| {
                 let mut component = components.remove(&root).expect("root has a component");
                 component.sort_unstable();
                 self.claim_for_component(&component)
             })
-            .collect())
+            .collect()
     }
 
     /// Whether fusing the partitions containing `left` and `right` keeps every

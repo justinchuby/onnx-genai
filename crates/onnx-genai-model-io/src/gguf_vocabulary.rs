@@ -347,9 +347,9 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
             tokens.len()
         )));
     }
-    let mut vocab = Map::new();
+    let mut vocab = BTreeMap::new();
     for (id, token) in tokens.iter().enumerate() {
-        if vocab.insert(token.to_string(), json!(id)).is_some() {
+        if vocab.insert(token.as_ref(), id).is_some() {
             return Err(error(format!(
                 "GGUF tokenizer.ggml.tokens repeats {token:?} at ID {id}; restore unique token spellings so IDs remain unambiguous"
             )));
@@ -359,7 +359,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     // without an unknown token could silently omit unsupported input bytes.
     for byte in 0..=u8::MAX {
         let symbol = crate::gguf_byte_bpe::alphabet_symbol(byte).to_string();
-        if !vocab.contains_key(&symbol) {
+        if !vocab.contains_key(symbol.as_str()) {
             return Err(error(format!(
                 "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"
             )));
@@ -473,15 +473,79 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
         clean_spaces: flag(facts, "tokenizer.ggml.clean_spaces", profile.clean_spaces)?,
     };
     let resolved_bos = policy.bos_token_id;
-    let mut json = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":pre},"post_processor":processor,"decoder":{"type":"Sequence","decoders":decoders},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":profile.ignore_merges,"vocab":vocab,"merges":merges}});
-    let encoder = json["model"].take();
-    json["model"] =
-        json!({"type":"GgufByteBPE","encoder":encoder,"tokens":tokens,"decode_policy":policy});
-    let bytes = serde_json::to_vec(&json).map_err(|e| {
+    #[derive(serde::Serialize)]
+    struct Encoder<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        dropout: Option<f32>,
+        unk_token: Option<&'a str>,
+        continuing_subword_prefix: Option<&'a str>,
+        end_of_word_suffix: Option<&'a str>,
+        fuse_unk: bool,
+        byte_fallback: bool,
+        ignore_merges: bool,
+        vocab: BTreeMap<&'a str, usize>,
+        merges: Vec<&'a str>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Model<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        encoder: Encoder<'a>,
+        tokens: &'a [std::borrow::Cow<'a, str>],
+        decode_policy: crate::TokenEventDecodePolicy,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Document<'a> {
+        version: &'static str,
+        truncation: (),
+        padding: (),
+        added_tokens: Vec<Value>,
+        normalizer: (),
+        pre_tokenizer: Value,
+        post_processor: Value,
+        decoder: Value,
+        model: Model<'a>,
+    }
+
+    // Serialize the large vocabulary and merge tables directly from borrowed
+    // metadata. Passing either through json! builds an owned tree of Values.
+    drop(unique);
+    let document = Document {
+        version: "1.0",
+        truncation: (),
+        padding: (),
+        added_tokens: added,
+        normalizer: (),
+        pre_tokenizer: json!({"type":"Sequence","pretokenizers":pre}),
+        post_processor: processor,
+        decoder: json!({"type":"Sequence","decoders":decoders}),
+        model: Model {
+            kind: "GgufByteBPE",
+            encoder: Encoder {
+                kind: "BPE",
+                dropout: None,
+                unk_token: None,
+                continuing_subword_prefix: None,
+                end_of_word_suffix: None,
+                fuse_unk: false,
+                byte_fallback: false,
+                ignore_merges: profile.ignore_merges,
+                vocab,
+                merges,
+            },
+            tokens: &tokens,
+            decode_policy: policy,
+        },
+    };
+    let bytes = serde_json::to_vec(&document).map_err(|e| {
         error(format!(
             "construct GGUF byte-BPE tokenizer {origin}: {e}; restore valid vocabulary facts"
         ))
     })?;
+    drop(document);
     let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
     if let Ok(facts) = &mut token_facts {
         facts.bos_token_id = resolved_bos;

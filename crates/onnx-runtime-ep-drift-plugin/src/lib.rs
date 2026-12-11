@@ -40,6 +40,8 @@ mod causal_conv;
 mod col2im;
 #[path = "operators/compress.rs"]
 mod compress;
+#[path = "operators/concat.rs"]
+mod concat;
 #[path = "operators/deform_conv.rs"]
 mod deform_conv;
 #[path = "operators/det.rs"]
@@ -55,6 +57,8 @@ mod dropout;
 mod einsum;
 #[path = "operators/elementary_contrib.rs"]
 mod elementary_contrib;
+#[path = "operators/elementwise.rs"]
+mod elementwise;
 #[path = "operators/eye_like.rs"]
 mod eye_like;
 #[path = "operators/feature_vectorizer.rs"]
@@ -177,6 +181,8 @@ mod word_buffer;
 #[path = "operators/word_gather.rs"]
 mod word_gather;
 
+#[path = "operators/runtime_geometry.rs"]
+mod runtime_geometry;
 pub mod shared_tensor;
 #[path = "operators/shrink.rs"]
 mod shrink;
@@ -206,6 +212,10 @@ use repeat::*;
 use select::*;
 use trilu::*;
 use word_layout::*;
+
+fn whole_partition_enabled() -> bool {
+    std::env::var_os("NXRT_DRIFT_COMPILE_PARTITION").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
 const MAX_HOST_LAYOUT_BYTES: usize = 32 * 1024;
@@ -522,7 +532,7 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         ),
         "Softplus" => (
             Lowering::Elementwise {
-                code: 51,
+                code: unary_shader::SOFTPLUS_OPCODE,
                 inputs: 1,
             },
             1,
@@ -656,44 +666,16 @@ fn bhwc(shape: &[usize]) -> Option<[i32; 4]> {
 }
 
 struct ConcatShape {
-    inputs: Vec<[i32; 4]>,
     output: Vec<usize>,
-    native_output: [i32; 4],
     axis: i32,
 }
 
 fn concat_shape(node: &Node, shapes: &[Vec<usize>]) -> Option<ConcatShape> {
-    let first = shapes.first()?;
-    let rank = first.len();
-    if !(1..=4).contains(&rank) {
-        return None;
-    }
-    let axis = node.attr("axis")?.as_int()?;
-    let axis = usize::try_from(if axis < 0 { axis + rank as i64 } else { axis }).ok()?;
-    let mut output = first.clone();
-    *output.get_mut(axis)? = 0;
-    let mut inputs = Vec::new();
-    for shape in shapes {
-        if shape.len() != rank
-            || shape
-                .iter()
-                .zip(first)
-                .enumerate()
-                .any(|(dim, (a, b))| dim != axis && a != b)
-        {
-            return None;
-        }
-        if shape[axis] > 0 {
-            inputs.push(bhwc(shape)?);
-            output[axis] = output[axis].checked_add(shape[axis])?;
-        }
-    }
-    let native_output = bhwc(&output)?;
+    let (axis, output) = concat::output_shape(node.attr("axis")?.as_int()?, shapes)?;
+    bhwc(&output)?;
     Some(ConcatShape {
-        inputs,
+        axis: (4 - output.len() + axis) as i32,
         output,
-        native_output,
-        axis: (4 - rank + axis) as i32,
     })
 }
 
@@ -1007,6 +989,7 @@ impl ExecutionProvider for DriftProvider {
             ));
         }
         passes.push(Box::new(region::FuseRegions));
+        passes.push(Box::new(elementwise::FuseSigmoidMul));
         passes
     }
 
@@ -1052,6 +1035,33 @@ impl ExecutionProvider for DriftProvider {
             claims.extend(compiler.claim_graph(graph, &self.control_flow_leaf())?);
         }
         Ok(claims)
+    }
+
+    fn admits_whole_partition(&self, graph: &onnx_runtime_ir::Graph) -> bool {
+        whole_partition_enabled() && drift::graph::admits_source(graph)
+    }
+
+    fn compile_claimed_partition(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+    ) -> Result<Option<Box<dyn Kernel>>> {
+        if !whole_partition_enabled() {
+            return Ok(None);
+        }
+        drift::graph::prepare(self.backend.primitive_api.clone(), graph).map(Some)
+    }
+
+    fn get_tensor_body_kernel(
+        &self,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+    ) -> Result<Box<dyn Kernel>> {
+        if request.output_storage != onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided {
+            return Err(EpError::KernelFailed(
+                "ML Drift tensor body requires caller-provided boundary outputs".into(),
+            ));
+        }
+        let graph = request.isolate()?;
+        drift::graph::prepare(self.backend.primitive_api.clone(), &graph)
     }
 
     fn get_graph_kernel(
@@ -1379,6 +1389,15 @@ impl ExecutionProvider for DriftProvider {
                     output_layouts: vec![TensorLayout::contiguous()],
                 },
                 Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if packed_codecs::is_dequantize_gather(node, opset) {
+            return if packed_codecs::dequantize_gather_admit(node, shapes, dtypes) {
+                contiguous_matmul()
+            } else {
+                KernelMatch::unsupported(
+                    "ML Drift DequantizePackedGather needs a supported packed row format and signed integer indices",
+                )
             };
         }
         if packed_codecs::is_dequantize(node, opset) {
@@ -1746,16 +1765,192 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if matches!(opcode(node, opset), Some(Lowering::MatMul))
-            && dtypes == [DataType::Float32, DataType::Float32]
+            && dtypes == [DataType::Float32; 2]
             && let [left, right] = shapes
-            && left.len() >= 2
-            && left.iter().any(|dim| dim.as_static().is_none())
-            && let [inner, columns] = right.as_slice()
-            && let (Some(inner), Some(columns)) = (inner.as_static(), columns.as_static())
-            && left.last().and_then(|dim| dim.as_static()) == Some(inner)
-            && checked_dims(&[inner, columns]).is_some()
+            && let [prefix @ .., _, inner] = left.as_slice()
+            && let [right_prefix @ .., right_inner, _] = right.as_slice()
+            && (prefix == right_prefix
+                || (right_prefix.len() <= prefix.len()
+                    && right_prefix.iter().all(|dim| dim.as_static() == Some(1))))
+            && match (inner.as_static(), right_inner.as_static()) {
+                (Some(inner), Some(right)) => inner == right && inner != 0,
+                _ => inner == right_inner,
+            }
+            && shapes.iter().flatten().any(|dim| dim.as_static().is_none())
         {
             return contiguous_matmul();
+        }
+        let dynamic_support = if bitwise::integer_arithmetic(node, opset).is_some()
+            && dtypes == [DataType::Int64; 2]
+        {
+            Some((
+                shapes.iter().all(|shape| shape.len() <= 4)
+                    && elementwise::supports(2, shapes, &[DataType::Float32; 2]),
+                "ML Drift INT64 arithmetic needs compatible broadcast shapes of rank at most four",
+            ))
+        } else if bitwise::Bitwise::opcode(node, opset).is_some()
+            && shapes.iter().flatten().any(|dim| dim.as_static().is_none())
+        {
+            Some((
+                bitwise::Bitwise::supports_shapes(node, opset, shapes, dtypes),
+                "ML Drift bitwise and Mod need supported dtypes and compatible rank at most four",
+            ))
+        } else if bitwise::integer_arithmetic(node, opset).is_some()
+            && dtypes == [DataType::Float32; 2]
+        {
+            Some((
+                elementwise::supports(2, shapes, dtypes),
+                "ML Drift FP32 pointwise arithmetic needs compatible broadcast shapes",
+            ))
+        } else if slice::is_slice(node, opset) {
+            Some((
+                slice::supports(node, shapes, dtypes),
+                "ML Drift Slice needs rank 1–4 FP32 or INT64 data and equally sized INT64 bound vectors",
+            ))
+        } else if gather_elements::is_gather_elements(node, opset) {
+            Some((
+                gather_elements::supports(node, shapes, dtypes),
+                "ML Drift GatherElements needs compatible rank 1–4 whole-word data and INT32 or INT64 indices",
+            ))
+        } else if scatter::is_scatter_elements(node, opset) {
+            Some((
+                scatter::supports_elements(node, opset, shapes, dtypes),
+                "ML Drift ScatterElements needs compatible data, indices, updates and reduction",
+            ))
+        } else if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
+            Some((
+                reduction.supports(shapes, dtypes),
+                "ML Drift reduction needs supported data and compatible integer axes",
+            ))
+        } else if let Some(select) = SelectOp::for_node(node, opset) {
+            Some((
+                select.supports(shapes, dtypes),
+                "ML Drift comparison or Where needs compatible broadcast inputs",
+            ))
+        } else if matches!(opcode(node, opset), Some(Lowering::Concat)) {
+            Some((
+                concat::supports(node, shapes, dtypes),
+                "ML Drift Concat needs compatible rank 1–4 FP32 or INT64 inputs",
+            ))
+        } else if node.is_default_domain() && node.op_type == "RMSNormalization" {
+            Some((
+                layer_normalization::supports_rms_fp32(node, opset, shapes, dtypes),
+                "ML Drift FP32 RMSNormalization needs a valid axis and scale broadcast",
+            ))
+        } else if elementwise::sigmoid_mul_slot(node, opset).is_some() {
+            Some((
+                elementwise::supports(2, shapes, dtypes),
+                "ML Drift SigmoidMul needs broadcastable FP32 inputs",
+            ))
+        } else if elementwise::swish_alpha(node, opset).is_some() {
+            Some((
+                elementwise::supports(1, shapes, dtypes),
+                "ML Drift Swish requires one FP32 input",
+            ))
+        } else if node.is_default_domain() && node.op_type == "TopK" {
+            Some((
+                shapes
+                    .first()
+                    .and_then(|shape| top_k::TopK::parse(node, opset, shape.len()))
+                    .is_some_and(|top_k| top_k.supports(node, opset, shapes, dtypes)),
+                "ML Drift TopK needs rank 1–4 supported data and an INT64 K",
+            ))
+        } else if matches!(
+            opcode(node, opset),
+            Some(Lowering::Layout(LayoutOp::Softmax))
+        ) {
+            Some((
+                matches!(shapes, [data] if (1..=4).contains(&data.len())
+                    && node.attr("axis").and_then(|value| value.as_int())
+                        .is_none_or(|axis| axis == -1 || axis == data.len() as i64 - 1))
+                    && dtypes == [DataType::Float32],
+                "ML Drift Softmax needs rank 1–4 FP32 data and the final axis",
+            ))
+        } else if let Some(attention) = attention::AttentionSpec::parse(node, opset) {
+            Some((
+                attention.supports(shapes, dtypes),
+                "ML Drift Attention needs valid FP32 activations and caches with an optional mask",
+            ))
+        } else if is_expand(node, opset) || is_tile(node, opset) {
+            Some((
+                repeat::supports(is_tile(node, opset), shapes, dtypes),
+                "ML Drift Expand or Tile needs compatible floating-point or INT64 data and a rank-one INT64 shape",
+            ))
+        } else if constant_fill(node, opset).is_some() {
+            Some((
+                dtypes == [DataType::Int64]
+                    && matches!(shapes, [shape] if shape.len() == 1 && shape[0].as_static().is_none_or(|rank| rank <= 4)),
+                "ML Drift ConstantOfShape needs a rank-one INT64 shape",
+            ))
+        } else if node.is_default_domain() && node.op_type == "Clip" {
+            Some((
+                region::Clip::supports(node, opset, shapes, dtypes),
+                "ML Drift Clip requires rank at most four FP32 data and scalar bounds",
+            ))
+        } else if node.is_default_domain() && node.op_type == "Gather" {
+            Some((
+                GatherShape::admit(node, opset, shapes, dtypes),
+                "ML Drift Gather needs whole-word data and signed integer indices",
+            ))
+        } else if node.is_default_domain() && node.op_type == "GatherND" {
+            Some((
+                GatherNd::admit(node, opset, shapes, dtypes),
+                "ML Drift GatherND needs whole-word data and supported signed tuple indices",
+            ))
+        } else if node.is_default_domain() && node.op_type == "Transpose" {
+            Some((
+                matches!(shapes, [input] if transpose::FlatTranspose::parse(
+                    node, opset, &[input.iter().map(|dim| dim.as_static().unwrap_or(1)).collect()]
+                ).is_some_and(|transpose| transpose.admits(dtypes))),
+                "ML Drift Transpose needs a valid permutation and supported storage",
+            ))
+        } else if node.is_default_domain() && node.op_type == "Pad" {
+            Some((
+                onnx_runtime_ir::pad::Parameters::parse(node, opset)
+                    .ok()
+                    .is_some_and(|spec| region::PadKernel::supports(&spec, shapes, dtypes)),
+                "ML Drift Pad needs rank at most four FP32 data and valid padding inputs",
+            ))
+        } else if let Some(target) = cast_target(node, opset) {
+            Some((
+                matches!(dtypes, [source] if cast_supported(*source, target))
+                    && matches!(shapes, [input] if cast_elements_or_empty(
+                        &[input.iter().map(|dim| dim.as_static().unwrap_or(1)).collect()]
+                    ).is_some()),
+                "ML Drift Cast needs a supported dtype conversion within GPU index capacity",
+            ))
+        } else if let Some(layout) = WordLayout::for_node(node, opset) {
+            Some((
+                layout.supports(shapes, dtypes),
+                "ML Drift layout needs FP32, INT64 or BOOL data and a rank-one INT64 parameter tensor for parameterized views",
+            ))
+        } else if let Some(Lowering::Elementwise { inputs, .. }) = opcode(node, opset)
+            && shapes
+                .iter()
+                .flatten()
+                .any(|dim| dim.as_static().is_none_or(|size| size == 0))
+        {
+            Some((
+                elementwise::supports(inputs, shapes, dtypes),
+                "ML Drift dynamic elementwise requires compatible FP32 input shapes",
+            ))
+        } else {
+            None
+        };
+        if let Some((supported, reason)) = dynamic_support {
+            return if supported {
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs.len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                }
+            } else {
+                KernelMatch::unsupported(reason)
+            };
         }
         let shapes = shapes
             .iter()
@@ -1773,9 +1968,6 @@ impl ExecutionProvider for DriftProvider {
                         .iter()
                         .zip(&node.inputs)
                         .all(|(dtype, slot)| slot.is_none() || *dtype == DataType::Float32);
-            }
-            if constant_fill(node, opset).is_some() {
-                return dtypes == [DataType::Int64] && fill_rank(shapes).is_some();
             }
             if let Some(scatter) = scatter::Scatter::parse(node, opset, shapes) {
                 return scatter.supports(dtypes);
@@ -1816,22 +2008,11 @@ impl ExecutionProvider for DriftProvider {
             if let Some(bitwise) = bitwise::Bitwise::parse(node, opset, shapes) {
                 return bitwise.supports(dtypes);
             }
-            if let Some(select) = SelectOp::for_node(node, opset) {
-                return dtypes == select.inputs() && select_shape(shapes).is_some();
-            }
             if let Some(trilu) = Trilu::for_node(node, opset) {
                 return trilu.accepts_dtypes(dtypes)
                     && trilu.geometry(shapes).zip(dtypes.first()).is_some_and(
                         |(geometry, dtype)| trilu.storage_bytes(geometry, *dtype).is_some(),
                     );
-            }
-            if slice::is_slice(node, opset) {
-                return slice::supports(node, shapes, dtypes);
-            }
-            if is_expand(node, opset) || is_tile(node, opset) {
-                return dtypes == [DataType::Float32, DataType::Int64]
-                    && expand_input_shape(shapes).is_some()
-                    && (!is_tile(node, opset) || shapes[1] == [shapes[0].len()]);
             }
             if is_cast_like(node, opset) {
                 return match (shapes, dtypes) {
@@ -1845,30 +2026,8 @@ impl ExecutionProvider for DriftProvider {
                     _ => false,
                 };
             }
-            if let Some(target) = cast_target(node, opset) {
-                return matches!(dtypes, [source] if cast_supported(*source, target))
-                    && cast_elements_or_empty(shapes).is_some();
-            }
-            if let Some(layout) = WordLayout::for_node(node, opset) {
-                return match dtypes {
-                    [data, DataType::Int64] if layout.has_parameters() => {
-                        layout.word_count(shapes, *data).is_some()
-                    }
-                    [data] if !layout.has_parameters() => {
-                        layout.word_count(shapes, *data).is_some()
-                    }
-                    _ => false,
-                };
-            }
-            if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
-                return reduction.supports(shapes, dtypes);
-            }
             if node.op_type == "GroupQueryAttention" {
                 return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
-                    .is_some_and(|spec| spec.supports(dtypes));
-            }
-            if node.op_type == "Attention" {
-                return attention::Attention::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
             if node.op_type == "RotaryEmbedding" {
@@ -1903,10 +2062,6 @@ impl ExecutionProvider for DriftProvider {
                 return affine_quantization::AffineQuantization::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
             }
-            if node.op_type == "TopK" {
-                return top_k::TopK::parse(node, opset, shapes)
-                    .is_some_and(|spec| spec.supports(node, opset, dtypes));
-            }
             if matches!(node.op_type.as_str(), "ArgMax" | "ArgMin") {
                 return float_inputs
                     && arg_reduce::ArgReduction::parse(node, opset, shapes).is_some();
@@ -1934,14 +2089,9 @@ impl ExecutionProvider for DriftProvider {
             ) {
                 return float_inputs && region::Normalization::new(node, opset, shapes).is_some();
             }
-            if node.op_type == "Clip" {
-                return region::Clip::new(node, opset, shapes)
-                    .is_some_and(|clip| clip.accepts_dtypes(dtypes));
-            }
             if matches!(
                 node.op_type.as_str(),
-                "Swish"
-                    | "SwiGLU"
+                "SwiGLU"
                     | "HardSigmoid"
                     | "LeakyRelu"
                     | "PRelu"
@@ -1959,16 +2109,8 @@ impl ExecutionProvider for DriftProvider {
                 return transpose::FlatTranspose::space_depth(node, opset, shapes)
                     .is_some_and(|spec| spec.admits(dtypes));
             }
-            if node.op_type == "GatherElements" {
-                return gather_elements::GatherElements::new(node, opset, shapes)
-                    .is_some_and(|spec| spec.supports(dtypes));
-            }
             if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool" | "LpPool") {
                 return float_inputs && region::WindowPool::new(node, opset, shapes).is_some();
-            }
-            if node.op_type == "GatherND" {
-                return GatherNd::new(node, opset, shapes)
-                    .is_some_and(|spec| spec.supports(dtypes));
             }
             if node.op_type == "Split" {
                 return onnx_runtime_ir::split::Split::parse(node, opset)
@@ -1979,23 +2121,11 @@ impl ExecutionProvider for DriftProvider {
                 return dtypes == [DataType::Float32, DataType::Int64]
                     && region::CenterCropPad::parse(node, opset, shapes).is_some();
             }
-            if node.op_type == "Pad" {
-                return onnx_runtime_ir::pad::Parameters::parse(node, opset)
-                    .ok()
-                    .is_some_and(|spec| region::PadKernel::admits(&spec, shapes, dtypes));
-            }
             if node.op_type == "ConvTranspose" {
                 return float_inputs && region::Deconvolution::new(node, shapes).is_some();
             }
-            if node.op_type == "Transpose" {
-                return transpose::FlatTranspose::parse(node, opset, shapes)
-                    .is_some_and(|spec| spec.admits(dtypes));
-            }
-            if let Some(gather) = GatherShape::parse(node, opset, shapes) {
-                return gather.supports(dtypes);
-            }
             match opcode(node, opset) {
-                Some(Lowering::Concat) => float_inputs && concat_shape(node, shapes).is_some(),
+                Some(Lowering::Concat) => false,
                 Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
                 Some(Lowering::Layout(op)) => {
                     float_inputs && layout_shape(op, node, opset, shapes).is_some()
@@ -2026,6 +2156,14 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some((integer, float)) = bitwise::integer_arithmetic(node, opset) {
+            return Ok(elementwise::prepare_word_arithmetic(
+                Arc::clone(&self.backend),
+                node.op_type.clone(),
+                float,
+                integer,
+            ));
+        }
         if metadata_op(node, opset) {
             return self.host.get_kernel(node, shapes, opset);
         }
@@ -2051,15 +2189,20 @@ impl ExecutionProvider for DriftProvider {
                 .prepare(node, Arc::clone(&self.backend));
         }
         if let Some(value) = constant_fill(node, opset) {
-            let rank = fill_rank(shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!("ML Drift cannot fill a constant for {shapes:?}"))
-            })?;
             return Ok(Box::new(FillKernel {
                 backend: Arc::clone(&self.backend),
-                rank,
                 value,
                 compiled: Mutex::new(None),
             }));
+        }
+        if scatter::is_scatter_elements(node, opset)
+            && shapes.iter().flatten().any(|&extent| extent == 0)
+        {
+            return Ok(scatter::prepare_elements(
+                node,
+                opset,
+                Arc::clone(&self.backend),
+            ));
         }
         if let Some(scatter) = scatter::Scatter::parse(node, opset, shapes) {
             return Ok(scatter.prepare(Arc::clone(&self.backend)));
@@ -2108,6 +2251,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_grouped::matches(node) {
             return packed_grouped::prepare(node, Arc::clone(&self.backend));
+        }
+        if packed_codecs::is_dequantize_gather(node, opset) {
+            return packed_codecs::prepare_dequantize_gather(node, Arc::clone(&self.backend));
         }
         if packed_codecs::is_dequantize(node, opset) {
             return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
@@ -2255,28 +2401,21 @@ impl ExecutionProvider for DriftProvider {
         if let Some(bit_cast) = bit_cast::BitCast::parse(node, opset, shapes) {
             return bit_cast.compile(&self.backend);
         }
-        if let Some(bitwise) = bitwise::Bitwise::parse(node, opset, shapes) {
-            return Ok(bitwise.prepare(Arc::clone(&self.backend)));
+        if bitwise::Bitwise::opcode(node, opset).is_some() {
+            let backend = Arc::clone(&self.backend);
+            let node = node.clone();
+            return Ok(runtime_geometry::prepare("bitwise or Mod", move |shapes| {
+                let spec = bitwise::Bitwise::parse(&node, opset, shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "ML Drift {} cannot broadcast input shapes {shapes:?}",
+                        node.op_type
+                    ))
+                })?;
+                Ok(spec.prepare(Arc::clone(&backend)))
+            }));
         }
         if let Some(select) = SelectOp::for_node(node, opset) {
-            let (output_shape, input_dims, output_dims) =
-                select_shape(shapes).ok_or_else(|| {
-                    EpError::KernelFailed(format!("ML Drift cannot broadcast {shapes:?}"))
-                })?;
-            return Ok(Box::new(SelectKernel {
-                graph: DeviceGraph {
-                    handle: select_shader::compile(
-                        &self.backend.builder_api,
-                        select_shader::Operation::Predicate(select),
-                        &input_dims,
-                        output_dims,
-                    )?,
-                    backend: Arc::clone(&self.backend),
-                },
-                select,
-                input_shapes: shapes.to_vec(),
-                output_shape,
-            }));
+            return Ok(select::prepare(select, Arc::clone(&self.backend)));
         }
         if let Some(trilu) = Trilu::for_node(node, opset) {
             let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {
@@ -2315,16 +2454,10 @@ impl ExecutionProvider for DriftProvider {
             )?));
         }
         if is_expand(node, opset) || is_tile(node, opset) {
-            let input_dims = expand_input_shape(shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!("ML Drift cannot expand inputs {shapes:?}"))
-            })?;
             return Ok(Box::new(RepeatKernel {
                 tile: is_tile(node, opset),
                 backend: Arc::clone(&self.backend),
                 host: self.host.get_kernel(node, shapes, opset)?,
-                input_shape: shapes[0].clone(),
-                input_dims,
-                rank: shapes[1][0],
                 compiled: Mutex::new(None),
             }));
         }
@@ -2334,52 +2467,27 @@ impl ExecutionProvider for DriftProvider {
                     "ML Drift CastLike requires two input shapes".into(),
                 ));
             };
-            let elements = WordLayout::Identity
-                .elements(std::slice::from_ref(data))
-                .ok_or_else(|| {
-                    EpError::KernelFailed(format!(
-                        "ML Drift CastLike cannot represent input shape {data:?}"
-                    ))
-                })?;
             return Ok(Box::new(CastLikeKernel {
+                input_shape: data.clone(),
                 copy: WordLayoutKernel {
                     backend: Arc::clone(&self.backend),
                     compiled: Mutex::new(None),
-                    elements,
                     layout: WordLayout::Identity,
-                    input_shape: data.clone(),
-                    parameter_count: None,
                 },
                 convert: Mutex::new(None),
             }));
         }
         if let Some(target) = cast_target(node, opset) {
-            let [input_shape] = shapes else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift Cast requires one input shape".into(),
-                ));
-            };
-            return Ok(Box::new(CastKernel {
-                backend: Arc::clone(&self.backend),
-                shape: input_shape.clone(),
-                target,
-                compiled: Mutex::new(None),
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Cast", move |shapes| {
+                cast::prepare_conversion(Arc::clone(&backend), target, shapes)
             }));
         }
         if let Some(layout) = WordLayout::for_node(node, opset) {
-            let elements = layout.elements(shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "ML Drift cannot copy {} inputs {shapes:?}",
-                    node.op_type
-                ))
-            })?;
             return Ok(Box::new(WordLayoutKernel {
                 layout,
                 backend: Arc::clone(&self.backend),
                 compiled: Mutex::new(None),
-                elements,
-                input_shape: shapes[0].clone(),
-                parameter_count: layout.has_parameters().then(|| shapes[1][0]),
             }));
         }
         if let Some(gate) = region::GatedOperation::parse(node, opset, shapes) {
@@ -2400,8 +2508,8 @@ impl ExecutionProvider for DriftProvider {
         if let Some(spec) = group_query_attention::GroupQueryAttention::parse(node, opset, shapes) {
             return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
-        if let Some(spec) = attention::Attention::parse(node, opset, shapes) {
-            return spec.compile(Arc::clone(&self.backend));
+        if let Some(spec) = attention::AttentionSpec::parse(node, opset) {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if block_fp4_matmul::matches(node, opset) {
             return block_fp4_matmul::prepare(node, Arc::clone(&self.backend));
@@ -2439,8 +2547,11 @@ impl ExecutionProvider for DriftProvider {
         if let Some(spec) = affine_quantization::AffineQuantization::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
         }
-        if let Some(top_k) = top_k::TopK::parse(node, opset, shapes) {
-            return Ok(top_k.prepare(Arc::clone(&self.backend), &shapes[0]));
+        if let Some(top_k) = shapes
+            .first()
+            .and_then(|shape| top_k::TopK::parse(node, opset, shape.len()))
+        {
+            return Ok(top_k.prepare(Arc::clone(&self.backend)));
         }
         if let Some(arg) = arg_reduce::ArgReduction::parse(node, opset, shapes) {
             return arg.compile(Arc::clone(&self.backend), shapes[0].clone());
@@ -2457,11 +2568,38 @@ impl ExecutionProvider for DriftProvider {
         if let Some(skip) = region::SkipNormalization::parse(node, opset, shapes) {
             return skip.compile(&self.backend);
         }
+        if node.is_default_domain()
+            && node.op_type == "RMSNormalization"
+            && let Some(spec) = shapes
+                .first()
+                .and_then(|shape| layer_normalization::Spec::rms(node, opset, shape.len()))
+        {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
+        }
         if let Some(normalization) = region::Normalization::new(node, opset, shapes) {
             return normalization.compile(&self.backend, shapes);
         }
-        if let Some(clip) = region::Clip::new(node, opset, shapes) {
-            return clip.compile(&self.backend);
+        if node.is_default_domain() && node.op_type == "Clip" {
+            let node = node.clone();
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Clip", move |shapes| {
+                region::Clip::new(&node, opset, shapes)
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "ML Drift Clip cannot bind shapes {shapes:?}"
+                        ))
+                    })?
+                    .compile(&backend)
+            }));
+        }
+        if let Some(slot) = elementwise::sigmoid_mul_slot(node, opset) {
+            return Ok(elementwise::prepare_sigmoid_mul(
+                Arc::clone(&self.backend),
+                slot,
+            ));
+        }
+        if let Some(alpha) = elementwise::swish_alpha(node, opset) {
+            return Ok(elementwise::prepare_swish(Arc::clone(&self.backend), alpha));
         }
         if let Some(activation) = region::Activation::new(node, opset, shapes) {
             return activation.compile(&self.backend, shapes);
@@ -2472,14 +2610,24 @@ impl ExecutionProvider for DriftProvider {
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
             return Ok(permutation.prepare(Arc::clone(&self.backend), None));
         }
-        if let Some(elements) = gather_elements::GatherElements::new(node, opset, shapes) {
-            return elements.compile(&self.backend, shapes);
+        if gather_elements::is_gather_elements(node, opset) {
+            return gather_elements::prepare(node, shapes, Arc::clone(&self.backend));
         }
         if let Some(pool) = region::WindowPool::new(node, opset, shapes) {
             return pool.compile(&self.backend, shapes);
         }
-        if let Some(gather_nd) = GatherNd::new(node, opset, shapes) {
-            return gather_nd.compile(&self.backend, shapes);
+        if node.is_default_domain() && node.op_type == "GatherND" {
+            let node = node.clone();
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("GatherND", move |shapes| {
+                GatherNd::new(&node, opset, shapes)
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "ML Drift GatherND cannot bind shapes {shapes:?}"
+                        ))
+                    })?
+                    .compile(&backend, shapes)
+            }));
         }
         if node.op_type == "Split" {
             let spec = onnx_runtime_ir::split::Split::parse(node, opset)
@@ -2492,12 +2640,17 @@ impl ExecutionProvider for DriftProvider {
         if node.op_type == "Pad" {
             let spec = onnx_runtime_ir::pad::Parameters::parse(node, opset)
                 .map_err(|reason| EpError::KernelFailed(reason.into()))?;
-            return region::PadKernel::prepare(Arc::clone(&self.backend), spec, shapes);
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Pad", move |shapes| {
+                region::PadKernel::prepare(Arc::clone(&backend), spec.clone(), shapes)
+            }));
         }
         if let Some(transposed) = region::Deconvolution::new(node, shapes) {
             return transposed.compile(&self.backend, shapes);
         }
-        if let Some(shape) = GatherShape::parse(node, opset, shapes) {
+        if !shapes.iter().flatten().any(|&extent| extent == 0)
+            && let Some(shape) = GatherShape::parse(node, opset, shapes)
+        {
             // A small integer vector (such as Shape output) already lives in
             // host memory. Copying at most 64 words there avoids a synchronous
             // device round trip for a metadata-sized operation.
@@ -2515,6 +2668,23 @@ impl ExecutionProvider for DriftProvider {
                 host_lookup,
             }));
         }
+        if node.is_default_domain() && node.op_type == "Gather" {
+            let node = node.clone();
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Gather", move |shapes| {
+                let shape = GatherShape::parse(&node, opset, shapes).ok_or_else(|| {
+                    EpError::KernelFailed(format!("ML Drift Gather cannot bind shapes {shapes:?}"))
+                })?;
+                Ok(Box::new(GatherKernel {
+                    backend: Arc::clone(&backend),
+                    compiled: Mutex::new(None),
+                    shape,
+                    input_shapes: shapes.to_vec(),
+                    immutable_table: false,
+                    host_lookup: None,
+                }))
+            }));
+        }
         let lowering = opcode(node, opset).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift cannot compile {} at opset {opset}",
@@ -2522,26 +2692,27 @@ impl ExecutionProvider for DriftProvider {
             ))
         })?;
         if matches!(lowering, Lowering::Concat) {
-            let shape = concat_shape(node, shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!("ML Drift cannot concatenate inputs {shapes:?}"))
-            })?;
-            let handle = region::builder::concat(
-                &self.backend.builder_api,
-                &shape.inputs,
-                shape.native_output,
-                shape.axis as usize,
-            )?;
-            return Ok(Box::new(DriftKernel {
-                handle,
-                output_shapes: vec![Some(shape.output)],
-                input_shapes: shapes.to_vec(),
+            return concat::prepare(node, Arc::clone(&self.backend));
+        }
+        if node.is_default_domain() && node.op_type == "Transpose" {
+            let backend = Arc::clone(&self.backend);
+            let host = self.host.clone();
+            let node = node.clone();
+            return Ok(runtime_geometry::prepare("Transpose", move |shapes| {
+                let transpose =
+                    transpose::FlatTranspose::parse(&node, opset, shapes).ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "ML Drift Transpose cannot bind permutation to shapes {shapes:?}"
+                        ))
+                    })?;
+                Ok(transpose.prepare(
+                    Arc::clone(&backend),
+                    Some(host.get_kernel(&node, shapes, opset)?),
+                ))
             }));
         }
-        if let Some(transpose) = transpose::FlatTranspose::parse(node, opset, shapes) {
-            return Ok(transpose.prepare(
-                Arc::clone(&self.backend),
-                Some(self.host.get_kernel(node, shapes, opset)?),
-            ));
+        if matches!(lowering, Lowering::Layout(LayoutOp::Softmax)) {
+            return Ok(elementwise::prepare_softmax(Arc::clone(&self.backend)));
         }
         if let Lowering::Layout(op) = lowering {
             let shape = layout_shape(op, node, opset, shapes).ok_or_else(|| {
@@ -2570,9 +2741,7 @@ impl ExecutionProvider for DriftProvider {
         }
         let Lowering::Elementwise { code, inputs } = lowering else {
             if let [left, right] = shapes
-                && left.len() >= 2
-                && left.contains(&0)
-                && right.len() == 2
+                && (left.contains(&0) || right.contains(&0))
             {
                 return Ok(Box::new(DynamicMatMul {
                     backend: Arc::clone(&self.backend),
@@ -2581,39 +2750,21 @@ impl ExecutionProvider for DriftProvider {
             }
             return Ok(Box::new(compile_matmul(&self.backend, shapes)?));
         };
-        if inputs == 2 {
-            let shape = broadcast_shape(shapes).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "ML Drift cannot broadcast {} inputs {shapes:?}",
-                    node.op_type
-                ))
-            })?;
-            let handle = region::builder::broadcast(
-                &self.backend.builder_api,
+        if shapes.iter().flatten().any(|&extent| extent == 0) {
+            return Ok(elementwise::prepare(
+                Arc::clone(&self.backend),
+                node.op_type.clone(),
                 code,
-                shape.left,
-                shape.right,
-                shape.output_bhwc,
-            )?;
-            return Ok(Box::new(DriftKernel {
-                handle,
-                output_shapes: vec![Some(shape.output)],
-                input_shapes: shapes.to_vec(),
-            }));
+                inputs,
+            ));
         }
-        let shape = drift_shape(shapes).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
-                node.op_type
-            ))
-        })?;
-        let channels = shape.iter().product();
-        let handle = unary_shader::compile(&self.backend.builder_api, channels, code)?;
-        Ok(Box::new(DriftKernel {
-            handle,
-            output_shapes: vec![Some(shapes[0].clone())],
-            input_shapes: shapes.to_vec(),
-        }))
+        Ok(Box::new(elementwise::compile(
+            &self.backend,
+            &node.op_type,
+            code,
+            inputs,
+            shapes,
+        )?))
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {

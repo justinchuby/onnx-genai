@@ -133,7 +133,7 @@ jobs:
         run: |
           nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
           nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
-          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt)" = _nxrt_drift_api_v5
+          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt | sort)" = "$(printf '%s\n' _nxrt_drift_api_v5 _nxrt_drift_borrow_host_buffer_v1)"
           grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
           grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
@@ -145,9 +145,10 @@ jobs:
           $reader = Join-Path $env:ProgramFiles 'LLVM\bin\llvm-readobj.exe'
           $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_drift_opencl.dll'
           $backendExports = @($symbols -match 'Name: nxrt_drift_')
-          if ($LASTEXITCODE -ne 0 -or $backendExports.Count -ne 1 -or
-              !($backendExports -match 'Name: nxrt_drift_api_v5$')) {
-            throw 'The Drift OpenCL DLL must expose only nxrt_drift_api_v5 as its Drift ABI.'
+          if ($LASTEXITCODE -ne 0 -or $backendExports.Count -ne 2 -or
+              !($backendExports -match 'Name: nxrt_drift_api_v5$') -or
+              !($backendExports -match 'Name: nxrt_drift_borrow_host_buffer_v1$')) {
+            throw 'Unexpected Drift OpenCL DLL exports.'
           }
           $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
           if ($LASTEXITCODE -ne 0) {

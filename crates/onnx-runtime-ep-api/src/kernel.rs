@@ -1446,6 +1446,19 @@ pub trait Kernel: Send + KernelType {
         Err("kernel requires exact input shapes; compile a new specialization")
     }
 
+    /// Return the positional input and byte offset of a dense output within it.
+    ///
+    /// The executor may transfer ownership of the input's backing at its last
+    /// use. Return a range only after validating the runtime operands and output
+    /// shape. The executor checks the output dtype and byte range separately.
+    fn forwarded_input(
+        &self,
+        _inputs: &[TensorView<'_>],
+        _output_shape: &[usize],
+    ) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Optional scoped routed execution for resident tensor-view delivery.
     /// Discovery returns only a compiled capability; it must not route inputs,
     /// allocate storage or obtain memory grants. Other delivery seams remain
@@ -1638,6 +1651,27 @@ pub trait Kernel: Send + KernelType {
         let _ = (inputs, requested_outputs, workspace);
         Err(crate::EpError::KernelFailed(
             "kernel does not implement kernel-sized outputs".into(),
+        ))
+    }
+
+    /// Whether this Host kernel can write into caller-bound slots alongside
+    /// the owned outputs whose shapes it resolves at execution time.
+    fn supports_bound_kernel_sized_outputs(&self) -> bool {
+        false
+    }
+
+    /// Compute with a mixed output boundary. Bound slots are requested, must
+    /// be written only at the supplied dtype and shape, and return no owned
+    /// payload. The caller grants a synchronous writable loan for each slot.
+    fn execute_bound_kernel_sized(
+        &self,
+        _inputs: &[TensorView],
+        _requested: &[bool],
+        _bound: &mut [Option<TensorMut>],
+        _context: crate::resources::KernelExecutionContext<'_>,
+    ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        Err(crate::EpError::KernelFailed(
+            "kernel does not implement bound kernel-sized outputs".into(),
         ))
     }
 

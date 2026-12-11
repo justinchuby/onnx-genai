@@ -69,7 +69,8 @@ void write_row(std::ostream &out, const float *row, int width) {
 
 int main(int argc, char **argv) try {
     const auto load_begin = std::chrono::steady_clock::now();
-    int warmups = 0, runs = 0, steps = 1, gpu_layers = 0;
+    int warmups = 0, runs = 0, steps = 1, gpu_layers = 0, ubatch_size = 0;
+    std::string_view kv_storage;
     while (argc > 1) {
         const std::string_view option = argv[1];
         if (option == "--benchmark" && argc >= 5 && runs == 0) {
@@ -85,15 +86,26 @@ int main(int argc, char **argv) try {
             gpu_layers = parse_int(argv[2], "GPU_LAYERS", 1);
             argv += 2;
             argc -= 2;
+        } else if (option == "--kv-storage" && argc >= 3 && kv_storage.empty()) {
+            kv_storage = argv[2];
+            if (kv_storage != "float32" && kv_storage != "float16") {
+                throw std::runtime_error("--kv-storage requires float32 or float16");
+            }
+            argv += 2;
+            argc -= 2;
+        } else if (option == "--ubatch-size" && argc >= 3 && ubatch_size == 0) {
+            ubatch_size = parse_int(argv[2], "UBATCH_SIZE", 1);
+            argv += 2;
+            argc -= 2;
         } else if (!option.empty() && option.front() != '-') {
             break;
         } else {
             throw std::runtime_error("invalid or duplicate option " + std::string(option) +
-                "; use --benchmark WARMUPS RUNS DECODE_STEPS or --gpu-layers GPU_LAYERS");
+                "; see --benchmark, --gpu-layers, --kv-storage, and --ubatch-size");
         }
     }
     if (argc < 6 || (gpu_layers != 0 && runs == 0)) {
-        throw std::runtime_error("usage: llama_checkpoint_probe [--benchmark WARMUPS RUNS DECODE_STEPS] [--gpu-layers GPU_LAYERS] MODEL OUTPUT CONTEXT THREADS TOKEN_ID [TOKEN_ID ...]");
+        throw std::runtime_error("usage: llama_checkpoint_probe [--benchmark WARMUPS RUNS DECODE_STEPS] [--gpu-layers GPU_LAYERS] [--ubatch-size UBATCH_SIZE] [--kv-storage float32|float16] MODEL OUTPUT CONTEXT THREADS TOKEN_ID [TOKEN_ID ...]");
     }
     const int max_context = parse_int(argv[3], "CONTEXT", 2);
     const int threads = parse_int(argv[4], "THREADS", 1);
@@ -130,16 +142,18 @@ int main(int argc, char **argv) try {
 
     auto params = llama_context_default_params();
     params.n_ctx = max_context;
-    params.n_batch = params.n_ubatch = prompt_len;
+    params.n_batch = prompt_len;
+    params.n_ubatch = ubatch_size == 0 ? prompt_len : std::min(ubatch_size, prompt_len);
     params.n_seq_max = 1;
     params.n_threads = params.n_threads_batch = threads;
-    params.type_k = params.type_v = GGML_TYPE_F32;
+    if (kv_storage.empty()) kv_storage = "float32";
+    params.type_k = params.type_v = kv_storage == "float16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     params.offload_kqv = params.op_offload = gpu_layers > 0;
     const std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), params), llama_free);
     if (!ctx || llama_n_ctx_seq(ctx.get()) < static_cast<uint32_t>(max_context)) {
-        throw std::runtime_error("cannot initialize llama.cpp context at requested capacity with F32 KV");
+        throw std::runtime_error("cannot initialize llama.cpp context at requested capacity and selected KV storage");
     }
     if (llama_n_threads(ctx.get()) != threads || llama_n_threads_batch(ctx.get()) != threads) {
         throw std::runtime_error("llama.cpp context did not retain the requested thread settings");
@@ -198,6 +212,8 @@ int main(int argc, char **argv) try {
         std::cout << std::setprecision(17);
         std::cout << "{\"scope\":\"llama_cpp_checkpoint_benchmark\",\"width\":" << width
                   << ",\"context_capacity\":" << llama_n_ctx_seq(ctx.get())
+                  << ",\"ubatch_size\":" << llama_n_ubatch(ctx.get())
+                  << ",\"kv_storage\":\"" << kv_storage << "\""
                   << ",\"gpu_layers_requested\":" << gpu_layers << ",\"threads\":" << threads
                   << ",\"load_wall_s\":" << load_s << ",\"teacher_forced_id\":" << prompt.back()
                   << ",\"prompt_ids\":[";

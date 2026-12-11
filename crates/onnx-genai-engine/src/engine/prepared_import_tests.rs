@@ -2913,3 +2913,13 @@ fn qwen3next_prepared_native_engine_grouped_source_zero_conv_commit_reset_retry(
 
 include!("prepared_dense_frontends_tests.rs");
 include!("prepared_position_history_tests.rs");
+
+#[test]
+fn fixed_sparse_qsa_defaults_to_bounded_context_with_an_override() {
+    use std::ffi::OsStr;
+    assert!(!prefer_fixed_sparse_qsa(0, None));
+    assert!(prefer_fixed_sparse_qsa(4096, None));
+    assert!(!prefer_fixed_sparse_qsa(4097, None));
+    assert!(!prefer_fixed_sparse_qsa(4096, Some(OsStr::new("0"))));
+    assert!(prefer_fixed_sparse_qsa(8192, Some(OsStr::new("1"))));
+}

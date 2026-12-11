@@ -3,8 +3,8 @@
 //! --plan-only loads and compiles original weights, but returns before decoder forward.
 use anyhow::{Context, ensure};
 use onnx_genai_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostArenaCapacities,
-    NativePluginHostResources,
+    Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice,
+    NativePluginHostArenaCapacities, NativePluginHostResources,
 };
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
@@ -60,10 +60,23 @@ mod arena_capacity_tests {
     }
 }
 
+fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
+    match value {
+        "float32" => Ok(ImportedKvStorage::Float32),
+        "float16" => Ok(ImportedKvStorage::Float16),
+        "bfloat16" => Ok(ImportedKvStorage::Bfloat16),
+        _ => anyhow::bail!("invalid GGUF K/V storage {value:?}; use float32, float16, or bfloat16"),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
+    let mut kv_storage = None;
     let mut benchmark = None;
+    let mut last_logits = false;
+    let mut greedy_feedback = false;
+    let mut prompt_text = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut offload_graph = false;
     let mut plugin_entries = Vec::new();
@@ -77,8 +90,32 @@ fn main() -> anyhow::Result<()> {
                 plugin_entries.push((args[1].clone(), args[2].clone()));
                 args.drain(..3);
             }
+            Some("--kv-storage") => {
+                ensure!(
+                    args.len() >= 2 && kv_storage.is_none(),
+                    "--kv-storage requires one storage type"
+                );
+                kv_storage = Some(parse_kv_storage(&args[1])?);
+                args.drain(..2);
+            }
             Some("--plan-only") => {
                 plan_only = true;
+                args.remove(0);
+            }
+            Some("--last-logits") => {
+                last_logits = true;
+                args.remove(0);
+            }
+            Some("--prompt-text") => {
+                ensure!(
+                    args.len() >= 2 && prompt_text.is_none(),
+                    "--prompt-text requires one prompt"
+                );
+                prompt_text = Some(args.remove(1));
+                args.remove(0);
+            }
+            Some("--greedy-feedback") => {
+                greedy_feedback = true;
                 args.remove(0);
             }
             Some("--benchmark") => {
@@ -91,8 +128,8 @@ fn main() -> anyhow::Result<()> {
                     .map(|s| s.parse::<usize>())
                     .collect::<Result<Vec<_>, _>>()?;
                 ensure!(
-                    values.iter().all(|&v| v > 0),
-                    "benchmark warmups, runs and steps must be positive"
+                    values[1] > 0 && values[2] > 0,
+                    "benchmark runs and steps must be positive"
                 );
                 benchmark = Some((values[0], values[1], values[2]));
                 args.drain(..4);
@@ -200,8 +237,8 @@ fn main() -> anyhow::Result<()> {
         ),
     }
     ensure!(
-        args.len() >= 5,
-        "usage: native_checkpoint_probe [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT TOKEN_ID [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
+        "usage: native_checkpoint_probe [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -234,25 +271,39 @@ fn main() -> anyhow::Result<()> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     ensure!(
-        prompt.len() < context.get(),
-        "prompt must leave one cached-decode position under context ceiling {context}"
+        !last_logits || benchmark.is_some(),
+        "--last-logits requires --benchmark"
     );
-    if let Some((warmups, runs, steps)) = benchmark {
+    ensure!(
+        !greedy_feedback || benchmark.is_some(),
+        "--greedy-feedback requires --benchmark"
+    );
+    if let Some((warmups, runs, _)) = benchmark {
         ensure!(
             warmups.checked_add(runs).is_some(),
             "benchmark run count overflows"
         );
-        ensure!(
-            prompt
-                .len()
-                .checked_add(steps)
-                .is_some_and(|v| v <= context.get()),
-            "benchmark prompt and decode steps exceed context ceiling {context}"
-        );
     }
-    let teacher = *prompt
-        .last()
-        .context("teacher-forced prompt must contain a token")?;
+    let validate_prompt = |prompt: &[u32]| -> anyhow::Result<()> {
+        ensure!(!prompt.is_empty(), "prompt must contain at least one token");
+        ensure!(
+            prompt.len() < context.get(),
+            "prompt must leave one cached-decode position under context ceiling {context}"
+        );
+        if let Some((_, _, steps)) = benchmark {
+            ensure!(
+                prompt
+                    .len()
+                    .checked_add(steps)
+                    .is_some_and(|v| v <= context.get()),
+                "benchmark prompt and decode steps exceed context ceiling {context}"
+            );
+        }
+        Ok(())
+    };
+    if prompt_text.is_none() {
+        validate_prompt(&prompt)?;
+    }
     let mut config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(device.clone()),
@@ -260,11 +311,31 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     config.limits.host_ram_limit = onnx_genai_scheduler::ResourceLimit::Bytes(host_bytes);
+    if let Some(storage) = kv_storage {
+        config.gguf_import.kv_storage = storage;
+    }
+    let gguf_kv_storage = match config.gguf_import.kv_storage {
+        ImportedKvStorage::Float32 => "float32",
+        ImportedKvStorage::Float16 => "float16",
+        ImportedKvStorage::Bfloat16 => "bfloat16",
+    };
     let load_begin = std::time::Instant::now();
     let mut engine = Engine::from_dir(std::path::Path::new(&args[0]), config).context(
         "load original checkpoint with explicit Native placement and load context ceiling",
     )?;
     let load_wall_s = load_begin.elapsed().as_secs_f64();
+    let prompt = if let Some(text) = prompt_text {
+        let ids = engine
+            .tokenize(&text)
+            .context("tokenize benchmark prompt")?;
+        validate_prompt(&ids)?;
+        ids
+    } else {
+        prompt
+    };
+    let teacher = *prompt
+        .last()
+        .context("prompt must contain at least one token")?;
     let provider = engine.execution_provider_status();
     let native = engine
         .native_decode_session_mut()
@@ -330,6 +401,21 @@ fn main() -> anyhow::Result<()> {
             "inputs":source.inputs.iter().map(|v| v.0).collect::<Vec<_>>(),
             "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
     }).collect();
+    let state_ports = |ports: &[onnx_runtime_ir::ValueId], prefixes: &[&str]| {
+        ports
+            .iter()
+            .filter_map(|&port| {
+                let value = graph.value(port);
+                let name = value.name.as_deref()?;
+                prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    .then(|| serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype)}))
+            })
+            .collect::<Vec<_>>()
+    };
+    let state_inputs = state_ports(&graph.inputs, &["past_state.", "past_key_values."]);
+    let state_outputs = state_ports(&graph.outputs, &["present_state.", "present."]);
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)
@@ -341,7 +427,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"planned_prompt_ids":prompt,"planned_teacher_forced_id":teacher,"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -353,9 +439,18 @@ fn main() -> anyhow::Result<()> {
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
-            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "warmups":warmups,"runs":runs,"decode_steps":steps,"prompt_ids":prompt})
+            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":prompt})
         );
-        return benchmark_forward(native, &prefix, &prompt, warmups, runs, steps);
+        return benchmark_forward(
+            native,
+            &prefix,
+            &prompt,
+            warmups,
+            runs,
+            steps,
+            last_logits,
+            greedy_feedback,
+        );
     }
     let mut next = prompt.clone();
     let mut past = 0;
@@ -478,24 +573,30 @@ fn benchmark_forward(
     warmups: usize,
     runs: usize,
     steps: usize,
+    last_logits: bool,
+    greedy_feedback: bool,
 ) -> anyhow::Result<()> {
     let teacher = *prompt.last().context("benchmark requires a prompt token")?;
     let mut reference: Vec<Vec<f32>> = Vec::new();
     for run in 0..warmups + runs {
         native.reset()?;
         let mut past = 0;
+        let mut next = teacher;
         for step in 0..=steps {
             let tokens = if step == 0 {
                 prompt
             } else {
-                std::slice::from_ref(&teacher)
+                std::slice::from_ref(&next)
             };
             let usage_before = process_usage();
             let begin = std::time::Instant::now();
             // Stops at synchronous Host logits, before validation and file I/O.
-            let logits = native
-                .decode(tokens, past)
-                .with_context(|| format!("benchmark run {run} forward {step}"))?;
+            let logits = if last_logits {
+                native.decode_next_logits(tokens, past)
+            } else {
+                native.decode(tokens, past)
+            }
+            .with_context(|| format!("benchmark run {run} forward {step}"))?;
             let wall_s = begin.elapsed().as_secs_f64();
             let usage = usage_before
                 .zip(process_usage())
@@ -551,8 +652,11 @@ fn benchmark_forward(
             file.flush()?;
             println!(
                 "{}",
-                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"peak_rss_bytes":usage.and_then(|u|u.peak_rss_bytes),"past":past,"input_tokens":tokens.len(),"vocab":row.len(),"greedy":greedy,"max_repeat_error":max_error,"logits":output})
+                serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"peak_rss_bytes":usage.and_then(|u|u.peak_rss_bytes),"past":past,"input_tokens":tokens.len(),"logits_rows":logits.len(),"vocab":row.len(),"greedy":greedy,"input_id":(step != 0).then_some(next),"max_repeat_error":max_error,"logits":output})
             );
+            if greedy_feedback {
+                next = u32::try_from(greedy).context("greedy token ID exceeds u32")?;
+            }
         }
     }
     Ok(())

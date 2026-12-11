@@ -1,7 +1,10 @@
-use std::{ffi::c_void, sync::Arc};
+use std::{
+    ffi::c_void,
+    sync::{Arc, Mutex},
+};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
@@ -16,8 +19,26 @@ pub(super) struct Attention<'a> {
     external_cache: bool,
 }
 
-impl<'a> Attention<'a> {
-    pub(super) fn parse(node: &Node, opset: u64, inputs: &'a [Vec<usize>]) -> Option<Self> {
+pub(super) struct AttentionSpec {
+    q_heads: Option<usize>,
+    kv_heads: Option<usize>,
+    causal: bool,
+    scale: Option<f32>,
+    softcap: f32,
+    mask_present: bool,
+    has_past: bool,
+    external_cache: bool,
+    present: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FlatCache {
+    Float32,
+    PackedF16,
+}
+
+impl AttentionSpec {
+    pub(super) fn parse(node: &Node, opset: u64) -> Option<Self> {
         if node.op_type != "Attention"
             || !node.is_default_domain()
             || opset < 23
@@ -62,6 +83,250 @@ impl<'a> Attention<'a> {
                 _ => return None,
             }
         }
+        if scale.is_some_and(|value| !value.is_finite() || value < 0.0)
+            || !softcap.is_finite()
+            || softcap < 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            q_heads,
+            kv_heads,
+            causal,
+            scale,
+            softcap,
+            mask_present,
+            has_past,
+            external_cache,
+            present: node.outputs.len() == 3,
+        })
+    }
+
+    pub(super) fn supports(&self, shapes: &[Shape], types: &[DataType]) -> bool {
+        let [q, k, v, ..] = shapes else {
+            return false;
+        };
+        if !matches!(
+            types,
+            [DataType::Float32, DataType::Float32, DataType::Float32, ..]
+        ) || (self.mask_present
+            && (!matches!(types.get(3), Some(DataType::Bool | DataType::Float32))
+                || shapes.get(3).is_none_or(|shape| shape.len() > 4)))
+            || (self.has_past
+                && (types.get(4..6) != Some(&[DataType::Float32, DataType::Float32])
+                    || shapes
+                        .get(4..6)
+                        .is_none_or(|caches| caches.iter().any(|shape| shape.len() != 4))))
+            || (self.external_cache
+                && (types.get(6) != Some(&DataType::Int64)
+                    || shapes.get(6).is_none_or(|shape| shape.len() != 1)))
+        {
+            return false;
+        }
+        match q.len() {
+            3 => {
+                k.len() == 3
+                    && v.len() == 3
+                    && self.q_heads.is_some_and(|heads| heads != 0)
+                    && self.kv_heads.is_some_and(|heads| heads != 0)
+            }
+            4 => k.len() == 4 && v.len() == 4 && self.q_heads.is_none() && self.kv_heads.is_none(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        Box::new(DynamicAttention {
+            spec: self,
+            backend,
+            graph: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[Option<crate::drift::builder::Value>],
+        shapes: &[Vec<usize>],
+        bool_mask: bool,
+        [flat_key, flat_value]: [Option<FlatCache>; 2],
+        mask_limit: Option<crate::drift::builder::Value>,
+        bounded_decode_keys: i32,
+        metal_subgroup: bool,
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        let fail = || {
+            EpError::KernelFailed("ML Drift whole-graph Attention needs concrete Q/K/V, an optional FP32 bias and paired cache inputs".into())
+        };
+        let geometry = self.geometry(shapes).ok_or_else(fail)?;
+        if self.external_cache {
+            return Err(fail());
+        }
+        let [
+            batch,
+            qh,
+            kh,
+            queries,
+            keys,
+            past,
+            depth,
+            vd,
+            flags,
+            scale,
+            softcap,
+            scalar,
+            _,
+            window,
+            ..,
+        ] = geometry.geometry;
+        let port = |slot: usize| inputs.get(slot).and_then(Option::as_ref).ok_or_else(fail);
+        let bind =
+            |builder: &mut crate::drift::builder::Builder, slot, heads, sequence, channels| {
+                if flags & 4 != 0 && sequence > 1 && heads > 1 {
+                    let value = builder.reshape(port(slot)?, [batch, sequence, heads, channels])?;
+                    let value = builder.transpose(&value, [0, 2, 1, 3])?;
+                    builder.reshape(&value, [1, batch * heads, sequence, channels])
+                } else {
+                    builder.reshape(port(slot)?, [1, batch * heads, sequence, channels])
+                }
+            };
+        let query = bind(builder, 0, qh, queries, depth)?;
+        let mut key = if flat_key.is_some() {
+            port(1)?.clone()
+        } else {
+            bind(builder, 1, kh, keys, depth)?
+        };
+        let mut value = if flat_value.is_some() {
+            port(2)?.clone()
+        } else {
+            bind(builder, 2, kh, keys, vd)?
+        };
+        if past > 0 {
+            let past_k = builder.reshape(port(4)?, [1, batch * kh, past, depth])?;
+            let past_v = builder.reshape(port(5)?, [1, batch * kh, past, vd])?;
+            key = builder.concat(&[past_k, key], 2)?;
+            value = builder.concat(&[past_v, value], 2)?;
+        }
+        let mask = geometry
+            .mask
+            .map(|[batches, heads, q, k]| {
+                Ok::<_, EpError>(lowering::Bias {
+                    tensor: builder.reshape(port(3)?, [1, batches * heads, q, k])?,
+                    batches,
+                    heads,
+                    scalar: scalar != 0,
+                    boolean: bool_mask,
+                })
+            })
+            .transpose()?;
+        let bound = bool_mask && queries == 1 && (128..=65536).contains(&keys);
+        let mask_limit = mask_limit.filter(|_| {
+            bound
+                && past == 0
+                && batch == 1
+                && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
+        });
+        let value_layout = flat_value.map(|storage| ([1, batch * kh, keys, vd], storage));
+        let key_layout = flat_key.map(|storage| ([1, batch * kh, keys, depth], storage));
+        let workspace = (((vd / 4 + 31) / 32) * 32) as u32;
+        // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
+        // scratch row without scanning its invisible tail.
+        let max_keys = if mask_limit.is_some() {
+            bounded_decode_keys
+        } else {
+            256
+        };
+        let fuse_scores = metal_subgroup
+            && batch == 1
+            && queries == 1
+            && past == 0
+            && !self.causal
+            && bool_mask
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.0
+            && scalar == 0
+            && depth % 4 == 0
+            && (4..=max_keys).contains(&keys)
+            && keys % 4 == 0
+            && (4..=512).contains(&vd)
+            && vd % 4 == 0
+            && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
+            && builder.supports_x_workgroup(workspace)?;
+        let mut output = if fuse_scores {
+            lowering::score_softmax_value_decode(
+                builder,
+                query,
+                key.clone(),
+                mask.expect("fused decode needs a bool mask").tensor,
+                f32::from_bits(scale as u32),
+                mask_limit,
+                key_layout,
+                value.clone(),
+                value_layout,
+            )?
+        } else {
+            let logits = lowering::scores_with_flat_key(
+                builder,
+                query,
+                key.clone(),
+                lowering::ScoreOptions {
+                    query_heads: qh,
+                    lengths: None,
+                    mask,
+                    causal: self.causal,
+                    causal_offset: past,
+                    scale: f32::from_bits(scale as u32),
+                    softcap: f32::from_bits(softcap as u32),
+                    split_scale: true,
+                    window,
+                    padding: None,
+                    finite_causal_fill: false,
+                    bfloat: false,
+                    exporter_bias: false,
+                    empty_external_bias: false,
+                },
+                key_layout,
+                mask_limit.clone(),
+            )?;
+            let probability =
+                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            lowering::values_with_bound(
+                builder,
+                probability,
+                value.clone(),
+                false,
+                None,
+                bound,
+                value_layout,
+            )?
+        };
+        if flags & 4 != 0 && queries > 1 && qh > 1 {
+            output = builder.reshape(&output, [batch, qh, queries, vd])?;
+            output = builder.transpose(&output, [0, 2, 1, 3])?;
+        }
+        let output = builder.reshape(&output, bhwc(&geometry.outputs[0]).ok_or_else(fail)?)?;
+        if self.present {
+            Ok(vec![
+                output,
+                builder.reshape(&key, bhwc(&geometry.outputs[1]).ok_or_else(fail)?)?,
+                builder.reshape(&value, bhwc(&geometry.outputs[2]).ok_or_else(fail)?)?,
+            ])
+        } else {
+            Ok(vec![output])
+        }
+    }
+
+    fn geometry<'a>(&self, inputs: &'a [Vec<usize>]) -> Option<Attention<'a>> {
+        let Self {
+            q_heads,
+            kv_heads,
+            causal,
+            scale,
+            softcap,
+            mask_present,
+            has_past,
+            external_cache,
+            present,
+        } = *self;
         let [query, key, value, ..] = inputs else {
             return None;
         };
@@ -129,7 +394,6 @@ impl<'a> Attention<'a> {
             None
         };
 
-        let present = node.outputs.len() == 3;
         let mut outputs = vec![if sequence_first {
             vec![batch, qseq, qh.checked_mul(vd)?]
         } else {
@@ -153,7 +417,7 @@ impl<'a> Attention<'a> {
             | (i32::from(present) << 1)
             | (i32::from(sequence_first) << 2)
             | (i32::from(external_cache) << 3);
-        Some(Self {
+        Some(Attention {
             inputs,
             outputs,
             mask,
@@ -179,20 +443,11 @@ impl<'a> Attention<'a> {
             ],
         })
     }
-
-    pub(super) fn supports(&self, types: &[DataType]) -> bool {
-        matches!(
-            types,
-            [DataType::Float32, DataType::Float32, DataType::Float32, ..]
-        ) && (self.mask.is_none()
-            || matches!(types.get(3), Some(DataType::Bool | DataType::Float32)))
-            && (!self.has_past || types.get(4..6) == Some(&[DataType::Float32, DataType::Float32]))
-            && (!self.external_cache || types.get(6) == Some(&DataType::Int64))
-    }
-
-    pub(super) fn compile(self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+}
+impl Attention<'_> {
+    fn compile(self, backend: Arc<Backend>) -> Result<AttentionKernel> {
         let handle = lowering::compile(&backend.builder_api, self.geometry, self.mask)?;
-        Ok(Box::new(AttentionKernel {
+        Ok(AttentionKernel {
             graph: DeviceGraph { handle, backend },
             inputs: self.inputs.to_vec(),
             outputs: self.outputs,
@@ -201,7 +456,42 @@ impl<'a> Attention<'a> {
             past: self.geometry[5] as usize,
             external_cache: self.external_cache,
             cache_length: self.geometry[4],
-        }))
+        })
+    }
+}
+
+struct DynamicAttention {
+    spec: AttentionSpec,
+    backend: Arc<Backend>,
+    graph: Mutex<Option<AttentionKernel>>,
+}
+
+impl Kernel for DynamicAttention {
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let mut graph = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift Attention specialization lock is poisoned".into())
+        })?;
+        if let Some(kernel) = graph.as_ref().filter(|kernel| {
+            kernel
+                .inputs
+                .iter()
+                .map(Vec::as_slice)
+                .eq(inputs.iter().map(|input| input.shape))
+        }) {
+            return kernel.execute(inputs, outputs);
+        }
+        let shapes = inputs
+            .iter()
+            .map(|input| input.shape.to_vec())
+            .collect::<Vec<_>>();
+        let geometry = self.spec.geometry(&shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift Attention cannot bind {shapes:?}; check batch, head, sequence and mask dimensions"
+            ))
+        })?;
+        graph
+            .insert(geometry.compile(Arc::clone(&self.backend))?)
+            .execute(inputs, outputs)
     }
 }
 
@@ -327,4 +617,75 @@ impl Kernel for AttentionKernel {
         }
         Ok(())
     }
+}
+
+/// One F32 score per key plus a shared i32 for the final value pass.
+/// Older backends did not report the limit and keep the existing bound.
+pub(crate) fn bounded_decode_keys(workgroup_bytes: u32) -> usize {
+    const KEY_BYTES: u32 = size_of::<f32>() as u32;
+    const USED_BLOCK_BYTES: u32 = size_of::<i32>() as u32;
+    if workgroup_bytes == 0 {
+        return 1024;
+    }
+    (workgroup_bytes.saturating_sub(USED_BLOCK_BYTES) / KEY_BYTES).min(4096) as usize
+}
+
+#[test]
+fn bounded_decode_respects_reported_workgroup_storage() {
+    assert_eq!(bounded_decode_keys(0), 1024);
+    assert_eq!(bounded_decode_keys(8 * 1024), 2047);
+    assert_eq!(bounded_decode_keys(16 * 1024 + 4), 4096);
+    assert_eq!(bounded_decode_keys(32 * 1024), 4096);
+}
+
+/// Return the upper bound of visible score blocks for one boolean mask row.
+pub(crate) fn mask_bound(
+    builder: &mut crate::drift::builder::Builder,
+    mask: &crate::drift::builder::Value,
+    parallel: bool,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let serial = r#"
+MAIN_FUNCTION($0) {
+  int end = args.mask.Slices();
+  while (end > 0) {
+    int4 block = args.mask.Read(0, 0, end - 1);
+    if (block.x != 0 || block.y != 0 || block.z != 0 || block.w != 0) break;
+    --end;
+  }
+  args.limit.Write(ucl::Init<int4>(end), 0, 0, 0);
+}
+"#;
+    let parallel_shader = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetLocalId<0>();
+  int last = 0;
+  for (int slice = args.mask.Slices() - 1 - lane; slice >= 0; slice -= 32) {
+    int4 block = args.mask.Read(0, 0, slice);
+    if (block.x != 0 || block.y != 0 || block.z != 0 || block.w != 0) {
+      last = slice + 1;
+      break;
+    }
+  }
+  int end = simd_max(last);
+  if (lane == 0) args.limit.Write(ucl::Init<int4>(end), 0, 0, 0);
+}
+"#;
+    let (shader, group) = if parallel {
+        (parallel_shader, [32, 1, 1])
+    } else {
+        (serial, [1; 3])
+    };
+    let mut values = unsafe {
+        // SAFETY: the group scans only the declared slices. Lane zero writes
+        // the only output. The caller checks Metal subgroup support.
+        builder.shader(
+            shader,
+            &[(c"mask", mask)],
+            &[(c"limit", Tensor::new([1; 4], Scalar::I32)?)],
+            Some(group),
+            Some(group),
+        )
+    }?;
+    Ok(values.remove(0))
 }
