@@ -759,6 +759,7 @@ pub(super) struct TurnBoundaries<'a> {
     pub assistant_line: &'a [i64],
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     decoder: &BuiltModel,
     encoder: &BuiltCausalAudio,

@@ -165,7 +165,7 @@ with an actionable diagnostic naming the component/adapter/optimization — it d
 
 | Edge | ORT | Native CPU | Native CUDA (delivered) |
 |------|-----|-----------|--------------------------|
-| component output → value pool | `Value` (device or host) | `Value::from_raw_bytes` (host; CPU has no device) | device `Value` via `from_external_memory_with_owner` over a device output binding (zero-copy) |
+| component output → value pool | `Value` (device or host) | `Value` retaining an independently writable native Host tensor owner | device `Value` via `from_external_memory_with_owner` over a device output binding (zero-copy) |
 | loop-carried / shared state | `Value` alias | `Value` (host) reused, no re-serialization | device `Value` alias (`try_alias_clone` shares the owning `Arc`), no host round-trip |
 | host-policy boundary | `to_raw_bytes` | `to_raw_bytes` | `to_host_from_cuda` at the package/API boundary |
 
@@ -173,6 +173,17 @@ The native executor holds its `InferenceSession`s for the life of the engine and
 runs each per iteration, so a recurring component edge reuses one session — the
 "native session actually used" and "no host round-trip on recurring edges"
 invariants are observable through a per-backend run counter.
+
+Ordinary single-provider CPU invocations lend current workflow input bytes
+through `HostTensorRef` for the synchronous `run_scoped_host_inputs` call, avoiding a
+mandatory component-bridge copy and eligible inputs' executor-owned staging.
+The session still applies its alignment,
+immutable-use and input/output-alias guards, using owned staging when needed.
+Heterogeneous plans and private/proposer invocations retain allocator-owned
+bridge copies. Input owners stay alive through the call; no address-based
+content cache survives it. Borrowed, shared or strided outputs detach before
+publication, so input alias refills and later executions cannot mutate retained
+workflow outputs. Durable state capture still copies mutable payloads.
 
 ## 5. Staged deletion plan
 
