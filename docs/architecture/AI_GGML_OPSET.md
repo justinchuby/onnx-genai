@@ -44,8 +44,8 @@ the same Float32 arithmetic contract. This signature covers packed
 rank-two projections. Dense floating-point weights can use standard
 ONNX MatMul. Native lowering retains the packed primitive and requires
 an execution provider that supports it. The Metal conformance case
-uses Q8_0. The Native CPU provider currently has no handler for this
-private dense packed primitive.
+uses Q8_0. Native CPU supports all registered packed formats for rank-two
+FLOAT activations and decodes weight blocks during projection.
 
 ## SetRows (version 1)
 

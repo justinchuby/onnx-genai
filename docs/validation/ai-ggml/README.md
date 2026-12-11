@@ -158,8 +158,9 @@ buffer and a shader whose grid covers just the updated rows.
 
 - `ggml_quantized_formats_cpu` iterates the 27 registered GGUF block
   encodings and verifies selected rows against full materialization.
-  Both paths share the portable decoder. This tests format admission and
-  row offsets.
+  It also compares packed rank-two MulMat with two independent activation
+  rows against scalar dots using the materialized weights. These paths
+  share the portable decoder.
 - `ggml_quantized_reference_cpu` compares Native CPU decoding against ggml
   on two blocks with varying bytes and scales for each of 26 formats.
   Q8_1 has no upstream row decoder at the pinned revision and remains

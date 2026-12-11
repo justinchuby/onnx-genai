@@ -645,11 +645,21 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
             graph.create_named_value("selected", DataType::Float32, static_shape([3, width]));
         graph.add_input(bank);
         graph.add_input(ids);
+        let activation = graph.create_named_value("x", DataType::Float32, static_shape([2, width]));
+        let projection =
+            graph.create_named_value("projected", DataType::Float32, static_shape([2, 2]));
+        graph.add_input(activation);
         graph.add_output(full);
         graph.add_output(selected);
+        graph.add_output(projection);
         for (op, inputs, output) in [
             (ai_ggml::DEQUANTIZE, vec![Some(bank)], full),
             (ai_ggml::GET_ROWS, vec![Some(bank), Some(ids)], selected),
+            (
+                ai_ggml::MUL_MAT,
+                vec![Some(activation), Some(bank)],
+                projection,
+            ),
         ] {
             let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
             node.domain = ai_ggml::DOMAIN.into();
@@ -672,8 +682,10 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
             .map(|i| 0x20 + ((17 * i + i / bytes) % 31) as u8)
             .collect();
         let bank = Tensor::from_raw(DataType::Uint8, vec![2 * bytes], &packed)?;
+        let input: Vec<f32> = (0..2 * width).map(|i| ((i % 9) as f32 - 4.) / 8.).collect();
+        let activation = Tensor::from_f32(&[2, width], &input)?;
         let outputs = session
-            .run(&[("bank", &bank), ("ids", &indices)])
+            .run(&[("bank", &bank), ("ids", &indices), ("x", &activation)])
             .with_context(|| format!("execute {}", format.name()))?;
         let full = outputs[0].to_vec_f32();
         if let Some(directory) = reference
@@ -692,6 +704,20 @@ fn check_quantized_formats(reference: Option<&std::path::Path>) -> anyhow::Resul
                 );
             }
         }
+        let projected = outputs[2].to_vec_f32();
+        let expected: Vec<f32> = input
+            .chunks_exact(width)
+            .flat_map(|x| {
+                full.chunks_exact(width)
+                    .map(move |w| x.iter().zip(w).map(|(&x, &w)| x * w).sum())
+            })
+            .collect();
+        assert_eq!(
+            projected,
+            expected,
+            "packed projection for {}",
+            format.name()
+        );
         let selected = outputs[1].to_vec_f32();
         assert_eq!(selected.len(), 3 * width);
         let expected = full[width..]
