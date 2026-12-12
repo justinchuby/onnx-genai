@@ -165,6 +165,7 @@ pub struct NativeDecodeSession {
     // Their names alone never grant public routed-input override permission.
     parameter_inputs: Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
     conditioning_identity: Option<NativeConditioningIdentity>,
+    exact_source_ports: Vec<String>,
     logits: String,
     hidden_output: Option<String>,
     conditioning_outputs: Arc<[String]>,

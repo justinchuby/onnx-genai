@@ -68,18 +68,43 @@ impl SequenceState {
         decoder: &mut NativeDecodeSession,
         tokens: TokenIds,
     ) -> anyhow::Result<Self> {
+        Self::require_source(decoder)?;
         Self::admit(decoder)?;
         let len = decoder.current_len;
+        anyhow::ensure!(
+            len == 0
+                || decoder.exact_source_ports.is_empty()
+                || decoder.request_conditioning_matches_materialized(),
+            "cannot capture decoder state at {len} for a different encoder/cross source; bind the source that produced the materialized prefix"
+        );
         anyhow::ensure!(
             matches!(tokens.len().checked_sub(len), Some(0 | 1)),
             "logical history has {} tokens at materialized position {len}; retain the exact prefix and at most one pending sampled token",
             tokens.len()
         );
-        for name in decoder.present_to_past.values() {
+        for (output, name) in &decoder.present_to_past {
+            let value = decoder.past.get(name);
+            if let Some(transition) = decoder.compressed_state.transition_for_present(output) {
+                use super::csa::CompressedStateTransitionSpec;
+                let Some(tensor) = value else {
+                    bail!(
+                        "compressed state '{name}' is absent at materialized position {len}; capture after the complete coupled record and carry state has been materialized"
+                    );
+                };
+                let facts = || (&***tensor).into();
+                match transition {
+                    CompressedStateTransitionSpec::Record(spec) => {
+                        csa::validate_record_transition(spec, facts(), facts(), len, len, 1)?;
+                    }
+                    CompressedStateTransitionSpec::Carry(spec) => {
+                        csa::validate_carry_transition(spec, facts(), facts(), 1)?;
+                    }
+                }
+                continue;
+            }
             let binding = decoder.state_bindings.get(name).with_context(|| {
                 format!("state input '{name}' has no resolved transition; export declared append or replace state")
             })?;
-            let value = decoder.past.get(name);
             match binding.exact_cpu_update {
                 Some(ExactCpuUpdate::Append { token_axis })
                     if value.is_some_and(|tensor| tensor.shape.get(token_axis) == Some(&len))
@@ -104,8 +129,8 @@ impl SequenceState {
 
     fn admit(decoder: &mut NativeDecodeSession) -> anyhow::Result<()> {
         anyhow::ensure!(
-            Self::eligible(decoder)?,
-            "exact CPU checkpoints require materialized replaceable state without pooled bindings, compressed records, or semantic node state; retain the original executor state"
+            Self::storage_eligible(decoder)?,
+            "exact CPU checkpoints require supported materialized state without pooled bindings or semantic node state; retain the original executor state"
         );
         decoder.session.ensure_original_host_arena().context(
             "cannot restore exact CPU state while its original Host arena is unavailable; complete cleanup or reload the decoder",
@@ -113,17 +138,27 @@ impl SequenceState {
     }
 
     pub(crate) fn eligible(decoder: &mut NativeDecodeSession) -> anyhow::Result<bool> {
+        Ok(Self::missing_source(decoder).is_none() && Self::storage_eligible(decoder)?)
+    }
+
+    fn storage_eligible(decoder: &mut NativeDecodeSession) -> anyhow::Result<bool> {
         Ok(decoder.session.device_id().device_type == DeviceType::Cpu
             && decoder.cuda.is_none()
             && decoder.cpu_kv.is_none()
             && decoder.shared_state_pool.is_none()
-            && decoder.compressed_state.is_empty()
-            && decoder.state_bindings.replacements().next().is_some()
-            && decoder.present_to_past.values().all(|name| {
+            && decoder
+                .compressed_state
+                .required_aliasing_groups()
+                .is_empty()
+            && decoder.present_to_past.iter().all(|(output, name)| {
                 decoder
                     .state_bindings
                     .get(name)
                     .is_some_and(|binding| binding.exact_cpu_update.is_some())
+                    || decoder
+                        .compressed_state
+                        .transition_for_present(output)
+                        .is_some()
             })
             && !decoder.has_semantic_node_state()?)
     }
@@ -134,6 +169,7 @@ impl SequenceState {
         anchor: MaterializedPosition,
         prompt: &'a [TokenId],
     ) -> anyhow::Result<&'a [TokenId]> {
+        Self::require_source(decoder)?;
         anyhow::ensure!(
             anchor == self.prefix.materialized,
             "no joint append/replace checkpoint at {}; restore the saved materialized boundary {}",
@@ -147,6 +183,27 @@ impl SequenceState {
             "CPU checkpoint conditioning differs from this request; use the original conditioning inputs"
         );
         Ok(suffix)
+    }
+
+    fn missing_source(decoder: &NativeDecodeSession) -> Option<&str> {
+        decoder.exact_source_ports.iter().find_map(|name| {
+            let ready = decoder.request_bindings.as_ref().is_some_and(|bindings| {
+                bindings
+                    .inputs
+                    .iter()
+                    .any(|(port, tensor)| port == name && !tensor.shape.contains(&0))
+            });
+            (!ready).then_some(name.as_str())
+        })
+    }
+
+    fn require_source(decoder: &NativeDecodeSession) -> anyhow::Result<()> {
+        if let Some(port) = Self::missing_source(decoder) {
+            bail!(
+                "exact CPU decoder state requires frozen encoder/cross source input '{port}'; bind the original encoder result before capturing or continuing"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(test)]

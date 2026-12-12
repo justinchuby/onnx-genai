@@ -34,6 +34,14 @@ boundary. Its graph and conditioning roots retain their existing allocation
 owners and are published together after validation. It is not a portable
 checkpoint or a public session lifecycle API.
 
+For materialized CPU attention, an append buffer proves retention only when
+its token axis covers the entire cut. This includes global KV, MLA and
+sliding attention that has not evicted rows; a shorter sliding buffer does
+not identify its sink or window rows. Compressed records and their carries
+share the cut but are checked in their own coordinates. Declared encoder
+and cross-attention inputs must be frozen request bindings: decoder rewind
+does not slice or reconstruct the source.
+
 ## Types and validation
 
 Tensor contracts declare dtype, rank, and symbolic shape. ONNX shape inference owns

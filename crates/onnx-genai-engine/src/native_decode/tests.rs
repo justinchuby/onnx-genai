@@ -5572,6 +5572,7 @@ fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> 
     use super::sequence_state::{MaterializedPosition, SequenceState};
 
     let mut io = tiny_decoder_io();
+    io.encoder_hidden_states_input = Some("explicit.conditioning".into());
     io.kv_inputs = Some(vec![
         "past_key_values.1.key".into(),
         "past_key_values.1.value".into(),
@@ -5612,6 +5613,16 @@ fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> 
     checkpoint.restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])?;
     assert_eq!(decoder.last_conditioning.as_ref(), Some(&features));
     drop(decoder);
+    {
+        let error = checkpoint
+            .restore_for_continuation(&mut native, MaterializedPosition(2), &[2, 3, 4])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("frozen encoder/cross source input")
+        );
+    }
     let mut decoder = native.enter_request_bindings(other)?;
     decoder.decode(&[7], 0)?;
     let live_features = decoder.last_conditioning.clone();

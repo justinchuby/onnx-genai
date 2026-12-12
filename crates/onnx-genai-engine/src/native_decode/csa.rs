@@ -2044,6 +2044,57 @@ mod tests {
     }
 
     #[test]
+    fn sequence_state_restores_csa_records_index_and_partial_carries() -> anyhow::Result<()> {
+        use super::super::sequence_state::{MaterializedPosition, SequenceState};
+
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tiny-deepseek-v4-csa/model.onnx.textproto");
+        let mut session =
+            NativeDecodeSession::load_with_resolved_io(&model, NativeDecodeDevice::Cpu)?;
+        let mut oracle =
+            NativeDecodeSession::load_with_resolved_io(&model, NativeDecodeDevice::Cpu)?;
+        let prefix = [1, 2, 3, 4, 5, 6, 7];
+        session.decode(&prefix, 0)?;
+        oracle.decode(&prefix, 0)?;
+        let checkpoint = SequenceState::capture(
+            &mut session,
+            crate::TokenIds::copy_from(
+                crate::ProcessorAllocationScope::standalone(64),
+                &prefix,
+                crate::ProcessorAllocationRole::History,
+            )?,
+        )?;
+        session.decode(&[19, 20], 7)?;
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert!(
+            checkpoint
+                .restore_for_continuation(&mut session, MaterializedPosition(6), &prompt)
+                .is_err()
+        );
+        assert_eq!(session.current_len(), 9);
+        let suffix =
+            checkpoint.restore_for_continuation(&mut session, MaterializedPosition(7), &prompt)?;
+        for name in session.compressed_state.state_past_names() {
+            assert_eq!(
+                session.past[name].as_bytes(),
+                oracle.past[name].as_bytes(),
+                "{name}"
+            );
+        }
+        let restored = session.decode(suffix, 7)?;
+        let serial = oracle.decode(&[8, 9], 7)?;
+        assert_eq!(restored[0], serial[0]);
+        for name in session.compressed_state.state_past_names() {
+            assert_eq!(
+                session.past[name].as_bytes(),
+                oracle.past[name].as_bytes(),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn internal_snapshot_restores_compressed_state_transactionally() -> anyhow::Result<()> {
         let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/tiny-deepseek-v4-csa/model.onnx.textproto");
