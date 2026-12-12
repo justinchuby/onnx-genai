@@ -420,6 +420,24 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Like `execute_external_to_device`, with explicit synchronous Host readback.
+    ///
+    /// # Safety
+    /// The producer must uphold the contract of `execute_external_to_device`.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_host(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<Vec<u8>> {
+        self.require_external_device_invocation()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan");
+        super::device::execute_external_to_host(&self.shared, contract, producer)
+    }
+
     /// Check that a Session can prepare a single-input external invocation.
     #[doc(hidden)]
     pub fn require_external_device_invocation(&self) -> Result<()> {
@@ -447,7 +465,11 @@ impl PluginCompiledKernel {
         producer: Box<dyn FnMut(usize) -> Result<usize>>,
     ) -> Result<super::PluginDeviceTensor> {
         self.require_external_device_invocation()?;
-        let contract = self.shared.device_contract.as_ref().expect("checked Device plan");
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan");
         super::device::execute_external_to_device(&self.shared, contract, producer)
     }
 

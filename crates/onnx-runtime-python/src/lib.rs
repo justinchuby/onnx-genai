@@ -377,6 +377,10 @@ struct InferenceSession {
     inputs: Vec<IoMeta>,
     outputs: Vec<IoMeta>,
     providers: Vec<String>,
+    trusted_cuda_plugin: Option<(
+        std::sync::Arc<onnx_runtime_session::PluginExecutionProvider>,
+        u32,
+    )>,
 }
 
 type KeyedWeightSpec = (
@@ -399,28 +403,55 @@ impl InferenceSession {
     ///   `format` is `"gguf"` or `"safetensors"`; `mapping` is a dictionary
     ///   from file keys to ONNX initializer names, or `None`.
     #[new]
-    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None))]
+    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None, trusted_cuda_plugin=None))]
     fn new(
         py: Python<'_>,
         path_or_bytes: &Bound<'_, PyAny>,
         providers: Option<Vec<String>>,
         keyed_weights: Option<Vec<KeyedWeightSpec>>,
+        trusted_cuda_plugin: Option<(std::path::PathBuf, u32)>,
     ) -> PyResult<Self> {
-        let providers = providers.unwrap_or_else(|| vec!["CPUExecutionProvider".to_string()]);
-        let selected =
-            select_provider(&providers, cuda_runtime_available()).map_err(PyValueError::new_err)?;
-        let execution_provider = match selected {
-            SelectedProvider::Cpu => None,
-            SelectedProvider::Cuda => Some(cuda_execution_provider()?),
-        };
-        let active_providers = match selected {
-            SelectedProvider::Cpu => vec!["CPUExecutionProvider".to_string()],
-            SelectedProvider::Cuda => vec!["CUDAExecutionProvider".to_string()],
-        };
-        let mut builder = RtSession::builder();
-        if let Some(provider) = execution_provider {
-            builder = builder.execution_provider(provider);
+        if trusted_cuda_plugin.is_some() && providers.is_some() {
+            return Err(PyValueError::new_err(
+                "trusted_cuda_plugin selects the only provider; omit providers",
+            ));
         }
+        let trusted_cuda_plugin = trusted_cuda_plugin
+            .map(|(path, ordinal)| {
+                // Opt-in to executing caller-trusted native code.
+                unsafe {
+                    onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
+                        path,
+                        None,
+                        "cuda_ep",
+                        format!("cuda:{ordinal}"),
+                        onnx_runtime_session::cpu_allocator(),
+                        Default::default(),
+                        true,
+                    )
+                }
+                .map(|provider| (std::sync::Arc::new(provider), ordinal))
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+            })
+            .transpose()?;
+        let mut builder = RtSession::builder();
+        let active_providers = if let Some((provider, ordinal)) = &trusted_cuda_plugin {
+            builder = builder
+                .device(onnx_runtime_session::DevicePreference::Gpu {
+                    index: Some(*ordinal),
+                })
+                .execution_provider(provider.clone());
+            vec!["CUDAExecutionProvider".into()]
+        } else {
+            let providers = providers.unwrap_or_else(|| vec!["CPUExecutionProvider".to_string()]);
+            match select_provider(&providers, cuda_runtime_available()).map_err(PyValueError::new_err)? {
+                SelectedProvider::Cpu => vec!["CPUExecutionProvider".into()],
+                SelectedProvider::Cuda => {
+                    builder = builder.execution_provider(cuda_execution_provider()?);
+                    vec!["CUDAExecutionProvider".into()]
+                }
+            }
+        };
         for (format, path, mapping) in keyed_weights.unwrap_or_default() {
             let mut file = match format.as_str() {
                 "gguf" => KeyedWeightFile::gguf(path),
@@ -480,7 +511,61 @@ impl InferenceSession {
             inputs,
             outputs,
             providers: active_providers,
+            trusted_cuda_plugin,
         })
+    }
+
+    /// Run the single-input, single-output trusted CUDA plugin with a trusted
+    /// DLPack v1 producer and return its synchronously read-back NumPy output.
+    fn run_trusted_cuda_dlpack(
+        &self,
+        py: Python<'_>,
+        input_name: &str,
+        producer: Py<PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (provider, ordinal) = self.trusted_cuda_plugin.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "run_trusted_cuda_dlpack requires an explicit trusted_cuda_plugin",
+            )
+        })?;
+        let [input] = &self.inputs[..] else {
+            return Err(PyValueError::new_err(
+                "trusted CUDA DLPack inference requires exactly one model input",
+            ));
+        };
+        let [output] = &self.outputs[..] else {
+            return Err(PyValueError::new_err(
+                "trusted CUDA DLPack inference requires exactly one model output",
+            ));
+        };
+        let input_shape = onnx_runtime_ir::as_static_shape(&input.shape).ok_or_else(|| {
+            PyValueError::new_err("trusted CUDA DLPack input shape must be static")
+        })?;
+        let output_shape = onnx_runtime_ir::as_static_shape(&output.shape).ok_or_else(|| {
+            PyValueError::new_err("trusted CUDA DLPack output shape must be static")
+        })?;
+        let np = py.import("numpy")?;
+        let plan = {
+            let session = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("nxrt session mutex poisoned"))?;
+            provider
+                .prepare_external_device_invocation(&session, input_name)
+                .map_err(run_error)?
+        };
+        // The caller selected both the trusted native plugin and producer.
+        let bytes = unsafe {
+            plan.run_to_host(dlpack::scoped_cuda_producer(
+                producer,
+                *ordinal,
+                input.dtype,
+                input_shape,
+            ))
+        }
+        .map_err(run_error)?;
+        let tensor = Tensor::from_raw(output.dtype, output_shape, &bytes).map_err(run_error)?;
+        tensor_to_numpy(py, &np, &output.name, &tensor)
     }
 
     /// Run inference. Mirrors `onnxruntime.InferenceSession.run`.
@@ -1193,7 +1278,7 @@ fn load(
         Some(p) => p,
         None => device_to_providers(device.as_deref())?,
     };
-    InferenceSession::new(py, path, Some(providers), None)
+    InferenceSession::new(py, path, Some(providers), None, None)
 }
 
 /// The numpy dtype *name* for a [`DataType`] (e.g. `"float32"`), falling back to

@@ -277,7 +277,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     void *to;
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
-    memcpy(to, from, sizeof(float));
+    memcpy(to, from, sizeof(float) * (mode == 1 ? 2 : 1));
     ++copies;
     return NULL;
 }
