@@ -1310,6 +1310,7 @@ impl NativeDecodeSession {
             &mut Vec<(String, usize, Vec<u8>)>,
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.past.require_host_completion()?;
         let mut previous = std::mem::replace(&mut self.past, NativePastMap::empty());
         let mut undo = Vec::new();
         let result = execute(self, &mut previous, &mut undo);
@@ -1321,11 +1322,13 @@ impl NativeDecodeSession {
                         .and_then(Arc::get_mut)
                         .and_then(past_state::NativePastTensor::ready_mut)
                         .expect("fixed-slot undo retains exclusive ownership");
-                    tensor
-                        .unique_host_bytes_mut()
-                        .expect("fixed-slot undo retains writable backing")
-                        [offset..offset + bytes.len()]
-                        .copy_from_slice(&bytes);
+                    if tensor.require_host_cache_completion().is_ok() {
+                        tensor
+                            .unique_host_bytes_mut()
+                            .expect("fixed-slot undo retains writable backing")
+                            [offset..offset + bytes.len()]
+                            .copy_from_slice(&bytes);
+                    }
                 }
             }
             self.past = previous;
@@ -1677,6 +1680,20 @@ impl NativeDecodeSession {
                     })?
                     .shape
                     .len();
+                #[cfg(target_os = "macos")]
+                let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
+                    && self
+                        .state_bindings
+                        .get(past)
+                        .is_some_and(|state| state.single_slot_alias)
+                {
+                    // SAFETY: this sysconf query takes no pointer arguments.
+                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                        .context("query page alignment for the fixed Host KV allocation")?;
+                    allocator.prepare_retained_host_cache(tensor, page)?
+                } else {
+                    tensor
+                };
                 next_past.insert_owned(past, tensor, rank)?;
             }
         }

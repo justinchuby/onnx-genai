@@ -820,7 +820,7 @@ impl Executor {
                 self.string_values.insert(vid, strings.try_clone()?);
                 continue;
             }
-            let bytes = tensor.raw_bytes();
+            let bytes = tensor.raw_bytes()?;
             let buf = self
                 .buffers
                 .get_mut(&vid)

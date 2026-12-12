@@ -194,6 +194,8 @@ pub struct NativeDecodeSession {
     last_conditioning: Option<NativeConditioningOutputs>,
     uses_decode_pool: bool,
     has_plugin_fused: bool,
+    #[cfg(target_os = "macos")]
+    retained_host_kv_allocator: Option<onnx_runtime_session::HostTensorAllocator>,
     /// Coordinate rank of the `position_ids` input, derived from the graph's
     /// declared physical shape (`1` = conventional `[1, S]`; `N > 1` = multi-axis
     /// mrope `[N, 1, S]`). All position tensors this session builds honor it, so
@@ -1088,6 +1090,7 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn past_snapshot_bytes(&mut self) -> anyhow::Result<u64> {
+        self.past.require_host_completion()?;
         let node_bytes = self.node_state_payload_bytes()?;
         let past = self.past.values().try_fold(node_bytes, |sum, tensor| {
             sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
@@ -1189,6 +1192,7 @@ impl NativeDecodeSession {
         self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)
     }
     pub(crate) fn installation_undo_reservation_bytes(&mut self) -> anyhow::Result<u64> {
+        self.past.require_host_completion()?;
         let shared_past = self.past.values().try_fold(0u64, |sum, tensor| {
             sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
                 .context("private Native installation past payload count overflows")
@@ -1401,6 +1405,7 @@ impl NativeDecodeSession {
     /// it is a prefix-sliceable append-only cache the ordinary rewind already
     /// handles.
     pub(crate) fn snapshot_recurrent_state(&mut self) -> anyhow::Result<RecurrentStateSnapshot> {
+        self.past.require_host_completion()?;
         if self.cuda.is_none() && self.current_len == 0 && self.past.is_empty() {
             self.past = self.initial_replacement_map()?;
         }
@@ -3259,6 +3264,7 @@ impl NativeDecodeSession {
         &mut self,
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
+        checkpoint.past.require_host_completion()?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"

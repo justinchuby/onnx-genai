@@ -599,6 +599,27 @@ impl NativeStateBinding {
     }
 }
 impl NativeDecodeSession {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn configure_retained_host_kv_allocator(
+        &mut self,
+        resources: impl FnOnce() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources>,
+    ) -> anyhow::Result<()> {
+        if self
+            .state_bindings
+            .0
+            .values()
+            .any(|state| state.single_slot_alias)
+        {
+            let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                resources()?,
+            )?;
+            self.retained_host_kv_allocator = Some(onnx_runtime_session::HostTensorAllocator::new(
+                Arc::new(cpu),
+            )?);
+        }
+        Ok(())
+    }
+
     pub(super) fn initial_replacement_map(&self) -> anyhow::Result<NativePastMap> {
         let names = self.state_bindings.replacements().collect::<Vec<_>>();
         let mut next = PendingPastMap::new(
