@@ -82,6 +82,12 @@ struct PluginIdentity {
     registration: Option<CString>,
     image: OnceLock<PluginLibrary>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+    profile: PluginProfile,
+}
+
+enum PluginProfile {
+    Host,
+    TrustedDevice { empty_enumeration: bool },
 }
 
 impl PluginIdentity {
@@ -90,8 +96,15 @@ impl PluginIdentity {
             return Ok(library);
         }
         // SAFETY: only explicitly configured trusted plugin images reach a provider.
-        let library = unsafe { PluginLibrary::open(&self.path) }?
+        let mut library = unsafe { PluginLibrary::open(&self.path) }?
             .with_session_config(self.session_options.clone());
+        if let PluginProfile::TrustedDevice { empty_enumeration } = self.profile {
+            // SAFETY: only the unsafe trusted-device constructor selects this profile.
+            library = unsafe { library.with_device_execution() };
+            if empty_enumeration {
+                library = library.with_empty_device_enumeration();
+            }
+        }
         // Concurrent callers use whichever loaded image this provider pins
         // first, including when a package update replaces the path on disk.
         Ok(self.image.get_or_init(|| library))
@@ -203,9 +216,45 @@ impl PluginExecutionProvider {
                 registration,
                 image: OnceLock::new(),
                 session_options,
+                profile: PluginProfile::Host,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Create a strict Native plugin provider for one complete, static,
+    /// stateless partition. Inputs and outputs still use synchronous Host
+    /// staging. Set `empty_enumeration` to let the plugin register its own
+    /// hardware instead of using platform discovery. There is no CPU fallback.
+    ///
+    /// # Safety
+    /// The image must be trusted native code. All invocation work must be
+    /// ordered before completion of the supplied stream's flush (if stream
+    /// aware) and the synchronous readback. The plugin must not retain or use
+    /// boundary allocations or compute state in detached work that can outlive
+    /// the readback. See [`PluginLibrary::with_device_execution`].
+    pub unsafe fn new_trusted_device(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let mut provider = Self::new(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+        )?
+        .without_cpu_fallback();
+        Arc::get_mut(&mut provider.identity)
+            .expect("new plugin identity has no shared owners")
+            .profile = PluginProfile::TrustedDevice { empty_enumeration };
+        Ok(provider)
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -1219,6 +1268,7 @@ mod domain_tests {
                 registration: None,
                 image: OnceLock::new(),
                 session_options: Default::default(),
+                profile: PluginProfile::Host,
             })
         };
         let provider = create_identity();
@@ -1236,6 +1286,79 @@ mod domain_tests {
         assert!(
             artifact_kernel(&forged, &provider).is_err(),
             "wrong opaque implementation type is not authority"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn trusted_device_entry_point_reaches_empty_enumeration_without_host_fallback() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = manifest
+            .join("target")
+            .join(format!("device-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let library = dir.join("fixture.so");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-I"])
+                .arg(manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include"))
+                .arg(manifest.join("tests/fixtures/plugin_device_profile.c"))
+                .arg("-o")
+                .arg(&library)
+                .status()
+                .expect("compile fake ORT plugin")
+                .success()
+        );
+        let cpu = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
+                onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                onnx_runtime_ep_cpu::CpuBackend::Generic,
+            ),
+        );
+        let cold_load = |provider: &PluginExecutionProvider| {
+            let pass = provider
+                .custom_passes()
+                .into_iter()
+                .find(|p| p.name() == "plugin_ep_fusion")
+                .unwrap();
+            pass.run(&mut Graph::new(), &PassContext::new())
+                .unwrap_err()
+                .to_string()
+        };
+        let host = PluginExecutionProvider::new(
+            library.clone(),
+            None,
+            "fixture",
+            "custom:42",
+            cpu.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(cold_load(&host).contains("fixture reached Host CreateEp"));
+        let device = unsafe {
+            PluginExecutionProvider::new_trusted_device(
+                library,
+                None,
+                "fixture",
+                "custom:42",
+                cpu,
+                Default::default(),
+                true,
+            )
+        }
+        .unwrap();
+        assert!(device.requires_exclusive_graph_claim());
+        let error = cold_load(&device);
+        assert!(
+            error.contains("fixture reached Device CreateEp with its exact hardware"),
+            "{error}"
         );
     }
 
