@@ -72,7 +72,41 @@ impl PluginRuntime {
                 reason: "OrtEpFactory.CreateEp returned a null EP; check plugin Host-device support and session options".into(),
             });
         }
+        runtime.require_host_memory_boundary()?;
         Ok(runtime)
+    }
+
+    fn require_host_memory_boundary(&self) -> Result<()> {
+        // The plugin has successfully created its EP. Its optional default
+        // memory device points to the descriptor owned by that live EP.
+        // Older EP structs end before GetDefaultMemoryDevice.
+        if unsafe { (*self.ep).ort_version_supported } < 27 {
+            return Ok(());
+        }
+        let Some(get_default) = (unsafe { (*self.ep).GetDefaultMemoryDevice }) else {
+            return Ok(());
+        };
+        let mut device = ptr::null();
+        let status = unsafe { get_default(self.ep, &mut device) };
+        check_status(&self.path, "OrtEp.GetDefaultMemoryDevice", status)?;
+        if device.is_null() {
+            return Ok(());
+        }
+        match super::memory_info::memory_device(device) {
+            Some(desc)
+                if desc.kind == ort::OrtMemoryInfoDeviceType_CPU
+                    && desc.memory_type == ort::OrtDeviceMemoryType_DEFAULT => Ok(()),
+            Some(desc) => Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: format!(
+                    "plugin selected non-Host default memory {desc:?}; this Native execution path has no plugin device allocator, transfer or completion bridge. Select the plugin's Host tensor boundary"
+                ),
+            }),
+            None => Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: "plugin returned an unknown default memory descriptor; create it through Native's OrtApi or select the Host tensor boundary".into(),
+            }),
+        }
     }
 
     fn create_factory(
@@ -518,5 +552,30 @@ mod factory_release_tests {
                 if live_ep { 12 } else { 2 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_device_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
+    fn mlx_device_memory_is_negotiated_but_not_mislabelled_host() {
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
+            .expect("set NXRT_MLX_PLUGIN_PATH to the trusted MLX plugin built for this test");
+        // SAFETY: the hardware fixture explicitly selects a trusted plugin.
+        let image = unsafe { super::super::PluginLibrary::open(std::path::Path::new(&path)) }
+            .expect("open the selected MLX hardware fixture library");
+        let err = match PluginRuntime::load_from_library(&image, None) {
+            Ok(_) => panic!("MLX device mode was treated as a Host plugin"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("selected non-Host default memory")
+                && message.contains("plugin device allocator, transfer or completion bridge"),
+            "expected a negotiated MLX device refusal, got {message}"
+        );
     }
 }
