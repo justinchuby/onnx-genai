@@ -424,6 +424,39 @@ struct DeviceAllocator {
     runtime: Arc<PluginRuntime>,
 }
 
+pub(super) struct DeviceScratch {
+    allocator: Rc<DeviceAllocator>,
+    info: *const ort::OrtMemoryInfo,
+    live: HashSet<*mut c_void>,
+    buffers: Vec<DeviceBuffer>,
+}
+
+impl DeviceScratch {
+    pub(super) fn allocate(
+        &mut self,
+        info: *const ort::OrtMemoryInfo,
+        bytes: usize,
+    ) -> Result<*mut c_void> {
+        if memory_info::identity(info)
+            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
+        {
+            return Err(kernel_error("scratch memory descriptor differs from the registered device; request scratch on this invocation's device"));
+        }
+        let buffer = self.allocator.allocate(
+            &TensorSpec {
+                dtype: DataType::Uint8,
+                shape: vec![bytes],
+                len: bytes.max(1),
+            },
+            self.info,
+            &mut self.live,
+        )?;
+        let token = buffer.token;
+        self.buffers.push(buffer);
+        Ok(token)
+    }
+}
+
 impl DeviceBuffer {
     fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
         if !Arc::ptr_eq(&self.allocator.runtime, runtime)
@@ -1039,6 +1072,14 @@ fn submit(
         })
         .collect::<Result<_>>()?;
     let mut context = HostKernelContext::device(device_inputs, outputs);
+    if stream.is_some() {
+        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
+            allocator,
+            info: boundary.info,
+            live,
+            buffers: Vec::new(),
+        }));
+    }
     let state = State::create(shared)?;
     let submitted = (|| {
         let uploaded: Result<()> = (|| {
@@ -1265,7 +1306,10 @@ mod tests {
             Box::into_raw(Box::new(0_u32)).cast()
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
-            drop(unsafe { Box::from_raw(data.cast::<u32>()) });
+            let value = unsafe { Box::from_raw(data.cast::<u32>()) };
+            if *value == SCRATCH_MARKER {
+                SCRATCH_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         unsafe extern "C" fn info(a: *const ort::OrtAllocator) -> *const ort::OrtMemoryInfo {
             unsafe { (*a.cast::<Allocator>()).info }
@@ -1300,6 +1344,7 @@ mod tests {
         struct Stream {
             api: ort::OrtSyncStreamImpl,
             pending: [*mut u32; 2],
+            scratch: *mut u32,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1310,6 +1355,10 @@ mod tests {
                 return status_error("fake flush could not prove completion");
             }
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
+            let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
+            if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
+                return status_error("fake compute scratch was not retained through flush");
+            }
             if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
             }
@@ -1337,6 +1386,7 @@ mod tests {
                         ..Default::default()
                     },
                     pending: [ptr::null_mut(); 2],
+                    scratch: ptr::null_mut(),
                 }))
                 .cast();
             }
@@ -1346,6 +1396,9 @@ mod tests {
             true
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const SCRATCH_MARKER: u32 = 0x9fa0_1234;
+        static SCRATCH_FREES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -1460,6 +1513,26 @@ mod tests {
                 }
                 *dst.cast::<u32>() = *src.cast::<u32>();
                 (*stream.cast::<Stream>()).pending[0] = dst.cast();
+                let mut descriptor = ptr::null();
+                let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut scratch = ptr::null_mut();
+                let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                    ctx,
+                    descriptor,
+                    size_of::<u32>(),
+                    &mut scratch,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                if scratch.is_null() || scratch == dst {
+                    return status_error("fake scratch must have distinct storage");
+                }
+                *scratch.cast::<u32>() = SCRATCH_MARKER;
+                (*stream.cast::<Stream>()).scratch = scratch.cast();
                 let mut count = 0;
                 let status = api.KernelContext_GetOutputCount.unwrap()(ctx, &mut count);
                 if !status.is_null() {
@@ -1594,6 +1667,7 @@ mod tests {
         let first = kernel
             .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
             .unwrap();
+        assert_eq!(SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed), 1);
         for _ in 0..2 {
             let second = kernel
                 .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
@@ -1709,6 +1783,7 @@ mod tests {
         };
         let weak = Rc::downgrade(buffer);
         assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
+        let scratch_frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
         let error = kernel
             .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
@@ -1716,6 +1791,11 @@ mod tests {
             .unwrap()
             .to_string();
         FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            scratch_frees,
+            "quarantine must retain unfenced scratch"
+        );
         assert!(
             error.contains("fake flush could not prove completion"),
             "{error}"
