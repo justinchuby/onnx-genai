@@ -1157,7 +1157,7 @@ impl Executor {
         nodes: &[NodeId],
         inputs: &[ValueId],
         outputs: &[ValueId],
-    ) -> Result<()> {
+    ) -> Result<Vec<Vec<NodeId>>> {
         use onnx_runtime_ep_api::{GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest};
 
         let fused = self.graph.try_node(partition).filter(|node| {
@@ -1168,17 +1168,18 @@ impl Executor {
         // The fused-kernel lookup checks the original artifact's provider identity.
         self.ep
             .get_kernel(fused, &[], effective_opset(&self.graph, fused))?;
-        self.ep.get_tensor_body_kernel(TensorBodyRequest {
-            initializer_resolver: Some(&WeightStoreInitializerResolver(self.weights.as_ref())),
-            execution_resources: self.execution_resources.as_ref(),
-            output_storage: TensorBodyOutputStorage::CallerProvided,
-            scope: GraphKernelScope::Unscoped,
-            graph,
-            nodes,
-            inputs,
-            outputs,
-        })?;
-        Ok(())
+        Ok(self
+            .ep
+            .audit_compile_independent_host_bodies(TensorBodyRequest {
+                initializer_resolver: Some(&WeightStoreInitializerResolver(self.weights.as_ref())),
+                execution_resources: self.execution_resources.as_ref(),
+                output_storage: TensorBodyOutputStorage::CallerProvided,
+                scope: GraphKernelScope::Unscoped,
+                graph,
+                nodes,
+                inputs,
+                outputs,
+            })?)
     }
 
     pub(crate) fn load_limits(&self) -> onnx_runtime_loader::OnnxLoadLimits {

@@ -1668,7 +1668,8 @@ impl InferenceSession {
     }
 
     /// Ask the installed partition provider to compile one ordinary schedule
-    /// region. Discard its kernel; this does not install execution or state.
+    /// region. Report the node IDs of each independent Host compile, without
+    /// installing kernels or execution state.
     #[cfg(feature = "resident-kv-diagnostics")]
     #[doc(hidden)]
     pub fn audit_compile_plugin_region(
@@ -1678,7 +1679,7 @@ impl InferenceSession {
         nodes: &[onnx_runtime_ir::NodeId],
         inputs: &[onnx_runtime_ir::ValueId],
         outputs: &[onnx_runtime_ir::ValueId],
-    ) -> Result<()> {
+    ) -> Result<Vec<Vec<onnx_runtime_ir::NodeId>>> {
         self.exec
             .audit_compile_plugin_region(partition, graph, nodes, inputs, outputs)
     }

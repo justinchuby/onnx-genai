@@ -593,14 +593,15 @@ fn main() -> anyhow::Result<()> {
     if plan_only {
         #[cfg(feature = "resident-kv-diagnostics")]
         if compile_ordinary {
-            let any_compiled = resident_region_schedules.iter().any(|partition| {
-                partition["schedule"]["ordinary_compile"]["compiled"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-            });
+            let all_compiled = !resident_region_schedules.is_empty()
+                && resident_region_schedules.iter().all(|partition| {
+                    let result = &partition["schedule"]["ordinary_compile"];
+                    result["compiled"].as_u64().is_some_and(|count| count > 0)
+                        && result["refused"].as_u64() == Some(0)
+                });
             ensure!(
-                any_compiled,
-                "no ordinary resident-schedule stage compiled on its installed provider; see partition and stage refusals in {}",
+                all_compiled,
+                "ordinary resident-schedule compilation is incomplete on its installed provider; see partition and stage refusals in {}",
                 plan_path.display()
             );
         }

@@ -630,6 +630,21 @@ impl ExecutionProvider for PluginExecutionProvider {
         }))
     }
 
+    #[cfg(feature = "resident-kv-diagnostics")]
+    fn audit_compile_independent_host_bodies(
+        &self,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+    ) -> onnx_runtime_ep_api::Result<Vec<Vec<NodeId>>> {
+        PluginExecutionPlan::audit_compile_independent_host_bodies(
+            &request.isolate()?,
+            request.initializer_resolver,
+            self.identity.library()?,
+            self.identity.registration.as_deref(),
+            &self.device_label,
+            self.cpu.clone(),
+        )
+    }
+
     fn create_node_run_state(
         &self,
         op: &Node,

@@ -261,9 +261,13 @@ impl NativeDecodeSession {
                                             })
                                     });
                                 report["compile"] = match result {
-                                    Ok(()) => {
+                                    Ok(claims) => {
                                         compiled += 1;
-                                        json!({"status": "compiled"})
+                                        let claims: Vec<Vec<_>> = claims
+                                            .into_iter()
+                                            .map(|nodes| nodes.into_iter().map(|id| id.0).collect())
+                                            .collect();
+                                        json!({"status": "compiled", "claims": claims})
                                     }
                                     Err(error) => {
                                         refused += 1;

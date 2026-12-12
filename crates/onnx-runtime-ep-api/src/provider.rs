@@ -2999,6 +2999,21 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Compile-only validation of independently claimed Host bodies. The
+    /// provider returns only the original node IDs of successful compiles.
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    fn audit_compile_independent_host_bodies(
+        &self,
+        request: TensorBodyRequest<'_>,
+    ) -> Result<Vec<Vec<NodeId>>> {
+        Err(EpError::KernelFailed(format!(
+            "provider '{}' does not support independent Host tensor-body diagnostics for nodes {:?}; select an installed Host plugin",
+            self.name(),
+            request.nodes
+        )))
+    }
+
     /// The `EPContext` node `source` key(s) this EP accepts for compiled-context
     /// dispatch (`docs/architecture/ORT2.md` §55.6). The keys come from the EP's own
     /// config/data — **never** hardcoded in loader/session dispatch. An empty

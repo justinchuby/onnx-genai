@@ -393,14 +393,25 @@ pub enum PluginClaimRequirement {
 enum PluginCompilePolicy {
     Ordinary(PluginClaimRequirement),
     ResidentBody,
+    #[cfg(feature = "resident-kv-diagnostics")]
+    IndependentHostBodies,
 }
 
 impl PluginCompilePolicy {
     fn requires_complete_body(self) -> bool {
-        matches!(
-            self,
-            Self::Ordinary(PluginClaimRequirement::CompleteTensorBody) | Self::ResidentBody
-        )
+        self.independent_host_bodies()
+            || matches!(
+                self,
+                Self::Ordinary(PluginClaimRequirement::CompleteTensorBody) | Self::ResidentBody
+            )
+    }
+
+    fn independent_host_bodies(self) -> bool {
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if self == Self::IndependentHostBodies {
+            return true;
+        }
+        false
     }
 }
 
@@ -431,8 +442,10 @@ fn describe_tensor_body_coverage(graph: &Graph, claims: &[SubgraphClaim]) -> Str
     let mut edges = BTreeSet::new();
     let captures = graph.captured_inputs_by_node();
     for (node, targets) in &owners {
-        for value in graph
-            .node(*node)
+        let Some(operation) = graph.try_node(*node) else {
+            continue;
+        };
+        for value in operation
             .input_values()
             .chain(captures.get(node).into_iter().flatten().copied())
         {
@@ -450,6 +463,112 @@ fn describe_tensor_body_coverage(graph: &Graph, claims: &[SubgraphClaim]) -> Str
     format!(
         " (node IDs by claim: {claims:?}; uncovered (node ID, op): {uncovered:?}; crossing (source claim, target claim, ValueId): {edges:?})"
     )
+}
+
+#[cfg(feature = "resident-kv-diagnostics")]
+fn validate_independent_host_bodies(graph: &Graph, claims: &[SubgraphClaim]) -> Result<()> {
+    let refuse = |reason| {
+        EpError::KernelFailed(format!(
+            "independent Host tensor-body compile refused: {reason}{}; require disjoint complete claims without cross-claim dependencies",
+            describe_tensor_body_coverage(graph, claims)
+        ))
+    };
+    let mut nodes = HashSet::new();
+    let mut outputs = HashSet::new();
+    for claim in claims {
+        if claim.node_ids.is_empty()
+            || claim
+                .node_ids
+                .iter()
+                .any(|&node| graph.try_node(node).is_none() || !nodes.insert(node))
+        {
+            return Err(refuse("empty, invalid, or overlapping node claim"));
+        }
+        // Claim boundaries are derived from operands and lexical captures.
+        // A stage input or immutable initializer has no producer in this graph.
+        if claim.input_values.iter().any(|&input| {
+            graph.value(input).producer.is_some()
+                || !(graph.inputs.contains(&input) || graph.is_constant_initializer(input))
+        }) {
+            return Err(refuse(
+                "a claim reads outside the stage inputs and immutable initializers",
+            ));
+        }
+        if claim
+            .output_values
+            .iter()
+            .any(|&output| !graph.outputs.contains(&output) || !outputs.insert(output))
+        {
+            return Err(refuse(
+                "a claim exports an extra or overlapping stage output",
+            ));
+        }
+    }
+    if nodes.len() != graph.nodes.len()
+        || !graph.outputs.iter().all(|output| outputs.contains(output))
+    {
+        return Err(refuse(
+            "claims do not cover every node and output of the stage",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "resident-kv-diagnostics"))]
+mod independent_host_body_tests {
+    use super::*;
+    use onnx_runtime_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn accepts_complete_independent_claims_and_refuses_incomplete_overlap_or_capture() {
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        let a = graph.create_named_value("a", DataType::Float32, static_shape([1]));
+        let b = graph.create_named_value("b", DataType::Float32, static_shape([1]));
+        graph.set_inputs(vec![x, condition]);
+        graph.set_outputs(vec![a, b]);
+        let left = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+        let right = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![b]));
+        let claims = |graph: &Graph, groups| {
+            let mut support = HostSupportInfo::default();
+            support.fused_groups = groups;
+            support.into_claims(graph, EpId(0))
+        };
+        validate_independent_host_bodies(&graph, &claims(&graph, vec![vec![left], vec![right]]))
+            .unwrap();
+        for (groups, message) in [
+            (vec![vec![left]], "cover every node and output"),
+            (
+                vec![vec![left], vec![left, right]],
+                "overlapping node claim",
+            ),
+        ] {
+            let error = validate_independent_host_bodies(&graph, &claims(&graph, groups))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
+
+        let mut body = Graph::new();
+        let capture = body.create_named_value("a", DataType::Float32, static_shape([1]));
+        let output = body.create_named_value("result", DataType::Float32, static_shape([1]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(capture)],
+            vec![output],
+        ));
+        body.set_outputs(vec![output]);
+        graph.subgraphs.insert((right, "then_branch".into()), body);
+        let error = validate_independent_host_bodies(
+            &graph,
+            &claims(&graph, vec![vec![left], vec![right]]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&format!("{{(0, 1, {})}}", a.0)), "{error}");
+    }
 }
 
 impl PluginExecutionPlan {
@@ -525,6 +644,30 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
+    /// Compile each independent Host claim of a complete diagnostic stage.
+    /// Return the exact node IDs of each successful compile, not runnable kernels.
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    pub fn audit_compile_independent_host_bodies(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: &str,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<Vec<Vec<NodeId>>> {
+        let (claims, _plan) = Self::compile_checked(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label.into(),
+            host_provider,
+            PluginCompilePolicy::IndependentHostBodies,
+        )?;
+        Ok(claims.into_iter().map(|claim| claim.node_ids).collect())
+    }
+
     fn compile_resident_reader(
         graph: &Graph,
         library: &PluginLibrary,
@@ -592,6 +735,11 @@ impl PluginExecutionPlan {
         let mut support = HostSupportInfo::default();
         let library_path = &library.path;
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        if policy.independent_host_bodies() && runtime.device.is_some() {
+            return Err(EpError::KernelFailed(
+                "independent tensor-body diagnostics require a Host plugin; use the original single-claim Device compiler for Device placement".into(),
+            ));
+        }
         let declined = |runtime| {
             Ok((
                 Vec::new(),
@@ -691,7 +839,11 @@ impl PluginExecutionPlan {
             });
         }
 
-        if policy.requires_complete_body() {
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if policy.independent_host_bodies() {
+            validate_independent_host_bodies(graph, &claims)?;
+        }
+        if policy.requires_complete_body() && !policy.independent_host_bodies() {
             let complete = claims.len() == 1 && {
                 let nodes: HashSet<_> = claims[0].node_ids.iter().copied().collect();
                 nodes.len() == claims[0].node_ids.len()
@@ -769,18 +921,32 @@ impl PluginExecutionPlan {
         let mut infos: Vec<*mut ort::OrtNodeComputeInfo> = vec![ptr::null_mut(); claims.len()];
         let mut ep_context_nodes: Vec<*mut ort::OrtNode> = vec![ptr::null_mut(); claims.len()];
 
-        // SAFETY: All arrays contain `claims.len()` entries and point to host
-        // graph/fused-node projections that remain alive until Compile returns.
-        let status = unsafe {
-            compile(
-                runtime.ep,
-                graph_ptrs.as_mut_ptr(),
-                fused_ptrs.as_mut_ptr(),
-                claims.len(),
-                infos.as_mut_ptr(),
-                ep_context_nodes.as_mut_ptr(),
-            )
+        let batch = if policy.independent_host_bodies() {
+            1
+        } else {
+            claims.len()
         };
+        let mut status = ptr::null_mut();
+        let mut failed_claim = None;
+        for start in (0..claims.len()).step_by(batch) {
+            let range = start..start + batch;
+            // SAFETY: All arrays point to `batch` live entries, and graph
+            // projections remain alive until Compile returns.
+            status = unsafe {
+                compile(
+                    runtime.ep,
+                    graph_ptrs[range.clone()].as_mut_ptr(),
+                    fused_ptrs[range.clone()].as_mut_ptr(),
+                    batch,
+                    infos[range.clone()].as_mut_ptr(),
+                    ep_context_nodes[range].as_mut_ptr(),
+                )
+            };
+            if !status.is_null() {
+                failed_claim = policy.independent_host_bodies().then_some(start);
+                break;
+            }
+        }
         // Retain payloads requested during Compile before any error path can
         // release partially created compute infos.
         for subgraph in &subgraphs {
@@ -791,7 +957,12 @@ impl PluginExecutionPlan {
             .copied()
             .filter(|info| !info.is_null())
             .collect();
-        check_status(library_path, "OrtEp.Compile", status)?;
+        let operation = failed_claim.map(|index| format!("OrtEp.Compile Host claim #{index}"));
+        check_status(
+            library_path,
+            operation.as_deref().unwrap_or("OrtEp.Compile"),
+            status,
+        )?;
         if infos.iter().any(|info| info.is_null()) {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
