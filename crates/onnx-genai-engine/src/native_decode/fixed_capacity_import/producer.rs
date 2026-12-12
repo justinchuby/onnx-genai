@@ -128,7 +128,7 @@ impl CapacityPair {
                 let qk = vec![q[0], q[1], q[2], k[2]];
                 for (suffix, shape) in [("key", k), ("value", v), ("qk", qk)] {
                     let output = graph.create_named_value(
-                        &format!("capacity_control_{id:?}_{suffix}"),
+                        format!("capacity_control_{id:?}_{suffix}"),
                         DataType::Float32,
                         shape,
                     );
