@@ -339,6 +339,12 @@ The separate eager Slice/Cast/Attention control exercises exceptional values.
 The direct fixture declines nonfinite completed FP16 producer rows before
 either append, and rejects queries that cannot guarantee finite dot/scale
 arithmetic before submitting the read. It does not scan committed history.
+The separate Qwen4-geometry fixture uses synthetic FP32 Q/output, 16 query
+heads, 2 KV heads, width 256, scale 0.0625, and two funded 4096-row FP16
+buffers. It compares four short committed prefixes against an eager Metal
+body with full-capacity ScatterElements, K/V Casts, and Bool-masked
+Attention. An omitted softmax precision resolves to FP32; an explicit
+FP16 precision is not sealed. This does not exercise Qwen4 or a 4096-step run.
 Native lends a resource-only context for the funded Step arena and retains
 the actual arena owner alongside the pair on an unknown receipt. The
 prototype neither changes SDK v2 nor admits this route into a decoder.

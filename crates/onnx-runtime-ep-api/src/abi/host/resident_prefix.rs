@@ -614,7 +614,7 @@ mod tests {
     #[test]
     #[ignore = "requires the MLX completion-test-probe image and real Metal"]
     fn mlx_runtime_prefix_profile_reuses_one_host_boundary_kernel() {
-        check_runtime_prefix_profile(false, false);
+        check_runtime_prefix_profile(false, false, false);
     }
 
     #[test]
@@ -625,7 +625,7 @@ mod tests {
             Ok("1"),
             "enable the real device allocator for the registered append producers"
         );
-        check_runtime_prefix_profile(true, false);
+        check_runtime_prefix_profile(true, false, false);
     }
 
     #[test]
@@ -633,10 +633,29 @@ mod tests {
     fn mlx_prefix_reader_exceptional_profile() {
         let mode = std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").unwrap();
         assert!(matches!(mode.as_str(), "0" | "1"));
-        check_runtime_prefix_profile(mode == "1", true);
+        check_runtime_prefix_profile(mode == "1", true, false);
     }
 
-    fn check_runtime_prefix_profile(run_owned: bool, exceptional: bool) {
+    #[test]
+    #[ignore = "requires the resource-enabled MLX probe and real Metal; geometry-matched synthetic data"]
+    fn mlx_direct_prefix_matches_eager_qwen4_geometry() {
+        for flag in [
+            "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE",
+            "ONNXRUNTIME_EP_MLX_NO_COMPILE",
+            "ONNXRUNTIME_EP_MLX_NO_PREFILL_COMPILE",
+        ] {
+            assert_eq!(
+                std::env::var(flag).as_deref(),
+                Ok("1"),
+                "{flag} must force eager execution"
+            );
+        }
+        let mode = std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").unwrap();
+        assert!(matches!(mode.as_str(), "0" | "1"));
+        check_runtime_prefix_profile(mode == "1", false, true);
+    }
+
+    fn check_runtime_prefix_profile(run_owned: bool, exceptional: bool, qwen_geometry: bool) {
         use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
         use onnx_runtime_ir::{DeviceId, Dim, TensorData, WeightRef};
 
@@ -644,6 +663,51 @@ mod tests {
         const CAPACITY: usize = 4;
         const DIRECT_CAPACITY: usize = 5;
         const DIRECT_SCALE: f32 = 0.375;
+        const QWEN_CAPACITY: usize = 4096;
+        const QWEN_WIDTH: usize = 256;
+        const QWEN_Q_HEADS: usize = 16;
+        const QWEN_SCALE: f32 = 0.0625;
+        const PATTERNS: [[u8; 5]; 4] = [
+            [1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1],
+            [1, 0, 1, 1, 1],
+            [0, 0, 0, 0, 1],
+        ];
+        fn finite_query<const D: usize, const N: usize>() -> [f32; N] {
+            std::array::from_fn(|i| {
+                if matches!(i % D, 0 | 1 | 33 | 127 | 255) {
+                    (i / D + 1) as f32 * if i % D == 33 { -0.5 } else { 0.25 }
+                } else {
+                    0.0
+                }
+            })
+        }
+        fn finite_key<const D: usize>(row: usize, i: usize) -> f32 {
+            ((row * 7 + i / D * 3 + i % D * 11) % 17) as f32 * 0.25 - 2.0
+        }
+        fn finite_value<const D: usize>(row: usize, i: usize) -> (u16, f64) {
+            // Exact input encodings and independently decoded result of doubling.
+            const TABLE: [(u16, f64); 7] = [
+                (0x3c00, 2.0),
+                (0x4000, 4.0),
+                (0x4200, 6.0),
+                (0xbc00, -2.0),
+                (0xc000, -4.0),
+                (0x3800, 1.0),
+                (0x0000, 0.0),
+            ];
+            TABLE[(row * 3 + i / D * 2 + i % D) % TABLE.len()]
+        }
+        fn update_bytes<const D: usize>(row: usize) -> (Vec<u8>, Vec<u8>) {
+            (
+                (0..2 * D)
+                    .flat_map(|i| finite_key::<D>(row, i).to_ne_bytes())
+                    .collect(),
+                (0..2 * D)
+                    .flat_map(|i| finite_value::<D>(row, i).0.to_ne_bytes())
+                    .collect(),
+            )
+        }
         type Case = (
             &'static str,
             f32,
@@ -653,7 +717,8 @@ mod tests {
             f32,
         );
         fn cases() -> impl Iterator<Item = Case> {
-            use std::f32::{INFINITY as INF, NAN};
+            const INF: f32 = f32::INFINITY;
+            const NAN: f32 = f32::NAN;
             [
                 ("K +Inf", INF, 0x7c00, (0x4000, 0x4400), [NAN, NAN]),
                 ("K -Inf", -INF, 0xfc00, (0x4000, 0x4400), [2.0, 0.0]),
@@ -684,17 +749,49 @@ mod tests {
             })
         }
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the proof image path");
+        if qwen_geometry && !run_owned {
+            use std::fmt::Write;
+            let query = finite_query::<QWEN_WIDTH, { QWEN_Q_HEADS * QWEN_WIDTH }>();
+            let mut eager = eager_scatter_attention::<
+                QWEN_WIDTH,
+                { QWEN_Q_HEADS * QWEN_WIDTH },
+                QWEN_CAPACITY,
+            >(
+                &path,
+                mixed_paired_scatter_graph([2, QWEN_CAPACITY, QWEN_WIDTH]),
+                &query,
+            );
+            for (row, pattern) in PATTERNS.into_iter().enumerate() {
+                let mut visibility = [0u8; QWEN_CAPACITY];
+                visibility[..=row].copy_from_slice(&pattern[..=row]);
+                let (k, v) = update_bytes::<QWEN_WIDTH>(row);
+                let mut line = String::from("NXRT_EAGER_F32 ");
+                for lane in eager(row as i64, &k, &v, &visibility) {
+                    write!(line, "{:08x}", lane.to_bits()).unwrap();
+                }
+                println!("{line}");
+            }
+            return;
+        }
         let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 25);
         let heads = if run_owned || exceptional { 2 } else { 1 };
-        let capacity = if run_owned || exceptional {
+        let capacity = if qwen_geometry {
+            QWEN_CAPACITY
+        } else if run_owned || exceptional {
             DIRECT_CAPACITY
         } else {
             CAPACITY
         };
-        let q_shape = [1, 2 * heads, 1, WIDTH];
-        let kv_shape = [1, heads, capacity, WIDTH];
+        let width = if qwen_geometry { QWEN_WIDTH } else { WIDTH };
+        let query_heads = if qwen_geometry {
+            QWEN_Q_HEADS
+        } else {
+            2 * heads
+        };
+        let q_shape = [1, query_heads, 1, width];
+        let kv_shape = [1, heads, capacity, width];
         let mask_shape = [1, 1, 1, capacity];
         let q = graph.create_named_value("q", DataType::Float32, static_shape(q_shape));
         let end = graph.create_named_value("live_rows", DataType::Int64, static_shape([1]));
@@ -765,12 +862,16 @@ mod tests {
         graph.set_inputs(runtime_inputs.clone());
         graph.set_outputs(vec![y]);
         let mut attention = Node::new(NodeId(0), "Attention", attention_inputs, vec![y]);
-        attention
-            .attributes
-            .insert("softmax_precision".into(), Attribute::Int(1));
+        if !qwen_geometry {
+            attention
+                .attributes
+                .insert("softmax_precision".into(), Attribute::Int(1));
+        }
         attention.attributes.insert(
             "scale".into(),
-            Attribute::Float(if run_owned || exceptional {
+            Attribute::Float(if qwen_geometry {
+                QWEN_SCALE
+            } else if run_owned || exceptional {
                 DIRECT_SCALE
             } else {
                 1.0
@@ -798,7 +899,21 @@ mod tests {
             // complete claim's first-use order, not the Host control's order.
             uint8.set_inputs(vec![k, end, v, visibility, q]);
             split_uint8.set_inputs(vec![k, end, v, visibility, split_end, q]);
-            check_scoped_owned_read(&path, &uint8, &split_uint8, exceptional);
+            if qwen_geometry {
+                check_scoped_owned_read::<QWEN_WIDTH, { QWEN_Q_HEADS * QWEN_WIDTH }, QWEN_CAPACITY>(
+                    &path,
+                    &uint8,
+                    &split_uint8,
+                    false,
+                );
+            } else {
+                check_scoped_owned_read::<WIDTH, { 4 * WIDTH }, DIRECT_CAPACITY>(
+                    &path,
+                    &uint8,
+                    &split_uint8,
+                    exceptional,
+                );
+            }
             return;
         }
 
@@ -953,7 +1068,147 @@ mod tests {
             )
         }
 
-        fn check_scoped_owned_read(
+        fn eager_scatter_attention<'q, const D: usize, const N: usize, const C: usize>(
+            path: &std::ffi::OsStr,
+            mut graph: Graph,
+            query: &'q [f32; N],
+        ) -> impl FnMut(i64, &[u8], &[u8], &[u8; C]) -> [f32; N] + 'q {
+            let library = unsafe { PluginLibrary::open(Path::new(path)).unwrap() };
+            graph.opset_imports.insert(String::new(), 25);
+            let [position, kh, k_update, vh, v_update] = graph.inputs[..] else {
+                unreachable!()
+            };
+            let [kp, vp] = graph.outputs[..] else {
+                unreachable!()
+            };
+            let q_shape = [1, N / D, 1, D];
+            let kv_shape = [1, 2, C, D];
+            let mask_shape = [1, 1, 1, C];
+            let q = graph.create_named_value("q", DataType::Float32, static_shape(q_shape));
+            let mask =
+                graph.create_named_value("visibility", DataType::Bool, static_shape(mask_shape));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape(q_shape));
+            graph.add_input(q);
+            graph.add_input(mask);
+            graph.add_output(y);
+            let mut casts = Vec::new();
+            for present in [kp, vp] {
+                let f32_present = graph.create_value(DataType::Float32, static_shape(kv_shape));
+                let mut cast = Node::new(NodeId(0), "Cast", vec![Some(present)], vec![f32_present]);
+                cast.attributes.insert("to".into(), Attribute::Int(1));
+                graph.insert_node(cast);
+                casts.push(Some(f32_present));
+            }
+            let mut attention = Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), casts[0], casts[1], Some(mask)],
+                vec![y],
+            );
+            attention
+                .attributes
+                .insert("scale".into(), Attribute::Float(QWEN_SCALE));
+            graph.insert_node(attention);
+            graph.validate().unwrap();
+            let (claim, kernel) = PluginExecutionPlan::compile_tensor_body(
+                &graph,
+                None,
+                &library,
+                None,
+                "metal",
+                interval_fixture_provider(),
+            )
+            .unwrap();
+            assert_eq!(
+                claim.node_ids.len(),
+                12,
+                "no fallback for the original Scatter/Cast/Attention body"
+            );
+            assert_eq!(claim.output_values, [kp, vp, y]);
+            let mut history = [vec![0x4000u16; 2 * C * D], vec![0x5400u16; 2 * C * D]];
+            let mut present = [vec![0u16; 2 * C * D], vec![0u16; 2 * C * D]];
+            move |row, k, v, visibility| {
+                let kv_strides = [(2 * C * D) as i64, (C * D) as i64, D as i64, 1];
+                let query_strides = [N as i64, D as i64, D as i64, 1];
+                let update_shape = [1, 2, 1, D];
+                let update_strides = [(2 * D) as i64, D as i64, D as i64, 1];
+                let mask_strides = [C as i64, C as i64, C as i64, 1];
+                let views = [
+                    view(&graph, position, (&raw const row).cast(), &[1, 1], &[1, 1]),
+                    view(
+                        &graph,
+                        kh,
+                        history[0].as_ptr().cast(),
+                        &kv_shape,
+                        &kv_strides,
+                    ),
+                    view(
+                        &graph,
+                        vh,
+                        history[1].as_ptr().cast(),
+                        &kv_shape,
+                        &kv_strides,
+                    ),
+                    view(
+                        &graph,
+                        k_update,
+                        k.as_ptr().cast(),
+                        &update_shape,
+                        &update_strides,
+                    ),
+                    view(
+                        &graph,
+                        v_update,
+                        v.as_ptr().cast(),
+                        &update_shape,
+                        &update_strides,
+                    ),
+                    view(&graph, q, query.as_ptr().cast(), &q_shape, &query_strides),
+                    view(
+                        &graph,
+                        mask,
+                        visibility.as_ptr().cast(),
+                        &mask_shape,
+                        &mask_strides,
+                    ),
+                ];
+                let inputs = claim
+                    .input_values
+                    .iter()
+                    .map(|id| views.iter().find(|(port, _)| port == id).unwrap().1)
+                    .collect::<Vec<_>>();
+                let mut y = [f32::NAN; N];
+                let [kp, vp] = &mut present;
+                let mut outputs = [
+                    TensorMut::new(
+                        DevicePtrMut(kp.as_mut_ptr().cast()),
+                        DataType::Float16,
+                        &kv_shape,
+                        &kv_strides,
+                        DeviceId::cpu(),
+                    ),
+                    TensorMut::new(
+                        DevicePtrMut(vp.as_mut_ptr().cast()),
+                        DataType::Float16,
+                        &kv_shape,
+                        &kv_strides,
+                        DeviceId::cpu(),
+                    ),
+                    TensorMut::new(
+                        DevicePtrMut(y.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &q_shape,
+                        &query_strides,
+                        DeviceId::cpu(),
+                    ),
+                ];
+                kernel.execute(&inputs, &mut outputs).unwrap();
+                std::mem::swap(&mut history, &mut present);
+                y
+            }
+        }
+
+        fn check_scoped_owned_read<const WIDTH: usize, const OUTPUT: usize, const CAP: usize>(
             path: &std::ffi::OsStr,
             reader_graph: &Graph,
             split_bounds: &Graph,
@@ -964,8 +1219,6 @@ mod tests {
             use std::ffi::c_void;
 
             const HEADS: usize = 2;
-            const WIDTH: usize = 128;
-            const OUTPUT: usize = 2 * HEADS * WIDTH;
 
             #[repr(C)]
             struct Request {
@@ -989,7 +1242,7 @@ mod tests {
                     .unwrap()
                     .with_device_execution()
             };
-            let (host, books) = funded_interval_fixture_provider(8 * 1024 * 1024);
+            let (host, books) = funded_interval_fixture_provider(16 * 1024 * 1024);
             let compile = |graph| {
                 PluginExecutionPlan::compile_resident_body(graph, &library, Arc::clone(&host))
                     .unwrap()
@@ -1006,7 +1259,7 @@ mod tests {
                 unsafe { module.get::<Seal>(b"nxrt_mlx_probe_seal_owned_prefix_v1\0") }.unwrap();
             let read =
                 unsafe { module.get::<Read>(b"nxrt_mlx_probe_read_owned_prefix_v1\0") }.unwrap();
-            let append = mixed_paired_scatter_graph([HEADS, DIRECT_CAPACITY, WIDTH]);
+            let append = mixed_paired_scatter_graph([HEADS, CAP, WIDTH]);
             let domain = host.resource_domain().unwrap().clone();
             let funding = domain.funding(DeviceKey::HOST).unwrap();
             let scope = crate::abi::native_arena::NativeArenaFactory::load(Path::new(path))
@@ -1030,19 +1283,24 @@ mod tests {
                 &pair.readers[0].shared,
                 &reader.shared
             ));
-            let pair_bytes = (2 * HEADS * DIRECT_CAPACITY * WIDTH * 2) as u64;
+            let pair_bytes = (2 * HEADS * CAP * WIDTH * 2) as u64;
             assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
             assert_eq!(unsafe { seal(pair.pair, invalid.shared.info) }, 0);
+            if CAP == QWEN_CAPACITY {
+                let mut fp16_precision = reader_graph.clone();
+                fp16_precision
+                    .node_mut(NodeId(6))
+                    .attributes
+                    .insert("softmax_precision".into(), Attribute::Int(10));
+                let candidate = compile(&fp16_precision);
+                assert_eq!(unsafe { seal(pair.pair, candidate.shared.info) }, 0);
+            }
             assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
-            let query: [f32; OUTPUT] = std::array::from_fn(|i| {
-                if exceptional {
-                    0.25
-                } else if matches!(i % WIDTH, 0 | 1 | 33 | 127) {
-                    (i / WIDTH + 1) as f32 * if i % WIDTH == 33 { -0.5 } else { 0.25 }
-                } else {
-                    0.0
-                }
-            });
+            let query = if exceptional {
+                [0.25; OUTPUT]
+            } else {
+                finite_query::<WIDTH, OUTPUT>()
+            };
             let mut output = [91.0f32; OUTPUT];
             let invoke_query = |pair: &mut Prefix,
                                 kernel: &PluginCompiledKernel,
@@ -1138,57 +1396,37 @@ mod tests {
                 }
                 return;
             }
-            assert_eq!(
-                invoke(
-                    &mut pair,
-                    &reader,
-                    &[1; DIRECT_CAPACITY],
-                    &mut output,
-                    false
-                ),
-                0
-            );
+            assert_eq!(invoke(&mut pair, &reader, &[1; CAP], &mut output, false), 0);
             assert_eq!(output, [91.0; OUTPUT]);
             let position = pair.graph.plan.position;
             let [key, value] = pair.graph.plan.sources;
-            let keys = |row: usize, i: usize| {
-                // Multiples of 1/4 are represented exactly by the FP16 Cast.
-                ((row * 7 + i / WIDTH * 3 + i % WIDTH * 11) % 17) as f32 * 0.25 - 2.0
-            };
-            let values = |row: usize, i: usize| -> (u16, f64) {
-                // Exact FP16 encodings and independently decoded result of the
-                // additive producer (each input added to itself).
-                const TABLE: [(u16, f64); 7] = [
-                    (0x3c00, 2.0),
-                    (0x4000, 4.0),
-                    (0x4200, 6.0),
-                    (0xbc00, -2.0),
-                    (0xc000, -4.0),
-                    (0x3800, 1.0),
-                    (0x0000, 0.0),
-                ];
-                TABLE[(row * 3 + i / WIDTH * 2 + i % WIDTH) % TABLE.len()]
-            };
-            let bytes = |row| {
-                (
-                    (0..HEADS * WIDTH)
-                        .flat_map(|i| keys(row, i).to_ne_bytes())
-                        .collect::<Vec<_>>(),
-                    (0..HEADS * WIDTH)
-                        .flat_map(|i| values(row, i).0.to_ne_bytes())
-                        .collect::<Vec<_>>(),
-                )
-            };
-            for (start, mask) in [
-                [1, 1, 1, 1, 1],
-                [1, 1, 1, 1, 1],
-                [1, 0, 1, 1, 1],
-                [0, 0, 0, 0, 1],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (key_bytes, value_bytes) = bytes(start);
+            let eager = (CAP == QWEN_CAPACITY).then(|| {
+                // The plugin caches its device mode per process. The oracle needs an
+                // actual Bool Host port, not an ordinary Device boundary change.
+                let reference = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["abi::host::resident_prefix::tests::mlx_direct_prefix_matches_eager_qwen4_geometry",
+                        "--exact", "--ignored", "--nocapture"])
+                    .env("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS", "0")
+                    .output().unwrap();
+                let stdout = String::from_utf8(reference.stdout).unwrap();
+                assert!(reference.status.success(), "eager Metal child failed: {}\n{stdout}",
+                    String::from_utf8_lossy(&reference.stderr));
+                let vectors: Vec<_> = stdout.lines().filter_map(|line| line.strip_prefix("NXRT_EAGER_F32 "))
+                    .map(|line| {
+                        assert_eq!(line.len(), OUTPUT * 8);
+                        (0..OUTPUT).map(|i| f32::from_bits(u32::from_str_radix(&line[i * 8..i * 8 + 8], 16).unwrap()))
+                            .collect::<Vec<_>>()
+                    }).collect();
+                assert_eq!(vectors.len(), PATTERNS.len(), "one captured eager result per append");
+                vectors
+            });
+            for (start, pattern) in PATTERNS.into_iter().enumerate() {
+                let mut mask = [0u8; CAP];
+                mask[..=start].copy_from_slice(&pattern[..=start]);
+                if eager.is_none() {
+                    mask[start + 1..DIRECT_CAPACITY].copy_from_slice(&pattern[start + 1..]);
+                }
+                let (key_bytes, value_bytes) = update_bytes::<WIDTH>(start);
                 assert!(
                     pair.append(
                         (position, &[start as i64]),
@@ -1207,43 +1445,80 @@ mod tests {
                 );
                 let unchanged = output;
                 assert_eq!(
-                    invoke(
-                        &mut pair,
-                        &foreign,
-                        &[1; DIRECT_CAPACITY],
-                        &mut output,
-                        false
-                    ),
+                    invoke(&mut pair, &foreign, &[1; CAP], &mut output, false),
                     0
                 );
                 assert_eq!(
-                    invoke(
-                        &mut pair,
-                        &reader,
-                        &[1; DIRECT_CAPACITY - 1],
-                        &mut output,
-                        false
-                    ),
+                    invoke(&mut pair, &reader, &mask[..CAP - 1], &mut output, false),
                     0
                 );
                 assert_eq!(
-                    invoke(&mut pair, &reader, &[1, 1, 1, 1, 2], &mut output, false),
+                    {
+                        let mut invalid_mask = mask;
+                        invalid_mask[CAP - 1] = 2;
+                        invoke(&mut pair, &reader, &invalid_mask, &mut output, false)
+                    },
                     0
                 );
                 assert_eq!(output, unchanged);
+                if eager.is_some() {
+                    let mut invalid_query = query;
+                    invalid_query[OUTPUT - 1] = f32::MAX;
+                    assert_eq!(
+                        invoke_query(
+                            &mut pair,
+                            &reader,
+                            &invalid_query,
+                            &mask,
+                            &mut output,
+                            false
+                        ),
+                        0
+                    );
+                    assert_eq!(output, unchanged);
+                }
                 assert_eq!(invoke(&mut pair, &reader, &mask, &mut output, false), 1);
+                if let Some(reference) = &eager {
+                    let reference = &reference[start];
+                    let all_masked = !mask.contains(&1);
+                    let mut max_abs = 0.0f32;
+                    for (i, (&actual, &want)) in output.iter().zip(reference.iter()).enumerate() {
+                        let delta = (actual - want).abs();
+                        assert!(
+                            if all_masked {
+                                actual == 0.0 && want == 0.0
+                            } else {
+                                delta < 3e-5
+                            },
+                            "eager Scatter/Cast/Attention prefix {}, lane {i}: {actual} vs {want}",
+                            start + 1,
+                        );
+                        max_abs = max_abs.max(delta);
+                    }
+                    eprintln!(
+                        "full-capacity eager vs direct prefix {}: max absolute delta {max_abs:e}",
+                        start + 1
+                    );
+                }
                 for (head, observed) in output.chunks_exact(WIDTH).enumerate() {
-                    let group = head / 2;
+                    let group = head / (OUTPUT / WIDTH / HEADS);
                     let scores = (0..=start)
                         .filter(|&row| mask[row] != 0)
                         .map(|row| {
                             let dot = (0..WIDTH)
                                 .map(|i| {
                                     f64::from(query[head * WIDTH + i])
-                                        * f64::from(keys(row, group * WIDTH + i))
+                                        * f64::from(finite_key::<WIDTH>(row, group * WIDTH + i))
                                 })
                                 .sum::<f64>();
-                            (row, dot * f64::from(DIRECT_SCALE))
+                            (
+                                row,
+                                dot * f64::from(if eager.is_some() {
+                                    QWEN_SCALE
+                                } else {
+                                    DIRECT_SCALE
+                                }),
+                            )
                         })
                         .collect::<Vec<_>>();
                     let max = scores
@@ -1261,7 +1536,9 @@ mod tests {
                         } else {
                             weights
                                 .iter()
-                                .map(|&(row, weight)| weight * values(row, group * WIDTH + i).1)
+                                .map(|&(row, weight)| {
+                                    weight * finite_value::<WIDTH>(row, group * WIDTH + i).1
+                                })
                                 .sum::<f64>()
                                 / total
                         };
@@ -1274,41 +1551,30 @@ mod tests {
                 }
                 assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
             }
-            let (key_bytes, value_bytes) = bytes(DIRECT_CAPACITY - 1);
+            let (key_bytes, value_bytes) = update_bytes::<WIDTH>(4);
+            if eager.is_some() {
+                let overflowed = 70_000f32.to_ne_bytes().repeat(HEADS * WIDTH);
+                assert!(
+                    !pair
+                        .append(
+                            (position, &[4]),
+                            [(key, &overflowed), (value, &value_bytes)]
+                        )
+                        .unwrap()
+                );
+                assert_eq!(pair.committed_rows().unwrap(), 4);
+            }
             assert!(
-                pair.append(
-                    (position, &[(DIRECT_CAPACITY - 1) as i64]),
-                    [(key, &key_bytes), (value, &value_bytes)]
-                )
-                .unwrap()
+                pair.append((position, &[4]), [(key, &key_bytes), (value, &value_bytes)])
+                    .unwrap()
             );
             output.fill(91.0);
-            assert_eq!(
-                invoke(&mut pair, &reader, &[1; DIRECT_CAPACITY], &mut output, true),
-                2
-            );
+            assert_eq!(invoke(&mut pair, &reader, &[1; CAP], &mut output, true), 2);
             assert_eq!(output, [91.0; OUTPUT]);
-            assert_eq!(
-                invoke(
-                    &mut pair,
-                    &reader,
-                    &[1; DIRECT_CAPACITY],
-                    &mut output,
-                    false
-                ),
-                0
-            );
+            assert_eq!(invoke(&mut pair, &reader, &[1; CAP], &mut output, false), 0);
             assert!(pair.committed_rows().is_err());
             assert_eq!(
-                unsafe {
-                    (pair.api.append)(
-                        pair.pair,
-                        DIRECT_CAPACITY as i32,
-                        ort_api(),
-                        ptr::null(),
-                        ptr::null(),
-                    )
-                },
+                unsafe { (pair.api.append)(pair.pair, 5, ort_api(), ptr::null(), ptr::null(),) },
                 2,
                 "a lost read join also forbids further producer submissions"
             );
