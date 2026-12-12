@@ -62,6 +62,15 @@ unchanged. Use separate plugin images or processes if
 Native governed and ORT hosts need to load CUDA simultaneously; the shared
 adapter cannot switch host API tables while deferred work may still use them.
 
+The governed CUDA initializer path starts with one complete leaf-kernel
+claim. Capability discovery uses declarations, not initializer values. The
+supported immutable host payloads are nonempty fixed-width scalars or FP32
+and INT64 tensors of at most 512 bytes and rank at most 64. Compile copies
+all required initializers into sealed, host-funded CUDA storage; Compute
+receives only caller inputs and binds the retained constants by routing slot.
+Overridable inputs are not owned constants. The stock ORT path keeps its
+existing initializer routing.
+
 On a CUDA runner, build the producer separately with
 `cargo build -p onnx-runtime-ep-cuda-plugin --features cuda`. Set
 `NXRT_CUDA_PLUGIN_PATH` to the resulting library and run

@@ -3,7 +3,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -147,7 +147,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let build = || -> Result<InferenceSession, Box<dyn std::error::Error>> {
+    let build = |graph| -> Result<InferenceSession, Box<dyn std::error::Error>> {
         // SAFETY: the runner supplies a trusted image with synchronous readback.
         let plugin = unsafe {
             PluginExecutionProvider::new_trusted_device(
@@ -162,7 +162,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         }?
         .require_governed_factory(memory.clone())?;
         Ok(InferenceSession::builder()
-            .model_graph(relu_graph(4), Default::default())
+            .model_graph(graph, Default::default())
             .execution_provider(Arc::new(plugin))
             .fallback_execution_provider(cpu.clone())
             .option("optimization", "none")
@@ -171,7 +171,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 
     let input = Tensor::from_f32(&[4], &[-3., 2., -1., 5.])?;
     {
-        let mut denied = build()?;
+        let mut denied = build(relu_graph(4))?;
         let error = denied
             .run(&[("x", &input)])
             .err()
@@ -184,7 +184,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         assert_eq!(observed.largest_claim.load(Ordering::Relaxed), 0);
     }
     ledger.set_limit(Tier::Device, 64 << 20);
-    let mut funded = build()?;
+    let mut funded = build(relu_graph(4))?;
     let nodes: Vec<_> = funded
         .graph()
         .nodes
@@ -196,6 +196,58 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     let outputs = funded.run(&[("x", &input)])?;
     assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 5.]);
     assert!(observed.largest_claim.load(Ordering::Relaxed) >= 16);
+    drop(outputs);
+    drop(funded);
+
+    let add_graph = || {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.set_initializer(
+            bias,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                2_f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![y],
+        ));
+        graph
+    };
+    ledger.set_limit(Tier::Device, 0);
+    let Err(error) = build(add_graph()) else {
+        panic!("an unfunded initializer must fail during Compile, before any Run");
+    };
+    assert!(
+        format!("{error:#}").contains("governed initializer arena"),
+        "{error:#}"
+    );
+
+    ledger.set_limit(Tier::Device, 64 << 20);
+    let mut funded = build(add_graph())?;
+    assert!(
+        ledger.used(Tier::Device) >= 4,
+        "Compile must fund the initializer before Run"
+    );
+    assert_eq!(
+        funded.graph().nodes.values().map(|n| n.op_type.as_str()).collect::<Vec<_>>(),
+        ["NativePluginFused"]
+    );
+    for _ in 0..2 {
+        let outputs = funded.run(&[("x", &input)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [-1., 4., 1., 7.]);
+    }
+    drop(funded);
+    assert_eq!(ledger.used(Tier::Device), 0);
     Ok(())
 }
 #[test]

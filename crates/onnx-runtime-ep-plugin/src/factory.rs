@@ -60,7 +60,8 @@ pub struct ExportedFactory {
     /// `DeviceSyncStream::GetHandle`. For CUDA, this would be `cudaStream_t`.
     pub stream_handle: *mut std::os::raw::c_void,
     workspace_execution: Option<crate::workspace::OrderedWorkspace>,
-    /// Keep capability discovery independent of initializer payload availability.
+    /// Enable the Native governed initializer profile. Only set this on a
+    /// factory whose sealed constant uploads use the host's Device governor.
     pub capability_without_initializer_payloads: bool,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
