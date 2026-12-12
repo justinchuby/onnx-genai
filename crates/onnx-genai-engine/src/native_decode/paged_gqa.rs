@@ -1589,7 +1589,10 @@ mod tests {
             graph.node_mut(node).inputs.extend([None, None]);
             graph.replace_input(node, 5, Some(lengths));
             graph.replace_input(node, 6, Some(total));
-            for id in graph.node(node).outputs[1..].to_vec().into_iter().flatten() {
+            let &[Some(_), Some(key), Some(value)] = graph.node(node).outputs.as_slice() else {
+                anyhow::bail!("GQA fixture must produce logits and both present KV outputs");
+            };
+            for id in [key, value] {
                 graph.value_mut(id).shape[2] = present;
             }
         }
@@ -1780,6 +1783,7 @@ mod tests {
                 .model_graph_with_keyed_weights(g, vec![])
                 .option("optimization", "basic")
                 .build()
+                .context("build the prefix-window parity fixture")
         };
         let mut compact = NativeDecodeSession::from_session_with_io(session(graph.clone())?, &abi)?;
         assert!(compact.prefix_window.is_some());
@@ -1870,7 +1874,10 @@ mod tests {
             .context("allocator fixture was not admitted")?;
         let session = InferenceSession::from_graph(graph)?;
         let allocator = session.host_tensor_allocator()?;
-        let tensor = |values: &[f32]| Tensor::from_f32(&[1, 1, values.len(), 1], values);
+        let tensor = |values: &[f32]| {
+            Tensor::from_f32(&[1, 1, values.len(), 1], values)
+                .context("build the pinned Host rollover fixture input")
+        };
         let empty = tensor(&[])?;
         let first = tensor(&[0., 1., 2.])?;
         let checkpoint = stage_retained_host_rows(&allocator, &empty, &first, 0, 2, 2)?;
