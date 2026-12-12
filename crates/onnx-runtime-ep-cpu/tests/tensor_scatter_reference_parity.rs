@@ -83,6 +83,26 @@ fn an_absent_write_indices_input_means_offset_zero() {
         ],
         0.0,
     );
+
+    let past = cache_prefilled_with_sentinels();
+    let update = update_1_through_8();
+    let mut present = Tensor::zeros(FloatDType::F32, &CACHE_SHAPE);
+    make_kernel(
+        "TensorScatter",
+        [],
+        &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![]],
+        24,
+    )
+    .execute(
+        &[
+            past.view(),
+            update.view(),
+            onnx_runtime_ep_api::TensorView::absent(DataType::Int64),
+        ],
+        &mut [present.view_mut()],
+    )
+    .expect("an empty optional input slot uses the same zero offset");
+    assert_close(&present.to_f32(), &run("linear", None), 0.0);
 }
 
 #[test]
@@ -276,4 +296,40 @@ fn the_untouched_region_is_carried_over_from_the_past_cache() {
         ],
         0.0,
     );
+}
+
+#[test]
+fn aliased_linear_tensor_scatter_validates_all_batches_before_writing() {
+    use onnx_runtime_ep_api::{DevicePtr, TensorView};
+
+    let mut cache = cache_prefilled_with_sentinels();
+    let committed = cache.to_f32();
+    let update = update_1_through_8();
+    let kernel = make_kernel(
+        "TensorScatter",
+        [("axis", Attribute::Int(2))],
+        &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![2]],
+        29,
+    );
+    let run_aliased = |cache: &mut Tensor, offsets: &[i64]| {
+        let offsets = Tensor::i64(&[2], offsets);
+        let mut output = cache.view_mut();
+        let past = TensorView::new(
+            DevicePtr(output.data.0.cast_const()),
+            output.dtype,
+            output.shape,
+            output.strides,
+            output.device,
+        );
+        kernel.execute(
+            &[past, update.view(), offsets.view()],
+            std::slice::from_mut(&mut output),
+        )
+    };
+    for invalid in [3, -1, i64::MAX] {
+        assert!(run_aliased(&mut cache, &[0, invalid]).is_err());
+        assert_eq!(cache.to_f32(), committed);
+    }
+    run_aliased(&mut cache, &[1, 2]).expect("retry the same cache with valid per-batch offsets");
+    assert_close(&cache.to_f32(), &run("linear", Some(&[1, 2])), 0.0);
 }

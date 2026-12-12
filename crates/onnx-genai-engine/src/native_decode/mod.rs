@@ -1393,6 +1393,15 @@ impl NativeDecodeSession {
         }
     }
 
+    /// A retained fixed KV version blocks the exclusive Host write loan in
+    /// decode. Verification can replace the live tensor, but cannot mutate the
+    /// saved version. Other recurrent records keep their snapshot contract.
+    fn share_fixed_kv_snapshot(&self, name: &str) -> bool {
+        self.state_bindings
+            .get(name)
+            .is_some_and(|binding| binding.single_slot_alias)
+    }
+
     /// Snapshot native state that cannot be token-prefix-sliced as of the last
     /// committed token, so a speculative verify window or atomic turn can
     /// advance it and later restore the exact committed boundary. This includes
@@ -1401,9 +1410,8 @@ impl NativeDecodeSession {
     ///
     /// Host whole-replacement bindings come from the once-resolved canonical
     /// state update declarations; CUDA uses its fixed-state binding range.
-    /// No model name or penultimate-shape guess selects these participants. Attention KV is *not* captured here:
-    /// it is a prefix-sliceable append-only cache the ordinary rewind already
-    /// handles.
+    /// Growable attention KV remains prefix-sliceable. Fixed attention KV
+    /// retains its immutable version alongside the recurrent snapshot.
     pub(crate) fn snapshot_recurrent_state(&mut self) -> anyhow::Result<RecurrentStateSnapshot> {
         self.past.require_host_completion()?;
         if self.cuda.is_none() && self.current_len == 0 && self.past.is_empty() {
@@ -1438,12 +1446,20 @@ impl NativeDecodeSession {
                 let tensor = self.past.get(name).with_context(|| {
                     format!("state '{name}' is not materialized yet; snapshot it after a step")
                 })?;
-                Ok((name.as_str(), tensor.shape.len(), true))
+                Ok((
+                    name.as_str(),
+                    tensor.shape.len(),
+                    !self.share_fixed_kv_snapshot(name),
+                ))
             }),
         )?;
         for name in &snapshot_names {
             let tensor = &self.past[name];
-            host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
+            if self.share_fixed_kv_snapshot(name) {
+                host.insert_shared(name, Arc::clone(tensor));
+            } else {
+                host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
+            }
         }
         let host = host.finish()?;
         Ok(RecurrentStateSnapshot {
@@ -1454,9 +1470,9 @@ impl NativeDecodeSession {
         })
     }
 
-    /// Overwrite only the recurrent/conv bindings with a previously captured
-    /// [`RecurrentStateSnapshot`], leaving attention KV and the logical length
-    /// untouched. Used by [`Self::commit_recurrent_state_to_accepted`] between
+    /// Restore the bindings carried by a previously captured
+    /// [`RecurrentStateSnapshot`], leaving growable attention KV and the
+    /// logical length untouched. Used by [`Self::commit_recurrent_state_to_accepted`] between
     /// the KV rewind and the accepted-token re-advance.
     pub(crate) fn restore_recurrent_state(
         &mut self,
@@ -1480,12 +1496,20 @@ impl NativeDecodeSession {
             let mut restored = PendingPastMap::new(
                 self.semantic_payload_scope.as_ref(),
                 self.past.iter().map(|(name, tensor)| {
-                    Ok((name.as_str(), tensor.shape.len(), host.contains_key(name)))
+                    Ok((
+                        name.as_str(),
+                        tensor.shape.len(),
+                        host.contains_key(name) && !self.share_fixed_kv_snapshot(name),
+                    ))
                 }),
             )?;
             for (name, tensor) in &self.past {
                 if let Some(saved) = host.get(name) {
-                    restored.insert_owned(name, saved.try_clone()?, saved.shape.len())?;
+                    if self.share_fixed_kv_snapshot(name) {
+                        restored.insert_shared(name, Arc::clone(saved));
+                    } else {
+                        restored.insert_owned(name, saved.try_clone()?, saved.shape.len())?;
+                    }
                 } else {
                     restored.insert_shared(name, Arc::clone(tensor));
                 }
@@ -1538,7 +1562,13 @@ impl NativeDecodeSession {
             self.past
                 .iter()
                 .filter(|(name, _)| target_len > 0 || state_names.contains(*name))
-                .map(|(name, tensor)| Ok((name.as_str(), tensor.shape.len(), true))),
+                .map(|(name, tensor)| {
+                    Ok((
+                        name.as_str(),
+                        tensor.shape.len(),
+                        !self.share_fixed_kv_snapshot(name),
+                    ))
+                }),
         )?;
 
         if target_len > 0 {
@@ -1577,6 +1607,10 @@ impl NativeDecodeSession {
             check_host_fixed_restore_stage(index, &name)?;
             if !self.past.contains_key(&name) {
                 bail!("native state '{name}' is not materialized; cannot restore snapshot");
+            }
+            if self.share_fixed_kv_snapshot(&name) {
+                next.insert_shared(&name, Arc::clone(&host[&name]));
+                continue;
             }
             let tensor = host[&name]
                 .try_clone()
@@ -2346,17 +2380,17 @@ impl NativeDecodeSession {
         self.has_recurrent_state()
     }
 
-    /// Snapshot the destructive recurrent/conv state at the current committed
-    /// length. See [`Self::snapshot_recurrent_state`]. Public, opaque handle for
-    /// diagnostics that must restore recurrent state around an eager verify.
+    /// Snapshot the non-prefix-sliceable state at the current committed
+    /// length. The opaque handle includes recurrent state and fixed KV where
+    /// declared. See [`Self::snapshot_recurrent_state`].
     pub fn snapshot_recurrent_state_public(&mut self) -> anyhow::Result<NativeRecurrentSnapshot> {
         self.ensure_state_operation_supported(NativeStateOperation::Snapshot, None)?;
         Ok(NativeRecurrentSnapshot(self.snapshot_recurrent_state()?))
     }
 
-    /// Restore the recurrent/conv bindings from a [`NativeRecurrentSnapshot`],
-    /// leaving attention KV and the logical length untouched (the caller drives
-    /// the KV rewind separately). See [`Self::restore_recurrent_state`].
+    /// Restore the bindings carried by a [`NativeRecurrentSnapshot`].
+    /// Growable attention KV and the logical length retain their current
+    /// values. See [`Self::restore_recurrent_state`].
     pub fn restore_recurrent_state_public(
         &mut self,
         snapshot: &NativeRecurrentSnapshot,
