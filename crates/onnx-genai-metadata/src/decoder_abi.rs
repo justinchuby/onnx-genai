@@ -382,7 +382,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 (Some(current), declared) => strictest(current, declared),
             });
             if kv_layout.is_none() {
-                kv_layout = named_layout(&group.layout);
+                kv_layout = named_state_kv_layout(&group.layout);
             }
             if let Some(derived) = derive_static_cache(group, component, &ports) {
                 static_cache = Some(derived);
@@ -540,7 +540,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
 /// Only an exact match is a match — a layout this runtime has no stride
 /// descriptor for stays `None`, which means "the historical default applies"
 /// rather than "this layout is head-major".
-fn named_layout(layout: &str) -> Option<KvCacheLayout> {
+pub fn named_state_kv_layout(layout: &str) -> Option<KvCacheLayout> {
     match layout {
         "head_major_bnsh" | "bnsh" => Some(KvCacheLayout::head_major_bnsh()),
         "seq_major_bsnh" | "bsnh" => Some(KvCacheLayout::seq_major_bsnh()),

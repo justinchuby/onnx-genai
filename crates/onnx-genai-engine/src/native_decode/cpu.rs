@@ -1,5 +1,57 @@
 use super::*;
 
+/// One provisional logical append to a fixed-capacity Host cache. The
+/// cursor comes from the actual bound position tensor. Admission neither
+/// publishes the outgoing version nor authorizes asynchronous writes.
+struct FixedKvAppend {
+    row: usize,
+}
+
+impl FixedKvAppend {
+    fn admit(positions: &Tensor, committed_len: usize, next_len: usize) -> Option<Self> {
+        if positions.shape != [1, 1]
+            || !positions.layout.is_contiguous(&positions.shape)
+            || committed_len.checked_add(1)? != next_len
+        {
+            return None;
+        }
+        let bytes = positions.try_as_host_bytes().ok()?;
+        let index = match positions.dtype {
+            DataType::Int32 => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
+            DataType::Int64 => i64::from_le_bytes(bytes.try_into().ok()?),
+            _ => return None,
+        };
+        let row = usize::try_from(index).ok()?;
+        (row == committed_len).then_some(Self { row })
+    }
+
+    /// Covers exactly one new row in each head. Check the entire backing
+    /// before lending any mutable range to the synchronous binding.
+    fn byte_ranges(
+        &self,
+        shape: &[usize],
+        element_bytes: usize,
+        backing_bytes: usize,
+    ) -> Option<impl Iterator<Item = std::ops::Range<usize>> + use<>> {
+        let &[1, heads, capacity, width] = shape else {
+            return None;
+        };
+        if self.row >= capacity || heads == 0 || width == 0 || element_bytes == 0 {
+            return None;
+        }
+        let row_bytes = width.checked_mul(element_bytes)?;
+        let head_bytes = capacity.checked_mul(row_bytes)?;
+        if heads.checked_mul(head_bytes)? != backing_bytes {
+            return None;
+        }
+        let start = self.row * row_bytes;
+        Some((0..heads).map(move |head| {
+            let offset = head * head_bytes + start;
+            offset..offset + row_bytes
+        }))
+    }
+}
+
 fn scoped_native_host_inputs<'input>(
     inputs: &[(&'input str, &'input Tensor)],
 ) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
@@ -23,6 +75,68 @@ pub(super) enum NativeCpuForwardPurpose<'a> {
 pub(crate) enum NativeCpuDecodeResult {
     Logits(LogitsBatch),
     Token(TokenId),
+}
+
+pub(crate) struct NativeCpuVerifyTail<'draft> {
+    origin: Arc<()>,
+    history: past_state::NativePastVersion,
+    base: usize,
+    draft: &'draft [TokenId],
+    tails: Vec<VerifyTailBinding>,
+    replacements: Vec<(String, Tensor)>,
+    conditioning: Option<NativeConditioningOutputs>,
+}
+
+struct VerifyTailBinding {
+    past: String,
+    heads: usize,
+    capacity: usize,
+    row_bytes: usize,
+    bytes: Vec<u8>,
+}
+
+impl VerifyTailBinding {
+    fn publish(&self, history: &mut [u8], base: usize, rows: usize, accepted: usize) {
+        for head in 0..self.heads {
+            let dst = (head * self.capacity + base) * self.row_bytes;
+            let src = head * rows * self.row_bytes;
+            let len = accepted * self.row_bytes;
+            history[dst..dst + len].copy_from_slice(&self.bytes[src..src + len]);
+        }
+    }
+}
+
+impl NativeCpuVerifyTail<'_> {
+    fn needs_prefix_replay(&self, accepted: usize) -> bool {
+        accepted > 0
+            && accepted < self.draft.len()
+            && (!self.replacements.is_empty() || self.conditioning.is_some())
+    }
+
+    fn verify_positions(positions: &Tensor, base: usize, rows: usize) -> bool {
+        if positions.shape != [1, rows] {
+            return false;
+        }
+        let Ok(bytes) = positions.try_as_host_bytes() else {
+            return false;
+        };
+        let matches = |(index, position): (usize, i64)| {
+            usize::try_from(position).ok() == base.checked_add(index)
+        };
+        match positions.dtype {
+            DataType::Int32 => bytes
+                .chunks_exact(4)
+                .map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap())))
+                .enumerate()
+                .all(matches),
+            DataType::Int64 => bytes
+                .chunks_exact(8)
+                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                .enumerate()
+                .all(matches),
+            _ => false,
+        }
+    }
 }
 
 /// Default persistent CPU KV cache capacity (sequence positions) when the
@@ -751,6 +865,355 @@ impl CpuKvBindingGeometry {
 }
 
 impl NativeDecodeSession {
+    /// No committed state changes until the caller accepts a prefix.
+    pub(crate) fn stage_cpu_verify_tail<'draft>(
+        &mut self,
+        draft: &'draft [TokenId],
+        base: usize,
+    ) -> anyhow::Result<Option<(LogitsBatch, NativeCpuVerifyTail<'draft>)>> {
+        let rows = draft.len();
+        if rows == 0
+            || base != self.current_len
+            || self.cuda.is_some()
+            || self.cpu_kv.is_some()
+            || !self.compressed_state.is_empty()
+            || self.has_request_static_inputs()
+            || self.has_eager_step_inputs()
+            || !self.session.device_id().is_host_accessible()
+        {
+            return Ok(None);
+        }
+        let Some(history) = self.past.version() else {
+            return Ok(None);
+        };
+        let Some(position_name) = self.step_input_name(NativeStepInputSource::PositionIds) else {
+            return Ok(None);
+        };
+        let total = base.checked_add(rows).context(
+            "Native verification exceeds the Host position range; reduce the draft width",
+        )?;
+        let mut plans = Vec::new();
+        for (present, past) in &self.present_to_past {
+            let Some(state) = self.state_bindings.get(past) else {
+                return Ok(None);
+            };
+            let Some(tensor) = self.past.get(past) else {
+                return Ok(None);
+            };
+            let limit = match state.verify_state {
+                state_bindings::VerifyState::CompactKv(limit) => limit as usize,
+                state_bindings::VerifyState::WholeReplacement => continue,
+                state_bindings::VerifyState::Unsupported => {
+                    tracing::debug!(
+                        past,
+                        present,
+                        "compact Native KV verification declined: state has neither a proven compact contract nor a declared whole-replacement carry"
+                    );
+                    return Ok(None);
+                }
+            };
+            let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
+                return Ok(None);
+            };
+            if rows > limit
+                || total > capacity
+                || rows >= capacity
+                || heads == 0
+                || width == 0
+                || tensor.dtype != DataType::Float16
+                || tensor.device() != self.session.device_id()
+            {
+                tracing::debug!(
+                    past,
+                    present,
+                    rows,
+                    base,
+                    capacity,
+                    limit,
+                    "compact Native KV verification declined: compiled contract or physical bounds do not cover this append"
+                );
+                return Ok(None);
+            }
+            let Ok(bytes) = tensor.try_as_host_bytes() else {
+                return Ok(None);
+            };
+            if !(bytes.as_ptr() as usize).is_multiple_of(2)
+                || onnx_runtime_ir::checked_expected_bytes(tensor.dtype, &tensor.shape)
+                    != Some(bytes.len())
+            {
+                return Ok(None);
+            }
+            plans.push((past.clone(), present.clone(), heads, capacity, width));
+        }
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        let owned = self.prepare_cpu_step_inputs(draft, base, total, &[], false)?;
+        let positions = owned
+            .iter()
+            .find(|(name, _)| name == position_name)
+            .map(|(_, tensor)| tensor);
+        if !positions
+            .is_some_and(|positions| NativeCpuVerifyTail::verify_positions(positions, base, rows))
+        {
+            tracing::debug!(
+                "compact Native KV verification declined: position input '{position_name}' does not name a contiguous append at {base}"
+            );
+            return Ok(None);
+        }
+        let inputs = owned
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+            .chain(
+                self.past
+                    .iter()
+                    .map(|(name, owner)| (name.as_str(), &***owner)),
+            )
+            .collect::<Vec<_>>();
+        let inputs = scoped_native_host_inputs(&inputs)?;
+        let mut outputs = Vec::with_capacity(plans.len());
+        for (_, present, heads, _, width) in &plans {
+            let shape = vec![1, *heads, rows, *width];
+            let output = self
+                .session
+                .allocate_device_output_binding(
+                    present.clone(),
+                    DataType::Float16,
+                    shape.clone(),
+                    shape,
+                )
+                .context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?;
+            outputs.push(output);
+        }
+        let forward = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(rows),
+            crate::execution_metrics::SequenceLength(total),
+            crate::execution_metrics::ForwardRows(1),
+        );
+        let result = self.session.run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+            .context("run Native compact KV verification; committed history was not lent for writing, recreate the provider if completion failed")?;
+        forward.completed();
+        let mut tails = Vec::with_capacity(plans.len());
+        let mut replacements = Vec::new();
+        let mut logits = None;
+        let mut hidden = std::collections::BTreeMap::new();
+        for (meta, tensor) in self.session.outputs().iter().zip(result) {
+            if let Some(index) = plans
+                .iter()
+                .position(|(_, present, ..)| present == &meta.name)
+            {
+                anyhow::ensure!(
+                    tensor.is_none(),
+                    "compact Native KV output '{}' returned a separate tensor; fix the provider's v1 bound output implementation",
+                    meta.name
+                );
+                let (past, _, heads, capacity, width) = &plans[index];
+                let bytes = outputs[index].read_bytes().with_context(|| {
+                    format!(
+                        "read completed compact Native KV output '{}'; discard this verification",
+                        meta.name
+                    )
+                })?;
+                anyhow::ensure!(
+                    onnx_runtime_ir::checked_expected_bytes(
+                        DataType::Float16,
+                        &[1, *heads, rows, *width]
+                    ) == Some(bytes.len()),
+                    "compact Native KV output '{}' does not cover exactly {rows} draft rows; fix the provider's v1 output geometry",
+                    meta.name
+                );
+                tails.push(VerifyTailBinding {
+                    past: past.clone(),
+                    heads: *heads,
+                    capacity: *capacity,
+                    row_bytes: *width * 2,
+                    bytes,
+                });
+                continue;
+            }
+            let Some(tensor) = tensor else {
+                bail!(
+                    "compact Native verification omitted output '{}'; return every unbound graph output",
+                    meta.name
+                );
+            };
+            if meta.name == self.logits {
+                logits = Some(tensor);
+            } else if self.conditioning_outputs.contains(&meta.name) {
+                hidden.insert(meta.name.clone(), tensor);
+            } else if let Some(past) = self.present_to_past.get(&meta.name) {
+                let state = self
+                    .state_bindings
+                    .get(past)
+                    .expect("all pairs preflighted");
+                state.validate_shape(past, tensor.dtype, &tensor.shape, total)?;
+                state.validate_transition(past, &self.past[past].shape, &tensor.shape)?;
+                replacements.push((past.clone(), tensor));
+            }
+        }
+        anyhow::ensure!(
+            tails.len() == plans.len(),
+            "compact Native verification omitted a KV binding; return all compiled outputs"
+        );
+        let old_conditioning = self.last_conditioning.take();
+        let result = self.finalize_cpu_logits_and_hidden(
+            logits,
+            hidden,
+            false,
+            NativeCpuForwardPurpose::Generation,
+        );
+        let conditioning = std::mem::replace(&mut self.last_conditioning, old_conditioning);
+        let NativeCpuDecodeResult::Logits(logits) = result? else {
+            unreachable!("compact verification requests all logits");
+        };
+        Ok(Some((
+            logits,
+            NativeCpuVerifyTail {
+                origin: self.physical_output_origin.clone(),
+                history,
+                base,
+                draft,
+                tails,
+                replacements,
+                conditioning,
+            },
+        )))
+    }
+
+    pub(crate) fn finish_cpu_verify_tail(
+        &mut self,
+        stage: NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        self.validate_cpu_verify_tail(&stage, accepted)?;
+        if !stage.needs_prefix_replay(accepted) {
+            return self.commit_cpu_verify_tail(stage, accepted);
+        }
+        // Whole replacement state (or a retained feature row) cannot be sliced
+        // out of the batched forward. Replay only accepted tokens using the
+        // same compact contract, and publish nothing if any replay step fails.
+        let base = stage.base;
+        let accepted = &stage.draft[..accepted];
+        drop(stage);
+        let history = self.past.clone();
+        let conditioning = self.last_conditioning.clone();
+        let result = (|| {
+            for &token in accepted {
+                let (_, tail) = self.stage_cpu_verify_tail(std::slice::from_ref(&token), self.current_len)?
+                    .context("compact Native KV verification could not replay one accepted row; preserve the original boundary and check the provider's v1 row capability")?;
+                self.commit_cpu_verify_tail(tail, 1)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.past = history;
+            self.current_len = base;
+            self.last_conditioning = conditioning;
+        }
+        result
+    }
+
+    fn validate_cpu_verify_tail(
+        &self,
+        stage: &NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            stage.history.matches(&self.past)
+                && Arc::ptr_eq(&stage.origin, &self.physical_output_origin)
+                && stage.base == self.current_len
+                && accepted <= stage.draft.len(),
+            "compact Native KV commit no longer matches its verified boundary or accepted width {accepted}; replay from the original committed boundary"
+        );
+        Ok(())
+    }
+
+    fn commit_cpu_verify_tail(
+        &mut self,
+        stage: NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        self.validate_cpu_verify_tail(&stage, accepted)?;
+        anyhow::ensure!(
+            !stage.needs_prefix_replay(accepted),
+            "compact Native KV prefix {accepted} requires replay of non-sliceable output state; finish through the accepted-token path"
+        );
+        let NativeCpuVerifyTail {
+            history,
+            base,
+            draft,
+            tails,
+            replacements,
+            conditioning,
+            ..
+        } = stage;
+        let rows = draft.len();
+        drop(history);
+        if accepted == 0 {
+            return Ok(());
+        }
+        let mut inplace = HashSet::new();
+        if let Some(entries) = self.past.exclusive_entries() {
+            for tail in &tails {
+                if entries
+                    .get_mut(&tail.past)
+                    .and_then(Arc::get_mut)
+                    .and_then(past_state::NativePastTensor::ready_mut)
+                    .is_some_and(|tensor| tensor.unique_host_bytes_mut().is_ok())
+                {
+                    inplace.insert(tail.past.as_str());
+                }
+            }
+        }
+        let mut next = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.past.iter().map(|(name, state)| {
+                Ok((
+                    name.as_str(),
+                    state.shape.len(),
+                    !inplace.contains(name.as_str()),
+                ))
+            }),
+        )?;
+        for tail in &tails {
+            let old = &self.past[&tail.past];
+            if inplace.contains(tail.past.as_str()) {
+                next.insert_shared(&tail.past, Arc::clone(old));
+            } else {
+                // An independently retained state version must remain immutable.
+                let mut copy = old.host_tensor_allocator()?.copy_tensor(old)?;
+                tail.publish(copy.unique_host_bytes_mut()?, base, rows, accepted);
+                next.insert_owned(&tail.past, copy, old.shape.len())?;
+            }
+        }
+        for (name, tensor) in replacements {
+            let rank = self.past[&name].shape.len();
+            next.insert_owned(&name, tensor, rank)?;
+        }
+        let mut next = next.finish()?;
+        // No fallible operation or other observer between retiring the previous
+        // map and writing verified intervals into its unshared tensor owners.
+        self.past = NativePastMap::empty();
+        let entries = next.exclusive_entries().expect("private committed map");
+        for tail in tails
+            .iter()
+            .filter(|tail| inplace.contains(tail.past.as_str()))
+        {
+            let bytes = entries
+                .get_mut(&tail.past)
+                .and_then(Arc::get_mut)
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("preflighted exclusive KV owner")
+                .unique_host_bytes_mut()
+                .expect("preflighted writable KV backing");
+            tail.publish(bytes, base, rows, accepted);
+        }
+        self.past = next;
+        self.current_len = base + accepted;
+        self.last_conditioning = conditioning;
+        Ok(())
+    }
+
     /// Build the non-KV step input tensors (token ids, attention mask, position
     /// ids, and routed / inputs_embeds ports) shared by both CPU decode paths,
     /// validating that every supplied routed tensor maps to a declared graph
@@ -1155,6 +1618,7 @@ impl NativeDecodeSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with_shared_state(
         session: &mut InferenceSession,
         bindings: &[(&str, &Tensor)],
@@ -1164,9 +1628,13 @@ impl NativeDecodeSession {
         state_bindings: &state_bindings::NativeStateBindings,
         total_len: usize,
         pool: Option<&shared_state_pool::Pool>,
-    ) -> anyhow::Result<Vec<Tensor>> {
+        states: &mut [(&str, &str, &mut Tensor)],
+    ) -> anyhow::Result<onnx_runtime_session::DeviceBindingOutputs> {
         let mut scratch = Vec::new();
         for (slot, output) in session.outputs().iter().enumerate() {
+            if states.iter().any(|(_, present, _)| *present == output.name) {
+                continue;
+            }
             let Some(state) = present_to_past
                 .get(&output.name)
                 .and_then(|past| state_bindings.get(past))
@@ -1192,8 +1660,8 @@ impl NativeDecodeSession {
                 })?;
             scratch.push((slot, output.name.clone(), dtype, shape, buffer));
         }
-        if scratch.is_empty() {
-            return Ok(session.run(bindings)?);
+        if scratch.is_empty() && states.is_empty() {
+            return Ok(session.run(bindings)?.into_iter().map(Some).collect());
         }
         let mut external: Vec<_> = scratch
             .iter_mut()
@@ -1201,6 +1669,9 @@ impl NativeDecodeSession {
                 onnx_runtime_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
             })
             .collect();
+        external.extend(states.iter_mut().map(|(past, present, tensor)| {
+            onnx_runtime_session::ExternalTensorBinding::alias_host(past, present, tensor)
+        }));
         // SAFETY: the selected plugin owns these fresh allocations and executes
         // synchronously. The scratch loans are exclusively writable until return.
         let (mut outputs, _) =
@@ -1218,10 +1689,7 @@ impl NativeDecodeSession {
             // SAFETY: successful execution initialized the whole scratch tensor.
             *output = Some(unsafe { host.adopt_plugin_output(dtype, shape, buffer, ()) }?);
         }
-        outputs
-            .into_iter()
-            .map(|output| output.context("Native forward omitted an unbound output"))
-            .collect()
+        Ok(outputs)
     }
 
     pub(super) fn decode_cpu(
@@ -1231,6 +1699,64 @@ impl NativeDecodeSession {
         greedy: bool,
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<NativeCpuDecodeResult> {
+        self.with_host_past(|decoder, previous, undo| {
+            decoder.decode_cpu_step(
+                token_ids,
+                past_len,
+                greedy,
+                supplied_inputs,
+                purpose,
+                previous,
+                undo,
+            )
+        })
+    }
+
+    fn with_host_past<T>(
+        &mut self,
+        execute: impl FnOnce(
+            &mut Self,
+            &mut NativePastMap,
+            &mut Vec<(String, usize, Vec<u8>)>,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.past.require_host_completion()?;
+        let mut previous = std::mem::replace(&mut self.past, NativePastMap::empty());
+        let mut undo = Vec::new();
+        let result = execute(self, &mut previous, &mut undo);
+        if result.is_err() {
+            if let Some(entries) = previous.exclusive_entries() {
+                for (name, offset, bytes) in undo {
+                    let tensor = entries
+                        .get_mut(&name)
+                        .and_then(Arc::get_mut)
+                        .and_then(past_state::NativePastTensor::ready_mut)
+                        .expect("fixed-slot undo retains exclusive ownership");
+                    if tensor.require_host_cache_completion().is_ok() {
+                        tensor
+                            .unique_host_bytes_mut()
+                            .expect("fixed-slot undo retains writable backing")
+                            [offset..offset + bytes.len()]
+                            .copy_from_slice(&bytes);
+                    }
+                }
+            }
+            self.past = previous;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_cpu_step(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        greedy: bool,
+        supplied_inputs: &[(String, Tensor)],
+        purpose: NativeCpuForwardPurpose<'_>,
+        previous: &mut NativePastMap,
+        undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let total_len = past_len
@@ -1254,7 +1780,7 @@ impl NativeDecodeSession {
         )?;
         owned.reserve(self.kv_inputs.len());
         for name in &self.kv_inputs {
-            if !self.past.contains_key(name) {
+            if !previous.contains_key(name) {
                 owned.push((name.clone(), self.make_empty_past(name)?));
             }
         }
@@ -1276,10 +1802,55 @@ impl NativeDecodeSession {
                     .map(|(name, tensor)| (name.as_str(), tensor.as_ref())),
             );
         }
-        bindings.reserve(self.past.len());
-        for name in &self.kv_inputs {
-            if let Some(tensor) = self.past.get(name) {
-                bindings.push((name.as_str(), &***tensor));
+        bindings.reserve(previous.len());
+        let append = (self.has_plugin_fused
+            && !self.has_request_static_inputs()
+            && supplied_inputs.is_empty()
+            && past_len == self.current_len
+            && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
+        .then(|| self.step_input_name(NativeStepInputSource::PositionIds))
+        .flatten()
+        .and_then(|name| bindings.iter().find(|(input, _)| *input == name))
+        .and_then(|(_, positions)| FixedKvAppend::admit(positions, self.current_len, total_len));
+        let mut bound = Vec::new();
+        if let Some(append) = append
+            && previous.has_exclusive_entries()
+        {
+            let entries = previous
+                .exclusive_entries()
+                .expect("exclusivity was checked");
+            for (name, owner) in entries {
+                let present = self
+                    .present_to_past
+                    .iter()
+                    .find_map(|(present, past)| (past == name).then_some(present.as_str()));
+                let tensor = self
+                    .state_bindings
+                    .get(name)
+                    .filter(|state| state.single_slot_alias)
+                    .and_then(|_| Arc::get_mut(owner))
+                    .and_then(past_state::NativePastTensor::ready_mut);
+                if let (Some(present), Some(tensor)) = (present, tensor)
+                    && tensor.device() == self.session.device_id()
+                    && tensor.layout.is_contiguous(&tensor.shape)
+                    && let Ok(bytes) = tensor.try_as_host_bytes()
+                    && let Some(ranges) =
+                        append.byte_ranges(&tensor.shape, tensor.dtype.byte_size(), bytes.len())
+                    && let Ok(bytes) = tensor.unique_host_bytes_mut()
+                {
+                    for range in ranges {
+                        undo.push((name.clone(), range.start, bytes[range].to_vec()));
+                    }
+                    bound.push((name.as_str(), present, owner));
+                    continue;
+                }
+                bindings.push((name.as_str(), &***owner));
+            }
+        } else {
+            for name in &self.kv_inputs {
+                if let Some(tensor) = previous.get(name) {
+                    bindings.push((name.as_str(), &***tensor));
+                }
             }
         }
         drop(prepare_span);
@@ -1300,39 +1871,62 @@ impl NativeDecodeSession {
         .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
-            let mut run = || match (purpose, &scoped_inputs) {
-                (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => self
-                    .session
-                    .run_in_temporary_host_arena(ticket, inputs)
-                    .map_err(anyhow::Error::from),
-                (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
-                    "historical Native target input has no complete Host loan set; abort its owning arena"
-                ),
-                (
-                    NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken,
-                    Some(inputs),
-                ) => self
-                    .session
-                    .run_host_inputs(inputs)
-                    .map_err(anyhow::Error::from),
-                (
-                    NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken,
-                    None,
-                ) => match (&self.shared_state_allocator, &self.semantic_payload_scope) {
-                    (Some(allocator), Some(scope)) if self.has_plugin_fused => {
-                        Self::run_with_shared_state(
-                            &mut self.session,
-                            &bindings,
-                            allocator,
-                            scope,
-                            &self.present_to_past,
-                            &self.state_bindings,
-                            total_len,
-                            shared_pool,
-                        )
+            let mut states = bound
+                .iter_mut()
+                .map(|(past, present, owner)| {
+                    let tensor = Arc::get_mut(owner)
+                        .and_then(past_state::NativePastTensor::ready_mut)
+                        .expect("selected fixed-slot state is exclusive");
+                    (*past, *present, tensor)
+                })
+                .collect::<Vec<_>>();
+            let mut run = || -> anyhow::Result<onnx_runtime_session::DeviceBindingOutputs> {
+                let outputs = match (purpose, &scoped_inputs) {
+                    (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => {
+                        self.session.run_in_temporary_host_arena(ticket, inputs)?
                     }
-                    _ => self.session.run(&bindings).map_err(anyhow::Error::from),
-                },
+                    (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
+                        "historical Native target input has no complete Host loan set; abort its owning arena"
+                    ),
+                    (_, Some(inputs)) => self.session.run_host_inputs(inputs)?,
+                    (_, None) => {
+                        if let (Some(allocator), Some(scope)) =
+                            (&self.shared_state_allocator, &self.semantic_payload_scope)
+                            && self.has_plugin_fused
+                        {
+                            return Self::run_with_shared_state(
+                                &mut self.session,
+                                &bindings,
+                                allocator,
+                                scope,
+                                &self.present_to_past,
+                                &self.state_bindings,
+                                total_len,
+                                shared_pool,
+                                &mut states,
+                            );
+                        }
+                        if !states.is_empty() {
+                            let mut external: Vec<_> = states
+                                .iter_mut()
+                                .map(|(past, present, tensor)| {
+                                    onnx_runtime_session::ExternalTensorBinding::alias_host(
+                                        past, present, tensor,
+                                    )
+                                })
+                                .collect();
+                            // SAFETY: all aliased state loans are exclusive and the
+                            // plugin executes synchronously on these Host allocations.
+                            let (outputs, _) = unsafe {
+                                self.session
+                                    .run_with_external_tensor_bindings(&bindings, &mut external)
+                            }?;
+                            return Ok(outputs);
+                        }
+                        self.session.run(&bindings)?
+                    }
+                };
+                Ok(outputs.into_iter().map(Some).collect())
             };
             if sequence_rows == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
@@ -1361,6 +1955,16 @@ impl NativeDecodeSession {
         let mut hidden = std::collections::BTreeMap::new();
         let compressed_state_enabled = !self.compressed_state.is_empty();
         for (metadata, tensor) in self.session.outputs().iter().zip(outputs) {
+            let Some(tensor) = tensor else {
+                let (past, _, owner) = bound
+                    .iter()
+                    .find(|(_, present, _)| *present == metadata.name)
+                    .with_context(|| {
+                        format!("native decoder omitted unbound output '{}'", metadata.name)
+                    })?;
+                next_past.insert_shared(past, Arc::clone(owner));
+                continue;
+            };
             if metadata.name == self.logits {
                 logits = Some(tensor);
             } else if self.conditioning_outputs.contains(&metadata.name) {
@@ -1487,6 +2091,20 @@ impl NativeDecodeSession {
                     })?
                     .shape
                     .len();
+                #[cfg(target_os = "macos")]
+                let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
+                    && self
+                        .state_bindings
+                        .get(past)
+                        .is_some_and(|state| state.single_slot_alias)
+                {
+                    // SAFETY: this sysconf query takes no pointer arguments.
+                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                        .context("query page alignment for the fixed Host KV allocation")?;
+                    allocator.prepare_retained_host_cache(tensor, page)?
+                } else {
+                    tensor
+                };
                 next_past.insert_owned(past, tensor, rank)?;
             }
         }
@@ -1698,5 +2316,63 @@ impl NativeDecodeSession {
 
         self.current_len = total_len;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod fixed_kv_append_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_kv_append_uses_the_actual_position_and_checks_capacity() -> anyhow::Result<()> {
+        let allocator = onnx_runtime_session::HostTensorAllocator::standalone();
+        let position = |value| tensor::i64_tensor_with(&allocator, vec![1, 1], |_| value);
+        let step = position(3)?;
+        let append = FixedKvAppend::admit(&step, 3, 4).context("one contiguous position")?;
+        let ranges = append
+            .byte_ranges(&[1, 2, 4, 5], 2, 80)
+            .context("two complete physical heads")?
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [30..40, 70..80]);
+        assert!(append.byte_ranges(&[1, 2, 3, 5], 2, 60).is_none());
+        assert!(append.byte_ranges(&[1, 2, 4, 5], 2, 79).is_none());
+        assert!(append.byte_ranges(&[1, 2, usize::MAX, 5], 2, 80).is_none());
+        assert!(FixedKvAppend::admit(&step, 3, 5).is_none());
+        assert!(FixedKvAppend::admit(&position(2)?, 3, 4).is_none());
+        assert!(FixedKvAppend::admit(&position(4)?, 3, 4).is_none());
+        assert!(FixedKvAppend::admit(&position(-1)?, 3, 4).is_none());
+        let repeated = tensor::i64_tensor_with(&allocator, vec![1, 2], |_| 3)?;
+        assert!(FixedKvAppend::admit(&repeated, 3, 4).is_none());
+        Ok(())
+    }
+    #[test]
+    fn failed_host_alias_write_restores_new_row_and_keeps_committed_cursor() -> anyhow::Result<()> {
+        let session = super::super::tests::tiny_decoder(false);
+        let io = super::super::tests::tiny_decoder_io();
+        let mut decoder = NativeDecodeSession::from_session_with_io(session, &io)?;
+        let name = "cache";
+        let mut map = PendingPastMap::new(None, [Ok((name, 4, true))])?;
+        let initial = [1., 2., 3., 4.];
+        map.insert_owned(name, Tensor::from_f32(&[1, 1, 4, 1], &initial)?, 4)?;
+        decoder.past = map.finish()?;
+        decoder.current_len = 2;
+
+        let result: anyhow::Result<()> = decoder.with_host_past(|_, prior, undo| {
+            let tensor = prior.exclusive_entries().unwrap().get_mut(name).unwrap();
+            let tensor = Arc::get_mut(tensor).unwrap().ready_mut().unwrap();
+            let bytes = tensor.unique_host_bytes_mut()?;
+            let range = 8..12;
+            undo.push((name.into(), range.start, bytes[range.clone()].to_vec()));
+            bytes[range].copy_from_slice(&99f32.to_le_bytes());
+            anyhow::bail!("fixture returns a failure after writing a permitted row")
+        });
+        assert!(result.is_err());
+        assert_eq!(decoder.current_len(), 2);
+        assert_eq!(decoder.past[name].to_vec_f32(), initial);
+        assert!(
+            decoder.past.exclusive_entries().is_some(),
+            "retry can borrow the restored cache"
+        );
+        Ok(())
     }
 }

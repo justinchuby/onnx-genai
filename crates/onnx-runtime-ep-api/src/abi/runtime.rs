@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::{
     Arc, Mutex,
@@ -12,6 +12,7 @@ use super::ffi_helpers::MAX_PLUGIN_THREAD_STATES;
 use super::host::{
     HostKernelContext, check_compute_status, check_status, ort_api_base, release_status,
 };
+use super::memory_info;
 use crate::error::{EpError, Result};
 use crate::kernel::{ARG_BYTES, ARG_DEVICE, ARG_FLOPS, CAT_KERNEL_WORKER, Kernel};
 use crate::tensor::{TensorMut, TensorView};
@@ -72,7 +73,42 @@ impl PluginRuntime {
                 reason: "OrtEpFactory.CreateEp returned a null EP; check plugin Host-device support and session options".into(),
             });
         }
+        runtime.require_host_memory_boundary()?;
         Ok(runtime)
+    }
+
+    fn require_host_memory_boundary(&self) -> Result<()> {
+        // The plugin has successfully created its EP. Its optional default
+        // memory device points to the descriptor owned by that live EP.
+        // Older EP structs end before GetDefaultMemoryDevice. The legacy
+        // Host profile does not discover OrtEpDevices or register allocators,
+        // so a missing explicit default retains the CPU boundary.
+        if unsafe { (*self.ep).ort_version_supported } < 27 {
+            return Ok(());
+        }
+        let Some(get_default) = (unsafe { (*self.ep).GetDefaultMemoryDevice }) else {
+            return Ok(());
+        };
+        let mut device = ptr::null();
+        let status = unsafe { get_default(self.ep, &mut device) };
+        check_status(&self.path, "OrtEp.GetDefaultMemoryDevice", status)?;
+        if device.is_null() {
+            return Ok(());
+        }
+        let host = memory_info::host_cpu_memory_device();
+        match memory_info::memory_device(device) {
+            Some(desc) if desc == host => Ok(()),
+            Some(desc) => Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: format!(
+                    "plugin selected non-Host default memory {desc:?}; Native exposes only {host:?} and has no plugin device allocator, transfer or completion bridge. Select the plugin's Host tensor boundary"
+                ),
+            }),
+            None => Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: "plugin returned an unknown default memory descriptor; create it through Native's OrtApi or select the Host tensor boundary".into(),
+            }),
+        }
     }
 
     fn create_factory(
@@ -256,11 +292,92 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Maximum compact Host verification rows certified by this exact plan.
+    pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
+        type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
+        type Query = unsafe extern "C" fn(
+            *const ort::OrtNodeComputeInfo,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            BoundExtent,
+        ) -> u32;
+        self.shared.dynamic_output_dtypes.as_ref()?;
+        let input = CString::new(input).ok()?;
+        let output = CString::new(output).ok()?;
+        let positions = CString::new(positions).ok()?;
+        // SAFETY: the compute info and optional symbol belong to the same
+        // pinned image. Names are borrowed only for this query.
+        let rows = unsafe {
+            let query = self
+                .shared
+                .runtime
+                .lib
+                .library()
+                .get::<Query>(b"nxrt_query_host_kv_tail_v1\0")
+                .ok()?;
+            query(
+                self.shared.info,
+                input.as_ptr(),
+                output.as_ptr(),
+                positions.as_ptr(),
+                super::host::bound_output_extent,
+            )
+        };
+        (rows != 0).then_some(rows)
+    }
+
     /// Cold cached inventory from this actual compiled compute-info. Missing
     /// or unknown plugin declarations cannot certify portable snapshot/restore.
     pub fn require_stateless_semantic_inventory(&self) -> Result<()> {
         self.shared.semantic_state.require_stateless()
     }
+    /// Cold opt-in to a bounded and synchronous Host write on the actual
+    /// compiled partition. Names only identify ports within this plan.
+    pub fn supports_host_alias(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+        axis: u32,
+        rows: u32,
+    ) -> bool {
+        type Query = unsafe extern "C" fn(
+            *const ort::OrtNodeComputeInfo,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u32,
+            u32,
+        ) -> i32;
+        let (Ok(input), Ok(output), Ok(slot)) = (
+            CString::new(input),
+            CString::new(output),
+            CString::new(slot),
+        ) else {
+            return false;
+        };
+        // SAFETY: optional versioned symbol from the pinned image that owns
+        // this Compile result; the borrowed names remain alive for the query.
+        unsafe {
+            self.shared
+                .runtime
+                .lib
+                .library()
+                .get::<Query>(b"nxrt_query_host_alias_v1\0")
+                .is_ok_and(|query| {
+                    query(
+                        self.shared.info,
+                        input.as_ptr(),
+                        output.as_ptr(),
+                        slot.as_ptr(),
+                        axis,
+                        rows,
+                    ) == 1
+                })
+        }
+    }
+
     fn compute<'a>(
         &'a self,
         mut context: HostKernelContext<'a>,
@@ -518,5 +635,105 @@ mod factory_release_tests {
                 if live_ep { 12 } else { 2 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_device_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
+    fn memory_boundary_accepts_only_the_exposed_host_device() {
+        #[repr(C)]
+        struct MemoryEp {
+            api: ort::OrtEp,
+            device: *const ort::OrtMemoryDevice,
+        }
+
+        unsafe extern "C" fn get_device(
+            ep: *const ort::OrtEp,
+            out: *mut *const ort::OrtMemoryDevice,
+        ) -> ort::OrtStatusPtr {
+            // SAFETY: The test passes the first field of a live MemoryEp and a writable out pointer.
+            unsafe { *out = (*ep.cast::<MemoryEp>()).device };
+            ptr::null_mut()
+        }
+
+        let mut factory = ort::OrtEpFactory::default();
+        let mut ep = MemoryEp {
+            api: ort::OrtEp {
+                ort_version_supported: ort::ORT_API_VERSION,
+                GetDefaultMemoryDevice: Some(get_device),
+                ..Default::default()
+            },
+            device: ptr::null(),
+        };
+        let library: libloading::Library = libloading::os::unix::Library::this().into();
+        let runtime = PluginRuntime {
+            path: "test-plugin".into(),
+            lib: super::super::code::NativeCodeImage::new(library),
+            factory: &mut factory,
+            ep: ptr::from_mut(&mut ep).cast(),
+            release_factory: None,
+            compute_infos: vec![],
+            initializer_owners: vec![],
+        };
+        // SAFETY: The test owns every fixture descriptor and releases it after the query.
+        unsafe {
+            for (vendor, id, alignment) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 64)] {
+                let mut info = ptr::null_mut();
+                assert!(
+                    memory_info::create(
+                        c"Test CPU".as_ptr(),
+                        ort::OrtMemoryInfoDeviceType_CPU,
+                        vendor,
+                        id,
+                        ort::OrtDeviceMemoryType_DEFAULT,
+                        alignment,
+                        ort::OrtDeviceAllocator,
+                        &mut info,
+                    )
+                    .is_null()
+                );
+                (*runtime.ep.cast::<MemoryEp>()).device = memory_info::device_from_info(info);
+                let result = runtime.require_host_memory_boundary();
+                memory_info::release(info);
+                if (vendor, id, alignment) == (0, 0, 0) {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("non-Host default memory"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
+    fn mlx_device_memory_is_negotiated_but_not_mislabelled_host() {
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
+            .expect("set NXRT_MLX_PLUGIN_PATH to the trusted MLX plugin built for this test");
+        // SAFETY: the hardware fixture explicitly selects a trusted plugin.
+        let image = unsafe { super::super::PluginLibrary::open(std::path::Path::new(&path)) }
+            .expect("open the selected MLX hardware fixture library");
+        let err = match PluginRuntime::load_from_library(&image, None) {
+            Ok(_) => panic!("MLX device mode was treated as a Host plugin"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        let mlx = memory_info::MemoryDevice {
+            kind: ort::OrtMemoryInfoDeviceType_GPU,
+            memory_type: ort::OrtDeviceMemoryType_DEFAULT,
+            vendor: 0x106b,
+            id: 0,
+            alignment: 64,
+        };
+        assert!(
+            message.contains(&format!("selected non-Host default memory {mlx:?}"))
+                && message.contains("plugin device allocator, transfer or completion bridge"),
+            "expected a negotiated MLX device refusal, got {message}"
+        );
     }
 }

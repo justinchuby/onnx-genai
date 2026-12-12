@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+
+use super::memory_info::{self, host_cpu_memory_info};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
@@ -500,6 +502,32 @@ pub(super) struct HostKernelContext<'a> {
     requested_outputs: Option<Vec<bool>>,
     acquired_bound_outputs: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
+}
+
+pub(super) unsafe extern "C" fn bound_output_extent(
+    context: *const ort::OrtKernelContext,
+    slot: usize,
+    axis: usize,
+) -> i64 {
+    // SAFETY: the callback is valid only during Compute on the current Native context.
+    let Some(context) = (unsafe { context.cast::<HostKernelContext<'_>>().as_ref() }) else {
+        return -1;
+    };
+    let Some(output) = context.outputs.get(slot) else {
+        return -1;
+    };
+    if context.acquired_bound_outputs.is_none()
+        || !matches!(output.storage, HostOrtValueStorage::Borrowed { .. })
+    {
+        return -1;
+    }
+    output
+        .tensor
+        .dims
+        .as_ref()
+        .and_then(|dims| dims.get(axis))
+        .copied()
+        .unwrap_or(-1)
 }
 
 fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
@@ -1413,10 +1441,14 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         GetTensorData: Some(host_get_tensor_data),
         GetTensorSizeInBytes: Some(host_get_tensor_size_in_bytes),
         GetTensorMemoryInfo: Some(host_get_tensor_memory_info),
-        CompareMemoryInfo: Some(host_compare_memory_info),
-        MemoryInfoGetDeviceType: Some(host_memory_info_device_type),
-        MemoryInfoGetName: Some(host_memory_info_name),
-        MemoryInfoGetId: Some(host_memory_info_id),
+        CreateMemoryInfo_V2: Some(memory_info::create),
+        ReleaseMemoryInfo: Some(memory_info::release),
+        CompareMemoryInfo: Some(memory_info::compare),
+        MemoryInfoGetDeviceMemType: Some(memory_info::info_memory_type),
+        MemoryInfoGetVendorId: Some(memory_info::info_vendor),
+        MemoryInfoGetDeviceType: Some(memory_info::info_kind),
+        MemoryInfoGetName: Some(memory_info::info_name),
+        MemoryInfoGetId: Some(memory_info::info_id),
         GetStringTensorDataLength: Some(host_string_tensor_data_length),
         GetStringTensorContent: Some(host_string_tensor_content),
         ReleaseValue: Some(host_release_value),
@@ -1477,13 +1509,13 @@ fn ort_ep_api() -> *const ort::OrtEpApi {
     EP_API.get_or_init(|| ort::OrtEpApi {
         CreateEpDevice: Some(host_create_ep_device),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
-        MemoryInfo_GetMemoryDevice: Some(host_memory_info_get_memory_device),
+        MemoryInfo_GetMemoryDevice: Some(memory_info::device_from_info),
         Value_GetMemoryDevice: Some(host_value_get_memory_device),
-        MemoryDevice_AreEqual: Some(host_memory_devices_equal),
-        MemoryDevice_GetDeviceType: Some(host_memory_device_type),
-        MemoryDevice_GetMemoryType: Some(host_memory_device_memory_type),
-        MemoryDevice_GetVendorId: Some(host_memory_device_vendor_id),
-        MemoryDevice_GetDeviceId: Some(host_memory_device_id),
+        MemoryDevice_AreEqual: Some(memory_info::devices_equal),
+        MemoryDevice_GetDeviceType: Some(memory_info::kind),
+        MemoryDevice_GetMemoryType: Some(memory_info::memory_type),
+        MemoryDevice_GetVendorId: Some(memory_info::vendor),
+        MemoryDevice_GetDeviceId: Some(memory_info::device_id),
         ..Default::default()
     })
 }
@@ -1924,36 +1956,6 @@ unsafe extern "C" fn host_release_tensor_type_and_shape_info(
     }
 }
 
-// This bridge exposes host-accessible tensor views as CPU-addressable memory.
-// Device-native allocation and synchronization use the selected provider.
-struct HostMemoryDevice {
-    device_type: ort::OrtMemoryInfoDeviceType,
-    memory_type: ort::OrtDeviceMemoryType,
-    vendor_id: u32,
-    device_id: u32,
-}
-
-static HOST_CPU_MEMORY: HostMemoryDevice = HostMemoryDevice {
-    device_type: ort::OrtMemoryInfoDeviceType_CPU,
-    memory_type: ort::OrtDeviceMemoryType_DEFAULT,
-    vendor_id: 0,
-    device_id: 0,
-};
-
-fn host_cpu_memory_info() -> *const ort::OrtMemoryInfo {
-    std::ptr::from_ref(&HOST_CPU_MEMORY).cast()
-}
-
-unsafe extern "C" fn host_memory_info_get_memory_device(
-    info: *const ort::OrtMemoryInfo,
-) -> *const ort::OrtMemoryDevice {
-    if info == host_cpu_memory_info() {
-        info.cast()
-    } else {
-        ptr::null()
-    }
-}
-
 unsafe extern "C" fn host_value_get_memory_device(
     value: *const ort::OrtValue,
 ) -> *const ort::OrtMemoryDevice {
@@ -1964,33 +1966,6 @@ unsafe extern "C" fn host_value_get_memory_device(
     }
 }
 
-unsafe extern "C" fn host_memory_devices_equal(
-    left: *const ort::OrtMemoryDevice,
-    right: *const ort::OrtMemoryDevice,
-) -> bool {
-    let cpu = host_cpu_memory_info().cast();
-    left == cpu && right == cpu
-}
-
-unsafe extern "C" fn host_memory_device_type(
-    _device: *const ort::OrtMemoryDevice,
-) -> ort::OrtMemoryInfoDeviceType {
-    HOST_CPU_MEMORY.device_type
-}
-
-unsafe extern "C" fn host_memory_device_memory_type(
-    _device: *const ort::OrtMemoryDevice,
-) -> ort::OrtDeviceMemoryType {
-    HOST_CPU_MEMORY.memory_type
-}
-
-unsafe extern "C" fn host_memory_device_vendor_id(_device: *const ort::OrtMemoryDevice) -> u32 {
-    HOST_CPU_MEMORY.vendor_id
-}
-
-unsafe extern "C" fn host_memory_device_id(_device: *const ort::OrtMemoryDevice) -> u32 {
-    HOST_CPU_MEMORY.device_id
-}
 unsafe extern "C" fn host_get_tensor_memory_info(
     value: *const ort::OrtValue,
     out: *mut *const ort::OrtMemoryInfo,
@@ -2003,23 +1978,6 @@ unsafe extern "C" fn host_get_tensor_memory_info(
     }
     ptr::null_mut()
 }
-unsafe extern "C" fn host_compare_memory_info(
-    left: *const ort::OrtMemoryInfo,
-    right: *const ort::OrtMemoryInfo,
-    out: *mut i32,
-) -> ort::OrtStatusPtr {
-    let cpu = host_cpu_memory_info();
-    if left != cpu || right != cpu || out.is_null() {
-        return status_error(
-            "CompareMemoryInfo: this native Host bridge only accepts memory-info handles returned by its GetTensorMemoryInfo callback; use Host tensor boundaries and a valid comparison output",
-        );
-    }
-    unsafe {
-        *out = 0;
-    }
-    ptr::null_mut()
-}
-
 unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
     context: *const ort::OrtKernelContext,
     info: *const ort::OrtMemoryInfo,
@@ -2064,41 +2022,6 @@ unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
     result.unwrap_or_else(|_| status_error("KernelContext_GetScratchBuffer: Host scratch callback panicked; recreate the plugin execution plan and inspect its workspace provider"))
 }
 
-unsafe extern "C" fn host_memory_info_name(
-    info: *const ort::OrtMemoryInfo,
-    out: *mut *const c_char,
-) -> ort::OrtStatusPtr {
-    if info.is_null() || out.is_null() {
-        return status_error("MemoryInfoGetName: null memory info/output pointer");
-    }
-    unsafe {
-        *out = c"Cpu".as_ptr();
-    }
-    ptr::null_mut()
-}
-unsafe extern "C" fn host_memory_info_id(
-    info: *const ort::OrtMemoryInfo,
-    out: *mut i32,
-) -> ort::OrtStatusPtr {
-    if info.is_null() || out.is_null() {
-        return status_error("MemoryInfoGetId: null memory info/output pointer");
-    }
-    unsafe {
-        *out = HOST_CPU_MEMORY.device_id as i32;
-    }
-    ptr::null_mut()
-}
-
-unsafe extern "C" fn host_memory_info_device_type(
-    _info: *const ort::OrtMemoryInfo,
-    out: *mut ort::OrtMemoryInfoDeviceType,
-) {
-    if !out.is_null() {
-        unsafe {
-            *out = HOST_CPU_MEMORY.device_type;
-        }
-    }
-}
 unsafe extern "C" fn host_tensor_attribute(
     attribute: *const ort::OrtOpAttr,
     out: *mut *mut ort::OrtValue,

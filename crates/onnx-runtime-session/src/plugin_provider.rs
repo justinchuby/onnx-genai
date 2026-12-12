@@ -121,6 +121,35 @@ pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
     )
 }
 
+/// Check a Host write-range declaration on this compiled partition.
+pub fn plugin_supports_host_alias(
+    node: &Node,
+    input: &str,
+    output: &str,
+    slot: &str,
+    axis: u32,
+    rows: u32,
+) -> bool {
+    node.runtime_artifact::<PluginArtifact>()
+        .is_some_and(|artifact| {
+            artifact
+                .kernel
+                .supports_host_alias(input, output, slot, axis, rows)
+        })
+}
+
+/// Query the distinct compact verification contract on an actual compiled plan.
+pub fn plugin_host_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_kv_tail_rows(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
