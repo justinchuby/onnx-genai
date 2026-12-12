@@ -16,6 +16,7 @@ pub(super) struct Bank<'a> {
     pub(super) depth: usize,
     pub(super) width: usize,
     pub(super) block_bytes: usize,
+    #[cfg(target_arch = "aarch64")]
     pub(super) format: Option<onnx_runtime_ir::dequantize_packed::Format>,
     decode: fn(&[u8], &mut [f32]),
 }
@@ -59,6 +60,7 @@ impl<'a> Prepared<'a> {
                 .expect("validated nonempty shape"),
             width,
             block_bytes,
+            #[cfg(target_arch = "aarch64")]
             format: Some(self.metadata.format()),
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
@@ -177,6 +179,7 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                #[cfg(target_arch = "aarch64")]
                 format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
@@ -237,6 +240,7 @@ mod tests {
                 depth: 8,
                 width: 4,
                 block_bytes: 16,
+                #[cfg(target_arch = "aarch64")]
                 format: None,
                 decode: decode_test_f32_block,
             };
@@ -280,6 +284,7 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                #[cfg(target_arch = "aarch64")]
                 format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
