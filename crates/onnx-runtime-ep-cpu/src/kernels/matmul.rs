@@ -11126,6 +11126,9 @@ mod weight_cache_accounting {
             onnx_runtime_ir::storage_attention::OP => NoWeightCache(
                 "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
             ),
+            "CompactGroupQueryAttention" => NoWeightCache(
+                "retains only parsed attention attributes; SDPA and candidate KV buffers are execution-local",
+            ),
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no

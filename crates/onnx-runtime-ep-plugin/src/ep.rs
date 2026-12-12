@@ -243,12 +243,19 @@ pub const SHIPPED_ORT_EXCLUSIONS: OperatorExclusions = &{
         domain: "",
         op_type: "ReverseSequence",
         since_version: 0,
-    }; STANDALONE_CAUSAL_CONV_RNN_AND_RANDOM.len() + 1];
+    }; STANDALONE_CAUSAL_CONV_RNN_AND_RANDOM.len() + 2];
     let mut i = 0;
     while i < existing.len() {
         rules[i] = existing[i];
         i += 1;
     }
+    // The Native binder owns the retained KV suffix and absolute positions;
+    // ORT does not bind that private state/candidate-output contract.
+    rules[i + 1] = OperatorExclusion {
+        domain: "nxrt.internal",
+        op_type: "CompactGroupQueryAttention",
+        since_version: 0,
+    };
     rules
 };
 
@@ -3185,7 +3192,7 @@ mod tests {
     }
 
     #[test]
-    fn native_random_is_excluded_before_plugin_partitioning() {
+    fn standalone_only_nodes_are_excluded_before_plugin_partitioning() {
         use onnx_runtime_ep_api::{
             Cost, DeviceBuffer, DeviceId, EpConfig, Fence, Kernel, KernelMatch, Result,
             WorkspacePlanning,
@@ -3255,27 +3262,32 @@ mod tests {
             }
         }
 
-        for (domain, version, excluded) in [
-            ("", Some(1), true),
-            ("ai.onnx", Some(22), true),
-            ("", None, true),
-            ("test.custom", Some(22), false),
+        for (op_type, domain, version, excluded) in [
+            ("RandomUniformLike", "", Some(1), true),
+            ("RandomUniformLike", "ai.onnx", Some(22), true),
+            ("RandomUniformLike", "", None, true),
+            ("RandomUniformLike", "test.custom", Some(22), false),
+            ("CompactGroupQueryAttention", "nxrt.internal", Some(1), true),
+            ("CompactGroupQueryAttention", "nxrt.internal", None, true),
+            ("CompactGroupQueryAttention", "test.custom", Some(1), false),
+            ("Identity", "nxrt.internal", Some(1), false),
+            ("GroupQueryAttention", "com.microsoft", Some(1), false),
         ] {
-            let (mut graph, random) = graph_with_node(
-                "RandomUniformLike",
+            let (mut graph, selected) = graph_with_node(
+                op_type,
                 domain,
                 &[DataType::Float32],
                 &[DataType::Float32],
             );
-            graph.node_mut(random).version = version;
-            let random_input = graph.node(random).inputs[0].unwrap();
-            let random_output = graph.node(random).outputs[0];
-            graph.inputs.push(random_input);
+            graph.node_mut(selected).version = version;
+            let selected_input = graph.node(selected).inputs[0].unwrap();
+            let selected_output = graph.node(selected).outputs[0];
+            graph.inputs.push(selected_input);
             let output = graph.create_named_value("neighbor", DataType::Float32, Shape::default());
             let neighbor = graph.insert_node(Node::new(
                 NodeId(0),
                 "Identity",
-                vec![random_output],
+                vec![selected_output],
                 vec![output],
             ));
             graph.outputs.push(output);
@@ -3283,33 +3295,33 @@ mod tests {
             let view = GraphView::new(&graph, &cache);
 
             for graph_kernel in [false, true] {
-                let ep = ClaimingEp(graph_kernel.then_some(random));
+                let ep = ClaimingEp(graph_kernel.then_some(selected));
                 let baseline =
                     query_plugin_capabilities(&view, &ep, &[], &[], |_, _| true).unwrap();
                 assert_eq!(baseline.len(), 1);
-                assert_eq!(baseline[0].node_ids, [random, neighbor]);
+                assert_eq!(baseline[0].node_ids, [selected, neighbor]);
 
-                let mut saw_random = false;
+                let mut saw_selected = false;
                 let claims = query_plugin_capabilities(
                     &view,
                     &ep,
                     &[],
-                    NATIVE_RANDOM_EXCLUSIONS,
+                    SHIPPED_ORT_EXCLUSIONS,
                     |node, via_graph| {
-                        if view.node(node).id == random {
+                        if view.node(node).id == selected {
                             assert_eq!(via_graph, graph_kernel);
-                            saw_random = true;
+                            saw_selected = true;
                         }
                         true
                     },
                 )
                 .unwrap();
-                assert_eq!(saw_random, !excluded);
+                assert_eq!(saw_selected, !excluded);
                 assert_eq!(claims.len(), 1);
                 if excluded {
                     assert_eq!(claims[0].node_ids, [neighbor]);
                 } else {
-                    assert_eq!(claims[0].node_ids, [random, neighbor]);
+                    assert_eq!(claims[0].node_ids, [selected, neighbor]);
                 }
             }
         }

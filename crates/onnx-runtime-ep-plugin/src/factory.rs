@@ -1649,6 +1649,40 @@ mod tests {
     }
 
     #[test]
+    fn compact_gqa_is_not_advertised_to_ort() {
+        use crate::ep::{KernelRegistryEntry, SHIPPED_ORT_EXCLUSIONS};
+
+        let mut entries = [
+            ("nxrt.internal", "CompactGroupQueryAttention"),
+            ("test.custom", "CompactGroupQueryAttention"),
+            ("nxrt.internal", "Identity"),
+            ("com.microsoft", "GroupQueryAttention"),
+        ]
+        .map(|(domain, op_type)| KernelRegistryEntry {
+            domain,
+            op_type,
+            since_version: 1,
+            end_version: i32::MAX,
+            supported_dtypes: &[DataType::Float32],
+            input_dtype_constraints: &[],
+            output_dtype_constraints: &[],
+        })
+        .to_vec();
+        apply_operator_exclusions(&mut entries, SHIPPED_ORT_EXCLUSIONS);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.domain, entry.op_type))
+                .collect::<Vec<_>>(),
+            [
+                ("test.custom", "CompactGroupQueryAttention"),
+                ("nxrt.internal", "Identity"),
+                ("com.microsoft", "GroupQueryAttention"),
+            ],
+        );
+    }
+
+    #[test]
     fn standalone_reverse_sequence_is_excluded_before_ort_partitioning() {
         use crate::ep::{KernelRegistryEntry, SHIPPED_ORT_EXCLUSIONS, query_plugin_capabilities};
         use onnx_runtime_ep_cpu::CpuExecutionProvider;
