@@ -98,6 +98,7 @@ native-cuda = [
     "ort-cuda",
     "onnx-runtime-session/cuda",
     "dep:onnx-runtime-ep-cuda",
+    "onnx-runtime-cuda-memory/cuda",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
 # selection and the cudarc GPU sampler in `onnx-genai-ort`, WITHOUT pulling the
@@ -111,21 +112,25 @@ cuda-12060 = [
     "onnx-genai-ort/cuda-12060",
     "onnx-runtime-session?/cuda-12060",
     "onnx-runtime-ep-cuda?/cuda-12060",
+    "onnx-runtime-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "onnx-genai-ort/cuda-12080",
     "onnx-runtime-session?/cuda-12080",
     "onnx-runtime-ep-cuda?/cuda-12080",
+    "onnx-runtime-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "onnx-genai-ort/cuda-12090",
     "onnx-runtime-session?/cuda-12090",
     "onnx-runtime-ep-cuda?/cuda-12090",
+    "onnx-runtime-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "onnx-genai-ort/cuda-13000",
     "onnx-runtime-session?/cuda-13000",
     "onnx-runtime-ep-cuda?/cuda-13000",
+    "onnx-runtime-cuda-memory?/cuda-13000",
 ]
 
 [dependencies]
@@ -141,6 +146,7 @@ onnx-genai-ort = { path = "../onnx-genai-ort", version = "=0.1.0-dev.6", default
 onnx-genai-runtime-config = { workspace = true }
 onnx-runtime-ep-cpu = { workspace = true, optional = true }
 onnx-runtime-ep-cuda = { path = "../onnx-runtime-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
 onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-loader = { workspace = true }
