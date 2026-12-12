@@ -1648,6 +1648,14 @@ mod domain_tests {
             )
         };
         let valid = graph(2);
+        let error = compile(&valid, c"domain-add-failure")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("CustomOpDomain_Add"), "{error}");
+        for _ in 0..2 {
+            drop(compile(&valid, c"domain-success").unwrap());
+        }
         let (claims, plan) = compile(&valid, c"whole").unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].node_ids.len(), 2);

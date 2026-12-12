@@ -182,6 +182,11 @@ mod cuda_impl {
                 "ORT host lacks CustomOpDomain_Add",
             );
         };
+        let Some(release) = (unsafe { (*api).ReleaseCustomOpDomain }) else {
+            return onnx_runtime_ep_plugin::status::fail_status(
+                "ORT host lacks ReleaseCustomOpDomain",
+            );
+        };
         let mut domain = ptr::null_mut();
         let status = unsafe { create_domain(c"pkg.nxrt._private".as_ptr(), &mut domain) };
         if !status.is_null() {
@@ -189,9 +194,7 @@ mod cuda_impl {
         }
         let status = unsafe { add(domain, &DSA_CUSTOM_OP) };
         if !status.is_null() {
-            if let Some(release) = unsafe { (*api).ReleaseCustomOpDomain } {
-                unsafe { release(domain) };
-            }
+            unsafe { release(domain) };
             return status;
         }
         unsafe { onnx_runtime_ep_plugin::factory::attach_custom_op_domain(factory, domain) };
