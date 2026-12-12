@@ -12,6 +12,13 @@ use std::sync::Arc;
 use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
 
+pub(crate) struct BorrowedWeight<'a> {
+    pub id: ValueId,
+    pub dtype: DataType,
+    pub dims: Vec<usize>,
+    pub bytes: &'a [u8],
+}
+
 // A cold-path optimization budget, not a restriction on executable tensors.
 const MAX_METADATA_BYTES: usize = 512;
 const MAX_METADATA_RANK: usize = 64;
@@ -631,10 +638,7 @@ impl OutboundGraphReader {
         &self.graph
     }
 
-    /// Owned-storage profile: a flat partition with bounded numeric
-    /// constants that the Compile reader can materialize from host storage.
-    /// This profile intentionally shares the metadata reader's limits so
-    /// declarations alone suffice to admit the layout.
+    /// Validate the flat partition from declarations alone.
     pub(crate) fn ownable_partition_initializers(&self) -> Option<Vec<ValueId>> {
         let graph = &self.graph;
         if graph.nodes.is_empty() || !graph.subgraphs.is_empty() {
@@ -661,7 +665,7 @@ impl OutboundGraphReader {
                     return None;
                 }
                 let dims = onnx_runtime_ir::as_static_shape(value.tensor_shape()?)?;
-                if bounded_metadata_layout(value.dtype, dims)?.bytes == 0 {
+                if Self::weight_layout(value.dtype, dims)?.bytes == 0 {
                     return None;
                 }
                 if seen.insert(id) {
@@ -676,6 +680,85 @@ impl OutboundGraphReader {
             }
         }
         (!constants.is_empty()).then_some(constants)
+    }
+
+    fn weight_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
+        let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &dims)?;
+        (dtype.bit_size() != 0 && dims.len() <= MAX_METADATA_RANK && bytes <= isize::MAX as usize)
+            .then_some(MetadataLayout { dtype, dims, bytes })
+    }
+
+    /// SAFETY: `graph` is the live Compile callback graph used to construct `self`.
+    pub(crate) unsafe fn with_weight_bytes(
+        &self,
+        graph: *const ort::OrtGraph,
+        ids: &[ValueId],
+        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        unsafe { self.with_weight_bytes_from_api(crate::status::host_api(), graph, ids, upload) }
+    }
+
+    unsafe fn with_weight_bytes_from_api(
+        &self,
+        api: *const ort::OrtApi,
+        graph: *const ort::OrtGraph,
+        ids: &[ValueId],
+        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut pending = ids
+            .iter()
+            .map(|&id| {
+                let name = self
+                    .graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .ok_or("unnamed initializer")?;
+                Ok((name, id))
+            })
+            .collect::<Result<HashMap<_, _>, String>>()?;
+        let mut weights = Vec::with_capacity(ids.len());
+        for info in unsafe { Self::initializer_infos(api, graph) }? {
+            let mut name = ptr::null();
+            Self::check(unsafe {
+                ((*api).GetValueInfoName.ok_or("GetValueInfoName is null")?)(info, &mut name)
+            })?;
+            if name.is_null() {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            let Some(id) = pending.remove(name.as_ref()) else {
+                continue;
+            };
+            let value = self.graph.value(id);
+            let layout = value
+                .tensor_shape()
+                .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
+                .and_then(|dims| Self::weight_layout(value.dtype, dims))
+                .ok_or_else(|| {
+                    format!("initializer '{name}' has an invalid device weight layout")
+                })?;
+            let data = unsafe { Self::initializer_data(api, info, &layout, false) }
+                .map_err(|error| format!("initializer '{name}': {error}"))?
+                .ok_or_else(|| {
+                    format!("initializer '{name}' requires immutable host tensor storage")
+                })?;
+            // The initializer OrtValue is borrowed from the callback graph.
+            let bytes = unsafe { std::slice::from_raw_parts(data, layout.bytes) };
+            weights.push(BorrowedWeight {
+                id,
+                dtype: layout.dtype,
+                dims: layout.dims,
+                bytes,
+            });
+        }
+        if !pending.is_empty() {
+            return Err(format!(
+                "Compile did not expose required initializer(s) {:?}; preserve their host storage",
+                pending.keys()
+            ));
+        }
+        upload(weights)
     }
 
     /// An absent slot can still have an authoritative ORT element type.
@@ -1383,15 +1466,10 @@ impl OutboundGraphReader {
 
     /// Own only bounded fixed-width scalar/numeric metadata during the callback. Constant-name
     /// provenance and host memory are checked before any payload pointer is read.
-    unsafe fn read_initializer_metadata(
+    unsafe fn initializer_infos(
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
-        constants: &HashSet<String>,
-        read_payloads: bool,
-    ) -> Result<HashMap<String, Arc<onnx_runtime_ir::TensorData>>, String> {
-        if !read_payloads || constants.is_empty() {
-            return Ok(HashMap::new());
-        }
+    ) -> Result<impl Iterator<Item = *const ort::OrtValueInfo>, String> {
         let mut count = 0;
         Self::check(unsafe {
             ((*api)
@@ -1408,11 +1486,20 @@ impl OutboundGraphReader {
                 )
             })?;
         }
+        Ok(infos.into_iter().filter(|info| !info.is_null()))
+    }
+
+    unsafe fn read_initializer_metadata(
+        api: *const ort::OrtApi,
+        graph: *const ort::OrtGraph,
+        constants: &HashSet<String>,
+        read_payloads: bool,
+    ) -> Result<HashMap<String, Arc<onnx_runtime_ir::TensorData>>, String> {
+        if !read_payloads || constants.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut result = HashMap::new();
-        for info in infos {
-            if info.is_null() {
-                continue;
-            }
+        for info in unsafe { Self::initializer_infos(api, graph) }? {
             let mut name = ptr::null();
             Self::check(unsafe {
                 ((*api).GetValueInfoName.ok_or("GetValueInfoName is null")?)(info, &mut name)
@@ -1606,6 +1693,7 @@ impl OutboundGraphReader {
     unsafe fn read_metadata_layout(
         api: *const ort::OrtApi,
         info: *const ort::OrtTensorTypeAndShapeInfo,
+        metadata_only: bool,
     ) -> Result<Option<MetadataLayout>, String> {
         let mut dtype = 0;
         Self::check(unsafe {
@@ -1635,7 +1723,18 @@ impl OutboundGraphReader {
                 )
             })?;
         }
-        Ok(metadata_layout(dtype, &dims))
+        if metadata_only {
+            Ok(metadata_layout(dtype, &dims))
+        } else {
+            Ok(metadata_element_type(dtype)
+                .zip(
+                    dims.into_iter()
+                        .map(usize::try_from)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok(),
+                )
+                .and_then(|(dtype, dims)| Self::weight_layout(dtype, dims)))
+        }
     }
 
     unsafe fn read_numeric_metadata(
@@ -1660,9 +1759,27 @@ impl OutboundGraphReader {
         if tensor_info.is_null() {
             return Ok(None);
         }
-        let Some(layout) = (unsafe { Self::read_metadata_layout(api, tensor_info) })? else {
+        let Some(layout) = (unsafe { Self::read_metadata_layout(api, tensor_info, true) })? else {
             return Ok(None);
         };
+        let Some(data) = (unsafe { Self::initializer_data(api, info, &layout, true) })? else {
+            return Ok(None);
+        };
+        let mut bytes = unsafe { std::slice::from_raw_parts(data, layout.bytes) }.to_vec();
+        metadata_to_little_endian(layout.dtype, &mut bytes, cfg!(target_endian = "big"));
+        Ok(Some(onnx_runtime_ir::TensorData::from_raw(
+            layout.dtype,
+            layout.dims,
+            bytes,
+        )))
+    }
+
+    unsafe fn initializer_data(
+        api: *const ort::OrtApi,
+        info: *const ort::OrtValueInfo,
+        layout: &MetadataLayout,
+        metadata_only: bool,
+    ) -> Result<Option<*const u8>, String> {
         // This check precedes GetInitializerValue: large expert banks are not
         // materialized just to discover that their bytes are unnecessary.
         let mut value = ptr::null();
@@ -1715,11 +1832,12 @@ impl OutboundGraphReader {
             }
         }
         let shape = ShapeGuard(shape, release);
-        if unsafe { Self::read_metadata_layout(api, shape.0) }?.as_ref() != Some(&layout) {
+        if unsafe { Self::read_metadata_layout(api, shape.0, metadata_only) }?.as_ref()
+            != Some(layout)
+        {
             return Err("initializer storage type/shape differs from its declaration; correct the initializer metadata".into());
         }
-        let mut bytes = Vec::with_capacity(layout.bytes);
-        if layout.bytes > 0 {
+        let data = if layout.bytes > 0 {
             let mut data = ptr::null();
             Self::check(unsafe {
                 ((*api).GetTensorData.ok_or("GetTensorData is null")?)(value, &mut data)
@@ -1729,15 +1847,11 @@ impl OutboundGraphReader {
                     "nonempty initializer has null data; provide valid host storage".into(),
                 );
             }
-            let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), layout.bytes) };
-            bytes.extend_from_slice(raw);
-            metadata_to_little_endian(layout.dtype, &mut bytes, cfg!(target_endian = "big"));
-        }
-        Ok(Some(onnx_runtime_ir::TensorData::from_raw(
-            layout.dtype,
-            layout.dims,
-            bytes,
-        )))
+            data.cast()
+        } else {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        };
+        Ok(Some(data))
     }
 
     /// Check an OrtStatus and convert to Result, extracting the error message.
@@ -2007,6 +2121,83 @@ mod tests {
         assert_eq!(read(true)["bias"].data.as_ref(), &2_f32.to_le_bytes());
         assert_eq!(bias.initializer_reads.load(Ordering::Relaxed), 1);
         assert_eq!(bias.data_reads.load(Ordering::Relaxed), 1);
+
+        let large = Fixture {
+            dims: vec![256],
+            data: vec![0x5a; 1025],
+            initializer_reads: AtomicUsize::new(0),
+            data_reads: AtomicUsize::new(0),
+            ..bias
+        };
+        let info = (&large as *const Fixture).cast();
+        assert!(
+            unsafe { OutboundGraphReader::read_numeric_metadata(&api, info) }
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(large.initializer_reads.load(Ordering::Relaxed), 0);
+        let mut graph = Graph::new();
+        let weight = graph.create_named_value(
+            "bias",
+            DataType::Float32,
+            onnx_runtime_ir::static_shape([256]),
+        );
+        graph.set_initializer(
+            weight,
+            onnx_runtime_ir::WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![256],
+            },
+        );
+        let output = graph.create_value(DataType::Float32, onnx_runtime_ir::static_shape([256]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(weight)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        let reader = OutboundGraphReader {
+            graph,
+            ort_index_to_node_id: vec![],
+            ort_node_ptrs: vec![],
+            initializer_metadata: HashMap::new(),
+            constant_initializer_names: constants,
+            absent_output_dtypes: HashMap::new(),
+        };
+        assert_eq!(reader.ownable_partition_initializers(), Some(vec![weight]));
+        let mut uploads = 0;
+        unsafe {
+            reader.with_weight_bytes_from_api(&api, info.cast(), &[weight], |weights| {
+                let [
+                    BorrowedWeight {
+                        id,
+                        dtype,
+                        dims,
+                        bytes,
+                    },
+                ] = weights.as_slice()
+                else {
+                    panic!("expected exactly one borrowed initializer");
+                };
+                assert_eq!(
+                    (*id, *dtype, dims.as_slice()),
+                    (weight, DataType::Float32, &[256][..])
+                );
+                assert_eq!(bytes.len(), 1024);
+                assert_eq!(
+                    bytes.as_ptr(),
+                    large.data[1..].as_ptr(),
+                    "Compile borrows original storage"
+                );
+                uploads += 1;
+                Ok(())
+            })
+        }
+        .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(large.initializer_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(large.data_reads.load(Ordering::Relaxed), 1);
 
         for (dtype, dims, device, expected_reads) in [
             (

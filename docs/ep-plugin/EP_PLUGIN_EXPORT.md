@@ -64,9 +64,11 @@ adapter cannot switch host API tables while deferred work may still use them.
 
 The governed CUDA initializer path requires one complete partition without
 nested graphs. Capability discovery uses declarations, not initializer values. The
-supported immutable host payloads are nonempty fixed-width scalars or FP32
-and INT64 tensors of at most 512 bytes and rank at most 64. Compile copies
-all required initializers into sealed, host-funded CUDA storage; Compute
+supported immutable host payloads are nonempty fixed-width tensors with
+addressable storage and rank at most 64. The 512-byte optimization metadata
+limit does not constrain weights. Compile borrows each required initializer
+from the callback graph for synchronous upload into aligned slots of one
+sealed, host-funded CUDA arena without a host staging copy; Compute
 receives only caller inputs and binds the retained constants by routing slot.
 Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.

@@ -666,8 +666,9 @@ fn ep_get_capability_inner(
                         return false;
                     }
                     if graph_kernel {
-                        if owns_initializers || ep.executor_kernel_scope(ir_node)
-                            == onnx_runtime_ep_api::ExecutorKernelScope::Required
+                        if owns_initializers
+                            || ep.executor_kernel_scope(ir_node)
+                                == onnx_runtime_ep_api::ExecutorKernelScope::Required
                         {
                             return false;
                         }
@@ -824,7 +825,8 @@ fn ep_get_capability_inner(
     } else {
         claims
     };
-    if owns_initializers && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len()) {
+    if owns_initializers && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len())
+    {
         return ok_status();
     }
     let initializer_fusion = ort::OrtNodeFusionOptions {
@@ -1226,7 +1228,13 @@ fn ep_compile_inner(
             continue;
         }
 
-        let reader = match unsafe { OutboundGraphReader::from_ort_graph(graph_ptr) } {
+        let reader = match unsafe {
+            if exported.capability_without_initializer_payloads {
+                OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
+            } else {
+                OutboundGraphReader::from_ort_graph(graph_ptr)
+            }
+        } {
             Ok(r) => r,
             Err(msg) => {
                 // NEW-2 fix: free already-written out_infos[0..i] and null them
@@ -1329,10 +1337,7 @@ fn ep_compile_inner(
         }
 
         let optimized = if owns_initializers {
-            Ok(crate::initializer_metadata::seed_metadata(
-                source,
-                reader.initializer_metadata(),
-            ))
+            Ok(std::borrow::Cow::Borrowed(source))
         } else {
             exported.ep.with(|ep| {
                 crate::compile_optimizer::optimize(
@@ -1354,7 +1359,11 @@ fn ep_compile_inner(
             }
         };
         let ir_graph = optimized.as_ref();
-        let weight_plan = match crate::weights::WeightPlan::new(source, ir_graph) {
+        let weight_plan = match if owns_initializers {
+            Ok(None)
+        } else {
+            crate::weights::WeightPlan::new(source, ir_graph).map(Some)
+        } {
             Ok(plan) => plan,
             Err(reason) => {
                 cleanup_partial_infos(out_infos, i);
@@ -1363,13 +1372,6 @@ fn ep_compile_inner(
                 ));
             }
         };
-        if !owned_initializers
-            .iter()
-            .all(|id| weight_plan.slots.contains_key(&id))
-        {
-            cleanup_partial_infos(out_infos, i);
-            return fail_status("Compile: a governed initializer has no owned payload; supply matching immutable numeric host storage for every constant operand");
-        }
         let cache = match onnx_runtime_ir::GraphViewCache::build(ir_graph) {
             Ok(c) => c,
             Err(e) => {
@@ -1424,7 +1426,9 @@ fn ep_compile_inner(
                     node.name
                 ));
             }
-            let graph_kernel = graph_claims.as_ref().is_some_and(|claims| claims.contains(node.id));
+            let graph_kernel = graph_claims
+                .as_ref()
+                .is_some_and(|claims| claims.contains(node.id));
             let kernel_inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node.id).into_iter().flatten().copied())
             } else {
@@ -1507,7 +1511,11 @@ fn ep_compile_inner(
                         .zip(&kernel_inputs)
                         .map(|(constant, input)| {
                             constant
-                                || input.is_some_and(|value| weight_plan.slots.contains_key(&value))
+                                || input.is_some_and(|value| {
+                                    weight_plan
+                                        .as_ref()
+                                        .is_some_and(|plan| plan.slots.contains_key(&value))
+                                })
                         })
                         .collect::<Vec<_>>();
                     CONSTANT_WEIGHT_INPUTS.fetch_add(
@@ -1659,7 +1667,30 @@ fn ep_compile_inner(
         // Resolve every partition from the same authoritative ORT boundary.
         // A single kernel can keep its fast path when only its inputs are
         // permuted/repeated; reordered outputs require the routed path too.
-        let Some(routing) = build_subgraph_routing(&view, ir_graph, &weight_plan.slots) else {
+        let mut sealed = crate::weights::BoundWeights::default();
+        let mut sealed_slots = std::collections::HashMap::new();
+        if owns_initializers {
+            let result = unsafe {
+                reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
+                    sealed = crate::weights::BoundWeights::bind_sealed(
+                        &exported.ep,
+                        weights,
+                        &mut sealed_slots,
+                    )?;
+                    Ok(())
+                })
+            };
+            if let Err(reason) = result {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i} governed weight binding: {reason}"
+                ));
+            }
+        }
+        let slots = weight_plan
+            .as_ref()
+            .map_or(&sealed_slots, |plan| &plan.slots);
+        let Some(routing) = build_subgraph_routing(&view, ir_graph, slots) else {
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!(
                 "Compile: subgraph {i} has an input not reachable from its ORT boundary \
@@ -1673,10 +1704,9 @@ fn ep_compile_inner(
             info.set_routing(routing);
         }
 
-        let weights = if owns_initializers {
-            weight_plan.bind_sealed(&exported.ep)
-        } else {
-            weight_plan.bind(&exported.ep)
+        let weights = match weight_plan {
+            Some(plan) => plan.bind(&exported.ep),
+            None => Ok(sealed),
         };
         info.weights = match weights {
             Ok(weights) => weights,
