@@ -204,7 +204,7 @@ impl Packed {
                             if let Some(spmd) = crate::decode_spmd::pools() {
                                 spmd.dispatch_output_rows_indexed(
                                     output,
-                                    4,
+                                    8,
                                     &|_worker, start, mut dst| {
                                         let mut pos = start;
                                         while !dst.is_empty() {
@@ -469,7 +469,7 @@ impl Packed {
                     crate::decode_spmd::pools()
                 };
                 if let Some(spmd) = spmd {
-                    spmd.dispatch_output_rows_indexed(output, 4, &|_worker, start, mut dst| {
+                    spmd.dispatch_output_rows_indexed(output, 8, &|_worker, start, mut dst| {
                         let mut pos = start;
                         while !dst.is_empty() {
                             let route = pos / l.n;
