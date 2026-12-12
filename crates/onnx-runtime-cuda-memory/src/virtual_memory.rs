@@ -209,6 +209,9 @@ pub struct ReservationTeardownTicket {
     block_pools: HashMap<cu::CUmemGenericAllocationHandle, Arc<PhysicalHandlePool>>,
     blocks: Vec<MappedBlock>,
     quarantined: Vec<MappedBlock>,
+    /// Non-pooled physical ownership only. Pool-backed handles carry their
+    /// charge in the owning pool, including handles from a per-block pool.
+    physical_lease: Option<MemoryLease>,
     #[cfg(any(test, feature = "gpu-tests"))]
     faults: Option<Arc<crate::release::DriverFaultPlan>>,
     /// Cleared by `execute`, so `Drop` only retains a genuinely abandoned
@@ -344,8 +347,11 @@ impl ReservationTeardownTicket {
         // by the deferred-release queue rather than by a caller's commit.
         let _section = crate::capture_gate::synchronizing_section();
         let mut retained_mapped = Vec::new();
+        // Previously unmapped handles in quarantine never enter the refund
+        // path: teardown has no proof that their physical ownership ended.
         let mut retained_unmapped = std::mem::take(&mut self.quarantined);
         let mut unmapped = 0_u64;
+        let mut released = 0_u64;
         for block in std::mem::take(&mut self.blocks) {
             // SAFETY: each block was mapped by `commit` into this reservation
             // and is unmapped exactly once here.
@@ -379,7 +385,11 @@ impl ReservationTeardownTicket {
                 retained_unmapped.push(block);
             } else {
                 self.block_pools.remove(&block.handle);
+                released += block.len as u64;
             }
+        }
+        if let Some(lease) = self.physical_lease.as_mut() {
+            lease.shrink(released);
         }
         let retained = retained_mapped.len() + retained_unmapped.len();
         if retained > 0 {
@@ -405,6 +415,7 @@ impl ReservationTeardownTicket {
                 retained: Some(self),
             };
         }
+        drop(self.physical_lease.take());
         if self.len > 0 {
             // SAFETY: `base` came from `cuMemAddressReserve` with this length
             // and every block in it has been unmapped above.
@@ -466,7 +477,11 @@ impl Drop for ReservationTeardownTicket {
             return;
         }
         self.armed = false;
-        if self.blocks.is_empty() && self.quarantined.is_empty() && self.len == 0 {
+        if self.blocks.is_empty()
+            && self.quarantined.is_empty()
+            && self.len == 0
+            && self.physical_lease.is_none()
+        {
             return;
         }
         eprintln!(
@@ -486,6 +501,7 @@ impl Drop for ReservationTeardownTicket {
             block_pools: std::mem::take(&mut self.block_pools),
             blocks: std::mem::take(&mut self.blocks),
             quarantined: std::mem::take(&mut self.quarantined),
+            physical_lease: self.physical_lease.take(),
             #[cfg(any(test, feature = "gpu-tests"))]
             faults: self.faults.clone(),
             armed: false,
@@ -2671,6 +2687,7 @@ pub struct CudaReservation {
     len: usize,
     context: Arc<CudaContext>,
     pool: Option<Arc<PhysicalHandlePool>>,
+    physical_lease: Option<MemoryLease>,
     teardown_synchronizer: Option<TeardownSynchronizer>,
     /// Queue that owns this reservation's teardown, when one is installed.
     reservation_queue: Option<Weak<dyn DeferredReservationQueue>>,
@@ -2820,10 +2837,13 @@ impl CudaReservation {
         &self.blocks
     }
 
-    /// Move this reservation's exact teardown state into a ticket.
-    ///
-    /// After this the reservation owns nothing: no address range, no mapped
-    /// blocks, no quarantined blocks. Everything is the ticket's.
+    /// Keep the arena's non-pooled physical charge with its backing.
+    pub(crate) fn attach_teardown_lease(&mut self, lease: MemoryLease) {
+        self.physical_lease = Some(lease);
+    }
+
+    /// Move the address range, mapped and quarantined blocks, and physical
+    /// lease out of the reservation and into the teardown ticket.
     fn take_teardown_ticket(&mut self) -> ReservationTeardownTicket {
         let ticket = ReservationTeardownTicket {
             base: self.base,
@@ -2835,6 +2855,7 @@ impl CudaReservation {
             faults: self.faults.clone(),
             blocks: std::mem::take(&mut self.blocks),
             quarantined: std::mem::take(&mut self.quarantined),
+            physical_lease: self.physical_lease.take(),
             armed: true,
         };
         self.len = 0;
@@ -2899,8 +2920,7 @@ impl Drop for CudaReservation {
             // The mappings and handles may still be in use. Forget the VA range
             // and mapped handles rather than making either reusable or
             // advertising their physical bytes as free.
-            self.blocks.clear();
-            self.len = 0;
+            let _ = self.take_teardown_ticket().retain();
             return;
         }
         // Legacy immediate teardown for a backing with no queue: the caller
@@ -2947,6 +2967,7 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
             len,
             context: Arc::clone(&self.context),
             pool: self.pool.clone(),
+            physical_lease: None,
             block_pools: HashMap::new(),
             teardown_synchronizer: self.teardown_synchronizer.clone(),
             reservation_queue: self.reservation_queue.clone(),
