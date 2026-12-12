@@ -41,6 +41,56 @@ use onnx_runtime_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decod
 use onnx_runtime_ir::{Graph, NodeId, ValueId};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(super) fn stage_compact_host_rows(
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+    previous: &onnx_runtime_session::Tensor,
+    candidate: &onnx_runtime_session::Tensor,
+    max_rows: usize,
+) -> Result<onnx_runtime_session::Tensor> {
+    use onnx_runtime_ir::DataType;
+    let &[1, heads, rows, width] = previous.shape.as_slice() else {
+        anyhow::bail!(
+            "compact GQA retained K/V must have shape [1, heads, rows, width]; restore a matching Host checkpoint"
+        );
+    };
+    let hidden = heads
+        .checked_mul(width)
+        .context("compact GQA head geometry overflows")?;
+    anyhow::ensure!(
+        previous.dtype == DataType::Float32
+            && candidate.dtype == DataType::Float32
+            && candidate.shape == [1, 1, hidden]
+            && rows <= max_rows,
+        "compact GQA retained/candidate geometry or dtype does not match; use matching f32 Host state and a bounded retained cut"
+    );
+    let previous = previous
+        .try_as_slice_f32()
+        .context("compact GQA retained K/V requires contiguous Host f32 backing")?;
+    let candidate = candidate
+        .try_as_slice_f32()
+        .context("compact GQA candidate K/V requires contiguous Host f32 backing")?;
+    let kept = rows.min(max_rows.saturating_sub(1));
+    let next_rows = if max_rows == 0 { 0 } else { kept + 1 };
+    Ok(allocator.fill(
+        DataType::Float32,
+        vec![1, heads, next_rows, width],
+        |bytes| {
+            for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
+                let head = index / (next_rows * width);
+                let row = index / width % next_rows;
+                let dim = index % width;
+                let value = if row == kept {
+                    candidate[head * width + dim]
+                } else {
+                    previous[(head * rows + rows - kept + row) * width + dim]
+                };
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            Ok(())
+        },
+    )?)
+}
+
 pub(super) fn prove_exclusive_state_ports(
     graph: &Graph,
     attention: NodeId,
@@ -761,6 +811,7 @@ mod tests {
             ]),
         )?;
         let mut session = InferenceSession::from_graph(graph)?;
+        let allocator = session.host_tensor_allocator()?;
         let run_inputs = |positions: [i64; 2]| -> Result<[Tensor; 7]> {
             Ok([
                 Tensor::from_f32(&[1, 1, 2], &[0., 0.])?,
@@ -784,6 +835,11 @@ mod tests {
         assert_eq!(outputs[0].try_as_slice_f32(), Some([6., 6.].as_slice()));
         assert_eq!(outputs[1].try_as_slice_f32(), Some([1.].as_slice()));
         assert_eq!(outputs[2].try_as_slice_f32(), Some([9.].as_slice()));
+        let prior = run_inputs([10, 11])?;
+        let rolled = stage_compact_host_rows(&allocator, &prior[4], &outputs[2], 2)?;
+        assert_eq!(rolled.shape, [1, 1, 2, 1]);
+        assert_eq!(rolled.try_as_slice_f32(), Some([6., 9.].as_slice()));
+        assert_eq!(prior[4].try_as_slice_f32(), Some([3., 6.].as_slice()));
         Ok(())
     }
 
