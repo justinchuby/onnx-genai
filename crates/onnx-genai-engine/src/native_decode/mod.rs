@@ -41,6 +41,7 @@ mod kv_commit;
 mod load;
 mod paged_gqa;
 mod parameter_bindings;
+mod prefix_window;
 mod request_bindings;
 pub(crate) mod sequence_state;
 pub(crate) use parameter_bindings::{

@@ -2564,6 +2564,15 @@ impl CausalLMTask {
             graph.output(&format!("present.{i}.value"), &cache.value)?;
         }
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
+        if let [layer] = module.cache_layers.as_slice()
+            && let AttentionModule::Causal(attention) = &module.blocks[*layer].attention
+            && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))
+        {
+            decoder.kv_ownership = Some(onnx_genai_metadata::KvOwnership::Owned);
+            let group = &mut decoder.state_groups[0];
+            group.kind = onnx_genai_metadata::StateKind::SlidingAttention;
+            group.update = Some(onnx_genai_metadata::StateUpdate::Append);
+        }
         if let Some(group) = history_group {
             let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
             graph.output("present_position_history", history.value())?;

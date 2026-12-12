@@ -93,6 +93,28 @@ impl CompactGqaBinding {
         source: &Graph,
         abi: &onnx_genai_metadata::DecoderAbi,
     ) -> Result<Option<Graph>> {
+        if abi
+            .state_pairs
+            .as_ref()
+            .is_some_and(|pairs| !pairs.is_empty())
+        {
+            for attention in source.nodes.values().filter(|node| {
+                node.domain.is_empty()
+                    && node.op_type == "Attention"
+                    && node.inputs.get(3).is_some_and(Option::is_some)
+            }) {
+                match super::prefix_window::prove(source, abi, attention) {
+                    Ok(proof) => tracing::debug!(
+                        prefix = proof.prefix,
+                        window = proof.window,
+                        "proved prefix-window graph boundary; retaining dense execution until aligned Host publication is available"
+                    ),
+                    Err(reason) => {
+                        tracing::debug!(%reason, "retaining dense prefix-window candidate")
+                    }
+                }
+            }
+        }
         use onnx_genai_metadata::{
             KvOwnership, SequenceInputKind, StateAliasing, StateKind, StateUpdate,
         };
@@ -1665,6 +1687,95 @@ mod tests {
             hybrid.past["pv2"].try_as_slice_f32(),
             Some([3., 6., 9., 12., 15.].as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_window_proof_refuses_an_exposed_coordinate_view() -> Result<()> {
+        use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
+        use onnx_runtime_ir::{Attribute, DataType};
+        let (_, mut abi, _, _) = compact_gqa_fixture();
+        abi.position_ids_input = Some("positions".into());
+        abi.state_pairs = Some(vec![onnx_genai_metadata::LoopStatePair {
+            input: "history".into(),
+            output: "next_history".into(),
+        }]);
+        let mut builder = GraphBuilder::new(Limits {
+            max_nodes: 100,
+            max_inline_bytes: 4096,
+        });
+        let past = builder.symbol("past")?;
+        let q = builder.input("q", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+        let k = builder.input("k", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+        let v = builder.input("v", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+        let pk = builder.input(
+            "pk",
+            DataType::Float32,
+            vec![1.into(), 1.into(), past, 1.into()],
+        )?;
+        let pv = builder.input(
+            "pv",
+            DataType::Float32,
+            vec![1.into(), 1.into(), past, 1.into()],
+        )?;
+        let positions = builder.input("positions", DataType::Int32, vec![1.into(), 2.into()])?;
+        let history = builder.input("history", DataType::Int32, vec![1.into(), past])?;
+        let mut ops = builder.ops();
+        let history = ops.onnx(
+            "Concat",
+            &[(&history).into(), (&positions).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let query = ops.cast(&positions, DataType::Int64)?;
+        let keys = ops.cast(&history, DataType::Int64)?;
+        let query = ops.onnx("Unsqueeze", &[(&query).into(), Input::Ints(&[1, 3])], &[])?;
+        let keys = ops.onnx("Unsqueeze", &[(&keys).into(), Input::Ints(&[1, 2])], &[])?;
+        let lower = ops.onnx("Sub", &[(&query).into(), Input::I64(3)], &[])?;
+        let local = ops.onnx("Greater", &[(&keys).into(), (&lower).into()], &[])?;
+        let prefix = ops.onnx("Less", &[(&keys).into(), Input::I64(2)], &[])?;
+        let union = ops.onnx("Or", &[(&prefix).into(), (&local).into()], &[])?;
+        let causal = ops.onnx("LessOrEqual", &[(&keys).into(), (&query).into()], &[])?;
+        let mask = ops.onnx("And", &[(&union).into(), (&causal).into()], &[])?;
+        let outputs = ops.onnx_multi(
+            "Attention",
+            3,
+            &[
+                (&q).into(),
+                (&k).into(),
+                (&v).into(),
+                (&mask).into(),
+                (&pk).into(),
+                (&pv).into(),
+            ],
+            &[
+                ("is_causal", Attribute::Int(0)),
+                ("q_num_heads", Attribute::Int(1)),
+                ("kv_num_heads", Attribute::Int(1)),
+            ],
+        )?;
+        for (name, value) in ["y", "ck", "cv"].into_iter().zip(&outputs) {
+            builder.output(name, value)?;
+        }
+        builder.output("next_history", &history)?;
+        let mut graph = builder.finish()?;
+        let attention = graph
+            .nodes
+            .values()
+            .find(|node| node.op_type == "Attention")
+            .unwrap()
+            .id;
+        let proof = super::super::prefix_window::prove(&graph, &abi, graph.node(attention))?;
+        assert_eq!((proof.prefix, proof.window), (2, 3));
+        let causal = graph
+            .nodes
+            .values()
+            .find(|node| node.op_type == "LessOrEqual")
+            .unwrap();
+        graph.add_output(causal.inputs[0].unwrap());
+        let error = super::super::prefix_window::prove(&graph, &abi, graph.node(attention))
+            .err()
+            .context("exposed history view was accepted")?;
+        assert!(error.to_string().contains("shared, exposed or captured"));
         Ok(())
     }
 

@@ -10,6 +10,18 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
         window: 3,
     };
     let exported = lower(&resolve(def, 4, 64)?, 1024, 4096)?;
+    assert_eq!(
+        exported.decoder.kv_ownership,
+        Some(onnx_genai_metadata::KvOwnership::Owned)
+    );
+    assert_eq!(
+        exported.decoder.state_groups[0].kind,
+        onnx_genai_metadata::StateKind::SlidingAttention
+    );
+    assert_eq!(
+        exported.decoder.state_groups[0].update,
+        Some(onnx_genai_metadata::StateUpdate::Append)
+    );
     let attention = exported
         .graph
         .nodes
