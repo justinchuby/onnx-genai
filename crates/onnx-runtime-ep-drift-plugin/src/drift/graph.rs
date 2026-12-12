@@ -7867,10 +7867,24 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
     }
     let inputs = (0..executable.inputs.len()).map(|_| None).collect();
     let outputs = (0..executable.outputs.len()).map(|_| None).collect();
+    let mut is_mapped_slot = vec![false; input_shapes.len()];
+    for &slot in &mapped_slots {
+        if let Some(flag) = is_mapped_slot.get_mut(slot) {
+            *flag = true;
+        }
+    }
+    let mut is_compact_bank = vec![false; input_shapes.len()];
+    for plan in &row_bindings {
+        if let Some(flag) = is_compact_bank.get_mut(plan.bank_slot) {
+            *flag = true;
+        }
+    }
     Ok(GraphKernel {
         input_shapes,
         output_shapes,
         mapped_slots,
+        is_mapped_slot,
+        is_compact_bank,
         bindings,
         weight_inputs,
         state_pairs,
@@ -7882,7 +7896,7 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
             outputs,
             row_bindings,
             recurrent: HashMap::new(),
-            mappings: HashMap::new(),
+            mappings: Vec::new(),
         }),
     })
 }
@@ -7919,6 +7933,8 @@ struct GraphKernel {
     input_shapes: Vec<(DataType, Vec<usize>)>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
     mapped_slots: Vec<usize>,
+    is_mapped_slot: Vec<bool>,
+    is_compact_bank: Vec<bool>,
     bindings: Vec<InputBinding>,
     weight_inputs: Vec<bool>,
     state_pairs: Vec<StatePair>,
@@ -7933,7 +7949,7 @@ struct GraphExecution {
     outputs: Vec<Option<Buffer<'static>>>,
     row_bindings: Vec<super::row_binding::RowBinding>,
     recurrent: HashMap<usize, Buffer<'static>>,
-    mappings: HashMap<u64, RetainedMapping>,
+    mappings: Vec<(u64, RetainedMapping)>,
 }
 
 struct RetainedMapping {
@@ -8027,25 +8043,27 @@ impl Kernel for GraphKernel {
         let mut reused_state_bytes = 0;
         let mut reused_kv_bytes = 0;
         let mut reused_convolution_bytes = 0;
-        for pair in &self.state_pairs {
-            let input = &inputs[pair.input];
-            let bytes = input.byte_size();
-            let Some(resident) = recurrent
-                .get_mut(&pair.output)
-                .filter(|buffer| buffer.bytes == bytes && bytes != 0)
-            else {
-                continue;
-            };
-            // SAFETY: the dispatcher validated this dense host input. Comparing
-            // the contents allows callers to reset or substitute state freely.
-            let supplied = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), bytes) };
-            if resident.host_bytes()? == supplied {
-                reusable_states.insert(pair.input, pair.output);
-                reused_state_bytes += bytes;
-                match pair.kind {
-                    StateKind::Attention => reused_kv_bytes += bytes,
-                    StateKind::Convolution => reused_convolution_bytes += bytes,
-                    StateKind::Recurrent => {}
+        if !recurrent.is_empty() {
+            for pair in &self.state_pairs {
+                let input = &inputs[pair.input];
+                let bytes = input.byte_size();
+                let Some(resident) = recurrent
+                    .get_mut(&pair.output)
+                    .filter(|buffer| buffer.bytes == bytes && bytes != 0)
+                else {
+                    continue;
+                };
+                // SAFETY: the dispatcher validated this dense host input. Comparing
+                // the contents allows callers to reset or substitute state freely.
+                let supplied = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), bytes) };
+                if resident.host_bytes()? == supplied {
+                    reusable_states.insert(pair.input, pair.output);
+                    reused_state_bytes += bytes;
+                    match pair.kind {
+                        StateKind::Attention => reused_kv_bytes += bytes,
+                        StateKind::Convolution => reused_convolution_bytes += bytes,
+                        StateKind::Recurrent => {}
+                    }
                 }
             }
         }
@@ -8055,71 +8073,100 @@ impl Kernel for GraphKernel {
         // Weight views share the retained backing across executions and graph
         // specializations. Each port still binds exactly its declared subrange.
         let mut compact_inputs = HashMap::new();
-        for plan in row_bindings.iter_mut() {
-            let [rows, identities] = plan.prepare(inputs)?;
-            compact_inputs.insert(plan.first_port, rows);
-            compact_inputs.insert(plan.first_port + 1, identities);
+        if !row_bindings.is_empty() {
+            for plan in row_bindings.iter_mut() {
+                let [rows, identities] = plan.prepare(inputs)?;
+                compact_inputs.insert(plan.first_port, rows);
+                compact_inputs.insert(plan.first_port + 1, identities);
+            }
         }
-        let is_compact_bank = |slot| row_bindings.iter().any(|plan| plan.bank_slot == slot);
-        let imported = inputs
-            .iter()
-            .enumerate()
-            .map(|(slot, input)| {
-                input
-                    .mapped_source()
-                    .filter(|_| {
-                        !is_compact_bank(slot) && self.mapped_slots.binary_search(&slot).is_ok()
-                    })
-                    .map(|backing| {
-                        let range = imported_range(backing, input.data_ptr(), input.byte_size())?;
-                        let key = input.mapped_source_identity().ok_or_else(|| {
-                            invalid("whole graph mapped input has no certified source identity")
-                        })?;
-                        match mappings.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(entry) => {
-                                let retained = entry.get().source.bytes();
-                                if retained.as_ptr() != backing.as_ptr()
-                                    || retained.len() != backing.len()
-                                {
-                                    return Err(invalid(
-                                        "whole graph mapped source identity changed its backing",
-                                    ));
-                                }
-                            }
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                let source = input.retain_mapped_source()?.ok_or_else(|| {
-                                    invalid("whole graph cannot retain the certified input mapping")
-                                })?;
-                                let bytes = source.bytes();
-                                // SAFETY: the handle and source move together into
-                                // RetainedMapping, whose handle is dropped first.
-                                let bytes = unsafe {
-                                    std::slice::from_raw_parts(bytes.as_ptr(), bytes.len())
-                                };
-                                // SAFETY: the retained host source certifies the
-                                // readable import extent and owns it until drop.
-                                let buffer = unsafe {
-                                    device.import_backing(bytes, source.import_backing_len())?
-                                };
-                                entry.insert(RetainedMapping { buffer, source });
-                            }
+        let mut mapping_used = vec![false; mappings.len()];
+        let mut last_mapping_idx = 0usize;
+        let mut imported = Vec::with_capacity(inputs.len());
+        for (slot, input) in inputs.iter().enumerate() {
+            let entry = if self.is_mapped_slot[slot] && !self.is_compact_bank[slot] {
+                if let Some(backing) = input.mapped_source() {
+                    let range = imported_range(backing, input.data_ptr(), input.byte_size())?;
+                    let key = input.mapped_source_identity().ok_or_else(|| {
+                        invalid("whole graph mapped input has no certified source identity")
+                    })?;
+                    let idx = if let Some((cached_key, cached)) = mappings.get(last_mapping_idx)
+                        && *cached_key == key
+                    {
+                        let retained = cached.source.bytes();
+                        if retained.as_ptr() != backing.as_ptr() || retained.len() != backing.len()
+                        {
+                            return Err(invalid(
+                                "whole graph mapped source identity changed its backing",
+                            ));
                         }
-                        Ok((key, range))
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        mappings.retain(|key, _| imported.iter().flatten().any(|(used, _)| used == key));
+                        last_mapping_idx
+                    } else if let Some(idx) = mappings.iter().position(|(k, _)| *k == key) {
+                        let retained = mappings[idx].1.source.bytes();
+                        if retained.as_ptr() != backing.as_ptr() || retained.len() != backing.len()
+                        {
+                            return Err(invalid(
+                                "whole graph mapped source identity changed its backing",
+                            ));
+                        }
+                        last_mapping_idx = idx;
+                        idx
+                    } else {
+                        let source = input.retain_mapped_source()?.ok_or_else(|| {
+                            invalid("whole graph cannot retain the certified input mapping")
+                        })?;
+                        let bytes = source.bytes();
+                        // SAFETY: the handle and source move together into
+                        // RetainedMapping, whose handle is dropped first.
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+                        // SAFETY: the retained host source certifies the
+                        // readable import extent and owns it until drop.
+                        let buffer =
+                            unsafe { device.import_backing(bytes, source.import_backing_len())? };
+                        let idx = mappings.len();
+                        mappings.push((key, RetainedMapping { buffer, source }));
+                        mapping_used.push(true);
+                        last_mapping_idx = idx;
+                        idx
+                    };
+                    mapping_used[idx] = true;
+                    Some((idx, range))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            imported.push(entry);
+        }
+        if mapping_used.iter().any(|&used| !used) {
+            let mut remap = vec![0usize; mappings.len()];
+            let mut write = 0usize;
+            for (read, &used) in mapping_used.iter().enumerate() {
+                if used {
+                    remap[read] = write;
+                    write += 1;
+                }
+            }
+            let mut iter = mapping_used.iter();
+            mappings.retain(|_| *iter.next().unwrap_or(&false));
+            for slot in imported.iter_mut().flatten() {
+                slot.0 = remap[slot.0];
+            }
+        }
+        let can_borrow_host = device.can_borrow_host();
+        let has_reusable_states = !reusable_states.is_empty();
         let borrowed = inputs
             .iter()
             .zip(&imported)
             .enumerate()
             .map(|(slot, (input, imported))| {
-                if !device.can_borrow_host()
+                if !can_borrow_host
                     || imported.is_some()
                     || input.byte_size() == 0
-                    || is_compact_bank(slot)
-                    || reusable_states.contains_key(&slot)
+                    || self.is_compact_bank[slot]
+                    || (has_reusable_states && reusable_states.contains_key(&slot))
                 {
                     return Ok(None);
                 }
@@ -8138,7 +8185,7 @@ impl Kernel for GraphKernel {
         {
             if imported[*slot].is_some()
                 || borrowed[*slot].is_some()
-                || reusable_states.contains_key(slot)
+                || (has_reusable_states && reusable_states.contains_key(slot))
             {
                 // This port already has live backing. Retaining a copy from a
                 // staged call can keep an entire KV input allocation resident.
@@ -8173,11 +8220,12 @@ impl Kernel for GraphKernel {
             .iter()
             .zip(bound_inputs.iter())
             .map(|((slot, part), staging)| match &imported[*slot] {
-                Some((key, whole)) => mappings[key]
+                Some((idx, whole)) => mappings[*idx]
+                    .1
                     .buffer
                     .span(whole.start + part.start..whole.start + part.end),
                 None => {
-                    if let Some(output) = reusable_states.get(slot) {
+                    if has_reusable_states && let Some(output) = reusable_states.get(slot) {
                         recurrent[output].span(part.clone())
                     } else if let Some(buffer) = &borrowed[*slot] {
                         buffer.span(part.clone())

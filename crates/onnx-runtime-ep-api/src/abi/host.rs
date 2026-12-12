@@ -25,16 +25,79 @@ pub(super) struct HostStatus {
     msg: CString,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HostDims {
+    Inline { data: [i64; 8], len: u8 },
+    Heap(Vec<i64>),
+}
+
+impl HostDims {
+    pub(super) fn from_slice(dims: &[i64]) -> Self {
+        if dims.len() <= 8 {
+            let mut data = [0_i64; 8];
+            data[..dims.len()].copy_from_slice(dims);
+            Self::Inline {
+                data,
+                len: dims.len() as u8,
+            }
+        } else {
+            Self::Heap(dims.to_vec())
+        }
+    }
+
+    pub(super) fn from_usize_slice(dims: &[usize]) -> std::result::Result<Self, String> {
+        if dims.len() <= 8 {
+            let mut data = [0_i64; 8];
+            for (dst, &dim) in data.iter_mut().zip(dims) {
+                *dst = i64::try_from(dim).map_err(|_| {
+                    format!("tensor dimension {dim} exceeds ORT's i64 range; reduce the dimensions")
+                })?;
+            }
+            Ok(Self::Inline {
+                data,
+                len: dims.len() as u8,
+            })
+        } else {
+            let vec = dims
+                .iter()
+                .map(|&dim| {
+                    i64::try_from(dim).map_err(|_| {
+                        format!(
+                            "tensor dimension {dim} exceeds ORT's i64 range; reduce the dimensions"
+                        )
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Self::Heap(vec))
+        }
+    }
+}
+
+impl std::ops::Deref for HostDims {
+    type Target = [i64];
+
+    fn deref(&self) -> &[i64] {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 #[repr(C)]
 pub(super) struct HostTensorTypeAndShapeInfo {
     pub(super) dtype: ort::ONNXTensorElementDataType,
-    pub(super) dims: Option<Vec<i64>>,
+    pub(super) dims: Option<HostDims>,
     symbols: Vec<CString>,
 }
 
 impl HostTensorTypeAndShapeInfo {
     pub(super) fn concrete(dtype: DataType, dims: &[usize]) -> std::result::Result<Self, String> {
-        Ok(Self { dtype: dtype_to_ort(dtype), dims: Some(dims.iter().map(|&dim| i64::try_from(dim).map_err(|_| format!("tensor dimension {dim} exceeds ORT's i64 range; reduce the dimensions"))).collect::<std::result::Result<_, _>>()?), symbols: Vec::new() })
+        Ok(Self {
+            dtype: dtype_to_ort(dtype),
+            dims: Some(HostDims::from_usize_slice(dims)?),
+            symbols: Vec::new(),
+        })
     }
 
     fn for_value(
@@ -52,7 +115,7 @@ impl HostTensorTypeAndShapeInfo {
         let dims = shape.map(|shape| shape.iter().map(|dim| match dim {
             Dim::Static(dim) => i64::try_from(*dim).map_err(|_| format!("value {:?} dimension {dim} exceeds ORT's i64 range; reduce the shape", value.id)),
             Dim::Symbolic(_) => Ok(-1),
-        }).collect::<std::result::Result<Vec<_>, _>>()).transpose()?;
+        }).collect::<std::result::Result<Vec<_>, _>>()).transpose()?.map(|v| HostDims::from_slice(&v));
         Ok(Self {
             dtype: dtype_to_ort(value.tensor_dtype().unwrap_or(DataType::Undefined)),
             dims,
@@ -797,7 +860,7 @@ impl<'a> HostKernelContext<'a> {
         self.outputs.into_iter().zip(requested).enumerate().map(|(index, (value, requested))| {
             if !requested { return Ok(None); }
             let dims = value.tensor.dims.ok_or_else(|| EpError::KernelFailed(format!("plugin did not allocate requested dynamic output {index}; call KernelContext_GetOutput during Compute")))?;
-            let shape = dims.into_iter().map(|dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
+            let shape = dims.iter().map(|&dim| usize::try_from(dim).map_err(|_| EpError::KernelFailed(format!("plugin output {index} has invalid extent {dim}")))).collect::<Result<Vec<_>>>()?;
             let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| EpError::KernelFailed(format!("plugin output {index} has unknown dtype {}", value.tensor.dtype)))?;
             let HostOrtValueStorage::Owned(bytes) = value.storage else {
                 if acquired.as_ref().is_some_and(|mask| mask[index]) {
@@ -2094,7 +2157,10 @@ unsafe extern "C" fn host_get_dimensions_count(
     }
     // SAFETY: out is checked non-null.
     unsafe {
-        *out = tensor_info_from_ptr(info).dims.as_ref().map_or(0, Vec::len);
+        *out = tensor_info_from_ptr(info)
+            .dims
+            .as_ref()
+            .map_or(0, |dims| dims.len());
     }
     ptr::null_mut()
 }
@@ -2148,7 +2214,7 @@ unsafe extern "C" fn host_get_tensor_shape_element_count(
             "GetTensorShapeElementCount: tensor rank is unknown; provide concrete shape metadata before requesting a size",
         );
     };
-    for &dim in dims {
+    for &dim in dims.iter() {
         if dim < 0 {
             return status_error(
                 "GetTensorShapeElementCount failed: symbolic dimension has no concrete element count; fix by avoiding constant reads of symbolic tensors",
@@ -2336,7 +2402,7 @@ unsafe extern "C" fn host_tensor_attribute(
     let value = Box::new(HostOrtValue {
         tensor: HostTensorTypeAndShapeInfo {
             dtype: dtype_to_ort(tensor.dtype),
-            dims: Some(dims),
+            dims: Some(HostDims::from_slice(&dims)),
             symbols: Vec::new(),
         },
         storage,
@@ -3369,7 +3435,7 @@ unsafe extern "C" fn host_kernel_context_get_output(
             );
         }
         bytes.resize(size, 0);
-        value.tensor.dims = Some(dims.to_vec());
+        value.tensor.dims = Some(HostDims::from_slice(dims));
     }
     if value.tensor.dims.as_deref() != Some(dims) {
         return status_error(
@@ -3424,6 +3490,25 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
+
+    #[test]
+    fn host_dims_inline_and_heap_roundtrip() {
+        let empty = HostDims::from_usize_slice(&[]).unwrap();
+        assert_eq!(&*empty, &[] as &[i64]);
+        assert!(matches!(empty, HostDims::Inline { len: 0, .. }));
+
+        let rank8 = HostDims::from_usize_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(&*rank8, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(matches!(rank8, HostDims::Inline { len: 8, .. }));
+
+        let rank9 = HostDims::from_usize_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+        assert_eq!(&*rank9, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(matches!(rank9, HostDims::Heap(_)));
+
+        let from_i64 = HostDims::from_slice(&[-1, 4, 8, 16, 32, 64, 128, 256, 512]);
+        assert_eq!(&*from_i64, &[-1, 4, 8, 16, 32, 64, 128, 256, 512]);
+        assert!(matches!(from_i64, HostDims::Heap(_)));
+    }
 
     #[test]
     fn compute_status_preserves_raw_failure_without_classifying_capacity() {
@@ -4802,7 +4887,7 @@ mod tests {
         );
         assert_eq!(unsafe { CStr::from_ptr(names[0]) }, c"n");
         assert_eq!(unsafe { CStr::from_ptr(names[1]) }, c"");
-        assert_eq!(symbolic.dims, Some(vec![-1, 2]));
+        assert_eq!(symbolic.dims.as_deref(), Some(&[-1_i64, 2][..]));
     }
 
     #[test]
@@ -5012,7 +5097,10 @@ mod tests {
                 unsafe { host_tensor_attribute((&raw const attr).cast(), &mut value) }.is_null()
             );
             drop(attr);
-            assert_eq!(ort_value_from_ptr(value).tensor.dims, Some(vec![2]));
+            assert_eq!(
+                ort_value_from_ptr(value).tensor.dims.as_deref(),
+                Some(&[2_i64][..])
+            );
             if tensor.dtype == DataType::String {
                 let mut len = 0;
                 assert!(unsafe { host_string_tensor_data_length(value, &mut len) }.is_null());

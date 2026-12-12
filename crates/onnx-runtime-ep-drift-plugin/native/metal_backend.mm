@@ -236,6 +236,39 @@ std::shared_ptr<MetalSharedTensor> LookupSharedTensor(const void *address) {
   return it == registry.entries.end() ? nullptr : it->second.lock();
 }
 
+void LookupSharedOutputs(void *const *outputs, size_t count,
+                         std::vector<std::shared_ptr<MetalSharedTensor>> &resolved) {
+  resolved.assign(count, nullptr);
+  if (count == 0) return;
+  auto &registry = SharedTensorRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  if (registry.entries.empty()) return;
+  for (size_t i = 0; i < count; ++i) {
+    const auto it = registry.entries.find(outputs[i]);
+    if (it != registry.entries.end()) resolved[i] = it->second.lock();
+  }
+}
+
+void LookupUnmappedSharedInputs(
+    const void *const *inputs, size_t count,
+    std::span<const MappedInput> mappings,
+    std::vector<std::shared_ptr<MetalSharedTensor>> &resolved) {
+  resolved.assign(count, nullptr);
+  if (count == 0) return;
+  auto &registry = SharedTensorRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  if (registry.entries.empty()) return;
+  auto next_mapping = mappings.begin();
+  for (size_t i = 0; i < count; ++i) {
+    if (next_mapping != mappings.end() && next_mapping->input_index == i) {
+      ++next_mapping;
+      continue;
+    }
+    const auto it = registry.entries.find(inputs[i]);
+    if (it != registry.entries.end()) resolved[i] = it->second.lock();
+  }
+}
+
 struct SharedCopy {
   struct Parameters {
     uint32_t height, width, channels, batch_stride, height_stride, width_stride;
@@ -903,10 +936,12 @@ public:
       std::deque<ScopedTensorBinding> borrowed_ports;
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
+      std::vector<std::shared_ptr<MetalSharedTensor>> shared_output_lookup;
+      LookupSharedOutputs(outputs, output_ids.size(), shared_output_lookup);
       for (size_t i = 0; i < output_ids.size(); ++i) {
         const auto &port = output_ports[i];
         const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
-        auto shared = LookupSharedTensor(outputs[i]);
+        auto shared = std::move(shared_output_lookup[i]);
         if (auto external = external_ports_.find(output_ids[i]);
             external != external_ports_.end()) {
           auto &idle = *external->second;
@@ -957,6 +992,9 @@ public:
       size_t host_mapped_fallback_bytes = 0;
       size_t reused_import_bytes = 0;
       size_t packed_input_bytes = 0;
+      std::vector<std::shared_ptr<MetalSharedTensor>> shared_input_lookup;
+      LookupUnmappedSharedInputs(inputs, input_ids.size(), mappings,
+                                 shared_input_lookup);
       auto next_mapping = mappings.begin();
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
@@ -982,7 +1020,7 @@ public:
                                                     inputs[i], bytes)
                                   : std::nullopt;
           if (!mapping) {
-            if (auto shared = LookupSharedTensor(inputs[i]);
+            if (auto &shared = shared_input_lookup[i];
                 shared && shared->device.get() == device_.get() &&
                 shared->buffer.length == bytes) {
               imported = ImportedInput{shared->buffer, 0};
@@ -1063,7 +1101,7 @@ public:
         }
         // An immutable host import may alias a larger registered allocation.
         // If it could not be borrowed directly, upload exactly this port.
-        if (auto shared = mapping ? nullptr : LookupSharedTensor(inputs[i])) {
+        if (auto shared = mapping ? nullptr : std::move(shared_input_lookup[i])) {
           shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
                                                     tensor, port, true));
           continue;
@@ -1189,13 +1227,13 @@ public:
       const size_t dispatch_count = inference_.DispatchCount();
       const size_t configured_range = MetalDispatchesPerRange();
       // Start execution while later ranges are still being encoded on large
-      // concurrent graphs. Keep small graphs on the shared command queue.
-      constexpr size_t kDefaultConcurrentRange = 128;
-      constexpr size_t kMinSplitGraphDispatches = 1024;
-      const bool auto_split = dispatch_count >= kMinSplitGraphDispatches &&
-                              concurrent_ends_.size() == dispatch_count;
+      // graphs (both serial and concurrent encoders). Keep small graphs on the
+      // shared command queue.
+      constexpr size_t kDefaultSplitRange = 32;
+      constexpr size_t kMinSplitGraphDispatches = 128;
+      const bool auto_split = dispatch_count >= kMinSplitGraphDispatches;
       const size_t requested_range =
-          configured_range ? configured_range : (auto_split ? kDefaultConcurrentRange : 0);
+          configured_range ? configured_range : (auto_split ? kDefaultSplitRange : 0);
       const bool split_transfer_trace =
           trace && std::getenv("NXRT_DRIFT_METAL_TRANSFER_TIMING") != nullptr;
       const bool split_graph = requested_range && dispatch_count > requested_range;
