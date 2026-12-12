@@ -1576,6 +1576,7 @@ mod domain_tests {
             .unwrap();
             crate::InferenceSession::builder()
                 .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
+                .device(crate::DevicePreference::Gpu { index: Some(42) })
                 .execution_provider(Arc::new(provider))
                 .build()
         };
