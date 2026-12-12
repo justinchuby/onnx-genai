@@ -5,14 +5,15 @@ use onnx_runtime_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSh
 
 use crate::ProcessorExternalAdmission;
 
-pub(super) type Pool = Arc<Mutex<HashMap<usize, Buffer>>>;
+pub(super) type Pool = Arc<Recycler>;
+type Recycler = Mutex<HashMap<usize, Buffer>>;
 type Allocation = (PluginSharedTensor, ProcessorExternalAdmission);
 
 /// A tensor's guard returns its allocation only when the last view drops.
 /// Neither reset nor a surviving state snapshot keeps the pool alive.
 pub(super) struct Buffer {
     allocation: Option<Allocation>,
-    recycle: Option<(Weak<Mutex<HashMap<usize, Self>>>, usize)>,
+    recycle: Option<(Weak<Recycler>, usize)>,
 }
 
 impl Buffer {
