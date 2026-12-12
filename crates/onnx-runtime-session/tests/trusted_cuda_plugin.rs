@@ -205,8 +205,9 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
         let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
         graph.add_input(x);
-        graph.add_output(y);
+        graph.add_output(z);
         graph.set_initializer(
             bias,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
@@ -220,6 +221,12 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
             "Add",
             vec![Some(x), Some(bias)],
             vec![y],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(y), Some(bias)],
+            vec![z],
         ));
         graph
     };
@@ -244,7 +251,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     );
     for _ in 0..2 {
         let outputs = funded.run(&[("x", &input)])?;
-        assert_eq!(outputs[0].to_vec_f32(), [-1., 4., 1., 7.]);
+        assert_eq!(outputs[0].to_vec_f32(), [1., 6., 3., 9.]);
     }
     drop(funded);
     // CUDA retires sealed allocations on its release worker, even after the
