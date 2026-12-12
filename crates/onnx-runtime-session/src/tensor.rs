@@ -142,6 +142,22 @@ struct BindingRetirement {
 pub struct PersistentInputBacking(Arc<TensorBackingOwner>);
 
 impl PersistentInputBacking {
+    fn new(
+        buffer: DeviceBuffer,
+        allocator: Arc<dyn ExecutionProvider>,
+        registration: DeviceValidationRegistration,
+    ) -> Self {
+        Self(Arc::new(TensorBackingOwner {
+            buffer: Some(buffer),
+            allocator,
+            import_guard: None,
+            binding_retirement: Some(BindingRetirement {
+                registration,
+                release_allowed: AtomicBool::new(true),
+            }),
+        }))
+    }
+
     /// Permanently quarantine this original allocation after device completion
     /// cannot be proven. Every clone observes the same state; retaining or
     /// reshaping the binding cannot authorize access again.
@@ -370,6 +386,7 @@ pub struct Tensor {
     /// crate (the Python binding) — this crate only stores and drops it, so it
     /// stays free of DLPack ABI knowledge.
     import_guard: Option<Box<dyn core::any::Any + Send + Sync>>,
+    retained_host_owner: Option<PersistentInputBacking>,
 }
 
 enum TensorStorage {
@@ -853,21 +870,16 @@ impl DeviceIoBinding {
             )
         }
         .expect("an owning buffer has a non-null base pointer");
-        let owner = Arc::new(TensorBackingOwner {
-            buffer: Some(buffer),
-            allocator: Arc::clone(&self.allocator),
-            import_guard: None,
-            binding_retirement: Some(BindingRetirement {
-                registration: self
-                    .validation_registration
-                    .take()
-                    .expect("live binding has a validation registration"),
-                release_allowed: AtomicBool::new(true),
-            }),
-        });
+        let owner = PersistentInputBacking::new(
+            buffer,
+            Arc::clone(&self.allocator),
+            self.validation_registration
+                .take()
+                .expect("live binding has a validation registration"),
+        );
         self.buffer = Some(alias);
-        self.retained_owner = Some(PersistentInputBacking(Arc::clone(&owner)));
-        Ok(PersistentInputBacking(owner))
+        self.retained_owner = Some(owner.clone());
+        Ok(owner)
     }
 
     /// Borrow the already-promoted owner; never promote or clone in dispatch.
@@ -877,6 +889,13 @@ impl DeviceIoBinding {
         self.retained_owner
             .as_ref()
             .map(|owner| owner as &dyn onnx_runtime_ep_api::RetainedInputBacking)
+    }
+
+    /// Carry the original allocation and its retirement state into a scoped
+    /// loan of this same buffer. The loan cannot promote its borrowed pointer.
+    pub(crate) fn retain_scoped_input_owner(&mut self, owner: &PersistentInputBacking) {
+        debug_assert_eq!(self.buffer().as_ptr(), owner.0.buffer().as_ptr());
+        self.retained_owner = Some(owner.clone());
     }
 
     /// Reject access to an original owner whose last device completion failed.
@@ -1697,6 +1716,82 @@ impl HostTensorAllocator {
         ))
     }
 
+    /// Copy a fixed Host cache into page-aligned, registered storage suitable
+    /// for a Metal read loan. Return the original when the allocation domain
+    /// cannot retain an original Host owner.
+    pub fn prepare_retained_host_cache(&self, source: Tensor, alignment: usize) -> Result<Tensor> {
+        if self.host_payload_funding().is_none() {
+            return Ok(source);
+        }
+        let bytes = source.try_as_host_bytes()?;
+        if !alignment.is_power_of_two() {
+            return Err(SessionError::Internal(
+                "retained Host cache requires a power-of-two alignment".into(),
+            ));
+        }
+        let capacity = bytes
+            .len()
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(|| {
+                SessionError::Internal("retained Host cache allocation extent overflows".into())
+            })?;
+        if capacity == 0 {
+            return Ok(source);
+        }
+        let registration = self.allocator.register_device_validation_owner()?;
+        let buffer = self.allocator.allocate(capacity, alignment)?;
+        if !self
+            .allocator
+            .stable_input_backing(&buffer)
+            .is_some_and(|proof| std::ptr::eq(proof.buffer(), &buffer))
+        {
+            self.allocator.deallocate(buffer)?;
+            return Ok(source);
+        }
+        if !buffer.device().is_host_accessible()
+            || buffer.len() < capacity
+            || !(buffer.as_ptr() as usize).is_multiple_of(alignment)
+        {
+            self.allocator.deallocate(buffer)?;
+            return Err(SessionError::Internal(
+                "retained Host cache allocator returned the wrong device, capacity or alignment"
+                    .into(),
+            ));
+        }
+        let owner = PersistentInputBacking::new(buffer, Arc::clone(&self.allocator), registration);
+        let buffer = owner.0.buffer();
+        // SAFETY: the original owner is private and the initialized logical
+        // extent fits in the newly allocated, page-aligned Host buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buffer.as_ptr().cast_mut().cast(),
+                bytes.len(),
+            );
+        }
+        // SAFETY: the live owner retains the allocation. The mutable view is
+        // private to this Tensor and spans only the initialized logical bytes.
+        let view = unsafe {
+            DeviceBuffer::from_borrowed_mut_parts(
+                buffer.as_ptr().cast_mut(),
+                buffer.device(),
+                bytes.len(),
+                buffer.alignment(),
+            )
+        }
+        .expect("the registered allocation is non-null");
+        Ok(Tensor {
+            dtype: source.dtype,
+            shape: source.shape.clone(),
+            layout: TensorLayout::contiguous(),
+            device: view.device(),
+            storage: TensorStorage::Raw(Some(view)),
+            allocator: Arc::clone(&self.allocator),
+            import_guard: None,
+            retained_host_owner: Some(owner),
+        })
+    }
+
     /// Ordinary-buffer proof supplied by the actual immutable provider.
     pub fn host_payload_funding(&self) -> Option<onnx_runtime_ep_api::HostPayloadFunding> {
         self.allocator.host_payload_funding()
@@ -1936,8 +2031,26 @@ impl Tensor {
         self.host_tensor_allocator()?.copy_tensor(&self)
     }
 
+    pub fn require_host_cache_completion(&self) -> Result<()> {
+        if self
+            .retained_host_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.completion_is_valid())
+        {
+            return Err(SessionError::Internal(
+                "Host KV cache original allocation is quarantined after unproven device completion; restart the request with a fresh provider and cache".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retained_host_owner(&self) -> Option<&PersistentInputBacking> {
+        self.retained_host_owner.as_ref()
+    }
+
     /// Borrow the bytes of an exclusively owned numeric Host allocation.
     pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
+        self.require_host_cache_completion()?;
         if !self.device.is_host_accessible() || self.import_guard.is_some() {
             return Err(SessionError::Internal("mutable host backing requires a uniquely owned host allocation without foreign import guards".into()));
         }
@@ -1952,7 +2065,7 @@ impl Tensor {
                 "mutable numeric host backing requires raw tensor storage".into(),
             )
         })?;
-        if buffer.is_borrowed() || buffer.len() < expected {
+        if (buffer.is_borrowed() && self.retained_host_owner.is_none()) || buffer.len() < expected {
             return Err(SessionError::Internal(
                 "mutable host backing cannot borrow foreign memory or exceed owned capacity".into(),
             ));
@@ -1963,6 +2076,7 @@ impl Tensor {
     }
 
     pub(crate) fn copy_from_host_at(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.require_host_cache_completion()?;
         let buffer = self.storage.raw_mut().ok_or_else(|| {
             SessionError::Internal("Tensor buffer is unavailable for writing".to_string())
         })?;
@@ -2059,6 +2173,7 @@ impl Tensor {
             storage: TensorStorage::Raw(Some(buffer)),
             allocator,
             import_guard: None,
+            retained_host_owner: None,
         }
     }
 
@@ -2112,6 +2227,7 @@ impl Tensor {
             storage: TensorStorage::Strings(Arc::new(values)),
             allocator,
             import_guard: None,
+            retained_host_owner: None,
         })
     }
 
@@ -2190,6 +2306,7 @@ impl Tensor {
             storage: TensorStorage::Raw(Some(buffer)),
             allocator,
             import_guard: Some(guard),
+            retained_host_owner: None,
         }
     }
 
@@ -2245,6 +2362,7 @@ impl Tensor {
                 storage: TensorStorage::Strings(Arc::clone(values)),
                 allocator: Arc::clone(&self.allocator),
                 import_guard: None,
+                retained_host_owner: None,
             });
         }
         if checked_expected_bytes(self.dtype, &shape).is_none() {
@@ -2264,6 +2382,8 @@ impl Tensor {
     }
 
     fn buffer(&self) -> &DeviceBuffer {
+        self.require_host_cache_completion()
+            .expect("usable tensor backing");
         self.storage
             .raw()
             .expect("tensor(string) has no raw bytes; use Tensor::as_strings")
@@ -2281,6 +2401,7 @@ impl Tensor {
     /// Mutable public dtype/shape metadata must not turn a routed input into an
     /// out-of-bounds slice. Spare allocation capacity is not logical payload.
     pub fn try_as_host_bytes(&self) -> Result<&[u8]> {
+        self.require_host_cache_completion()?;
         let buffer = self.storage.raw().ok_or_else(|| SessionError::Internal(format!(
             "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} has string storage; use as_strings instead of raw bytes", self.dtype, self.shape)))?;
         if self.dtype == DataType::String
@@ -2315,6 +2436,7 @@ impl Tensor {
     /// buffer. Used by control-flow iteration inputs whose dtype/shape stay
     /// constant while their values change.
     pub(crate) fn overwrite_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.require_host_cache_completion()?;
         Self::require_raw_dtype(self.dtype)?;
         let expected = self.dtype.storage_bytes(self.numel());
         if bytes.len() != expected {

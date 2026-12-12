@@ -377,14 +377,27 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     );
     scatter.attributes.insert("axis".into(), Attribute::Int(2));
     g.insert_node(scatter);
-    let cpu = Arc::new(CpuExecutionProvider::new().unwrap());
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(Books {
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
+        requests: AtomicUsize::new(0),
+    });
+    let memory = CpuBufferMemory::governed(&manager, books).unwrap();
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(memory)
+                .unwrap(),
+        )
+        .unwrap(),
+    );
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
             path.into(),
             None,
             "mlx_scatter_fixture",
             "metal",
-            cpu,
+            cpu.clone(),
             Default::default(),
         )
         .unwrap()
@@ -468,9 +481,72 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     expected[..4].fill(2.0);
     expected[32..36].fill(2.0);
     assert_eq!(result[0].as_bytes(), bytes(&expected));
+
+    // Use the same partition with a genuinely managed, page-aligned owner.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    let state = Tensor::from_f32(&dims, &expected).unwrap();
+    let mut registered = HostTensorAllocator::new(cpu)
+        .unwrap()
+        .prepare_retained_host_cache(state, page)
+        .unwrap();
+    assert!(registered.retained_host_owner().is_some());
+    let slot = Tensor::from_i64(&[], &[5]).unwrap();
+    let run_registered = |session: &mut crate::InferenceSession, state: &mut Tensor| {
+        let mut alias = crate::ExternalTensorBinding::alias_host("data", "present", state);
+        // SAFETY: writes are synchronous and confined to the certified row.
+        // A failed Metal read join quarantines the registered original owner.
+        unsafe {
+            session.run_with_external_tensor_bindings(
+                &[("slot", &slot), ("updates", &updates)],
+                std::slice::from_mut(&mut alias),
+            )
+        }
+        .map(|(outputs, _)| outputs)
+    };
+    let result = run_registered(&mut session, &mut registered).unwrap();
+    assert!(result[0].is_none());
+    expected[20..24].fill(2.);
+    expected[52..56].fill(2.);
+    assert_eq!(
+        registered.try_as_host_bytes().unwrap(),
+        bytes(&expected)
+    );
+    if std::env::var_os("NXRT_MLX_TEST_ALIAS_FAILED_JOIN").is_some() {
+        let probe = CompletionProbe::install(
+            std::path::Path::new(&std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap()),
+            3,
+        );
+        let failed_publication = run_registered(&mut session, &mut registered);
+        let was_in_flight = probe.encoded() && probe.value().is_none();
+        let rejected_write = registered.unique_host_bytes_mut().err();
+        let rejected_read = registered.try_as_host_bytes().err();
+        let rejected_retry = run_registered(&mut session, &mut registered).err();
+        probe.open();
+        assert!(
+            was_in_flight,
+            "probe must block a real GPU read of the alias"
+        );
+        assert!(
+            failed_publication
+                .unwrap_err()
+                .to_string()
+                .contains("injected completion join failure")
+        );
+        for error in [rejected_write, rejected_read, rejected_retry] {
+            assert!(error.unwrap().to_string().contains("quarantined"));
+        }
+    }
     drop(session);
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    // This scoped alias has no registered backing. Successful runs must
+    // isolate its input before evaluation, even though publication is a delta.
+    let protected_input_copies: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "mlx.host_alias_copy_in" && e["args"]["input"] == "data")
+        .map(|e| e["args"]["bytes"].as_u64().unwrap())
+        .collect();
+    assert_eq!(protected_input_copies, [256, 256]);
     let copies: Vec<_> = events
         .iter()
         .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
@@ -481,7 +557,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
             )
         })
         .collect();
-    assert_eq!(copies, [(true, 32), (true, 32), (false, 256)]);
+    assert_eq!(copies, [(true, 32), (true, 32), (false, 256), (true, 32)]);
 }
 
 /// Explicit feature-built fixture API. Ordinary production plugins omit these
