@@ -269,6 +269,14 @@ command receipt. A second append uses the same owners; an uncertain commit
 quarantines both. This does not register a production capability or expand
 the public Device profile.
 
+The opt-in FP16 prefix fixture seals the allocation geometry and one cursor
+for both owners. It stages both updates on the exact registered runtime that
+executes the compiled ONNX scaled dot-product attention graph. Only the complete committed
+logical prefix is borrowable, with capacity stride between heads; neither
+gaps nor capacity suffix are visible. A definitely rejected append preserves
+the previous cursor and contents, while an uncertain one disables both
+owners. This fixture does not register a decoder capability.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:

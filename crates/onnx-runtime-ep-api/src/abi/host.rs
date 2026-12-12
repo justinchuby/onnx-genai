@@ -21,6 +21,8 @@ use crate::tensor::{TensorMut, TensorView};
 
 #[cfg(test)]
 mod resident_append_fixture;
+#[cfg(test)]
+mod resident_prefix_fixture;
 
 #[repr(C)]
 pub(super) struct HostStatus {

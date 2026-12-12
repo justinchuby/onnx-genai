@@ -1023,7 +1023,7 @@ fn submit(
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
     #[cfg(test)]
-    let mut _fixture_binding = None;
+    let mut _fixture_bindings = Vec::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
             SubmissionInput::Resident(value) => {
@@ -1041,7 +1041,7 @@ fn submit(
             #[cfg(test)]
             SubmissionInput::IntervalFixture(bind) => {
                 let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
-                _fixture_binding = Some(bind(buffer.token.cast_const())?);
+                _fixture_bindings.push(bind(buffer.token.cast_const())?);
                 spec.value(HostOrtValueStorage::Resident(Rc::new(buffer)))?
             }
         };
@@ -1258,6 +1258,14 @@ pub(super) fn read_interval_fixture(
     shared: &Arc<PluginKernelShared>,
     bind: IntervalFixtureBind,
 ) -> Result<Vec<u8>> {
+    read_interval_fixture_inputs(shared, vec![IntervalFixtureInput::Device(bind)])
+}
+
+#[cfg(test)]
+pub(super) fn read_interval_fixture_inputs(
+    shared: &Arc<PluginKernelShared>,
+    inputs: Vec<IntervalFixtureInput<'_>>,
+) -> Result<Vec<u8>> {
     let contract = shared
         .device_contract
         .as_ref()
@@ -1265,14 +1273,30 @@ pub(super) fn read_interval_fixture(
     let [output] = contract.outputs.as_slice() else {
         return Err(kernel_error("bind a single Device reader output"));
     };
-    if contract.inputs.len() != 1 {
-        return Err(kernel_error("bind one interval fixture read lease"));
+    if contract.inputs.len() != inputs.len() {
+        return Err(kernel_error(
+            "bind every input of the compiled fixture reader",
+        ));
     }
+    let inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .map(|(spec, input)| match input {
+            IntervalFixtureInput::Host(bytes) if bytes.len() == spec.len => {
+                stage_input(spec, bytes)
+            }
+            IntervalFixtureInput::Host(_) => {
+                Err(kernel_error("bind the exact Host reader input extent"))
+            }
+            IntervalFixtureInput::Device(bind) => Ok(SubmissionInput::IntervalFixture(bind)),
+        })
+        .collect::<Result<_>>()?;
     let staging = output.value(HostOrtValueStorage::Staging(HostStaging::new(output)?))?;
     let results = submit(
         shared,
         contract,
-        vec![SubmissionInput::IntervalFixture(bind)],
+        inputs,
         SubmissionCompletion::Readback(vec![staging]),
         |_| Ok(()),
     )?;
@@ -1281,6 +1305,108 @@ pub(super) fn read_interval_fixture(
     };
     // SAFETY: `results` owns the staging allocation and readback initialized it.
     Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+}
+
+#[cfg(test)]
+pub(super) fn fp16_prefix_reader_rows(
+    shared: &Arc<PluginKernelShared>,
+    physical: [i32; 3],
+) -> Result<i32> {
+    let fail = || {
+        kernel_error(format!(
+            "bind a single-output FP16 Attention reader whose K/V shapes match the registered BNSH geometry {physical:?}"
+        ))
+    };
+    let contract = shared.device_contract.as_ref().ok_or_else(fail)?;
+    let ([key, query, value], [output]) = (contract.inputs.as_slice(), contract.outputs.as_slice())
+    else {
+        return Err(fail());
+    };
+    let [1, heads, rows, width] = key.shape.as_slice() else {
+        return Err(fail());
+    };
+    if [query, key, value, output]
+        .iter()
+        .any(|spec| spec.dtype != DataType::Float16)
+        || key.shape != value.shape
+        || usize::try_from(physical[0]) != Ok(*heads)
+        || usize::try_from(physical[2]) != Ok(*width)
+        || usize::try_from(physical[1]).is_ok_and(|capacity| capacity < *rows)
+        || physical[1] <= 0
+        || *width % 2 != 0
+    {
+        return Err(fail());
+    }
+    i32::try_from(*rows).map_err(|_| fail())
+}
+
+#[cfg(test)]
+pub(super) enum PrefixAppend {
+    Rejected,
+    Committed,
+    Quarantined(EpError),
+}
+
+#[cfg(test)]
+pub(super) fn with_fp16_prefix_updates(
+    shared: &Arc<PluginKernelShared>,
+    shape: [usize; 4],
+    updates: [&[u8]; 2],
+    append: impl FnOnce([&HostOrtValue; 2]) -> i32,
+) -> Result<PrefixAppend> {
+    let dtype = DataType::Float16;
+    let len = checked_expected_bytes(dtype, &shape)
+        .filter(|&len| len > 0 && updates.iter().all(|bytes| bytes.len() == len))
+        .ok_or_else(|| {
+            kernel_error("bind two packed FP16 updates matching the current prefix geometry")
+        })?;
+    let spec = TensorSpec {
+        dtype,
+        shape: shape.to_vec(),
+        len,
+    };
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().ok_or_else(|| {
+        kernel_error("create the sealed pair on the registered Device reader runtime")
+    })?;
+    let mut quarantined = boundary.quarantined.lock().map_err(|_| {
+        kernel_error("the resident reader runtime lock is poisoned; restart before reuse")
+    })?;
+    if *quarantined {
+        return Err(kernel_error("the resident reader runtime is quarantined"));
+    }
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let transfer = Transfer::create(runtime)?;
+    transfer.check_pair(
+        "FP16 pair upload",
+        memory_info::host_cpu_memory_info().cast(),
+        boundary.info.cast(),
+    )?;
+    let mut live = HashSet::new();
+    let mut staging = Vec::new();
+    let mut device = Vec::new();
+    for bytes in updates {
+        let SubmissionInput::Staged(source) = stage_input(&spec, bytes)? else {
+            unreachable!()
+        };
+        let mut destination = allocator
+            .allocate(&spec, boundary.info, &mut live)?
+            .bind(runtime, &spec)?;
+        transfer.copy(shared.index, "FP16 pair upload", &source, &mut destination)?;
+        staging.push(source);
+        device.push(destination);
+    }
+    match append([&device[0], &device[1]]) {
+        0 => Ok(PrefixAppend::Rejected),
+        1 => Ok(PrefixAppend::Committed),
+        status => Ok(PrefixAppend::Quarantined(quarantine_submission(
+            &mut quarantined,
+            (device, staging, transfer),
+            kernel_error(format!(
+                "FP16 paired commit status {status} cannot prove the append; both owners are unavailable"
+            )),
+        ))),
+    }
 }
 
 pub(super) fn execute_to_device(
