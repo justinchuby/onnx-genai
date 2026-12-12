@@ -324,6 +324,166 @@ fn mlx_eager_session_registered_input_retains_original_funding_and_reads_mutatio
     check(false);
 }
 
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, forced eager, fresh trace and actual Metal"]
+fn mlx_fixed_scatter_copies_only_one_aliased_row() {
+    use onnx_runtime_ir::{Attribute, TensorData, WeightRef, static_shape};
+
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let mut g = Graph::new();
+    g.opset_imports.insert(String::new(), 29);
+    let data = g.create_named_value("data", DataType::Float32, static_shape([1, 2, 8, 4]));
+    let index = g.create_named_value("slot", DataType::Int64, static_shape([]));
+    let updates = g.create_named_value("updates", DataType::Float32, static_shape([1, 2, 1, 4]));
+    let reshaped = g.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+    let expanded = g.create_value(DataType::Int64, static_shape([1, 2, 1, 4]));
+    let out = g.create_named_value("present", DataType::Float32, static_shape([1, 2, 8, 4]));
+    for id in [data, index, updates] {
+        g.add_input(id);
+    }
+    g.add_output(out);
+    let mut constant = |dims: &[i64]| {
+        let v = g.create_value(DataType::Int64, static_shape([dims.len()]));
+        g.set_initializer(
+            v,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![dims.len()],
+                dims.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))),
+        );
+        v
+    };
+    let axes = constant(&[0, 1, 2, 3]);
+    let shape = constant(&[1, 2, 1, 4]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(index), Some(axes)],
+        vec![reshaped],
+    ));
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Expand",
+        vec![Some(reshaped), Some(shape)],
+        vec![expanded],
+    ));
+    let mut scatter = Node::new(
+        NodeId(2),
+        "ScatterElements",
+        vec![Some(data), Some(expanded), Some(updates)],
+        vec![out],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    g.insert_node(scatter);
+    let cpu = Arc::new(CpuExecutionProvider::new().unwrap());
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(
+            path.into(),
+            None,
+            "mlx_scatter_fixture",
+            "metal",
+            cpu,
+            Default::default(),
+        )
+        .unwrap()
+        .without_cpu_fallback(),
+    );
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(g, Arc::new(WeightStore::new()))
+        .execution_provider(plugin)
+        .build()
+        .unwrap();
+    let partition = session
+        .graph()
+        .nodes
+        .values()
+        .find(|node| crate::plugin_shape_graph(node).is_some())
+        .expect("fixture must execute through the compiled MLX partition");
+    assert!(crate::plugin_supports_host_alias(
+        partition, "data", "present", "slot", 2, 1
+    ));
+    assert!(!crate::plugin_supports_host_alias(
+        partition, "data", "present", "slot", 2, 2
+    ));
+    assert!(!crate::plugin_supports_host_alias(
+        partition, "data", "present", "other", 2, 1
+    ));
+    let dims = vec![1, 2, 8, 4];
+    let mut expected: Vec<f32> = (0..64).map(|v| v as f32).collect();
+    let bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut state = Tensor::from_f32(&dims, &expected).unwrap();
+    let original_address = state.as_bytes().as_ptr();
+    let run = |session: &mut crate::InferenceSession,
+               slot: &Tensor,
+               updates: &Tensor,
+               state: &mut Tensor| {
+        let mut binding = crate::ExternalTensorBinding::alias_host("data", "present", state);
+        // SAFETY: the fixture uses owned Host tensors and synchronous MLX publication.
+        unsafe {
+            session.run_with_external_tensor_bindings(
+                &[("slot", slot), ("updates", updates)],
+                std::slice::from_mut(&mut binding),
+            )
+        }
+        .map(|(outputs, _)| outputs)
+    };
+    let invalid_slot = Tensor::from_i64(&[], &[8]).unwrap();
+    let updates = Tensor::from_f32(&[1, 2, 1, 4], &[99.0; 8]).unwrap();
+    assert!(
+        run(&mut session, &invalid_slot, &updates, &mut state).is_err(),
+        "an out-of-range slot must fail before publishing a write"
+    );
+    assert_eq!(state.as_bytes(), bytes(&expected));
+    assert_eq!(state.as_bytes().as_ptr(), original_address);
+
+    let negative_slot = Tensor::from_i64(&[], &[-1]).unwrap();
+    assert!(run(&mut session, &negative_slot, &updates, &mut state).is_err());
+    assert_eq!(state.as_bytes(), bytes(&expected));
+    for (row, value) in [(7_i64, 99_f32), (2, -10.0)] {
+        let slot = Tensor::from_i64(&[], &[row]).unwrap();
+        let updates = Tensor::from_f32(&[1, 2, 1, 4], &[value; 8]).unwrap();
+        for head in 0..2 {
+            let start = head * 32 + row.rem_euclid(8) as usize * 4;
+            expected[start..start + 4].fill(value);
+        }
+        let result = run(&mut session, &slot, &updates, &mut state).unwrap();
+        assert!(result[0].is_none());
+        assert_eq!(state.as_bytes(), bytes(&expected));
+        assert_eq!(state.as_bytes().as_ptr(), original_address);
+    }
+    let unbound = Tensor::from_f32(&dims, &expected).unwrap();
+    let slot = Tensor::from_i64(&[], &[0]).unwrap();
+    let updates = Tensor::from_f32(&[1, 2, 1, 4], &[2.0; 8]).unwrap();
+    let result = session
+        .run(&[("data", &unbound), ("slot", &slot), ("updates", &updates)])
+        .unwrap();
+    assert_eq!(unbound.as_bytes(), bytes(&expected));
+    expected[..4].fill(2.0);
+    expected[32..36].fill(2.0);
+    assert_eq!(result[0].as_bytes(), bytes(&expected));
+    drop(session);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let copies: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
+        .map(|e| {
+            (
+                e["args"]["delta"].as_bool().unwrap(),
+                e["args"]["bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(copies, [(true, 32), (true, 32), (false, 256)]);
+}
+
 /// Explicit feature-built fixture API. Ordinary production plugins omit these
 /// symbols. Keeping this loader alive also keeps every probe callback resident.
 struct CompletionProbe {

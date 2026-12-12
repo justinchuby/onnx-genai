@@ -42,6 +42,14 @@ pub(super) struct NativePastTensor {
     // Last: shape/stride vectors and the value header drop before their credit.
     metadata: MetadataFunding,
 }
+impl NativePastTensor {
+    pub(super) fn ready_mut(&mut self) -> Option<&mut Tensor> {
+        match &mut self.value {
+            PastPublication::Ready(tensor) => Some(tensor),
+            PastPublication::Pending(_) => None,
+        }
+    }
+}
 impl Drop for NativePastTensor {
     fn drop(&mut self) {
         if matches!(&self.metadata, MetadataFunding::Imported { _funding } if _funding.publication.is_pending())
@@ -97,6 +105,18 @@ impl NativePastMap {
     pub(super) fn empty() -> Self {
         Self { backing: None }
     }
+    pub(super) fn has_exclusive_entries(&self) -> bool {
+        self.backing
+            .as_ref()
+            .is_some_and(|backing| Arc::strong_count(backing) == 1 && Arc::weak_count(backing) == 0)
+    }
+
+    pub(super) fn exclusive_entries(
+        &mut self,
+    ) -> Option<&mut HashMap<String, Arc<NativePastTensor>>> {
+        Some(&mut Arc::get_mut(self.backing.as_mut()?)?.entries)
+    }
+
     pub(super) fn descriptor_bytes(&self) -> anyhow::Result<u64> {
         let Some(backing) = &self.backing else {
             return Ok(0);

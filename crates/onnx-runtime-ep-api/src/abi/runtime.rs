@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::{
     Arc, Mutex,
@@ -261,6 +261,52 @@ impl PluginCompiledKernel {
     pub fn require_stateless_semantic_inventory(&self) -> Result<()> {
         self.shared.semantic_state.require_stateless()
     }
+    /// Cold opt-in to a bounded and synchronous Host write on the actual
+    /// compiled partition. Names only identify ports within this plan.
+    pub fn supports_host_alias(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+        axis: u32,
+        rows: u32,
+    ) -> bool {
+        type Query = unsafe extern "C" fn(
+            *const ort::OrtNodeComputeInfo,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            u32,
+            u32,
+        ) -> i32;
+        let (Ok(input), Ok(output), Ok(slot)) = (
+            CString::new(input),
+            CString::new(output),
+            CString::new(slot),
+        ) else {
+            return false;
+        };
+        // SAFETY: optional versioned symbol from the pinned image that owns
+        // this Compile result; the borrowed names remain alive for the query.
+        unsafe {
+            self.shared
+                .runtime
+                .lib
+                .library()
+                .get::<Query>(b"nxrt_query_host_alias_v1\0")
+                .is_ok_and(|query| {
+                    query(
+                        self.shared.info,
+                        input.as_ptr(),
+                        output.as_ptr(),
+                        slot.as_ptr(),
+                        axis,
+                        rows,
+                    ) == 1
+                })
+        }
+    }
+
     fn compute<'a>(
         &'a self,
         mut context: HostKernelContext<'a>,
