@@ -7,6 +7,9 @@ static OrtHardwareDevice *advertised;
 static int mode;
 static float compiled_weight;
 static size_t copies;
+static size_t staged_compute_calls;
+
+size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 
@@ -51,9 +54,15 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (mode == 6) {
+        const char *op = NULL;
+        CHECK(api->Node_GetOperatorType(nodes[0], &op));
+        if (strcmp(op, "Relu"))
+            return api->CreateStatus(ORT_FAIL, "staged fixture claims only Relu");
+    }
     OrtNodeFusionOptions options = {ORT_API_VERSION, true};
     return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
-        support, nodes, mode == 2 ? 1 : count, mode == 3 ? &options : NULL);
+        support, nodes, (mode == 2 || mode == 6) ? 1 : count, mode == 3 ? &options : NULL);
 }
 
 static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *context, void **state) {
@@ -142,6 +151,21 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         *(float *)z = *(const float *)x + compiled_weight - *(const float *)y;
         return NULL;
     }
+    if (mode == 6) {
+        const OrtValue *input;
+        OrtValue *output;
+        const void *src;
+        void *dst;
+        const int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        for (size_t i = 0; i < 2; ++i)
+            ((float *)dst)[i] = ((const float *)src)[i] + 10.f;
+        ++staged_compute_calls;
+        return NULL;
+    }
     return api->CreateStatus(ORT_FAIL, "compile-only fixture");
 }
 
@@ -162,7 +186,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != 2)
+    if (nodes != (mode == 6 ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture expected both nodes in the compiled region");
     if (mode == 3) {
         size_t n;
@@ -307,7 +331,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5)
+    if (mode == 5 || mode == 6)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
@@ -348,7 +372,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
            name && !strcmp(name, "resident") ? 4 :
-           name && !strcmp(name, "resident-mixed") ? 5 : 0;
+           name && !strcmp(name, "resident-mixed") ? 5 :
+           name && !strcmp(name, "staged") ? 6 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
