@@ -69,11 +69,19 @@ pub enum OrtSessionWorkerLoadError {
 /// state: each engine is constructed, used, and dropped on its owner thread.
 /// All allocations use the same server-supplied accounting authority.
 pub struct NativeCpuEngineWorkerFactory {
+    profile: NativeCpuWorkerProfile,
     prepared: Option<Arc<PreparedModel>>,
     startup_sources: Option<[u8; 32]>,
     path: std::path::PathBuf,
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
+}
+
+#[derive(PartialEq, Eq)]
+enum NativeCpuWorkerProfile {
+    Decoder,
+    #[cfg(feature = "native-backend")]
+    PortableWorkflow([u8; 32]),
 }
 
 impl NativeCpuEngineWorkerFactory {
@@ -91,7 +99,10 @@ impl NativeCpuEngineWorkerFactory {
             ),
         }
         .context("load an independently owned Native CPU worker from its shared prepared source")?;
-        engine.validate_native_cpu_worker()?;
+        anyhow::ensure!(
+            engine.native_cpu_worker_profile()? == self.profile,
+            "Native CPU worker loaded a different execution profile or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
+        );
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
             actual == self.startup_sources,
@@ -113,7 +124,14 @@ impl Engine {
         Ok(None)
     }
 
-    fn validate_native_cpu_worker(&self) -> anyhow::Result<()> {
+    fn native_cpu_worker_profile(&self) -> anyhow::Result<NativeCpuWorkerProfile> {
+        #[cfg(feature = "native-backend")]
+        if !self.holds_decode_core() {
+            return self
+                .workflow_file_identity()
+                .map(NativeCpuWorkerProfile::PortableWorkflow)
+                .context("parallel interpreted Native workers require a portable Native CPU workflow; enable exact workflow state files or use --parallel 1");
+        }
         #[cfg(feature = "native-backend")]
         if let Some(imported) = self
             ._prepared_model
@@ -128,7 +146,7 @@ impl Engine {
                     && self.workflow.native_component_run_count().is_some(),
                 "parallel prepared image owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
             );
-            return Ok(());
+            return Ok(NativeCpuWorkerProfile::Decoder);
         }
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
@@ -143,7 +161,7 @@ impl Engine {
                 native.is_cpu_executor() && native.native_decode_batch() == 1,
                 "parallel Native workers require a CPU single-sequence executor; device/plugin multi-worker execution is not admitted; use --parallel 1 or select Native CPU"
             );
-            Ok(())
+            Ok(NativeCpuWorkerProfile::Decoder)
         }
         #[cfg(not(feature = "native-backend"))]
         anyhow::bail!("parallel Native workers require the native-backend build feature")
@@ -155,7 +173,7 @@ impl Engine {
         mut config: EngineConfig,
         authorities: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
-        self.validate_native_cpu_worker()?;
+        let profile = self.native_cpu_worker_profile()?;
         anyhow::ensure!(
             matches!(config.kv_connector.backend, KvConnectorBackend::Null),
             "parallel Native workers do not admit shared external KV connectors; select the null connector or --parallel 1"
@@ -165,6 +183,7 @@ impl Engine {
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
         Ok(NativeCpuEngineWorkerFactory {
+            profile,
             prepared: self._prepared_model.clone(),
             startup_sources: self.startup_source_fingerprint()?,
             path,

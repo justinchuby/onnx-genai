@@ -236,7 +236,7 @@ struct DecodedFile {
 }
 
 impl WorkflowRuntime {
-    fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
+    pub(crate) fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
         anyhow::ensure!(
             !self.has_session_encoder_source(),
             "portable workflow state files do not encode hosted encoder source identity; keep this state in its original runtime"

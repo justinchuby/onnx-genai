@@ -4578,6 +4578,48 @@ mod admission_tests {
     }
 
     #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn portable_native_workflow_admits_two_real_serving_workers() -> anyhow::Result<()> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let config = onnx_genai_engine::EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            native_state_files: onnx_genai_engine::NativeStateFilePolicy::Required,
+            ..Default::default()
+        };
+        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
+            config.limits.vram_limit,
+        ));
+        let (driver, ()) = EngineDriver::start_workers(
+            move || {
+                let engine = Engine::from_dir_with_memory_authority_provider(
+                    &path,
+                    config.clone(),
+                    provider.clone(),
+                )?;
+                let factory = engine.native_cpu_worker_factory(path, config, provider)?;
+                Ok((
+                    engine,
+                    (),
+                    Arc::new(OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))),
+                ))
+            },
+            crate::ParallelWorkerCount::new(2).unwrap(),
+            1,
+            8,
+            Arc::new(Default::default()),
+        )?;
+        let first = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
+        let second = driver.create_session_on(Some(WorkerId::new(1))).await?;
+        assert_ne!(first.worker, second.worker);
+        assert_eq!(driver.session_token_count(first).await?, 0);
+        assert_eq!(driver.session_token_count(second).await?, 0);
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
     #[test]
     fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
         use onnx_genai_engine::MemoryAuthorityProvider;

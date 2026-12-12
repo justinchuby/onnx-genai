@@ -4,13 +4,13 @@ use crate::pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 use std::io::{Seek, Write};
 
 impl Engine {
-    fn require_workflow_file_backend(&self) -> anyhow::Result<()> {
+    pub(super) fn workflow_file_identity(&self) -> anyhow::Result<[u8; 32]> {
         self.require_workflow_execution_admitted()?;
         anyhow::ensure!(
             !self.holds_decode_core() && self.decode_backend == EngineDecodeBackend::Native,
             "generic workflow state files require an interpreted Native CPU workflow; use the Native decoder file API for decode-core packages"
         );
-        Ok(())
+        self.workflow.portable_identity()
     }
     /// Write one finite checksummed workflow file. A caller must stage the
     /// writer and atomically publish it; an I/O failure can leave partial bytes.
@@ -21,7 +21,7 @@ impl Engine {
         writer: &mut impl std::io::Write,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<WorkflowStateFileSummary> {
-        self.require_workflow_file_backend()?;
+        self.workflow_file_identity()?;
         let tokens = *self.workflow_sessions.get(&session).with_context(|| format!(
             "cannot write workflow session {session}: source is absent; create the session first"))?;
         self.workflow.write_session_file(
@@ -42,7 +42,7 @@ impl Engine {
         reader: &mut impl std::io::Read,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<WorkflowStateFileSummary> {
-        self.require_workflow_file_backend()?;
+        self.workflow_file_identity()?;
         anyhow::ensure!(
             self.workflow_sessions.contains_key(&target),
             "cannot restore workflow session {target}: destination is absent; create it first"
@@ -77,8 +77,8 @@ impl Engine {
         target: SessionId,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<WorkflowStateFileSummary> {
-        self.require_workflow_file_backend()?;
-        destination.require_workflow_file_backend()?;
+        self.workflow_file_identity()?;
+        destination.workflow_file_identity()?;
         anyhow::ensure!(
             destination.workflow_sessions.contains_key(&target),
             "cannot migrate workflow session {source}: destination session {target} is absent; create it first"
