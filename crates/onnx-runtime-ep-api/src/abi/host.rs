@@ -5037,10 +5037,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires the new and old MLX dylibs, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
-    fn mlx_native_onnx_output_commits_into_a_dedicated_interval() {
+    fn mlx_native_onnx_resident_interval_roundtrip() {
         use std::rc::Rc;
 
-        use super::super::device::execute_interval_fixture as write;
+        use super::super::device::{
+            IntervalFixtureInput, IntervalFixtureUnbind, execute_interval_fixture as write,
+        };
         use onnx_runtime_ir::static_shape;
 
         #[derive(Debug, Default, PartialEq, Eq)]
@@ -5068,9 +5070,14 @@ mod tests {
             wait: unsafe extern "C" fn(*mut c_void) -> i32,
             release: unsafe extern "C" fn(*mut c_void),
             snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+            gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
+            acquire_read: unsafe extern "C" fn(*mut c_void, *const Scope) -> *mut c_void,
+            release_read: unsafe extern "C" fn(*mut c_void),
+            bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
+            unbind_read: extern "C" fn(),
         }
         type Query = unsafe extern "C" fn() -> *const Table;
-        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_write_fixture_v1\0";
+        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_roundtrip_fixture_v1\0";
 
         struct Owner {
             handle: *mut c_void,
@@ -5081,7 +5088,10 @@ mod tests {
         impl Drop for Owner {
             fn drop(&mut self) {
                 // SAFETY: Owns this handle and retains its image through destruction.
-                unsafe { ((*self.table).destroy)(self.handle) };
+                unsafe {
+                    ((*self.table).gate)(self.handle, true);
+                    ((*self.table).destroy)(self.handle);
+                }
             }
         }
         struct Receipt<'a>(&'a Owner, *mut c_void);
@@ -5089,6 +5099,13 @@ mod tests {
             fn drop(&mut self) {
                 // SAFETY: Owns this receipt and borrows the live table image.
                 unsafe { ((*self.0.table).release)(self.1) };
+            }
+        }
+        struct Lease(Rc<Owner>, *mut c_void);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                // SAFETY: The lease is live and the owner keeps the provider loaded.
+                unsafe { ((*self.0.table).release_read)(self.1) };
             }
         }
 
@@ -5130,28 +5147,40 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_ne_bytes)
             .collect();
-        let error = write(&kernel.shared, &input, &[1, 2, 3, 2], 2, 1, |_, _| {
-            panic!("noncontiguous BNSH must be rejected before Compute")
-        })
+        let error = write(
+            &kernel.shared,
+            IntervalFixtureInput::Host(&input),
+            &[1, 2, 3, 2],
+            2,
+            1,
+            |_, _| panic!("noncontiguous BNSH must be rejected before Compute"),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("noncontiguous"));
         assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 0);
 
-        for wrong_receipt in [false, true] {
+        let make_owner = || {
             let mut generation = 0;
             // SAFETY: Size matches the twelve-f32 snapshot and generation is writable.
             let handle = unsafe { ((*table).create)(48, &mut generation) };
             assert!(!handle.is_null() && generation != 0);
-            let owner = Rc::new(Owner {
+            Rc::new(Owner {
                 handle,
                 generation,
                 table,
                 _image: Arc::clone(image),
-            });
-            let binding = Rc::clone(&owner);
-            let result = write(
+            })
+        };
+        let scope_of = |owner: &Owner| Scope {
+            allocation: owner.generation,
+            submission: 1,
+            start: 16,
+            end: 32,
+        };
+        let run = |binding: Rc<Owner>, input, wrong_receipt| {
+            write(
                 &kernel.shared,
-                &input,
+                input,
                 &[3, 2, 1, 2],
                 0,
                 1,
@@ -5162,6 +5191,7 @@ mod tests {
                     // SAFETY: value belongs to the device context of this same
                     // plugin; pointers are borrowed only for this callback.
                     let status = unsafe {
+                        assert_eq!(((*binding.table).gate)(binding.handle, false), 0);
                         ((*binding.table).submit)(
                             binding.handle,
                             ort_api(),
@@ -5180,6 +5210,11 @@ mod tests {
                     let mut scope = Scope::default();
                     // SAFETY: Both the receipt and scope destination are live.
                     unsafe { ((*binding.table).scope)(receipt.1, &mut scope) };
+                    // SAFETY: The receipt scope is live; the command is still gated.
+                    unsafe {
+                        assert!(((*binding.table).acquire_read)(binding.handle, &scope).is_null());
+                        assert_eq!(((*binding.table).gate)(binding.handle, true), 0);
+                    }
                     let expected = Scope {
                         allocation: binding.generation,
                         submission: if wrong_receipt { 2 } else { 1 },
@@ -5199,26 +5234,68 @@ mod tests {
                     }
                     Ok(())
                 },
-            );
-            let mut observed = [73.0_f32; 12];
-            // SAFETY: The destination spans 48 writable bytes; the fixture
-            // refuses snapshots if a write has not been proven.
-            let snapshot =
-                unsafe { ((*table).snapshot)(owner.handle, observed.as_mut_ptr().cast(), 48) };
-            if wrong_receipt {
-                assert!(result.unwrap_err().to_string().contains("quarantined"));
-                assert_ne!(snapshot, 0);
-                assert_eq!(observed, [73.0; 12]);
-                assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 1);
-            } else {
-                result.unwrap();
-                assert_eq!(snapshot, 0);
-                assert_eq!(
-                    observed,
-                    [0.0, 0.0, 0.0, 0.0, 2.0, -4.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0]
-                );
+            )
+        };
+        let producer = make_owner();
+        run(
+            Rc::clone(&producer),
+            IntervalFixtureInput::Host(&input),
+            false,
+        )
+        .unwrap();
+        let scope = scope_of(&producer);
+        let wrong_scope = Scope {
+            start: 0,
+            end: 16,
+            ..scope
+        };
+        // SAFETY: The fixture table borrows this owner and live scopes.
+        let lease = unsafe {
+            assert!(((*table).acquire_read)(producer.handle, &wrong_scope).is_null());
+            ((*table).acquire_read)(producer.handle, &scope)
+        };
+        assert!(!lease.is_null());
+        let lease = Lease(producer, lease);
+        let consumer_input = IntervalFixtureInput::Device(Box::new(move |token| {
+            // SAFETY: The binding owns the lease until the guard unbinds the token.
+            if unsafe { ((*lease.0.table).bind_read)(token, lease.1) } != 0 {
+                return Err(super::super::device::kernel_error(
+                    "could not bind the committed Metal read lease",
+                ));
             }
+            Ok(IntervalFixtureUnbind(Box::new(move || {
+                unsafe { ((*lease.0.table).unbind_read)() };
+            })))
+        }));
+        let consumer = make_owner();
+        run(Rc::clone(&consumer), consumer_input, false).unwrap();
+        let mut observed = [73.0_f32; 12];
+        // SAFETY: Only the final consumer result is copied to Host for its oracle.
+        assert_eq!(
+            unsafe { ((*table).snapshot)(consumer.handle, observed.as_mut_ptr().cast(), 48) },
+            0
+        );
+        assert_eq!(
+            observed,
+            [
+                0.0, 0.0, 0.0, 0.0, 4.0, -8.0, 12.0, 16.0, 0.0, 0.0, 0.0, 0.0
+            ]
+        );
+
+        let uncertain = make_owner();
+        let error = run(
+            Rc::clone(&uncertain),
+            IntervalFixtureInput::Host(&input),
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("quarantined"));
+        // SAFETY: Neither a read nor a new gate may be admitted on this owner.
+        unsafe {
+            assert!(((*table).acquire_read)(uncertain.handle, &scope_of(&uncertain)).is_null());
+            assert_ne!(((*table).gate)(uncertain.handle, false), 0);
         }
+        assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -924,6 +924,8 @@ fn compute_and_flush(
 enum SubmissionInput {
     Staged(HostOrtValue),
     Resident(HostOrtValue),
+    #[cfg(test)]
+    IntervalFixture(IntervalFixtureBind),
 }
 
 enum SubmissionCompletion {
@@ -935,6 +937,25 @@ enum SubmissionCompletion {
 
 #[cfg(test)]
 type IntervalFixtureWrite = Box<dyn FnOnce(&HostOrtValue) -> Result<()>>;
+
+#[cfg(test)]
+type IntervalFixtureBind = Box<dyn FnOnce(*const c_void) -> Result<IntervalFixtureUnbind>>;
+
+#[cfg(test)]
+pub(super) struct IntervalFixtureUnbind(pub(super) Box<dyn FnMut()>);
+
+#[cfg(test)]
+impl Drop for IntervalFixtureUnbind {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+#[cfg(test)]
+pub(super) enum IntervalFixtureInput<'a> {
+    Host(&'a [u8]),
+    Device(IntervalFixtureBind),
+}
 
 fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
     let staging = HostStaging::new(spec)?;
@@ -999,6 +1020,8 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
+    #[cfg(test)]
+    let mut _fixture_binding = None;
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
             SubmissionInput::Resident(value) => value,
@@ -1007,6 +1030,12 @@ fn submit(
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
+            }
+            #[cfg(test)]
+            SubmissionInput::IntervalFixture(bind) => {
+                let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
+                _fixture_binding = Some(bind(buffer.token.cast_const())?);
+                buffer.bind(runtime, spec)?
             }
         };
         device_inputs.push(Some(value));
@@ -1104,7 +1133,7 @@ fn submit(
 #[cfg(test)]
 pub(super) fn execute_interval_fixture(
     shared: &Arc<PluginKernelShared>,
-    input: &[u8],
+    input: IntervalFixtureInput<'_>,
     target_shape: &[usize],
     axis: usize,
     start: usize,
@@ -1133,7 +1162,6 @@ pub(super) fn execute_interval_fixture(
     if expected != output.shape
         || rows == 0
         || start.checked_add(rows).is_none_or(|end| end > target_rows)
-        || input.len() != source.len
     {
         return Err(kernel_error(
             "bind an in-bounds slice matching the compiled output shape",
@@ -1150,10 +1178,21 @@ pub(super) fn execute_interval_fixture(
         .checked_mul(stride)
         .filter(|&offset| offset <= extent && output.len <= extent - offset)
         .ok_or_else(|| kernel_error("resident write exceeds the declared target extent"))?;
+    let input = match input {
+        IntervalFixtureInput::Host(bytes) if bytes.len() == source.len => {
+            stage_input(source, bytes)?
+        }
+        IntervalFixtureInput::Host(_) => {
+            return Err(kernel_error(
+                "bind Host bytes matching the compiled input extent",
+            ));
+        }
+        IntervalFixtureInput::Device(bind) => SubmissionInput::IntervalFixture(bind),
+    };
     submit(
         shared,
         contract,
-        vec![stage_input(source, input)?],
+        vec![input],
         SubmissionCompletion::IntervalFixture(Some(Box::new(move |value| {
             write(value, offset..offset + output_len)
         }))),
