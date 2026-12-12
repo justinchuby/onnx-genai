@@ -262,6 +262,13 @@ Snapshots and captured bindings must remain associated with the capacity
 family member that created them. Qualification requires bitwise continuation
 against a fresh larger run and fault injection before publication.
 
+The test-only Qwen4 producer fixture qualifies the all-visible 8→16 pair
+from one admitted weight source. It rejects 2051→2052 because the smaller
+graph never produced the sparse indexer's pooled history or raw tail. The
+Native CPU fixture stages the qualified pair into a separate owner and
+compares it with a fresh larger run. The normal load and decode paths cannot
+issue or consume this test plan.
+
 ## FP8 KV cache
 
 FP8 KV storage is a property of the *attention operator*, not of the cache
