@@ -7,6 +7,10 @@ const HEADS: usize = 2;
 const WIDTH: usize = 64;
 
 fn graph(kernel_sized: bool) -> Graph {
+    graph_impl(kernel_sized, None)
+}
+
+fn graph_impl(kernel_sized: bool, canonical_keys: Option<bool>) -> Graph {
     let mut g = Graph::new();
     g.ir_version = Some(11);
     g.opset_imports.insert(String::new(), 29);
@@ -26,7 +30,9 @@ fn graph(kernel_sized: bool) -> Graph {
     let new_v = input("new_v", DataType::Float16, update.clone());
     let positions = input("positions", DataType::Int64, vec![1.into(), rows]);
     let q = input("q", DataType::Float32, q_shape.clone());
-    let mask = input("mask", DataType::Bool, mask_shape.clone());
+    let mask = canonical_keys
+        .is_none()
+        .then(|| input("mask", DataType::Bool, mask_shape.clone()));
     let axes = g.create_named_value("axes", DataType::Int64, static_shape([2]));
     g.set_initializer(
         axes,
@@ -78,14 +84,16 @@ fn graph(kernel_sized: bool) -> Graph {
                 "Neg",
             ),
             internal(&mut g, q, "internal_q", DataType::Float32, &q_shape, "Neg"),
-            internal(
-                &mut g,
-                mask,
-                "internal_mask",
-                DataType::Bool,
-                &mask_shape,
-                "Not",
-            ),
+            mask.map(|mask| {
+                internal(
+                    &mut g,
+                    mask,
+                    "internal_mask",
+                    DataType::Bool,
+                    &mask_shape,
+                    "Not",
+                )
+            }),
         )
     };
     let view = g.create_named_value(
@@ -94,6 +102,34 @@ fn graph(kernel_sized: bool) -> Graph {
         vec![1.into(), 1.into(), rows, 1.into()],
     );
     add(&mut g, "Unsqueeze", &[positions, axes], view, None);
+    let mask = mask.unwrap_or_else(|| {
+        let shape = [1, 1, 1, CAPACITY];
+        let keys = g.create_named_value("key_positions", DataType::Int64, static_shape(shape));
+        g.set_initializer(
+            keys,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                shape.to_vec(),
+                (0..CAPACITY)
+                    .flat_map(|i| {
+                        let key = if canonical_keys == Some(false) && i == 0 {
+                            1
+                        } else {
+                            i
+                        };
+                        (key as i64).to_le_bytes()
+                    })
+                    .collect(),
+            ))),
+        );
+        let mask = g.create_named_value(
+            "canonical_mask",
+            DataType::Bool,
+            vec![1.into(), 1.into(), rows, CAPACITY.into()],
+        );
+        add(&mut g, "LessOrEqual", &[keys, view], mask, None);
+        mask
+    });
     let mut casts = Vec::new();
     for (suffix, past, new) in [("k", past_k, new_k), ("v", past_v, new_v)] {
         let shape = g.create_named_value(
@@ -226,6 +262,7 @@ enum TailRoute<'a> {
     Probe(&'a [(&'a str, &'a str)]),
     ProbeExposeUnused,
     Retained,
+    Canonical,
 }
 
 fn run_with_pairs(
@@ -284,7 +321,7 @@ fn run_tail(
     let mut mask = (0..HEADS * rows * CAPACITY)
         .map(|i| {
             let visible = if i / (rows * CAPACITY) == 0 {
-                base - 1
+                base.saturating_sub(1)
             } else {
                 base + i / CAPACITY % rows
             };
@@ -326,6 +363,12 @@ fn run_tail(
         TailRoute::Retained => {
             session.run_host_inputs_with_retained_kv_tails(&inputs, bindings, PAIRS, "positions")
         }
+        TailRoute::Canonical => session.run_host_inputs_with_retained_kv_tails(
+            &inputs[..inputs.len() - 1],
+            bindings,
+            PAIRS,
+            "positions",
+        ),
     }
 }
 
@@ -348,6 +391,8 @@ fn mlx_staged_kv_tail_through_native() {
     );
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let canonical = std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1");
+    let bad_keys = canonical && std::env::var_os("NXRT_CANONICAL_TAIL_BAD_KEYS_TEST").is_some();
     // SAFETY: this test loads the same explicitly selected plugin image as the session.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
     assert!(unsafe {
@@ -355,11 +400,13 @@ fn mlx_staged_kv_tail_through_native() {
             .get::<unsafe extern "C" fn()>(b"nxrt_query_host_kv_tail_v1\0")
             .is_err()
     });
-    assert!(unsafe {
-        image
-            .get::<unsafe extern "C" fn()>(b"nxrt_query_host_retained_kv_tail_v1\0")
-            .is_err()
-    });
+    if canonical {
+        assert!(unsafe {
+            image
+                .get::<unsafe extern "C" fn()>(b"nxrt_query_host_retained_kv_tail_v1\0")
+                .is_ok()
+        });
+    }
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
@@ -410,7 +457,14 @@ fn mlx_staged_kv_tail_through_native() {
             .without_cpu_fallback(),
         );
         let session = crate::InferenceSession::builder()
-            .model_graph(graph(kernel_sized), Arc::new(WeightStore::new()))
+            .model_graph(
+                if canonical {
+                    graph_impl(false, Some(!bad_keys))
+                } else {
+                    graph(kernel_sized)
+                },
+                Arc::new(WeightStore::new()),
+            )
             .execution_provider(plugin)
             .execution_resources(Arc::new(
                 ExecutionResources::new(domain.clone(), resources).unwrap(),
@@ -428,9 +482,15 @@ fn mlx_staged_kv_tail_through_native() {
         let compiled_graph = crate::plugin_shape_graph(partition).unwrap();
         assert_eq!(
             compiled_graph.nodes.len(),
-            if kernel_sized { 10 } else { 20 }
+            if canonical {
+                19
+            } else if kernel_sized {
+                10
+            } else {
+                20
+            }
         );
-        if !kernel_sized {
+        if !kernel_sized && !canonical {
             assert_caller_sized_ir(compiled_graph);
         }
         assert_eq!(
@@ -438,6 +498,17 @@ fn mlx_staged_kv_tail_through_native() {
             Some(kernel_sized)
         );
         for (past, present) in [("past_k", "present_k"), ("past_v", "present_v")] {
+            if canonical {
+                assert_eq!(
+                    crate::plugin_host_retained_kv_tail_rows(partition, past, present, "positions"),
+                    (!bad_keys).then_some(2)
+                );
+                continue;
+            }
+            assert_eq!(
+                crate::plugin_host_retained_kv_tail_rows(partition, past, present, "positions"),
+                None
+            );
             assert_eq!(
                 crate::plugin_staged_caller_sized_kv_tail_rows_for_test(
                     partition,
@@ -487,6 +558,138 @@ fn mlx_staged_kv_tail_through_native() {
     };
     let retained_history = make_retained();
     let exact = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE");
+    if canonical {
+        let mut session = build(true, false);
+        if bad_keys {
+            return;
+        }
+        let loans = retained_history
+            .each_ref()
+            .map(|t| HostTensorRef::from_tensor(t).unwrap());
+        let lost = exact.as_deref() == Ok("lost");
+        let mut batch_logits = Vec::new();
+        for &(base, rows) in if lost {
+            &[(2, 2)][..]
+        } else {
+            &[(2, 2), (2, 1), (0, 1)][..]
+        } {
+            let mut buffers = Vec::from(bind_outputs(&session, rows));
+            let shape = vec![1, HEADS, rows, WIDTH];
+            let mut logits = session
+                .allocate_device_output_binding("logits", DataType::Float32, shape.clone(), shape)
+                .unwrap();
+            logits
+                .write_bytes(0, &vec![0xa5; HEADS * rows * WIDTH * 4])
+                .unwrap();
+            buffers.push(logits);
+            let values = &[3., 5.][..rows];
+            let error = run_tail(
+                &mut session,
+                loans,
+                CAPACITY,
+                values,
+                &mut buffers,
+                TailRoute::Canonical,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("within capacity"), "{error}");
+            assert!(loans.iter().all(HostTensorRef::has_live_retained_backing));
+            for (out, element_bytes) in buffers.iter_mut().zip([2, 2, 4]) {
+                assert_eq!(
+                    out.read_bytes().unwrap(),
+                    vec![0xa5; HEADS * rows * WIDTH * element_bytes]
+                );
+            }
+            let result = run_tail(
+                &mut session,
+                loans,
+                base,
+                values,
+                &mut buffers,
+                TailRoute::Canonical,
+            );
+            if lost {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("injected lost exact retained-tail receipt after Metal commit"),
+                    "{error}"
+                );
+                assert!(loans.iter().all(|loan| !loan.has_live_retained_backing()));
+                let fresh = make_retained();
+                let loans = fresh
+                    .each_ref()
+                    .map(|t| HostTensorRef::from_tensor(t).unwrap());
+                let error = run_tail(
+                    &mut session,
+                    loans,
+                    2,
+                    values,
+                    &mut buffers,
+                    TailRoute::Canonical,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("compiled state is quarantined"), "{error}");
+                for (out, element_bytes) in buffers.iter_mut().zip([2, 2, 4]) {
+                    assert_eq!(
+                        out.read_bytes().unwrap(),
+                        vec![0xa5; HEADS * rows * WIDTH * element_bytes]
+                    );
+                }
+            } else {
+                assert!(result.unwrap().iter().all(Option::is_none));
+                assert_eq!(
+                    buffers[0].read_bytes().unwrap(),
+                    half_rows(rows, |h, r| h as f32 + values[r])
+                );
+                assert_eq!(
+                    buffers[1].read_bytes().unwrap(),
+                    half_rows(rows, |h, r| (h * 8) as f32 + values[r])
+                );
+                let logits = buffers[2].read_bytes().unwrap();
+                for (i, element) in logits.chunks_exact(4).enumerate() {
+                    let h = i / (rows * WIDTH);
+                    let r = i / WIDTH % rows;
+                    let retained = (0..base).map(|p| (h * 16 + p) as f32).sum::<f32>();
+                    let expected = (retained
+                        + values[..=r].iter().map(|v| (h * 8) as f32 + v).sum::<f32>())
+                        / (base + r + 1) as f32;
+                    assert!(
+                        (f32::from_le_bytes(element.try_into().unwrap()) - expected).abs() < 1e-5
+                    );
+                }
+                if rows == 2 {
+                    batch_logits = logits;
+                } else if base != 0 {
+                    let row_bytes = WIDTH * 4;
+                    for (single, pair) in logits
+                        .chunks_exact(row_bytes)
+                        .zip(batch_logits.chunks_exact(2 * row_bytes))
+                    {
+                        assert_eq!(single, &pair[..row_bytes]);
+                    }
+                }
+            }
+        }
+        drop(session);
+        let events: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        let count = |name| events.iter().filter(|e| e["name"] == name).count();
+        assert_eq!(
+            count("mlx.test_staged_kv_tail_exact_submit"),
+            if lost { 1 } else { 3 }
+        );
+        assert_eq!(
+            count("mlx.test_staged_kv_tail_attention"),
+            if lost { 1 } else { 3 }
+        );
+        assert_eq!(
+            count("mlx.test_staged_kv_tail_publication"),
+            if lost { 0 } else { 3 }
+        );
+        return;
+    }
     if matches!(exact.as_deref(), Ok("1" | "fail" | "lost")) {
         let mut session = build(true, false);
         let mut buffers = Vec::from(bind_outputs(&session, 2));
