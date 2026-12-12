@@ -2740,18 +2740,30 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
     let p5 = unsafe { packed.add(row_stride * 5) };
     let p6 = unsafe { packed.add(row_stride * 6) };
     let p7 = unsafe { packed.add(row_stride * 7) };
-    let mut acc_a = vdupq_n_f32(0.0);
-    let mut acc_b = vdupq_n_f32(0.0);
+    let mut acc_a0 = vdupq_n_f32(0.0);
+    let mut acc_b0 = vdupq_n_f32(0.0);
+    let mut acc_a1 = vdupq_n_f32(0.0);
+    let mut acc_b1 = vdupq_n_f32(0.0);
     let zero = vdupq_n_s32(0);
-    unsafe {
-        for b in 0..blocks {
-            let xoff = b * 32;
+    #[inline(always)]
+    unsafe fn pack4_u16(p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8) -> uint16x4_t {
+        unsafe {
+            let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
+            let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
+            let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
+            let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
+            vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+        }
+    }
+    macro_rules! step_block {
+        ($b:expr, $acc_a:expr, $acc_b:expr) => {{
+            let xoff = $b * 32;
             let xh0 = vld1q_s8(x_hi.add(xoff));
             let xh1 = vld1q_s8(x_hi.add(xoff + 16));
             let xl0 = vld1q_s8(x_lo.add(xoff));
             let xl1 = vld1q_s8(x_lo.add(xoff + 16));
-            let xs = *x_scales.add(b);
-            let boff = b * Q8_0_BLOCK_BYTES;
+            let xs = *x_scales.add($b);
+            let boff = $b * Q8_0_BLOCK_BYTES;
 
             let bp0 = p0.add(boff);
             let bp1 = p1.add(boff);
@@ -2762,14 +2774,6 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let bp6 = p6.add(boff);
             let bp7 = p7.add(boff);
 
-            let pack4_u16 =
-                |p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8| -> uint16x4_t {
-                    let s0 = u64::from(u16::from_le_bytes([*p0, *p0.add(1)]));
-                    let s1 = u64::from(u16::from_le_bytes([*p1, *p1.add(1)]));
-                    let s2 = u64::from(u16::from_le_bytes([*p2, *p2.add(1)]));
-                    let s3 = u64::from(u16::from_le_bytes([*p3, *p3.add(1)]));
-                    vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
-                };
             let u_a = pack4_u16(bp0, bp1, bp2, bp3);
             let u_b = pack4_u16(bp4, bp5, bp6, bp7);
             let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
@@ -2789,17 +2793,50 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let r2 = dot_row_sdot!(bp2);
             let r3 = dot_row_sdot!(bp3);
             let dots_a = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
-            acc_a = vfmaq_f32(acc_a, sc_a, vcvtq_f32_s32(dots_a));
+            $acc_a = vfmaq_f32($acc_a, sc_a, vcvtq_f32_s32(dots_a));
 
             let r4 = dot_row_sdot!(bp4);
             let r5 = dot_row_sdot!(bp5);
             let r6 = dot_row_sdot!(bp6);
             let r7 = dot_row_sdot!(bp7);
             let dots_b = vpaddq_s32(vpaddq_s32(r4, r5), vpaddq_s32(r6, r7));
-            acc_b = vfmaq_f32(acc_b, sc_b, vcvtq_f32_s32(dots_b));
+            $acc_b = vfmaq_f32($acc_b, sc_b, vcvtq_f32_s32(dots_b));
+        }};
+    }
+    unsafe {
+        let mut b = 0usize;
+        while b + 2 <= blocks {
+            if b + 6 < blocks {
+                let pf = (b + 6) * Q8_0_BLOCK_BYTES;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    "prfm pldl1strm, [{p4}]",
+                    "prfm pldl1strm, [{p5}]",
+                    "prfm pldl1strm, [{p6}]",
+                    "prfm pldl1strm, [{p7}]",
+                    p0 = in(reg) p0.add(pf),
+                    p1 = in(reg) p1.add(pf),
+                    p2 = in(reg) p2.add(pf),
+                    p3 = in(reg) p3.add(pf),
+                    p4 = in(reg) p4.add(pf),
+                    p5 = in(reg) p5.add(pf),
+                    p6 = in(reg) p6.add(pf),
+                    p7 = in(reg) p7.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            step_block!(b, acc_a0, acc_b0);
+            step_block!(b + 1, acc_a1, acc_b1);
+            b += 2;
         }
-        vst1q_f32(out_a.as_mut_ptr(), acc_a);
-        vst1q_f32(out_b.as_mut_ptr(), acc_b);
+        if b < blocks {
+            step_block!(b, acc_a0, acc_b0);
+        }
+        vst1q_f32(out_a.as_mut_ptr(), vaddq_f32(acc_a0, acc_a1));
+        vst1q_f32(out_b.as_mut_ptr(), vaddq_f32(acc_b0, acc_b1));
     }
 }
 

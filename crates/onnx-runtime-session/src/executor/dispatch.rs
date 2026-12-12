@@ -12,7 +12,7 @@ pub(super) fn validate_graph_metadata_output_shapes(
     node: &Node,
     inputs: &[Option<ValueId>],
     shapes: Vec<Vec<usize>>,
-    resolved: &HashMap<ValueId, Vec<usize>>,
+    resolved: &FastMap<ValueId, Vec<usize>>,
     provider: &str,
 ) -> Result<Vec<Vec<usize>>> {
     let fail = |detail: String| {
@@ -289,7 +289,7 @@ impl Executor {
     pub(super) fn exec_plan_node(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
         capture: OpCaptureTrace<'_>,
@@ -380,7 +380,7 @@ impl Executor {
     /// pay only one `HashSet::is_empty`/`contains` check per node.
     pub(super) fn run_plan_eager(
         &mut self,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
         elided: Option<&HashSet<usize>>,
@@ -557,7 +557,7 @@ impl Executor {
         &mut self,
         schedule: &CaptureSchedule,
         mode: RunMode,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<bool> {
@@ -690,7 +690,7 @@ impl Executor {
     pub(super) fn refill_input_shapes(
         &mut self,
         pi: usize,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) {
         let inputs = &self.plan[pi].inputs;
         let scratch = &mut self.scratch_input_shapes;
@@ -713,7 +713,7 @@ impl Executor {
     pub(super) fn exec_kernel_node(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
         capture: OpCaptureTrace<'_>,
     ) -> Result<()> {
@@ -793,7 +793,6 @@ impl Executor {
         // paged weights now have concrete views and take the normal compute path.
         let has_lazy_inputs = in_infos.iter().any(|info| info.lazy_unresolved);
 
-        let ep = self.ep.clone();
         let artifact_config = self.artifact_config;
         // Eager seam variants are not baked into the installed executable, so
         // evicting one must not reset an otherwise valid segmented graph.
@@ -807,6 +806,7 @@ impl Executor {
         let owns_workspace_lane = self.parent_workspace_policy.is_none();
         let shape_facts = self.kernel_shape_facts[pi];
         let private_host_arena = self.in_private_host_arena();
+        let ep = &self.ep;
         let cache = &mut self.cache;
         let kernel_bindings = &mut self.kernel_bindings;
         let provider_artifact_readiness = &mut self.provider_artifact_readiness;
@@ -821,7 +821,7 @@ impl Executor {
                 .as_deref()
                 .filter(|_| self.workspace_refresh.is_current()),
             executor: self.instance_id,
-            ep: &ep,
+            ep,
             graph: &self.graph,
             external,
             weight_handles: &self.weight_handles,
@@ -1307,7 +1307,7 @@ impl Executor {
         outputs: &[ValueId],
         input_dtypes: &[DataType],
         input_shapes: &[Vec<usize>],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<Vec<usize>>> {
         let node = self.graph.node(node_id);
@@ -2248,7 +2248,7 @@ impl KernelDispatchContext<'_> {
         inputs: &[Option<ValueId>],
         outputs: &[ValueId],
         output_dtypes: &[DataType],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         specs: Vec<onnx_runtime_ep_api::ViewOutput>,
     ) -> Result<()> {
         if specs.len() != outputs.len() {

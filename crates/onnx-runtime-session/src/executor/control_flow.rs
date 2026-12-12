@@ -476,7 +476,7 @@ impl Executor {
     pub(super) fn value_tensor(
         &self,
         vid: ValueId,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<Tensor> {
         let dtype = self.value_dtypes[&vid];
@@ -873,7 +873,7 @@ impl Executor {
         &mut self,
         vid: ValueId,
         tensor: &Tensor,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         if tensor.dtype == DataType::String {
@@ -897,7 +897,7 @@ impl Executor {
         dtype: DataType,
         dims: Vec<usize>,
         bytes: &[u8],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.store_raw_tensor_output(vid, dtype, dims, bytes, resolved, external)
@@ -911,7 +911,7 @@ impl Executor {
         &mut self,
         node_id: NodeId,
         attr_key: &str,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &'scope ExternalBindings<'scope>,
     ) -> Result<PreparedSubgraph<'scope>> {
@@ -1033,7 +1033,7 @@ impl Executor {
     pub(super) fn exec_control_flow(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
@@ -1059,7 +1059,7 @@ impl Executor {
     pub(super) fn exec_if(
         &mut self,
         node: &Node,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
@@ -1195,7 +1195,7 @@ impl Executor {
         node: &Node,
         carried: &[Tensor],
         num_scan: usize,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<OptionalTensorSpecs> {
         let body = self
             .graph
@@ -1322,7 +1322,7 @@ impl Executor {
     pub(super) fn exec_loop(
         &mut self,
         node: &Node,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
@@ -1516,7 +1516,7 @@ impl Executor {
         input_axes: &[usize],
         num_scan_outputs: usize,
         output_axes: &[i64],
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<OptionalTensorSpecs> {
         let body = self
             .graph
@@ -1664,7 +1664,7 @@ impl Executor {
     pub(super) fn exec_scan(
         &mut self,
         node: &Node,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {

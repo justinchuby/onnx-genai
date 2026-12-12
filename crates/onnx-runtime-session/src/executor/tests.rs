@@ -2494,7 +2494,7 @@ impl Kernel for UnconditionalCaptureKernel {
 // concrete shape map. Callers rewrite one node's IR output shape and cached
 // kernel to stage a capture-admission scenario for `node_capture_reason`.
 #[cfg(test)]
-fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, HashMap<ValueId, Vec<usize>>) {
+fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueId, Vec<usize>>) {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
@@ -2538,7 +2538,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, HashMap<ValueI
                 .and_then(|shape| as_static_shape(shape))
                 .map(|shape| (value, shape))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<FastMap<_, _>>();
     let keys = executor
         .plan
         .iter()
@@ -2755,7 +2755,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
     fn legacy_node_capture_reason(
         executor: &Executor,
         pi: usize,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Option<CaptureDecline> {
         let plan = &executor.plan[pi];
         let node = executor.graph.node(plan.node_id);
@@ -2855,7 +2855,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
                 .and_then(|shape| as_static_shape(shape))
                 .map(|shape| (value, shape))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<FastMap<_, _>>();
     let keys = executor
         .plan
         .iter()
@@ -2942,7 +2942,7 @@ fn capture_shapes_seed_unresolved_external_values_without_overwriting_resolved_s
         .outputs
         .insert(ValueId(2), external_value(vec![1, 4, 128, 64]));
 
-    let mut resolved = HashMap::from([(ValueId(0), vec![1, 1])]);
+    let mut resolved: FastMap<_, _> = [(ValueId(0), vec![1, 1])].into_iter().collect();
     external.seed_capture_shapes(&mut resolved);
 
     assert_eq!(resolved[&ValueId(0)], vec![1, 1]);
@@ -21579,7 +21579,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
         &Default::default(),
     )
     .unwrap();
-    let resolved = HashMap::from([(bank, vec![values.len()])]);
+    let resolved: FastMap<_, _> = [(bank, vec![values.len()])].into_iter().collect();
     let external = ExternalBindings::default();
     // Positive control: the former capture-materialization path really copies
     // this bank; pointer checks below would catch retaining that path.

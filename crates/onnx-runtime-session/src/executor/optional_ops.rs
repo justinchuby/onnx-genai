@@ -187,7 +187,7 @@ impl Executor {
         &mut self,
         vid: ValueId,
         op: &str,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<OptionalPayload> {
         if self.sequence_values.contains(&vid) {
@@ -269,7 +269,7 @@ impl Executor {
     pub(super) fn exec_optional_node(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let plan = &self.plan[pi];
