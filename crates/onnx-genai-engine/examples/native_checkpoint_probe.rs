@@ -665,60 +665,102 @@ fn check_rejected_prefix(
     // Rejected token IDs come from the validated prompt, including on models
     // with small vocabularies. Compare full logits against a clean, sequential
     // run with only the accepted prefix and the same continuation token.
-    let draft = [teacher, prompt[0], teacher];
+    let draft = [teacher, prompt[0]];
+    let continuation = [teacher, prompt[0]];
+    let collect_continuation =
+        |native: &mut onnx_genai_engine::native_decode::NativeDecodeSession, base| {
+            continuation
+                .iter()
+                .enumerate()
+                .map(|(i, token)| {
+                    native
+                        .decode_next_logits(std::slice::from_ref(token), base + i)?
+                        .iter()
+                        .next_back()
+                        .map(|row| row.to_vec())
+                        .context("continuation produced no logits")
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
     for accepted in [0, 1] {
         native.reset()?;
         native.decode_next_logits(prompt, 0)?;
-        let snapshot = native.snapshot_recurrent_state_public()?;
-        // Exercise a one-token decode with the retained version still live,
-        // then verify the remainder as one block.
-        native.decode_next_logits(&draft[..1], base)?;
-        let proposed = native.decode(&draft[1..], base + 1)?;
-        ensure!(
-            native.current_len() == base + draft.len() && proposed.len() == draft.len() - 1,
-            "Native verify did not materialize all {} draft positions",
-            draft.len()
-        );
-        native.rollback_recurrent_to_accepted(&snapshot, base, &draft[..accepted])?;
-        drop(snapshot);
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        let staged = if std::env::var("NXRT_STAGED_KV_TAIL_TEST_PROBE").as_deref() == Ok("1") {
+            let (tails, carries) =
+                native.exercise_caller_sized_verify_for_test(&draft, accepted)?;
+            ensure!(
+                tails > 0 && carries > 0,
+                "staged verification must return both compact tails and ordinary carry outputs"
+            );
+            Some((tails, carries))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+        let staged: Option<(usize, usize)> = None;
+        if staged.is_none() {
+            let snapshot = native.snapshot_recurrent_state_public()?;
+            let proposed = native.decode(&draft, base)?;
+            ensure!(
+                native.current_len() == base + draft.len() && proposed.len() == draft.len(),
+                "Native verify did not materialize all {} draft positions",
+                draft.len()
+            );
+            native.rollback_recurrent_to_accepted(&snapshot, base, &draft[..accepted])?;
+        }
         ensure!(
             native.current_len() == base + accepted,
             "rollback published the wrong length"
         );
-        let replayed = native.decode_next_logits(&[teacher], base + accepted)?;
+        let replayed = collect_continuation(native, base + accepted)?;
+        let rolled_back_next_len = native.current_len();
 
         native.reset()?;
         native.decode_next_logits(prompt, 0)?;
         for (index, token) in draft[..accepted].iter().enumerate() {
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            if let Some(expected_counts) = staged {
+                let counts =
+                    native.exercise_caller_sized_verify_for_test(std::slice::from_ref(token), 1)?;
+                ensure!(
+                    counts == expected_counts,
+                    "clean staged replay used different output bindings: {counts:?} versus {expected_counts:?}"
+                );
+                continue;
+            }
             native.decode_next_logits(&[*token], base + index)?;
         }
-        let reference = native.decode_next_logits(&[teacher], base + accepted)?;
-        let actual = replayed
-            .iter()
-            .next_back()
-            .context("rollback produced no logits")?;
-        let expected = reference
-            .iter()
-            .next_back()
-            .context("control produced no logits")?;
+        let reference = collect_continuation(native, base + accepted)?;
+        let clean_next_len = native.current_len();
         ensure!(
-            actual.len() == expected.len(),
-            "rollback changed vocabulary width"
+            rolled_back_next_len == base + accepted + continuation.len()
+                && rolled_back_next_len == clean_next_len,
+            "rollback continuation ended at {rolled_back_next_len}, clean replay ended at {clean_next_len}; expected {}",
+            base + accepted + continuation.len()
         );
-        ensure!(
-            actual
-                .iter()
-                .zip(expected)
-                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
-            "rollback accepting {accepted} of {} draft tokens changed vocabulary logits",
-            draft.len()
-        );
+        for (i, (actual, expected)) in replayed.iter().zip(&reference).enumerate() {
+            ensure!(
+                actual.len() == expected.len(),
+                "rollback changed vocabulary width at continuation row {i}"
+            );
+            ensure!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                "rollback accepting {accepted} of {} draft tokens changed vocabulary logits at continuation row {i}",
+                draft.len()
+            );
+        }
         println!(
             "{}",
             serde_json::json!({
                 "phase":"rejected_prefix", "base":base, "draft":draft.len(),
-                "accepted":accepted, "next_len":native.current_len(),
-                "vocab_logits":actual.len(), "bitwise":true
+                "accepted":accepted, "rolled_back_next_len":rolled_back_next_len,
+                "clean_next_len":clean_next_len,
+                "vocab_logits":replayed.iter().map(Vec::len).sum::<usize>(),
+                "continuation_rows":replayed.len(), "staged_tails_and_carries":staged, "bitwise":true
             })
         );
     }

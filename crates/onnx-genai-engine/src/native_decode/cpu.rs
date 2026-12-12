@@ -911,6 +911,7 @@ impl NativeDecodeSession {
             "Native verification exceeds the Host position range; reduce the draft width",
         )?;
         let mut plans = Vec::new();
+        let mut output_policy = None;
         for (present, past) in &self.present_to_past {
             let Some(state) = self.state_bindings.get(past) else {
                 return Ok(None);
@@ -918,8 +919,8 @@ impl NativeDecodeSession {
             let Some(tensor) = self.past.get(past) else {
                 return Ok(None);
             };
-            let limit = match state.verify_state {
-                state_bindings::VerifyState::CompactKv(limit) => limit as usize,
+            let (limit, policy) = match state.verify_state {
+                state_bindings::VerifyState::CompactKv(limit, policy) => (limit as usize, policy),
                 state_bindings::VerifyState::WholeReplacement => continue,
                 state_bindings::VerifyState::Unsupported => {
                     tracing::debug!(
@@ -930,6 +931,15 @@ impl NativeDecodeSession {
                     return Ok(None);
                 }
             };
+            if output_policy
+                .replace(policy)
+                .is_some_and(|prior| prior != policy)
+            {
+                tracing::debug!(
+                    "compact Native KV verification declined: bindings mix incompatible compiled output policies"
+                );
+                return Ok(None);
+            }
             let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
                 return Ok(None);
             };
@@ -967,15 +977,17 @@ impl NativeDecodeSession {
             return Ok(None);
         }
         let owned = self.prepare_cpu_step_inputs(draft, base, total, &[], false)?;
-        let positions = owned
-            .iter()
-            .find(|(name, _)| name == position_name)
-            .map(|(_, tensor)| tensor);
-        if !positions
-            .is_some_and(|positions| NativeCpuVerifyTail::verify_positions(positions, base, rows))
-        {
+        let Some((owned_position_name, positions)) =
+            owned.iter().find(|(name, _)| name == position_name)
+        else {
             tracing::debug!(
-                "compact Native KV verification declined: position input '{position_name}' does not name a contiguous append at {base}"
+                "compact Native KV verification declined: prepared inputs omit position input '{position_name}'"
+            );
+            return Ok(None);
+        };
+        if !NativeCpuVerifyTail::verify_positions(positions, base, rows) {
+            tracing::debug!(
+                "compact Native KV verification declined: position input '{owned_position_name}' does not name a contiguous append at {base}"
             );
             return Ok(None);
         }
@@ -1011,7 +1023,29 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(total),
             crate::execution_metrics::ForwardRows(1),
         );
-        let result = self.session.run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        let result = if output_policy == Some(state_bindings::VerifyOutputPolicy::CallerSizedProbe)
+        {
+            let pairs: Vec<_> = plans
+                .iter()
+                .map(|(past, present, ..)| (past.as_str(), present.as_str()))
+                .collect();
+            self.session
+                .run_host_inputs_with_caller_sized_kv_tails_for_test(
+                    &inputs,
+                    &mut outputs,
+                    &pairs,
+                    owned_position_name,
+                )
+        } else {
+            self.session
+                .run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+        };
+        #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+        let result = self
+            .session
+            .run_host_inputs_with_device_bindings(&inputs, &mut outputs);
+        let result = result
             .context("run Native compact KV verification; committed history was not lent for writing, recreate the provider if completion failed")?;
         forward.completed();
         let mut tails = Vec::with_capacity(plans.len());
@@ -1052,6 +1086,7 @@ impl NativeDecodeSession {
                 });
                 continue;
             }
+
             let Some(tensor) = tensor else {
                 bail!(
                     "compact Native verification omitted output '{}'; return every unbound graph output",
@@ -1097,6 +1132,43 @@ impl NativeDecodeSession {
                 conditioning,
             },
         )))
+    }
+
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    #[doc(hidden)]
+    pub fn exercise_caller_sized_verify_for_test(
+        &mut self,
+        draft: &[TokenId],
+        accepted: usize,
+    ) -> anyhow::Result<(usize, usize)> {
+        anyhow::ensure!(
+            self.present_to_past
+                .values()
+                .any(
+                    |past| self.state_bindings.get(past).is_some_and(|b| matches!(
+                        b.verify_state,
+                        state_bindings::VerifyState::CompactKv(
+                            _,
+                            state_bindings::VerifyOutputPolicy::CallerSizedProbe
+                        )
+                    ))
+                ),
+            "caller-sized staged verification has no certified Native state bindings; inspect the compiled writer proofs and load a staged probe plugin"
+        );
+        if let Some((present, past)) = self.present_to_past.iter().find(|(_, past)| {
+            self.state_bindings
+                .get(past)
+                .is_none_or(|b| matches!(b.verify_state, state_bindings::VerifyState::Unsupported))
+        }) {
+            bail!(
+                "caller-sized staged verification cannot prove state '{past}' -> '{present}'; check the decoder state declarations and the compiled writer topology"
+            );
+        }
+        let (_, staged) = self.stage_cpu_verify_tail(draft, self.current_len)?
+            .context("caller-sized staged verification declined the real draft; inspect Native state admission and compiled output limits")?;
+        let counts = (staged.tails.len(), staged.replacements.len());
+        self.finish_cpu_verify_tail(staged, accepted)?;
+        Ok(counts)
     }
 
     pub(crate) fn finish_cpu_verify_tail(

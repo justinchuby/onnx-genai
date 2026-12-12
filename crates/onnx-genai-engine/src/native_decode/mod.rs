@@ -1500,7 +1500,7 @@ impl NativeDecodeSession {
             binding.single_slot_alias
                 || matches!(
                     binding.verify_state,
-                    state_bindings::VerifyState::CompactKv(_)
+                    state_bindings::VerifyState::CompactKv(..)
                 )
         })
     }

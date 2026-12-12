@@ -27,9 +27,15 @@ pub(super) enum ExactCpuUpdate {
 
 #[derive(Clone, Copy)]
 pub(super) enum VerifyState {
-    CompactKv(u32),
+    CompactKv(u32, VerifyOutputPolicy),
     WholeReplacement,
     Unsupported,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyOutputPolicy {
+    KernelSized,
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    CallerSizedProbe,
 }
 enum SeedBytes {
     Scalar(Vec<u8>),
@@ -51,7 +57,7 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 // Admit only an actual compiled partition whose state output is a Scatter
 // of its own input. The only source of indices is the decoder's position port.
 fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
-    let producer = fixed_kv_partition(graph, past, present, positions, true)?;
+    let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
     onnx_runtime_session::plugin_supports_host_alias(producer, past, present, positions, 2, 1)
         .then_some(())
 }
@@ -62,6 +68,7 @@ fn fixed_kv_partition<'a>(
     present: &str,
     positions: &str,
     single_slot: bool,
+    shared_tail_shape: bool,
 ) -> Option<&'a onnx_runtime_ir::Node> {
     let past_id = graph
         .inputs
@@ -95,7 +102,15 @@ fn fixed_kv_partition<'a>(
     // formal inputs. For compact verification, consult the executable graph
     // to distinguish those constants from real overridable graph inputs.
     let constant_graph = if single_slot { body } else { graph };
-    fixed_kv_body(body, constant_graph, input, output, positions, single_slot)?;
+    fixed_kv_body(
+        body,
+        constant_graph,
+        input,
+        output,
+        positions,
+        single_slot,
+        shared_tail_shape,
+    )?;
     Some(graph.node(producer))
 }
 
@@ -108,7 +123,7 @@ fn has_capture(graph: &Graph, value: ValueId) -> bool {
 
 #[cfg(test)]
 fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &str) -> Option<()> {
-    fixed_kv_body(body, body, input, output, positions, true)
+    fixed_kv_body(body, body, input, output, positions, true, false)
 }
 
 fn fixed_kv_body(
@@ -118,6 +133,7 @@ fn fixed_kv_body(
     output: ValueId,
     positions: &str,
     single_slot: bool,
+    shared_tail_shape: bool,
 ) -> Option<()> {
     use onnx_runtime_ir::Attribute;
 
@@ -242,8 +258,17 @@ fn fixed_kv_body(
                 if !shape.is_default_domain()
                     || !shape.overload.is_empty()
                     || shape.op_type != "Shape"
-                    || shape.inputs != [Some(*updates)]
                     || !shape.attributes.is_empty()
+                {
+                    return None;
+                }
+                let [Some(shape_source)] = shape.inputs.as_slice() else {
+                    return None;
+                };
+                if shape_source != updates
+                    && (!shared_tail_shape
+                        || body.value(*shape_source).tensor_shape()?
+                            != body.value(*updates).tensor_shape()?)
                 {
                     return None;
                 }
@@ -584,7 +609,7 @@ impl NativeStateBindings {
                 && positions.is_some_and(|positions| {
                     fixed_slot_partition(session.graph(), input, output, positions).is_some()
                 });
-            let verify_tail_rows = positions
+            let verify_contract = positions
                 .filter(|_| {
                     fixed_kv
                         && meta.dtype == DataType::Float16
@@ -594,12 +619,28 @@ impl NativeStateBindings {
                         })
                 })
                 .and_then(|positions| {
-                    let node =
-                        fixed_kv_partition(session.graph(), input, output, positions, false)?;
-                    onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions)
+                    if let Some(rows) = fixed_kv_partition(
+                        session.graph(), input, output, positions, false, false,
+                    )
+                    .and_then(|node| onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions))
+                    {
+                        return Some((rows, VerifyOutputPolicy::KernelSized));
+                    }
+                    #[cfg(feature = "staged-kv-tail-test-probe")]
+                    {
+                        let node = fixed_kv_partition(
+                            session.graph(), input, output, positions, false, true,
+                        )?;
+                        return onnx_runtime_session::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                            node, input, output, positions,
+                        )
+                        .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe));
+                    }
+                    #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+                    None
                 });
-            let verify_state = match verify_tail_rows {
-                Some(rows) => VerifyState::CompactKv(rows),
+            let verify_state = match verify_contract {
+                Some((rows, policy)) => VerifyState::CompactKv(rows, policy),
                 None if matches!(update, StateUpdate::Replace)
                     && declared.is_some_and(|(group, _)| {
                         matches!(group.kind, StateKind::Recurrent | StateKind::Encoder)
@@ -1235,7 +1276,7 @@ mod fixed_slot_tests {
             .execution_provider(plugin)
             .option("optimization", "none")
             .build()?;
-        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false)
+        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false, false)
             .with_context(|| {
                 let describe = |graph: &Graph| {
                     graph.nodes.values().map(|node| {
@@ -1363,7 +1404,7 @@ mod fixed_slot_tests {
             verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::FullAttention)?;
         assert!(matches!(
             decoder.state_bindings.get("past").unwrap().verify_state,
-            VerifyState::CompactKv(3)
+            VerifyState::CompactKv(3, VerifyOutputPolicy::KernelSized)
         ));
         assert!(matches!(
             decoder.state_bindings.get("counter").unwrap().verify_state,
@@ -1393,23 +1434,49 @@ mod fixed_slot_tests {
                 .unwrap();
             let present = graph.outputs[0];
             assert_eq!(
-                fixed_kv_body(&graph, &graph, past, present, "positions", false).is_some(),
+                fixed_kv_body(&graph, &graph, past, present, "positions", false, false).is_some(),
                 expected
             );
             if expected {
                 let mut graph = graph;
                 let scatter = graph.node(graph.value(present).producer.unwrap());
                 let indices = scatter.inputs[1].unwrap();
+                let updates = scatter.inputs[2].unwrap();
                 let expand_id = graph.value(indices).producer.unwrap();
                 let expand = graph.node(expand_id);
                 let original_target = expand.inputs[1];
                 let unsqueeze =
                     graph.node(graph.value(expand.inputs[0].unwrap()).producer.unwrap());
                 let axes = unsqueeze.inputs[1].unwrap();
+                let shape_id = graph.value(original_target.unwrap()).producer.unwrap();
+                let update_shape = graph.value(updates).tensor_shape().unwrap().clone();
+                let equivalent = graph.create_value(DataType::Float32, update_shape);
+                graph.node_mut(shape_id).inputs[0] = Some(equivalent);
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
+                        .is_some()
+                );
+                let narrow = graph.create_value(
+                    DataType::Float16,
+                    onnx_runtime_ir::static_shape([1, 1, 2, 2]),
+                );
+                graph.node_mut(shape_id).inputs[0] = Some(narrow);
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
+                        .is_none()
+                );
+                graph.node_mut(shape_id).inputs[0] = Some(updates);
                 let target =
                     graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
                 graph.node_mut(expand_id).inputs[1] = Some(target);
-                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
                 graph.node_mut(expand_id).inputs[1] = original_target;
                 graph.set_initializer(
                     axes,
@@ -1421,7 +1488,10 @@ mod fixed_slot_tests {
                         ),
                     )),
                 );
-                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
             }
         }
         Ok(())
