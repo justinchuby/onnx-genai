@@ -134,6 +134,10 @@ impl HybridCausalLMTask {
                     let mut cache = group(format!("hybrid.{i}.fixed_kv"), vec![k, v], false);
                     cache.kind = onnx_genai_metadata::StateKind::FullAttention;
                     cache.layout = "head_major_bnsh".into();
+                    // The fixed graph scatters at the supplied positions and
+                    // attention consumes the updated tables. Runtimes may bind
+                    // each pair together when they own the backing exclusively.
+                    cache.aliasing = StateAliasing::Permitted;
                     groups.push(cache);
                     let (pooled_keys, tail) = if fixed_sparse_qsa {
                         let (pooled_keys, pooled_port) = port(

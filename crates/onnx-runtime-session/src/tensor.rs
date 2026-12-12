@@ -1936,7 +1936,8 @@ impl Tensor {
         self.host_tensor_allocator()?.copy_tensor(&self)
     }
 
-    pub(crate) fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
+    /// Borrow the bytes of an exclusively owned numeric Host allocation.
+    pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
         if !self.device.is_host_accessible() || self.import_guard.is_some() {
             return Err(SessionError::Internal("mutable host backing requires a uniquely owned host allocation without foreign import guards".into()));
         }
