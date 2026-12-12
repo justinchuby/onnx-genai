@@ -8228,11 +8228,23 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
     let shapes = |ports: &[ValueId]| {
         ports
             .iter()
-            .map(|&id| Ok((graph.value(id).dtype, logical_shape(graph, id)?)))
+            .map(|&id| {
+                let dtype = graph.value(id).dtype;
+                let shape = logical_shape(graph, id)?;
+                let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &shape)
+                    .ok_or_else(|| invalid("whole graph boundary byte size overflows"))?;
+                Ok((dtype, shape, bytes))
+            })
             .collect::<Result<Vec<_>>>()
     };
-    let input_shapes = shapes(&graph.inputs)?;
-    let output_shapes = shapes(&graph.outputs)?;
+    let input_meta = shapes(&graph.inputs)?;
+    let output_meta = shapes(&graph.outputs)?;
+    let input_bytes: Vec<usize> = input_meta.iter().map(|(_, _, b)| *b).collect();
+    let output_bytes: Vec<usize> = output_meta.iter().map(|(_, _, b)| *b).collect();
+    let input_shapes: Vec<(DataType, Vec<usize>)> =
+        input_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
+    let output_shapes: Vec<(DataType, Vec<usize>)> =
+        output_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
     let (executable, checked, bindings, row_bindings) = compile_graph(&device, graph, chunk_limit)?;
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
@@ -8321,7 +8333,9 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
     }
     Ok(GraphKernel {
         input_shapes,
+        input_bytes,
         output_shapes,
+        output_bytes,
         mapped_slots,
         is_mapped_slot,
         is_compact_bank,
@@ -8371,7 +8385,9 @@ enum StateKind {
 
 struct GraphKernel {
     input_shapes: Vec<(DataType, Vec<usize>)>,
+    input_bytes: Vec<usize>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
+    output_bytes: Vec<usize>,
     mapped_slots: Vec<usize>,
     is_mapped_slot: Vec<bool>,
     is_compact_bank: Vec<bool>,
@@ -8442,7 +8458,12 @@ impl Kernel for GraphKernel {
                 "whole graph boundary arity differs from the compiled model",
             ));
         }
-        for (slot, (input, (dtype, shape))) in inputs.iter().zip(&self.input_shapes).enumerate() {
+        for (slot, ((input, (dtype, shape)), &bytes)) in inputs
+            .iter()
+            .zip(&self.input_shapes)
+            .zip(&self.input_bytes)
+            .enumerate()
+        {
             if input.dtype != *dtype
                 || input.shape != shape
                 || input.is_absent()
@@ -8453,9 +8474,20 @@ impl Kernel for GraphKernel {
                     "whole graph input {slot} must be dense host {dtype:?} {shape:?}"
                 )));
             }
-            input.validate()?;
+            if input.byte_offset != 0
+                || (bytes > 0
+                    && (input.data.0.is_null()
+                        || bytes > isize::MAX as usize
+                        || (input.data.0 as usize).checked_add(bytes).is_none()))
+            {
+                input.validate()?;
+            }
         }
-        for (slot, (output, (dtype, shape))) in outputs.iter().zip(&self.output_shapes).enumerate()
+        for (slot, ((output, (dtype, shape)), &bytes)) in outputs
+            .iter()
+            .zip(&self.output_shapes)
+            .zip(&self.output_bytes)
+            .enumerate()
         {
             if output.dtype != *dtype
                 || output.shape != shape
@@ -8467,7 +8499,14 @@ impl Kernel for GraphKernel {
                     "whole graph output {slot} must be dense host {dtype:?} {shape:?}"
                 )));
             }
-            output.validate()?;
+            if output.byte_offset != 0
+                || (bytes > 0
+                    && (output.data.0.is_null()
+                        || bytes > isize::MAX as usize
+                        || (output.data.0 as usize).checked_add(bytes).is_none()))
+            {
+                output.validate()?;
+            }
         }
         let mut execution = self
             .execution
