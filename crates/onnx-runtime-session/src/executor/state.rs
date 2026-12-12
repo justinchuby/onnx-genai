@@ -491,12 +491,12 @@ pub(crate) struct Executor {
     /// One device buffer per backed value. Static values are allocated once at
     /// build; dynamic (symbol-shaped) values are allocated per run and cached
     /// here so a run whose resolved shape is unchanged reuses the allocation.
-    pub(super) buffers: HashMap<ValueId, DeviceBuffer>,
+    pub(super) buffers: FastMap<ValueId, DeviceBuffer>,
     pub(super) string_initializers: HashMap<ValueId, Tensor>,
     pub(super) string_values: HashMap<ValueId, Tensor>,
     /// The concrete shape each live buffer in [`Self::buffers`] is currently
     /// sized for — the reuse key for run-scoped buffers.
-    pub(super) buffer_shapes: HashMap<ValueId, Vec<usize>>,
+    pub(super) buffer_shapes: FastMap<ValueId, Vec<usize>>,
     /// Owned input buffers parked for the duration of one run while
     /// [`Self::buffers`] instead holds a read-only *borrowed* handle over the
     /// caller's host tensor (see `prepare_run_buffers`). Always drained back into
@@ -607,12 +607,12 @@ pub(crate) struct Executor {
     /// a strided view aliasing another value's buffer (a layout/movement-op
     /// output such as `Slice`) rather than an owner in [`Self::buffers`]. Built
     /// during the run loop and cleared at the start of every run.
-    pub(super) views: HashMap<ValueId, ValueView>,
+    pub(super) views: FastMap<ValueId, ValueView>,
     /// Run-scoped set of buffer-owning value ids that have ≥1 live view alias.
     /// A pinned buffer must not be reused or deallocated for the remainder of
     /// the run (conservative liveness: a source buffer outlives every view that
     /// aliases it, guaranteeing no use-after-free). Cleared each run.
-    pub(super) pinned: HashSet<ValueId>,
+    pub(super) pinned: FastSet<ValueId>,
     /// Value ids whose runtime value is a **sequence of tensors** rather than a
     /// single tensor (produced by `SequenceEmpty`/`SequenceConstruct`/
     /// `SequenceInsert`/`SequenceErase`/`SplitToSequence`). Computed once at
@@ -632,7 +632,7 @@ pub(crate) struct Executor {
     /// sequence elements clone the owner Arc. At the next run boundary, after
     /// all sequence handles are cleared, the unique owner is restored to
     /// `buffers` before any input/output can be mutated.
-    pub(super) shared_buffers: HashMap<ValueId, Arc<TensorBackingOwner>>,
+    pub(super) shared_buffers: FastMap<ValueId, Arc<TensorBackingOwner>>,
     /// Run-scoped storage for sequence values: `value id → SequenceValue`. A
     /// [`SequenceValue`] holds its elements as `Arc`-shared immutable tensors,
     /// so a sequence op that inserts/erases/etc. shares element `Arc`s with the

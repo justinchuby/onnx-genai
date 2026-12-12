@@ -170,25 +170,6 @@ impl OwnedInput {
 /// allocation, so the allocator name remains authoritative for known device
 /// allocators. Unknown non-CPU kinds stay non-host-accessible via `Custom`;
 /// guessing CPU would make a later shape-data read undefined behavior.
-unsafe fn value_device(
-    api: &ort::OrtApi,
-    value: *const ort::OrtValue,
-    input_index: usize,
-) -> Result<DeviceId, String> {
-    let get_memory_info = api
-        .GetTensorMemoryInfo
-        .ok_or("OrtApi.GetTensorMemoryInfo is null")?;
-    let mut memory_info = std::ptr::null();
-    crate::dispatch_probe::ort_call();
-    let status = unsafe { get_memory_info(value, &mut memory_info) };
-    if !status.is_null() || memory_info.is_null() {
-        return Err(format!(
-            "GetTensorMemoryInfo failed for input {input_index}"
-        ));
-    }
-    unsafe { device_from_memory_info(api, memory_info, format_args!("input {input_index}")) }
-}
-
 fn raw_device_type_code<T>(
     raw_device_type: T,
     context: impl std::fmt::Display,
@@ -341,6 +322,9 @@ pub(crate) unsafe fn read_inputs_into(
         );
     }
     let get_tensor_data = api.GetTensorData.ok_or("OrtApi.GetTensorData is null")?;
+    let get_memory_info = api
+        .GetTensorMemoryInfo
+        .ok_or("OrtApi.GetTensorMemoryInfo is null")?;
 
     let mut input_count: usize = 0;
     crate::dispatch_probe::ort_call();
@@ -359,6 +343,8 @@ pub(crate) unsafe fn read_inputs_into(
         "read_inputs_into was handed a dirty buffer"
     );
     inputs.reserve(input_count);
+    let mut cached_mem_info: *const ort::OrtMemoryInfo = std::ptr::null();
+    let mut cached_device = DeviceId::cpu();
     for i in 0..input_count {
         let mut value: *const ort::OrtValue = std::ptr::null();
         crate::dispatch_probe::ort_call();
@@ -479,7 +465,21 @@ pub(crate) unsafe fn read_inputs_into(
             &shape,
             format_args!("input {i} dtype {dtype:?} shape {shape:?}"),
         )?;
-        let device = unsafe { value_device(api, value, i) }?;
+        let mut memory_info = std::ptr::null();
+        crate::dispatch_probe::ort_call();
+        let status = unsafe { get_memory_info(value, &mut memory_info) };
+        if !status.is_null() || memory_info.is_null() {
+            return Err(format!("GetTensorMemoryInfo failed for input {i}"));
+        }
+        let device = if memory_info == cached_mem_info {
+            cached_device
+        } else {
+            let resolved =
+                unsafe { device_from_memory_info(api, memory_info, format_args!("input {i}")) }?;
+            cached_mem_info = memory_info;
+            cached_device = resolved;
+            resolved
+        };
 
         inputs.push(OwnedInput {
             data_ptr: data,

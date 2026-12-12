@@ -2003,7 +2003,7 @@ impl Executor {
 /// the caller. The returned views borrow shape/stride storage; SSA and the
 /// checked in-place capability establish safe input/output aliasing.
 fn build_output_bindings<'o>(
-    buffers: &mut HashMap<ValueId, DeviceBuffer>,
+    buffers: &mut FastMap<ValueId, DeviceBuffer>,
     outputs: &[ValueId],
     output_shapes: &'o [Vec<usize>],
     out_strides: &'o [Vec<i64>],
@@ -2012,7 +2012,9 @@ fn build_output_bindings<'o>(
 ) -> Result<SmallVec<[TensorMut<'o>; 8]>> {
     let mut outs = SmallVec::new();
     for (index, &vid) in outputs.iter().enumerate() {
-        let (ptr, len, device) = if let Some(value) = external.outputs.get(&vid) {
+        let (ptr, len, device) = if !external.outputs.is_empty()
+            && let Some(value) = external.outputs.get(&vid)
+        {
             (value.ptr as *mut std::ffi::c_void, value.len, value.device)
         } else {
             let buffer = buffers.get_mut(&vid).ok_or_else(|| {
@@ -2162,11 +2164,11 @@ struct KernelDispatchContext<'a> {
     weight_handles: &'a HashMap<ValueId, WeightHandle>,
     expert_region_candidates:
         &'a HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
-    buffers: &'a mut HashMap<ValueId, DeviceBuffer>,
-    buffer_shapes: &'a mut HashMap<ValueId, Vec<usize>>,
-    shared_buffers: &'a mut HashMap<ValueId, Arc<TensorBackingOwner>>,
-    views_meta: &'a mut HashMap<ValueId, ValueView>,
-    pinned: &'a mut HashSet<ValueId>,
+    buffers: &'a mut FastMap<ValueId, DeviceBuffer>,
+    buffer_shapes: &'a mut FastMap<ValueId, Vec<usize>>,
+    shared_buffers: &'a mut FastMap<ValueId, Arc<TensorBackingOwner>>,
+    views_meta: &'a mut FastMap<ValueId, ValueView>,
+    pinned: &'a mut FastSet<ValueId>,
     /// Stale view-owner buffers parked here instead of freed while a captured
     /// segment is being recorded (freeing synchronizes, which stream capture
     /// forbids). Flushed by the caller once capture closes. See
@@ -2884,7 +2886,7 @@ mod output_binding_tests {
         );
         let shapes = [vec![2]];
         let strides = [vec![2]];
-        let mut buffers = HashMap::new();
+        let mut buffers = FastMap::default();
         let mut views = build_output_bindings(
             &mut buffers,
             &[value],
@@ -2911,7 +2913,7 @@ mod output_binding_tests {
         let ep = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
         for missing_second in [true, false] {
             let outputs = [ValueId(0), ValueId(1)];
-            let mut buffers = HashMap::new();
+            let mut buffers = FastMap::default();
             buffers.insert(outputs[0], ep.allocate(16, 64).unwrap());
             if !missing_second {
                 buffers.insert(outputs[1], ep.allocate(16, 64).unwrap());
