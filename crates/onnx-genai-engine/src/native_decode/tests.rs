@@ -2407,11 +2407,7 @@ fn native_cuda_independent_checkpoint_restores_overwritten_kv_in_place() -> anyh
     native.decode(&[11], 3)?;
     write(&mut native, 2.0)?;
     let later = native.capture_cuda_session_boundary(identity)?;
-    for (checkpoint, len, value) in [
-        (&earlier, 3, 1.0_f32),
-        (&later, 4, 2.0),
-        (&earlier, 3, 1.0),
-    ] {
+    for (checkpoint, len, value) in [(&earlier, 3, 1.0_f32), (&later, 4, 2.0), (&earlier, 3, 1.0)] {
         native.restore_cuda_session_boundary(identity, checkpoint)?;
         assert_eq!(native.current_len(), len);
         assert_eq!(bytes(&mut native)?, value.to_ne_bytes());
@@ -2419,7 +2415,11 @@ fn native_cuda_independent_checkpoint_restores_overwritten_kv_in_place() -> anyh
     }
     {
         let _failure = cuda::fail_cuda_fixed_completion(false);
-        assert!(native.restore_cuda_session_boundary(identity, &later).is_err());
+        assert!(
+            native
+                .restore_cuda_session_boundary(identity, &later)
+                .is_err()
+        );
     }
     assert_eq!(native.current_len(), 3);
     assert_eq!(bytes(&mut native)?, 1.0_f32.to_ne_bytes());

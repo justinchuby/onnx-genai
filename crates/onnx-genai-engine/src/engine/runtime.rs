@@ -967,13 +967,13 @@ impl NativeDecoderTurnParticipant {
         };
         let proposer_undo = (native.supports_past_snapshots()
             || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
-            .then(|| {
-                super::native_proposer_state::NativeProposerState::capture(
-                    engine.native_proposer.as_ref(),
-                )
-            })
-            .transpose()
-            .context("admit the complete Native proposer undo boundary before executing a turn")?;
+        .then(|| {
+            super::native_proposer_state::NativeProposerState::capture(
+                engine.native_proposer.as_ref(),
+            )
+        })
+        .transpose()
+        .context("admit the complete Native proposer undo boundary before executing a turn")?;
         Ok(Self {
             node_undo,
             proposer_undo,

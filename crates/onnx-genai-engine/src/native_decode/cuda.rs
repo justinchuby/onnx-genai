@@ -6567,8 +6567,13 @@ impl DecodeCudaState {
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(
-                self.csa_record_binding_range.len() + self.fixed_state_binding_range.len()
-                    + if complete { 1 + self.kv_binding_range.len() } else { 0 },
+                self.csa_record_binding_range.len()
+                    + self.fixed_state_binding_range.len()
+                    + if complete {
+                        1 + self.kv_binding_range.len()
+                    } else {
+                        0
+                    },
             )
             .with_context(|| format!("allocate fixed-state {role} journal"))?;
         for index in dense.chain(self.snapshot_state_indices()) {
@@ -6786,9 +6791,7 @@ impl DecodeCudaState {
         materialized_len: usize,
     ) -> anyhow::Result<CudaFixedStateSnapshot> {
         anyhow::ensure!(
-            self.batch == 1
-                && self.logical_len == materialized_len
-                && !self.kv_commits_on_demand,
+            self.batch == 1 && self.logical_len == materialized_len && !self.kv_commits_on_demand,
             "independent CUDA checkpoints require a single materialized row and fully allocated KV bindings; batched and demand-mapped owners cannot export a complete device boundary"
         );
         anyhow::ensure!(
@@ -6941,11 +6944,8 @@ impl DecodeCudaState {
             let mask = &self.bindings[0];
             let bytes = checked_shape_bytes(mask.physical_shape(), mask.dtype)
                 .context("CUDA attention-mask undo byte count")?;
-            mask.snapshot_device_into(
-                mask_undo.buffer_mut(),
-                bytes,
-            )
-            .context("snapshot CUDA attention mask before state rollback")?;
+            mask.snapshot_device_into(mask_undo.buffer_mut(), bytes)
+                .context("snapshot CUDA attention mask before state rollback")?;
         }
         for (index, undo) in &mut undo_scratch {
             let index = *index;
@@ -7019,10 +7019,7 @@ impl DecodeCudaState {
                 .context("CUDA attention-mask undo byte count");
             match bytes {
                 Ok(bytes) => {
-                    if let Err(error) = mask.restore_device_from(
-                        mask_undo.buffer(),
-                        bytes,
-                    ) {
+                    if let Err(error) = mask.restore_device_from(mask_undo.buffer(), bytes) {
                         undo_errors.push(
                             anyhow::Error::from(error).context(
                                 "restore CUDA attention mask after state rollback failure",

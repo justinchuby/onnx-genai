@@ -262,7 +262,9 @@ impl Engine {
                             .poison = Some(format!("{error:#}"));
                         self.native_active_session = None;
                     }
-                    return Err(error.context(format!("restore CUDA checkpoint for session {target}")));
+                    return Err(
+                        error.context(format!("restore CUDA checkpoint for session {target}"))
+                    );
                 }
             }
         }
