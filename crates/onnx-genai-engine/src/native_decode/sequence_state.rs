@@ -71,7 +71,7 @@ impl SequenceState {
         Self::require_source(decoder)?;
         Self::admit(decoder)?;
         let len = decoder.current_len;
-        if let Some(compact) = &decoder.compact_gqa {
+        for compact in &decoder.compact_gqa {
             compact.validate_cut(&decoder.past, len)?;
         }
         anyhow::ensure!(
@@ -108,8 +108,8 @@ impl SequenceState {
         for (output, name) in &decoder.present_to_past {
             if decoder
                 .compact_gqa
-                .as_ref()
-                .is_some_and(|compact| compact.past.contains(name))
+                .iter()
+                .any(|compact| compact.past.contains(name))
             {
                 continue;
             }
@@ -202,8 +202,8 @@ impl SequenceState {
             && decoder.present_to_past.iter().all(|(output, name)| {
                 decoder
                     .compact_gqa
-                    .as_ref()
-                    .is_some_and(|compact| compact.past.contains(name))
+                    .iter()
+                    .any(|compact| compact.past.contains(name))
                     || decoder
                         .state_bindings
                         .get(name)
@@ -322,7 +322,7 @@ impl SequenceState {
         Self::admit(decoder)?;
         self.require_owner(decoder)?;
         let graph = self.graph.prepare_restore(decoder)?;
-        if let Some(compact) = &decoder.compact_gqa {
+        for compact in &decoder.compact_gqa {
             compact.validate_cut(&graph, self.position())?;
         }
         let outputs = self.conditioning.prepare_restore(decoder)?;

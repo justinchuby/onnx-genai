@@ -1510,7 +1510,7 @@ impl NativeDecodeSession {
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
         let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
-        if let Some(compact) = &compact_gqa {
+        for compact in &compact_gqa {
             anyhow::ensure!(
                 session.device_id().device_type == DeviceType::Cpu
                     && cpu_kv.is_none()

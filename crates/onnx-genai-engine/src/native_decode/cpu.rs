@@ -827,8 +827,10 @@ impl NativeDecodeSession {
 
         let mut owned = Vec::with_capacity(self.step_inputs.len());
         for binding in &self.step_inputs {
-            if let Some(compact) = &self.compact_gqa
-                && (binding.name == compact.positions || binding.name == compact.query)
+            if let Some(compact) = self
+                .compact_gqa
+                .iter()
+                .find(|compact| binding.name == compact.positions || binding.name == compact.query)
             {
                 anyhow::ensure!(
                     !supplied.contains_key(binding.name.as_str()),
@@ -1367,13 +1369,15 @@ impl NativeDecodeSession {
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
-        if let Some(compact) = &self.compact_gqa {
+        if !self.compact_gqa.is_empty() {
             anyhow::ensure!(
                 sequence_rows > 0 && past_len == self.current_len,
                 "compact Native CPU GQA requires nonempty forward rows at the current cursor {}; restore the exact checkpoint before continuing",
                 self.current_len
             );
-            compact.validate_cut(previous, past_len)?;
+            for compact in &self.compact_gqa {
+                compact.validate_cut(previous, past_len)?;
+            }
         }
         let total_len = past_len
             .checked_add(sequence_rows)
@@ -1586,8 +1590,10 @@ impl NativeDecodeSession {
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
-                if let Some(compact) = &self.compact_gqa
-                    && compact.past.contains(past)
+                if let Some(compact) = self
+                    .compact_gqa
+                    .iter()
+                    .find(|compact| compact.past.contains(past))
                 {
                     anyhow::ensure!(
                         tensor.shape.get(2) == Some(&sequence_rows),

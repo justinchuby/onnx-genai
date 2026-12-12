@@ -210,7 +210,7 @@ impl NativeDecodeSession {
             return Ok(());
         }
         anyhow::ensure!(
-            self.compact_gqa.is_none() || target_len == 0,
+            self.compact_gqa.is_empty() || target_len == 0,
             "cannot rewind compact Native CPU GQA from {} to {target_len} by cursor: evicted window rows are not recoverable; restore a retained checkpoint or reset and replay",
             self.current_len
         );

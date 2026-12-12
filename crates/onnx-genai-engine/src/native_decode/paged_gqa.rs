@@ -29,8 +29,8 @@
 //!   **bit-for-bit identical** to the Tier A fresh-present path for identical
 //!   inputs.
 //!
-//! Separately, the Native CPU binder lowers an explicitly declared single
-//! sliding-attention layer with batch-one FP32 geometry to an internal graph
+//! Separately, the Native CPU binder lowers explicitly declared independent
+//! sliding-attention layers with batch-one FP32 geometry to an internal graph
 //! operator. That binder retains a bounded, contiguous Host suffix rather than
 //! a dense absolute-length present tensor. The saved cursor and row count
 //! identify its absolute positions; pinned sinks and CUDA are not admitted.
@@ -49,17 +49,11 @@ pub(super) struct CompactGqaBinding {
 }
 
 impl CompactGqaBinding {
-    pub fn resolve(graph: &Graph) -> Result<Option<Self>> {
-        let mut nodes = graph.nodes.values().filter(|node| {
+    pub fn resolve(graph: &Graph) -> Result<Vec<Self>> {
+        let mut ports = std::collections::HashSet::new();
+        graph.nodes.values().filter(|node| {
             node.domain == "nxrt.internal" && node.op_type == "CompactGroupQueryAttention"
-        });
-        let Some(node) = nodes.next() else {
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            nodes.next().is_none(),
-            "compact Native CPU binding currently admits one GQA layer; keep this decoder dense"
-        );
+        }).map(|node| {
         let port = |index: usize| {
             node.inputs
                 .get(index)
@@ -77,53 +71,99 @@ impl CompactGqaBinding {
             .and_then(|window| usize::try_from(window).ok())
             .filter(|window| *window > 0)
             .context("compact GQA requires a positive local_window_size")?;
-        Ok(Some(Self {
+        let binding = Self {
             past: [port(3)?, port(4)?],
             positions: port(5)?,
             query: port(6)?,
             max_rows: window - 1,
-        }))
+        };
+        for port in binding.past.iter().chain([&binding.positions, &binding.query]) {
+            anyhow::ensure!(
+                ports.insert(port.clone()),
+                "compact Native CPU GQA port '{port}' is shared across private bindings; keep state and positions exclusive"
+            );
+        }
+        Ok(binding)
+        }).collect()
     }
 
     pub(super) fn lower_admitted_compact_gqa(
         source: &Graph,
         abi: &onnx_genai_metadata::DecoderAbi,
     ) -> Result<Option<Graph>> {
-        use onnx_genai_metadata::{KvOwnership, StateAliasing, StateKind, StateUpdate};
-        use onnx_runtime_ir::{DataType, Dim};
-
+        use onnx_genai_metadata::{
+            KvOwnership, SequenceInputKind, StateAliasing, StateKind, StateUpdate,
+        };
         let (Some(past_names), Some(present_names)) = (&abi.kv_inputs, &abi.kv_outputs) else {
             return Ok(None);
         };
-        if past_names.len() != 2
-            || present_names.len() != 2
-            || abi.kv_ownership != Some(KvOwnership::Owned)
-            || abi.state_groups.len() != 1
-            || !abi.state_groups.iter().any(|group| {
+        let sequence_input = match abi.sequence_source.unwrap_or(SequenceInputKind::TokenIds) {
+            SequenceInputKind::TokenIds => abi.token_input.as_deref(),
+            SequenceInputKind::InputsEmbeds => abi.inputs_embeds_input.as_deref(),
+        };
+        let Some(forward_rows) = source.inputs.iter().find_map(|&input| {
+            let input = source.value(input);
+            (sequence_input.is_some() && input.name.as_deref() == sequence_input)
+                .then(|| input.shape.get(1).copied())
+                .flatten()
+        }) else {
+            return Ok(None);
+        };
+        let pairs: std::collections::HashMap<_, _> = present_names
+            .iter()
+            .cloned()
+            .zip(past_names.iter().cloned())
+            .collect();
+        let mut group_ports = std::collections::HashSet::new();
+        if abi.kv_ownership != Some(KvOwnership::Owned)
+            || abi.state_groups.is_empty()
+            || past_names.len() != present_names.len()
+            || pairs.len() != present_names.len()
+            || !abi.state_groups.iter().all(|group| {
                 group.kind == StateKind::SlidingAttention
                     && group.aliasing == StateAliasing::Forbidden
                     && group.update == Some(StateUpdate::Append)
                     && group.sequence_axis == Some(2)
                     && group.ports.len() == 2
                     && group.ports.iter().all(|port| {
-                        past_names
-                            .iter()
-                            .zip(present_names)
-                            .any(|(past, present)| &port.input == past && &port.output == present)
+                        pairs.get(&port.output) == Some(&port.input)
+                            && group_ports.insert(port.output.as_str())
                     })
             })
+            || group_ports.len() != pairs.len()
         {
             return Ok(None);
         }
-        let mut nodes = source
+        let nodes = source
             .nodes
             .values()
-            .filter(|node| node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention");
-        let Some(node) = nodes.next() else {
+            .filter(|node| node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention")
+            .collect::<Vec<_>>();
+        if nodes.len() != abi.state_groups.len() {
             return Ok(None);
-        };
-        if nodes.next().is_some()
-            || node.has_runtime_artifact()
+        }
+        let mut graph = source.clone();
+        for (index, node) in nodes.into_iter().enumerate() {
+            if !Self::lower_layer(&mut graph, node, abi, &pairs, index, forward_rows)? {
+                return Ok(None);
+            }
+        }
+        graph.validate().map_err(|errors| anyhow::anyhow!(
+            "internal compact GQA graph failed validation after binding layered state ports: {errors:?}"
+        ))?;
+        Ok(Some(graph))
+    }
+
+    fn lower_layer(
+        graph: &mut Graph,
+        node: &onnx_runtime_ir::Node,
+        abi: &onnx_genai_metadata::DecoderAbi,
+        pairs: &std::collections::HashMap<String, String>,
+        index: usize,
+        forward_rows: onnx_runtime_ir::Dim,
+    ) -> Result<bool> {
+        use onnx_runtime_ir::{DataType, Dim};
+        if node.has_runtime_artifact()
             || !node.overload.is_empty()
             || node.inputs.iter().skip(7).any(Option::is_some)
             || node.outputs.iter().skip(3).any(Option::is_some)
@@ -139,14 +179,25 @@ impl CompactGqaBinding {
                 )
             })
         {
-            return Ok(None);
+            return Ok(false);
         }
         let [Some(q), Some(k), Some(v), Some(pk), Some(pv), ..] = node.inputs.as_slice() else {
-            return Ok(None);
+            return Ok(false);
         };
         let [Some(_), Some(ck), Some(cv), ..] = node.outputs.as_slice() else {
-            return Ok(None);
+            return Ok(false);
         };
+        if !abi.state_groups.iter().any(|group| {
+            [*ck, *cv].iter().all(|output| {
+                graph
+                    .value(*output)
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| group.ports.iter().any(|port| &port.output == name))
+            })
+        }) {
+            return Ok(false);
+        }
         let heads = |name| {
             node.attr(name)
                 .and_then(|attr| attr.as_int())
@@ -154,77 +205,73 @@ impl CompactGqaBinding {
                 .filter(|count| *count > 0)
         };
         let (Some(q_heads), Some(kv_heads)) = (heads("num_heads"), heads("kv_num_heads")) else {
-            return Ok(None);
+            return Ok(false);
         };
-        let [_, query_rows, Dim::Static(q_hidden)] = source.value(*q).shape.as_slice() else {
-            return Ok(None);
+        let [_, query_rows, Dim::Static(q_hidden)] = graph.value(*q).shape.as_slice() else {
+            return Ok(false);
         };
         if *q_hidden == 0
             || *query_rows == Dim::Static(0)
+            || *query_rows != forward_rows
             || !q_hidden.is_multiple_of(q_heads)
             || !q_heads.is_multiple_of(kv_heads)
         {
-            return Ok(None);
+            return Ok(false);
         }
         let width = q_hidden / q_heads;
         if [k, v]
             .iter()
-            .any(|&&id| source.value(id).shape.get(2) != Some(&Dim::Static(width * kv_heads)))
+            .any(|&&id| graph.value(id).shape.get(2) != Some(&Dim::Static(width * kv_heads)))
             || [pk, pv].iter().any(|&&id| {
-                let shape = &source.value(id).shape;
+                let shape = &graph.value(id).shape;
                 shape.get(1) != Some(&Dim::Static(kv_heads))
                     || shape.get(3) != Some(&Dim::Static(width))
             })
         {
-            return Ok(None);
+            return Ok(false);
         }
         if [q, k, v].iter().any(|&&id| {
-            let value = source.value(id);
+            let value = graph.value(id);
             value.dtype != DataType::Float32
                 || !matches!(value.shape.as_slice(), [Dim::Static(1), rows, Dim::Static(n)] if rows == query_rows && *n > 0)
         }) || [pk, pv].iter().any(|&&id| {
-            let value = source.value(id);
+            let value = graph.value(id);
             value.dtype != DataType::Float32
                 || !matches!(value.shape.as_slice(), [Dim::Static(1), Dim::Static(_), Dim::Symbolic(_), Dim::Static(_)])
         }) {
-            return Ok(None);
+            return Ok(false);
         }
-        let pairs = present_names
-            .iter()
-            .cloned()
-            .zip(past_names.iter().cloned())
-            .collect();
         if let Err(reason) =
-            prove_exclusive_state_ports(source, node.id, [*pk, *pv], [*ck, *cv], &pairs)
+            prove_exclusive_state_ports(graph, node.id, [*pk, *pv], [*ck, *cv], pairs)
         {
             tracing::debug!(%reason, "retaining dense Native CPU GQA state ports");
-            return Ok(None);
+            return Ok(false);
         }
-        let mut graph = source.clone();
-        let positions = graph.create_value(DataType::Int64, vec![source.value(*pk).shape[2]]);
+        let retained = Dim::Symbolic(graph.create_symbol(None));
+        graph.value_mut(*pk).shape[2] = retained;
+        graph.value_mut(*pv).shape[2] = retained;
+        let positions = graph.create_value(DataType::Int64, vec![retained]);
         let query = graph.create_value(DataType::Int64, vec![]);
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("_{index}")
+        };
         for (id, name) in [
-            (positions, "__nxrt_compact_positions"),
-            (query, "__nxrt_compact_query"),
+            (positions, format!("__nxrt_compact_positions{suffix}")),
+            (query, format!("__nxrt_compact_query{suffix}")),
         ] {
-            if source
+            if graph
                 .values
                 .values()
-                .any(|value| value.name.as_deref() == Some(name))
+                .any(|value| value.name.as_deref() == Some(name.as_str()))
             {
-                return Ok(None);
+                return Ok(false);
             }
-            graph.value_mut(id).name = Some(name.into());
+            graph.value_mut(id).name = Some(name);
         }
-        lower_exclusive_state_ports(
-            &graph,
-            node.id,
-            [*pk, *pv],
-            [*ck, *cv],
-            [positions, query],
-            &pairs,
-        )
-        .map(Some)
+        lower_exclusive_state_ports(graph, node.id, [*pk, *pv], [*ck, *cv], [positions, query])?;
+        Ok(true)
     }
 
     pub fn validate_cut(&self, past: &super::NativePastMap, cursor: usize) -> Result<()> {
@@ -349,15 +396,12 @@ pub(super) fn prove_exclusive_state_ports(
 }
 
 pub(super) fn lower_exclusive_state_ports(
-    source: &Graph,
+    graph: &mut Graph,
     attention: NodeId,
     past: [ValueId; 2],
     present: [ValueId; 2],
     positions: [ValueId; 2],
-    state_outputs: &std::collections::HashMap<String, String>,
-) -> Result<Graph> {
-    prove_exclusive_state_ports(source, attention, past, present, state_outputs)?;
-    let mut graph = source.clone();
+) -> Result<()> {
     let mut node = graph.node(attention).clone();
     let [Some(q), Some(k), Some(v), ..] = node.inputs.as_slice() else {
         anyhow::bail!(
@@ -392,12 +436,7 @@ pub(super) fn lower_exclusive_state_ports(
             graph.add_input(position);
         }
     }
-    graph.validate().map_err(|errors| {
-        anyhow::anyhow!(
-            "internal compact GQA graph failed validation after detaching state ports: {errors:?}"
-        )
-    })?;
-    Ok(graph)
+    Ok(())
 }
 
 /// Count of full `present` K/V buffer allocations performed by GQA decode.
@@ -953,8 +992,9 @@ mod tests {
             prove_exclusive_state_ports(graph, attention, [pk, pv], [nk, nv], &pairs)
         };
         prove(&graph)?;
-        let lowered =
-            lower_exclusive_state_ports(&graph, attention, [pk, pv], [nk, nv], positions, &pairs)?;
+        let mut lowered = graph.clone();
+        lower_exclusive_state_ports(&mut lowered, attention, [pk, pv], [nk, nv], positions)?;
+        assert!(lowered.validate().is_ok());
         assert_eq!(
             lowered.inputs,
             [q, k, v, pk, pv, positions[0], positions[1]]
@@ -975,10 +1015,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn compact_gqa_executes_absolute_window_and_rejects_missing_rows() -> Result<()> {
+    fn compact_gqa_fixture() -> (
+        Graph,
+        onnx_genai_metadata::DecoderAbi,
+        NodeId,
+        [ValueId; 10],
+    ) {
         use onnx_runtime_ir::{Attribute, DataType, Dim, Node};
-        use onnx_runtime_session::{InferenceSession, Tensor};
 
         let mut graph = Graph::new();
         let io = [
@@ -1080,6 +1123,14 @@ mod tests {
             }],
             ..Default::default()
         };
+        (graph, abi, attention, values)
+    }
+
+    #[test]
+    fn compact_gqa_executes_absolute_window_and_rejects_missing_rows() -> Result<()> {
+        use onnx_runtime_ir::{DataType, Dim};
+        use onnx_runtime_session::{InferenceSession, Tensor};
+        let (graph, abi, attention, values) = compact_gqa_fixture();
         let mut dense_abi = abi.clone();
         dense_abi.state_groups.clear();
         assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &dense_abi)?.is_none());
@@ -1263,6 +1314,153 @@ mod tests {
         assert_eq!(
             decoder.past["pv"].try_as_slice_f32(),
             Some([12., 15.].as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_gqa_layers_keep_independent_windows_and_restore_jointly() -> Result<()> {
+        use super::super::{
+            NativeDecodeSession, PendingPastMap,
+            sequence_state::{MaterializedPosition, SequenceState},
+        };
+        use onnx_runtime_ir::Attribute;
+        use onnx_runtime_session::{InferenceSession, Tensor};
+
+        let (mut graph, mut abi, first_node, [_, k, v, pk, pv, _, _, y, ck, cv]) =
+            compact_gqa_fixture();
+        let [pk2, pv2, y2, ck2, cv2] = [
+            (pk, "pk2"),
+            (pv, "pv2"),
+            (y, "y2"),
+            (ck, "ck2"),
+            (cv, "cv2"),
+        ]
+        .map(|(old, name)| {
+            let value = graph.value(old);
+            graph.create_named_value(name, value.dtype, value.shape.clone())
+        });
+        graph.add_input(pk2);
+        graph.add_input(pv2);
+        graph.set_outputs(vec![y2, ck, cv, ck2, cv2]);
+        let mut second = graph.node(first_node).clone();
+        second.inputs = [y, k, v, pk2, pv2].into_iter().map(Some).collect();
+        second.outputs = vec![Some(y2), Some(ck2), Some(cv2)];
+        second
+            .attributes
+            .insert("local_window_size".into(), Attribute::Int(2));
+        graph.insert_node(second);
+        abi.logits_output = Some("y2".into());
+        abi.kv_inputs
+            .as_mut()
+            .unwrap()
+            .extend(["pk2".into(), "pv2".into()]);
+        abi.kv_outputs
+            .as_mut()
+            .unwrap()
+            .extend(["ck2".into(), "cv2".into()]);
+        let mut second_group = abi.state_groups[0].clone();
+        second_group.name = "sliding_kv_2".into();
+        for (port, (input, output)) in second_group
+            .ports
+            .iter_mut()
+            .zip([("pk2", "ck2"), ("pv2", "cv2")])
+        {
+            port.input = input.into();
+            port.output = output.into();
+            port.layer = Some(1);
+        }
+        abi.state_groups.push(second_group);
+        let mut crossed_abi = abi.clone();
+        let (first, second) = crossed_abi.state_groups.split_at_mut(1);
+        std::mem::swap(&mut first[0].ports[1], &mut second[0].ports[1]);
+        assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &crossed_abi)?.is_none());
+        let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
+            .context("independent sliding GQA layers were not admitted")?;
+        assert_ne!(graph.value(pk).shape[2], graph.value(pk2).shape[2]);
+        let mut decoder =
+            NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
+        assert_eq!(decoder.compact_gqa.len(), 2);
+        let step = |decoder: &mut NativeDecodeSession, cursor, values: &[f32]| -> Result<_> {
+            let rows = values.len();
+            decoder.decode_next_logits_with_step_inputs(
+                &[],
+                cursor,
+                &[
+                    (
+                        "q".into(),
+                        Tensor::from_f32(&[1, rows, 2], &vec![0.; rows * 2])?,
+                    ),
+                    (
+                        "k".into(),
+                        Tensor::from_f32(&[1, rows, 1], &vec![1.; rows])?,
+                    ),
+                    ("v".into(), Tensor::from_f32(&[1, rows, 1], values)?),
+                ],
+            )
+        };
+        assert_eq!(
+            step(&mut decoder, 0, &[3., 6., 9.])?.last(),
+            Some([7.5, 7.5].as_slice())
+        );
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([6., 9.].as_slice())
+        );
+        assert_eq!(
+            decoder.past["pv2"].try_as_slice_f32(),
+            Some([9.].as_slice())
+        );
+        let history = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[0, 0, 0],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let checkpoint = SequenceState::capture(&mut decoder, history)?;
+        assert_eq!(
+            step(&mut decoder, 3, &[12., 15.])?.last(),
+            Some([13.5, 13.5].as_slice())
+        );
+        checkpoint.restore_for_continuation(
+            &mut decoder,
+            MaterializedPosition(3),
+            &[0, 0, 0, 0],
+        )?;
+        let saved = decoder.past.clone();
+        let surviving = saved.iter().filter(|(name, _)| name.as_str() != "pv2");
+        let mut incompatible = PendingPastMap::new(
+            None,
+            surviving
+                .clone()
+                .map(|(name, _)| Ok((name.as_str(), 4, false))),
+        )?;
+        for (name, tensor) in surviving {
+            incompatible.insert_shared(name, std::sync::Arc::clone(tensor));
+        }
+        decoder.past = incompatible.finish()?;
+        let error = step(&mut decoder, 3, &[12., 15.])
+            .err()
+            .context("missing layer-two state was accepted")?;
+        assert!(format!("{error:#}").contains("'pv2' is missing required rows"));
+        assert_eq!(decoder.current_len(), 3);
+        assert!(std::sync::Arc::ptr_eq(&decoder.past["pv"], &saved["pv"]));
+        assert!(!decoder.past.contains_key("pv2"));
+        checkpoint.restore_for_continuation(
+            &mut decoder,
+            MaterializedPosition(3),
+            &[0, 0, 0, 0],
+        )?;
+        assert_eq!(
+            step(&mut decoder, 3, &[12., 15.])?.last(),
+            Some([13.5, 13.5].as_slice())
+        );
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([12., 15.].as_slice())
+        );
+        assert_eq!(
+            decoder.past["pv2"].try_as_slice_f32(),
+            Some([15.].as_slice())
         );
         Ok(())
     }
