@@ -1224,7 +1224,7 @@ fn cache_rows(
 }
 
 const PACK_ROTATED: &str = r#"
-  int4 packed = args.packed.Read(0, 0, slice);
+  int4 packed_word = args.packed.Read(0, 0, slice);
   int4 original = args.original.Read(0, 0, slice);
   for (int lane = 0; lane < 4; ++lane) {
     int word = slice * 4 + lane;
@@ -1236,10 +1236,10 @@ const PACK_ROTATED: &str = r#"
         mask |= 0xffffu << ucl::Convert<uint>(16 * part);
       }
     }
-    uint a = ucl::Reinterpret<int, uint>(packed[lane]);
+    uint a = ucl::Reinterpret<int, uint>(packed_word[lane]);
     uint b = ucl::Reinterpret<int, uint>(original[lane]);
-    packed[lane] = ucl::Reinterpret<uint, int>((a & ~mask) | (b & mask));
+    packed_word[lane] = ucl::Reinterpret<uint, int>((a & ~mask) | (b & mask));
   }
-  args.output.Write(packed, 0, 0, slice);
+  args.output.Write(packed_word, 0, 0, slice);
 }
 "#;

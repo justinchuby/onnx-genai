@@ -468,7 +468,7 @@ MAIN_FUNCTION($0) {{
   for (int lane = 0; lane < 4; ++lane) {{
     int word = slice * 4 + lane;
     if (word >= {output_words}) continue;
-    uint packed = 0u;
+    uint packed_word = 0u;
     for (int part = 0; part < {per_word}; ++part) {{
       int i = word * {per_word} + part;
       if (i >= {elements}) break;
@@ -477,11 +477,11 @@ MAIN_FUNCTION($0) {{
       int row = args.indices.Read(index, 0, 0).x;
       int src = (outer * {rows} + row) * {inner} + i % {inner};
       int src_word = src / {per_word};
-      uint input = ucl::Reinterpret<int, uint>(args.input.Read(0, 0, src_word / 4)[src_word % 4]);
-      uint value = (input >> (src % {per_word} * {bits})) & {mask}u;
-      packed |= value << (part * {bits});
+      uint source_word = ucl::Reinterpret<int, uint>(args.input.Read(0, 0, src_word / 4)[src_word % 4]);
+      uint value = (source_word >> (src % {per_word} * {bits})) & {mask}u;
+      packed_word |= value << (part * {bits});
     }}
-    result[lane] = ucl::Reinterpret<uint, int>(packed);
+    result[lane] = ucl::Reinterpret<uint, int>(packed_word);
   }}
   args.output.Write(result, 0, 0, slice);
 }}

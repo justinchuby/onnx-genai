@@ -381,10 +381,10 @@ pub(crate) fn emit_graph(
         int row = slice * 2 + slot / 2;
         if (row >= {rows}) break;
         int word = row * {index_words};
-        int4 packed = args.indices.Read(0, 0, word / 4);
-        int expert = packed[word % 4];
+        int4 packed_word = args.indices.Read(0, 0, word / 4);
+        int expert = packed_word[word % 4];
         bool bad = expert < 0 || expert >= {groups};
-        if ({index_words} == 2) bad = bad || packed[(word + 1) % 4] != 0;
+        if ({index_words} == 2) bad = bad || packed_word[(word + 1) % 4] != 0;
         routes[slot] = bad ? 0 : expert;
         routes[slot + 1] = row / {selections};
         {status_update}

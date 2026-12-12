@@ -178,8 +178,8 @@ pub(super) fn decode(code: &mut String, format: i32) {
     .unwrap();
     code.push_str(
         r#"
-    uint packed = ucl::Reinterpret<int, uint>(args.iq_table.Read(0, 0, word / 4)[word % 4]);
-    uint magnitude = (packed >> ucl::Convert<uint>(8 * (component % 4))) & 255u;
+    uint packed_word = ucl::Reinterpret<int, uint>(args.iq_table.Read(0, 0, word / 4)[word % 4]);
+    uint magnitude = (packed_word >> ucl::Convert<uint>(8 * (component % 4))) & 255u;
 "#,
     );
     if matches!(format, 19 | 29) {

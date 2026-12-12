@@ -302,7 +302,7 @@ fn int64_scan_shader([gx, gy, _]: [i32; 3], length: usize, inner: usize, body: &
 MAIN_FUNCTION($0) {{
   int slice = (ucl::GetGlobalId<2>() * {gy} + ucl::GetGlobalId<1>()) * {gx} + ucl::GetGlobalId<0>();
   if (slice >= args.output.Slices()) return;
-  int4 packed = args.source.Read(0, 0, slice);
+  int4 packed_word = args.source.Read(0, 0, slice);
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; lane += 2) {{
     int word = slice * 4 + lane;

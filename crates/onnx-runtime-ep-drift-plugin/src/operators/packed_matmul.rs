@@ -990,12 +990,12 @@ fn float_bank(depth: usize, bank: usize, column: &str) -> String {
     let slice = bank / 16;
     // The packed banks preceding this one guarantee eight-byte alignment.
     let read = if bank.is_multiple_of(16) {
-        "int4 packed = args.weights.Read(0, 0, slice);"
+        "int4 packed_word = args.weights.Read(0, 0, slice);"
     } else {
         "int4 lo = args.weights.Read(0, 0, slice);
         int4 hi = args.weights.Read(0, 0, slice + 1);
-        int4 packed;
-        packed.x = lo.z; packed.y = lo.w; packed.z = hi.x; packed.w = hi.y;"
+        int4 packed_word;
+        packed_word.x = lo.z; packed_word.y = lo.w; packed_word.z = hi.x; packed_word.w = hi.y;"
     };
     format!(
         r#"
@@ -1006,10 +1006,10 @@ fn float_bank(depth: usize, bank: usize, column: &str) -> String {
         int slice = {slice} + {column} * {vectors} + index;
         {read}
         float4 weight;
-        weight.x = ucl::Reinterpret<int, float>(packed.x);
-        weight.y = ucl::Reinterpret<int, float>(packed.y);
-        weight.z = ucl::Reinterpret<int, float>(packed.z);
-        weight.w = ucl::Reinterpret<int, float>(packed.w);
+        weight.x = ucl::Reinterpret<int, float>(packed_word.x);
+        weight.y = ucl::Reinterpret<int, float>(packed_word.y);
+        weight.z = ucl::Reinterpret<int, float>(packed_word.z);
+        weight.w = ucl::Reinterpret<int, float>(packed_word.w);
         accum += args.x.Read(row, 0, index) * weight;
       }}
     }}
@@ -1036,9 +1036,9 @@ pub(super) fn half_bank(dtype: DataType, depth: usize, bank: usize, column: &str
       for (int i = 0; i < 8; ++i) {{
         int index = block * 8 + i;
         int word = {words} + 2 * ({column} * {vectors} + index);
-        int4 packed = args.weights.Read(0, 0, word / 4);
-        uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
-        uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+        int4 packed_word = args.weights.Read(0, 0, word / 4);
+        uint lo = ucl::Reinterpret<int, uint>(packed_word[word % 4]);
+        uint hi = ucl::Reinterpret<int, uint>(packed_word[word % 4 + 1]);
         {decode}
         float4 weight;
         weight.x = w0;
@@ -1140,9 +1140,9 @@ pub(crate) fn read_half_weight_vector(dtype: DataType, vector: &str, direct: boo
     format!(
         r#"
       int word = 2 * ({vector});
-      int4 packed = args.weights.Read(0, 0, word / 4);
-      uint lo = ucl::Reinterpret<int, uint>(packed[word % 4]);
-      uint hi = ucl::Reinterpret<int, uint>(packed[word % 4 + 1]);
+      int4 packed_word = args.weights.Read(0, 0, word / 4);
+      uint lo = ucl::Reinterpret<int, uint>(packed_word[word % 4]);
+      uint hi = ucl::Reinterpret<int, uint>(packed_word[word % 4 + 1]);
       {decode}
       float4 weight = ucl::Init<float4>(w0, w1, w2, w3);
 "#
