@@ -148,12 +148,14 @@ pub(super) enum HostOrtValueStorage {
     Retained(onnx_runtime_ir::TensorBytes),
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
+    Resident(std::rc::Rc<super::device::DeviceBuffer>),
 }
 
 impl HostOrtValue {
     pub(super) fn memory_info(&self) -> *const ort::OrtMemoryInfo {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
+            HostOrtValueStorage::Resident(buffer) => buffer.info,
             _ => host_cpu_memory_info(),
         }
     }
@@ -166,6 +168,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
         }
     }
 
@@ -178,7 +181,7 @@ impl HostOrtValue {
             // aliasing one mutably to satisfy a caller would be worse than
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
-            HostOrtValueStorage::Retained(_) => ptr::null_mut(),
+            HostOrtValueStorage::Retained(_) | HostOrtValueStorage::Resident(_) => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
         }
@@ -192,6 +195,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
+            HostOrtValueStorage::Resident(buffer) => buffer.len,
         }
     }
 }
@@ -2360,17 +2364,19 @@ unsafe extern "C" fn host_get_tensor_mutable_data(
             "GetTensorMutableData failed: null value/output pointer; fix the plugin to pass valid ORT pointers",
         );
     }
-    // Reject immutable Arc-backed initializers through a shared borrow before
+    // Reject shared read-only inputs before
     // ever forming &mut HostOrtValue; other readers may be on another thread.
     unsafe {
         *out = ptr::null_mut();
     }
     if matches!(
         &ort_value_from_ptr(value).storage,
-        HostOrtValueStorage::Retained(_) | HostOrtValueStorage::Strings(_)
+        HostOrtValueStorage::Retained(_)
+            | HostOrtValueStorage::Strings(_)
+            | HostOrtValueStorage::Resident(_)
     ) {
         return status_error(
-            "GetTensorMutableData failed: read-only initializer storage has no mutable pointer; read it with GetTensorData or GetStringTensorContent",
+            "GetTensorMutableData failed: read-only tensor storage has no mutable pointer; read it with GetTensorData or GetStringTensorContent",
         );
     }
     let data = ort_value_from_mut_ptr(value).data_mut_ptr();
