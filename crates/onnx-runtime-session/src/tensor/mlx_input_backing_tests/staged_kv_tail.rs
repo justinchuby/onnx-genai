@@ -391,7 +391,9 @@ fn mlx_staged_kv_tail_through_native() {
     );
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
-    let canonical = std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1");
+    let clean = std::env::var("NXRT_MLX_CANONICAL_TAIL_CLEAN_TEST").as_deref() == Ok("1");
+    let enabled = std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1");
+    let canonical = enabled || clean;
     let bad_keys = canonical && std::env::var_os("NXRT_CANONICAL_TAIL_BAD_KEYS_TEST").is_some();
     // SAFETY: this test loads the same explicitly selected plugin image as the session.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
@@ -406,6 +408,14 @@ fn mlx_staged_kv_tail_through_native() {
                 .get::<unsafe extern "C" fn()>(b"nxrt_query_host_retained_kv_tail_v1\0")
                 .is_ok()
         });
+    }
+    if clean {
+        for symbol in [
+            &b"nxrt_test_query_staged_kv_tail_v1\0"[..],
+            &b"nxrt_mlx_completion_probe_install\0"[..],
+        ] {
+            assert!(unsafe { image.get::<unsafe extern "C" fn()>(symbol) }.is_err());
+        }
     }
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -501,7 +511,7 @@ fn mlx_staged_kv_tail_through_native() {
             if canonical {
                 assert_eq!(
                     crate::plugin_host_retained_kv_tail_rows(partition, past, present, "positions"),
-                    (!bad_keys).then_some(2)
+                    (enabled && !bad_keys).then_some(2)
                 );
                 continue;
             }
@@ -560,13 +570,13 @@ fn mlx_staged_kv_tail_through_native() {
     let exact = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE");
     if canonical {
         let mut session = build(true, false);
-        if bad_keys {
+        if bad_keys || !enabled {
             return;
         }
         let loans = retained_history
             .each_ref()
             .map(|t| HostTensorRef::from_tensor(t).unwrap());
-        let lost = exact.as_deref() == Ok("lost");
+        let lost = !clean && exact.as_deref() == Ok("lost");
         let mut batch_logits = Vec::new();
         for &(base, rows) in if lost {
             &[(2, 2)][..]
