@@ -64,7 +64,7 @@ pub struct PositionCausalMask {
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("position attention mask: {detail}"))
 }
-fn validate(op: &OpBuilder<'_>, input: &PositionBiasInputs) -> Result<()> {
+pub(super) fn validate(op: &OpBuilder<'_>, input: &PositionBiasInputs) -> Result<()> {
     // Inspect both real graph origins before any cast, axes or slope literal.
     let query = op.type_info(&input.query_positions)?;
     let key = op.type_info(&input.key_positions)?;
@@ -85,7 +85,7 @@ fn validate(op: &OpBuilder<'_>, input: &PositionBiasInputs) -> Result<()> {
     }
     Ok(())
 }
-fn layout(op: &mut OpBuilder<'_>, input: PositionBiasInputs) -> Result<(Value, Value)> {
+pub(super) fn layout(op: &mut OpBuilder<'_>, input: PositionBiasInputs) -> Result<(Value, Value)> {
     let query = op.cast(&input.query_positions, DataType::Int64)?;
     let key = op.cast(&input.key_positions, DataType::Int64)?;
     let query = op.onnx("Unsqueeze", &[(&query).into(), Input::Ints(&[1, 3])], &[])?;

@@ -10,6 +10,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static CUDA_FIXED_UNDO_FAILURE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static CUDA_FIXED_COMPLETION_FAILURE: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
     static CUDA_SCRATCH_ALLOCATION_FAILURE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static CUDA_SCRATCH_ALLOCATION_ATTEMPT: std::cell::Cell<usize> =
@@ -24,9 +26,16 @@ impl Drop for CudaFixedRestoreFailureGuard {
     fn drop(&mut self) {
         CUDA_FIXED_RESTORE_FAILURE.set(None);
         CUDA_FIXED_UNDO_FAILURE.set(None);
+        CUDA_FIXED_COMPLETION_FAILURE.set((false, false));
         CUDA_SCRATCH_ALLOCATION_FAILURE.set(None);
         CUDA_SCRATCH_ALLOCATION_ATTEMPT.set(0);
     }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) fn fail_cuda_fixed_completion(undo: bool) -> CudaFixedRestoreFailureGuard {
+    CUDA_FIXED_COMPLETION_FAILURE.set((true, undo));
+    CudaFixedRestoreFailureGuard
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
@@ -307,7 +316,8 @@ impl Drop for OwnedCudaScratch {
     }
 }
 
-/// Device-resident recurrent-state snapshot owned by the snapshot handle.
+/// Device-resident state owned by the snapshot handle. Turn snapshots own only
+/// destructive bindings; independent checkpoints also own mask and KV bytes.
 ///
 /// The old implementation stored these buffers on `DecodeCudaState`, so
 /// dropping the logical snapshot did nothing and provider teardown quarantined
@@ -315,7 +325,14 @@ impl Drop for OwnedCudaScratch {
 /// the decoder because every entry pins its exact provider.
 pub(crate) struct CudaFixedStateSnapshot {
     identity: CudaStateIdentity,
+    complete: Option<CudaCheckpointGeometry>,
     pub(crate) buffers: Vec<(usize, OwnedCudaScratch)>,
+}
+
+struct CudaCheckpointGeometry {
+    capacity: usize,
+    mask_len: usize,
+    row_len: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6539,14 +6556,27 @@ impl DecodeCudaState {
         &self,
         role: &str,
         telemetry_role: CudaScratchRole,
+        complete: bool,
     ) -> anyhow::Result<Vec<(usize, OwnedCudaScratch)>> {
+        let dense = complete.then_some(0).into_iter().chain(
+            complete
+                .then_some(self.kv_binding_range.clone())
+                .into_iter()
+                .flatten(),
+        );
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(
-                self.csa_record_binding_range.len() + self.fixed_state_binding_range.len(),
+                self.csa_record_binding_range.len()
+                    + self.fixed_state_binding_range.len()
+                    + if complete {
+                        1 + self.kv_binding_range.len()
+                    } else {
+                        0
+                    },
             )
             .with_context(|| format!("allocate fixed-state {role} journal"))?;
-        for index in self.snapshot_state_indices() {
+        for index in dense.chain(self.snapshot_state_indices()) {
             let binding = &self.bindings[index];
             let bytes = checked_shape_bytes(binding.physical_shape(), binding.dtype)
                 .with_context(|| {
@@ -6583,6 +6613,10 @@ impl DecodeCudaState {
             &self.scratch_journal_telemetry,
             || "allocate CUDA attention-mask restore undo scratch".to_string(),
         )
+    }
+
+    pub(super) fn state_restore_poisoned(&self) -> bool {
+        self.state_restore_poison.is_some()
     }
 
     pub(crate) fn ensure_state_restore_healthy(&self) -> anyhow::Result<()> {
@@ -6675,6 +6709,29 @@ impl DecodeCudaState {
         });
     }
 
+    fn sync_state_bindings(&self, operation: &str) -> anyhow::Result<()> {
+        self.bindings[0]
+            .allocator()
+            .sync()
+            .with_context(|| format!("{operation}: wait for CUDA state binding work to complete"))
+    }
+
+    fn finish_fixed_state_transfer(&self, undo: bool) -> anyhow::Result<()> {
+        let operation = if undo {
+            "undo CUDA state restore"
+        } else {
+            "commit CUDA state restore"
+        };
+        #[cfg(all(test, feature = "native-cuda"))]
+        if CUDA_FIXED_COMPLETION_FAILURE.with(|fault| {
+            let (commit, rollback) = fault.get();
+            if undo { rollback } else { commit }
+        }) {
+            bail!("{operation}: injected CUDA completion failure");
+        }
+        self.sync_state_bindings(operation)
+    }
+
     pub(crate) fn reset_generation(
         &mut self,
         session: &mut InferenceSession,
@@ -6692,6 +6749,7 @@ impl DecodeCudaState {
             return Ok(());
         }
         let reset = (|| {
+            self.sync_state_bindings("reset CUDA decoder generation")?;
             self.invalidate_graph(session)
                 .context("invalidate CUDA graph before resetting decoder generation")?;
             if self.verify_width.is_some() {
@@ -6701,7 +6759,10 @@ impl DecodeCudaState {
             }
             self.reset_verify_graph_phase();
             self.rewind(0)
-                .context("zero CUDA state for the next decoder generation")
+                .context("zero CUDA state for the next decoder generation")?;
+            // Fixed-state zeroing also uses cudart's default stream, not just
+            // the binder's compute and transfer streams.
+            native_cuda_device_barrier(session).context("complete CUDA decoder generation reset")
         })();
         if let Err(error) = reset {
             self.poison_current_generation(format!("{error:#}"));
@@ -6722,9 +6783,41 @@ impl DecodeCudaState {
     pub(crate) fn snapshot_fixed_states_device(
         &mut self,
     ) -> anyhow::Result<CudaFixedStateSnapshot> {
+        self.snapshot_device_state(false)
+    }
+
+    fn checkpoint_mapped_kv_len(&self) -> usize {
+        if self.seq_major_fixed_stride() {
+            self.kv_committed_len
+        } else {
+            self.max_len
+        }
+    }
+
+    pub(super) fn snapshot_complete_device_state(
+        &self,
+        materialized_len: usize,
+    ) -> anyhow::Result<CudaFixedStateSnapshot> {
+        let mapped_len = self.checkpoint_mapped_kv_len();
+        anyhow::ensure!(
+            self.batch == 1 && self.logical_len == materialized_len && mapped_len == self.max_len,
+            "independent CUDA checkpoints require a single materialized row and fully mapped physical KV bindings; the current owner has {} of {} physical positions mapped",
+            mapped_len,
+            self.max_len
+        );
+        anyhow::ensure!(
+            self.verify_width.is_none() && self.csa_selected_indices_layouts.is_empty(),
+            "independent CUDA checkpoints do not own active verify bindings or compressed selected-index sidecars; finish verification or use a supported host checkpoint"
+        );
+        let snapshot = self.snapshot_device_state(true)?;
+        self.sync_state_bindings("capture independent CUDA checkpoint")?;
+        Ok(snapshot)
+    }
+
+    fn snapshot_device_state(&self, complete: bool) -> anyhow::Result<CudaFixedStateSnapshot> {
         self.ensure_state_restore_healthy()?;
         let mut scratch =
-            self.allocate_fixed_state_scratch("snapshot", CudaScratchRole::Snapshot)?;
+            self.allocate_fixed_state_scratch("snapshot", CudaScratchRole::Snapshot, complete)?;
         for (index, scratch) in &mut scratch {
             let index = *index;
             let binding = &self.bindings[index];
@@ -6743,6 +6836,11 @@ impl DecodeCudaState {
         }
         Ok(CudaFixedStateSnapshot {
             identity: self.state_identity,
+            complete: complete.then(|| CudaCheckpointGeometry {
+                capacity: self.max_len,
+                mask_len: self.bindings[0].logical_shape()[1],
+                row_len: self.row_lens[0],
+            }),
             buffers: scratch,
         })
     }
@@ -6794,7 +6892,40 @@ impl DecodeCudaState {
                 self.state_identity.logical
             );
         }
-        let expected = self.snapshot_state_indices().count();
+        let complete = snapshot.complete.as_ref();
+        if let Some(geometry) = complete {
+            let mapped_len = self.checkpoint_mapped_kv_len();
+            anyhow::ensure!(
+                mapped_len == self.max_len,
+                "cannot restore an independent CUDA checkpoint into partially mapped KV bindings ({} of {} physical positions mapped); fully map the binding before restoring",
+                mapped_len,
+                self.max_len
+            );
+            anyhow::ensure!(
+                target_len.is_some() && geometry.capacity == self.max_len,
+                "CUDA checkpoint capacity {} does not match current binding capacity {}; capture a new checkpoint after KV growth",
+                geometry.capacity,
+                self.max_len,
+            );
+            anyhow::ensure!(
+                self.verify_width.is_none(),
+                "cannot restore an independent CUDA checkpoint during verification; finish the active verify turn before restoring"
+            );
+            for (index, scratch) in &snapshot.buffers {
+                let binding = &self.bindings[*index];
+                anyhow::ensure!(
+                    checked_shape_bytes(binding.physical_shape(), binding.dtype)
+                        .is_some_and(|bytes| bytes.max(1) == scratch.bytes),
+                    "CUDA checkpoint binding {index} no longer has its captured allocation extent; capture a new checkpoint after binding growth"
+                );
+            }
+        }
+        let expected = self.snapshot_state_indices().count()
+            + if complete.is_some() {
+                1 + self.kv_binding_range.len()
+            } else {
+                0
+            };
         if snapshot.buffers.len() != expected {
             bail!(
                 "device recurrent restore requested before a matching device snapshot (have {} scratch buffers, need {})",
@@ -6803,6 +6934,7 @@ impl DecodeCudaState {
             );
         }
         if let Some(target_len) = target_len
+            && complete.is_none()
             && target_len > self.logical_len
         {
             bail!(
@@ -6810,31 +6942,28 @@ impl DecodeCudaState {
                 self.logical_len
             );
         }
-        let mut undo_scratch =
-            self.allocate_fixed_state_scratch("restore undo", CudaScratchRole::RestoreUndo)?;
-        let mut mask_undo = target_len
-            .is_some()
+        let mut undo_scratch = self.allocate_fixed_state_scratch(
+            "restore undo",
+            CudaScratchRole::RestoreUndo,
+            complete.is_some(),
+        )?;
+        let mut mask_undo = (target_len.is_some() && complete.is_none())
             .then(|| self.allocate_rewind_mask_undo_scratch())
             .transpose()?;
 
         let old_logical_len = self.logical_len;
+        let old_mask_len = self.bindings[0].logical_shape()[1];
         let mut old_row_lens = Vec::new();
         old_row_lens
             .try_reserve_exact(self.row_lens.len())
             .context("allocate CUDA row-length restore journal")?;
         old_row_lens.extend_from_slice(&self.row_lens);
-        if target_len.is_some() {
+        if let Some(mask_undo) = &mut mask_undo {
             let mask = &self.bindings[0];
             let bytes = checked_shape_bytes(mask.physical_shape(), mask.dtype)
                 .context("CUDA attention-mask undo byte count")?;
-            mask.snapshot_device_into(
-                mask_undo
-                    .as_mut()
-                    .expect("mask undo scratch was prepared")
-                    .buffer_mut(),
-                bytes,
-            )
-            .context("snapshot CUDA attention mask before state rollback")?;
+            mask.snapshot_device_into(mask_undo.buffer_mut(), bytes)
+                .context("snapshot CUDA attention mask before state rollback")?;
         }
         for (index, undo) in &mut undo_scratch {
             let index = *index;
@@ -6854,7 +6983,15 @@ impl DecodeCudaState {
                     format!("snapshot live recurrent/conv state for binding {index}")
                 })?;
         }
-        if invalidate_graph {
+        self.sync_state_bindings("prepare CUDA state restore journal")?;
+        // A complete restore at the same cut changes bytes, not any captured
+        // shape, address, or cursor. Keep the existing graph in that case.
+        let same_complete_cut = complete.is_some_and(|geometry| {
+            target_len == Some(self.logical_len)
+                && self.row_lens[0] == geometry.row_len
+                && self.bindings[0].logical_shape()[1] == geometry.mask_len
+        });
+        if invalidate_graph && !same_complete_cut {
             self.invalidate_graph(
                 session.context("CUDA state rollback graph invalidation requires its session")?,
             )
@@ -6862,7 +6999,9 @@ impl DecodeCudaState {
         }
 
         let attempt = (|| {
-            if let Some(target_len) = target_len {
+            if let Some(target_len) = target_len
+                && complete.is_none()
+            {
                 self.rewind_dense_state_only(target_len)?;
             }
             for (slot, (index, scratch)) in snapshot.buffers.iter().enumerate() {
@@ -6887,26 +7026,25 @@ impl DecodeCudaState {
                         format!("device restore of recurrent/conv state for binding {index}")
                     })?;
             }
-            Ok(())
+            if let Some((geometry, len)) = complete.zip(target_len) {
+                self.bindings[0].set_logical_shape(vec![self.batch, geometry.mask_len])?;
+                self.row_lens[0] = geometry.row_len;
+                self.set_logical_len(len)?;
+            }
+            self.finish_fixed_state_transfer(false)
         })();
         let Err(primary) = attempt else {
             return Ok(());
         };
 
         let mut undo_errors = Vec::new();
-        if target_len.is_some() {
+        if let Some(mask_undo) = &mask_undo {
             let mask = &mut self.bindings[0];
             let bytes = checked_shape_bytes(mask.physical_shape(), mask.dtype)
                 .context("CUDA attention-mask undo byte count");
             match bytes {
                 Ok(bytes) => {
-                    if let Err(error) = mask.restore_device_from(
-                        mask_undo
-                            .as_ref()
-                            .expect("mask undo scratch was prepared")
-                            .buffer(),
-                        bytes,
-                    ) {
+                    if let Err(error) = mask.restore_device_from(mask_undo.buffer(), bytes) {
                         undo_errors.push(
                             anyhow::Error::from(error).context(
                                 "restore CUDA attention mask after state rollback failure",
@@ -6951,7 +7089,7 @@ impl DecodeCudaState {
         }
         if target_len.is_some() {
             if let Err(error) = self.bindings[0]
-                .set_logical_shape(vec![self.batch, old_logical_len])
+                .set_logical_shape(vec![self.batch, old_mask_len])
                 .context("restore CUDA attention-mask logical shape after rollback failure")
             {
                 undo_errors.push(error);
@@ -6964,11 +7102,14 @@ impl DecodeCudaState {
                 undo_errors.push(error);
             }
         }
+        if let Err(error) = self.finish_fixed_state_transfer(true) {
+            undo_errors.push(error);
+        }
         if !undo_errors.is_empty() {
             self.poison_current_generation(
                 undo_errors
                     .iter()
-                    .map(|error| error.to_string())
+                    .map(|error| format!("{error:#}"))
                     .collect::<Vec<_>>()
                     .join("; "),
             );

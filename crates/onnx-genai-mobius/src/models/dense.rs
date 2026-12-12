@@ -211,6 +211,12 @@ pub enum CausalMaskPolicy {
         slopes: Option<Vec<f32>>,
         window: Option<usize>,
     },
+    /// Keep absolute positions below `prefix` in addition to the causal window.
+    /// The dense export requires coordinate history aligned with the K/V rows.
+    PrefixWindow {
+        prefix: usize,
+        window: usize,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct CausalAttentionDefinition {
@@ -995,6 +1001,10 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                     CausalMaskPolicy::PositionOrder { window, slopes } => {
                         (*window, slopes.as_ref())
                     }
+                    CausalMaskPolicy::PrefixWindow { prefix, window } => {
+                        nn::PrefixWindowMask::new(*prefix, *window)?;
+                        (Some(*window), None)
+                    }
                 };
                 require(
                     "local attention window",
@@ -1338,6 +1348,11 @@ pub(crate) enum CausalAttentionMask<'a> {
         positions: &'a Value,
         history: &'a Value,
     },
+    PrefixWindow {
+        mask: &'a nn::PrefixWindowMask,
+        positions: &'a Value,
+        history: &'a Value,
+    },
 }
 /// Format-independent causal Attention and cache storage boundary.
 pub(crate) fn causal_attention(
@@ -1420,6 +1435,20 @@ pub(crate) fn causal_attention(
             };
             (Some(position.into_value()), 0)
         }
+        CausalAttentionMask::PrefixWindow {
+            mask,
+            positions,
+            history,
+        } => (
+            Some(mask.batched(
+                op,
+                nn::PositionBiasInputs {
+                    query_positions: positions.clone(),
+                    key_positions: history.clone(),
+                },
+            )?),
+            0,
+        ),
     };
     let mut attributes = vec![
         ("is_causal", Attribute::Int(is_causal)),
@@ -1709,6 +1738,7 @@ enum ResolvedCausalMask {
         window: Option<SlidingWindowMask>,
         mask: nn::PositionCausalMask,
     },
+    PrefixWindow(nn::PrefixWindowMask),
 }
 #[derive(Clone)]
 struct CausalBlock {
@@ -1795,6 +1825,16 @@ impl CausalBlock {
                             })?,
                         }
                     }
+                    ResolvedCausalMask::PrefixWindow(mask) => CausalAttentionMask::PrefixWindow {
+                        mask,
+                        positions: &input.positions,
+                        history: input.position_history.as_ref().ok_or_else(|| {
+                            invalid(
+                                "position history",
+                                "prefix-window attention requires K/V-aligned absolute coordinates",
+                            )
+                        })?,
+                    },
                 },
             },
         )?;
@@ -2153,6 +2193,12 @@ impl DenseDecoder {
                                     window: window.map(SlidingWindowMask::new).transpose()?,
                                     mask: nn::PositionCausalMask::new(slopes.clone())?,
                                 }
+                            }
+                            CausalMaskPolicy::PrefixWindow { prefix, window } => {
+                                position_history = true;
+                                ResolvedCausalMask::PrefixWindow(nn::PrefixWindowMask::new(
+                                    *prefix, *window,
+                                )?)
                             }
                         },
                         attention_norm: slot(&weights.norm)?,
@@ -2518,6 +2564,15 @@ impl CausalLMTask {
             graph.output(&format!("present.{i}.value"), &cache.value)?;
         }
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
+        if let [layer] = module.cache_layers.as_slice()
+            && let AttentionModule::Causal(attention) = &module.blocks[*layer].attention
+            && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))
+        {
+            decoder.kv_ownership = Some(onnx_genai_metadata::KvOwnership::Owned);
+            let group = &mut decoder.state_groups[0];
+            group.kind = onnx_genai_metadata::StateKind::SlidingAttention;
+            group.update = Some(onnx_genai_metadata::StateUpdate::Append);
+        }
         if let Some(group) = history_group {
             let history = result.position_history.ok_or_else(||invalid("position history","position-ordered task lost its actual output; retain the same declared history participant"))?;
             graph.output("present_position_history", history.value())?;

@@ -440,11 +440,10 @@ pub fn contiguous_runs(mut blocks: Vec<MappedBlock>) -> Vec<Vec<MappedBlock>> {
 pub enum DriverOperation {
     BindContext,
     Unmap,
+    Map,
     Remap,
     Dispose,
-    /// `cuMemSetAccess`. Only meaningful to the granule-transition primitive's
-    /// Phase 8, which is the only caller that grants access as a step
-    /// distinct from mapping.
+    /// `cuMemSetAccess`, distinct from mapping.
     SetAccess,
 }
 
@@ -453,7 +452,7 @@ impl DriverOperation {
         match self {
             Self::BindContext => "cuCtxSetCurrent",
             Self::Unmap => "cuMemUnmap",
-            Self::Remap => "cuMemMap",
+            Self::Map | Self::Remap => "cuMemMap",
             Self::Dispose => "cuMemRelease",
             Self::SetAccess => "cuMemSetAccess",
         }

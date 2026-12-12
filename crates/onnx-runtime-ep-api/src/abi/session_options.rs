@@ -17,22 +17,40 @@ use crate::error::{EpError, Result};
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct PluginSessionOptions {
     entries: Arc<BTreeMap<CString, CString>>,
+    pub(super) pre_factory: Arc<BTreeMap<CString, CString>>,
 }
+
+const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Generic provider options may contain credentials; never print values.
         f.debug_struct("PluginSessionOptions")
             .field("keys", &self.entries.keys().collect::<Vec<_>>())
+            .field("pre_factory_keys", &self.pre_factory.keys().collect::<Vec<_>>())
             .finish()
     }
 }
 
 impl PluginSessionOptions {
     /// Validate configuration before loading or invoking native plugin code.
+    ///
+    /// Entries prefixed `nxrt.pre_factory.` opt in to the plugin's
+    /// `nxrt_ep_configure_v1` hook before factory creation. The prefix is
+    /// removed; the plugin defines the meanings of the remaining keys and values.
+    /// The hook has C signature
+    /// `uint32_t(const char *const *keys, const char *const *values, size_t count)`.
+    /// It borrows parallel arrays of NUL-terminated UTF-8 strings for the call.
+    /// Zero permits factory creation; any other result stops loading. The hook
+    /// is not called when no entries opt in and should tolerate repeated calls.
     pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
         let mut options = BTreeMap::new();
+        let mut pre_factory = BTreeMap::new();
         for (key, value) in entries {
+            let (key, target) = match key.strip_prefix(PRE_FACTORY_PREFIX) {
+                Some(key) => (key, &mut pre_factory),
+                None => (key.as_str(), &mut options),
+            };
             if key.is_empty() {
                 return Err(EpError::KernelFailed("plugin session configuration has an empty key; provide a nonempty UTF-8 configuration key".into()));
             }
@@ -43,7 +61,7 @@ impl PluginSessionOptions {
                 )
             })?;
             let value = CString::new(value).map_err(|_| EpError::KernelFailed(format!("plugin session configuration value for {key:?} contains NUL; use a NUL-free UTF-8 value")))?;
-            if options.insert(key.clone(), value).is_some() {
+            if target.insert(key.clone(), value).is_some() {
                 return Err(EpError::KernelFailed(format!(
                     "plugin session configuration repeats key {key:?}; provide each key once"
                 )));
@@ -51,6 +69,7 @@ impl PluginSessionOptions {
         }
         Ok(Self {
             entries: Arc::new(options),
+            pre_factory: Arc::new(pre_factory),
         })
     }
 

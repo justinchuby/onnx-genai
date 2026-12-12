@@ -20,7 +20,8 @@ use crate::decode_loop::{
     DecodeLoopState, commit_selected_token, finish_result, reached_context_limit,
 };
 use crate::logits::{ProcessorChain, TokenId};
-use crate::native_decode::NativeDecodeSession;
+use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
+use crate::native_decode::{NativeDecodeSession, NativeReplayBoundary};
 use crate::sampling::sample_greedy;
 use crate::speculative::{
     MtpEmbedder, MtpLmHead, MtpProposer, NgramProposer, ProposalPrefix, SpeculativeProposal,
@@ -476,6 +477,81 @@ enum NativeIndependentProposal<'e, 'c> {
     Draft(FundedNativeDraftProposal<'e, 'c>),
     Eagle(crate::engine::native_eagle::NativeEagleProposal<'e, 'c>),
 }
+
+enum SpeculativeTargetUndo {
+    Exact(SequenceState),
+    Complete(NativeReplayBoundary),
+}
+
+impl SpeculativeTargetUndo {
+    fn capture(
+        target: &mut NativeDecodeSession,
+        context: &crate::TokenIds,
+    ) -> anyhow::Result<Option<Self>> {
+        anyhow::ensure!(
+            context.len() == target.current_len(),
+            "Native speculative target context has {} tokens at materialized position {}; fold the pending input before opening a proposal",
+            context.len(),
+            target.current_len(),
+        );
+        if SequenceState::eligible(target)? {
+            Ok(Some(Self::Exact(SequenceState::capture(
+                target,
+                context.clone(),
+            )?)))
+        } else if target.supports_past_snapshots() {
+            Ok(Some(Self::Complete(target.capture_replay_boundary()?)))
+        } else {
+            // Device-backed owners use the enclosing turn's device-aware undo.
+            Ok(None)
+        }
+    }
+
+    fn restore(&self, target: &mut NativeDecodeSession) -> anyhow::Result<()> {
+        match self {
+            Self::Exact(state) => state.restore_unpublished_proposal(target),
+            Self::Complete(state) => target.restore_replay_boundary(state),
+        }
+    }
+}
+
+/// Joint proof from the actual target cursor and the active proposal's exact
+/// token trace. A selected-but-pending token need not match the proposal.
+struct VerifiedTargetBranch<'a> {
+    history: &'a [TokenId],
+    base: MaterializedPosition,
+    materialized: MaterializedPosition,
+}
+
+impl<'a> VerifiedTargetBranch<'a> {
+    fn from_target(
+        target: &NativeDecodeSession,
+        context: &[TokenId],
+        proposed: &[TokenId],
+        history: &'a [TokenId],
+    ) -> anyhow::Result<Self> {
+        let materialized = MaterializedPosition(target.current_len());
+        anyhow::ensure!(
+            history.starts_with(context)
+                && matches!(history.len().checked_sub(materialized.0), Some(0 | 1))
+                && history.len() - context.len() <= proposed.len(),
+            "Native verified branch does not extend its exact proposal context with at most one pending selection; discard the unpublished branch"
+        );
+        let inputs = history.get(context.len()..materialized.0).context(
+            "Native target moved behind its materialized proposal context; restore its exact boundary",
+        )?;
+        anyhow::ensure!(
+            proposed.starts_with(inputs),
+            "Native target materialized input outside its active proposal trace; discard the unpublished target and proposer branches"
+        );
+        Ok(Self {
+            history,
+            base: MaterializedPosition(context.len()),
+            materialized,
+        })
+    }
+}
+
 impl NativeIndependentProposal<'_, '_> {
     fn tokens(&self) -> &crate::TokenIds {
         match self {
@@ -493,11 +569,12 @@ impl NativeIndependentProposal<'_, '_> {
     }
     fn commit_verified(
         self,
-        history: &[TokenId],
+        branch: VerifiedTargetBranch<'_>,
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
+        let history = branch.history;
         match self {
-            Self::Mtp(proposal) => proposal.commit_verified(history, target),
+            Self::Mtp(proposal) => proposal.commit_verified(branch, target),
             Self::Draft(proposal) => proposal.commit_verified(history, target),
             Self::Eagle(proposal) => proposal.commit_verified(history, target),
         }
@@ -928,7 +1005,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         if keep == 0 {
             self.session
-                .restore_conditioning_checkpoint(conditioning.clone())?;
+                .restore_conditioning_checkpoint(conditioning)?;
         }
         Ok(())
     }
@@ -990,6 +1067,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         mut logits: crate::logits_batch::LogitsRow,
         block: &mut NativeSpeculativeBlock<'_, '_>,
         independent: Option<NativeIndependentProposal<'_, '_>>,
+        context: &crate::TokenIds,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
             prompt_tokens,
@@ -1042,86 +1120,145 @@ impl<'a> NativeSpeculativeDriver<'a> {
             staged.push(event);
             Ok(())
         };
-        stats.verification_steps += 1;
-        let mut matched = 0;
-        let mut terminal = None;
-        for (index, &candidate) in draft.iter().enumerate() {
-            let token =
-                self.select_target_token(&mut logits, state, prompt_tokens, options, chain)?;
-            let accepted = token == candidate;
-            if accepted {
-                matched += 1;
+        // Independent heads can reject a verified branch after real target
+        // forwards. Keep the materialized target boundary until both owners
+        // have accepted, and do not deliver any staged output before then.
+        let target_undo = if independent.is_some() {
+            SpeculativeTargetUndo::capture(self.session, context)?
+        } else {
+            None
+        };
+        let mut independent = independent;
+        let verified = crate::engine::native_state_boundary(
+            "Native sequential verification",
+            || {
+                stats.verification_steps += 1;
+                let mut matched = 0;
+                let mut terminal = None;
+                for (index, &candidate) in draft.iter().enumerate() {
+                    let token = self.select_target_token(
+                        &mut logits,
+                        state,
+                        prompt_tokens,
+                        options,
+                        chain,
+                    )?;
+                    let accepted = token == candidate;
+                    if accepted {
+                        matched += 1;
+                    }
+                    terminal = commit_selected_token(
+                        crate::decode_loop::SelectionObservation::Deferred,
+                        state,
+                        prompt_tokens,
+                        token,
+                        options,
+                        chain,
+                        tokenizer,
+                        if stage_events { Some(&mut stage) } else { None },
+                        None,
+                    )?;
+                    if terminal.is_some() {
+                        break;
+                    }
+                    let emitted = state.generated_tokens.len();
+                    if !accepted
+                        || index + 1 == draft.len()
+                        || emitted >= options.max_new_tokens
+                        || reached_context_limit(prompt_len + emitted, options.max_context)
+                    {
+                        pending.push(token);
+                        break;
+                    }
+                    if let Some(control) = control {
+                        control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+                    }
+                    let past = self.session.current_len();
+                    let _verification = crate::execution_metrics::verification(
+                        crate::execution_metrics::ExecutedTokens(1),
+                    );
+                    state
+                        .clock
+                        .begin_forward(prompt_len, state.prefix_cache_hit_len);
+                    let started = phase_profile.then(std::time::Instant::now);
+                    let rows = self.session.decode(&[token], past)?;
+                    anyhow::ensure!(
+                        rows.len() == 1 && !rows[0].is_empty(),
+                        "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
+                        rows.len()
+                    );
+                    logits = rows.into_iter().next().expect("one row was validated");
+                    state.clock.finish_forward();
+                    if let Some(started) = started {
+                        self.execution.t_verify += started.elapsed().as_secs_f64() * 1e3;
+                        self.execution.n_verify += 1;
+                    }
+                    state.clock.pause_work();
+                    if let Some(control) = control {
+                        control.check(crate::GenerationBoundary::AfterDecoderForward)?;
+                    }
+                    state.clock.resume_work();
+                }
+                state.clock.pause_work();
+                if let Some(control) = control {
+                    control.check(crate::GenerationBoundary::AfterVerifier)?;
+                }
+                state.clock.resume_work();
+                if let Some(active) = independent.as_ref() {
+                    let committed = crate::TokenIds::copy_from_slices(
+                        chain.allocation_scope().clone(),
+                        prompt_tokens,
+                        &state.generated_tokens,
+                        crate::ProcessorAllocationRole::Scratch,
+                    )?;
+                    if let Some(SpeculativeTargetUndo::Exact(state)) = &target_undo {
+                        state.validate_unpublished_extension(
+                            self.session,
+                            MaterializedPosition(context.len()),
+                            &committed,
+                        )?;
+                    }
+                    let branch = VerifiedTargetBranch::from_target(
+                        self.session,
+                        context,
+                        active.tokens(),
+                        &committed,
+                    )?;
+                    let started = phase_profile.then(std::time::Instant::now);
+                    let proposal = independent.take().expect("proposal is present");
+                    proposal.commit_verified(branch, self.session).context(
+                        "commit the actual independent Native proposer accepted-input branch before token delivery",
+                    )?;
+                    if let Some(started) = started {
+                        self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+                Ok((terminal, matched))
+            },
+        );
+        let (terminal, matched) = match verified {
+            Ok(result) => result,
+            Err(mut error) => {
+                if let Some(proposal) = independent
+                    && let Err(rollback) = crate::engine::native_state_boundary(
+                        "Native independent proposer rollback",
+                        || proposal.abort(),
+                    )
+                {
+                    error = error.context(format!("proposer rollback also failed: {rollback:#}; restore the enclosing turn's retained owner before retrying"));
+                }
+                if let Some(undo) = target_undo
+                    && let Err(rollback) = crate::engine::native_state_boundary(
+                        "Native sequential target rollback",
+                        || undo.restore(self.session),
+                    )
+                {
+                    error = error.context(format!("target rollback also failed: {rollback:#}; the enclosing turn must restore or quarantine this owner before reuse"));
+                }
+                return Err(error);
             }
-            terminal = commit_selected_token(
-                crate::decode_loop::SelectionObservation::Deferred,
-                state,
-                prompt_tokens,
-                token,
-                options,
-                chain,
-                tokenizer,
-                if stage_events { Some(&mut stage) } else { None },
-                None,
-            )?;
-            if terminal.is_some() {
-                break;
-            }
-            let emitted = state.generated_tokens.len();
-            if !accepted
-                || index + 1 == draft.len()
-                || emitted >= options.max_new_tokens
-                || reached_context_limit(prompt_len + emitted, options.max_context)
-            {
-                pending.push(token);
-                break;
-            }
-            if let Some(control) = control {
-                control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
-            }
-            let past = self.session.current_len();
-            let _verification =
-                crate::execution_metrics::verification(crate::execution_metrics::ExecutedTokens(1));
-            state
-                .clock
-                .begin_forward(prompt_len, state.prefix_cache_hit_len);
-            let started = phase_profile.then(std::time::Instant::now);
-            let rows = self.session.decode(&[token], past)?;
-            anyhow::ensure!(
-                rows.len() == 1 && !rows[0].is_empty(),
-                "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
-                rows.len()
-            );
-            logits = rows.into_iter().next().expect("one row was validated");
-            state.clock.finish_forward();
-            if let Some(started) = started {
-                self.execution.t_verify += started.elapsed().as_secs_f64() * 1e3;
-                self.execution.n_verify += 1;
-            }
-            state.clock.pause_work();
-            if let Some(control) = control {
-                control.check(crate::GenerationBoundary::AfterDecoderForward)?;
-            }
-            state.clock.resume_work();
-        }
-        state.clock.pause_work();
-        if let Some(control) = control {
-            control.check(crate::GenerationBoundary::AfterVerifier)?;
-        }
-        state.clock.resume_work();
-        if let Some(proposal) = independent {
-            let committed = crate::TokenIds::copy_from_slices(
-                chain.allocation_scope().clone(),
-                prompt_tokens,
-                &state.generated_tokens,
-                crate::ProcessorAllocationRole::Scratch,
-            )?;
-            let started = phase_profile.then(std::time::Instant::now);
-            proposal.commit_verified(&committed,self.session)
-                .context("commit the actual independent Native proposer accepted-input branch before token delivery")?;
-            if let Some(started) = started {
-                self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
-            }
-        }
+        };
+        drop(target_undo);
         self.record_acceptance(draft.prefix, matched, stats)?;
         state.clock.record_speculative(*stats);
         // Include actual accepted-branch compute, then stop the work clock
@@ -1484,11 +1621,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     first_step: state.step,
                     options,
                     chain,
-                    target_hidden: Some(target_hidden),
+                    target_hidden: None,
                     target_hidden_layers: None,
                     guaranteed_token: Some(guaranteed),
                 };
-                let proposal = proposer.propose(&proposer_context)?;
+                let proposal = prepared.propose_from_target(self.session, proposer_context)?;
                 let tokens = crate::TokenIds::copy_from_slices(
                     chain.allocation_scope().clone(),
                     &proposal.tokens,
@@ -1568,7 +1705,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             || canonical_prompt_lookup
             || !self.session.batch_verification_is_admitted()?
         {
-            return self.verify_sequential(draft, base_logits, block, independent);
+            return self.verify_sequential(draft, base_logits, block, independent, &context_tokens);
         }
         stats.verification_steps += 1;
 

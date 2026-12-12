@@ -713,6 +713,18 @@ impl Engine {
         self.workflow_runtime().checkpoint_session(session_id)
     }
 
+    /// Rewind a Native workflow's replayed decoder history while retaining
+    /// its committed encoder source and frames.
+    #[cfg(feature = "native-backend")]
+    pub fn rewind_workflow_session_decoder(
+        &mut self,
+        session_id: &str,
+        position: crate::SessionPosition,
+    ) -> anyhow::Result<()> {
+        self.workflow_runtime()
+            .rewind_encoder_session_decoder(session_id, position.get())
+    }
+
     /// The package's speculative compatibility contract, when it declares one.
     pub fn speculative_contract(&self) -> Option<&onnx_genai_metadata::SpeculativeContract> {
         Some(&*self.workflow).and_then(WorkflowRuntime::speculative_contract)

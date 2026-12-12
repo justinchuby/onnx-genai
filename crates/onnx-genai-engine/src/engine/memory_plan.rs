@@ -290,7 +290,97 @@ struct PlanEntry {
     lease: onnx_runtime_memory_governor::MemoryLease,
 }
 
+#[cfg(feature = "native-cuda")]
+pub(crate) struct CudaOwnerLeases {
+    governor: crate::memory_authority::EngineMemoryGovernor,
+    entries: Vec<PlanEntry>,
+    kv_pool_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl CudaOwnerLeases {
+    pub(crate) fn has_fixed_device_claim(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.holder == Holder::FixedDeviceReservation && entry.lease.bytes() != 0)
+    }
+
+    pub(crate) fn reserve_peer(&self) -> Result<Self, MemoryError> {
+        let mut candidate = Self {
+            governor: self.governor.clone(),
+            entries: Vec::with_capacity(self.entries.len()),
+            kv_pool_bytes: std::sync::Arc::clone(&self.kv_pool_bytes),
+        };
+        for original in &self.entries {
+            let holder = original.holder;
+            let tier = original.tier.unwrap_or_else(|| holder.tier());
+            let lease =
+                self.governor
+                    .reserve(tier, original.lease.bytes(), holder.role(), holder.id())?;
+            if holder == Holder::NativeKvCache && tier == Tier::Device {
+                candidate
+                    .kv_pool_bytes
+                    .fetch_add(lease.bytes(), std::sync::atomic::Ordering::Relaxed);
+            }
+            candidate.entries.push(PlanEntry {
+                holder,
+                tier: original.tier,
+                lease,
+            });
+        }
+        Ok(candidate)
+    }
+
+    pub(crate) fn adopt_provider_pool(
+        &self,
+        session: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<u64> {
+        ModelMemoryPlan::adopt_native_provider_pool(
+            &self.governor,
+            session,
+            Holder::WeightResidency,
+        )
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl Drop for CudaOwnerLeases {
+    fn drop(&mut self) {
+        let kv_bytes = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.holder == Holder::NativeKvCache && entry.tier == Some(Tier::Device)
+            })
+            .map(|entry| entry.lease.bytes())
+            .sum();
+        self.kv_pool_bytes
+            .fetch_sub(kv_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl ModelMemoryPlan {
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn take_cuda_owner_leases(&mut self) -> CudaOwnerLeases {
+        let mut entries = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            if matches!(
+                self.entries[index].holder,
+                Holder::FixedDeviceReservation | Holder::RecurrentState | Holder::NativeKvCache
+            ) {
+                entries.push(self.entries.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        CudaOwnerLeases {
+            governor: self.governor.clone(),
+            entries,
+            kv_pool_bytes: std::sync::Arc::clone(&self.kv_pool_bytes),
+        }
+    }
+
     /// A plan that leases from `governor`.
     pub(crate) fn new(governor: crate::memory_authority::EngineMemoryGovernor) -> Self {
         Self {
@@ -333,7 +423,16 @@ impl ModelMemoryPlan {
         session: &crate::native_decode::NativeDecodeSession,
         holder: Holder,
     ) -> anyhow::Result<u64> {
-        session.adopt_memory_governor(&self.governor, holder.tier(), holder.id())
+        Self::adopt_native_provider_pool(&self.governor, session, holder)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn adopt_native_provider_pool(
+        governor: &crate::memory_authority::EngineMemoryGovernor,
+        session: &crate::native_decode::NativeDecodeSession,
+        holder: Holder,
+    ) -> anyhow::Result<u64> {
+        session.adopt_memory_governor(governor, holder.tier(), holder.id())
     }
 
     /// Give back `bytes` of `holder`'s claim, returning what was actually
@@ -550,6 +649,40 @@ mod tests {
             0,
             0,
         )
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_owner_leases_admit_peer_without_reusing_original_claims() -> anyhow::Result<()> {
+        let authority = governor(125);
+        let mut plan = ModelMemoryPlan::new(authority.clone());
+        plan.reserve(Holder::FixedDeviceReservation, 30)?;
+        plan.reserve_on(Holder::RecurrentState, Tier::Device, 10)?;
+        plan.reserve_on(Holder::NativeKvCache, Tier::Device, 20)?;
+        let owner = plan.take_cuda_owner_leases();
+        let kv_bytes = || {
+            plan.kv_pool_bytes_handle()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!((authority.used(Tier::Device), kv_bytes()), (60, 20));
+
+        let competing = authority.reserve(
+            Tier::Device,
+            10,
+            MemoryRole::Weights,
+            Holder::FixedDeviceReservation.id(),
+        )?;
+        assert!(owner.reserve_peer().is_err());
+        assert_eq!((authority.used(Tier::Device), kv_bytes()), (70, 20));
+        drop(competing);
+
+        let peer = owner.reserve_peer()?;
+        assert_eq!((authority.used(Tier::Device), kv_bytes()), (120, 40));
+        drop(owner);
+        assert_eq!((authority.used(Tier::Device), kv_bytes()), (60, 20));
+        drop(peer);
+        assert_eq!((authority.used(Tier::Device), kv_bytes()), (0, 0));
+        Ok(())
     }
 
     /// The admission ceiling adds device-tier KV pool grants back to

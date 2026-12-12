@@ -15,7 +15,7 @@ crate-type = ["cdylib", "lib"]
 # The `cuda` feature gates anything that requires a CUDA toolkit on the build
 # host. Without it the crate compiles (for workspace-check CI) but the cdylib
 # is a no-op stub returning zero factories.
-cuda = ["onnx-runtime-ep-cuda"]
+cuda = ["onnx-runtime-ep-cuda", "onnx-runtime-cuda-memory/cuda"]
 gpu-tests = ["cuda", "onnx-runtime-ep-cuda/gpu-tests"]
 
 [dependencies]
@@ -23,6 +23,7 @@ onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin", version = "=0.1.0
 onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-ep-cuda = { workspace = true, optional = true }
+onnx-runtime-cuda-memory = { workspace = true, optional = true }
 
 [dev-dependencies]
 onnx-genai-ort-sys = { workspace = true }

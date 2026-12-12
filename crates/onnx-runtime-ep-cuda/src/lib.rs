@@ -86,7 +86,6 @@ pub mod blas;
 pub mod capture;
 pub mod cudnn;
 pub mod cufft;
-pub mod deferred_release;
 mod device_metadata;
 mod dynamic_library;
 pub mod error;
@@ -101,11 +100,7 @@ pub mod runtime;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod trace;
-// Device memory moved to `onnx-runtime-cuda-memory`: an execution provider is
-// about operators, and where the memory came from is a separate question that
-// a caller with no interest in kernels may need to answer. Re-exported so the
-// move is not a breaking change for anyone already reaching for these paths.
-pub use onnx_runtime_cuda_memory::{virtual_memory, vmm_allocator};
+use onnx_runtime_cuda_memory::{virtual_memory, vmm_allocator};
 pub mod coarse_residency;
 pub mod granule_transition;
 pub mod prefill_double_buffer;

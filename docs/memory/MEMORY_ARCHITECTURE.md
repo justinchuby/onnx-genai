@@ -2848,7 +2848,9 @@ use the same domain; other explicit raw runtime consumers remain separate.
 
 ### Physical release pins are independent of the runtime graph registry
 
-CUDA provider-context registrations now pin the release queue, whose fence
+The deferred release queue lives in `onnx-runtime-cuda-memory` and is shared by
+Native CUDA and the ORT managed allocator. CUDA provider-context registrations
+pin the release queue, whose fence
 source owns only the actual CUDA context, compute/copy streams and a shared
 legacy-upload failure latch. They do not permanently root the complete runtime.
 This removes the indirect `graph -> managed allocation -> context -> runtime`

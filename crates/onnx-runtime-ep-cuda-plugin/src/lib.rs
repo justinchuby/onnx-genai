@@ -291,6 +291,10 @@ mod cuda_impl {
     /// EP's real registry so the caller advertises each kernel under its true
     /// domain.
     pub(crate) fn construct_ep_with_stream() -> Result<ConstructedEp, String> {
+        super::WHEEL_SEARCH
+            .lock()
+            .map_err(|_| "CUDA wheel configuration panicked; restart with a fresh plugin image")?
+            .begin_probe();
         let ep = CudaExecutionProvider::new_for_ort_plugin().map_err(|e| {
             format!("CUDA EP construction failed (no GPU or driver unavailable): {e}")
         })?;
@@ -440,11 +444,6 @@ mod cuda_impl {
 /// Without the `cuda` feature, returns zero factories with a "not available"
 /// status.
 ///
-/// **Unvalidated on hardware.** All four implementation defects (separate
-/// context, NULL data transfer, NULL stream, Free size=0) are resolved in the
-/// code, but the result has not been run on a physical CUDA GPU. Issue #768
-/// tracks hardware validation.
-///
 /// # Safety
 ///
 /// Called by ORT's plugin loader. All pointer arguments must be valid per the
@@ -528,6 +527,11 @@ pub unsafe extern "C" fn CreateEpFactories(
                 && unsafe { *out_num_raw } > 0
             {
                 let factory = unsafe { *out_factories };
+                // This factory already owns the CUDA device it can advertise.
+                unsafe {
+                    (*factory.cast::<onnx_runtime_ep_plugin::factory::ExportedFactory>())
+                        .bound_hardware_vendor = Some(c"NVIDIA");
+                }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
                     onnx_runtime_ep_plugin::factory::exclude_operators(
@@ -594,6 +598,150 @@ pub unsafe extern "C" fn CreateEpFactories(
     }
 }
 
+#[cfg(any(feature = "cuda", test))]
+#[derive(Default)]
+enum WheelSearch {
+    #[default]
+    Unconfigured,
+    Configured(Vec<std::path::PathBuf>),
+    ProbedWithoutRoots,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl WheelSearch {
+    fn configure(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        install: impl FnOnce(&[std::path::PathBuf]),
+    ) -> u32 {
+        match self {
+            Self::Configured(current) if *current == paths => 0,
+            Self::Configured(_) => 4,
+            Self::ProbedWithoutRoots => 5,
+            Self::Unconfigured => {
+                install(&paths);
+                *self = Self::Configured(paths);
+                0
+            }
+        }
+    }
+
+    fn begin_probe(&mut self) {
+        if matches!(self, Self::Unconfigured) {
+            *self = Self::ProbedWithoutRoots;
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
+    std::sync::Mutex::new(WheelSearch::Unconfigured);
+
+/// Pre-factory configuration for this CUDA plugin image.
+///
+/// Call before `CreateEpFactories` or any other CUDA probe; this does not
+/// invalidate cached libraries or alter the environment. The
+/// `cuda.wheel_search_paths` key takes an ordered platform path list of
+/// absolute wheel roots (e.g. Python's site-packages).
+/// Returns 0 on success, 1 for invalid input (provide absolute UTF-8 paths),
+/// 2 when built without CUDA, 3 if configuration panicked, 4 if different
+/// ordered roots are already installed, or 5 if probing started without roots.
+/// Identical ordered roots are accepted again without reinstalling them.
+///
+/// # Safety
+/// For nonzero `count`, both arrays must hold `count` readable pointers.
+/// Non-null entries must point to NUL-terminated UTF-8 strings valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_configure_v1(
+    keys: *const *const std::ffi::c_char,
+    values: *const *const std::ffi::c_char,
+    count: usize,
+) -> u32 {
+    std::panic::catch_unwind(|| {
+        if count == 0 {
+            return 0;
+        }
+        if count != 1 || keys.is_null() || values.is_null() {
+            return 1;
+        }
+        let (key, value) = unsafe { (*keys, *values) };
+        if key.is_null()
+            || value.is_null()
+            || unsafe { std::ffi::CStr::from_ptr(key) } != c"cuda.wheel_search_paths"
+        {
+            return 1;
+        }
+        let Some(paths) = parse_wheel_search_paths(unsafe { std::ffi::CStr::from_ptr(value) }) else {
+            return 1;
+        };
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(mut search) = WHEEL_SEARCH.lock() else {
+                return 3;
+            };
+            search.configure(paths, |roots| {
+                onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = paths;
+            2
+        }
+    })
+    .unwrap_or(3)
+}
+
+fn parse_wheel_search_paths(roots: &std::ffi::CStr) -> Option<Vec<std::path::PathBuf>> {
+    std::env::split_paths(roots.to_str().ok()?)
+        .map(|path| path.is_absolute().then_some(path))
+        .collect()
+}
+
+#[cfg(test)]
+mod wheel_search_tests {
+    use super::*;
+
+    #[test]
+    fn image_installs_roots_once_and_rejects_conflicting_or_late_roots() {
+        let base = std::env::current_dir().unwrap();
+        let roots = vec![base.join("wheel-b"), base.join("wheel-a")];
+        let mut search = WheelSearch::default();
+        assert_eq!(
+            search.configure(roots.clone(), |installed| assert_eq!(installed, &roots)),
+            0
+        );
+        let reversed = roots.iter().rev().cloned().collect();
+        assert_eq!(search.configure(reversed, |_| unreachable!()), 4);
+        search.begin_probe();
+        assert_eq!(search.configure(roots.clone(), |_| unreachable!()), 0);
+        assert_eq!(search.configure(vec![base], |_| unreachable!()), 4);
+
+        let mut search = WheelSearch::default();
+        search.begin_probe();
+        assert_eq!(search.configure(roots, |_| unreachable!()), 5);
+    }
+
+    #[test]
+    fn wheel_search_roots_are_ordered_and_validated_before_configuration() {
+        let base = std::env::current_dir().unwrap();
+        let paths = [base.join("wheel-b"), base.join("wheel-a")];
+        let roots = std::env::join_paths(&paths).unwrap();
+        let roots = std::ffi::CString::new(roots.to_str().unwrap()).unwrap();
+        assert_eq!(
+            parse_wheel_search_paths(&roots).unwrap(),
+            paths
+        );
+        let configure = |key: &std::ffi::CStr, value: &std::ffi::CStr| unsafe {
+            nxrt_ep_configure_v1(&key.as_ptr(), &value.as_ptr(), 1)
+        };
+        assert_eq!(configure(c"cuda.wheel_search_paths", c"relative"), 1);
+        assert_eq!(configure(c"unrelated", &roots), 1);
+        #[cfg(not(feature = "cuda"))]
+        assert_eq!(configure(c"cuda.wheel_search_paths", &roots), 2);
+    }
+}
+
 /// ORT plugin-EP entry point: release an EP factory.
 ///
 /// # ABI reference
@@ -608,13 +756,9 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// # Why this is hand-written instead of using `export_ep_factories!`
 ///
 /// The `export_ep_factories!` macro emits *both* `CreateEpFactories` and
-/// `ReleaseEpFactory` as a single expansion. The CUDA shim needs a custom
-/// `CreateEpFactories` (fail-closed implementation gate with four blocking
-/// defects), so invoking the macro would conflict with the hand-written
-/// `CreateEpFactories` above. Until the four CUDA defects are resolved and
-/// the shim can delegate to `export_ep_factories!`, this function must be
-/// kept in sync with the macro's `ReleaseEpFactory` arm in
-/// `onnx-runtime-ep-plugin/src/lib.rs`.
+/// `ReleaseEpFactory` as a single expansion, which would conflict with the
+/// CUDA-specific `CreateEpFactories` above. Both this entry point and the
+/// macro delegate factory destruction to `factory::release_ep_factory`.
 ///
 /// # Safety
 ///
@@ -723,13 +867,13 @@ pub extern "C" fn nxrt_ep_reset_executed_node_count() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_allocator_teardown_stats() {
     onnx_runtime_ep_cuda::provider::reset_allocator_release_observation();
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_cuda_committed_bytes() -> u64 {
-    onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats().committed_bytes
+    onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats().committed_bytes
 }
 
 #[cfg(feature = "cuda")]

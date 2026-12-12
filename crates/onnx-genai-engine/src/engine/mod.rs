@@ -137,7 +137,8 @@ pub use model::Engine;
 pub(crate) use model::*;
 #[cfg(feature = "native-backend")]
 pub use native_session_snapshot::{
-    NativeSessionSnapshot, NativeStateFileReadError, NativeStateFileSummary,
+    NativeSessionCheckpoint, NativeSessionSnapshot, NativeStateFileReadError,
+    NativeStateFileSummary,
 };
 #[cfg(feature = "native-backend")]
 pub(crate) use placement::plan_static_weight_placement;
