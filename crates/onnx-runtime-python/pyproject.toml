@@ -56,7 +56,21 @@ repository = "https://github.com/justinchuby/onnx-genai"
 
 [tool.maturin]
 # Retain notices and corresponding maintained source for the linked genai stack.
-include = [{ path = "onnx-genai-engine-notices/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-engine" }, { path = "onnx-genai-symphonia-isomp4-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-isomp4" }, { path = "onnx-genai-symphonia-mkv-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-mkv" }, { path = "onnx-genai-symphonia-ogg-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-ogg" }, { path = "onnx-genai-regex-automata-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-regex-automata" }, { path = "onnx-genai-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-tokenizers" }, { path = "onnx-genai-toktrie-hf-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-toktrie-hf-tokenizers" }, { path = "onnx-genai-fancy-regex-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-fancy-regex" }, { path = "onnx-genai-minijinja-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja" }, { path = "onnx-genai-minijinja-contrib-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja-contrib" }]
+include = [
+    { path = "onnx-genai-engine-notices/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-engine" },
+    { path = "onnx-genai-symphonia-isomp4-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-isomp4" },
+    { path = "onnx-genai-symphonia-mkv-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-mkv" },
+    { path = "onnx-genai-symphonia-ogg-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-ogg" },
+    { path = "onnx-genai-regex-automata-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-regex-automata" },
+    { path = "onnx-genai-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-tokenizers" },
+    { path = "onnx-genai-toktrie-hf-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-toktrie-hf-tokenizers" },
+    { path = "onnx-genai-fancy-regex-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-fancy-regex" },
+    { path = "onnx-genai-minijinja-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja" },
+    { path = "onnx-genai-minijinja-contrib-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-minijinja-contrib" },
+    # A sibling directory preserves maturin's generated nxrt/__init__.py.
+    { path = "nxrt_plugins/libonnx_runtime_ep_cuda_plugin.so", format = "wheel" },
+    { path = "nxrt_plugins/onnx_runtime_ep_cuda_plugin.dll", format = "wheel" },
+]
 # The importable module is `nxrt` (set via [lib].name in Cargo.toml).
 manifest-path = "Cargo.toml"
 # Build the stable-ABI wheel. `abi3-py310` pins Py_LIMITED_API to 3.10 so the
