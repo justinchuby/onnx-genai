@@ -1174,9 +1174,10 @@ impl Executor {
         if !has_lazy_inputs
             && let Some(specs) = kernel.view_outputs(&views, &output_shapes, outputs.len())
         {
-            if outputs
-                .iter()
-                .any(|output| external.outputs.contains_key(output))
+            if !external.outputs.is_empty()
+                && outputs
+                    .iter()
+                    .any(|output| external.outputs.contains_key(output))
             {
                 return Err(SessionError::Internal(format!(
                     "op '{}' cannot bind a zero-copy view output to external storage",
@@ -1382,14 +1383,20 @@ impl Executor {
             // growing `past ⧺ current` cache) still reads `total_sequence_length`.
             let gqa_present_capacity_bound = is_gqa
                 && gqa_shape_capacity_bound_enabled()
+                && !external.outputs.is_empty()
                 && outputs
                     .get(1)
                     .is_some_and(|vid| external.outputs.contains_key(vid));
-            let input_values: Vec<Option<Vec<i64>>> = inputs
+            let skip_data_input0 = node.is_default_domain()
+                && matches!(
+                    node.op_type.as_str(),
+                    "Reshape" | "Slice" | "Unsqueeze" | "Squeeze" | "Expand" | "Tile"
+                );
+            let input_values: SmallVec<[Option<Vec<i64>>; 6]> = inputs
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    if gqa_present_capacity_bound {
+                    if gqa_present_capacity_bound || (skip_data_input0 && i == 0) {
                         return None;
                     }
                     v.and_then(|vid| {
@@ -1401,14 +1408,7 @@ impl Executor {
                     })
                 })
                 .collect();
-            // Only materialize a *float* input value for the specific inputs an
-            // op actually reads as float shape data.
-            // Downloading any other float input here would both waste a host copy
-            // and break the "reject an invalid shape input before any host
-            // materialization" contract — e.g. a data tensor feeding an
-            // `Unsqueeze` whose integer axes is invalid must never be copied to
-            // host just to reach the unresolved-shape rejection.
-            let input_float_values: Vec<Option<Vec<f64>>> = inputs
+            let input_float_values: SmallVec<[Option<Vec<f64>>; 6]> = inputs
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
@@ -1454,8 +1454,8 @@ impl Executor {
                     got: out_shapes.len(),
                 });
             }
-            for (oi, &ovid) in outputs.iter().enumerate() {
-                resolved.insert(ovid, out_shapes[oi].clone());
+            for (&ovid, shape) in outputs.iter().zip(out_shapes) {
+                resolved.insert(ovid, shape);
             }
         }
         output_shapes.resize_with(outputs.len(), Vec::new);
@@ -1610,11 +1610,19 @@ impl Executor {
                 )?;
                 continue;
             };
-            if let Some(value) = external
-                .inputs
-                .get(&vid)
-                .or_else(|| external.outputs.get(&vid))
-            {
+            let ext_val = if !external.inputs.is_empty() {
+                external.inputs.get(&vid)
+            } else {
+                None
+            }
+            .or_else(|| {
+                if !external.outputs.is_empty() {
+                    external.outputs.get(&vid)
+                } else {
+                    None
+                }
+            });
+            if let Some(value) = ext_val {
                 refill_in_info(
                     info,
                     true,
@@ -1636,7 +1644,9 @@ impl Executor {
             // A tensor input backed by a shared sequence element (SequenceAt
             // output) owns no DeviceBuffer: read its possibly-strided view
             // directly over the immutable shared allocation.
-            if let Some(elem) = self.seq_elem_values.get(&vid) {
+            if !self.seq_elem_values.is_empty()
+                && let Some(elem) = self.seq_elem_values.get(&vid)
+            {
                 let shape = &input_shapes[i];
                 let strides = elem.layout.resolved_strides(shape)?;
                 let root_len = elem.root_len();
@@ -2268,30 +2278,46 @@ impl KernelDispatchContext<'_> {
                 "value#{} is pinned as a live view source yet is being reproduced",
                 ovid.0
             );
-            if let Some(old) = self.buffers.remove(&ovid) {
-                // Freeing synchronizes the copy stream (pooled unmap), which is
-                // illegal while a device graph is recording. During capture we
-                // park the now-orphaned buffer and let the caller free it once
-                // capture closes; outside capture we free immediately.
-                if self.capturing {
-                    self.capture_deferred_frees.push(old);
-                } else {
-                    self.ep.deallocate(old)?;
+            if let Some(existing) = self.views_meta.get_mut(&ovid) {
+                existing.source = root;
+                existing.shape.clear();
+                existing.shape.extend_from_slice(&spec.shape);
+                existing.strides = spec.strides;
+                existing.byte_offset = spec.byte_offset;
+            } else {
+                if let Some(old) = self.buffers.remove(&ovid) {
+                    // Freeing synchronizes the copy stream (pooled unmap), which is
+                    // illegal while a device graph is recording. During capture we
+                    // park the now-orphaned buffer and let the caller free it once
+                    // capture closes; outside capture we free immediately.
+                    if self.capturing {
+                        self.capture_deferred_frees.push(old);
+                    } else {
+                        self.ep.deallocate(old)?;
+                    }
                 }
+                if !self.shared_buffers.is_empty() {
+                    self.shared_buffers.remove(&ovid);
+                }
+                self.buffer_shapes.remove(&ovid);
+                self.views_meta.insert(
+                    ovid,
+                    ValueView {
+                        source: root,
+                        shape: spec.shape.clone(),
+                        strides: spec.strides,
+                        byte_offset: spec.byte_offset,
+                    },
+                );
             }
-            self.shared_buffers.remove(&ovid);
-            self.buffer_shapes.remove(&ovid);
-            self.views_meta.insert(
-                ovid,
-                ValueView {
-                    source: root,
-                    shape: spec.shape.clone(),
-                    strides: spec.strides,
-                    byte_offset: spec.byte_offset,
-                },
-            );
             self.pinned.insert(root);
-            resolved.insert(ovid, spec.shape);
+            if let Some(entry) = resolved.get_mut(&ovid) {
+                if *entry != spec.shape {
+                    *entry = spec.shape;
+                }
+            } else {
+                resolved.insert(ovid, spec.shape);
+            }
         }
         Ok(())
     }

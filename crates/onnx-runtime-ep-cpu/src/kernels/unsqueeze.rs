@@ -11,8 +11,10 @@
 //! carries the unsqueezed shape. `axes` is read only to validate the rank
 //! change.
 
-use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::Node;
+use onnx_runtime_ep_api::{
+    EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput,
+};
+use onnx_runtime_ir::{Node, compute_contiguous_strides, is_contiguous};
 
 use super::{check_arity, movement_ops::copy_shape_only, to_dense_i64};
 
@@ -36,6 +38,10 @@ impl KernelFactory for UnsqueezeFactory {
 }
 
 impl Kernel for UnsqueezeKernel {
+    fn may_produce_views(&self, _input_dtypes: &[onnx_runtime_ir::DataType]) -> bool {
+        true
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // Opset ≥ 13 adds the required `axes` input; opset ≤ 12 has data only.
         check_arity("Unsqueeze", inputs, outputs, 1, 2, 1)?;
@@ -73,6 +79,49 @@ impl Kernel for UnsqueezeKernel {
         // goes through `to_dense_i64`, which handles strides itself.
         input_idx == 0
     }
+
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || inputs.is_empty() || inputs.len() > 2 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = &inputs[0];
+        if data.dtype.byte_size() == 0
+            || data.dtype.is_sub_byte()
+            || !is_contiguous(data.shape, data.strides)
+        {
+            return None;
+        }
+        let axes_len = if inputs.len() >= 2 && !inputs[1].is_absent() {
+            let axes = &inputs[1];
+            if axes.dtype == onnx_runtime_ir::DataType::Int64 && axes.is_contiguous() {
+                axes.numel()
+            } else {
+                to_dense_i64(axes).ok()?.len()
+            }
+        } else {
+            self.axes.as_ref()?.len()
+        };
+        let out_shape = &output_shapes[0];
+        if out_shape.len() != data.shape.len() + axes_len {
+            return None;
+        }
+        let in_numel = onnx_runtime_ir::checked_numel(data.shape)?;
+        let out_numel = onnx_runtime_ir::checked_numel(out_shape)?;
+        if in_numel != out_numel {
+            return None;
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides: compute_contiguous_strides(out_shape).ok()?,
+            shape: out_shape.clone(),
+            byte_offset: data.byte_offset,
+        }])
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +153,27 @@ mod tests {
         .execute(&[x.view()], &mut [out.view_mut()])
         .unwrap();
         assert_eq!(out.to_i64(), vec![5, 9]);
+    }
+
+    #[test]
+    fn unsqueeze_view_outputs_zero_copy_contiguous_and_declines_strided() {
+        let x = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+        let axes = Owned::i64(&[2], &[0, 2]);
+        let kernel = UnsqueezeKernel { axes: None };
+        let specs = kernel
+            .view_outputs(&[x.view(), axes.view()], &[vec![1, 2, 1, 3]], 1)
+            .expect("contiguous Unsqueeze produces zero-copy view");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].shape, vec![1, 2, 1, 3]);
+        assert_eq!(specs[0].strides, vec![6, 3, 3, 1]);
+        assert_eq!(specs[0].byte_offset, 0);
+
+        // Wrong output rank declines cleanly.
+        assert!(
+            kernel
+                .view_outputs(&[x.view(), axes.view()], &[vec![2, 3]], 1)
+                .is_none()
+        );
     }
 
     #[test]

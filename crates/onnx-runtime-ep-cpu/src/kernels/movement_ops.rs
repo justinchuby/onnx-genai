@@ -11,8 +11,12 @@
 //! `Size` reports the input's total element count as a rank-0 `int64` scalar; it
 //! reads only shape metadata and is dtype-agnostic on its input.
 
-use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{Attribute, DataType, Node, checked_numel};
+use onnx_runtime_ep_api::{
+    EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput,
+};
+use onnx_runtime_ir::{
+    Attribute, DataType, Node, checked_numel, compute_contiguous_strides, is_contiguous,
+};
 
 use super::{check_arity, to_dense_bytes, to_dense_i64, write_dense_bytes};
 use crate::strided::numel;
@@ -179,6 +183,10 @@ impl KernelFactory for FlattenFactory {
 }
 
 impl Kernel for FlattenKernel {
+    fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
+        true
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Flatten", inputs, outputs, 1, 1, 1)?;
         copy_shape_only("Flatten", &inputs[0], &mut outputs[0])
@@ -186,6 +194,34 @@ impl Kernel for FlattenKernel {
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
+    }
+
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || inputs.len() != 1 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = &inputs[0];
+        if data.dtype.byte_size() == 0
+            || data.dtype.is_sub_byte()
+            || !is_contiguous(data.shape, data.strides)
+        {
+            return None;
+        }
+        let out_shape = &output_shapes[0];
+        if checked_numel(data.shape)? != checked_numel(out_shape)? {
+            return None;
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides: compute_contiguous_strides(out_shape).ok()?,
+            shape: out_shape.clone(),
+            byte_offset: data.byte_offset,
+        }])
     }
 }
 
@@ -210,6 +246,10 @@ impl KernelFactory for SqueezeFactory {
 }
 
 impl Kernel for SqueezeKernel {
+    fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
+        true
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Squeeze", inputs, outputs, 1, 2, 1)?;
         let runtime_axes;
@@ -260,6 +300,92 @@ impl Kernel for SqueezeKernel {
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
+    }
+
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || inputs.is_empty() || inputs.len() > 2 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = &inputs[0];
+        if data.dtype.byte_size() == 0
+            || data.dtype.is_sub_byte()
+            || !is_contiguous(data.shape, data.strides)
+        {
+            return None;
+        }
+        let runtime_axes;
+        let axes = if let Some(input) = inputs.get(1) {
+            if self.axes.is_some() || input.dtype != DataType::Int64 || input.shape.len() != 1 {
+                return None;
+            }
+            if input.is_contiguous()
+                && input.data_ptr::<i64>().is_aligned()
+                && crate::strided::validate_host_storage::<i64>("Squeeze", "axes", input).is_ok()
+            {
+                let n = input.numel();
+                // SAFETY: validated host-accessible contiguous aligned Int64 slice.
+                let slice = if n == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(input.data_ptr::<i64>(), n) }
+                };
+                Some(slice)
+            } else {
+                runtime_axes = to_dense_i64(input).ok()?;
+                Some(runtime_axes.as_slice())
+            }
+        } else {
+            self.axes.as_deref()
+        };
+        let shape = data.shape;
+        let rank = shape.len();
+        if rank > 8 {
+            return None;
+        }
+        let mut removed = [false; 8];
+        if let Some(axes) = axes {
+            for &raw in axes {
+                let axis = if raw < 0 { raw + rank as i64 } else { raw };
+                if axis < 0 || axis >= rank as i64 {
+                    return None;
+                }
+                let idx = axis as usize;
+                if removed[idx] || shape[idx] != 1 {
+                    return None;
+                }
+                removed[idx] = true;
+            }
+        } else {
+            for (idx, &extent) in shape.iter().enumerate() {
+                if extent == 1 {
+                    removed[idx] = true;
+                }
+            }
+        }
+        let out_shape = &output_shapes[0];
+        let mut oi = 0usize;
+        for (idx, &extent) in shape.iter().enumerate() {
+            if !removed[idx] {
+                if out_shape.get(oi) != Some(&extent) {
+                    return None;
+                }
+                oi += 1;
+            }
+        }
+        if oi != out_shape.len() {
+            return None;
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides: compute_contiguous_strides(out_shape).ok()?,
+            shape: out_shape.clone(),
+            byte_offset: data.byte_offset,
+        }])
     }
 }
 
@@ -462,6 +588,31 @@ mod tests {
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![1., 2., 3., 4., 5., 6.]);
+    }
+
+    #[test]
+    fn flatten_and_squeeze_view_outputs_validate_geometry() {
+        let x = Owned::f32(&[1, 2, 1, 3], &[1., 2., 3., 4., 5., 6.]);
+        let flat = FlattenKernel
+            .view_outputs(&[x.view()], &[vec![1, 6]], 1)
+            .expect("contiguous Flatten produces view");
+        assert_eq!(flat[0].shape, vec![1, 6]);
+        assert_eq!(flat[0].strides, vec![6, 1]);
+
+        let axes = Owned::i64(&[2], &[0, -2]);
+        let sq = SqueezeKernel { axes: None }
+            .view_outputs(&[x.view(), axes.view()], &[vec![2, 3]], 1)
+            .expect("contiguous Squeeze produces view");
+        assert_eq!(sq[0].shape, vec![2, 3]);
+        assert_eq!(sq[0].strides, vec![3, 1]);
+
+        // Non-unit axis declines view so execute reports the error.
+        let bad_axes = Owned::i64(&[1], &[1]);
+        assert!(
+            SqueezeKernel { axes: None }
+                .view_outputs(&[x.view(), bad_axes.view()], &[vec![1, 1, 3]], 1)
+                .is_none()
+        );
     }
 
     #[test]
