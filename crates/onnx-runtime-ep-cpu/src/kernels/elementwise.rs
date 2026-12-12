@@ -273,6 +273,10 @@ where
 }
 
 impl Kernel for BinaryKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // Min/Max/Sum/Mean are variadic (1..N); the rest are strictly binary.
         let (min_in, max_in) = match self.op {

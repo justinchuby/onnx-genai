@@ -839,6 +839,10 @@ fn staged_tail_opted_in() -> bool {
 }
 
 impl Kernel for PluginCompiledKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
             inputs,

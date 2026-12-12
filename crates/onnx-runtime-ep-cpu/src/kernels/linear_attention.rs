@@ -138,6 +138,10 @@ impl KernelFactory for LinearAttentionFactory {
 }
 
 impl Kernel for LinearAttentionKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // query, key, value required; past_state, decay, beta optional.
         check_arity("LinearAttention", inputs, outputs, 3, 6, 1)?;

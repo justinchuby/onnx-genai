@@ -128,6 +128,10 @@ fn convolve_row<const DILATED: bool>(
 }
 
 impl Kernel for CausalConvWithStateKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // x, weight required; bias and past_state optional.
         check_arity("CausalConvWithState", inputs, outputs, 2, 4, 1)?;

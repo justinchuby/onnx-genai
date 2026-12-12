@@ -404,6 +404,10 @@ impl KernelFactory for SiluFactory {
 }
 
 impl Kernel for ActivationKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity(self.activation.name(), inputs, outputs, 1, 1, 1)?;
         if matches!(

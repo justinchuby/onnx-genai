@@ -589,6 +589,10 @@ impl TensorBodyKernel {
     }
 }
 impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+    fn uses_workspace(&self) -> bool {
+        self.kernel.uses_workspace()
+    }
+
     fn execute(
         &self,
         inputs: &[onnx_runtime_ep_api::TensorView],
