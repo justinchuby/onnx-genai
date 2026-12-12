@@ -14,8 +14,14 @@ pub struct NativeSessionCheckpoint {
     pub(super) epoch: u64,
     pub(super) revision: super::model::NativeSessionCommitVersion,
     pub(super) tokens: TokenIds,
-    pub(super) boundary: super::model::NativeRetainedExecution,
+    pub(super) boundary: NativeCheckpointBoundary,
     pub(super) ngram: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
+}
+
+#[derive(Clone)]
+pub(super) enum NativeCheckpointBoundary {
+    Host(super::model::NativeRetainedExecution),
+    Cuda(std::rc::Rc<crate::native_decode::NativeCudaSessionBoundary>),
 }
 
 impl std::fmt::Debug for NativeSessionCheckpoint {
@@ -43,7 +49,10 @@ impl NativeSessionCheckpoint {
 
     /// Number of tokens actually evaluated at this boundary.
     pub fn materialized_token_count(&self) -> usize {
-        self.boundary.snapshot().len()
+        match &self.boundary {
+            NativeCheckpointBoundary::Host(boundary) => boundary.snapshot().len(),
+            NativeCheckpointBoundary::Cuda(boundary) => boundary.len(),
+        }
     }
 }
 
@@ -147,7 +156,8 @@ fn installation_phase(phase: &'static str) {
 
 impl Engine {
     /// Capture the exact committed boundary of an active or retained dormant
-    /// Native conversation. Missing executable state is never replayed.
+    /// Native conversation. CUDA checkpoints require the active owner and
+    /// fully allocated single-row bindings. Missing state is never replayed.
     pub fn checkpoint_native_session(
         &mut self,
         session: SessionId,
@@ -158,12 +168,49 @@ impl Engine {
             "cannot checkpoint the private Native default cache; create and use a named conversation"
         );
         let position = self.session_token_count(session)?;
+        if let Some(native) = self.native_session.as_mut()
+            && !native.supports_past_snapshots()
+        {
+            anyhow::ensure!(
+                self.native_active_session == Some(session),
+                "cannot checkpoint dormant CUDA session {session}; only the active physical owner can capture a CUDA boundary"
+            );
+            anyhow::ensure!(
+                self.native_proposer.is_none() && self.draft.is_none() && self.eagle3.is_none(),
+                "cannot checkpoint CUDA session {session} with separately owned proposer state; disable the proposer or use a supported host checkpoint"
+            );
+            let logical = self
+                .native_sessions
+                .get(&session)
+                .with_context(|| format!("CUDA checkpoint session {session} is missing"))?;
+            require_healthy(session, logical)?;
+            let identity = crate::native_decode::NativeLogicalStateIdentity {
+                session_id: session,
+                generation: logical.generation,
+            };
+            anyhow::ensure!(
+                native.current_len() <= position,
+                "cannot checkpoint CUDA session {session}: the physical cursor exceeds its logical history; reset the session"
+            );
+            let boundary = native.capture_cuda_session_boundary(identity)?;
+            return Ok(NativeSessionCheckpoint {
+                origin: self.session_fork_origin,
+                source: session,
+                epoch: logical.generation,
+                revision: logical.commit_version,
+                tokens: logical.tokens.clone(),
+                boundary: NativeCheckpointBoundary::Cuda(std::rc::Rc::new(boundary)),
+                ngram: logical.ngram_checkpoint.clone(),
+            });
+        }
         Ok(self.plan_native_checkpoint(session, SessionPosition::new(position))?)
     }
 
     /// Restore on the original decoder and named session, without consuming
     /// the checkpoint. A successful restore invalidates pending fork plans,
-    /// not other checkpoints from the same reset epoch.
+    /// not other compatible checkpoints from the same reset epoch. CUDA
+    /// requires the original session to remain active with unchanged binding
+    /// capacity and matching conditioning; it does not copy through the host.
     pub fn restore_native_session_checkpoint(
         &mut self,
         checkpoint: &NativeSessionCheckpoint,
@@ -185,25 +232,48 @@ impl Engine {
             logical.generation
         );
         let next_revision = self.next_native_commit_version(target)?;
+        let tokens = checkpoint.tokens.clone();
+        let ngram = checkpoint.ngram.clone();
         let native = self.native_session.as_mut().context(
             "cannot restore Native checkpoint: the original decoder is unavailable; reload the model and capture a new checkpoint",
         )?;
-        checkpoint
-            .boundary
-            .ensure_origin(native.physical_output_origin())?;
-        let saved = checkpoint.boundary.snapshot();
-        native.validate_past_snapshot(saved)?;
-        self.install_native_physical_boundary(target, checkpoint.boundary.proposer(), |native| {
-            checkpoint.boundary.restore_exact(native)
-        })?;
+        match &checkpoint.boundary {
+            NativeCheckpointBoundary::Host(boundary) => {
+                boundary.ensure_origin(native.physical_output_origin())?;
+                native.validate_past_snapshot(boundary.snapshot())?;
+                self.install_native_physical_boundary(target, boundary.proposer(), |native| {
+                    boundary.restore_exact(native)
+                })?;
+            }
+            NativeCheckpointBoundary::Cuda(boundary) => {
+                anyhow::ensure!(
+                    self.native_active_session == Some(target),
+                    "cannot restore CUDA checkpoint for dormant session {target}; restore only on its still-active original physical owner"
+                );
+                let identity = crate::native_decode::NativeLogicalStateIdentity {
+                    session_id: target,
+                    generation: checkpoint.epoch,
+                };
+                if let Err(error) = native.restore_cuda_session_boundary(identity, boundary) {
+                    if native.cuda_state_restore_poisoned() {
+                        self.native_sessions
+                            .get_mut(&target)
+                            .expect("admitted checkpoint owner")
+                            .poison = Some(format!("{error:#}"));
+                        self.native_active_session = None;
+                    }
+                    return Err(error.context(format!("restore CUDA checkpoint for session {target}")));
+                }
+            }
+        }
         let stamp = self.touch_native_session();
         let logical = self
             .native_sessions
             .get_mut(&target)
             .expect("admitted checkpoint owner");
-        logical.tokens = checkpoint.tokens.clone();
+        logical.tokens = tokens;
         logical.retained_execution = None;
-        logical.ngram_checkpoint = checkpoint.ngram.clone();
+        logical.ngram_checkpoint = ngram;
         logical.commit_version = next_revision;
         logical.last_access = stamp;
         self.native_active_session = Some(target);
@@ -542,7 +612,7 @@ impl Engine {
         self.require_workflow_execution_admitted()?;
         anyhow::ensure!(
             self.holds_decode_core() && self.decode_backend == EngineDecodeBackend::Native,
-            "complete native session capture/restore requires the Native decoder backend; load the model with backend=native and a host-state executor"
+            "complete native session capture/restore requires the Native decoder backend; load the model with backend=native"
         );
         Ok(())
     }
@@ -627,6 +697,9 @@ mod tests {
         let mut plan = Some(engine.prepare_session_fork(source, dormant.position())?);
 
         let continuation = request(active.tokens.clone(), 3);
+        let NativeCheckpointBoundary::Host(active_boundary) = &active.boundary else {
+            panic!("CPU checkpoint fixture must own a host boundary");
+        };
         let mut expected = None;
         for checkpoint in [&dormant, &active, &dormant] {
             engine.restore_native_session_checkpoint(checkpoint)?;
@@ -637,11 +710,11 @@ mod tests {
                 ));
             }
             assert_eq!(engine.native_sessions[&source].generation, active.epoch);
-            assert_same_physical(&mut engine, active.boundary.snapshot())?;
+            assert_same_physical(&mut engine, active_boundary.snapshot())?;
             let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
             assert_eq!(
                 actual.semantic_contents(),
-                active.boundary.snapshot().semantic_contents()
+                active_boundary.snapshot().semantic_contents()
             );
             let result = engine.generate_in_session(source, continuation.clone())?;
             assert_eq!(

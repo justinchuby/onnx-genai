@@ -185,7 +185,7 @@ impl Engine {
             epoch: source_generation,
             revision: source_version,
             tokens,
-            boundary,
+            boundary: super::super::native_session_snapshot::NativeCheckpointBoundary::Host(boundary),
             ngram,
         })
     }
@@ -210,6 +210,9 @@ impl Engine {
             boundary,
             ..
         } = checkpoint;
+        let super::super::native_session_snapshot::NativeCheckpointBoundary::Host(boundary) = boundary else {
+            unreachable!("native fork planner admits only host boundaries")
+        };
         let saved = boundary.snapshot();
         let mut participants = vec![
             SessionForkParticipant::new(

@@ -2382,6 +2382,56 @@ fn native_cuda_reused_session_rezeros_recurrent_state() -> anyhow::Result<()> {
     ignore = "requires a CUDA device; enable gpu-tests to execute"
 )]
 #[test]
+fn native_cuda_independent_checkpoint_restores_overwritten_kv_in_place() -> anyhow::Result<()> {
+    let mut native = build_cuda_recurrent_logits_decoder(16)?;
+    let identity = NativeLogicalStateIdentity {
+        session_id: SessionId::from(41_u64),
+        generation: 1,
+    };
+    native.bind_logical_state(identity)?;
+    // Allocate the decoder's bucket before either checkpoint.
+    for (position, token) in [5, 7, 9].into_iter().enumerate() {
+        native.decode(&[token], position)?;
+    }
+    let kv = native.cuda.as_ref().unwrap().kv_binding_range.start;
+    let ptr = native.cuda.as_ref().unwrap().bindings[kv].device_ptr();
+    let bytes = |native: &mut NativeDecodeSession| -> anyhow::Result<Vec<u8>> {
+        Ok(native.cuda.as_mut().unwrap().bindings[kv].read_bytes_range(0, 4)?)
+    };
+    let write = |native: &mut NativeDecodeSession, value: f32| -> anyhow::Result<()> {
+        native.cuda.as_mut().unwrap().bindings[kv].write_bytes(0, &value.to_ne_bytes())?;
+        Ok(())
+    };
+    write(&mut native, 1.0)?;
+    let earlier = native.capture_cuda_session_boundary(identity)?;
+    native.decode(&[11], 3)?;
+    write(&mut native, 2.0)?;
+    let later = native.capture_cuda_session_boundary(identity)?;
+    for (checkpoint, len, value) in [
+        (&earlier, 3, 1.0_f32),
+        (&later, 4, 2.0),
+        (&earlier, 3, 1.0),
+    ] {
+        native.restore_cuda_session_boundary(identity, checkpoint)?;
+        assert_eq!(native.current_len(), len);
+        assert_eq!(bytes(&mut native)?, value.to_ne_bytes());
+        assert_eq!(native.cuda.as_ref().unwrap().bindings[kv].device_ptr(), ptr);
+    }
+    {
+        let _failure = cuda::fail_cuda_fixed_completion(false);
+        assert!(native.restore_cuda_session_boundary(identity, &later).is_err());
+    }
+    assert_eq!(native.current_len(), 3);
+    assert_eq!(bytes(&mut native)?, 1.0_f32.to_ne_bytes());
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device; enable gpu-tests to execute"
+)]
+#[test]
 fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Result<()> {
     #[derive(Debug, PartialEq, Eq)]
     struct DeviceIdentity {

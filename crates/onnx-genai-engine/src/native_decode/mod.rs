@@ -574,6 +574,17 @@ pub(crate) struct RecurrentStateSnapshot {
     device_scratch: Option<CudaFixedStateSnapshot>,
 }
 
+pub(crate) struct NativeCudaSessionBoundary {
+    snapshot: RecurrentStateSnapshot,
+    conditioning: NativeConditioningCheckpoint,
+}
+
+impl NativeCudaSessionBoundary {
+    pub(crate) fn len(&self) -> usize {
+        self.snapshot.len
+    }
+}
+
 /// Exact logical owner of one materialized native decoder generation.
 ///
 /// Session ids are never reused within an engine, while `generation` advances
@@ -1057,6 +1068,45 @@ impl NativeDecodeSession {
             host: None,
             device_scratch: Some(cuda.snapshot_fixed_states_device()?),
         }))
+    }
+
+    pub(crate) fn capture_cuda_session_boundary(
+        &mut self,
+        identity: NativeLogicalStateIdentity,
+    ) -> anyhow::Result<NativeCudaSessionBoundary> {
+        self.ensure_logical_state(identity)?;
+        anyhow::ensure!(
+            !self.has_semantic_node_state()?,
+            "independent CUDA checkpoints do not own semantic node state; use a host checkpoint or a CUDA decoder without mutable node participants"
+        );
+        let cuda = self
+            .cuda
+            .as_ref()
+            .context("CUDA checkpoint requires native CUDA bindings")?;
+        Ok(NativeCudaSessionBoundary {
+            snapshot: RecurrentStateSnapshot {
+                len: self.current_len,
+                conditioning_identity: self.conditioning_identity,
+                host: None,
+                device_scratch: Some(cuda.snapshot_complete_device_state(self.current_len)?),
+            },
+            conditioning: self.capture_conditioning_checkpoint(),
+        })
+    }
+
+    pub(crate) fn restore_cuda_session_boundary(
+        &mut self,
+        identity: NativeLogicalStateIdentity,
+        boundary: &NativeCudaSessionBoundary,
+    ) -> anyhow::Result<()> {
+        self.ensure_logical_state(identity)?;
+        self.restore_cuda_turn_checkpoint(&boundary.snapshot, boundary.conditioning.clone())
+    }
+
+    pub(crate) fn cuda_state_restore_poisoned(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|cuda| cuda.state_restore_poisoned())
     }
 
     pub(crate) fn restore_cuda_turn_checkpoint(
