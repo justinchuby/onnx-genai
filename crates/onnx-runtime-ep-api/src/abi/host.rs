@@ -19,10 +19,9 @@ use crate::error::{EpError, Result};
 use crate::provider::EpId;
 use crate::tensor::{TensorMut, TensorView};
 
-#[cfg(test)]
 mod resident_append_fixture;
-#[cfg(test)]
-mod resident_prefix_fixture;
+mod resident_prefix;
+pub use resident_prefix::PluginResidentKv;
 
 #[repr(C)]
 pub(super) struct HostStatus {

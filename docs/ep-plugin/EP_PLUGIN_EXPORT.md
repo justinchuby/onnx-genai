@@ -269,20 +269,24 @@ command receipt. A second append uses the same owners; an uncertain commit
 quarantines both. This does not register a production capability or expand
 the public Device profile.
 
-The opt-in FP16 prefix fixture uses the same graph admission and executes the
-original update producers without running Scatter or Slice. It passes their
-device outputs to one paired Metal commit. Compiled ONNX scaled dot-product
-attention reads the complete committed prefix from the same owners, on the
-same provider image and registered memory identity, with capacity stride
-between heads. Neither gaps nor capacity suffix are visible. A definitely
-rejected append preserves the previous cursor and contents. An uncertain
-append or reader disables both owners; reader quarantine clears thread-local
-bindings but pins both backing leases. A separate test-only effect audit
-admits the single-output ONNX Attention v25 reader with FP32 Q and explicit
-K/V Casts to FP32. Boolean visibility is formed inside the graph from the
-numeric boundary. Past/present, diagnostic outputs, and other unaudited
-modes remain outside the profile. This does not register a decoder capability
-or eliminate the reader's full-prefix Casts.
+`PluginResidentKv::compile` is a separate opt-in entry point. It negotiates
+`nxrt_get_resident_kv_api(1)` from `nxrt_resident_kv.h`; ordinary plugin
+dispatch never invokes it. The profile fixes a batch-one FP16 BNSH pair,
+proves shared contiguous ScatterElements positions, and binds the exact two
+compiled update ports and allowed reader ports from the same pinned provider
+image and matching registered device memory descriptors. It executes the
+original update producers without running Scatter or Slice. The provider
+commits both exact interval sets together before Native advances the cursor.
+
+Only a certified single-output ONNX Attention v25 reader can lease the full
+committed prefix at the physical per-head stride. FP32 Q and accumulation
+use explicit K/V Casts; visibility becomes Bool inside the reader. Past/present
+and diagnostic outputs are excluded. An unsubmitted append preserves the
+cursor and contents; an uncertain append or reader disables both owners.
+Reader quarantine clears invocation bindings but pins both leases. Missing
+capability or a declined binding leaves ordinary plugin dispatch available.
+This opt-in API does not wire a decoder automatically or eliminate the
+full-prefix FP32 Cast materialization.
 
 ## 4. Dual-ABI Coexistence
 

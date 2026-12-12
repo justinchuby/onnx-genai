@@ -1,12 +1,16 @@
-use std::{collections::HashSet, ffi::c_void, path::Path, ptr};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::{ffi::c_void, path::Path, ptr};
 
+#[cfg(test)]
 use onnx_genai_ort_sys as ort;
-use onnx_runtime_ir::{
-    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
-    checked_expected_bytes, static_shape,
-};
+use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, ValueId, WeightRef, static_shape};
+#[cfg(test)]
+use onnx_runtime_ir::{Node, NodeId, TensorData, checked_expected_bytes};
 
+#[cfg(test)]
 use super::{HostOrtValue, ort_api, tests::interval_fixture_provider};
+#[cfg(test)]
 use crate::abi::{
     PluginCompiledKernel, PluginExecutionPlan, PluginLibrary,
     device::{
@@ -14,11 +18,15 @@ use crate::abi::{
         execute_interval_fixture, kernel_error, read_interval_fixture,
     },
 };
+#[cfg(test)]
 use crate::error::Result;
 
+#[cfg(test)]
 const APPEND: &[u8] = b"nxrt_mlx_onnx_resident_append_fixture_v1\0";
+#[cfg(test)]
 const BASE: &[u8] = b"nxrt_mlx_onnx_interval_set_fixture_v1\0";
 
+#[cfg(test)]
 #[repr(C)]
 struct AppendInput {
     owner: *mut c_void,
@@ -26,6 +34,7 @@ struct AppendInput {
     count: usize,
 }
 
+#[cfg(test)]
 #[repr(C)]
 struct AppendApi {
     submit: unsafe extern "C" fn(
@@ -40,6 +49,7 @@ struct AppendApi {
         unsafe extern "C" fn(*mut c_void, usize, *mut u64, *mut u64, *mut Interval, usize) -> usize,
 }
 
+#[cfg(test)]
 #[repr(C)]
 struct BaseApi {
     create: unsafe extern "C" fn(usize, *mut u64) -> *mut c_void,
@@ -64,12 +74,14 @@ struct BaseApi {
     unbind_read: extern "C" fn(),
 }
 
+#[cfg(test)]
 struct Owner<'a> {
     ptr: *mut c_void,
     generation: u64,
     api: &'a BaseApi,
 }
 
+#[cfg(test)]
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
         // The table borrows the loaded image; the native receipt retains uncertain backing.
@@ -80,20 +92,25 @@ impl Drop for Owner<'_> {
     }
 }
 
+#[cfg(test)]
 struct Receipt<'a>(*mut c_void, &'a BaseApi);
+#[cfg(test)]
 impl Drop for Receipt<'_> {
     fn drop(&mut self) {
         unsafe { (self.1.release)(self.0) };
     }
 }
 
+#[cfg(test)]
 struct Lease(*mut c_void, unsafe extern "C" fn(*mut c_void));
+#[cfg(test)]
 impl Drop for Lease {
     fn drop(&mut self) {
         unsafe { (self.1)(self.0) };
     }
 }
 
+#[derive(Clone)]
 pub(super) struct AppendPlan {
     pub(super) shape: [usize; 4],
     pub(super) rows: usize,
@@ -103,7 +120,7 @@ pub(super) struct AppendPlan {
 }
 
 pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
-    // This fixture lowers only a closed terminal pair and closed update producers.
+    // Admit only a closed terminal pair and closed update producers.
     if graph.outputs.len() != 2
         || !graph.subgraphs.is_empty()
         || !graph.model_functions.is_empty()
@@ -267,6 +284,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     })
 }
 
+#[cfg(test)]
 struct Pair<'a> {
     owners: [Owner<'a>; 2],
     api: &'a AppendApi,
@@ -276,6 +294,7 @@ struct Pair<'a> {
     publication: Option<(u64, [Vec<Interval>; 2])>,
 }
 
+#[cfg(test)]
 impl Pair<'_> {
     fn append(
         &mut self,
@@ -403,6 +422,7 @@ impl Pair<'_> {
     }
 }
 
+#[cfg(test)]
 fn write_pair(
     api: &AppendApi,
     owners: &[Owner<'_>; 2],
@@ -493,10 +513,12 @@ fn write_pair(
     Ok(())
 }
 
+#[cfg(test)]
 fn graph() -> Graph {
     paired_scatter_graph(DataType::Float32, [2, 3, 2])
 }
 
+#[cfg(test)]
 pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [usize; 3]) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);

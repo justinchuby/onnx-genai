@@ -901,7 +901,7 @@ impl Drop for HostStaging {
 fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
     *quarantined = true;
     // Without completion, owners must survive for the process lifetime.
-    std::mem::forget(owners);
+    let _ = std::mem::ManuallyDrop::new(owners);
     kernel_error(format!(
         "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
     ))
@@ -924,39 +924,30 @@ fn compute_and_flush(
 enum SubmissionInput<'a> {
     Staged(HostOrtValue),
     Resident(&'a HostOrtValue),
-    #[cfg(test)]
     IntervalFixture(IntervalFixtureBind),
 }
 
 enum SubmissionCompletion<'a> {
     Readback(Vec<HostOrtValue>),
     Resident,
-    #[cfg(test)]
     IntervalFixture(Option<IntervalFixtureWrite<'a>>),
-    #[cfg(not(test))]
-    _Borrow(std::marker::PhantomData<&'a ()>, std::convert::Infallible),
 }
 
-#[cfg(test)]
 type IntervalFixtureWrite<'a> = Box<dyn FnOnce(&HostOrtValue) -> Result<()> + 'a>;
 
-#[cfg(test)]
 type IntervalFixtureBind = Box<dyn FnOnce(*const c_void) -> Result<IntervalFixtureUnbind>>;
 
-#[cfg(test)]
 pub(super) struct IntervalFixtureUnbind(
     pub(super) Box<dyn FnMut()>,
     pub(super) Option<Box<dyn std::any::Any>>,
 );
 
-#[cfg(test)]
 impl Drop for IntervalFixtureUnbind {
     fn drop(&mut self) {
         (self.0)();
     }
 }
 
-#[cfg(test)]
 pub(super) enum IntervalFixtureInput<'a> {
     Host(&'a [u8]),
     Device(IntervalFixtureBind),
@@ -978,10 +969,7 @@ fn submit(
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
-    #[cfg(test)]
     let interval_fixture = matches!(completion, SubmissionCompletion::IntervalFixture(_));
-    #[cfg(not(test))]
-    let interval_fixture = false;
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut quarantined = boundary.quarantined.lock().map_err(|_| {
@@ -1025,8 +1013,7 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
-    #[cfg(test)]
-    let mut _fixture_bindings = Vec::new();
+    let mut bindings = Vec::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
             SubmissionInput::Resident(value) => {
@@ -1041,10 +1028,9 @@ fn submit(
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
             }
-            #[cfg(test)]
             SubmissionInput::IntervalFixture(bind) => {
                 let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
-                _fixture_bindings.push(bind(buffer.token.cast_const())?);
+                bindings.push(bind(buffer.token.cast_const())?);
                 spec.value(HostOrtValueStorage::Resident(Rc::new(buffer)))?
             }
         };
@@ -1114,7 +1100,6 @@ fn submit(
                 )?;
             }
         }
-        #[cfg(test)]
         if let SubmissionCompletion::IntervalFixture(write) = &mut completion {
             write.take().expect("one interval fixture callback")(&written[0])?;
         }
@@ -1122,25 +1107,14 @@ fn submit(
     })();
     if let Err(error) = submitted {
         // Clear thread-local bindings, but keep their backing leases alive.
-        #[cfg(test)]
-        let fixture_owners = _fixture_bindings
+        let lease_owners = bindings
             .iter_mut()
             .filter_map(|binding| binding.1.take())
             .collect::<Vec<_>>();
-        #[cfg(test)]
-        drop(_fixture_bindings);
-        #[cfg(not(test))]
-        let fixture_owners = ();
+        drop(bindings);
         return Err(quarantine_submission(
             &mut quarantined,
-            (
-                state,
-                context,
-                transfer,
-                uploads,
-                completion,
-                fixture_owners,
-            ),
+            (state, context, transfer, uploads, completion, lease_owners),
             error,
         ));
     }
@@ -1151,10 +1125,7 @@ fn submit(
     drop(transfer);
     Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
-        #[cfg(test)]
         SubmissionCompletion::IntervalFixture(_) => Vec::new(),
-        #[cfg(not(test))]
-        SubmissionCompletion::_Borrow(_, never) => match never {},
         SubmissionCompletion::Resident => context.take_device_outputs(),
     })
 }
@@ -1281,7 +1252,6 @@ pub(super) fn read_interval_fixture(
     read_interval_fixture_inputs(shared, vec![IntervalFixtureInput::Device(bind)], || Ok(()))
 }
 
-#[cfg(test)]
 pub(super) fn read_interval_fixture_inputs(
     shared: &Arc<PluginKernelShared>,
     inputs: Vec<IntervalFixtureInput<'_>>,
@@ -1328,7 +1298,6 @@ pub(super) fn read_interval_fixture_inputs(
     Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
 }
 
-#[cfg(test)]
 pub(super) fn fp16_prefix_reader_rows(
     shared: &Arc<PluginKernelShared>,
     physical: [i32; 3],
@@ -1372,7 +1341,6 @@ pub(super) fn fp16_prefix_reader_rows(
     i32::try_from(*rows).map_err(|_| fail())
 }
 
-#[cfg(test)]
 pub(super) fn fp16_fixture_same_device(
     a: &Arc<PluginKernelShared>,
     b: &Arc<PluginKernelShared>,
@@ -1391,7 +1359,6 @@ pub(super) fn fp16_fixture_same_device(
             })
 }
 
-#[cfg(test)]
 pub(super) fn fixture_is_quarantined(shared: &Arc<PluginKernelShared>) -> bool {
     shared
         .runtime
@@ -1400,7 +1367,6 @@ pub(super) fn fixture_is_quarantined(shared: &Arc<PluginKernelShared>) -> bool {
         .is_some_and(|device| device.quarantined.lock().map_or(true, |guard| *guard))
 }
 
-#[cfg(test)]
 pub(super) fn with_fp16_prefix_producer(
     shared: &Arc<PluginKernelShared>,
     shape: [usize; 4],
