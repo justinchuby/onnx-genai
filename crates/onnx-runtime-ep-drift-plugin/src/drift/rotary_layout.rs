@@ -21,7 +21,7 @@ pub(super) struct RotaryLayout {
     pub(super) sin: ValueId,
     pub(super) output: ValueId,
     pub(super) rms: Option<FusedRms>,
-    rotary: usize,
+    pub(super) rotary: usize,
     pub(super) removed: Vec<NodeId>,
 }
 
@@ -451,4 +451,163 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     Ok(result.remove(0))
+}
+
+/// Fuse two single-row `RMSNorm + RoPE` layouts sharing the exact same
+/// `(cos, sin)` and `(width, rotary)` (e.g. QSA Q `16` heads + K `2` heads)
+/// into one `(heads_a + heads_b)`-workgroup shader (`-10` dispatches).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_pair(
+    builder: &mut Builder,
+    layout_a: &RotaryLayout,
+    layout_b: &RotaryLayout,
+    input_a: &Value,
+    input_b: &Value,
+    scale_a: &Value,
+    scale_b: &Value,
+    cos: &Value,
+    sin: &Value,
+    output_a: Tensor,
+    output_b: Tensor,
+    subgroup: bool,
+) -> Result<(Value, Value)> {
+    let [1, 1, heads_a, width] = output_a.shape() else {
+        return Err(invalid(
+            "paired RMS+rotary requires single-row batch-1 output A",
+        ));
+    };
+    let [1, 1, heads_b, width_b] = output_b.shape() else {
+        return Err(invalid(
+            "paired RMS+rotary requires single-row batch-1 output B",
+        ));
+    };
+    let (Some(rms_a), Some(rms_b)) = (&layout_a.rms, &layout_b.rms) else {
+        return Err(invalid(
+            "paired RMS+rotary requires fused RMS on both layouts",
+        ));
+    };
+    if !subgroup
+        || width != width_b
+        || layout_a.rotary != layout_b.rotary
+        || width > 256
+        || width % 4 != 0
+        || !builder.supports_x_workgroup(32)?
+    {
+        return Err(invalid("paired RMS+rotary geometry mismatch"));
+    }
+    let slices = width / 4;
+    let rotating = layout_a.rotary / 4;
+    let half = rotating / 2;
+    let total_heads = heads_a + heads_b;
+
+    let bind_in = |builder: &mut Builder,
+                   input: &Value,
+                   heads: i32,
+                   port: &str,
+                   head_expr: &str|
+     -> Result<(Value, String, String)> {
+        let stored = input.storage_view()?;
+        let flat = heads
+            .checked_mul(width)
+            .is_some_and(|total| stored.shape() == [1, 1, 1, total]);
+        let height_h = !flat && stored.shape() == [1, heads, 1, width];
+        let width_h = !flat && !height_h && stored.shape() == [1, 1, heads, width];
+        let val = if flat || height_h || width_h {
+            stored
+        } else {
+            builder.reshape(input, [1, 1, heads, width])?
+        };
+        let mk = |idx: &str| {
+            if flat {
+                format!("args.{port}.Read(0, 0, ({head_expr}) * {slices} + ({idx}))")
+            } else if height_h {
+                format!("args.{port}.Read(0, {head_expr}, {idx})")
+            } else {
+                format!("args.{port}.Read({head_expr}, 0, {idx})")
+            }
+        };
+        Ok((val, mk("lane"), mk("lane + 32")))
+    };
+    let (in_a, ra0, ra1) = bind_in(builder, input_a, heads_a, "input_a", "head")?;
+    let (in_b, rb0, rb1) = bind_in(builder, input_b, heads_b, "input_b", "hb")?;
+    let sc_a = builder.reshape(scale_a, [1, 1, 1, width])?;
+    let sc_b = builder.reshape(scale_b, [1, 1, 1, width])?;
+    let eps_a = rms_a.epsilon.to_bits();
+    let eps_b = rms_b.epsilon.to_bits();
+    let code = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 norm_sh[{slices}];
+  int lane = ucl::GetLocalId<0>();
+  int head = ucl::GetGlobalId<1>();
+  if (head >= {total_heads}) return;
+  bool is_b = head >= {heads_a};
+  int hb = head - {heads_a};
+  float4 v0 = float4(0.0f);
+  float4 v1 = float4(0.0f);
+  if (!is_b) {{
+    if (lane < {slices}) v0 = {ra0};
+    if (lane + 32 < {slices}) v1 = {ra1};
+  }} else {{
+    if (lane < {slices}) v0 = {rb0};
+    if (lane + 32 < {slices}) v1 = {rb1};
+  }}
+  float total = ucl::SubGroupReduceAdd(dot(v0, v0) + dot(v1, v1));
+  float eps = is_b ? ucl::Reinterpret<uint, float>({eps_b}u) : ucl::Reinterpret<uint, float>({eps_a}u);
+  float rms = sqrt(total / float({width}) + eps);
+  if (lane < {slices}) {{
+    float4 sc = is_b ? args.scale_b.Read(0, 0, lane) : args.scale_a.Read(0, 0, lane);
+    norm_sh[lane] = (v0 / float4(rms)) * sc;
+  }}
+  if (lane + 32 < {slices}) {{
+    float4 sc = is_b ? args.scale_b.Read(0, 0, lane + 32) : args.scale_a.Read(0, 0, lane + 32);
+    norm_sh[lane + 32] = (v1 / float4(rms)) * sc;
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane < {slices}) {{
+    float4 res = norm_sh[lane];
+    if (lane < {rotating}) {{
+      int other = (lane + {half}) % {rotating};
+      float4 rotated = norm_sh[other];
+      if (lane < {half}) rotated = -rotated;
+      res = res * args.cos.Read(0, 0, lane) + rotated * args.sin.Read(0, 0, lane);
+    }}
+    if (!is_b) args.output_a.Write(res, head, 0, lane);
+    else args.output_b.Write(res, hb, 0, lane);
+  }}
+  if (lane + 32 < {slices}) {{
+    int s = lane + 32;
+    float4 res = norm_sh[s];
+    if (s < {rotating}) {{
+      int other = (s + {half}) % {rotating};
+      float4 rotated = norm_sh[other];
+      if (s < {half}) rotated = -rotated;
+      res = res * args.cos.Read(0, 0, s) + rotated * args.sin.Read(0, 0, s);
+    }}
+    if (!is_b) args.output_a.Write(res, head, 0, s);
+    else args.output_b.Write(res, hb, 0, s);
+  }}
+}}
+"#
+    );
+    // SAFETY: one 32-lane simdgroup per head covers all <= 64 slices across both outputs.
+    let mut res = unsafe {
+        builder.shader(
+            &code,
+            &[
+                (c"input_a", &in_a),
+                (c"input_b", &in_b),
+                (c"scale_a", &sc_a),
+                (c"scale_b", &sc_b),
+                (c"cos", cos),
+                (c"sin", sin),
+            ],
+            &[(c"output_a", output_a), (c"output_b", output_b)],
+            Some([32, total_heads as u32, 1]),
+            Some([32, 1, 1]),
+        )
+    }?;
+    let ob = res.pop().expect("paired rotary output B");
+    let oa = res.pop().expect("paired rotary output A");
+    Ok((oa, ob))
 }

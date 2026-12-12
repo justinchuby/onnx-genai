@@ -1527,6 +1527,16 @@ fn compile_graph(
     let mut q8_gated_projs = HashMap::new();
     let mut q8_split_gates = HashMap::new();
     let mut q8_kv_pairs = HashMap::new();
+    let mut q8_qkv_gates: HashMap<NodeId, (Q8SplitGate, Q8KvPair, NodeId)> = HashMap::new();
+    let mut q8_swiglu_routers: HashMap<NodeId, (Q8SwiGluPair, [ProjectionPort; 2])> =
+        HashMap::new();
+    let mut rotary_rms_pairs: HashMap<
+        NodeId,
+        (
+            super::rotary_layout::RotaryLayout,
+            super::rotary_layout::RotaryLayout,
+        ),
+    > = HashMap::new();
     let mut q8_half_pairs: HashMap<NodeId, Q8HalfPair> = HashMap::new();
     let mut q8_input_gated_projs: HashMap<NodeId, Q8VectorInputGate> = HashMap::new();
     let mut fused_la_gated_rms: HashMap<NodeId, GatedRms> = HashMap::new();
@@ -1869,13 +1879,150 @@ fn compile_graph(
                 }
             }
         }
+        // Merge Q8SplitGate + Q8KvPair sharing the same activation into one 4-output shader.
+        {
+            let mut kv_by_act: HashMap<ValueId, NodeId> = HashMap::new();
+            for (&kv_id, kv) in &q8_kv_pairs {
+                kv_by_act.insert(kv.activation, kv_id);
+            }
+            let mut matched = Vec::new();
+            for (&sg_id, sg) in &q8_split_gates {
+                if let Some(&kv_id) = kv_by_act.get(&sg.activation) {
+                    let kv = &q8_kv_pairs[&kv_id];
+                    if graph.value(sg.weights).producer.is_none()
+                        && graph.value(kv.weights_a).producer.is_none()
+                        && graph.value(kv.weights_b).producer.is_none()
+                    {
+                        matched.push((sg_id, kv_id));
+                    }
+                }
+            }
+            for (sg_id, kv_id) in matched {
+                if let (Some(sg), Some(kv)) =
+                    (q8_split_gates.remove(&sg_id), q8_kv_pairs.remove(&kv_id))
+                {
+                    let (anchor, other) = if order_pos[&sg_id] < order_pos[&kv_id] {
+                        (sg_id, kv_id)
+                    } else {
+                        (kv_id, sg_id)
+                    };
+                    skipped_views.insert(other);
+                    q8_qkv_gates.insert(anchor, (sg, kv, sg_id));
+                }
+            }
+        }
+        // Merge Q8SwiGluPair (`shared_expert`) + single-row paired FP32 MatMul
+        // (`MoE router [256, 2048]` + `shared_expert_gate [1, 2048]`) sharing the
+        // exact same activation into one 3-output shader (`-40` dispatches).
+        if builder.supports_x_workgroup(64)? {
+            let mut sw_by_act: HashMap<ValueId, NodeId> = HashMap::new();
+            for (&sw_id, sw) in &q8_swiglu_pairs {
+                if let Ok(in_s) = logical_shape(graph, sw.activation)
+                    && let Ok(out_s) = logical_shape(graph, sw.output)
+                    && let Some((&depth, in_p)) = in_s.split_last()
+                    && let Some((&cols, out_p)) = out_s.split_last()
+                    && onnx_runtime_ir::checked_numel(in_p) == Some(1)
+                    && in_p == out_p
+                    && depth.is_multiple_of(32)
+                    && depth / 32 >= 32
+                    && cols.is_multiple_of(4)
+                    && graph.value(sw.gate_weights).producer.is_none()
+                    && graph.value(sw.up_weights).producer.is_none()
+                {
+                    sw_by_act.insert(sw.activation, sw_id);
+                }
+            }
+            let mut matched = Vec::new();
+            for (&pm_id, &[wide, gate]) in &paired_matmuls {
+                if skipped_views.contains(&pm_id)
+                    || graph.value(wide.weights).producer.is_some()
+                    || graph.value(gate.weights).producer.is_some()
+                {
+                    continue;
+                }
+                let pm = graph.node(pm_id);
+                let Some(left) = pm.inputs.first().copied().flatten() else {
+                    continue;
+                };
+                let Ok(wide_out_t) = tensor(graph, wide.output) else {
+                    continue;
+                };
+                let Ok(gate_out_t) = tensor(graph, gate.output) else {
+                    continue;
+                };
+                if wide_out_t.shape()[0] != 1
+                    || wide_out_t.shape()[1] != 1
+                    || wide_out_t.shape()[2] != 1
+                    || wide_out_t.shape()[3] % 4 != 0
+                    || gate_out_t.shape() != [1, 1, 1, 1]
+                {
+                    continue;
+                }
+                let Some(&sw_id) = sw_by_act.get(&left) else {
+                    continue;
+                };
+                matched.push((pm_id, sw_id));
+            }
+            for (pm_id, sw_id) in matched {
+                if let (Some(pair_ports), Some(sw)) = (
+                    paired_matmuls.remove(&pm_id),
+                    q8_swiglu_pairs.remove(&sw_id),
+                ) {
+                    let (anchor, other) = if order_pos[&pm_id] < order_pos[&sw_id] {
+                        (pm_id, sw_id)
+                    } else {
+                        (sw_id, pm_id)
+                    };
+                    skipped_views.insert(other);
+                    q8_swiglu_routers.insert(anchor, (sw, pair_ports));
+                }
+            }
+        }
+        // Merge paired single-row QSA `RMSNorm+RoPE` layouts sharing (cos, sin, width, rotary).
+        {
+            let mut by_key: HashMap<(ValueId, ValueId, i32, usize), Vec<NodeId>> = HashMap::new();
+            for &nid in &order {
+                if let Some(layout) = rotary_layouts.get(&nid)
+                    && layout.rms.is_some()
+                    && let Ok(out_t) = tensor(graph, layout.output)
+                    && let [1, 1, _, width] = out_t.shape()
+                {
+                    by_key
+                        .entry((layout.cos, layout.sin, width, layout.rotary))
+                        .or_default()
+                        .push(nid);
+                }
+            }
+            for (_, ids) in by_key {
+                for chunk in ids.chunks_exact(2) {
+                    let (a_id, b_id) = (chunk[0], chunk[1]);
+                    let out_a = rotary_layouts[&a_id].output;
+                    let a_used_before_b = graph
+                        .consumers(out_a)
+                        .into_iter()
+                        .any(|cid| order_pos.get(&cid).is_some_and(|&p| p < order_pos[&b_id]));
+                    if a_used_before_b {
+                        continue;
+                    }
+                    if let (Some(la), Some(lb)) =
+                        (rotary_layouts.remove(&a_id), rotary_layouts.remove(&b_id))
+                    {
+                        skipped_views.insert(a_id);
+                        rotary_rms_pairs.insert(b_id, (la, lb));
+                    }
+                }
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} input_gated={} q8_half_pair={} la_gated_rms={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
                 q8_kv_pairs.len(),
+                q8_qkv_gates.len(),
+                q8_swiglu_routers.len(),
+                rotary_rms_pairs.len(),
                 q8_input_gated_projs.len(),
                 q8_half_pairs.len(),
                 fused_la_gated_rms.len(),
@@ -2263,6 +2410,116 @@ fn compile_graph(
                 .emit(&mut builder, &x, &weights, &residual, output)
                 .map_err(|error| unsupported(node, error))?;
             values.insert(tail.output, value);
+            continue;
+        }
+        if let Some((la, lb)) = rotary_rms_pairs.remove(&id) {
+            let in_a = bind_value(graph, &mut builder, &mut values, la.input)?;
+            let in_b = bind_value(graph, &mut builder, &mut values, lb.input)?;
+            let sc_a = bind_value(
+                graph,
+                &mut builder,
+                &mut values,
+                la.rms.as_ref().unwrap().scale,
+            )?;
+            let sc_b = bind_value(
+                graph,
+                &mut builder,
+                &mut values,
+                lb.rms.as_ref().unwrap().scale,
+            )?;
+            let cos = bind_value(graph, &mut builder, &mut values, la.cos)?;
+            let sin = bind_value(graph, &mut builder, &mut values, la.sin)?;
+            let out_a = tensor(graph, la.output)?;
+            let out_b = tensor(graph, lb.output)?;
+            let (va, vb) = super::rotary_layout::emit_pair(
+                &mut builder,
+                &la,
+                &lb,
+                &in_a,
+                &in_b,
+                &sc_a,
+                &sc_b,
+                &cos,
+                &sin,
+                out_a,
+                out_b,
+                subgroup,
+            )
+            .map_err(|error| unsupported(node, error))?;
+            values.insert(la.output, va);
+            values.insert(lb.output, vb);
+            continue;
+        }
+        if let Some((sg, kv, q_proj_id)) = q8_qkv_gates.remove(&id) {
+            let input_shape = logical_shape(graph, sg.activation)?;
+            let activation = bind_value(graph, &mut builder, &mut values, sg.activation)?;
+            let w_q = bind_value(graph, &mut builder, &mut values, sg.weights)?;
+            let w_k = bind_value(graph, &mut builder, &mut values, kv.weights_a)?;
+            let w_v = bind_value(graph, &mut builder, &mut values, kv.weights_b)?;
+            let out_q_shape = tensor(graph, sg.out0)?.shape();
+            let out_g_shape = tensor(graph, sg.out1)?.shape();
+            let out_k_shape = tensor(graph, kv.out_a)?.shape();
+            let out_v_shape = tensor(graph, kv.out_b)?.shape();
+            let (vq, vg, vk, vv) = crate::packed_matmul::emit_graph_q8_qkv_gate(
+                &mut builder,
+                graph.node(q_proj_id),
+                graph.node(kv.proj_a),
+                graph.node(kv.proj_b),
+                &activation,
+                &w_q,
+                &w_k,
+                &w_v,
+                &input_shape,
+                sg.groups,
+                sg.half_width,
+                out_q_shape,
+                out_g_shape,
+                out_k_shape,
+                out_v_shape,
+                sg.out1_flat,
+                sg.apply_sigmoid,
+            )?;
+            values.insert(sg.out0, vq);
+            values.insert(sg.out1, vg);
+            values.insert(kv.out_a, vk);
+            values.insert(kv.out_b, vv);
+            continue;
+        }
+        if let Some((pair, [wide, gate])) = q8_swiglu_routers.remove(&id) {
+            let input_shape = logical_shape(graph, pair.activation)?;
+            let swiglu_out_shape = logical_shape(graph, pair.output)?;
+            let router_out_shape = tensor(graph, wide.output)?.shape();
+            let scalar_out_shape = tensor(graph, gate.output)?.shape();
+            let activation = bind_value(graph, &mut builder, &mut values, pair.activation)?;
+            let gate_weights = bind_value(graph, &mut builder, &mut values, pair.gate_weights)?;
+            let up_weights = bind_value(graph, &mut builder, &mut values, pair.up_weights)?;
+            let right_raw = bind_value(graph, &mut builder, &mut values, wide.weights)?;
+            let flat_router_weights = ordered_weight_layouts.contains_key(&wide.weights);
+            let router_weights = if flat_router_weights {
+                right_raw.storage_view()?
+            } else {
+                builder.reshape(&right_raw, wide.layout.shape())?
+            };
+            let scalar_raw = bind_value(graph, &mut builder, &mut values, gate.weights)?;
+            let scalar_weights = builder.reshape(&scalar_raw, gate.layout.shape())?;
+            let (v_sw, v_rt, v_sc) = crate::packed_matmul::emit_graph_q8_swiglu_router(
+                &mut builder,
+                graph.node(pair.gate_proj),
+                graph.node(pair.up_proj),
+                &activation,
+                &gate_weights,
+                &up_weights,
+                &router_weights,
+                &scalar_weights,
+                flat_router_weights,
+                &input_shape,
+                &swiglu_out_shape,
+                router_out_shape,
+                scalar_out_shape,
+            )?;
+            values.insert(pair.output, v_sw);
+            values.insert(wide.output, v_rt);
+            values.insert(gate.output, v_sc);
             continue;
         }
         if let Some(layout) = rotary_layouts.remove(&id) {
