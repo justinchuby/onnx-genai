@@ -134,6 +134,15 @@ pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
     )
 }
 
+#[cfg(feature = "resident-kv-diagnostics")]
+pub(crate) fn audit_host_scratch_provider(node: &Node) -> Option<Arc<dyn ExecutionProvider>> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .audit_host_scratch_provider(),
+    )
+}
+
 /// Check a Host write-range declaration on this compiled partition.
 pub fn plugin_supports_host_alias(
     node: &Node,

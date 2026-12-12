@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 mod continuation;
 mod forward;
+mod resident_forward;
 mod schedule;
 
 fn uses(graph: &Graph, value: ValueId) -> Vec<(u32, u32)> {
@@ -73,6 +74,7 @@ impl NativeDecodeSession {
         compile_ordinary: bool,
         first_stage_token: Option<u32>,
         eager_control_token: Option<u32>,
+        device_probe: Option<(u32, ValueId, &std::path::Path)>,
     ) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
@@ -307,6 +309,16 @@ impl NativeDecodeSession {
                                     json!({"status": "refused", "reason": format!("{error:#}")})
                                 }
                             };
+                    }
+                    if let Some((token, position, path)) = device_probe {
+                        schedule["resident_device_control"] = match resident_forward::run(
+                            self, body, fused, &regions, position, token, path,
+                        ) {
+                            Ok(result) => json!({"status": "executed", "result": result}),
+                            Err(error) => {
+                                json!({"status": "refused", "reason": format!("{error:#}")})
+                            }
+                        };
                     }
                     schedule
                 }

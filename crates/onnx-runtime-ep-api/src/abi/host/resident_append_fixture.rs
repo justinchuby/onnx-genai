@@ -4,9 +4,11 @@ use std::{ffi::c_void, path::Path, ptr};
 
 #[cfg(test)]
 use onnx_genai_ort_sys as ort;
+#[cfg(any(test, feature = "resident-kv-diagnostics"))]
+use onnx_runtime_ir::NodeId;
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, ValueId, WeightRef, static_shape};
 #[cfg(test)]
-use onnx_runtime_ir::{NodeId, TensorData, checked_expected_bytes};
+use onnx_runtime_ir::{TensorData, checked_expected_bytes};
 
 #[cfg(test)]
 use super::{HostOrtValue, ort_api, tests::interval_fixture_provider};
@@ -416,12 +418,14 @@ pub fn audit_resident_update_extents(
             let (value, value_cast, value_extent) = site(*v)?;
             let mut report = format!("Attention {:?}: K {key_extent}; V {value_extent}", node.id);
             if let Some(position) = bound_position {
-                let status = audit_one_row_pair(
+                let status = extract_one_row_pair(
                     graph,
                     [(key, key_cast), (value, value_cast)],
                     position,
                     outer_partition,
-                );
+                )
+                .map(|(_, _, proof)| proof)
+                .unwrap_or_else(|reason| format!("refused: {reason}"));
                 report.push_str(&format!("; append recognizer: {status}"));
             }
             Some(report)
@@ -469,151 +473,192 @@ fn outer_axes_binding<'a>(
 }
 
 #[cfg(feature = "resident-kv-diagnostics")]
-fn audit_one_row_pair(
+fn extract_one_row_pair(
     graph: &Graph,
     sites: [(&Node, &Node); 2],
     position: ValueId,
     outer_partition: Option<(&Graph, &Node)>,
-) -> String {
-    let check = || -> std::result::Result<String, String> {
-        let mut selected = HashSet::new();
-        let mut outputs = Vec::new();
-        let mut update_sources = Vec::new();
-        let mut shared_axes = None;
-        for (writer, reader_cast) in sites {
-            let [Some(history), Some(indices), Some(updates)] = writer.inputs.as_slice() else {
-                return Err("writer needs history, indices, and updates".into());
-            };
-            let present = writer.outputs[0].expect("canonical single writer output");
-            if graph.value(*history).consumers.uses() != [(writer.id, 0)]
-                || graph.value(present).consumers.uses() != [(reader_cast.id, 0)]
-                || !graph.inputs.contains(history)
-                || !graph.outputs.contains(&present)
-            {
-                return Err(format!(
-                    "writer {:?} has unclosed history/present partition edges",
-                    writer.id
-                ));
-            }
-            let expand =
-                producer(graph, *indices, "Expand").ok_or("indices have no canonical Expand")?;
-            let [Some(view), Some(size)] = expand.inputs.as_slice() else {
-                return Err("Expand needs the position view and size operands".into());
-            };
-            let unsqueeze =
-                producer(graph, *view, "Unsqueeze").ok_or("no canonical position Unsqueeze")?;
-            if unsqueeze.inputs.first() != Some(&Some(position)) {
-                return Err("writer position does not match the explicitly bound input".into());
-            }
-            let [_, Some(axes)] = unsqueeze.inputs.as_slice() else {
-                return Err("position Unsqueeze needs an exact axes operand".into());
-            };
-            if shared_axes
-                .replace((unsqueeze.id, *axes))
-                .is_some_and(|previous| previous != (unsqueeze.id, *axes))
-            {
-                return Err("K/V writers do not share one Unsqueeze axes binding".into());
-            }
-            let shape =
-                producer(graph, *size, "Shape").ok_or("Expand size has no canonical Shape")?;
-            prove_update_extent(graph, shape, *updates)?;
-            let update_node = graph
-                .value(*updates)
-                .producer
-                .ok_or("no original update producer")?;
-            let update_node = graph.node(update_node);
-            selected.extend([writer.id, expand.id, unsqueeze.id, shape.id, update_node.id]);
-            outputs.push(present);
-            update_sources.push((update_node, *updates));
-        }
-        let mut selected: Vec<_> = selected.into_iter().collect();
-        selected.sort_unstable_by_key(|id| id.0);
-        let mut boundary: Vec<_> = selected
-            .iter()
-            .flat_map(|&id| graph.node(id).input_values())
-            .filter(|&input| {
-                !graph
-                    .value(input)
-                    .producer
-                    .is_some_and(|id| selected.contains(&id))
-            })
-            .collect();
-        boundary.sort_unstable_by_key(|id| id.0);
-        boundary.dedup();
-        let mut append = graph
-            .isolate_region(&selected, &boundary, &outputs)
-            .map_err(|e| e.to_string())?;
-        let (_, axes) = shared_axes.expect("two checked writers");
-        let (owner, origin) = if graph.is_constant_initializer(axes) {
-            (
-                canonical_append_axes(graph, axes)?,
-                format!("partition initializer {axes:?}"),
-            )
-        } else {
-            let (outer, fused) = outer_partition.ok_or_else(|| format!(
-                "axes {axes:?} are not an immutable partition initializer; supply the original compiled outer binding"
-            ))?;
-            let (slot, owner) = outer_axes_binding(graph, axes, outer, fused)?;
-            (
-                owner,
-                format!(
-                    "outer initializer {axes:?} at fused node {:?} input {slot}",
-                    fused.id
-                ),
-            )
+) -> std::result::Result<(Graph, AppendPlan, String), String> {
+    let mut selected = HashSet::new();
+    let mut outputs = Vec::new();
+    let mut update_sources = Vec::new();
+    let mut shared_axes = None;
+    for (writer, reader_cast) in sites {
+        let [Some(history), Some(indices), Some(updates)] = writer.inputs.as_slice() else {
+            return Err("writer needs history, indices, and updates".into());
         };
-        append.set_inputs(
-            boundary
-                .into_iter()
-                .filter(|id| *id != axes && !graph.is_constant_initializer(*id))
-                .collect(),
-        );
-        append.set_initializer(axes, owner.clone());
-        append
-            .validate()
-            .map_err(|e| format!("invalid extracted append: {e:?}"))?;
-        if recognize(&append, DataType::Float16).is_some() {
-            return Ok(format!(
-                "proved closed FP16 append for one supplied row (diagnostic only); axes [1,3] from {origin}"
+        let present = writer.outputs[0].expect("canonical single writer output");
+        if graph.value(*history).consumers.uses() != [(writer.id, 0)]
+            || graph.value(present).consumers.uses() != [(reader_cast.id, 0)]
+            || !graph.inputs.contains(history)
+            || !graph.outputs.contains(&present)
+        {
+            return Err(format!(
+                "writer {:?} has unclosed history/present partition edges",
+                writer.id
             ));
         }
-        for (node, update) in update_sources {
-            if update_source(graph, node, update, DataType::Float16).is_none() {
-                return Err(format!(
-                    "producer {:?} must have an exact FP16 source or an audited equal-shape FP32-to-FP16 Cast for update {update:?}; input dtypes {:?}",
-                    node.id,
-                    node.input_values()
-                        .map(|id| graph.value(id).tensor_dtype())
-                        .collect::<Vec<_>>()
-                ));
-            }
+        let expand =
+            producer(graph, *indices, "Expand").ok_or("indices have no canonical Expand")?;
+        let [Some(view), Some(size)] = expand.inputs.as_slice() else {
+            return Err("Expand needs the position view and size operands".into());
+        };
+        let unsqueeze =
+            producer(graph, *view, "Unsqueeze").ok_or("no canonical position Unsqueeze")?;
+        if unsqueeze.inputs.first() != Some(&Some(position)) {
+            return Err("writer position does not match the explicitly bound input".into());
         }
-        let nodes = selected
-            .iter()
-            .map(|&id| {
-                let node = append.node(id);
-                let facts = |value| {
-                    let value = append.value(value);
-                    (value.id, value.tensor_dtype(), value.tensor_shape())
-                };
-                format!(
-                    "{id:?} {} {:?} inputs {:?} outputs {:?}",
-                    node.op_type,
-                    node.attributes,
-                    node.input_values().map(facts).collect::<Vec<_>>(),
-                    node.output_values().map(facts).collect::<Vec<_>>()
-                )
-            })
-            .collect::<Vec<_>>();
-        Err(format!(
-            "existing closed paired-append recognizer declined the extracted body; inputs {:?}; nodes {nodes:?}",
-            append.inputs
-        ))
-    };
-    match check() {
-        Ok(proof) => proof,
-        Err(reason) => format!("refused: {reason}"),
+        let [_, Some(axes)] = unsqueeze.inputs.as_slice() else {
+            return Err("position Unsqueeze needs an exact axes operand".into());
+        };
+        if shared_axes
+            .replace((unsqueeze.id, *axes))
+            .is_some_and(|previous| previous != (unsqueeze.id, *axes))
+        {
+            return Err("K/V writers do not share one Unsqueeze axes binding".into());
+        }
+        let shape = producer(graph, *size, "Shape").ok_or("Expand size has no canonical Shape")?;
+        prove_update_extent(graph, shape, *updates)?;
+        let update_node = graph
+            .value(*updates)
+            .producer
+            .ok_or("no original update producer")?;
+        let update_node = graph.node(update_node);
+        selected.extend([writer.id, expand.id, unsqueeze.id, shape.id, update_node.id]);
+        outputs.push(present);
+        update_sources.push((update_node, *updates));
     }
+    let mut selected: Vec<_> = selected.into_iter().collect();
+    selected.sort_unstable_by_key(|id| id.0);
+    let mut boundary: Vec<_> = selected
+        .iter()
+        .flat_map(|&id| graph.node(id).input_values())
+        .filter(|&input| {
+            !graph
+                .value(input)
+                .producer
+                .is_some_and(|id| selected.contains(&id))
+        })
+        .collect();
+    boundary.sort_unstable_by_key(|id| id.0);
+    boundary.dedup();
+    let mut append = graph
+        .isolate_region(&selected, &boundary, &outputs)
+        .map_err(|e| e.to_string())?;
+    let (_, axes) = shared_axes.expect("two checked writers");
+    let (owner, origin) = if graph.is_constant_initializer(axes) {
+        (
+            canonical_append_axes(graph, axes)?,
+            format!("partition initializer {axes:?}"),
+        )
+    } else {
+        let (outer, fused) = outer_partition.ok_or_else(|| format!(
+                "axes {axes:?} are not an immutable partition initializer; supply the original compiled outer binding"
+            ))?;
+        let (slot, owner) = outer_axes_binding(graph, axes, outer, fused)?;
+        (
+            owner,
+            format!(
+                "outer initializer {axes:?} at fused node {:?} input {slot}",
+                fused.id
+            ),
+        )
+    };
+    append.set_inputs(
+        boundary
+            .into_iter()
+            .filter(|id| *id != axes && !graph.is_constant_initializer(*id))
+            .collect(),
+    );
+    append.set_initializer(axes, owner.clone());
+    append
+        .validate()
+        .map_err(|e| format!("invalid extracted append: {e:?}"))?;
+    if let Some(plan) = recognize(&append, DataType::Float16) {
+        return Ok((
+            append,
+            plan,
+            format!(
+                "proved closed FP16 append for one supplied row (diagnostic only); axes [1,3] from {origin}"
+            ),
+        ));
+    }
+    for (node, update) in update_sources {
+        if update_source(graph, node, update, DataType::Float16).is_none() {
+            return Err(format!(
+                "producer {:?} must have an exact FP16 source or an audited equal-shape FP32-to-FP16 Cast for update {update:?}; input dtypes {:?}",
+                node.id,
+                node.input_values()
+                    .map(|id| graph.value(id).tensor_dtype())
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    let nodes = selected
+        .iter()
+        .map(|&id| {
+            let node = append.node(id);
+            let facts = |value| {
+                let value = append.value(value);
+                (value.id, value.tensor_dtype(), value.tensor_shape())
+            };
+            format!(
+                "{id:?} {} {:?} inputs {:?} outputs {:?}",
+                node.op_type,
+                node.attributes,
+                node.input_values().map(facts).collect::<Vec<_>>(),
+                node.output_values().map(facts).collect::<Vec<_>>()
+            )
+        })
+        .collect::<Vec<_>>();
+    Err(format!(
+        "existing closed paired-append recognizer declined the extracted body; inputs {:?}; nodes {nodes:?}",
+        append.inputs
+    ))
+}
+
+/// Extract one audited original append and its ordered K/V producer input IDs.
+#[cfg(feature = "resident-kv-diagnostics")]
+pub fn audit_extract_resident_append(
+    graph: &Graph,
+    attention: NodeId,
+    position: ValueId,
+    outer_partition: (&Graph, &Node),
+) -> std::result::Result<(Graph, [ValueId; 2]), String> {
+    let attention = graph
+        .try_node(attention)
+        .filter(|node| node.is_default_domain() && node.op_type == "Attention")
+        .ok_or_else(|| format!("missing original Attention {attention:?}"))?;
+    let [_, Some(key), Some(value), _] = attention.inputs.as_slice() else {
+        return Err(format!(
+            "Attention {:?} needs exact Q/K/V/mask operands",
+            attention.id
+        ));
+    };
+    let writer = |operand| -> std::result::Result<_, String> {
+        let cast = producer(graph, operand, "Cast").ok_or_else(|| {
+            format!(
+                "Attention {:?} operand {operand:?} has no original Cast",
+                attention.id
+            )
+        })?;
+        let [Some(present)] = cast.inputs.as_slice() else {
+            return Err(format!(
+                "Attention reader Cast {:?} needs one present input",
+                cast.id
+            ));
+        };
+        let scatter = producer(graph, *present, "ScatterElements")
+            .ok_or_else(|| format!("present {present:?} has no original ScatterElements"))?;
+        Ok((scatter, cast))
+    };
+    let (append, plan, _) = extract_one_row_pair(
+        graph,
+        [writer(*key)?, writer(*value)?],
+        position,
+        Some(outer_partition),
+    )?;
+    Ok((append, plan.sources))
 }
 
 #[cfg(test)]
@@ -1054,7 +1099,7 @@ fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
         cast
     });
     let result = body.create_value(DataType::Float32, static_shape([1, 2, 1, 2]));
-    body.insert_node(Node::new(
+    let attention = body.insert_node(Node::new(
         NodeId(0),
         "Attention",
         vec![None, Some(key), Some(value), None],
@@ -1087,6 +1132,14 @@ fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
     assert!(proof.contains("proved closed FP16 append"), "{proof}");
     assert!(proof.contains(&format!("outer initializer {axes:?}")));
     assert!(partition.inputs.contains(&axes));
+    let (append, sources) =
+        audit_extract_resident_append(&partition, attention, position, (&outer, outer.node(fused)))
+            .unwrap();
+    assert_eq!(
+        sources,
+        [NodeId(1), NodeId(5)].map(|id| partition.node(id).inputs[0].unwrap())
+    );
+    assert!(recognize(&append, DataType::Float16).is_some());
     let mut no_origin = outer.clone();
     no_origin.initializers.remove(&axes);
     assert!(report(&partition, &no_origin).contains("immutable inline INT64"));
@@ -1111,6 +1164,15 @@ fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
     let mut wrong_slot = outer.clone();
     wrong_slot.replace_input(fused, partition.inputs.len() - 1, Some(position));
     assert!(report(&partition, &wrong_slot).contains("exact input-slot binding"));
+    assert!(
+        audit_extract_resident_append(
+            &partition,
+            attention,
+            position,
+            (&wrong_slot, wrong_slot.node(fused))
+        )
+        .is_err()
+    );
     let mut split = partition.clone();
     let separate_axes = split.create_value(DataType::Int64, static_shape([2]));
     split.set_initializer(separate_axes, outer.initializers[&axes].clone());

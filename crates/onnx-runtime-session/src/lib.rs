@@ -1721,6 +1721,20 @@ impl InferenceSession {
 
     #[cfg(feature = "resident-kv-diagnostics")]
     #[doc(hidden)]
+    pub fn audit_resident_funding_provider(
+        &self,
+        partition: onnx_runtime_ir::NodeId,
+    ) -> Result<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> {
+        self.graph()
+            .try_node(partition)
+            .and_then(plugin_provider::audit_host_scratch_provider)
+            .ok_or_else(|| SessionError::UnsupportedModel {
+                reason: format!("resident funding requires the original Host scratch provider from installed partition {partition:?}"),
+            })
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
     pub fn audit_run_independent_host_tensor_bodies(
         &self,
         partition: onnx_runtime_ir::NodeId,

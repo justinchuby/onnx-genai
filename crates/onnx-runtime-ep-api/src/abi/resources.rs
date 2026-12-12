@@ -1140,15 +1140,19 @@ mod tests {
         let identity = scope.identity().get();
         let resources = ExecutionResources::new(domain.clone(), vec![scope]).unwrap();
         let code = super::super::code::NativeCodeImage::current_process();
-        let mut context = HostKernelContext::new(&[], &mut []).unwrap();
-        context.resources = Some(&resources);
-        context.native_code = Some(&code);
+        let mut context = HostKernelContext::resource_only(&resources, &code);
         let mut api = ptr::null();
         // SAFETY: all callback pointers and initialized ABI structs are live.
         unsafe {
-            check(((*super::super::host::ort_api())
-                .GetExecutionProviderApi
-                .unwrap())(c"nxrt".as_ptr(), 1, &mut api));
+            let ort = &*super::super::host::ort_api();
+            let raw = (&mut context as *mut HostKernelContext).cast();
+            let mut count = usize::MAX;
+            check(ort.KernelContext_GetInputCount.unwrap()(raw, &mut count));
+            assert_eq!(count, 0);
+            count = usize::MAX;
+            check(ort.KernelContext_GetOutputCount.unwrap()(raw, &mut count));
+            assert_eq!(count, 0);
+            check(ort.GetExecutionProviderApi.unwrap()(c"nxrt".as_ptr(), 1, &mut api));
             let api = &*api.cast::<NxrtResourceApi>();
             let mut present = 0;
             check((api.context_has_resources)(

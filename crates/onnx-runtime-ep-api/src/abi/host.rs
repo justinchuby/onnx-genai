@@ -22,8 +22,10 @@ use crate::tensor::{TensorMut, TensorView};
 mod resident_append_fixture;
 mod resident_prefix;
 #[cfg(feature = "resident-kv-diagnostics")]
-pub use resident_append_fixture::audit_resident_update_extents;
+pub use resident_append_fixture::{audit_extract_resident_append, audit_resident_update_extents};
 pub use resident_prefix::{PluginResidentKv, ResidentVisibility};
+#[cfg(feature = "resident-kv-diagnostics")]
+pub use resident_prefix::{DiagnosticResidentImage, DiagnosticResidentPair};
 
 #[repr(C)]
 pub(super) struct HostStatus {
@@ -588,6 +590,25 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 }
 
 impl<'a> HostKernelContext<'a> {
+    #[cfg(any(test, feature = "resident-kv-diagnostics"))]
+    pub(super) fn resource_only(
+        resources: &'a crate::resources::ExecutionResources,
+        code: &'a Arc<super::code::NativeCodeImage>,
+    ) -> Self {
+        Self {
+            input_views: InputViews::Borrowed(&[]),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            requested_outputs: None,
+            acquired_bound_outputs: None,
+            scratch: None,
+            resources: Some(resources),
+            native_code: Some(code),
+            stream: None,
+            caller_sized_tail_slots: None,
+        }
+    }
+
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,

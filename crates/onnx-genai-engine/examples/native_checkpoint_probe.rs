@@ -145,6 +145,8 @@ fn main() -> anyhow::Result<()> {
     let mut forward_first = false;
     #[cfg(feature = "resident-kv-diagnostics")]
     let mut eager_control = false;
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let mut resident_device_image = None;
     let mut rollback_check = false;
     let mut kv_storage = None;
     let mut benchmark = None;
@@ -163,6 +165,15 @@ fn main() -> anyhow::Result<()> {
                 );
                 plugin_entries.push((args[1].clone(), args[2].clone()));
                 args.drain(..3);
+            }
+            #[cfg(feature = "resident-kv-diagnostics")]
+            Some("--resident-device-control") => {
+                ensure!(
+                    args.len() >= 2 && resident_device_image.is_none(),
+                    "--resident-device-control requires one trusted Device probe dylib path"
+                );
+                resident_device_image = Some(std::path::PathBuf::from(args.remove(1)));
+                args.remove(0);
             }
             Some("--kv-storage") => {
                 ensure!(
@@ -367,6 +378,16 @@ fn main() -> anyhow::Result<()> {
             || (plan_only && resident_position.is_some() && !compile_ordinary && !forward_first),
         "--resident-eager-control needs --plan-only --resident-one-row POSITION_INPUT and cannot combine with compile-only or first-stage modes"
     );
+    #[cfg(feature = "resident-kv-diagnostics")]
+    ensure!(
+        resident_device_image.is_none()
+            || (plan_only
+                && resident_position.is_some()
+                && !eager_control
+                && !compile_ordinary
+                && !forward_first),
+        "--resident-device-control PATH requires --plan-only --resident-one-row POSITION_INPUT and no other resident execution mode"
+    );
     if offload_graph {
         ensure!(
             !matches!(device, NativeDecodeDevice::Plugin { .. }),
@@ -553,6 +574,10 @@ fn main() -> anyhow::Result<()> {
                 compile_ordinary,
                 prompt.first().copied().filter(|_| forward_first),
                 prompt.first().copied().filter(|_| eager_control),
+                resident_device_image
+                    .as_deref()
+                    .zip(prompt.first().copied())
+                    .map(|(path, token)| (token, port, path)),
             );
             resident_outer_audit.extend(claims);
             resident_region_schedules.push(schedule);
@@ -624,12 +649,29 @@ fn main() -> anyhow::Result<()> {
         "ordinary_stage_zero_probe"
     } else if eager_control {
         "all_host_staged_eager_control"
+    } else if resident_device_image.is_some() {
+        "joined_resident_device_control"
     } else {
         plan_scope
     };
     plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":plan_scope,"placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit,"resident_region_schedules":resident_region_schedules}))?)?;
     plan_file.flush()?;
     if plan_only {
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if resident_device_image.is_some() {
+            ensure!(
+                resident_region_schedules
+                    .iter()
+                    .any(|p| p["schedule"]["resident_device_control"]["status"] == "executed"),
+                "resident Device schedule did not publish a joined receipt; see {}",
+                plan_path.display()
+            );
+            println!(
+                "{}",
+                serde_json::json!({"scope":plan_scope,"plan":plan_path,"provider":provider})
+            );
+            return Ok(());
+        }
         #[cfg(feature = "resident-kv-diagnostics")]
         if eager_control {
             let executed = resident_region_schedules.iter().any(|partition| {

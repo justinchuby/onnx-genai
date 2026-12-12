@@ -44,7 +44,10 @@ mod weights;
 
 pub use device::{PluginDeviceInput, PluginDeviceTensor};
 #[cfg(feature = "resident-kv-diagnostics")]
-pub use host::audit_resident_update_extents;
+pub use host::{
+    DiagnosticResidentImage, DiagnosticResidentPair, audit_extract_resident_append,
+    audit_resident_update_extents,
+};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use host::{PluginResidentKv, ResidentVisibility};
 pub use runtime::PluginCompiledKernel;

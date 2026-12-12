@@ -370,6 +370,44 @@ Normal close destroys the backing before releasing its grant; uncertainty
 retains the native handle, code, and grant even after the decoder drops.
 Providers exposing only the unfunded v1 evidence ABI are not eligible.
 
+The separate owned-reader Metal regression uses an experimental test-only
+callback instead of Device K/V tokens. The provider seals an exact eager
+reader before the first write, obtains both prefix views and their end from
+the same committed pair, and stages the query and canonical Uint8 mask.
+The direct proof binds the exact strided FP16 K/V views to one Metal
+primitive, with register-local widening instead of whole-prefix Casts.
+An independent scaled GQA reference checks finite results at successive
+committed rows, including sparse and all-masked Bool visibility.
+The separate eager Slice/Cast/Attention control exercises exceptional values.
+The direct fixture declines nonfinite completed FP16 producer rows before
+either append, and rejects queries that cannot guarantee finite dot/scale
+arithmetic before submitting the read. It does not scan committed history.
+The separate Qwen4-geometry fixture uses synthetic FP32 Q/output, 16 query
+heads, 2 KV heads, width 256, scale 0.0625, and two funded 4096-row FP16
+buffers. It compares four short committed prefixes against an eager Metal
+body with full-capacity ScatterElements, K/V Casts, and Bool-masked
+Attention. An omitted softmax precision resolves to FP32; an explicit
+FP16 precision is not sealed. This does not exercise Qwen4 or a 4096-step run.
+
+`mlx_direct_prefix_replays_real_stage_zero` uses a local
+`NXRT_RESIDENT_STAGE_CAPTURE` from the separate Native Host probe. It reloads
+the audited original append, replays the exact producer inputs for token
+position zero, and compares the joined direct reader output to the original
+Host Scatter/Cast/Attention output. It preserves the imported opset 29
+through compilation; use the schema-attested completion-probe image and
+enable Device tensors and the eager-only MLX switches. It does not continue
+to later decoder stages or change the ordinary execution route.
+
+A separate test-only two-pair publication barrier passes the first joined
+result privately as the second reader's query. It publishes neither result
+nor the logical cursor until both reads join. An input refusal before any
+write permits retry; a second-stage refusal after the first pair advances
+disables the executor without replay. A lost second join retains only that
+pair and its Step scope; the known-complete first stage is released normally.
+Native lends a resource-only context for the funded Step arena and retains
+the actual arena owner alongside the pair on an unknown receipt. The
+prototype neither changes SDK v2 nor admits this route into a decoder.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:

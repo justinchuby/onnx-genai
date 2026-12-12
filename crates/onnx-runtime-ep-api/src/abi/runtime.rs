@@ -369,6 +369,12 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    pub fn audit_host_scratch_provider(&self) -> Arc<dyn crate::ExecutionProvider> {
+        Arc::clone(&self.shared.host_provider)
+    }
+
     /// Execute an opted-in, stream-aware Device kernel without output readback.
     /// Resident inputs are read-only and must come from this exact compiled
     /// runtime. The caller keeps its handles. A successful result is returned

@@ -282,7 +282,7 @@ pub(super) struct ScheduleRequest<'a> {
     pub specialized: &'a Graph,
     pub partition: NodeId,
     pub regions: &'a [Region],
-    pub token: u32,
+    pub seeds: BTreeMap<ValueId, Tensor>,
     pub resident_taps: &'a BTreeMap<usize, Vec<ValueId>>,
     pub terminals: &'a [ValueId],
 }
@@ -300,7 +300,7 @@ pub(super) fn run_schedule(
         specialized,
         partition,
         regions,
-        token,
+        mut seeds,
         resident_taps,
         terminals,
     } = request;
@@ -332,7 +332,7 @@ pub(super) fn run_schedule(
         terminals,
         HistoryOwner::Resident,
     )?;
-    let seeds = forward::prepare_stage_inputs(native, partition, &plan.external, token)?;
+    seeds.retain(|id, _| plan.external.contains(id));
     plan.run(
         seeds,
         |_, region, input, outputs| {
@@ -460,7 +460,7 @@ pub(super) fn run_eager_control(
     }))
 }
 
-fn compare(candidate: &Tensor, reference: &Tensor) -> anyhow::Result<(bool, f64)> {
+pub(super) fn compare(candidate: &Tensor, reference: &Tensor) -> anyhow::Result<(bool, f64)> {
     use onnx_runtime_ir::DataType;
     ensure!(
         candidate.dtype == reference.dtype && candidate.shape == reference.shape,
