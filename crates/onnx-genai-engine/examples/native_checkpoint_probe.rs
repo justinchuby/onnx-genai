@@ -812,6 +812,7 @@ fn check_staged_verifier_rows(
     native.reset()?;
     native.decode_next_logits(prompt, 0)?;
     let mut mismatched = 0;
+    let mut sequential = Vec::new();
     for (index, (actual, token)) in batch.iter().zip(draft).enumerate() {
         let (one, one_staged) = run(native, &[token], 1)?;
         ensure!(
@@ -833,26 +834,107 @@ fn check_staged_verifier_rows(
             different += usize::from(a.to_bits() != b.to_bits());
             max_abs = max_abs.max((a - b).abs());
         }
-        let argmax = |row: &[f32]| {
-            row.iter()
-                .enumerate()
-                .fold(0, |i, (j, &value)| if value > row[i] { j } else { i })
-        };
         println!(
             "{}",
             serde_json::json!({
                 "phase":"verifier_row", "position":base + index, "input_token":token,
                 "vocab_logits":actual.len(), "bitwise_differences":different, "max_abs":max_abs,
-                "batch_argmax":argmax(actual), "sequential_argmax":argmax(expected),
+                "batch_argmax":verifier_argmax(actual), "sequential_argmax":verifier_argmax(expected),
                 "staged_tails_and_carries":staged
             })
         );
         mismatched += different;
+        if !compact {
+            sequential.push(expected.to_vec());
+        }
+    }
+    if !compact {
+        check_dense_next_token_references(native, prompt, &draft, &batch, &sequential)?;
     }
     ensure!(
         mismatched == 0,
         "verifier logits are not bitwise prefix-equivalent ({mismatched} differing values); retain sequential model admission"
     );
+    Ok(())
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn verifier_argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .fold(0, |i, (j, &value)| if value > row[i] { j } else { i })
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn check_dense_next_token_references(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prompt: &[u32],
+    draft: &[u32],
+    batch: &onnx_genai_engine::LogitsBatch,
+    sequential: &[Vec<f32>],
+) -> anyhow::Result<()> {
+    let base = prompt.len();
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    let step_rows = draft
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let mut rows = native.decode_next_logits(&[*token], base + index)?;
+            ensure!(
+                rows.len() == 1 && native.current_len() == base + index + 1,
+                "next-token control returned the wrong row count or cursor at row {index}"
+            );
+            rows.pop().context("missing next-token control logits")
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut prefix = prompt.to_vec();
+    for (index, (&token, next)) in draft.iter().zip(&step_rows).enumerate() {
+        native.reset()?;
+        prefix.push(token);
+        let fresh_rows = native.decode_next_logits(&prefix, 0)?;
+        ensure!(
+            native.current_len() == prefix.len(),
+            "fresh-prefix control returned the wrong cursor at row {index}"
+        );
+        let fresh = fresh_rows
+            .iter()
+            .last()
+            .context("missing fresh-prefix logits")?;
+        for (reference, other) in [
+            ("batched_decode", &batch[index]),
+            ("single_decode", sequential[index].as_slice()),
+            ("fresh_prefix", fresh),
+        ] {
+            ensure!(
+                !next.is_empty() && other.len() == next.len(),
+                "next-token and {reference} vocabulary widths disagree at row {index}"
+            );
+            ensure!(
+                next.iter().chain(other).all(|value| value.is_finite()),
+                "nonfinite next-token or {reference} logits at row {index}"
+            );
+            let different = next
+                .iter()
+                .zip(other)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let max_abs = next
+                .iter()
+                .zip(other)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "phase":"dense_next_token_control", "reference":reference,
+                    "position":base + index, "input_token":token, "vocab_logits":next.len(),
+                    "bitwise_differences":different, "max_abs":max_abs,
+                    "reference_argmax":verifier_argmax(other), "next_token_argmax":verifier_argmax(next)
+                })
+            );
+        }
+    }
     Ok(())
 }
 
