@@ -46,6 +46,19 @@ input and output staging. Decoder state, portable state files and private Host
 arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
 Host profile even when `require_full_graph` is set.
 
+For an explicit resident dispatch, `PluginExecutionProvider::run_resident_partition`
+accepts a Session lowered to one complete Device partition owned by that
+provider. It returns opaque, thread-local output owners only after the
+invocation fence; those owners can be borrowed as inputs to the same compiled
+runtime without Host readback. The caller retains its previous bindings and
+is responsible for publishing replacements through its state transaction.
+This does not change ordinary Engine dispatch or enable retained decoder state.
+
+For mixed outputs, `run_partition_with_output_dispositions` accepts one
+disposition per Session output. A stream-aware plugin completes the invocation
+once, then only `Host` outputs are copied back. `Resident` outputs retain their
+Device backing, and neither kind is returned if completion or readback fails.
+
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
 `require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`
@@ -64,9 +77,11 @@ adapter cannot switch host API tables while deferred work may still use them.
 
 The governed CUDA initializer path requires one complete partition without
 nested graphs. Capability discovery uses declarations, not initializer values. The
-supported immutable host payloads are nonempty fixed-width scalars or FP32
-and INT64 tensors of at most 512 bytes and rank at most 64. Compile copies
-all required initializers into sealed, host-funded CUDA storage; Compute
+supported immutable host payloads are nonempty fixed-width tensors with
+addressable storage and rank at most 64. The 512-byte optimization metadata
+limit does not constrain weights. Compile borrows each required initializer
+from the callback graph for synchronous upload into aligned slots of one
+sealed, host-funded CUDA arena without a host staging copy; Compute
 receives only caller inputs and binds the retained constants by routing slot.
 Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.
@@ -599,7 +614,7 @@ and rejects nested submissions that would reuse the reserved stream. The produce
 ordering its writes and retains its backing and deleter image until the
 invocation fences. An acquisition error still fences; if completion cannot be
 proved, the submission quarantines the producer and stream.
-Rust callers can opt in through `InferenceSession::prepare_external_device_invocation`
+Rust callers can opt in through `PluginExecutionProvider::prepare_external_device_invocation`
 for a named input of a trusted, stateless Device partition covering a complete
 one-input, one-output session. The returned plan retains the compiled runtime
 and can run outside the Session lock. No Python import path uses this extension.

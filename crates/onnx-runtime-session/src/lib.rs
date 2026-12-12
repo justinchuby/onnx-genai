@@ -849,7 +849,16 @@ impl SessionBuilder {
         self
     }
 
-    /// Use an explicitly constructed execution provider instead of device auto-selection.
+    /// Use an explicitly constructed execution provider instead of selecting
+    /// a built-in provider from [`Self::device`].
+    ///
+    /// For an explicitly trusted Device plugin (including CUDA), construct a
+    /// [`PluginExecutionProvider::new_trusted_device`] and, if required, attach
+    /// governed allocation with [`PluginExecutionProvider::require_governed_factory`]
+    /// before passing it here. This bypasses built-in CUDA construction; an
+    /// exclusive plugin's load or claim failure does not select another provider.
+    /// The session still exposes host-staged inputs and outputs, not resident
+    /// allocations on the plugin's execution device.
     pub fn execution_provider(
         mut self,
         execution_provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
@@ -2700,15 +2709,6 @@ impl InferenceSession {
     /// choose the subgraphs it claims.
     pub fn graph(&self) -> &onnx_runtime_ir::Graph {
         self.exec.graph()
-    }
-
-    /// Prepare an independent invocation for a named input of a trusted Device
-    /// session. Release the Session lock before running the returned plan.
-    pub fn prepare_external_device_invocation(&self, input: &str) -> Result<ExternalDeviceInvocation> {
-        if !self.inputs.iter().any(|meta| meta.name == input) {
-            return Err(SessionError::InputNotFound { name: input.into() });
-        }
-        plugin_provider::external_device_invocation(self.graph())
     }
 
     /// Executor ownership identity used by provider lifecycle diagnostics.

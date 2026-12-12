@@ -1717,6 +1717,21 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Upload borrowed, non-overlapping ranges into one sealed allocation.
+    /// Unwritten padding is not tensor data and must not be exposed as a tensor.
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn SealedDeviceAllocation>> {
+        let _ = (size, alignment, parts);
+        Err(EpError::KernelFailed(format!(
+            "{} does not support segmented sealed constant uploads; use a provider with governed packed storage support",
+            self.name()
+        )))
+    }
+
     /// Page a lazy weight into device memory for live dispatch (WEIGHT_OFFLOAD
     /// Phase 3b). Returns a [`crate::PagedWeight`] whose device pointer the
     /// executor substitutes into the weight's input view; the binding must be
