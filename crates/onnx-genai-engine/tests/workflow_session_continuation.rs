@@ -1734,6 +1734,71 @@ fn workflow_file_restores_real_component_stream_cells_effects_and_outputs_across
 }
 
 #[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination()
+-> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    let request = || tokens(&[2, 4, 3], 1);
+    assert_eq!(
+        &*source.generate_in_session(owner, request())?.token_ids,
+        &[expected[0]]
+    );
+
+    let incompatible = native_random_component_package()?;
+    let sampler = incompatible
+        .path()
+        .join("policies/token_sampler.onnx.textproto");
+    let original = std::fs::read_to_string(&sampler)?;
+    let changed = original.replace("f: 7", "f: 13");
+    assert_ne!(changed, original);
+    std::fs::write(sampler, changed)?;
+    let mut wrong_worker = portable_component_engine(incompatible.path())?;
+    let wrong_owner = wrong_worker.create_session()?;
+    let before = workflow_file(&wrong_worker, wrong_owner)?;
+    let error = source
+        .migrate_workflow_session_state(owner, &mut wrong_worker, wrong_owner, Default::default())
+        .expect_err("incompatible destination cannot admit migrated state");
+    assert!(
+        format!("{error:#}").contains("package identity"),
+        "{error:#}"
+    );
+    assert_eq!(workflow_file(&wrong_worker, wrong_owner)?, before);
+    assert_eq!(
+        &*source.generate_in_session(owner, request())?.token_ids,
+        &[expected[1]],
+        "the refused migration leaves the source callable and unchanged"
+    );
+
+    let mut destination = portable_component_engine(package.path())?;
+    let target = destination.create_session()?;
+    let saved = workflow_file(&source, owner)?;
+    let moved = source.migrate_workflow_session_state(
+        owner,
+        &mut destination,
+        target,
+        Default::default(),
+    )?;
+    assert!(source.session_token_count(owner).is_err());
+    assert_eq!(
+        destination.session_token_count(target)?,
+        moved.logical_tokens
+    );
+    assert_eq!(workflow_file(&destination, target)?, saved);
+    for &token in expected.iter().skip(2).take(4) {
+        assert_eq!(
+            &*destination
+                .generate_in_session(target, request())?
+                .token_ids,
+            &[token]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
 fn rewrite_workflow_manifest(
     bytes: &[u8],
     edit: impl FnOnce(&mut serde_json::Value),
