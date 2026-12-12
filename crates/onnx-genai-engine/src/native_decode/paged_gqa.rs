@@ -100,8 +100,8 @@ impl PagedGqaConfig {
 /// * `k`, `v` — `[num_kv_heads, q_seq, head_dim]` (this step's new tokens)
 /// * `out` — `[num_heads,    q_seq, head_dim]` (attention output, filled here)
 ///
-/// `past_len` is the number of tokens already resident in `cache` for `seq`
-/// before this step. The cache must be configured with exactly one layer whose
+/// `past_len` is the absolute cursor of `seq` before this step, not the
+/// number of retained rows. The cache must be configured with exactly one layer whose
 /// geometry matches `cfg` (`num_kv_heads`/`head_dim`) and F32 precision.
 ///
 /// This performs **no** fresh present allocation and leaves
@@ -122,18 +122,13 @@ pub fn paged_gqa_decode_step(
     paged_gqa_decode_step_with_sinks(cache, seq, cfg, q, k, v, q_seq, past_len, 0, out)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paged_gqa_decode_step_with_sinks(
-    cache: &mut PagedKvCache,
+pub(super) fn validate_paged_gqa_cut(
+    cache: &PagedKvCache,
     seq: SequenceId,
     cfg: &PagedGqaConfig,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
     q_seq: usize,
     past_len: usize,
     sink_tokens: usize,
-    out: &mut [f32],
 ) -> Result<()> {
     anyhow::ensure!(
         cache.len(seq)? == past_len,
@@ -148,6 +143,23 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
             .validate_attention_cut(seq, past_len, sink_tokens.min(lo), lo)
             .context("paged GQA cannot continue: restore the required sink and window rows before appending")?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paged_gqa_decode_step_with_sinks(
+    cache: &mut PagedKvCache,
+    seq: SequenceId,
+    cfg: &PagedGqaConfig,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    q_seq: usize,
+    past_len: usize,
+    sink_tokens: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    validate_paged_gqa_cut(cache, seq, cfg, q_seq, past_len, sink_tokens)?;
     let d = cfg.head_dim;
     let nkv = cfg.num_kv_heads;
     debug_assert_eq!(q.len(), cfg.num_heads * q_seq * d);
