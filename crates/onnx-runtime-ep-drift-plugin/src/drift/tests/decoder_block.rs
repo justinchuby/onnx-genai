@@ -6238,6 +6238,343 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, dequantize_packed::Format,
+        quantized_grouped::PACKED_EXPERT_MLP_OP, static_shape,
+    };
+
+    let _ = metal_device()?;
+    let groups = 4usize;
+    let selections = 2usize;
+    let k = 256usize;
+    let inter = 256usize;
+    let width = 16usize;
+    let streams = 4usize;
+    let flat = streams * width;
+    let sh_k = 512usize;
+
+    let make_q4k_bank = |n_experts: usize, rows: usize, cols: usize, seed: usize| {
+        let blocks_per_row = cols / 256;
+        let mut out = vec![0_u8; n_experts * rows * blocks_per_row * 144];
+        for (i, blk) in out.chunks_exact_mut(144).enumerate() {
+            let d = 0.0625 * (1.0 + ((i + seed) % 3) as f32 * 0.25);
+            let dm = 0.03125 * (1.0 + ((i + seed) % 2) as f32 * 0.5);
+            blk[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(dm).to_bits().to_le_bytes());
+            for (j, slot) in blk[4..16].iter_mut().enumerate() {
+                *slot = ((i * 3 + (j + 4) + seed) % 13) as u8;
+            }
+            for (j, slot) in blk[16..144].iter_mut().enumerate() {
+                *slot = (((i * 5 + (j + 16) * 7 + seed) % 251) & 0xff) as u8;
+            }
+        }
+        out
+    };
+    let p_gate = make_q4k_bank(groups, inter, k, 1);
+    let p_up = make_q4k_bank(groups, inter, k, 2);
+    let p_down = make_q4k_bank(groups, width, inter, 3);
+    let mut p_sh_down = vec![0_u8; width * (sh_k / 32) * 34];
+    for (i, blk) in p_sh_down.chunks_exact_mut(34).enumerate() {
+        let sc = 0.0625 * (1.0 + (i % 3) as f32 * 0.5);
+        blk[..2].copy_from_slice(&half::f16::from_f32(sc).to_bits().to_le_bytes());
+        for (j, q) in blk[2..].iter_mut().enumerate() {
+            *q = ((((i * 5 + j * 3) % 15) as i8) - 7) as u8;
+        }
+    }
+
+    let mut g = ir();
+    g.opset_imports.insert(String::new(), 29);
+    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let orig = g.create_value(DataType::Float32, static_shape([1, 1, flat]));
+    let wb_gates = g.create_value(DataType::Float32, static_shape([1, 1, streams]));
+    let x_moe = g.create_value(DataType::Float32, static_shape([1, k]));
+    let w_gate = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
+    let w_up = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
+    let w_down = g.create_value(DataType::Uint8, static_shape([p_down.len()]));
+    let routes = g.create_value(DataType::Int64, static_shape([1, selections]));
+    let coeffs = g.create_value(DataType::Float32, static_shape([1, selections]));
+    let x_sh = g.create_value(DataType::Float32, static_shape([1, 1, sh_k]));
+    let w_sh = g.create_value(DataType::Uint8, static_shape([p_sh_down.len()]));
+    let sc_gate = g.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    for id in [
+        orig, wb_gates, x_moe, w_gate, w_up, w_down, routes, coeffs, x_sh, w_sh, sc_gate,
+    ] {
+        g.add_input(id);
+    }
+
+    let sh_3d = {
+        let id = g.create_value(DataType::Int64, static_shape([3]));
+        let bytes: Vec<u8> = [1_i64, 1, width as i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![3],
+                bytes,
+            ))),
+        );
+        id
+    };
+
+    let moe_2d = g.create_value(DataType::Float32, static_shape([1, width]));
+    let moe_3d = g.create_value(DataType::Float32, static_shape([1, 1, width]));
+    let sh_mm = g.create_value(DataType::Float32, static_shape([1, 1, width]));
+    let sh_out = g.create_value(DataType::Float32, static_shape([1, 1, width]));
+    let wb_out = g.create_value(DataType::Float32, static_shape([1, 1, flat]));
+
+    let mut pg = Node::new(
+        NodeId(0),
+        PACKED_EXPERT_MLP_OP,
+        vec![
+            Some(x_moe),
+            Some(w_gate),
+            Some(routes),
+            Some(w_up),
+            Some(w_down),
+            Some(coeffs),
+        ],
+        vec![moe_2d],
+    );
+    pg.domain = RUNTIME_DOMAIN.into();
+    pg.version = Some(1);
+    pg.attributes.insert(
+        "format".into(),
+        Attribute::String(Format::Q4K.name().into()),
+    );
+    pg.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![groups as i64, inter as i64, k as i64]),
+    );
+    pg.attributes.insert(
+        "up_format".into(),
+        Attribute::String(Format::Q4K.name().into()),
+    );
+    pg.attributes.insert(
+        "down_format".into(),
+        Attribute::String(Format::Q4K.name().into()),
+    );
+    pg.attributes.insert(
+        "down_shape".into(),
+        Attribute::Ints(vec![groups as i64, width as i64, inter as i64]),
+    );
+    pg.attributes.insert(
+        "mixture_selections".into(),
+        Attribute::Int(selections as i64),
+    );
+    g.insert_node(pg);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(moe_2d), Some(sh_3d)],
+        vec![moe_3d],
+    ));
+
+    let mut sh_proj = Node::new(
+        NodeId(2),
+        onnx_runtime_ir::packed_matmul::OP,
+        vec![Some(x_sh), Some(w_sh)],
+        vec![sh_mm],
+    );
+    sh_proj.domain = RUNTIME_DOMAIN.into();
+    sh_proj.version = Some(1);
+    sh_proj.attributes.insert(
+        "format".into(),
+        Attribute::String(Format::Q8_0.name().into()),
+    );
+    sh_proj.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![width as i64, sh_k as i64]),
+    );
+    g.insert_node(sh_proj);
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Mul",
+        vec![Some(sh_mm), Some(sc_gate)],
+        vec![sh_out],
+    ));
+
+    let mut wb = Node::new(
+        NodeId(4),
+        "DriftStreamWriteback",
+        vec![Some(orig), Some(moe_3d), Some(wb_gates), Some(sh_out)],
+        vec![wb_out],
+    );
+    wb.domain = RUNTIME_DOMAIN.into();
+    wb.version = Some(1);
+    wb.attributes.insert("order".into(), Attribute::Int(1));
+    g.insert_node(wb);
+    g.add_output(wb_out);
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
+
+    let orig_v: Vec<f32> = (0..flat)
+        .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.2)
+        .collect();
+    let wb_gates_v = [0.25_f32, 0.5, 0.75, 1.0];
+    let x_moe_v: Vec<f32> = (0..k).map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.05).collect();
+    let routes_v = [1_i64, 3];
+    let coeffs_v = [0.6_f32, 0.4];
+    let x_sh_v: Vec<f32> = (0..sh_k)
+        .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let sc_gate_v = [0.75_f32];
+    let mut actual = vec![0.0_f32; flat];
+
+    // Reference: run a second graph where `sh_out` is ALSO an output so fusion is disabled.
+    let mut g_ref = g.clone();
+    g_ref.add_output(sh_out);
+    let kernel_ref = crate::drift::graph::prepare(backend.primitive_api.clone(), &g_ref)?;
+    let mut expected = vec![0.0_f32; flat];
+    let mut ref_sh_out = vec![0.0_f32; width];
+
+    {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use onnx_runtime_ir::DeviceId;
+        let s_flat = [1, 1, flat];
+        let st_flat = [flat as i64, flat as i64, 1];
+        let s_str = [1, 1, streams];
+        let st_str = [streams as i64, streams as i64, 1];
+        let s_x = [1, k];
+        let st_x = [k as i64, 1];
+        let s_pg = [p_gate.len()];
+        let s_pu = [p_up.len()];
+        let s_pd = [p_down.len()];
+        let s_sel = [1, selections];
+        let st_sel = [selections as i64, 1];
+        let s_shx = [1, 1, sh_k];
+        let st_shx = [sh_k as i64, sh_k as i64, 1];
+        let s_shw = [p_sh_down.len()];
+        let s_w = [1, 1, width];
+        let st_w = [width as i64, width as i64, 1];
+        let views = [
+            TensorView::new(
+                DevicePtr(orig_v.as_ptr().cast()),
+                DataType::Float32,
+                &s_flat,
+                &st_flat,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(wb_gates_v.as_ptr().cast()),
+                DataType::Float32,
+                &s_str,
+                &st_str,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(x_moe_v.as_ptr().cast()),
+                DataType::Float32,
+                &s_x,
+                &st_x,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(p_gate.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pg,
+                &[1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(p_up.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pu,
+                &[1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(p_down.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pd,
+                &[1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(routes_v.as_ptr().cast()),
+                DataType::Int64,
+                &s_sel,
+                &st_sel,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(coeffs_v.as_ptr().cast()),
+                DataType::Float32,
+                &s_sel,
+                &st_sel,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(x_sh_v.as_ptr().cast()),
+                DataType::Float32,
+                &s_shx,
+                &st_shx,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(p_sh_down.as_ptr().cast()),
+                DataType::Uint8,
+                &s_shw,
+                &[1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(sc_gate_v.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, 1],
+                &[1, 1, 1],
+                DeviceId::cpu(),
+            ),
+        ];
+        kernel.execute(
+            &views,
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &s_flat,
+                &st_flat,
+                DeviceId::cpu(),
+            )],
+        )?;
+        kernel_ref.execute(
+            &views,
+            &mut [
+                TensorMut::new(
+                    DevicePtrMut(expected.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &s_flat,
+                    &st_flat,
+                    DeviceId::cpu(),
+                ),
+                TensorMut::new(
+                    DevicePtrMut(ref_sh_out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &s_w,
+                    &st_w,
+                    DeviceId::cpu(),
+                ),
+            ],
+        )?;
+    }
+    let max_diff = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "Fused grouped_shared_down mismatch vs unfused reference: max_diff={max_diff}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
