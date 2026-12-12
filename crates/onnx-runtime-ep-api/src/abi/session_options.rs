@@ -17,17 +17,17 @@ use crate::error::{EpError, Result};
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct PluginSessionOptions {
     entries: Arc<BTreeMap<CString, CString>>,
-    pub(super) cuda_wheel_roots: Arc<[CString]>,
+    pub(super) pre_factory: Arc<BTreeMap<CString, CString>>,
 }
 
-const CUDA_WHEEL_ROOTS: &str = "nxrt.cuda.wheel_search_paths";
+const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Generic provider options may contain credentials; never print values.
         f.debug_struct("PluginSessionOptions")
             .field("keys", &self.entries.keys().collect::<Vec<_>>())
-            .field("cuda_wheel_root_count", &self.cuda_wheel_roots.len())
+            .field("pre_factory_keys", &self.pre_factory.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -35,12 +35,22 @@ impl std::fmt::Debug for PluginSessionOptions {
 impl PluginSessionOptions {
     /// Validate configuration before loading or invoking native plugin code.
     ///
-    /// `nxrt.cuda.wheel_search_paths` is consumed by the loader before factory
-    /// creation. Supply an ordered platform path list of absolute UTF-8 wheel
-    /// roots (for example, with `std::env::join_paths`).
+    /// Entries prefixed `nxrt.pre_factory.` opt in to the plugin's
+    /// `nxrt_ep_configure_v1` hook before factory creation. The prefix is
+    /// removed; the plugin defines the meanings of the remaining keys and values.
+    /// The hook has C signature
+    /// `uint32_t(const char *const *keys, const char *const *values, size_t count)`.
+    /// It borrows parallel arrays of NUL-terminated UTF-8 strings for the call.
+    /// Zero permits factory creation; any other result stops loading. The hook
+    /// is not called when no entries opt in and should tolerate repeated calls.
     pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
         let mut options = BTreeMap::new();
+        let mut pre_factory = BTreeMap::new();
         for (key, value) in entries {
+            let (key, target) = match key.strip_prefix(PRE_FACTORY_PREFIX) {
+                Some(key) => (key, &mut pre_factory),
+                None => (key.as_str(), &mut options),
+            };
             if key.is_empty() {
                 return Err(EpError::KernelFailed("plugin session configuration has an empty key; provide a nonempty UTF-8 configuration key".into()));
             }
@@ -51,31 +61,15 @@ impl PluginSessionOptions {
                 )
             })?;
             let value = CString::new(value).map_err(|_| EpError::KernelFailed(format!("plugin session configuration value for {key:?} contains NUL; use a NUL-free UTF-8 value")))?;
-            if options.insert(key.clone(), value).is_some() {
+            if target.insert(key.clone(), value).is_some() {
                 return Err(EpError::KernelFailed(format!(
                     "plugin session configuration repeats key {key:?}; provide each key once"
                 )));
             }
         }
-        let cuda_wheel_roots = options
-            .remove(c"nxrt.cuda.wheel_search_paths")
-            .map(|value| {
-                std::env::split_paths(value.to_str().expect("validated UTF-8"))
-                    .map(|path| {
-                        path.to_str()
-                            .filter(|_| path.is_absolute())
-                            .and_then(|text| CString::new(text).ok())
-                            .ok_or_else(|| EpError::KernelFailed(format!(
-                                "{CUDA_WHEEL_ROOTS} contains invalid root {path:?}; provide nonempty absolute UTF-8 paths"
-                            )))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
         Ok(Self {
             entries: Arc::new(options),
-            cuda_wheel_roots: cuda_wheel_roots.into(),
+            pre_factory: Arc::new(pre_factory),
         })
     }
 

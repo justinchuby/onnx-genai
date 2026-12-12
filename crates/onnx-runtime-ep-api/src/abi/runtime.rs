@@ -181,26 +181,29 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
-        let roots = &library.session_options.cuda_wheel_roots;
-        if !roots.is_empty() {
-            type Configure = unsafe extern "C" fn(*const *const c_char, usize) -> u32;
+        let entries = &library.session_options.pre_factory;
+        if !entries.is_empty() {
+            type Configure =
+                unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
             // SAFETY: Only explicitly configured trusted images are opened;
-            // this versioned symbol has the CUDA plugin's documented ABI.
+            // this versioned hook borrows parallel NUL-terminated UTF-8 key
+            // and value arrays synchronously, returning zero on success.
             let configure = unsafe {
                 lib.library()
-                    .get::<Configure>(b"nxrt_cuda_set_wheel_search_paths_v1")
+                    .get::<Configure>(b"nxrt_ep_configure_v1")
             }
             .map_err(|err| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
-                reason: format!("nxrt.cuda.wheel_search_paths requires a CUDA plugin exporting nxrt_cuda_set_wheel_search_paths_v1 ({err}); use a compatible CUDA plugin or remove the option"),
+                reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
             })?;
-            let pointers: Vec<_> = roots.iter().map(|root| root.as_ptr()).collect();
-            // SAFETY: The strings and pointer array remain live for the call.
-            let code = unsafe { configure(pointers.as_ptr(), pointers.len()) };
+            let (keys, values): (Vec<_>, Vec<_>) =
+                entries.iter().map(|(key, value)| (key.as_ptr(), value.as_ptr())).unzip();
+            // SAFETY: Both arrays and their strings remain live for the call.
+            let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
             if code != 0 {
                 return Err(EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
-                    reason: format!("CUDA plugin rejected nxrt.cuda.wheel_search_paths (status {code}); verify the absolute UTF-8 roots and use a CUDA-enabled plugin build"),
+                    reason: format!("plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features", entries.keys().collect::<Vec<_>>()),
                 });
             }
         }

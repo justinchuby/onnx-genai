@@ -19,7 +19,7 @@ fn explicit_wheel_roots_reach_the_plugin_before_factory_creation() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wheel_roots.c");
     let config = EpConfig {
         options: [(
-            "nxrt.cuda.wheel_search_paths".into(),
+            "nxrt.pre_factory.fixture.roots".into(),
             "/wheel-b:/wheel-a".into(),
         )]
         .into(),
@@ -41,7 +41,7 @@ fn explicit_wheel_roots_reach_the_plugin_before_factory_creation() {
             assert!(error(&config).contains("plugin factory requires ORT API version 0"));
         } else {
             assert!(error(&EpConfig::default()).contains("CreateEpFactories returned no factories"));
-            assert!(error(&config).contains("requires a CUDA plugin exporting"));
+            assert!(error(&config).contains("require a plugin exporting nxrt_ep_configure_v1"));
         }
     }
 }

@@ -594,25 +594,39 @@ pub unsafe extern "C" fn CreateEpFactories(
     }
 }
 
-/// Set ordered NVIDIA wheel search roots for this CUDA plugin image.
+/// Pre-factory configuration for this CUDA plugin image.
 ///
 /// Call before `CreateEpFactories` or any other CUDA probe; this does not
-/// invalidate cached libraries or alter the environment. Pass the wheel
-/// roots (e.g. Python's site-packages), not the component library directories.
+/// invalidate cached libraries or alter the environment. The
+/// `cuda.wheel_search_paths` key takes an ordered platform path list of
+/// absolute wheel roots (e.g. Python's site-packages).
 /// Returns 0 on success, 1 for invalid input (provide absolute UTF-8 paths),
 /// 2 when built without CUDA, or 3 if configuration panicked.
 ///
 /// # Safety
-/// For nonzero `count`, `roots` must point to `count` readable pointers.
-/// Non-null entries must point to NUL-terminated strings valid for the call.
+/// For nonzero `count`, both arrays must hold `count` readable pointers.
+/// Non-null entries must point to NUL-terminated UTF-8 strings valid for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_cuda_set_wheel_search_paths_v1(
-    roots: *const *const std::ffi::c_char,
+pub unsafe extern "C" fn nxrt_ep_configure_v1(
+    keys: *const *const std::ffi::c_char,
+    values: *const *const std::ffi::c_char,
     count: usize,
 ) -> u32 {
     std::panic::catch_unwind(|| {
-        // SAFETY: the caller supplies the pointer and string lifetimes.
-        let Some(paths) = (unsafe { parse_wheel_search_paths(roots, count) }) else {
+        if count == 0 {
+            return 0;
+        }
+        if count != 1 || keys.is_null() || values.is_null() {
+            return 1;
+        }
+        let (key, value) = unsafe { (*keys, *values) };
+        if key.is_null()
+            || value.is_null()
+            || unsafe { std::ffi::CStr::from_ptr(key) } != c"cuda.wheel_search_paths"
+        {
+            return 1;
+        }
+        let Some(paths) = parse_wheel_search_paths(unsafe { std::ffi::CStr::from_ptr(value) }) else {
             return 1;
         };
         #[cfg(feature = "cuda")]
@@ -629,27 +643,9 @@ pub unsafe extern "C" fn nxrt_cuda_set_wheel_search_paths_v1(
     .unwrap_or(3)
 }
 
-unsafe fn parse_wheel_search_paths(
-    roots: *const *const std::ffi::c_char,
-    count: usize,
-) -> Option<Vec<std::path::PathBuf>> {
-    if count == 0 {
-        return Some(Vec::new());
-    }
-    if roots.is_null() || count > isize::MAX as usize / size_of::<*const std::ffi::c_char>() {
-        return None;
-    }
-    let roots = unsafe { std::slice::from_raw_parts(roots, count) };
-    roots
-        .iter()
-        .map(|&root| {
-            if root.is_null() {
-                return None;
-            }
-            let root = unsafe { std::ffi::CStr::from_ptr(root) }.to_str().ok()?;
-            let path = std::path::PathBuf::from(root);
-            path.is_absolute().then_some(path)
-        })
+fn parse_wheel_search_paths(roots: &std::ffi::CStr) -> Option<Vec<std::path::PathBuf>> {
+    std::env::split_paths(roots.to_str().ok()?)
+        .map(|path| path.is_absolute().then_some(path))
         .collect()
 }
 
@@ -661,32 +657,19 @@ mod wheel_search_tests {
     fn wheel_search_roots_are_ordered_and_validated_before_configuration() {
         let base = std::env::current_dir().unwrap();
         let paths = [base.join("wheel-b"), base.join("wheel-a")];
-        let strings = paths
-            .each_ref()
-            .map(|p| std::ffi::CString::new(p.to_str().unwrap()).unwrap());
-        let mut roots = strings.each_ref().map(|s| s.as_ptr());
+        let roots = std::env::join_paths(&paths).unwrap();
+        let roots = std::ffi::CString::new(roots.to_str().unwrap()).unwrap();
         assert_eq!(
-            unsafe { parse_wheel_search_paths(roots.as_ptr(), roots.len()) }.unwrap(),
+            parse_wheel_search_paths(&roots).unwrap(),
             paths
         );
-        roots[1] = c"relative".as_ptr();
-        assert_eq!(
-            unsafe { nxrt_cuda_set_wheel_search_paths_v1(roots.as_ptr(), 2) },
-            1
-        );
-        roots[1] = std::ptr::null();
-        assert_eq!(
-            unsafe { nxrt_cuda_set_wheel_search_paths_v1(roots.as_ptr(), 2) },
-            1
-        );
-        assert_eq!(
-            unsafe { nxrt_cuda_set_wheel_search_paths_v1(std::ptr::null(), 1) },
-            1
-        );
-        assert_eq!(
-            unsafe { nxrt_cuda_set_wheel_search_paths_v1(std::ptr::null(), 0) },
-            if cfg!(feature = "cuda") { 0 } else { 2 }
-        );
+        let configure = |key: &std::ffi::CStr, value: &std::ffi::CStr| unsafe {
+            nxrt_ep_configure_v1(&key.as_ptr(), &value.as_ptr(), 1)
+        };
+        assert_eq!(configure(c"cuda.wheel_search_paths", c"relative"), 1);
+        assert_eq!(configure(c"unrelated", &roots), 1);
+        #[cfg(not(feature = "cuda"))]
+        assert_eq!(configure(c"cuda.wheel_search_paths", &roots), 2);
     }
 }
 

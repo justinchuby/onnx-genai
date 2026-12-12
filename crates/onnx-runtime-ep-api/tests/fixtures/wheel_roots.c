@@ -7,8 +7,8 @@ static void *invalid_factory[64];
 static int configured;
 
 #if HAS_HOOK
-uint32_t nxrt_cuda_set_wheel_search_paths_v1(const char *const *roots, size_t count) {
-    if (count != 2 || strcmp(roots[0], "/wheel-b") || strcmp(roots[1], "/wheel-a"))
+uint32_t nxrt_ep_configure_v1(const char *const *keys, const char *const *values, size_t count) {
+    if (count != 1 || strcmp(keys[0], "fixture.roots") || strcmp(values[0], "/wheel-b:/wheel-a"))
         return 1;
     configured = 1;
     return 0;
