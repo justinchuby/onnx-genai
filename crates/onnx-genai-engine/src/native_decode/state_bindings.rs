@@ -637,10 +637,10 @@ impl NativeStateBindings {
                     }
                     #[cfg(feature = "staged-kv-tail-test-probe")]
                     {
-                        return onnx_runtime_session::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                        onnx_runtime_session::plugin_staged_caller_sized_kv_tail_rows_for_test(
                             node, input, output, positions,
                         )
-                        .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe));
+                        .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe))
                     }
                     #[cfg(not(feature = "staged-kv-tail-test-probe"))]
                     None
