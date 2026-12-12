@@ -5126,14 +5126,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires the new and old MLX dylibs, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
-    fn mlx_native_onnx_resident_interval_set_roundtrip() {
+    fn mlx_native_onnx_scatter_admission_roundtrip() {
         use std::rc::Rc;
 
         use super::super::device::{
             FixtureWriteInterval as Interval, IntervalFixtureInput, IntervalFixtureUnbind,
             execute_interval_fixture as write,
         };
-        use onnx_runtime_ir::static_shape;
+        use crate::{DevicePtr, DevicePtrMut, Kernel};
+        use onnx_runtime_ir::{DeviceId, TensorData, WeightRef, static_shape};
 
         #[repr(C)]
         struct Table {
@@ -5213,7 +5214,7 @@ mod tests {
         let old_path =
             std::env::var_os("NXRT_MLX_OLD_PLUGIN_PATH").expect("set NXRT_MLX_OLD_PLUGIN_PATH");
         // SAFETY: Both opt-in test paths designate trusted pinned MLX dylibs.
-        let old = unsafe { libloading::Library::new(old_path) }.unwrap();
+        let old = unsafe { libloading::Library::new(&old_path) }.unwrap();
         assert!(unsafe { old.get::<Query>(SYMBOL) }.is_err());
         let library = unsafe {
             super::super::PluginLibrary::open(Path::new(&path))
@@ -5229,27 +5230,319 @@ mod tests {
         graph.add_output(y);
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
         let (host, _) = scratch_provider(1024);
-        let (claim, kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+        let (claim, consumer_kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
             &graph,
             None,
             &library,
             None,
             "resident interval fixture",
-            host,
+            host.clone(),
         )
         .unwrap();
         assert_eq!(claim.node_ids, [NodeId(0)]);
-        let image = &kernel.shared.runtime.lib;
-        // SAFETY: Load the test table from the same image that compiled Add.
-        let table = unsafe { image.library().get::<Query>(SYMBOL).unwrap()() };
-        assert!(!table.is_null());
         let input: Vec<u8> = [1.0_f32, -2.0, 3.0, 4.0]
             .into_iter()
             .flat_map(f32::to_ne_bytes)
             .collect();
+        let full = [1, 2, 3, 2];
+        let mut scatter = Graph::new();
+        scatter.opset_imports.insert(String::new(), 18);
+        for (id, label) in [(NodeId(0), "key"), (NodeId(1), "value")] {
+            let data = scatter.create_named_value(
+                format!("{label}_history"),
+                DataType::Float32,
+                static_shape(full),
+            );
+            let indices = scatter.create_named_value(
+                format!("{label}_positions"),
+                DataType::Int64,
+                static_shape(shape),
+            );
+            let updates = scatter.create_named_value(
+                format!("{label}_updates"),
+                DataType::Float32,
+                static_shape(shape),
+            );
+            let output = scatter.create_named_value(
+                format!("{label}_result"),
+                DataType::Float32,
+                static_shape(full),
+            );
+            for port in [data, indices, updates] {
+                scatter.add_input(port);
+            }
+            scatter.add_output(output);
+            let mut node = Node::new(
+                id,
+                "ScatterElements",
+                vec![Some(data), Some(indices), Some(updates)],
+                vec![output],
+            );
+            node.attributes.insert("axis".into(), Attribute::Int(2));
+            scatter.insert_node(node);
+        }
+        // Only direct, immutable-for-this-invocation full-width input bindings
+        // qualify. Slice is projected from the same Scatter node, not its updates.
+        let project = |graph: &Graph,
+                       positions: [&[i64]; 2],
+                       update_bytes: [&[u8]; 2],
+                       next: usize,
+                       available: bool| {
+            if !available
+                || positions[0] != positions[1]
+                || graph.nodes.len() != 2
+                || graph.outputs.len() != 2
+                || graph.inputs.len() != 6
+            {
+                return None;
+            }
+            let specs = |id| {
+                let value = graph.value(id);
+                Some((value.tensor_dtype()?, value.tensor_shape()?))
+            };
+            let mut projected = Vec::new();
+            let mut geometry = None;
+            for (index, &output) in graph.outputs.iter().enumerate() {
+                let id = graph.value(output).producer?;
+                let node = graph.node(id);
+                let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice() else {
+                    return None;
+                };
+                if node.op_type != "ScatterElements"
+                    || !node.is_default_domain()
+                    || !node.overload.is_empty()
+                    || !graph.effective_opset(node).is_some_and(|v| v >= 13)
+                    || node.outputs != [Some(output)]
+                    || !matches!(node.attr("axis"), Some(Attribute::Int(2 | -2)))
+                    || node.attributes.len() != 1
+                    || graph.inputs[index * 3..index * 3 + 3] != [*data, *indices, *updates]
+                {
+                    return None;
+                }
+                let (DataType::Float32, target) = specs(*data)? else {
+                    return None;
+                };
+                let (DataType::Float32, tail) = specs(*updates)? else {
+                    return None;
+                };
+                if specs(output)? != (DataType::Float32, target)
+                    || specs(*indices)? != (DataType::Int64, tail)
+                {
+                    return None;
+                }
+                let [
+                    Dim::Static(b),
+                    Dim::Static(n),
+                    Dim::Static(s),
+                    Dim::Static(h),
+                ] = target.as_slice()
+                else {
+                    return None;
+                };
+                let [tb, tn, Dim::Static(rows), th] = tail.as_slice() else {
+                    return None;
+                };
+                let (b, n, s, h, rows) = (*b, *n, *s, *h, *rows);
+                let end = next.checked_add(rows)?;
+                if tb != &target[0]
+                    || tn != &target[1]
+                    || th != &target[3]
+                    || b == 0
+                    || n == 0
+                    || h == 0
+                    || rows == 0
+                    || end > s
+                    || positions[index].len()
+                        != b.checked_mul(n)?.checked_mul(rows)?.checked_mul(h)?
+                    || update_bytes[index].len()
+                        != positions[index].len().checked_mul(size_of::<f32>())?
+                    || positions[index]
+                        .iter()
+                        .enumerate()
+                        .any(|(lane, &position)| {
+                            usize::try_from(position).ok() != Some(next + lane / h % rows)
+                        })
+                    || geometry
+                        .replace(([b, n, s, h], rows))
+                        .is_some_and(|previous| previous != ([b, n, s, h], rows))
+                {
+                    return None;
+                }
+                projected.push((id, [*data, *indices, *updates], output, tail));
+            }
+            let (target, rows) = geometry?;
+            let projections = projected
+                .into_iter()
+                .map(|(id, ports, output, tail)| {
+                    let mut body = graph.isolate_region(&[id], &ports, &[output]).ok()?;
+                    let slice_args = [next, next.checked_add(rows)?, 2]
+                        .into_iter()
+                        .zip(["starts", "ends", "axes"])
+                        .map(|(number, name)| {
+                            let port =
+                                body.create_named_value(name, DataType::Int64, static_shape([1]));
+                            body.set_initializer(
+                                port,
+                                WeightRef::Inline(
+                                    TensorData::from_raw(
+                                        DataType::Int64,
+                                        vec![1],
+                                        i64::try_from(number).ok()?.to_le_bytes().to_vec(),
+                                    )
+                                    .into(),
+                                ),
+                            );
+                            Some(Some(port))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let slice =
+                        body.create_named_value("resident_tail", DataType::Float32, tail.clone());
+                    let inputs = std::iter::once(Some(output)).chain(slice_args).collect();
+                    body.insert_node(Node::new(NodeId(2), "Slice", inputs, vec![slice]));
+                    body.set_outputs(vec![slice]);
+                    Some(body)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let bindings = positions
+                .into_iter()
+                .zip(update_bytes)
+                .map(|(positions, updates)| {
+                    (
+                        positions
+                            .iter()
+                            .flat_map(|position| position.to_ne_bytes())
+                            .collect::<Vec<_>>(),
+                        updates.to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Some((target, next, projections, bindings))
+        };
+        let positions = [1_i64; 4];
+        let value_updates = [5.0_f32, 6.0, -7.0, 8.0].map(f32::to_ne_bytes).concat();
+        let updates = [input.as_slice(), value_updates.as_slice()];
+        assert!(project(&scatter, [&positions, &positions], updates, 1, false).is_none());
+        assert!(project(&scatter, [&positions, &[2; 4]], updates, 1, true).is_none());
+        assert!(project(&scatter, [&[1, 1, 2, 1]; 2], updates, 1, true).is_none());
+        assert!(project(&graph, [&positions; 2], updates, 1, true).is_none());
+        assert!(project(&scatter, [&positions; 2], [&input, &input[..8]], 1, true).is_none());
+        let mut wrong_geometry = scatter.clone();
+        wrong_geometry.inputs.swap(2, 5);
+        assert!(project(&wrong_geometry, [&positions; 2], updates, 1, true).is_none());
+        let mut wrong_geometry = scatter.clone();
+        for port in [wrong_geometry.inputs[3], wrong_geometry.outputs[1]] {
+            wrong_geometry
+                .value_mut(port)
+                .set_tensor_facts(DataType::Float32, static_shape([1, 2, 4, 2]));
+        }
+        assert!(project(&wrong_geometry, [&positions; 2], updates, 1, true).is_none());
+
+        // Run the unprojected Scatter normally on a plugin without the optional
+        // table, including a valid write with a hole in the proposed append.
+        let old_library = unsafe {
+            super::super::PluginLibrary::open(Path::new(&old_path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let ordinary = scatter
+            .isolate_region(&[NodeId(0)], &scatter.inputs[..3], &scatter.outputs[..1])
+            .unwrap();
+        let (_, old_kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+            &ordinary,
+            None,
+            &old_library,
+            None,
+            "ordinary ScatterElements",
+            host.clone(),
+        )
+        .unwrap();
+        let old_history = [91.0_f32; 12];
+        let old_updates = [1.0_f32, -2.0, 3.0, 4.0];
+        let full_strides = [12, 6, 2, 1];
+        let tail_strides = [4, 2, 2, 1];
+        for (indices, expected) in [
+            (
+                positions,
+                [
+                    91.0, 91.0, 1.0, -2.0, 91.0, 91.0, 91.0, 91.0, 3.0, 4.0, 91.0, 91.0,
+                ],
+            ),
+            (
+                [1, 1, 2, 1],
+                [
+                    91.0, 91.0, 1.0, -2.0, 91.0, 91.0, 91.0, 91.0, 91.0, 4.0, 3.0, 91.0,
+                ],
+            ),
+        ] {
+            let mut result = [0.0_f32; 12];
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(old_history.as_ptr().cast()),
+                    DataType::Float32,
+                    &full,
+                    &full_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(indices.as_ptr().cast()),
+                    DataType::Int64,
+                    &shape,
+                    &tail_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(old_updates.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &tail_strides,
+                    DeviceId::cpu(),
+                ),
+            ];
+            let mut output = [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &full,
+                &full_strides,
+                DeviceId::cpu(),
+            )];
+            old_kernel.execute(&inputs, &mut output).unwrap();
+            assert_eq!(result, expected);
+        }
+        let image = &consumer_kernel.shared.runtime.lib;
+        // SAFETY: Query the optional table from the selected runtime image.
+        let table = unsafe { image.library().get::<Query>(SYMBOL).unwrap()() };
+        assert!(!table.is_null());
+        let (target, start, projected, bindings) =
+            project(&scatter, [&positions; 2], updates, 1, !table.is_null()).unwrap();
+        assert_eq!(target, full);
+        let kernels = projected
+            .iter()
+            .map(|body| {
+                let (claim, kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+                    body,
+                    None,
+                    &library,
+                    None,
+                    "ScatterElements resident admission fixture",
+                    host.clone(),
+                )
+                .unwrap();
+                assert_eq!(claim.node_ids.len(), 2);
+                assert!(Arc::ptr_eq(image, &kernel.shared.runtime.lib));
+                kernel
+            })
+            .collect::<Vec<_>>();
+        let history = [91.0_f32; 12].map(f32::to_ne_bytes).concat();
+        let scatter_inputs = |index: usize| {
+            let (positions, updates) = &bindings[index];
+            [&history, positions, updates]
+                .into_iter()
+                .map(|bytes| IntervalFixtureInput::Host(bytes))
+                .collect()
+        };
         let error = write(
-            &kernel.shared,
-            IntervalFixtureInput::Host(&input),
+            &consumer_kernel.shared,
+            vec![IntervalFixtureInput::Host(&input)],
             &[1, 2, 3, 2],
             2,
             3,
@@ -5257,7 +5550,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("in-bounds"));
-        assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(consumer_kernel.shared.calls.load(Ordering::Relaxed), 0);
 
         let make_owner = || {
             let mut generation = 0;
@@ -5271,13 +5564,16 @@ mod tests {
                 _image: Arc::clone(image),
             })
         };
-        let run = |binding: Rc<Owner>, input, wrong_receipt| {
+        let run = |kernel: &super::super::PluginCompiledKernel,
+                   binding: Rc<Owner>,
+                   inputs,
+                   wrong_receipt| {
             write(
                 &kernel.shared,
-                input,
-                &[1, 2, 3, 2],
+                inputs,
+                &target,
                 2,
-                1,
+                start,
                 move |value, intervals| {
                     assert_eq!(intervals, WRITE_SET);
                     let fail = super::super::device::kernel_error;
@@ -5381,12 +5677,28 @@ mod tests {
             )
         };
         let producer = make_owner();
+        let value_owner = make_owner();
+        run(&kernels[0], Rc::clone(&producer), scatter_inputs(0), false).unwrap();
         run(
-            Rc::clone(&producer),
-            IntervalFixtureInput::Host(&input),
+            &kernels[1],
+            Rc::clone(&value_owner),
+            scatter_inputs(1),
             false,
         )
         .unwrap();
+        let mut observed_value = [0.0_f32; 12];
+        assert_eq!(
+            unsafe {
+                ((*table).snapshot)(value_owner.handle, observed_value.as_mut_ptr().cast(), 48)
+            },
+            0
+        );
+        assert_eq!(
+            observed_value,
+            [
+                91.0, 91.0, 5.0, 6.0, 91.0, 91.0, 91.0, 91.0, -7.0, 8.0, 91.0, 91.0
+            ]
+        );
         let superset = [Interval {
             source: 0,
             start: 8,
@@ -5421,7 +5733,13 @@ mod tests {
             })))
         }));
         let consumer = make_owner();
-        run(Rc::clone(&consumer), consumer_input, false).unwrap();
+        run(
+            &consumer_kernel,
+            Rc::clone(&consumer),
+            vec![consumer_input],
+            false,
+        )
+        .unwrap();
         let mut observed = [73.0_f32; 12];
         // SAFETY: Only the final consumer result is copied to Host for its oracle.
         assert_eq!(
@@ -5431,17 +5749,12 @@ mod tests {
         assert_eq!(
             observed,
             [
-                91.0, 91.0, 4.0, -8.0, 91.0, 91.0, 91.0, 91.0, 12.0, 16.0, 91.0, 91.0
+                91.0, 91.0, 2.0, -4.0, 91.0, 91.0, 91.0, 91.0, 6.0, 8.0, 91.0, 91.0
             ]
         );
 
         let uncertain = make_owner();
-        let error = run(
-            Rc::clone(&uncertain),
-            IntervalFixtureInput::Host(&input),
-            true,
-        )
-        .unwrap_err();
+        let error = run(&kernels[0], Rc::clone(&uncertain), scatter_inputs(0), true).unwrap_err();
         assert!(error.to_string().contains("quarantined"));
         // SAFETY: Neither a read nor a new gate may be admitted on this owner.
         unsafe {
@@ -5463,7 +5776,7 @@ mod tests {
             );
             assert_eq!(observed, [73.0; 12]);
         }
-        assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(kernels[0].shared.calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

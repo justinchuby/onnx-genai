@@ -1147,7 +1147,7 @@ pub(super) struct FixtureWriteInterval {
 #[cfg(test)]
 pub(super) fn execute_interval_fixture(
     shared: &Arc<PluginKernelShared>,
-    input: IntervalFixtureInput<'_>,
+    inputs: Vec<IntervalFixtureInput<'_>>,
     target_shape: &[usize],
     axis: usize,
     start: usize,
@@ -1157,11 +1157,22 @@ pub(super) fn execute_interval_fixture(
         .device_contract
         .as_ref()
         .ok_or_else(|| kernel_error("compile a Device plan before running the interval fixture"))?;
-    let ([source], [output]) = (contract.inputs.as_slice(), contract.outputs.as_slice()) else {
-        return Err(kernel_error(
-            "the interval fixture requires one input and one output",
-        ));
+    let [output] = contract.outputs.as_slice() else {
+        return Err(kernel_error("the interval fixture requires one output"));
     };
+    if contract.inputs.len() != inputs.len() {
+        return Err(kernel_error("bind every compiled interval fixture input"));
+    }
+    if inputs
+        .iter()
+        .filter(|input| matches!(input, IntervalFixtureInput::Device(_)))
+        .count()
+        > 1
+    {
+        return Err(kernel_error(
+            "bind at most one fixture read lease per invocation",
+        ));
+    }
     if target_shape.len() != 4 || axis != 2 || output.dtype != DataType::Float32 {
         return Err(kernel_error(
             "the interval-set fixture requires a float32 BNSH sequence slice along axis 2",
@@ -1212,21 +1223,24 @@ pub(super) fn execute_interval_fixture(
             "resident interval set must be aligned, disjoint, and in bounds",
         ));
     }
-    let input = match input {
-        IntervalFixtureInput::Host(bytes) if bytes.len() == source.len => {
-            stage_input(source, bytes)?
-        }
-        IntervalFixtureInput::Host(_) => {
-            return Err(kernel_error(
+    let inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .map(|(source, input)| match input {
+            IntervalFixtureInput::Host(bytes) if bytes.len() == source.len => {
+                stage_input(source, bytes)
+            }
+            IntervalFixtureInput::Host(_) => Err(kernel_error(
                 "bind Host bytes matching the compiled input extent",
-            ));
-        }
-        IntervalFixtureInput::Device(bind) => SubmissionInput::IntervalFixture(bind),
-    };
+            )),
+            IntervalFixtureInput::Device(bind) => Ok(SubmissionInput::IntervalFixture(bind)),
+        })
+        .collect::<Result<_>>()?;
     submit(
         shared,
         contract,
-        vec![input],
+        inputs,
         SubmissionCompletion::IntervalFixture(Some(Box::new(move |value| {
             write(value, &intervals)
         }))),
