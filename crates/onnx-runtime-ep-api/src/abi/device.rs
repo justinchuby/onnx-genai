@@ -1250,6 +1250,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
         #[repr(C)]
         struct Allocator {
@@ -1724,6 +1725,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
         unsafe extern "C" fn discover_fake(
             factory: *mut ort::OrtEpFactory,
@@ -1809,6 +1811,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
         #[repr(C)]
         struct FakeStream {
@@ -1897,6 +1900,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn opaque_device_binding_keeps_exact_plan_alive_and_checks_extent() {
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, _: *mut c_void) {}
         unsafe extern "C" fn release(_: *mut ort::OrtEpFactory, _: *mut ort::OrtAllocator) {}
