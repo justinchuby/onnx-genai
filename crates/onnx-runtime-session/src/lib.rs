@@ -59,7 +59,8 @@ pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::{
-    PluginExecutionProvider, is_plugin_fused_node, plugin_shape_graph, plugin_supports_host_alias,
+    PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_shape_graph,
+    plugin_supports_host_alias,
 };
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,

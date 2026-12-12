@@ -138,6 +138,18 @@ pub fn plugin_supports_host_alias(
         })
 }
 
+/// Query the distinct compact verification contract on an actual compiled plan.
+pub fn plugin_host_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_kv_tail_rows(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,

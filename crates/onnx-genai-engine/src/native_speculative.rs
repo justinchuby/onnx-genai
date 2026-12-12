@@ -1593,7 +1593,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let _verification = crate::execution_metrics::verification(
             crate::execution_metrics::ExecutedTokens(draft.len()),
         );
-        let rows = self.session.decode_verify(&draft, base)?;
+        let (rows, compact_tail) = match self.session.stage_cpu_verify_tail(&draft, base)? {
+            Some((rows, tail)) => (rows, Some(tail)),
+            None => (self.session.decode_verify(&draft, base)?, None),
+        };
         drop(_verification);
         anyhow::ensure!(
             rows.len() == draft.len(),
@@ -1675,7 +1678,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // unused on this path. Only a PARTIAL accept (`accepted < draft.len()`)
         // needs the snapshot→restore→re-advance rebuild to a shorter prefix.
         let tc = phase_profile.then(std::time::Instant::now);
-        if accepted == draft.len() {
+        if let Some(tail) = compact_tail {
+            self.session
+                .finish_cpu_verify_tail(tail, accepted)?;
+        } else if accepted == draft.len() {
             debug_assert_eq!(
                 self.session.current_len(),
                 base + accepted,

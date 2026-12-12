@@ -1395,7 +1395,7 @@ impl NativeDecodeSession {
     fn share_fixed_kv_snapshot(&self, name: &str) -> bool {
         self.state_bindings
             .get(name)
-            .is_some_and(|binding| binding.single_slot_alias)
+            .is_some_and(|binding| binding.single_slot_alias || binding.verify_tail_rows.is_some())
     }
 
     /// Snapshot native state that cannot be token-prefix-sliced as of the last
