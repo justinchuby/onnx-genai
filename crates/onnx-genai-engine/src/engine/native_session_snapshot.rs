@@ -256,6 +256,11 @@ impl Engine {
         match &checkpoint.boundary {
             NativeCheckpointBoundary::Host(boundary) => {
                 boundary.ensure_origin(native.physical_output_origin())?;
+                crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
+                    native,
+                    boundary.snapshot(),
+                    tokens.len(),
+                )?;
                 native.validate_past_snapshot(boundary.snapshot())?;
                 self.install_native_physical_boundary(target, boundary.proposer(), |native| {
                     boundary.restore_exact(native)
@@ -774,6 +779,42 @@ mod tests {
                 &result.token_ids
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_session_checkpoint_rejects_mismatched_host_cut_before_install() -> anyhow::Result<()>
+    {
+        let mut engine = engine("tiny-native-engine")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 2))?;
+        let checkpoint = engine.checkpoint_native_session(source)?;
+        engine.generate_in_session(sibling, request([0], 5))?;
+        let mut mismatched = checkpoint.clone();
+        mismatched.tokens = engine.native_sessions[&sibling].tokens.clone();
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let revision = engine.native_sessions[&source].commit_version;
+        engine.native_sessions.get_mut(&source).unwrap().tokens = mismatched.tokens.clone();
+        let capture_error = engine
+            .checkpoint_native_session(source)
+            .expect_err("retained Host graph must identify the same cut at capture too");
+        assert!(
+            format!("{capture_error:#}").contains("at most one pending sampled token"),
+            "{capture_error:#}"
+        );
+        engine.native_sessions.get_mut(&source).unwrap().tokens = checkpoint.tokens.clone();
+        let error = engine
+            .restore_native_session_checkpoint(&mismatched)
+            .expect_err("saved Host graph must identify the same cut as its logical history");
+        assert!(
+            format!("{error:#}").contains("at most one pending sampled token"),
+            "{error:#}"
+        );
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_eq!(engine.native_sessions[&source].commit_version, revision);
+        assert_same_physical(&mut engine, &before)?;
+        engine.restore_native_session_checkpoint(&checkpoint)?;
         Ok(())
     }
 

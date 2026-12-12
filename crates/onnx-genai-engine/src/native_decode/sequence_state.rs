@@ -77,13 +77,33 @@ impl SequenceState {
                 || decoder.request_conditioning_matches_materialized(),
             "cannot capture decoder state at {len} for a different encoder/cross source; bind the source that produced the materialized prefix"
         );
+        Self::validate_cut(decoder, tokens.len(), len, &decoder.past)?;
+        let conditioning = decoder.capture_conditioning_checkpoint();
+        decoder.validate_conditioning_checkpoint(&conditioning)?;
+        Ok(Self {
+            origin: decoder.physical_output_origin.clone(),
+            prefix: LogicalPrefix {
+                tokens,
+                materialized: MaterializedPosition(len),
+            },
+            graph: decoder.past.clone(),
+            conditioning,
+            identity: decoder.conditioning_identity,
+        })
+    }
+
+    fn validate_cut(
+        decoder: &NativeDecodeSession,
+        logical_len: usize,
+        len: usize,
+        graph: &NativePastMap,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            matches!(tokens.len().checked_sub(len), Some(0 | 1)),
-            "logical history has {} tokens at materialized position {len}; retain the exact prefix and at most one pending sampled token",
-            tokens.len()
+            matches!(logical_len.checked_sub(len), Some(0 | 1)),
+            "logical history has {logical_len} tokens at materialized position {len}; retain the exact prefix and at most one pending sampled token"
         );
         for (output, name) in &decoder.present_to_past {
-            let value = decoder.past.get(name);
+            let value = graph.get(name);
             if let Some(transition) = decoder.compressed_state.transition_for_present(output) {
                 use super::csa::CompressedStateTransitionSpec;
                 let Some(tensor) = value else {
@@ -115,16 +135,31 @@ impl SequenceState {
                 ),
             }
         }
-        Ok(Self {
-            origin: decoder.physical_output_origin.clone(),
-            prefix: LogicalPrefix {
-                tokens,
-                materialized: MaterializedPosition(len),
-            },
-            graph: decoder.past.clone(),
-            conditioning: decoder.capture_conditioning_checkpoint(),
-            identity: decoder.conditioning_identity,
-        })
+        Ok(())
+    }
+
+    /// Validate the cut inside a complete Host capsule without using the
+    /// decoder's live graph or requiring its dormant source inputs to be bound.
+    pub(crate) fn validate_retained_host_cut(
+        decoder: &mut NativeDecodeSession,
+        snapshot: &NativePastSnapshot,
+        logical_len: usize,
+    ) -> anyhow::Result<()> {
+        // Other storage modes and node codecs remain on the complete capsule's
+        // own admission path, not the SequenceState path.
+        if !Self::storage_eligible(decoder)? {
+            return Ok(());
+        }
+        Self::require_host_arena(decoder)?;
+        decoder.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
+        anyhow::ensure!(
+            snapshot.len == 0
+                || decoder.exact_source_ports.is_empty()
+                || snapshot.conditioning_identity.is_some(),
+            "cannot validate materialized Host state without its encoder/cross source identity; capture a boundary produced with the original source"
+        );
+        Self::validate_cut(decoder, logical_len, snapshot.len, &snapshot.past)?;
+        decoder.validate_conditioning_snapshot(snapshot)
     }
 
     fn admit(decoder: &mut NativeDecodeSession) -> anyhow::Result<()> {
@@ -132,6 +167,10 @@ impl SequenceState {
             Self::storage_eligible(decoder)?,
             "exact CPU checkpoints require supported materialized state without pooled bindings or semantic node state; retain the original executor state"
         );
+        Self::require_host_arena(decoder)
+    }
+
+    fn require_host_arena(decoder: &NativeDecodeSession) -> anyhow::Result<()> {
         decoder.session.ensure_original_host_arena().context(
             "cannot restore exact CPU state while its original Host arena is unavailable; complete cleanup or reload the decoder",
         )

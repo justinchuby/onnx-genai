@@ -179,6 +179,14 @@ impl Engine {
                 "physical cursor exceeds logical history; reset or restore a consistent complete boundary",
             ));
         }
+        crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
+            native,
+            saved,
+            tokens.len(),
+        )
+        .map_err(|error| {
+            snapshot_error(source, format!("validate complete Host cut: {error:#}"))
+        })?;
         Ok(crate::engine::NativeSessionCheckpoint {
             origin: self.session_fork_origin,
             source,
