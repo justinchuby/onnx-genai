@@ -1257,6 +1257,174 @@ fn bare_gguf_compiler_identity_normalizes_only_source_line_endings() {
 }
 
 #[test]
+fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Result<()> {
+    use onnx_genai_metadata::{
+        OutputStage, WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole,
+    };
+    use sha2::Digest;
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("decoder");
+    let clip = root.path().join("vision");
+    std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container())?;
+    std::fs::write(
+        &clip,
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )?;
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    policy.native_state_files = crate::NativeStateFilePolicy::Disabled;
+    let mut prepared = Engine::prepare_model_source(
+        &path,
+        &policy,
+        Some(provider.clone()),
+        ModelLoadControl::uncancelled(),
+    )?;
+    {
+        let imported = Arc::get_mut(
+            Arc::get_mut(&mut prepared)
+                .unwrap()
+                .imported
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap();
+        let product = Arc::get_mut(imported.paired_workflow.as_mut().unwrap()).unwrap();
+        let graph = product.graphs.remove("decoder").unwrap();
+        let component = super::super::prepared_image::graph_component(&graph.graph, None, &[])?;
+        let mut workflow = product.directory.spec.workflow.clone();
+        workflow.manifest = serde_json::from_value(serde_json::json!({}))?;
+        workflow.inputs = component
+            .ports
+            .inputs
+            .iter()
+            .map(|(name, contract)| {
+                (
+                    name.clone(),
+                    super::super::prepared_image::application(name, contract.clone(), false),
+                )
+            })
+            .collect();
+        workflow.outputs = component
+            .ports
+            .outputs
+            .iter()
+            .map(|(name, contract)| {
+                (
+                    name.clone(),
+                    WorkflowOutput {
+                        contract: contract.clone(),
+                        role: WorkflowOutputRole::Tensor,
+                        family: WorkflowOutputFamily::Materialized,
+                        family_authored: true,
+                        value_range: None,
+                        stage: OutputStage::PreAdapter,
+                        media: None,
+                    },
+                )
+            })
+            .collect();
+        workflow.steps = vec![onnx_genai_metadata::WorkflowStep::Invoke {
+            component: "decoder".into(),
+            inputs: workflow
+                .inputs
+                .keys()
+                .map(|name| (name.clone(), name.clone()))
+                .collect(),
+            outputs: workflow
+                .outputs
+                .keys()
+                .map(|name| (name.clone(), name.clone()))
+                .collect(),
+        }];
+        workflow.components = BTreeMap::from([("decoder".into(), component)]).into();
+        workflow.state.clear();
+        workflow.effects.clear();
+        workflow.serving = None;
+        product.directory.spec.workflow = workflow;
+        product.directory.spec.additional_workflows.clear();
+        product.directory.preprocessing = None;
+        let metadata = product.directory.metadata.as_mut().unwrap();
+        metadata.pipeline = Some(product.directory.spec.clone());
+        metadata.preprocessing = None;
+        imported.metadata = metadata.clone();
+        product.graphs = BTreeMap::from([("decoder".into(), graph)]);
+        assert!(!product.uses_hosted_decoder());
+        let mut identity = sha2::Sha256::new();
+        crate::state_identity::part(&mut identity, &imported.identity);
+        crate::state_identity::canonical(
+            &mut identity,
+            &serde_json::to_value(&imported.metadata)?,
+        )?;
+        imported.identity = identity.finalize().into();
+    }
+    let directory = prepared
+        .import()
+        .unwrap()
+        .paired_workflow
+        .as_ref()
+        .unwrap()
+        .directory
+        .clone();
+    Arc::get_mut(&mut prepared).unwrap().directory = directory;
+    let primary = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy.clone(),
+        provider.clone(),
+    )?;
+    assert!(!primary.holds_decode_core());
+    assert!(primary.workflow.portable_identity().is_err());
+    assert!(primary.workflow.native_component_run_count().is_some());
+    let factory =
+        primary.native_cpu_worker_factory(path.clone(), policy.clone(), provider.clone())?;
+    let mut worker = factory.build_worker()?;
+    assert!(!worker.holds_decode_core());
+    assert!(Arc::ptr_eq(
+        worker._prepared_model.as_ref().unwrap(),
+        &prepared
+    ));
+    assert!(worker.workflow.portable_identity().is_err());
+    worker._prepared_model = None;
+    let error = match worker.native_cpu_worker_factory(path, policy, provider) {
+        Ok(_) => panic!("a live component alone cannot replace its original paired-source proof"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("portable Native CPU workflow"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_native_workflow_worker_still_requires_portable_identity() -> anyhow::Result<()> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/decoder");
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let mut policy = config();
+    policy.native_state_files = crate::NativeStateFilePolicy::Disabled;
+    let engine =
+        Engine::from_dir_with_memory_authority_provider(&path, policy.clone(), provider.clone())?;
+    assert!(!engine.holds_decode_core());
+    assert!(
+        engine
+            .native_cpu_worker_factory(path.clone(), policy.clone(), provider.clone())
+            .is_err()
+    );
+    policy.native_state_files = crate::NativeStateFilePolicy::Required;
+    let engine =
+        Engine::from_dir_with_memory_authority_provider(&path, policy.clone(), provider.clone())?;
+    let identity = engine.workflow.portable_identity()?;
+    let worker = engine
+        .native_cpu_worker_factory(path, policy, provider)?
+        .build_worker()?;
+    assert_eq!(worker.workflow.portable_identity()?, identity);
+    Ok(())
+}
+
+#[test]
 fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backing_drop() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("decoder");

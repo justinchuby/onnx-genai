@@ -82,6 +82,8 @@ enum NativeCpuWorkerProfile {
     #[cfg(feature = "native-backend")]
     Decoder,
     #[cfg(feature = "native-backend")]
+    PreparedPair([u8; 32]),
+    #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
 }
 
@@ -102,7 +104,7 @@ impl NativeCpuEngineWorkerFactory {
         .context("load an independently owned Native CPU worker from its shared prepared source")?;
         anyhow::ensure!(
             engine.native_cpu_worker_profile()? == self.profile,
-            "Native CPU worker loaded a different execution profile or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
+            "Native CPU worker loaded a different execution profile, prepared source identity or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
         );
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
@@ -127,13 +129,6 @@ impl Engine {
 
     fn native_cpu_worker_profile(&self) -> anyhow::Result<NativeCpuWorkerProfile> {
         #[cfg(feature = "native-backend")]
-        if !self.holds_decode_core() {
-            return self
-                .workflow_file_identity()
-                .map(NativeCpuWorkerProfile::PortableWorkflow)
-                .context("parallel interpreted Native workers require a portable Native CPU workflow; enable exact workflow state files or use --parallel 1");
-        }
-        #[cfg(feature = "native-backend")]
         if let Some((imported, workflow)) = self
             ._prepared_model
             .as_ref()
@@ -152,7 +147,14 @@ impl Engine {
                     && self.workflow.native_component_run_count().is_some(),
                 "parallel prepared GGUF owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
             );
-            return Ok(NativeCpuWorkerProfile::Decoder);
+            return Ok(NativeCpuWorkerProfile::PreparedPair(imported.identity));
+        }
+        #[cfg(feature = "native-backend")]
+        if !self.holds_decode_core() {
+            return self
+                .workflow_file_identity()
+                .map(NativeCpuWorkerProfile::PortableWorkflow)
+                .context("parallel interpreted Native workers require a portable Native CPU workflow; enable exact workflow state files or use --parallel 1");
         }
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
