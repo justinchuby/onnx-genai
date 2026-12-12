@@ -60,6 +60,8 @@ pub struct ExportedFactory {
     /// `DeviceSyncStream::GetHandle`. For CUDA, this would be `cudaStream_t`.
     pub stream_handle: *mut std::os::raw::c_void,
     workspace_execution: Option<crate::workspace::OrderedWorkspace>,
+    /// Keep capability discovery independent of initializer payload availability.
+    pub capability_without_initializer_payloads: bool,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -202,6 +204,7 @@ fn build_factory(
         shared_ep: None,
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
+        capability_without_initializer_payloads: false,
         custom_op_domains: Vec::new(),
     })
 }
@@ -1054,6 +1057,8 @@ unsafe extern "C" fn factory_create_ep(
         let mut exported_ep = exported_ep;
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
+        exported_ep.capability_without_initializer_payloads =
+            exported.capability_without_initializer_payloads;
         exported_ep.operator_exclusions = exported.operator_exclusions;
 
         let ep_ptr = Box::into_raw(exported_ep);

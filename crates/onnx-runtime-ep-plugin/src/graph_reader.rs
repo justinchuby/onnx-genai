@@ -145,12 +145,23 @@ impl OutboundGraphReader {
     /// `graph_ptr` must be a valid `OrtGraph*` from ORT, and the host ORT API
     /// must have been initialized via [`crate::status::set_host_api`].
     pub unsafe fn from_ort_graph(graph_ptr: *const ort::OrtGraph) -> Result<Self, String> {
-        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0) }
+        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0, true) }
+    }
+
+    /// Read initializer declarations and provenance without requesting their values.
+    ///
+    /// # Safety
+    /// The same graph lifetime and host API requirements as `from_ort_graph` apply.
+    pub(crate) unsafe fn from_ort_graph_without_initializer_payloads(
+        graph_ptr: *const ort::OrtGraph,
+    ) -> Result<Self, String> {
+        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0, false) }
     }
 
     unsafe fn from_ort_graph_at_depth(
         graph_ptr: *const ort::OrtGraph,
         depth: usize,
+        read_initializer_payloads: bool,
     ) -> Result<Self, String> {
         if graph_ptr.is_null() {
             return Err("cannot read ORT graph: graph pointer is null; pass a live graph".into());
@@ -355,9 +366,14 @@ impl OutboundGraphReader {
                 .inspect_err(|reason| trace_metadata_failure("constant provenance", reason))
                 .unwrap_or_default();
         let initializer_metadata = unsafe {
-            Self::read_initializer_metadata(api, graph_ptr, &constant_initializer_names)
-                .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
-                .unwrap_or_default()
+            Self::read_initializer_metadata(
+                api,
+                graph_ptr,
+                &constant_initializer_names,
+                read_initializer_payloads,
+            )
+            .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
+            .unwrap_or_default()
         };
 
         let mut absent_output_dtypes = HashMap::new();
@@ -465,7 +481,9 @@ impl OutboundGraphReader {
                             "node #{i} graph attribute '{name}' is repeated; the ORT graph-name API cannot distinguish GRAPH-list elements losslessly; use native graph compilation"
                         ));
                     }
-                    let body_reader = unsafe { Self::from_ort_graph_at_depth(body, depth + 1) }
+                    let body_reader = unsafe {
+                        Self::from_ort_graph_at_depth(body, depth + 1, read_initializer_payloads)
+                    }
                         .map_err(|reason| {
                             format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
                         })?;
@@ -1318,8 +1336,9 @@ impl OutboundGraphReader {
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         constants: &HashSet<String>,
+        read_payloads: bool,
     ) -> Result<HashMap<String, Arc<onnx_runtime_ir::TensorData>>, String> {
-        if constants.is_empty() {
+        if !read_payloads || constants.is_empty() {
             return Ok(HashMap::new());
         }
         let mut count = 0;
@@ -2148,6 +2167,27 @@ mod tests {
         api.ReleaseExternalInitializerInfo = Some(release);
         api.Graph_GetModelPath = Some(model);
         api.ValueInfo_GetInitializerValue = Some(payload);
+        let constants = HashSet::from(["bank".into()]);
+        let declaration_only_api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        let without_payload = unsafe {
+            OutboundGraphReader::read_initializer_metadata(
+                &declaration_only_api,
+                ptr::null(),
+                &constants,
+                false,
+            )
+        };
+        assert!(without_payload.unwrap().is_empty());
+        let with_payload = unsafe {
+            OutboundGraphReader::read_initializer_metadata(
+                &declaration_only_api,
+                ptr::null(),
+                &constants,
+                true,
+            )
+        };
+        assert_eq!(with_payload.unwrap_err(), "Graph_GetNumInitializers is null");
+
         let root = std::env::temp_dir().join(format!("nxrt-body-external-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("专家.bin");

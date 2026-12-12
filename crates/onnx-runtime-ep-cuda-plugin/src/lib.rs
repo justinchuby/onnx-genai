@@ -540,6 +540,7 @@ unsafe fn create_factories(
 
         #[cfg(feature = "cuda")]
         {
+            let is_governed = governed.is_some();
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
             let (ep, stream_handle, entries, preflight) = match cuda_impl::construct_ep(governed) {
@@ -584,8 +585,10 @@ unsafe fn create_factories(
                 let factory = unsafe { *out_factories };
                 // This factory already owns the CUDA device it can advertise.
                 unsafe {
-                    (*factory.cast::<onnx_runtime_ep_plugin::factory::ExportedFactory>())
-                        .bound_hardware_vendor = Some(c"NVIDIA");
+                    let exported =
+                        &mut *factory.cast::<onnx_runtime_ep_plugin::factory::ExportedFactory>();
+                    exported.bound_hardware_vendor = Some(c"NVIDIA");
+                    exported.capability_without_initializer_payloads = is_governed;
                 }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
