@@ -26,7 +26,7 @@ fn graph(kernel_sized: bool) -> Graph {
     let new_v = input("new_v", DataType::Float16, update.clone());
     let positions = input("positions", DataType::Int64, vec![1.into(), rows]);
     let q = input("q", DataType::Float32, q_shape.clone());
-    let mask = input("mask", DataType::Bool, mask_shape);
+    let mask = input("mask", DataType::Bool, mask_shape.clone());
     let axes = g.create_named_value("axes", DataType::Int64, static_shape([2]));
     g.set_initializer(
         axes,
@@ -50,6 +50,44 @@ fn graph(kernel_sized: bool) -> Graph {
         }
         g.insert_node(node);
     };
+    let mut internal = |g: &mut Graph, port, name, dtype, shape: &Vec<Dim>, op| {
+        let intermediate = g.create_named_value(format!("{name}_op"), dtype, shape.clone());
+        let result = g.create_named_value(name, dtype, shape.clone());
+        add(g, op, &[port], intermediate, None);
+        add(g, op, &[intermediate], result, None);
+        result
+    };
+    let (new_k, new_v, q, mask) = if kernel_sized {
+        (new_k, new_v, q, mask)
+    } else {
+        (
+            internal(
+                &mut g,
+                new_k,
+                "internal_k",
+                DataType::Float16,
+                &update,
+                "Neg",
+            ),
+            internal(
+                &mut g,
+                new_v,
+                "internal_v",
+                DataType::Float16,
+                &update,
+                "Neg",
+            ),
+            internal(&mut g, q, "internal_q", DataType::Float32, &q_shape, "Neg"),
+            internal(
+                &mut g,
+                mask,
+                "internal_mask",
+                DataType::Bool,
+                &mask_shape,
+                "Not",
+            ),
+        )
+    };
     let view = g.create_named_value(
         "positions_view",
         DataType::Int64,
@@ -72,7 +110,13 @@ fn graph(kernel_sized: bool) -> Graph {
         );
         let cast =
             g.create_named_value(format!("cast_{suffix}"), DataType::Float32, history.clone());
-        add(&mut g, "Shape", &[new], shape, None);
+        add(
+            &mut g,
+            "Shape",
+            &[if kernel_sized { new } else { new_k }],
+            shape,
+            None,
+        );
         add(&mut g, "Expand", &[view, shape], indices, None);
         add(
             &mut g,
@@ -85,17 +129,26 @@ fn graph(kernel_sized: bool) -> Graph {
         g.add_output(present);
         casts.push(cast);
     }
-    let logits = g.create_named_value("logits", DataType::Float32, q_shape);
+    let logits = g.create_named_value("logits", DataType::Float32, q_shape.clone());
+    let attention = if kernel_sized {
+        logits
+    } else {
+        g.create_named_value("internal_attention", DataType::Float32, q_shape.clone())
+    };
     add(
         &mut g,
         "Attention",
         &[q, casts[0], casts[1], mask],
-        logits,
+        attention,
         None,
     );
     if kernel_sized {
         // Unknown output geometry selects Native's kernel-sized allocation protocol.
         g.mark_value_shape_unknown(logits);
+    } else {
+        let neg = g.create_named_value("negated_attention", DataType::Float32, q_shape);
+        add(&mut g, "Neg", &[attention], neg, None);
+        add(&mut g, "Neg", &[neg], logits, None);
     }
     g.add_output(logits);
     g
@@ -277,10 +330,23 @@ fn mlx_staged_kv_tail_through_native() {
         );
         let partition = session.graph().nodes.values().next().unwrap();
         assert_eq!(
+            crate::plugin_shape_graph(partition).unwrap().nodes.len(),
+            if kernel_sized { 10 } else { 20 }
+        );
+        assert_eq!(
             crate::plugin_uses_kernel_sized_outputs_for_test(partition),
             Some(kernel_sized)
         );
         for (past, present) in [("past_k", "present_k"), ("past_v", "present_v")] {
+            assert_eq!(
+                crate::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                    partition,
+                    past,
+                    present,
+                    "positions",
+                ),
+                (!kernel_sized).then_some(2)
+            );
             assert_eq!(
                 crate::plugin_host_kv_tail_rows(partition, past, present, "positions"),
                 kernel_sized.then_some(2)

@@ -58,11 +58,13 @@ pub use external_tensor_binding::ExternalTensorBinding;
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
-#[cfg(feature = "staged-kv-tail-test-probe")]
-pub use plugin_provider::plugin_uses_kernel_sized_outputs_for_test;
 pub use plugin_provider::{
     PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_shape_graph,
     plugin_supports_host_alias,
+};
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub use plugin_provider::{
+    plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
 };
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
