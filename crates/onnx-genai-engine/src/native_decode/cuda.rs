@@ -6786,13 +6786,24 @@ impl DecodeCudaState {
         self.snapshot_device_state(false)
     }
 
+    fn checkpoint_mapped_kv_len(&self) -> usize {
+        if self.seq_major_fixed_stride() {
+            self.kv_committed_len
+        } else {
+            self.max_len
+        }
+    }
+
     pub(super) fn snapshot_complete_device_state(
         &self,
         materialized_len: usize,
     ) -> anyhow::Result<CudaFixedStateSnapshot> {
+        let mapped_len = self.checkpoint_mapped_kv_len();
         anyhow::ensure!(
-            self.batch == 1 && self.logical_len == materialized_len && !self.kv_commits_on_demand,
-            "independent CUDA checkpoints require a single materialized row and fully allocated KV bindings; batched and demand-mapped owners cannot export a complete device boundary"
+            self.batch == 1 && self.logical_len == materialized_len && mapped_len == self.max_len,
+            "independent CUDA checkpoints require a single materialized row and fully mapped physical KV bindings; the current owner has {} of {} physical positions mapped",
+            mapped_len,
+            self.max_len
         );
         anyhow::ensure!(
             self.verify_width.is_none() && self.csa_selected_indices_layouts.is_empty(),
@@ -6883,6 +6894,13 @@ impl DecodeCudaState {
         }
         let complete = snapshot.complete.as_ref();
         if let Some(geometry) = complete {
+            let mapped_len = self.checkpoint_mapped_kv_len();
+            anyhow::ensure!(
+                mapped_len == self.max_len,
+                "cannot restore an independent CUDA checkpoint into partially mapped KV bindings ({} of {} physical positions mapped); fully map the binding before restoring",
+                mapped_len,
+                self.max_len
+            );
             anyhow::ensure!(
                 target_len.is_some() && geometry.capacity == self.max_len,
                 "CUDA checkpoint capacity {} does not match current binding capacity {}; capture a new checkpoint after KV growth",
@@ -6966,7 +6984,14 @@ impl DecodeCudaState {
                 })?;
         }
         self.sync_state_bindings("prepare CUDA state restore journal")?;
-        if invalidate_graph {
+        // A complete restore at the same cut changes bytes, not any captured
+        // shape, address, or cursor. Keep the existing graph in that case.
+        let same_complete_cut = complete.is_some_and(|geometry| {
+            target_len == Some(self.logical_len)
+                && self.row_lens[0] == geometry.row_len
+                && self.bindings[0].logical_shape()[1] == geometry.mask_len
+        });
+        if invalidate_graph && !same_complete_cut {
             self.invalidate_graph(
                 session.context("CUDA state rollback graph invalidation requires its session")?,
             )

@@ -43,7 +43,8 @@ pending fork plans without changing the reset epoch. Portable state files
 and logical rewind markers are separate from these owner-affine checkpoints.
 
 Eligible CUDA sessions can capture an independent, device-resident checkpoint
-for the active owner. Restore copies into the same live bindings after device
+for the active owner when the entire reported physical KV extent is mapped.
+Restore copies into the same live bindings after device
 admission. A checkpoint can reactivate an eligible parked decoder only after
 restore succeeds in that decoder's original physical generation. Retaining
 device bytes alone cannot authorize reuse of retired capture bindings.

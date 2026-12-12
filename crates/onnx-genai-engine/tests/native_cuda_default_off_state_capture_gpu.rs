@@ -6,6 +6,69 @@ use onnx_genai_engine::{
 };
 use onnx_runtime_session::DeviceBindingTransferStats;
 
+static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+fn parked_named_cuda_checkpoint_restores_original_capture_bindings() -> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+        SessionPromptMode,
+    };
+
+    let _guard = CUDA_TEST_LOCK.lock().expect("CUDA test lock poisoned");
+    let fixture = fixture_model();
+    let mut engine = Engine::from_dir(
+        fixture.parent().expect("fixture package directory"),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
+            native_decode_batch: Some(1),
+            ..EngineConfig::default()
+        },
+    )?;
+    let request = |tokens: Vec<u32>, count| {
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
+        request.options.session_prompt_mode = SessionPromptMode::Full;
+        request.options.max_new_tokens = count;
+        request.options.temperature = 0.0;
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        request
+    };
+    let a = engine.create_session()?;
+    let b = engine.create_session()?;
+    engine.generate_in_session(a, request(vec![0, 1], 8))?;
+    let before = engine.native_cuda_debug_stats().expect("real CUDA decoder");
+    assert!(!before.device_ptrs.is_empty());
+    assert!(
+        before.graph.captures > 0 && before.graph.replays > 0,
+        "{before:?}"
+    );
+    let checkpoint = engine.checkpoint_native_session(a)?;
+    let a_history_len = engine.session_token_count(a)?;
+    engine.generate_in_session(b, request(vec![2, 3], 4))?;
+    let b_history_len = engine.session_token_count(b)?;
+    let peer = engine
+        .native_cuda_debug_stats()
+        .expect("independent CUDA owner");
+    assert_ne!(peer.device_ptrs, before.device_ptrs);
+    engine.restore_native_session_checkpoint(&checkpoint)?;
+    assert_eq!(engine.session_token_count(a)?, a_history_len);
+    assert_eq!(engine.session_token_count(b)?, b_history_len);
+    let restored = engine
+        .native_cuda_debug_stats()
+        .expect("resumed CUDA owner");
+    assert_eq!(restored.device_ptrs, before.device_ptrs);
+    assert_eq!(restored.graph.captures, before.graph.captures);
+    assert_eq!(restored.graph.replays, before.graph.replays);
+    assert_eq!(restored.graph.invalidations, before.graph.invalidations);
+    Ok(())
+}
+
 fn fixture_model() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/tiny-native-scalar-gqa/model.onnx.textproto")
@@ -17,6 +80,7 @@ fn fixture_model() -> std::path::PathBuf {
     ignore = "requires a CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 fn default_off_state_is_zero_work_during_real_cuda_capture_and_replay() -> anyhow::Result<()> {
+    let _guard = CUDA_TEST_LOCK.lock().expect("CUDA test lock poisoned");
     const WARM_DECODE_REQUESTS: u64 = 1;
     const CAPTURE_REQUESTS: u64 = 1;
     const REPLAY_REQUESTS: u64 = 8;
