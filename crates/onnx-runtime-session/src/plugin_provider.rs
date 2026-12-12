@@ -1985,6 +1985,19 @@ mod domain_tests {
         };
         let mut mixed = graph(2);
         mixed.opset_imports.insert(String::new(), 13);
+        let weight =
+            mixed.create_named_value("staged_weight", DataType::Float32, static_shape([1]));
+        mixed.set_initializer(
+            weight,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                10_f32.to_ne_bytes().to_vec(),
+            ))),
+        );
+        mixed.node_mut(NodeId(0)).op_type = "Add".into();
+        mixed.node_mut(NodeId(0)).inputs.push(None);
+        mixed.replace_input(NodeId(0), 1, Some(weight));
         mixed.node_mut(NodeId(1)).op_type = "Neg".into();
         let staged = Arc::new(
             unsafe {
@@ -2035,7 +2048,7 @@ mod domain_tests {
         assert_eq!(unsafe { calls() }, 0);
         let output = mixed_session.run(&[("x", &input)]).unwrap();
         assert_eq!(unsafe { calls() }, 1);
-        // The plugin computes x + 10, not Relu. The native Neg must then negate both values.
+        // The fixture uses the weight it read in Compile; native Neg negates both values.
         assert_eq!(output[0].to_vec_f32(), [-7., -12.]);
         let fused = mixed_session
             .graph()

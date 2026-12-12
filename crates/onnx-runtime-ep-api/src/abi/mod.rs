@@ -40,6 +40,7 @@ mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
+pub use session_options::STAGED_DEVICE_PARTITIONS;
 
 /// Native-only factory export. On failure return a host status and leave the
 /// output null; on success return one factory with a `ReleaseEpFactory` export.
@@ -646,28 +647,36 @@ impl PluginExecutionPlan {
                 "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
             ));
         }
-        let mut claims = support.into_claims(graph, EpId(0));
+        let reported = support.into_claims_with_ownership(graph, EpId(0));
+        let mut claims = Vec::with_capacity(reported.len());
         let staged_contracts = if library.execution == PluginExecution::StagedDevice {
-            claims.retain(|claim| {
-                !claim
+            let mut contracts = Vec::with_capacity(reported.len());
+            for (mut claim, owns_initializers) in reported {
+                if claim.input_values.iter().any(|id| {
+                    graph.is_initializer(*id)
+                        && (!owns_initializers
+                            || graph.inputs.contains(id)
+                            || graph.sparse_initializers.contains_key(id))
+                }) {
+                    continue;
+                }
+                let mut region = graph
+                    .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
+                    .map_err(|error| {
+                        device::kernel_error(format!("cannot isolate staged Device claim: {error}"))
+                    })?;
+                claim
                     .input_values
-                    .iter()
-                    .any(|id| graph.is_initializer(*id))
-            });
-            claims
-                .iter()
-                .map(|claim| {
-                    let region = graph
-                        .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
-                        .map_err(|error| {
-                            device::kernel_error(format!(
-                                "cannot isolate staged Device claim: {error}"
-                            ))
-                        })?;
-                    device::Partition::new(&region).map(|partition| device::DeviceContract::Static(partition.staged_only()))
-                })
-                .collect::<Result<Vec<_>>>()?
+                    .retain(|id| !graph.initializers.contains_key(id));
+                region.set_inputs(claim.input_values.clone());
+                contracts.push(device::DeviceContract::Static(
+                    device::Partition::new(&region)?.staged_only(),
+                ));
+                claims.push(claim);
+            }
+            contracts
         } else {
+            claims.extend(reported.into_iter().map(|(claim, _)| claim));
             Vec::new()
         };
         if device_contract.is_some() {
@@ -771,7 +780,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if device_contract.is_none()
+            let bindings = if library.execution == PluginExecution::Host
                 && requirement == PluginClaimRequirement::CompleteTensorBody
             {
                 let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;

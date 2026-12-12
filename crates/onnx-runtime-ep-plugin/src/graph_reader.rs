@@ -661,13 +661,7 @@ impl OutboundGraphReader {
                 .as_ref()
                 .is_some_and(|name| self.constant_initializer_names.contains(name))
             {
-                if graph.inputs.contains(&id) || !graph.initializers.contains_key(&id) {
-                    return None;
-                }
-                let dims = onnx_runtime_ir::as_static_shape(value.tensor_shape()?)?;
-                if Self::weight_layout(value.dtype, dims)?.bytes == 0 {
-                    return None;
-                }
+                self.ownable_initializer(id)?;
                 if seen.insert(id) {
                     constants.push(id);
                 }
@@ -680,6 +674,49 @@ impl OutboundGraphReader {
             }
         }
         (!constants.is_empty()).then_some(constants)
+    }
+
+    /// Validate only the declarations of the initializers this claim reads.
+    /// Compile rechecks the projected graph before borrowing any payload.
+    pub(crate) fn staged_claim_initializer_ownership(
+        &self,
+        claim: &onnx_runtime_ep_api::SubgraphClaim,
+    ) -> Option<bool> {
+        if self
+            .graph
+            .subgraphs
+            .keys()
+            .any(|(node, _)| claim.node_ids.contains(node))
+        {
+            return None;
+        }
+        let mut owns = false;
+        for id in claim
+            .node_ids
+            .iter()
+            .flat_map(|&node| self.graph.node(node).input_values())
+        {
+            if self
+                .graph
+                .value(id)
+                .name
+                .as_ref()
+                .is_some_and(|name| self.constant_initializer_names.contains(name))
+            {
+                self.ownable_initializer(id)?;
+                owns = true;
+            }
+        }
+        Some(owns)
+    }
+
+    fn ownable_initializer(&self, id: ValueId) -> Option<()> {
+        if self.graph.inputs.contains(&id) || !self.graph.initializers.contains_key(&id) {
+            return None;
+        }
+        let value = self.graph.value(id);
+        let dims = onnx_runtime_ir::as_static_shape(value.tensor_shape()?)?;
+        (Self::weight_layout(value.dtype, dims)?.bytes != 0).then_some(())
     }
 
     fn weight_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
@@ -1928,6 +1965,17 @@ mod tests {
             absent_output_dtypes: HashMap::new(),
         };
         assert_eq!(reader.ownable_partition_initializers(), Some(vec![bias]));
+        let staged_claim = onnx_runtime_ep_api::SubgraphClaim {
+            ep_id: onnx_runtime_ep_api::EpId(0),
+            node_ids: vec![NodeId(0)],
+            input_values: vec![x, bias],
+            output_values: vec![y],
+            meta_def: None,
+        };
+        assert_eq!(
+            reader.staged_claim_initializer_ownership(&staged_claim),
+            Some(true),
+        );
         let original = reader.to_ir_graph();
         let plan = crate::weights::WeightPlan::new(original, original).unwrap();
         let cache = onnx_runtime_ir::GraphViewCache::build(original).unwrap();
@@ -1965,6 +2013,31 @@ mod tests {
 
         reader.graph.add_input(bias);
         assert!(reader.ownable_partition_initializers().is_none());
+        assert_eq!(
+            reader.staged_claim_initializer_ownership(&staged_claim),
+            None
+        );
+        let boundary = reader.graph.create_named_value(
+            "native_boundary",
+            DataType::Float32,
+            static_shape([4]),
+        );
+        let unweighted = reader.graph.insert_node(Node::new(
+            NodeId(2),
+            "Neg",
+            vec![Some(output)],
+            vec![boundary],
+        ));
+        let unweighted_claim = onnx_runtime_ep_api::SubgraphClaim {
+            node_ids: vec![unweighted],
+            input_values: vec![output],
+            output_values: vec![boundary],
+            ..staged_claim
+        };
+        assert_eq!(
+            reader.staged_claim_initializer_ownership(&unweighted_claim),
+            Some(false)
+        );
     }
 
     #[test]

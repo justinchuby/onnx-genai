@@ -57,12 +57,13 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     if (mode == 6) {
         const char *op = NULL;
         CHECK(api->Node_GetOperatorType(nodes[0], &op));
-        if (strcmp(op, "Relu"))
-            return api->CreateStatus(ORT_FAIL, "staged fixture claims only Relu");
+        if (strcmp(op, "Add"))
+            return api->CreateStatus(ORT_FAIL, "staged fixture claims only Add");
     }
     OrtNodeFusionOptions options = {ORT_API_VERSION, true};
     return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
-        support, nodes, (mode == 2 || mode == 6) ? 1 : count, mode == 3 || mode == 7 ? &options : NULL);
+        support, nodes, (mode == 2 || mode == 6) ? 1 : count,
+        (mode == 3 || mode == 6 || mode == 7) ? &options : NULL);
 }
 
 static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *context, void **state) {
@@ -180,17 +181,21 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         return NULL;
     }
     if (mode == 6) {
+        size_t count;
         const OrtValue *input;
         OrtValue *output;
         const void *src;
         void *dst;
         const int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInputCount(context, &count));
+        if (count != 1)
+            return api->CreateStatus(ORT_FAIL, "staged initializer leaked into runtime inputs");
         CHECK(api->KernelContext_GetInput(context, 0, &input));
         CHECK(api->GetTensorData(input, &src));
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &dst));
         for (size_t i = 0; i < 2; ++i)
-            ((float *)dst)[i] = ((const float *)src)[i] + 10.f;
+            ((float *)dst)[i] = ((const float *)src)[i] + compiled_weight;
         ++staged_compute_calls;
         return NULL;
     }
@@ -215,28 +220,29 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     if (status)
         return status;
     if (nodes != (mode == 6 ? 1 : 2))
-        return api->CreateStatus(ORT_FAIL, "fixture expected both nodes in the compiled region");
-    if (mode == 3) {
+        return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
+    if (mode == 3 || mode == 6) {
         size_t n;
         const OrtValueInfo *inputs[2], *output;
         const char *first, *second;
         CHECK(api->Graph_GetNumInputs(graphs[0], &n));
-        if (n != 2)
-            return api->CreateStatus(ORT_FAIL, "expected exactly two explicit graph inputs");
-        CHECK(api->Graph_GetInputs(graphs[0], inputs, 2));
+        if (n != (mode == 6 ? 1 : 2))
+            return api->CreateStatus(ORT_FAIL, "unexpected explicit graph input count");
+        CHECK(api->Graph_GetInputs(graphs[0], inputs, n));
         CHECK(api->GetValueInfoName(inputs[0], &first));
-        CHECK(api->GetValueInfoName(inputs[1], &second));
-        if (strcmp(first, "x") || strcmp(second, "y"))
+        if (mode == 3)
+            CHECK(api->GetValueInfoName(inputs[1], &second));
+        if (strcmp(first, "x") || (mode == 3 && strcmp(second, "y")))
             return api->CreateStatus(ORT_FAIL, "explicit input order changed");
         CHECK(api->Graph_GetNumOutputs(graphs[0], &n));
         if (n != 1)
             return api->CreateStatus(ORT_FAIL, "expected one explicit output");
         CHECK(api->Graph_GetOutputs(graphs[0], &output, 1));
         CHECK(api->GetValueInfoName(output, &first));
-        if (strcmp(first, "out"))
+        if (mode == 3 && strcmp(first, "out"))
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
-    if (mode == 3 || mode == 7) {
+    if (mode == 3 || mode == 6 || mode == 7) {
         size_t n;
         const OrtValueInfo *initializer;
         const OrtValue *value;
@@ -309,6 +315,10 @@ static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    int staged = 0;
+    CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
+    if (staged != (mode == 6))
+        return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
     if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
     if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {
