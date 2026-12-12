@@ -84,7 +84,6 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
     let scatter = producer_of(output)?;
     if !scatter.is_default_domain()
         || !scatter.overload.is_empty()
-        || !matches!(scatter.attr("axis"), Some(Attribute::Int(2)))
         || scatter.inputs.first().copied().flatten() != Some(input)
     {
         return None;
@@ -96,9 +95,12 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
     }
     let slot = match scatter.op_type.as_str() {
         "TensorScatter" => {
-            if !body
-                .effective_opset(scatter)
-                .is_some_and(|version| version >= 24)
+            // FixedKvAppend only lends rank-four BNSH backing. TensorScatter
+            // defaults to the penultimate axis; either spelling selects S.
+            if !matches!(scatter.attr("axis"), None | Some(Attribute::Int(2 | -2)))
+                || !body
+                    .effective_opset(scatter)
+                    .is_some_and(|version| version >= 24)
                 || scatter.attr("mode").is_some_and(
                     |mode| !matches!(mode, Attribute::String(mode) if mode == b"linear"),
                 )
@@ -138,7 +140,10 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
             }
             *slot
         }
-        "ScatterElements" if scatter.attr("reduction").is_none() => {
+        "ScatterElements"
+            if matches!(scatter.attr("axis"), Some(Attribute::Int(2 | -2)))
+                && scatter.attr("reduction").is_none() =>
+        {
             let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
             let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
             if !expand.is_default_domain()
@@ -755,6 +760,7 @@ mod fixed_slot_tests {
         ));
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
     }
+
     #[test]
     fn fixed_slot_scatter_rejects_lexical_reads_of_the_incoming_version() {
         let (mut body, past, present) = scatter_graph();
@@ -898,14 +904,18 @@ mod fixed_slot_tests {
 
     #[test]
     fn fixed_slot_tensor_scatter_checks_the_actual_write_extent_and_mode() {
-        for (rows, mode, index, expected) in [
-            (1, "linear", 0_i64, true),
-            (2, "linear", 0, false),
-            (1, "circular", 0, false),
-            (1, "linear", 1, false),
+        for (rows, axis, mode, index, opset, expected) in [
+            (1, Some(2), Some("linear"), 0_i64, 29, true),
+            (1, Some(-2), None, 0, 24, true),
+            (1, None, None, 0, 24, true),
+            (1, None, None, 0, 23, false),
+            (1, Some(1), None, 0, 29, false),
+            (2, None, None, 0, 29, false),
+            (1, None, Some("circular"), 0, 29, false),
+            (1, None, None, 1, 29, false),
         ] {
             let mut body = Graph::new();
-            body.opset_imports.insert(String::new(), 29);
+            body.opset_imports.insert(String::new(), opset);
             let past = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
             let present = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
             let positions =
@@ -941,10 +951,16 @@ mod fixed_slot_tests {
                 vec![Some(past), Some(update), Some(offset)],
                 vec![present],
             );
-            scatter.attributes.insert("axis".into(), Attribute::Int(2));
-            scatter
-                .attributes
-                .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+            if let Some(axis) = axis {
+                scatter
+                    .attributes
+                    .insert("axis".into(), Attribute::Int(axis));
+            }
+            if let Some(mode) = mode {
+                scatter
+                    .attributes
+                    .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+            }
             body.insert_node(scatter);
             assert_eq!(
                 fixed_slot_body(&body, past, present, "positions").is_some(),

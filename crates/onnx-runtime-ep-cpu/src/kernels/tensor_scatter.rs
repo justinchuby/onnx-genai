@@ -208,7 +208,7 @@ fn tensor_scatter_typed<T: NumericElem>(
     }
 
     let batch = past.shape[0];
-    let write_indices = match inputs.get(2) {
+    let write_indices = match inputs.get(2).filter(|view| !view.is_absent()) {
         None => vec![0i64; batch],
         Some(view) => {
             if view.dtype != DataType::Int64 {
