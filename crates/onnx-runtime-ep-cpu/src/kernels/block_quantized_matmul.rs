@@ -2408,48 +2408,81 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
     let p1 = unsafe { packed.add(row_stride) };
     let p2 = unsafe { packed.add(row_stride * 2) };
     let p3 = unsafe { packed.add(row_stride * 3) };
-    let mut acc = vdupq_n_f32(0.0);
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
     let zero = vdupq_n_s32(0);
-    unsafe {
-        for b in 0..blocks {
-            let xoff = b * 32;
+    #[inline(always)]
+    unsafe fn pack4_u16(p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8) -> uint16x4_t {
+        unsafe {
+            let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
+            let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
+            let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
+            let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
+            vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+        }
+    }
+    macro_rules! step_block4 {
+        ($b:expr, $acc:expr) => {{
+            let xoff = $b * 32;
             let xh0 = vld1q_s8(x_hi.add(xoff));
             let xh1 = vld1q_s8(x_hi.add(xoff + 16));
             let xl0 = vld1q_s8(x_lo.add(xoff));
             let xl1 = vld1q_s8(x_lo.add(xoff + 16));
-            let xs = *x_scales.add(b);
-            let boff = b * Q8_0_BLOCK_BYTES;
+            let xs = *x_scales.add($b);
+            let boff = $b * Q8_0_BLOCK_BYTES;
             let bp0 = p0.add(boff);
             let bp1 = p1.add(boff);
             let bp2 = p2.add(boff);
             let bp3 = p3.add(boff);
-            let raw_scales = [
-                u16::from_le_bytes([*bp0, *bp0.add(1)]),
-                u16::from_le_bytes([*bp1, *bp1.add(1)]),
-                u16::from_le_bytes([*bp2, *bp2.add(1)]),
-                u16::from_le_bytes([*bp3, *bp3.add(1)]),
-            ];
-            let scales = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_scales.as_ptr()))),
-                xs,
-            );
-            macro_rules! dot_row_sdot {
-                ($bp:expr) => {{
-                    let q0 = vld1q_s8($bp.add(2).cast::<i8>());
-                    let q1 = vld1q_s8($bp.add(18).cast::<i8>());
-                    let hi = vdotq_s32(vdotq_s32(zero, q0, xh0), q1, xh1);
-                    let lo = vdotq_s32(vdotq_s32(zero, q0, xl0), q1, xl1);
-                    vaddq_s32(vshlq_n_s32::<8>(hi), lo)
-                }};
+            let u = pack4_u16(bp0, bp1, bp2, bp3);
+            let scales = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u)), xs);
+            let q0a = vld1q_s8(bp0.add(2).cast::<i8>());
+            let q0b = vld1q_s8(bp0.add(18).cast::<i8>());
+            let q1a = vld1q_s8(bp1.add(2).cast::<i8>());
+            let q1b = vld1q_s8(bp1.add(18).cast::<i8>());
+            let q2a = vld1q_s8(bp2.add(2).cast::<i8>());
+            let q2b = vld1q_s8(bp2.add(18).cast::<i8>());
+            let q3a = vld1q_s8(bp3.add(2).cast::<i8>());
+            let q3b = vld1q_s8(bp3.add(18).cast::<i8>());
+            let h0 = vdotq_s32(vdotq_s32(zero, q0a, xh0), q0b, xh1);
+            let h1 = vdotq_s32(vdotq_s32(zero, q1a, xh0), q1b, xh1);
+            let h2 = vdotq_s32(vdotq_s32(zero, q2a, xh0), q2b, xh1);
+            let h3 = vdotq_s32(vdotq_s32(zero, q3a, xh0), q3b, xh1);
+            let hi4 = vpaddq_s32(vpaddq_s32(h0, h1), vpaddq_s32(h2, h3));
+            let l0 = vdotq_s32(vdotq_s32(zero, q0a, xl0), q0b, xl1);
+            let l1 = vdotq_s32(vdotq_s32(zero, q1a, xl0), q1b, xl1);
+            let l2 = vdotq_s32(vdotq_s32(zero, q2a, xl0), q2b, xl1);
+            let l3 = vdotq_s32(vdotq_s32(zero, q3a, xl0), q3b, xl1);
+            let lo4 = vpaddq_s32(vpaddq_s32(l0, l1), vpaddq_s32(l2, l3));
+            let dots = vaddq_s32(vshlq_n_s32::<8>(hi4), lo4);
+            $acc = vfmaq_f32($acc, scales, vcvtq_f32_s32(dots));
+        }};
+    }
+    unsafe {
+        let mut b = 0usize;
+        while b + 2 <= blocks {
+            if b + 8 < blocks {
+                let pf = (b + 8) * Q8_0_BLOCK_BYTES;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    p0 = in(reg) p0.add(pf),
+                    p1 = in(reg) p1.add(pf),
+                    p2 = in(reg) p2.add(pf),
+                    p3 = in(reg) p3.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
             }
-            let r0 = dot_row_sdot!(bp0);
-            let r1 = dot_row_sdot!(bp1);
-            let r2 = dot_row_sdot!(bp2);
-            let r3 = dot_row_sdot!(bp3);
-            let dots = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
-            acc = vfmaq_f32(acc, scales, vcvtq_f32_s32(dots));
+            step_block4!(b, acc0);
+            step_block4!(b + 1, acc1);
+            b += 2;
         }
-        vst1q_f32(out.as_mut_ptr(), acc);
+        if b < blocks {
+            step_block4!(b, acc0);
+        }
+        vst1q_f32(out.as_mut_ptr(), vaddq_f32(acc0, acc1));
     }
 }
 
@@ -2786,7 +2819,8 @@ unsafe fn project_q8_0_f32_neon(
         };
         if parallel {
             if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_output_rows_indexed(y, 8, &|_worker, col_start, dst| {
+                let grain = if y.len() <= 512 { 4 } else { 8 };
+                spmd.dispatch_output_rows_indexed(y, grain, &|_worker, col_start, dst| {
                     compute_chunk(col_start, dst);
                 });
             } else {
