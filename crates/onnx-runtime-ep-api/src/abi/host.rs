@@ -149,6 +149,11 @@ pub(super) enum HostOrtValueStorage {
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
     Resident(std::rc::Rc<super::device::DeviceBuffer>),
+    ExternalDevice {
+        ptr: *const c_void,
+        len: usize,
+        info: *const ort::OrtMemoryInfo,
+    },
 }
 
 impl HostOrtValue {
@@ -156,6 +161,7 @@ impl HostOrtValue {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
             HostOrtValueStorage::Resident(buffer) => buffer.info,
+            HostOrtValueStorage::ExternalDevice { info, .. } => *info,
             _ => host_cpu_memory_info(),
         }
     }
@@ -169,6 +175,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::ExternalDevice { ptr, .. } => *ptr,
         }
     }
 
@@ -181,7 +188,9 @@ impl HostOrtValue {
             // aliasing one mutably to satisfy a caller would be worse than
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
-            HostOrtValueStorage::Retained(_) | HostOrtValueStorage::Resident(_) => ptr::null_mut(),
+            HostOrtValueStorage::Retained(_)
+            | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
         }
@@ -196,6 +205,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
             HostOrtValueStorage::Resident(buffer) => buffer.len,
+            HostOrtValueStorage::ExternalDevice { len, .. } => *len,
         }
     }
 }
@@ -2421,6 +2431,7 @@ unsafe extern "C" fn host_get_tensor_mutable_data(
         HostOrtValueStorage::Retained(_)
             | HostOrtValueStorage::Strings(_)
             | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::ExternalDevice { .. }
     ) {
         return status_error(
             "GetTensorMutableData failed: read-only tensor storage has no mutable pointer; read it with GetTensorData or GetStringTensorContent",

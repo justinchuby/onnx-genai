@@ -125,6 +125,29 @@ struct PluginArtifact {
     provider: Arc<PluginIdentity>,
     shape_graph: Arc<Graph>,
 }
+
+/// Immutable execution authority for a one-input, one-output trusted Device session.
+pub struct ExternalDeviceInvocation {
+    kernel: PluginCompiledKernel,
+}
+
+impl ExternalDeviceInvocation {
+    /// Acquire the input on the invocation stream and return its completed resident output.
+    /// Call without holding a Session mutex or another lock the producer may reenter.
+    ///
+    /// # Safety
+    /// The producer must order all writes on the supplied native stream and return
+    /// a correctly typed and aligned, immutable, nonaliasing view matching the
+    /// named input. The callback must own the backing and deleter code image
+    /// through retirement, including when acquisition returns an error.
+    pub unsafe fn run(
+        &self,
+        producer: impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> + 'static,
+    ) -> crate::Result<onnx_runtime_ep_api::abi::PluginDeviceTensor> {
+        Ok(unsafe { self.kernel.execute_external_to_device(Box::new(producer)) }?)
+    }
+}
+
 /// Read-only source graph retained by an actual compiled plugin partition.
 ///
 /// Used for metadata replay and partition diagnostics. This is bound to the
@@ -220,6 +243,21 @@ fn artifact_kernel(
 }
 
 impl PluginExecutionProvider {
+    /// Prepare an independent invocation for the named input of this provider's
+    /// trusted Device session. Release the Session lock before running the plan.
+    pub fn prepare_external_device_invocation(
+        &self,
+        session: &crate::InferenceSession,
+        input: &str,
+    ) -> crate::Result<ExternalDeviceInvocation> {
+        if !session.inputs().iter().any(|meta| meta.name == input) {
+            return Err(crate::SessionError::InputNotFound { name: input.into() });
+        }
+        let kernel = self.resident_partition_kernel(session)?;
+        kernel.require_external_device_invocation()?;
+        Ok(ExternalDeviceInvocation { kernel })
+    }
+
     /// Submit the complete session partition with Host seeds or previously
     /// completed resident bindings, in session input order. Outputs are returned
     /// in session output order only after the plugin's completion fence.
@@ -1685,20 +1723,45 @@ mod domain_tests {
                 )
             }
             .unwrap();
-            crate::InferenceSession::builder()
+            let provider = Arc::new(provider);
+            let session = crate::InferenceSession::builder()
                 .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
                 .device(crate::DevicePreference::Gpu { index: Some(42) })
-                .execution_provider(Arc::new(provider))
-                .build()
+                .execution_provider(provider.clone())
+                .build()?;
+            Ok::<_, crate::SessionError>((session, provider))
         };
-        let mut session = build_session(weighted, "initializer").unwrap();
+        let (mut session, provider) = build_session(weighted, "initializer").unwrap();
         assert_eq!(session.device_id(), DeviceId::cpu());
+        assert!(provider.prepare_external_device_invocation(&session, "x").is_err());
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
         assert_eq!(outputs[0].device(), DeviceId::cpu());
         assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
         drop(session);
+
+        let (session, provider) = build_session(valid.clone(), "whole").unwrap();
+        let session = Arc::new(std::sync::Mutex::new(session));
+        let plan = {
+            let locked = session.lock().unwrap();
+            assert!(provider.prepare_external_device_invocation(&locked, "missing").is_err());
+            assert!(
+                resident_provider()
+                    .prepare_external_device_invocation(&locked, "x")
+                    .err().unwrap().to_string().contains("different provider instance")
+            );
+            provider.prepare_external_device_invocation(&locked, "x").unwrap()
+        };
+        let payload = Box::new([5.0_f32, 2.0]);
+        unsafe {
+            plan.run(move |stream| {
+                assert_ne!(stream, 0);
+                assert!(session.try_lock().is_ok(), "producer must run outside the Session lock");
+                Ok(payload.as_ptr() as usize)
+            })
+        }
+        .unwrap();
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
         assert!(

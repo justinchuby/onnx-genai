@@ -596,6 +596,29 @@ during `Compile` and the `OrtGraph*` reference is never retained.
 
 
 
+## Optional external device range validation (Native host)
+
+The in-tree CUDA plugin exports `nxrt_ep_validate_external_device_range_v1`
+when built with CUDA. The extension takes the selected plugin image's live
+`OrtSyncStreamImpl*`, an opaque device address (`uintptr_t`) and a byte extent
+(`size_t`), and returns an `OrtStatus*` (null on success). The Native host
+negotiates the symbol from the stream's retained image and rejects streams from
+another runtime even when the image is shared. Missing support fails closed.
+
+Validation checks the device allocation's CUDA context and bounds. It does not
+order producer work, retain the allocation, or authorize binding or reading it.
+The private Device submission path can acquire a read-only input from a
+producer on that invocation's native stream. The runtime reserves the stream
+before calling the producer, releases its transaction mutex during acquisition,
+and rejects nested submissions that would reuse the reserved stream. The producer is responsible for
+ordering its writes and retains its backing and deleter image until the
+invocation fences. An acquisition error still fences; if completion cannot be
+proved, the submission quarantines the producer and stream.
+Rust callers can opt in through `PluginExecutionProvider::prepare_external_device_invocation`
+for a named input of a trusted, stateless Device partition covering a complete
+one-input, one-output session. The returned plan retains the compiled runtime
+and can run outside the Session lock. No Python import path uses this extension.
+
 ## Present empty tensor storage
 
 The outbound adapter distinguishes a missing `OrtValue` from a present tensor
