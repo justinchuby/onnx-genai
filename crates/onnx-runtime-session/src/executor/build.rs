@@ -1150,6 +1150,218 @@ fn validate_native_execution_resources(
 
 impl Executor {
     #[cfg(feature = "resident-kv-diagnostics")]
+    pub(crate) fn audit_run_host_prefix(
+        &self,
+        excluded_partition: NodeId,
+        graph: Graph,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<Vec<Tensor>> {
+        let refuse = |reason: &str| SessionError::UnsupportedModel {
+            reason: format!("ordinary-stage Host prefix refused: {reason}"),
+        };
+        if self.heterogeneous.is_some()
+            || self.execution_resources.is_none()
+            || !self.ep.device_id().is_host_accessible()
+        {
+            return Err(refuse(
+                "requires a governed single Host executor; configure Host arenas on the original provider",
+            ));
+        }
+        if graph.try_node(excluded_partition).is_some() {
+            return Err(refuse(
+                "the prefix may not include the partition under audit",
+            ));
+        }
+        let originals = graph.nodes.values().map(|node| {
+            let original = self.graph.try_node(node.id).ok_or_else(|| {
+                refuse("every prefix node must come from the original executable graph")
+            })?;
+            let artifact = crate::plugin_shape_graph(original);
+            if artifact.is_none() && original.has_runtime_artifact()
+                || artifact.map(std::ptr::from_ref)
+                    != crate::plugin_shape_graph(node).map(std::ptr::from_ref)
+            {
+                return Err(refuse("prefix contains an opaque artifact or replaced an original plugin artifact"));
+            }
+            Ok((node.id, original))
+        }).collect::<Result<Vec<_>>>()?;
+        let mut prefix = Self::build_with_mode(
+            graph,
+            Arc::clone(&self.weights),
+            Arc::clone(&self.ep),
+            false,
+            false,
+            None,
+            self.execution_resources.clone(),
+            &self.load_limits,
+        )?;
+        if !Arc::ptr_eq(&prefix.ep, &self.ep)
+            || prefix.graph.num_nodes() != originals.len()
+            || originals.iter().any(|&(id, original)| {
+                prefix.graph.try_node(id).is_none_or(|node| {
+                    node.op_type != original.op_type
+                        || node.domain != original.domain
+                        || node.inputs != original.inputs
+                        || node.outputs != original.outputs
+                        || node.has_runtime_artifact() != original.has_runtime_artifact()
+                        || crate::plugin_shape_graph(node).map(std::ptr::from_ref)
+                            != crate::plugin_shape_graph(original).map(std::ptr::from_ref)
+                })
+            })
+        {
+            return Err(refuse(
+                "building the isolated prefix changed its executable nodes or provider placement; reuse the original Host execution plan",
+            ));
+        }
+        prefix.run(inputs)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    pub(crate) fn audit_run_host_tensor_body(
+        &self,
+        partition: NodeId,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>> {
+        use onnx_runtime_ep_api::resources::KernelExecutionContext;
+        use onnx_runtime_ep_api::{
+            DevicePtr, DevicePtrMut, KernelSizedOutput, TensorMut, TensorView,
+        };
+        use onnx_runtime_ir::Dim;
+
+        let refuse = |reason: String| SessionError::UnsupportedModel { reason };
+        let fused = self.graph.try_node(partition).filter(|node| {
+            self.heterogeneous.is_none() && crate::plugin_shape_graph(node).is_some()
+        }).ok_or_else(|| refuse(format!("ordinary-stage forward requires an installed plugin partition on one provider, got {partition:?}")))?;
+        let resources = self.execution_resources.as_ref().filter(|_| self.ep.device_id().is_host_accessible())
+            .ok_or_else(|| refuse("ordinary-stage forward requires the installed plugin's governed Host resources; configure Host arenas".into()))?;
+        self.ep
+            .get_kernel(fused, &[], effective_opset(&self.graph, fused))?;
+        if request.inputs.len() != inputs.len() {
+            return Err(refuse(format!(
+                "ordinary-stage forward has {} runtime ValueIds but {} tensors; bind every stage input exactly once",
+                request.inputs.len(),
+                inputs.len()
+            )));
+        }
+        let graph = request.graph;
+        let outputs = request.outputs;
+        let mut dimensions = HashMap::new();
+        let mut strides = vec![Vec::new(); inputs.len()];
+        let mut views = Vec::new();
+        for ((&id, &tensor), strides) in request.inputs.iter().zip(inputs).zip(&mut strides) {
+            let value = graph.value(id);
+            let shape = value.tensor_shape().ok_or_else(|| refuse(format!("stage input {id:?} has no declared tensor shape; supply the original input geometry")))?;
+            if value.tensor_dtype() != Some(tensor.dtype)
+                || shape.len() != tensor.shape.len()
+                || !tensor.layout.is_contiguous(&tensor.shape)
+                || !tensor.device().is_host_accessible()
+            {
+                return Err(refuse(format!(
+                    "stage input {id:?} requires contiguous Host {:?} {shape:?}, got {:?} {:?} on {:?}",
+                    value.tensor_dtype(),
+                    tensor.dtype,
+                    tensor.shape,
+                    tensor.device()
+                )));
+            }
+            for (&dim, &actual) in shape.iter().zip(&tensor.shape) {
+                let agrees = match dim {
+                    Dim::Static(expected) => expected == actual,
+                    Dim::Symbolic(symbol) => *dimensions.entry(symbol).or_insert(actual) == actual,
+                };
+                if !agrees {
+                    return Err(refuse(format!(
+                        "stage input {id:?} dimension {dim:?} disagrees with tensor shape {:?}; preserve exact stage geometry",
+                        tensor.shape
+                    )));
+                }
+            }
+            super::dispatch::refill_contiguous_strides(strides, &tensor.shape)?;
+            let bytes = tensor.try_as_host_bytes()?;
+            views.push(TensorView::new(
+                DevicePtr(bytes.as_ptr().cast()),
+                tensor.dtype,
+                &tensor.shape,
+                strides,
+                tensor.device(),
+            ));
+        }
+        let resolver = WeightStoreInitializerResolver(self.weights.as_ref());
+        let kernel = self
+            .ep
+            .get_tensor_body_kernel(onnx_runtime_ep_api::TensorBodyRequest {
+                initializer_resolver: Some(&resolver),
+                execution_resources: Some(resources),
+                ..request
+            })?;
+        let execution = KernelExecutionContext::new(None, Some(resources.as_ref()));
+        let allocator = self.host_tensor_allocator()?;
+        let declared_type = |id| {
+            graph.value(id).tensor_dtype().ok_or_else(|| {
+                refuse(format!(
+                    "stage output {id:?} must have a declared numeric tensor dtype"
+                ))
+            })
+        };
+        let dtypes = outputs
+            .iter()
+            .map(|&id| declared_type(id))
+            .collect::<Result<Vec<_>>>()?;
+        if kernel.has_kernel_sized_outputs() {
+            let requested = vec![true; outputs.len()];
+            let values = kernel.execute_kernel_sized(&views, &requested, execution)?;
+            onnx_runtime_ep_api::kernel::validate_kernel_sized_outputs(
+                &values,
+                &requested,
+                &dtypes,
+                "ordinary-stage forward",
+            )
+            .map_err(refuse)?;
+            return values
+                .into_iter()
+                .map(|value| {
+                    let KernelSizedOutput {
+                        dtype,
+                        shape,
+                        bytes,
+                    } = value.ok_or_else(|| {
+                        refuse("ordinary-stage forward omitted a validated private output".into())
+                    })?;
+                    allocator.from_raw(dtype, shape, &bytes)
+                })
+                .collect();
+        }
+        let mut owned = Vec::new();
+        let mut strides = vec![Vec::new(); outputs.len()];
+        for ((&id, dtype), strides) in outputs.iter().zip(dtypes).zip(&mut strides) {
+            let shape = graph.value(id).tensor_shape().and_then(|shape| {
+                shape.iter().map(|dim| match dim {
+                    Dim::Static(n) => Some(*n),
+                    Dim::Symbolic(symbol) => dimensions.get(symbol).copied(),
+                }).collect::<Option<Vec<_>>>()
+            }).ok_or_else(|| refuse(format!("stage output {id:?} has unresolved caller-sized geometry; use a kernel-owned output path")))?;
+            super::dispatch::refill_contiguous_strides(strides, &shape)?;
+            owned.push(allocator.zeros(dtype, shape)?);
+        }
+        let mut views_out = owned
+            .iter_mut()
+            .zip(&strides)
+            .map(|(tensor, strides)| {
+                TensorMut::new(
+                    DevicePtrMut(tensor.device_ptr().cast_mut()),
+                    tensor.dtype,
+                    &tensor.shape,
+                    strides,
+                    tensor.device(),
+                )
+            })
+            .collect::<Vec<_>>();
+        kernel.execute_in_context(&views, &mut views_out, execution)?;
+        Ok(owned)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
     pub(crate) fn audit_compile_plugin_region(
         &self,
         partition: NodeId,

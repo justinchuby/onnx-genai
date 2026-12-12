@@ -1684,6 +1684,29 @@ impl InferenceSession {
             .audit_compile_plugin_region(partition, graph, nodes, inputs, outputs)
     }
 
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    pub fn audit_run_host_prefix(
+        &self,
+        excluded_partition: onnx_runtime_ir::NodeId,
+        graph: onnx_runtime_ir::Graph,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<Vec<Tensor>> {
+        self.exec.audit_run_host_prefix(excluded_partition, graph, inputs)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    pub fn audit_run_host_tensor_body(
+        &self,
+        partition: onnx_runtime_ir::NodeId,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+        inputs: &[&Tensor],
+    ) -> Result<Vec<Tensor>> {
+        self.exec
+            .audit_run_host_tensor_body(partition, request, inputs)
+    }
+
     /// Primary entry point: load a model with auto device detection.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder().model(path).build()

@@ -328,13 +328,21 @@ refusals; the probe exits unsuccessfully unless all ordinary stages compile.
 An attempt requires complete, nonoverlapping coverage and refuses any
 dependency between claims, including lexical captures. Each claim receives
 its own Compile call on the same pinned provider, without CPU fallback;
-all resulting kernels are discarded. An
-immutable outer initializer exposed by the original fused ABI is retained
-behind its exact input ValueId rather than turned into a caller input. A
-incomplete or dependent claim refusal lists claim coverage and cross-claim
-ValueIds.
-Internal cut values are not exposed as Session ports. The probe never runs a
-stage, compiles a resident stage, or establishes resident decoder admission.
+all resulting kernels are discarded. An immutable outer initializer exposed
+by the original fused ABI is retained behind its exact input ValueId rather
+than turned into a caller input. An incomplete or dependent claim refusal
+lists claim coverage and cross-claim ValueIds.
+
+Use `--resident-forward-first` instead of `--resident-compile-ordinary` to
+attempt the first ordinary stage on the first supplied token at position zero.
+This mode requires `--plan-only --resident-one-row POSITION_INPUT`. It
+computes the required outer predecessors and feeds the same tensors, bound by
+ValueId, to the specialized stage and to the original symbolic stage extracted
+from the partition. The report compares the FP32 query within tolerance and
+the Bool visibility exactly. This is a comparison between extracted stages,
+not a trace from the full fused partition. Internal cut values are not exposed
+as Session ports; neither mode runs a resident stage or establishes resident
+decoder admission.
 
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's

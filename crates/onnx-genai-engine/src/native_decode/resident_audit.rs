@@ -4,6 +4,7 @@ use onnx_runtime_ir::{DataType, Dim, Graph, Node, NodeId, ValueId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod forward;
 mod schedule;
 
 fn uses(graph: &Graph, value: ValueId) -> Vec<(u32, u32)> {
@@ -69,6 +70,7 @@ impl NativeDecodeSession {
         body: &Graph,
         fused: &Node,
         compile_ordinary: bool,
+        first_stage_token: Option<u32>,
     ) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
@@ -227,19 +229,21 @@ impl NativeDecodeSession {
                 Ok(regions) => {
                     let mut compiled = 0;
                     let mut refused = 0;
-                    let compile_body = compile_ordinary.then(|| {
-                        schedule::with_partition_constants(
-                            body,
-                            outer,
-                            self.inference_session().initializer_store(),
-                        )
-                    });
+                    let compile_body =
+                        (compile_ordinary || first_stage_token.is_some()).then(|| {
+                            schedule::with_partition_constants(
+                                body,
+                                outer,
+                                self.inference_session().initializer_store(),
+                            )
+                        });
                     let reports: Vec<_> = regions
                         .iter()
                         .map(|region| {
                             let mut report = region.report();
-                            if let Some(compile_body) =
-                                compile_body.as_ref().filter(|_| !region.resident)
+                            if let Some(compile_body) = compile_body
+                                .as_ref()
+                                .filter(|_| compile_ordinary && !region.resident)
                             {
                                 let result = compile_body
                                     .as_ref()
@@ -282,6 +286,16 @@ impl NativeDecodeSession {
                     if compile_ordinary {
                         schedule["ordinary_compile"] =
                             json!({"compiled": compiled, "refused": refused});
+                    }
+                    if let Some((token, body)) = first_stage_token.zip(compile_body) {
+                        schedule["ordinary_forward"] = match body.and_then(|body| {
+                            forward::run_first_stage(self, &body, fused, &regions, token)
+                        }) {
+                            Ok(result) => json!({"status": "executed", "result": result}),
+                            Err(error) => {
+                                json!({"status": "refused", "reason": format!("{error:#}")})
+                            }
+                        };
                     }
                     schedule
                 }

@@ -141,6 +141,8 @@ fn main() -> anyhow::Result<()> {
     let mut resident_position = None;
     #[cfg(feature = "resident-kv-diagnostics")]
     let mut compile_ordinary = false;
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let mut forward_first = false;
     let mut rollback_check = false;
     let mut kv_storage = None;
     let mut benchmark = None;
@@ -188,6 +190,11 @@ fn main() -> anyhow::Result<()> {
             #[cfg(feature = "resident-kv-diagnostics")]
             Some("--resident-compile-ordinary") => {
                 compile_ordinary = true;
+                args.remove(0);
+            }
+            #[cfg(feature = "resident-kv-diagnostics")]
+            Some("--resident-forward-first") => {
+                forward_first = true;
                 args.remove(0);
             }
             Some("--last-logits") => {
@@ -341,6 +348,11 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         !compile_ordinary || resident_position.is_some(),
         "--resident-compile-ordinary needs --plan-only --resident-one-row POSITION_INPUT"
+    );
+    #[cfg(feature = "resident-kv-diagnostics")]
+    ensure!(
+        !forward_first || (resident_position.is_some() && !compile_ordinary),
+        "--resident-forward-first needs --plan-only --resident-one-row POSITION_INPUT and replaces --resident-compile-ordinary"
     );
     if offload_graph {
         ensure!(
@@ -522,8 +534,12 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("specialize position port {name:?} in partition {}", id.0)
                 })?;
-            let (claims, schedule) =
-                native.resident_outer_audit(&specialized, node, compile_ordinary);
+            let (claims, schedule) = native.resident_outer_audit(
+                &specialized,
+                node,
+                compile_ordinary,
+                prompt.first().copied().filter(|_| forward_first),
+            );
             resident_outer_audit.extend(claims);
             resident_region_schedules.push(schedule);
             for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(
@@ -588,9 +604,32 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit,"resident_region_schedules":resident_region_schedules}))?)?;
+    let plan_scope = "actual_compiled_native_graph_before_forward";
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let plan_scope = if forward_first {
+        "ordinary_stage_zero_probe"
+    } else {
+        plan_scope
+    };
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":plan_scope,"placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit,"resident_region_schedules":resident_region_schedules}))?)?;
     plan_file.flush()?;
     if plan_only {
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if forward_first {
+            let executed = resident_region_schedules
+                .iter()
+                .any(|partition| partition["schedule"]["ordinary_forward"]["status"] == "executed");
+            ensure!(
+                executed,
+                "ordinary stage 0 did not complete its one-token comparison; see forward refusals in {}",
+                plan_path.display()
+            );
+            println!(
+                "{}",
+                serde_json::json!({"scope":"ordinary_stage_zero_only","plan":plan_path,"provider":provider})
+            );
+            return Ok(());
+        }
         #[cfg(feature = "resident-kv-diagnostics")]
         if compile_ordinary {
             let all_compiled = !resident_region_schedules.is_empty()
