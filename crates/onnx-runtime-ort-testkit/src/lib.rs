@@ -668,28 +668,33 @@ fn is_target_root(dir: &Path) -> bool {
 
 /// Derive [`BuildLayout`] from the running test binary.
 ///
-/// Returns `None` when `current_exe()` is unavailable or does not have the
-/// expected `.../<profile>/deps/<bin>` shape (e.g. a binary copied elsewhere).
+/// Returns `None` when `current_exe()` is unavailable or does not have a
+/// recognised Cargo shape (e.g. a binary copied elsewhere).
 pub fn build_layout() -> Option<BuildLayout> {
-    let exe = std::env::current_exe().ok()?;
-    build_layout_from_exe(&exe)
+    layout_of_executable(&std::env::current_exe().ok()?)
 }
 
-fn build_layout_from_exe(exe: &Path) -> Option<BuildLayout> {
-    let deps_dir = exe.parent()?;
-    // Integration tests live in `deps/`; a plain `--bin` lives directly in the
-    // profile dir. Accept both.
-    let profile_dir = if deps_dir.file_name().map(|n| n == "out").unwrap_or(false)
-        && deps_dir.parent()?.parent()?.parent()?.file_name()? == "build"
-    {
-        // Cargo's namespaced artifact layout is
-        // <profile>/build/<package>/<hash>/out/<test-binary>.
-        deps_dir.parent()?.parent()?.parent()?.parent()?
-    } else if deps_dir.file_name().map(|n| n == "deps").unwrap_or(false) {
-        deps_dir.parent()?
-    } else {
-        deps_dir
-    };
+/// Resolve the profile directory holding `exe`. Cargo places test binaries in
+/// `<profile>/deps/<bin>` or, with the newer build-dir layout,
+/// `<profile>/build/<package>/<hash>/out/<bin>`; a plain `--bin` lives
+/// directly in the profile dir.
+fn profile_dir_of(exe: &Path) -> Option<&Path> {
+    let parent = exe.parent()?;
+    let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|n| n == name);
+    if named(parent, "deps") {
+        return parent.parent();
+    }
+    if named(parent, "out") {
+        let build = parent.parent()?.parent()?.parent()?;
+        if named(build, "build") {
+            return build.parent();
+        }
+    }
+    Some(parent)
+}
+
+fn layout_of_executable(exe: &Path) -> Option<BuildLayout> {
+    let profile_dir = profile_dir_of(exe)?;
     let profile_dir_name = profile_dir.file_name()?.to_str()?.to_string();
     let parent = profile_dir.parent()?;
     let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1283,6 +1288,23 @@ mod tests {
         assert!(name.contains("onnxruntime"), "unexpected name {name}");
     }
 
+    #[test]
+    fn profile_dir_accepts_deps_and_build_dir_layouts() {
+        let root = Path::new("/t/target/release");
+        for exe in [
+            root.join("deps/suite-0123"),
+            root.join("build/onnx-runtime-ep-cpu-plugin/0123/out/suite-0123"),
+            root.join("tool"),
+        ] {
+            assert_eq!(profile_dir_of(&exe), Some(root), "{exe:?}");
+        }
+        let unrelated = Path::new("/t/target/release/x/y/out/suite");
+        assert_eq!(
+            profile_dir_of(unrelated),
+            Some(Path::new("/t/target/release/x/y/out"))
+        );
+    }
+
     /// The derived layout must describe the build this very test binary came
     /// from — otherwise a `--release` run resolves a stale `debug` cdylib.
     #[test]
@@ -1330,7 +1352,7 @@ mod tests {
                         .join("out")
                         .join("example-hash"),
                 ] {
-                    let layout = build_layout_from_exe(&profile_dir.join(tail)).unwrap();
+                    let layout = layout_of_executable(&profile_dir.join(tail)).unwrap();
                     assert_eq!(layout.profile_dir, profile_dir);
                     assert_eq!(layout.profile_dir_name, profile);
                     assert_eq!(layout.target_dir, target);

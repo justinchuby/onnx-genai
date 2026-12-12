@@ -42,6 +42,7 @@ impl RouteRow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn projection(
     format: Format,
     up: Option<(Format, usize)>,
@@ -263,6 +264,7 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn projection_source(
     projections: &str,
     swiglu: bool,
@@ -361,6 +363,7 @@ MAIN_FUNCTION($0) {{
 
 // GGML stores sub-block affine parameters separately from interleaved codes.
 // Compute scale * dot(x,q) - minimum * sum(x) within each sub-block.
+#[allow(clippy::too_many_arguments)]
 fn dot(
     format: Format,
     k: usize,
@@ -592,6 +595,7 @@ fn dot(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn codec_dot(
     format: Format,
     k: usize,

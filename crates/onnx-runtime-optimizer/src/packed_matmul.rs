@@ -428,6 +428,7 @@ fn slice_swish_chain(
 
 type Sibling = (Vec<NodeId>, ValueId, ValueId, usize, DataType);
 
+#[allow(clippy::too_many_arguments)]
 fn extend_swiglu(
     graph: &Graph,
     captured: &std::collections::HashSet<ValueId>,

@@ -89,8 +89,33 @@ pub(crate) fn infer_shared_node(node: &Node, inputs: &[TensorView<'_>]) -> Share
 /// Native rules with no plugin fallback. Only the listed operands are read
 /// for shape data; all other operands contribute metadata only.
 pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
+    use onnx_runtime_ir::ai_ggml;
+
     let opset = node.local_opset()?;
     let op = node.op_type.as_str();
+    // Lowered ggml geometry comes entirely from metadata, including packed
+    // byte extents and indices-only TopK. Reuse its native signature rules
+    // before the legacy ONNX dispatch can assign different semantics.
+    if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        && opset == ai_ggml::VERSION
+        && (ai_ggml::reduction::Reduction::parse(op).is_some()
+            || ai_ggml::normalization::Kind::parse(op).is_some()
+            || ai_ggml::unary::Kind::parse(op).is_some_and(|kind| !kind.direct())
+            || matches!(
+                op,
+                ai_ggml::PACKED_ADD
+                    | ai_ggml::movement::PACKED_CPY
+                    | ai_ggml::GET_ROWS_BACK
+                    | ai_ggml::REPEAT_BACK
+                    | ai_ggml::IM2COL_BACK
+                    | ai_ggml::POOL_2D_BACK
+                    | ai_ggml::selection::TOP_K
+                    | ai_ggml::selection::ARG_SORT
+                    | ai_ggml::geometry::UPSCALE
+            ))
+    {
+        return Some(&[]);
+    }
     if opset == 1 && onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(node).is_some() {
         return Some(&[]);
     }

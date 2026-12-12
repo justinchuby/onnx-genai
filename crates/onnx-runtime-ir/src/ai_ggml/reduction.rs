@@ -108,10 +108,10 @@ pub(super) fn lower(graph: &Graph, node: &Node, op: Reduction) -> Result<Node, S
         Ok::<_, String>((value.dtype, dims))
     });
     let (dtype, dims) = parsed.next().ok_or("provide the first reduction input")??;
-    if let Some(other) = parsed.next() {
-        if other? != (dtype, dims.clone()) {
-            return Err("CountEqual requires A and B with matching INT32 shapes".into());
-        }
+    if let Some(other) = parsed.next()
+        && other? != (dtype, dims.clone())
+    {
+        return Err("CountEqual requires A and B with matching INT32 shapes".into());
     }
     let (dtype, shape) = op.signature(dtype, &dims)?;
     super::arithmetic::validate_output(graph, *out, op.name(), dtype, &shape)?;

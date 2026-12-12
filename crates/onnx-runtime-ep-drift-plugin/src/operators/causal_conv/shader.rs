@@ -74,6 +74,7 @@ pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<crate::drift::
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn convolution(
     [channels, length, taps, history, dilation]: [i32; 5],
     bias: bool,

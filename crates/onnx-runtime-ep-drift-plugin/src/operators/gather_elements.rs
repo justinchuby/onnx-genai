@@ -448,9 +448,9 @@ MAIN_FUNCTION($0) {
                + (GATHER_AXIS == 2 ? selected : x) * INPUT_WIDTH_STRIDE
                + (GATHER_AXIS == 3 ? selected : c);
     int word = source * ELEMENT_WORDS;
-    RESULT_TYPE packed = args.data.Read(0, 0, word / 4);
+    RESULT_TYPE packed_word = args.data.Read(0, 0, word / 4);
     for (int part = 0; part < ELEMENT_WORDS; ++part) {
-      result[lane + part] = packed[word % 4 + part];
+      result[lane + part] = packed_word[word % 4 + part];
     }
   }
   args.output.Write(result, 0, 0, slice);

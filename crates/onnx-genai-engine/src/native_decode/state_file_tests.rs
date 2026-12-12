@@ -832,7 +832,6 @@ fn managed_cpu_snapshot_and_growth_admit_contiguous_live_rows_before_copy() -> a
     let mut state = DecodeCpuKvState::from_parts_for_test(
         vec![binding],
         vec![("present.0.key".into(), "past_key_values.0.key".into())],
-        DataType::Float32,
         8,
         2,
     );
