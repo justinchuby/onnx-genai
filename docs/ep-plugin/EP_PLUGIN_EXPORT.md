@@ -253,6 +253,13 @@ allocations and its Compute state within the sole output's readback dependency.
 This readback is not a device-wide fence. Governed execution resources and
 borrowed Host scratch are not supported in this profile.
 
+The opt-in `mlx_native_onnx_scatter_admission_roundtrip` test is separate from
+the public profile. It requires matching full-width BNSH `ScatterElements`
+positions for K and V, compiles each Scatter followed by its proven row-interval
+Slice, and submits the exact packed rows through a feature-only Metal writer.
+It does not eliminate full Scatter materialization, establish a production
+K/V owner transaction, or advertise resident cache writes to ordinary plugins.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:
