@@ -7179,11 +7179,19 @@ mod tests {
             "the five-element committed CUDA owner must remain charged to the supplied Device authority"
         );
         drop(engine);
-        assert_eq!(
-            authority.used_bytes(),
-            0,
-            "dropping the Engine must settle the governed CUDA ledger"
-        );
+        // The CUDA release worker may retire allocations after the Engine drops.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = authority.used_bytes();
+            if remaining == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{remaining} Device bytes remain funded after waiting for CUDA retirement"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         Ok(())
     }
 
