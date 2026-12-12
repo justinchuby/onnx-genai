@@ -395,6 +395,21 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .execution_provider(plugin)
         .build()
         .unwrap();
+    let partition = session
+        .graph()
+        .nodes
+        .values()
+        .find(|node| crate::plugin_shape_graph(node).is_some())
+        .expect("fixture must execute through the compiled MLX partition");
+    assert!(crate::plugin_supports_host_alias(
+        partition, "data", "present", "slot", 2, 1
+    ));
+    assert!(!crate::plugin_supports_host_alias(
+        partition, "data", "present", "slot", 2, 2
+    ));
+    assert!(!crate::plugin_supports_host_alias(
+        partition, "data", "present", "other", 2, 1
+    ));
     let dims = vec![1, 2, 8, 4];
     let mut expected: Vec<f32> = (0..64).map(|v| v as f32).collect();
     let bytes = |values: &[f32]| {
@@ -428,7 +443,10 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     assert_eq!(state.as_bytes(), bytes(&expected));
     assert_eq!(state.as_bytes().as_ptr(), original_address);
 
-    for (row, value) in [(-1_i64, 99_f32), (2, -10.0)] {
+    let negative_slot = Tensor::from_i64(&[], &[-1]).unwrap();
+    assert!(run(&mut session, &negative_slot, &updates, &mut state).is_err());
+    assert_eq!(state.as_bytes(), bytes(&expected));
+    for (row, value) in [(7_i64, 99_f32), (2, -10.0)] {
         let slot = Tensor::from_i64(&[], &[row]).unwrap();
         let updates = Tensor::from_f32(&[1, 2, 1, 4], &[value; 8]).unwrap();
         for head in 0..2 {
