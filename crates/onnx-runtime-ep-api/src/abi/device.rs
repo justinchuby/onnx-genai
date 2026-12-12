@@ -929,7 +929,12 @@ enum SubmissionInput {
 enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
+    #[cfg(test)]
+    IntervalFixture(Option<IntervalFixtureWrite>),
 }
+
+#[cfg(test)]
+type IntervalFixtureWrite = Box<dyn FnOnce(&HostOrtValue) -> Result<()>>;
 
 fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
     let staging = HostStaging::new(spec)?;
@@ -947,6 +952,10 @@ fn submit(
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
+    #[cfg(test)]
+    let interval_fixture = matches!(completion, SubmissionCompletion::IntervalFixture(_));
+    #[cfg(not(test))]
+    let interval_fixture = false;
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut quarantined = boundary.quarantined.lock().map_err(|_| {
@@ -960,7 +969,7 @@ fn submit(
         ));
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!readback || contract.output_count() > 1) {
+    if stream.is_none() && ((!readback && !interval_fixture) || contract.output_count() > 1) {
         return Err(kernel_error(
             "resident or multiple-output execution requires a stream-aware plugin with Flush",
         ));
@@ -1066,6 +1075,10 @@ fn submit(
                 )?;
             }
         }
+        #[cfg(test)]
+        if let SubmissionCompletion::IntervalFixture(write) = &mut completion {
+            write.take().expect("one interval fixture callback")(&written[0])?;
+        }
         Ok(())
     })();
     if let Err(error) = submitted {
@@ -1082,8 +1095,71 @@ fn submit(
     drop(transfer);
     Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
+        #[cfg(test)]
+        SubmissionCompletion::IntervalFixture(_) => Vec::new(),
         SubmissionCompletion::Resident => context.take_device_outputs(),
     })
+}
+
+#[cfg(test)]
+pub(super) fn execute_interval_fixture(
+    shared: &Arc<PluginKernelShared>,
+    input: &[u8],
+    target_shape: &[usize],
+    axis: usize,
+    start: usize,
+    write: impl FnOnce(&HostOrtValue, std::ops::Range<usize>) -> Result<()> + 'static,
+) -> Result<()> {
+    let contract = shared
+        .device_contract
+        .as_ref()
+        .ok_or_else(|| kernel_error("compile a Device plan before running the interval fixture"))?;
+    let ([source], [output]) = (contract.inputs.as_slice(), contract.outputs.as_slice()) else {
+        return Err(kernel_error(
+            "the interval fixture requires one input and one output",
+        ));
+    };
+    let mut expected = target_shape.to_vec();
+    let extent = checked_expected_bytes(output.dtype, target_shape)
+        .ok_or_else(|| kernel_error("resident target extent overflows; reduce the target shape"))?;
+    let rows = *output
+        .shape
+        .get(axis)
+        .ok_or_else(|| kernel_error("select a write axis present in the compiled output"))?;
+    let target_rows = *expected
+        .get(axis)
+        .ok_or_else(|| kernel_error("select a write axis present in the resident target"))?;
+    expected[axis] = rows;
+    if expected != output.shape
+        || rows == 0
+        || start.checked_add(rows).is_none_or(|end| end > target_rows)
+        || input.len() != source.len
+    {
+        return Err(kernel_error(
+            "bind an in-bounds slice matching the compiled output shape",
+        ));
+    }
+    if (start != 0 || rows != target_rows) && target_shape[..axis].iter().any(|&dim| dim != 1) {
+        return Err(kernel_error(
+            "the write is noncontiguous; provide an atomic write-set capability for multiple dense intervals",
+        ));
+    }
+    let stride = output.len / rows;
+    let output_len = output.len;
+    let offset = start
+        .checked_mul(stride)
+        .filter(|&offset| offset <= extent && output.len <= extent - offset)
+        .ok_or_else(|| kernel_error("resident write exceeds the declared target extent"))?;
+    submit(
+        shared,
+        contract,
+        vec![stage_input(source, input)?],
+        SubmissionCompletion::IntervalFixture(Some(Box::new(move |value| {
+            write(value, offset..offset + output_len)
+        }))),
+        |_| unreachable!("interval fixture cannot perform a readback"),
+    )?;
+    Ok(())
 }
 
 pub(super) fn execute_to_device(

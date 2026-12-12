@@ -5036,6 +5036,192 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the new and old MLX dylibs, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
+    fn mlx_native_onnx_output_commits_into_a_dedicated_interval() {
+        use std::rc::Rc;
+
+        use super::super::device::execute_interval_fixture as write;
+        use onnx_runtime_ir::static_shape;
+
+        #[derive(Debug, Default, PartialEq, Eq)]
+        #[repr(C)]
+        struct Scope {
+            allocation: u64,
+            submission: u64,
+            start: usize,
+            end: usize,
+        }
+
+        #[repr(C)]
+        struct Table {
+            create: unsafe extern "C" fn(usize, *mut u64) -> *mut c_void,
+            destroy: unsafe extern "C" fn(*mut c_void),
+            submit: unsafe extern "C" fn(
+                *mut c_void,
+                *const ort::OrtApi,
+                *const ort::OrtValue,
+                usize,
+                usize,
+                *mut *mut c_void,
+            ) -> i32,
+            scope: unsafe extern "C" fn(*mut c_void, *mut Scope),
+            wait: unsafe extern "C" fn(*mut c_void) -> i32,
+            release: unsafe extern "C" fn(*mut c_void),
+            snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+        }
+        type Query = unsafe extern "C" fn() -> *const Table;
+        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_write_fixture_v1\0";
+
+        struct Owner {
+            handle: *mut c_void,
+            generation: u64,
+            table: *const Table,
+            _image: Arc<super::super::code::NativeCodeImage>,
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                // SAFETY: Owns this handle and retains its image through destruction.
+                unsafe { ((*self.table).destroy)(self.handle) };
+            }
+        }
+        struct Receipt<'a>(&'a Owner, *mut c_void);
+        impl Drop for Receipt<'_> {
+            fn drop(&mut self) {
+                // SAFETY: Owns this receipt and borrows the live table image.
+                unsafe { ((*self.0.table).release)(self.1) };
+            }
+        }
+
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set NXRT_MLX_PLUGIN_PATH");
+        let old_path =
+            std::env::var_os("NXRT_MLX_OLD_PLUGIN_PATH").expect("set NXRT_MLX_OLD_PLUGIN_PATH");
+        // SAFETY: Both opt-in test paths designate trusted pinned MLX dylibs.
+        let old = unsafe { libloading::Library::new(old_path) }.unwrap();
+        assert!(unsafe { old.get::<Query>(SYMBOL) }.is_err());
+        let library = unsafe {
+            super::super::PluginLibrary::open(Path::new(&path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let shape = [1, 2, 1, 2];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let (host, _) = scratch_provider(1024);
+        let (claim, kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+            &graph,
+            None,
+            &library,
+            None,
+            "resident interval fixture",
+            host,
+        )
+        .unwrap();
+        assert_eq!(claim.node_ids, [NodeId(0)]);
+        let image = &kernel.shared.runtime.lib;
+        // SAFETY: Load the test table from the same image that compiled Add.
+        let table = unsafe { image.library().get::<Query>(SYMBOL).unwrap()() };
+        assert!(!table.is_null());
+        let input: Vec<u8> = [1.0_f32, -2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        let error = write(&kernel.shared, &input, &[1, 2, 3, 2], 2, 1, |_, _| {
+            panic!("noncontiguous BNSH must be rejected before Compute")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("noncontiguous"));
+        assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 0);
+
+        for wrong_receipt in [false, true] {
+            let mut generation = 0;
+            // SAFETY: Size matches the twelve-f32 snapshot and generation is writable.
+            let handle = unsafe { ((*table).create)(48, &mut generation) };
+            assert!(!handle.is_null() && generation != 0);
+            let owner = Rc::new(Owner {
+                handle,
+                generation,
+                table,
+                _image: Arc::clone(image),
+            });
+            let binding = Rc::clone(&owner);
+            let result = write(
+                &kernel.shared,
+                &input,
+                &[3, 2, 1, 2],
+                0,
+                1,
+                move |value, bytes| {
+                    assert_eq!(bytes, 16..32);
+                    let fail = super::super::device::kernel_error;
+                    let mut raw = ptr::null_mut();
+                    // SAFETY: value belongs to the device context of this same
+                    // plugin; pointers are borrowed only for this callback.
+                    let status = unsafe {
+                        ((*binding.table).submit)(
+                            binding.handle,
+                            ort_api(),
+                            ptr::from_ref(value).cast(),
+                            bytes.start,
+                            bytes.len(),
+                            &mut raw,
+                        )
+                    };
+                    let receipt = (!raw.is_null()).then_some(Receipt(&binding, raw));
+                    let Some(receipt) = receipt else {
+                        return Err(fail(format!(
+                            "MLX returned no command receipt (status {status})"
+                        )));
+                    };
+                    let mut scope = Scope::default();
+                    // SAFETY: Both the receipt and scope destination are live.
+                    unsafe { ((*binding.table).scope)(receipt.1, &mut scope) };
+                    let expected = Scope {
+                        allocation: binding.generation,
+                        submission: if wrong_receipt { 2 } else { 1 },
+                        start: bytes.start,
+                        end: bytes.end,
+                    };
+                    if status != 1 || scope != expected {
+                        return Err(fail(format!(
+                            "MLX resident write scope {scope:?} cannot prove {expected:?} (status {status})"
+                        )));
+                    }
+                    // SAFETY: Wait on this exact receipt on the submitting thread.
+                    if unsafe { ((*binding.table).wait)(receipt.1) } != 0 {
+                        return Err(fail(
+                            "the Metal command did not prove interval completion".to_string(),
+                        ));
+                    }
+                    Ok(())
+                },
+            );
+            let mut observed = [73.0_f32; 12];
+            // SAFETY: The destination spans 48 writable bytes; the fixture
+            // refuses snapshots if a write has not been proven.
+            let snapshot =
+                unsafe { ((*table).snapshot)(owner.handle, observed.as_mut_ptr().cast(), 48) };
+            if wrong_receipt {
+                assert!(result.unwrap_err().to_string().contains("quarantined"));
+                assert_ne!(snapshot, 0);
+                assert_eq!(observed, [73.0; 12]);
+                assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 1);
+            } else {
+                result.unwrap();
+                assert_eq!(snapshot, 0);
+                assert_eq!(
+                    observed,
+                    [0.0, 0.0, 0.0, 0.0, 2.0, -4.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0]
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
     fn mlx_native_device_add_readback_and_quarantine() {
         use crate::{DevicePtr, DevicePtrMut, Kernel};
