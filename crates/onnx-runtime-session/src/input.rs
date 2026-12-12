@@ -87,7 +87,7 @@ pub(crate) trait RunInput {
     fn shape(&self) -> &[usize];
     fn is_contiguous(&self) -> bool;
     fn strides(&self) -> Option<&[i64]>;
-    fn raw_bytes(&self) -> &[u8];
+    fn raw_bytes(&self) -> Result<&[u8]>;
     fn strings(&self) -> Option<&Tensor> {
         None
     }
@@ -106,8 +106,9 @@ impl RunInput for &Tensor {
     fn strides(&self) -> Option<&[i64]> {
         self.layout.strides.as_deref()
     }
-    fn raw_bytes(&self) -> &[u8] {
-        self.as_bytes()
+    fn raw_bytes(&self) -> Result<&[u8]> {
+        self.require_host_cache_completion()?;
+        Ok(self.as_bytes())
     }
     fn strings(&self) -> Option<&Tensor> {
         (self.dtype == DataType::String).then_some(*self)
@@ -127,8 +128,8 @@ impl RunInput for HostTensorRef<'_> {
     fn strides(&self) -> Option<&[i64]> {
         None
     }
-    fn raw_bytes(&self) -> &[u8] {
-        self.as_bytes()
+    fn raw_bytes(&self) -> Result<&[u8]> {
+        Ok(self.as_bytes())
     }
 }
 

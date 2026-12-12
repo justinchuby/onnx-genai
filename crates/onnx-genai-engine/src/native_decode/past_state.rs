@@ -105,6 +105,12 @@ impl NativePastMap {
     pub(super) fn empty() -> Self {
         Self { backing: None }
     }
+    pub(super) fn require_host_completion(&self) -> anyhow::Result<()> {
+        for state in self.values() {
+            state.require_host_cache_completion()?;
+        }
+        Ok(())
+    }
     pub(super) fn has_exclusive_entries(&self) -> bool {
         self.backing
             .as_ref()
