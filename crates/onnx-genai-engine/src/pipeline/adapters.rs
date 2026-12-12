@@ -14,7 +14,7 @@ pub(crate) mod startup;
 #[cfg(feature = "native-backend")]
 pub(crate) use discovery::{NativeAdapterPlan, NativeAdapterRuntime};
 mod binding_view;
-use super::row_state::{RowScopedState, gather_rows};
+use super::row_state::{RowPlan, RowScopedState, gather_rows, prepare_table_rows};
 use crate::engine::memory_plan::Holder;
 use anyhow::Context;
 use binding_view::AdapterBindings;
@@ -421,6 +421,10 @@ pub(super) struct AdapterRunContext {
 }
 
 impl RowScopedState for AdapterRunContext {
+    fn prepare_row_plan(&mut self, plan: &RowPlan) -> anyhow::Result<Box<dyn FnOnce() + '_>> {
+        prepare_table_rows(&mut self.rows, plan)
+    }
+
     fn rows(&self) -> usize {
         self.rows.len()
     }

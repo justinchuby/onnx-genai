@@ -459,13 +459,24 @@ impl TurnTransaction {
         state: StateIdentity,
         value: &Value,
     ) -> Result<(), TurnTransactionCommitError> {
+        self.stage_state_with_source(state, value, None)
+    }
+
+    pub(super) fn stage_state_with_source(
+        &mut self,
+        state: StateIdentity,
+        value: &Value,
+        source: Option<super::encoder_source::EncoderSource>,
+    ) -> Result<(), TurnTransactionCommitError> {
         self.ensure_open("stage semantic state")?;
         let scope = self.workflow_scope.as_ref().context("cannot stage workflow state through a runtime-only participant; admit through the owning workflow first")?;
         let value = WorkflowStateValue::capture(value, scope).with_context(|| {
             format!("admit durable semantic state '{}' before staging", state.0)
         })?;
-        self.staged_states
-            .insert(state, TurnStateBaseline::Present(value));
+        self.staged_states.insert(
+            state,
+            TurnStateBaseline::Present(value.with_encoder_source(source)),
+        );
         Ok(())
     }
 

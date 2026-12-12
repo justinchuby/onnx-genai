@@ -32,6 +32,10 @@ pub trait RowScopedState {
 
     /// Drop the state of one row, leaving the remaining rows in place.
     fn release(&mut self, row: usize) -> anyhow::Result<()>;
+
+    /// Prepare an isolated replacement without modifying live state.
+    /// The returned closure publishes the replacement without fallible work.
+    fn prepare_row_plan(&mut self, plan: &RowPlan) -> anyhow::Result<Box<dyn FnOnce() + '_>>;
 }
 
 /// One positional operation applied to every carrier in a live batch.
@@ -100,10 +104,7 @@ impl RowPlan {
 
     /// Apply this one plan to all row-scoped carriers.
     ///
-    /// The preflight validates every carrier's source extent before the first
-    /// carrier is changed.  A row-scoped implementation may still report its
-    /// own storage failure, but differing row counts never leave a subset of
-    /// carriers compacted.
+    /// No carrier is published until all carriers have prepared successfully.
     pub fn apply(&self, carriers: &mut [&mut dyn RowScopedState]) -> anyhow::Result<()> {
         let source_rows = self.source_rows();
         for (carrier, state) in carriers.iter().enumerate() {
@@ -115,16 +116,21 @@ impl RowPlan {
             );
         }
         match self {
-            Self::Select { sources, .. } => {
-                for state in carriers {
-                    state.compact(sources)?;
-                }
-            }
+            Self::Select { sources, .. } => check_selection(sources, source_rows)?,
             Self::Release { row, .. } => {
-                for state in carriers {
-                    state.release(*row)?;
-                }
+                Self::release(source_rows, *row)?;
             }
+        }
+        let mut pending = Vec::with_capacity(carriers.len());
+        for (carrier, state) in carriers.iter_mut().enumerate() {
+            pending.push(
+                state
+                    .prepare_row_plan(self)
+                    .with_context(|| format!("prepare row plan for carrier {carrier}"))?,
+            );
+        }
+        for publish in pending {
+            publish();
         }
         Ok(())
     }
@@ -289,6 +295,18 @@ impl<T: Clone> RowScopedState for RowTable<T> {
         self.rows.remove(row);
         Ok(())
     }
+
+    fn prepare_row_plan(&mut self, plan: &RowPlan) -> anyhow::Result<Box<dyn FnOnce() + '_>> {
+        prepare_table_rows(&mut self.rows, plan)
+    }
+}
+
+pub(super) fn prepare_table_rows<'a, T: Clone + 'a>(
+    rows: &'a mut Vec<T>,
+    plan: &RowPlan,
+) -> anyhow::Result<Box<dyn FnOnce() + 'a>> {
+    let candidate = gather_rows(rows, &plan.selected_rows())?;
+    Ok(Box::new(move || *rows = candidate))
 }
 
 #[cfg(test)]
@@ -411,6 +429,44 @@ mod tests {
         assert!(format!("{error:#}").contains("carrier 1"));
         assert_eq!(state.as_slice(), [1, 2, 3], "state was not partially moved");
         assert_eq!(output.as_slice(), [10, 20]);
+    }
+
+    #[test]
+    fn later_storage_failure_leaves_prepared_carriers_untouched() {
+        struct UnavailableStorage;
+
+        impl RowScopedState for UnavailableStorage {
+            fn rows(&self) -> usize {
+                2
+            }
+
+            fn compact(&mut self, _: &[usize]) -> anyhow::Result<()> {
+                anyhow::bail!("storage is unavailable")
+            }
+
+            fn release(&mut self, _: usize) -> anyhow::Result<()> {
+                anyhow::bail!("storage is unavailable")
+            }
+
+            fn prepare_row_plan(&mut self, _: &RowPlan) -> anyhow::Result<Box<dyn FnOnce() + '_>> {
+                anyhow::bail!("storage is unavailable")
+            }
+        }
+
+        let mut state = RowTable::new(vec![1, 2]);
+        for plan in [
+            RowPlan::select(2, vec![1, 1, 0]).unwrap(),
+            RowPlan::release(2, 0).unwrap(),
+        ] {
+            let error = plan
+                .apply(&mut [&mut state, &mut UnavailableStorage])
+                .expect_err("the later carrier cannot prepare its replacement");
+            assert_eq!(
+                format!("{error:#}"),
+                "prepare row plan for carrier 1: storage is unavailable"
+            );
+            assert_eq!(state.as_slice(), [1, 2]);
+        }
     }
 
     #[test]

@@ -5,6 +5,57 @@ use super::*;
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 
+/// Reusable exact checkpoint for one named Native session and reset epoch.
+/// The immutable boundary is tied to its original physical decoder.
+#[derive(Clone)]
+pub struct NativeSessionCheckpoint {
+    pub(super) origin: SessionForkOrigin,
+    pub(super) source: SessionId,
+    pub(super) epoch: u64,
+    pub(super) revision: super::model::NativeSessionCommitVersion,
+    pub(super) tokens: TokenIds,
+    pub(super) boundary: NativeCheckpointBoundary,
+    pub(super) ngram: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
+}
+
+#[derive(Clone)]
+pub(super) enum NativeCheckpointBoundary {
+    Host(super::model::NativeRetainedExecution),
+    Cuda(std::rc::Rc<crate::native_decode::NativeCudaSessionBoundary>),
+}
+
+impl std::fmt::Debug for NativeSessionCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSessionCheckpoint")
+            .field("source", &self.source)
+            .field("epoch", &self.epoch)
+            .field("revision", &self.revision)
+            .field("position", &self.position())
+            .field("materialized_tokens", &self.materialized_token_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeSessionCheckpoint {
+    /// Named session that owns this checkpoint.
+    pub fn session_id(&self) -> SessionId {
+        self.source
+    }
+
+    /// Committed logical position, including a pending sampled token if present.
+    pub fn position(&self) -> SessionPosition {
+        SessionPosition::new(self.tokens.len())
+    }
+
+    /// Number of tokens actually evaluated at this boundary.
+    pub fn materialized_token_count(&self) -> usize {
+        match &self.boundary {
+            NativeCheckpointBoundary::Host(boundary) => boundary.snapshot().len(),
+            NativeCheckpointBoundary::Cuda(boundary) => boundary.len(),
+        }
+    }
+}
+
 /// An owned committed Native session boundary, including live KV rows,
 /// recurrent/convolution state, compressed-state cursors/carries, hidden
 /// conditioning, and authoritative logical tokens. The physical cursor can lag
@@ -104,6 +155,200 @@ fn installation_phase(phase: &'static str) {
 }
 
 impl Engine {
+    fn require_active_cuda_checkpoint_owner(&self, session: SessionId) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.native_active_session == Some(session),
+            "cannot use a CUDA checkpoint for dormant session {session}: the shared decoder \
+             can only restore into its original active physical generation; use a host-state \
+             executor if the conversation must be switched out and restored exactly"
+        );
+        Ok(())
+    }
+
+    /// Capture the exact committed boundary of an active or retained dormant
+    /// Native conversation. CUDA checkpoints require the active owner and
+    /// fully allocated single-row bindings. Missing state is never replayed.
+    pub fn checkpoint_native_session(
+        &mut self,
+        session: SessionId,
+    ) -> anyhow::Result<NativeSessionCheckpoint> {
+        self.require_native_snapshot_backend()?;
+        anyhow::ensure!(
+            self.native_default_session != Some(session),
+            "cannot checkpoint the private Native default cache; create and use a named conversation"
+        );
+        let position = self.session_token_count(session)?;
+        if self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| !native.supports_past_snapshots())
+        {
+            self.require_active_cuda_checkpoint_owner(session)?;
+            anyhow::ensure!(
+                self.native_proposer.is_none() && self.draft.is_none() && self.eagle3.is_none(),
+                "cannot checkpoint CUDA session {session} with separately owned proposer state; disable the proposer or use a supported host checkpoint"
+            );
+            let logical = self
+                .native_sessions
+                .get(&session)
+                .with_context(|| format!("CUDA checkpoint session {session} is missing"))?;
+            require_healthy(session, logical)?;
+            let native = self
+                .native_session
+                .as_mut()
+                .expect("CUDA checkpoint decoder was admitted");
+            let identity = crate::native_decode::NativeLogicalStateIdentity {
+                session_id: session,
+                generation: logical.generation,
+            };
+            anyhow::ensure!(
+                native.current_len() <= position,
+                "cannot checkpoint CUDA session {session}: the physical cursor exceeds its logical history; reset the session"
+            );
+            let boundary = native.capture_cuda_session_boundary(identity)?;
+            return Ok(NativeSessionCheckpoint {
+                origin: self.session_fork_origin,
+                source: session,
+                epoch: logical.generation,
+                revision: logical.commit_version,
+                tokens: logical.tokens.clone(),
+                boundary: NativeCheckpointBoundary::Cuda(std::rc::Rc::new(boundary)),
+                ngram: logical.ngram_checkpoint.clone(),
+            });
+        }
+        Ok(self.plan_native_checkpoint(session, SessionPosition::new(position))?)
+    }
+
+    /// Restore on the original decoder and named session, without consuming
+    /// the checkpoint. A successful restore invalidates pending fork plans,
+    /// not other compatible checkpoints from the same reset epoch. CUDA
+    /// requires the original session to remain active with unchanged binding
+    /// capacity and matching conditioning; it does not copy through the host.
+    pub fn restore_native_session_checkpoint(
+        &mut self,
+        checkpoint: &NativeSessionCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.require_native_snapshot_backend()?;
+        let target = checkpoint.source;
+        anyhow::ensure!(
+            checkpoint.origin == self.session_fork_origin,
+            "cannot restore Native checkpoint for session {target}: it belongs to a different engine; restore on the original engine"
+        );
+        let logical = self.native_sessions.get(&target).with_context(|| {
+            format!("cannot restore Native checkpoint: session {target} was closed or evicted; capture a new checkpoint on a live session")
+        })?;
+        require_healthy(target, logical)?;
+        anyhow::ensure!(
+            logical.generation == checkpoint.epoch,
+            "cannot restore Native checkpoint for session {target}: reset epoch {} no longer matches {}; capture a new checkpoint after reset",
+            checkpoint.epoch,
+            logical.generation
+        );
+        let next_revision = self.next_native_commit_version(target)?;
+        #[cfg(feature = "native-cuda")]
+        if let NativeCheckpointBoundary::Cuda(boundary) = &checkpoint.boundary
+            && logical.parked_cuda_owner.is_some()
+        {
+            let previous = self.native_active_session;
+            anyhow::ensure!(
+                previous.is_none_or(|id| self.native_sessions.contains_key(&id))
+                    && (previous.is_none() || self.native_session.is_some()),
+                "cannot resume CUDA checkpoint for session {target}: the outgoing physical owner is unavailable; reload the model"
+            );
+            let tokens = checkpoint.tokens.clone();
+            let ngram = checkpoint.ngram.clone();
+            let logical = self
+                .native_sessions
+                .get_mut(&target)
+                .expect("validated session");
+            let parked = logical
+                .parked_cuda_owner
+                .as_mut()
+                .expect("validated parked owner");
+            let identity = crate::native_decode::NativeLogicalStateIdentity {
+                session_id: target,
+                generation: checkpoint.epoch,
+            };
+            if let Err(error) = parked.restore_cuda_session_boundary(identity, boundary) {
+                if parked.cuda_state_restore_poisoned() {
+                    logical.poison = Some(format!("{error:#}"));
+                }
+                return Err(error.context(format!(
+                    "restore parked CUDA checkpoint for session {target}"
+                )));
+            }
+            let incoming = logical
+                .parked_cuda_owner
+                .take()
+                .expect("restored parked decoder");
+            let outgoing = self.native_session.replace(*incoming);
+            if let Some(previous) = previous.filter(|&id| self.native_default_session != Some(id)) {
+                self.native_sessions
+                    .get_mut(&previous)
+                    .expect("validated outgoing session")
+                    .parked_cuda_owner = outgoing.map(Box::new);
+            }
+            let stamp = self.touch_native_session();
+            let logical = self
+                .native_sessions
+                .get_mut(&target)
+                .expect("validated session");
+            logical.tokens = tokens;
+            logical.ngram_checkpoint = ngram;
+            logical.commit_version = next_revision;
+            logical.last_access = stamp;
+            self.native_active_session = Some(target);
+            return Ok(());
+        }
+        if matches!(&checkpoint.boundary, NativeCheckpointBoundary::Cuda(_)) {
+            self.require_active_cuda_checkpoint_owner(target)?;
+        }
+        let tokens = checkpoint.tokens.clone();
+        let ngram = checkpoint.ngram.clone();
+        let native = self.native_session.as_mut().context(
+            "cannot restore Native checkpoint: the original decoder is unavailable; reload the model and capture a new checkpoint",
+        )?;
+        match &checkpoint.boundary {
+            NativeCheckpointBoundary::Host(boundary) => {
+                boundary.prepare_host_cut(native, tokens.len())?;
+                native.validate_past_snapshot(boundary.snapshot())?;
+                self.install_native_physical_boundary(target, boundary.proposer(), |native| {
+                    boundary.restore_exact(native)
+                })?;
+            }
+            NativeCheckpointBoundary::Cuda(boundary) => {
+                let identity = crate::native_decode::NativeLogicalStateIdentity {
+                    session_id: target,
+                    generation: checkpoint.epoch,
+                };
+                if let Err(error) = native.restore_cuda_session_boundary(identity, boundary) {
+                    if native.cuda_state_restore_poisoned() {
+                        self.native_sessions
+                            .get_mut(&target)
+                            .expect("admitted checkpoint owner")
+                            .poison = Some(format!("{error:#}"));
+                        self.native_active_session = None;
+                    }
+                    return Err(
+                        error.context(format!("restore CUDA checkpoint for session {target}"))
+                    );
+                }
+            }
+        }
+        let stamp = self.touch_native_session();
+        let logical = self
+            .native_sessions
+            .get_mut(&target)
+            .expect("admitted checkpoint owner");
+        logical.tokens = tokens;
+        logical.retained_execution = None;
+        logical.ngram_checkpoint = ngram;
+        logical.commit_version = next_revision;
+        logical.last_access = stamp;
+        self.native_active_session = Some(target);
+        Ok(())
+    }
+
     /// Copy the committed executable state of the currently materialized
     /// Native conversation. Inactive histories cannot masquerade as KV state:
     /// generate in the conversation before capturing it. Device-owned
@@ -179,8 +424,7 @@ impl Engine {
         let logical = self.native_sessions.get(&target)
             .with_context(|| format!("cannot restore native session {target}: destination session not found; create the destination first"))?;
         require_healthy(target, logical)?;
-        let next_generation = logical.generation.checked_add(1)
-            .with_context(|| format!("cannot restore native session {target}: logical generation exhausted; close it and create a new session"))?;
+        let next_revision = self.next_native_commit_version(target)?;
         self.install_native_physical_state(target, snapshot.state, snapshot.proposer)?;
         let stamp = self.native_access_counter.saturating_add(1);
         let logical = self
@@ -190,8 +434,7 @@ impl Engine {
         logical.tokens = snapshot.tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = None;
-        logical.generation = next_generation;
-        logical.commit_version = super::model::NativeSessionCommitVersion::initial();
+        logical.commit_version = next_revision;
         logical.last_access = stamp;
         self.native_access_counter = stamp;
         self.native_active_session = Some(target);
@@ -205,6 +448,17 @@ impl Engine {
         target: SessionId,
         state: crate::native_decode::NativePastSnapshot,
         proposer: super::native_proposer_state::NativeProposerState,
+    ) -> anyhow::Result<()> {
+        self.install_native_physical_boundary(target, &proposer, move |native| {
+            native.restore_owned_past_snapshot(state)
+        })
+    }
+
+    fn install_native_physical_boundary(
+        &mut self,
+        target: SessionId,
+        proposer: &super::native_proposer_state::NativeProposerState,
+        install: impl FnOnce(&mut crate::native_decode::NativeDecodeSession) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         proposer.validate(self.native_proposer.as_ref())?;
         #[cfg(test)]
@@ -255,9 +509,8 @@ impl Engine {
         };
         #[cfg(test)]
         installation_phase("after-target-undo-capture");
-        if let Err(error) = native
-            .restore_owned_past_snapshot(state)
-            .and_then(|()| proposer.restore(self.native_proposer.as_ref()))
+        if let Err(error) =
+            install(native).and_then(|()| proposer.restore(self.native_proposer.as_ref()))
         {
             #[cfg(test)]
             installation_phase("installation-failed-before-rollback");
@@ -428,7 +681,7 @@ impl Engine {
         self.require_workflow_execution_admitted()?;
         anyhow::ensure!(
             self.holds_decode_core() && self.decode_backend == EngineDecodeBackend::Native,
-            "complete native session capture/restore requires the Native decoder backend; load the model with backend=native and a host-state executor"
+            "complete native session capture/restore requires the Native decoder backend; load the model with backend=native"
         );
         Ok(())
     }
@@ -458,6 +711,98 @@ pub(super) fn reserve(governor: &dyn MemoryGovernor, bytes: u64) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires a CUDA device; enable gpu-tests to execute"
+    )]
+    fn parked_cuda_restore_fence_failure_quarantines_only_parked_owner() -> anyhow::Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-scalar-gqa");
+        let mut engine = Engine::from_dir(
+            &fixture,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+                native_decode_batch: Some(1),
+                ..EngineConfig::default()
+            },
+        )?;
+        let parked = engine.create_session()?;
+        let peer = engine.create_session()?;
+        engine.generate_in_session(parked, request([0, 1], 4))?;
+        let checkpoint = engine.checkpoint_native_session(parked)?;
+        let checkpoint_len = engine.session_token_count(parked)?;
+        let mut append = request([2], 2);
+        append.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        engine.generate_in_session(parked, append)?;
+        assert!(engine.session_token_count(parked)? > checkpoint_len);
+        engine.generate_in_session(peer, request([2, 3], 4))?;
+        let revision = engine.native_sessions[&parked].commit_version;
+        let stamp = engine.native_sessions[&parked].last_access;
+        let tokens = engine.native_sessions[&parked].tokens.clone();
+        let peer_revision = engine.native_sessions[&peer].commit_version;
+        let peer_before = engine
+            .native_cuda_debug_stats()
+            .context("active CUDA peer")?;
+
+        for undo_fails in [false, true] {
+            let error = {
+                let _fault = crate::native_decode::fail_cuda_fixed_completion(undo_fails);
+                engine
+                    .restore_native_session_checkpoint(&checkpoint)
+                    .expect_err("injected post-write commit fence failure must refuse restore")
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("commit CUDA state restore: injected CUDA completion failure"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("undo CUDA state restore: injected CUDA completion failure"),
+                undo_fails,
+                "{message}"
+            );
+            let state = &engine.native_sessions[&parked];
+            assert_eq!(state.poison.is_some(), undo_fails);
+            assert_eq!(state.commit_version, revision);
+            assert_eq!(state.last_access, stamp);
+            assert_eq!(state.tokens, tokens);
+            assert_eq!(
+                state
+                    .parked_cuda_owner
+                    .as_ref()
+                    .context("parked decoder was not swapped")?
+                    .cuda_state_restore_poisoned(),
+                undo_fails
+            );
+            assert_eq!(engine.native_active_session, Some(peer));
+            assert_eq!(engine.native_sessions[&peer].commit_version, peer_revision);
+            let current = engine
+                .native_cuda_debug_stats()
+                .context("unchanged CUDA peer")?;
+            assert_eq!(current.device_ptrs, peer_before.device_ptrs);
+            assert_eq!(current.logical_len, peer_before.logical_len);
+            assert_eq!(current.graph, peer_before.graph);
+        }
+
+        let retry = engine
+            .restore_native_session_checkpoint(&checkpoint)
+            .expect_err("the poisoned checkpoint owner must not be reused");
+        assert!(
+            format!("{retry:#}").contains("previous rollback failed"),
+            "{retry:#}"
+        );
+        let retry = engine
+            .generate_in_session(parked, request([0, 1], 1))
+            .err()
+            .expect("generation must not reuse a poisoned owner");
+        assert!(format!("{retry:#}").contains("poison"), "{retry:#}");
+        assert_eq!(engine.native_active_session, Some(peer));
+        Ok(())
+    }
 
     fn engine(fixture: &str) -> anyhow::Result<Engine> {
         Engine::from_dir(
@@ -489,6 +834,188 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         assert_eq!(actual.host_contents(), expected.host_contents());
         assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_checkpoint_admission_refuses_dormant_owner_without_clobbering_active_state()
+    -> anyhow::Result<()> {
+        // Exercise the same logical owner gate on a real Native engine without
+        // pretending that the CPU executor supplies CUDA device state.
+        let mut engine = engine("tiny-native-random-state")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 3))?;
+        engine.require_active_cuda_checkpoint_owner(source)?;
+        engine.generate_in_session(sibling, request([0], 2))?;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let source_revision = engine.native_sessions[&source].commit_version;
+        let sibling_revision = engine.native_sessions[&sibling].commit_version;
+        let access_counter = engine.native_access_counter;
+
+        let error = engine
+            .require_active_cuda_checkpoint_owner(source)
+            .expect_err("dormant CUDA admission cannot reset or claim a different live owner");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("dormant session {source}"))
+        );
+        engine.require_active_cuda_checkpoint_owner(sibling)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_eq!(
+            engine.native_sessions[&source].commit_version,
+            source_revision
+        );
+        assert_eq!(
+            engine.native_sessions[&sibling].commit_version,
+            sibling_revision
+        );
+        assert_eq!(engine.native_access_counter, access_counter);
+        assert_same_physical(&mut engine, &before)
+    }
+
+    #[test]
+    fn native_session_checkpoint_reuses_active_and_dormant_exact_boundaries() -> anyhow::Result<()>
+    {
+        let mut engine = engine("tiny-native-random-state")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 2))?;
+        let active = engine.checkpoint_native_session(source)?;
+        assert_eq!(active.session_id(), source);
+        assert_eq!(
+            active.materialized_token_count() + 1,
+            active.position().get()
+        );
+        engine.generate_in_session(sibling, request([0], 3))?;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let dormant = engine.checkpoint_native_session(source)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_same_physical(&mut engine, &before)?;
+        let fork = engine.prepare_session_fork(source, dormant.position())?;
+        let fork = engine.fork_session(fork)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
+        let mut plan = Some(engine.prepare_session_fork(source, dormant.position())?);
+
+        let continuation = request(active.tokens.clone(), 3);
+        let fork_result = engine.generate_in_session(fork, continuation.clone())?;
+        let NativeCheckpointBoundary::Host(active_boundary) = &active.boundary else {
+            panic!("CPU checkpoint fixture must own a host boundary");
+        };
+        let mut expected = None;
+        for checkpoint in [&dormant, &active, &dormant] {
+            engine.restore_native_session_checkpoint(checkpoint)?;
+            if let Some(plan) = plan.take() {
+                assert!(matches!(
+                    engine.fork_session(plan),
+                    Err(crate::SessionForkError::StalePlan { .. })
+                ));
+            }
+            assert_eq!(engine.native_sessions[&source].generation, active.epoch);
+            assert_same_physical(&mut engine, active_boundary.snapshot())?;
+            let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(
+                actual.semantic_contents(),
+                active_boundary.snapshot().semantic_contents()
+            );
+            let result = engine.generate_in_session(source, continuation.clone())?;
+            assert_eq!(result.token_ids, fork_result.token_ids);
+            assert_eq!(
+                expected.get_or_insert_with(|| result.token_ids.clone()),
+                &result.token_ids
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_session_checkpoint_rejects_mismatched_host_cut_before_install() -> anyhow::Result<()>
+    {
+        let mut engine = engine("tiny-native-engine")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 2))?;
+        let checkpoint = engine.checkpoint_native_session(source)?;
+        engine.generate_in_session(sibling, request([0], 5))?;
+        let mut mismatched = checkpoint.clone();
+        mismatched.tokens = engine.native_sessions[&sibling].tokens.clone();
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let revision = engine.native_sessions[&source].commit_version;
+        engine.native_sessions.get_mut(&source).unwrap().tokens = mismatched.tokens.clone();
+        let capture_error = engine
+            .checkpoint_native_session(source)
+            .expect_err("retained Host graph must identify the same cut at capture too");
+        assert!(
+            format!("{capture_error:#}").contains("at most one pending sampled token"),
+            "{capture_error:#}"
+        );
+        engine.native_sessions.get_mut(&source).unwrap().tokens = checkpoint.tokens.clone();
+        let error = engine
+            .restore_native_session_checkpoint(&mismatched)
+            .expect_err("saved Host graph must identify the same cut as its logical history");
+        assert!(
+            format!("{error:#}").contains("at most one pending sampled token"),
+            "{error:#}"
+        );
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_eq!(engine.native_sessions[&source].commit_version, revision);
+        assert_same_physical(&mut engine, &before)?;
+        engine.restore_native_session_checkpoint(&checkpoint)?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_session_checkpoint_refuses_foreign_reset_and_closed_owners_before_writes()
+    -> anyhow::Result<()> {
+        let mut source_engine = engine("tiny-native-random-state")?;
+        let source = source_engine.create_session()?;
+        source_engine.generate_in_session(source, request([0], 2))?;
+        let saved = source_engine.checkpoint_native_session(source)?;
+        let mut foreign = engine("tiny-native-random-state")?;
+        let foreign_owner = foreign.create_session()?;
+        foreign.generate_in_session(foreign_owner, request([0], 3))?;
+        let before = foreign.native_session.as_mut().unwrap().snapshot_past()?;
+        assert!(
+            foreign
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("different engine")
+        );
+        assert_same_physical(&mut foreign, &before)?;
+
+        source_engine.reset_session(source)?;
+        let sibling = source_engine.create_session()?;
+        source_engine.generate_in_session(sibling, request([0], 3))?;
+        let before = source_engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?;
+        assert!(
+            source_engine
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("reset epoch")
+        );
+        source_engine.close_session(source)?;
+        assert!(
+            source_engine
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("closed or evicted")
+        );
+        assert_eq!(source_engine.native_active_session, Some(sibling));
+        assert_same_physical(&mut source_engine, &before)?;
+        let after = source_engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?;
+        assert_eq!(after.semantic_contents(), before.semantic_contents());
         Ok(())
     }
 
@@ -540,7 +1067,7 @@ mod tests {
                 &(original)[..]
             );
             assert_eq!(engine.native_active_session, Some(target));
-            assert_eq!(engine.native_sessions[&target].generation, 2);
+            assert_eq!(engine.native_sessions[&target].generation, 1);
             assert_eq!(
                 engine.generate_in_session(target, continuation)?.token_ids,
                 expected.token_ids
@@ -577,12 +1104,18 @@ mod tests {
         );
         let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
         let tokens = engine.native_sessions[&source].tokens.clone();
+        let checkpoint = engine.checkpoint_native_session(source)?;
         let capture = engine.capture_native_session(source)?;
-        engine.generate_in_session(source, request(tokens.clone(), 2))?;
+        let expected = engine.generate_in_session(source, request(tokens.clone(), 2))?;
         engine.restore_native_session(source, capture)?;
         assert_same_physical(&mut engine, &baseline)?;
         assert_eq!(&(engine.native_sessions[&source].tokens)[..], &(tokens)[..]);
-        engine.generate_in_session(source, request(tokens, 1))?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(sibling, request([1, 2, 3], 1))?;
+        engine.restore_native_session_checkpoint(&checkpoint)?;
+        assert_same_physical(&mut engine, &baseline)?;
+        let actual = engine.generate_in_session(source, request(tokens, 2))?;
+        assert_eq!(actual.token_ids, expected.token_ids);
         Ok(())
     }
 
@@ -816,6 +1349,7 @@ mod tests {
         let mut engine = engine("tiny-native-scalar-gqa")?;
         let source = engine.create_session()?;
         engine.generate_in_session(source, request(vec![0], 2))?;
+        let checkpoint = engine.checkpoint_native_session(source)?;
         let capture = engine.capture_native_session(source)?;
         let target = engine.create_session()?;
         engine.generate_in_session(target, request(vec![1], 4))?;
@@ -827,6 +1361,13 @@ mod tests {
         let error = engine.restore_native_session(source, capture).unwrap_err();
         assert!(format!("{error:#}").contains("rollback failed"));
         assert_eq!(engine.native_active_session, None);
+        assert!(
+            engine
+                .restore_native_session_checkpoint(&checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("previous rollback failed")
+        );
         for session in [source, target] {
             assert!(engine.native_sessions[&session].poison.is_some());
             assert!(

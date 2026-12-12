@@ -31,6 +31,138 @@ fn package() -> PathBuf {
         .join("../../tests/fixtures/onnx_genai_workflows/static_cache")
 }
 
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_indexed_scatter_expansion_preserves_committed_rows_on_later_failure() -> anyhow::Result<()>
+{
+    use serde_yaml::{Value as Yaml, from_str};
+
+    let fixture = package();
+    let root = tempfile::tempdir()?;
+    std::fs::copy(
+        fixture.join("model.onnx.textproto"),
+        root.path().join("model.onnx.textproto"),
+    )?;
+    std::fs::create_dir(root.path().join("policies"))?;
+    for policy in std::fs::read_dir(fixture.join("policies"))? {
+        let policy = policy?;
+        std::fs::copy(
+            policy.path(),
+            root.path().join("policies").join(policy.file_name()),
+        )?;
+    }
+    let mut metadata: Yaml = from_str(&std::fs::read_to_string(
+        fixture.join("inference_metadata.yaml"),
+    )?)?;
+    let workflow = &mut metadata["pipeline"]["workflow"];
+    workflow["inputs"]["row_selection"] = from_str(
+        "{contract: {dtype: int64, shape: [selected], batch_layout: {kind: shared}}, \
+         role: {kind: runtime, version: '1.0', role: row_selection}, \
+         source: {kind: application, name: row_selection}, required: false, present_as: has_row_selection}",
+    )?;
+    workflow["inputs"]["later_indices"] = workflow["inputs"]["request.write_indices"].clone();
+    workflow["inputs"]["later_indices"]["source"]["name"] = Yaml::from("later_indices");
+    workflow["inputs"]["expanded_mapping"] = from_str(
+        "{contract: {dtype: int64, shape: [expanded], batch_layout: {kind: request_expanded, axis: 0, factor: 2}}, \
+         role: {kind: opaque}, source: {kind: application, name: expanded_mapping}, required: true}",
+    )?;
+    workflow["outputs"]["expanded_mapping"] = from_str(
+        "{contract: {dtype: int64, shape: [expanded], batch_layout: {kind: request_expanded, axis: 0, factor: 2}}, \
+         role: tensor, stage: pre_adapter}",
+    )?;
+    for cell in ["key_cache", "value_cache"] {
+        workflow["state"][cell]["scope"] = Yaml::from("session");
+        workflow["state"][cell]["release_boundary"] = Yaml::from("session");
+    }
+    for carry in workflow["steps"][0]["carried"].as_sequence_mut().unwrap() {
+        if let Some(cell @ ("key_cache" | "value_cache")) = carry["cell"].as_str() {
+            carry["initial"] = Yaml::from(format!("setup.updated_{cell}"));
+        }
+    }
+    for node in workflow["steps"][0]["steps"].as_sequence_mut().unwrap() {
+        if node["component"].as_str() == Some("model") {
+            node["inputs"]["write_indices"] = Yaml::from("later_indices");
+        }
+    }
+    workflow["steps"].as_sequence_mut().unwrap().push(from_str(
+        "{kind: emit, value: expanded_mapping, output: expanded_mapping, mode: replace}",
+    )?);
+    std::fs::write(
+        root.path().join("inference_metadata.yaml"),
+        serde_yaml::to_string(&metadata)?,
+    )?;
+    let config = EngineConfig {
+        decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        ..Default::default()
+    };
+    let mut tested = Engine::from_dir(root.path(), config.clone())?;
+    let mut control = Engine::from_dir(root.path(), config)?;
+    let turn = |first: &[i64], later: &[i64], selection: Option<&[i64]>| -> anyhow::Result<_> {
+        let mut input = request(&[1, 2, 3, 4, 5, 6], 3, first, &[true, true], 1)?
+            .with_session_id("scatter")
+            .with_input("later_indices", Value::from_slice_i64(later, &[2])?)
+            .with_input(
+                "expanded_mapping",
+                Value::from_slice_i64(&[10, 11, 20, 21], &[4])?,
+            );
+        if let Some(selection) = selection {
+            input = input.with_input(
+                "row_selection",
+                Value::from_slice_i64(selection, &[i64::try_from(selection.len())?])?,
+            );
+        }
+        Ok(input)
+    };
+    for engine in [&mut tested, &mut control] {
+        engine.run_pipeline_retained(turn(&[0, 2], &[1, 3], None)?)?;
+    }
+    let runs = tested.native_component_run_count().unwrap();
+    let Err(error) = tested.run_pipeline_retained(turn(&[6, 7], &[1, 8], Some(&[1, 1, 0]))?) else {
+        anyhow::bail!("later scatter must refuse its out-of-capacity position");
+    };
+    assert!(
+        format!("{error:#}").contains("outside its capacity"),
+        "{error:#}"
+    );
+    assert!(
+        tested.native_component_run_count().unwrap() > runs,
+        "setup and earlier Native work ran before the later scatter was refused"
+    );
+
+    let selection = Some(&[1, 1, 0][..]);
+    let actual = tested.run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?;
+    let expected = control.run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?;
+    assert_eq!(
+        actual["expanded_mapping"].to_vec_i64()?,
+        [20, 21, 20, 21, 10, 11]
+    );
+    for name in [
+        "key_cache",
+        "value_cache",
+        "logits",
+        "cache_lengths",
+        "write_indices",
+        "expanded_mapping",
+    ] {
+        assert_eq!(actual[name].shape(), expected[name].shape(), "{name}");
+        assert_eq!(
+            actual[name].as_raw_bytes()?,
+            expected[name].as_raw_bytes()?,
+            "{name}"
+        );
+    }
+    for name in ["key_cache", "value_cache"] {
+        let cache = actual[name].to_vec_f32()?;
+        assert_eq!(actual[name].shape(), [3, CAPACITY as i64, WIDTH as i64]);
+        assert_eq!(row_slots(&cache, 0), row_slots(&cache, 1), "{name}");
+        assert_ne!(row_slots(&cache, 0), row_slots(&cache, 2), "{name}");
+        assert_eq!(written_slots(&cache, 0), [2, 3, 5], "{name}");
+        assert_eq!(written_slots(&cache, 2), [0, 1, 4], "{name}");
+    }
+    Ok(())
+}
+
 fn engine() -> anyhow::Result<Engine> {
     Engine::from_dir(&package(), EngineConfig::default())
 }

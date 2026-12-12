@@ -116,6 +116,8 @@ impl Engine {
                 NativeSessionState {
                     commit_version: super::model::NativeSessionCommitVersion::initial(),
                     retained_execution: None,
+                    #[cfg(feature = "native-cuda")]
+                    parked_cuda_owner: None,
                     tokens: history.clone(),
                     ngram_checkpoint: None,
                     last_access: stamp,
@@ -154,6 +156,11 @@ impl Engine {
             "Native slot erase requires an admitted host-state participant; select a host-state executor"
         );
         let empty = native.empty_past_snapshot()?;
+        if self.native_active_session.is_some()
+            && self.native_active_session != self.native_default_session
+        {
+            self.retain_active_native_owner()?;
+        }
         let label = self
             .native_active_session
             .or(self.native_default_session)
@@ -169,6 +176,7 @@ impl Engine {
             && let Some(state) = self.native_sessions.get_mut(&id)
         {
             state.tokens.clear();
+            state.retained_execution = None;
             state.ngram_checkpoint = None;
             state.generation = generation.expect("existing default generation was preflighted");
             state.commit_version = super::model::NativeSessionCommitVersion::initial();
@@ -292,6 +300,72 @@ mod tests {
         assert_eq!(&(e.native_sessions[&named].tokens)[..], &(tokens)[..]);
         Ok(())
     }
+    #[test]
+    fn native_slot_owner_admission_precedes_default_dispatch_and_erase() -> anyhow::Result<()> {
+        for operation in ["generate", "cold generate", "prefill", "erase"] {
+            let mut e = engine("tiny-native-random-state")?;
+            e.native_max_sessions = 1;
+            let named = e.create_session()?;
+            e.generate_in_session(named, request())?;
+            let before = e.native_session.as_mut().unwrap().snapshot_past()?;
+            let version = e.native_sessions[&named].commit_version;
+            let dispatch = |e: &mut Engine| -> anyhow::Result<()> {
+                match operation {
+                    "erase" => e.erase_native_slot_state().map(|_| ()),
+                    "prefill" => e
+                        .prefill(crate::config::PrefillRequest {
+                            prompt: request().prompt,
+                            max_context: None,
+                            cold_start: true,
+                        })
+                        .map(|_| ()),
+                    _ => {
+                        let mut request = request();
+                        request.options.cold_start = operation == "cold generate";
+                        e.generate(request).map(|_| ())
+                    }
+                }
+            };
+            let error = super::super::runtime::with_native_owner_admission_hook(
+                |_| anyhow::bail!("injected Native owner admission refusal"),
+                || dispatch(&mut e),
+            )
+            .expect_err(operation);
+            assert!(format!("{error:#}").contains("injected Native owner admission refusal"));
+            assert_eq!(e.native_active_session, Some(named), "{operation}");
+            assert_eq!(e.native_sessions[&named].commit_version, version);
+            let after = e.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.host_contents(), before.host_contents());
+            assert_eq!(after.semantic_contents(), before.semantic_contents());
+
+            dispatch(&mut e)?;
+            if operation == "erase" {
+                let retained = e.native_sessions[&named]
+                    .retained_execution
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(
+                    retained.snapshot().semantic_contents(),
+                    before.semantic_contents()
+                );
+            } else {
+                assert!(!e.native_sessions.contains_key(&named), "{operation}");
+                assert_eq!(e.native_sessions.len(), 1);
+                let mut fresh = engine("tiny-native-random-state")?;
+                dispatch(&mut fresh)?;
+                let actual = e.native_session.as_mut().unwrap().snapshot_past()?;
+                let expected = fresh.native_session.as_mut().unwrap().snapshot_past()?;
+                assert_eq!(
+                    actual.semantic_contents(),
+                    expected.semantic_contents(),
+                    "{operation} must not inherit the evicted owner's RNG cursor"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_slot_cold_start_skips_reuse_and_successful_speculation_retains_cache()
     -> anyhow::Result<()> {

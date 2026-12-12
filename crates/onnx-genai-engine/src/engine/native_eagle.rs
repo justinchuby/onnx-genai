@@ -722,18 +722,47 @@ impl NativeEagleProposal<'_, '_> {
         &self.tokens
     }
     fn rollback(&mut self) -> anyhow::Result<()> {
-        if let Some(undo) = self.undo.take() {
-            self.physical.current.retire_new_payloads(&undo);
-            self.physical.restore(&undo)?;
-        }
+        let result = super::native_state_boundary("EAGLE proposal rollback", || {
+            if let Some(undo) = self.undo.take() {
+                self.physical.current.retire_new_payloads(&undo);
+                self.physical.restore(&undo)?;
+            }
+            Ok(())
+        });
         self.done = true;
-        Ok(())
+        if let Err(error) = &result {
+            self.physical.poisoned = Some(format!(
+                "EAGLE proposal rollback failed: {error:#}; restore the complete owner or reload before retrying"
+            ));
+        }
+        result
     }
     pub(crate) fn abort(mut self) -> anyhow::Result<()> {
         self.rollback()
     }
     pub(crate) fn commit_verified(
         mut self,
+        history: &[TokenId],
+        target: &NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        let result = super::native_state_boundary("Native EAGLE accepted prefix", || {
+            self.prepare_verified(history, target)
+        });
+        if let Err(error) = result {
+            return match self.rollback() {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(error.context(format!(
+                    "Native EAGLE rollback also failed: {rollback:#}; restore the complete owner or reload before retrying"
+                ))),
+            };
+        }
+        self.undo.take();
+        self.done = true;
+        Ok(())
+    }
+
+    fn prepare_verified(
+        &mut self,
         history: &[TokenId],
         target: &NativeDecodeSession,
     ) -> anyhow::Result<()> {
@@ -766,8 +795,6 @@ impl NativeEagleProposal<'_, '_> {
             let recycled = self.start_recycled()?;
             self.physical.restore(&self.replay_start)?;
             if steps.0 == 0 {
-                self.undo.take();
-                self.done = true;
                 return Ok(());
             }
             self.begin_anchor(RetainedEagleAnchorInputs {
@@ -784,9 +811,7 @@ impl NativeEagleProposal<'_, '_> {
                 )?;
             }
         }
-        self.physical.current = self.physical.capture()?;
-        self.undo.take();
-        self.done = true;
+        self.physical.sealed_current_boundary()?;
         Ok(())
     }
     fn start_recycled(
@@ -797,12 +822,9 @@ impl NativeEagleProposal<'_, '_> {
 }
 impl Drop for NativeEagleProposal<'_, '_> {
     fn drop(&mut self) {
-        if !self.done
-            && let Err(error) = self.rollback()
-        {
-            self.physical.poisoned = Some(format!(
-                "automatic Native EAGLE proposal rollback failed: {error:#}"
-            ));
+        if !self.done {
+            // rollback records poison when it cannot restore this owner.
+            let _ = self.rollback();
         }
     }
 }
