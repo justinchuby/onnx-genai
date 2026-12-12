@@ -202,11 +202,13 @@ impl Packed {
                                 activations.push(rows.get(token * slots + slot, &mut [])?);
                             }
                             #[cfg(target_arch = "aarch64")]
-                            let q4k_sdot21 = if bank.is_q4_k() && l.n >= 16 {
-                                crate::kernels::packed_bank::Split21Q4kBatch::prepare(&activations)
-                            } else {
-                                None
-                            };
+                            let mut q4k_sdot21_storage =
+                                crate::kernels::packed_bank::Split21Q4kBatch::new();
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_sdot21 = (bank.is_q4_k()
+                                && l.n >= 16
+                                && q4k_sdot21_storage.prepare_into(&activations))
+                            .then_some(&q4k_sdot21_storage);
                             #[cfg(target_arch = "aarch64")]
                             let q4k_factored = if q4k_sdot21.is_none()
                                 && bank.is_q4_k()
@@ -527,11 +529,11 @@ impl Packed {
                     &heap_rows
                 };
                 #[cfg(target_arch = "aarch64")]
-                let q4k_sdot21 = if bank.is_q4_k() && l.n >= 16 {
-                    crate::kernels::packed_bank::Split21Q4kBatch::prepare(token_rows)
-                } else {
-                    None
-                };
+                let mut q4k_sdot21_storage = crate::kernels::packed_bank::Split21Q4kBatch::new();
+                #[cfg(target_arch = "aarch64")]
+                let q4k_sdot21 =
+                    (bank.is_q4_k() && l.n >= 16 && q4k_sdot21_storage.prepare_into(token_rows))
+                        .then_some(&q4k_sdot21_storage);
                 #[cfg(target_arch = "aarch64")]
                 let q4k_factored = if q4k_sdot21.is_none() && bank.is_q4_k() && l.n >= 16 {
                     crate::kernels::packed_bank::FactoredQ4kBatch::prepare(token_rows)

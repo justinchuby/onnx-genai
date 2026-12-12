@@ -386,9 +386,10 @@ mod tests {
                 );
             }
         }
-        if let Some(batch) = Split21Q4kBatch::prepare(&[&input]) {
+        let mut sdot_batch = Split21Q4kBatch::new();
+        if sdot_batch.prepare_into(&[&input]) {
             let mut actual = vec![f32::NAN; columns];
-            bank.project_q4_k_sdot21_serial(first, &batch, 0, &input, &mut actual);
+            bank.project_q4_k_sdot21_serial(first, &sdot_batch, 0, &input, &mut actual);
             for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
                 let err = (got - want).abs();
                 let tol = 1e-4 + 1e-4 * want.abs();
@@ -401,10 +402,10 @@ mod tests {
         let mut bad = input;
         bad[37] = f32::NAN;
         assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
-        assert!(Split21Q4kBatch::prepare(&[&bad]).is_none());
+        assert!(!sdot_batch.prepare_into(&[&bad]));
         bad[37] = f32::INFINITY;
         assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
-        assert!(Split21Q4kBatch::prepare(&[&bad]).is_none());
+        assert!(!sdot_batch.prepare_into(&[&bad]));
     }
 
     #[test]
