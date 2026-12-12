@@ -84,7 +84,7 @@ impl Executor {
     pub(super) fn exec_host_string_node(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let plan = &self.plan[pi];
