@@ -23,6 +23,231 @@
 use onnx_runtime_ep_plugin::compute::ShapeInference;
 use onnx_runtime_ir::{Attribute, Node, NodeId, ValueId};
 
+fn ggml_node(op: &str, inputs: usize, attrs: &[(&str, Attribute)]) -> Node {
+    let mut node = Node::new(
+        NodeId(0),
+        op,
+        (0..inputs).map(|i| Some(ValueId(i as u32))).collect(),
+        vec![ValueId(100)],
+    );
+    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.version = Some(1);
+    node.attributes = attrs
+        .iter()
+        .map(|(name, value)| ((*name).into(), value.clone()))
+        .collect();
+    node
+}
+
+fn ggml_shapes(
+    node: &Node,
+    inputs: &[(onnx_runtime_ir::DataType, &[usize])],
+) -> Result<Vec<Vec<usize>>, String> {
+    use onnx_runtime_ep_api::{DevicePtr, TensorView};
+    use onnx_runtime_ep_plugin::compute::infer_shapes_for_test;
+
+    // Capability time may know only ranks. Compute must use the actual shapes
+    // without reading tensor values.
+    let shapes: Vec<_> = inputs
+        .iter()
+        .map(|(_, shape)| vec![None; shape.len()])
+        .collect();
+    let rule = ShapeInference::for_node(node, &shapes, 1);
+    assert!(
+        matches!(&rule, ShapeInference::NativeRegistry { shape_operands, .. }
+            if shape_operands.is_empty()),
+        "{} must use metadata-only native inference: {rule:?}",
+        node.op_type
+    );
+    let strides: Vec<Vec<i64>> = inputs
+        .iter()
+        .map(|(_, shape)| vec![1; shape.len()])
+        .collect();
+    let data: Vec<Vec<u8>> = inputs
+        .iter()
+        .map(|(dtype, shape)| vec![0; dtype.byte_size() * shape.iter().product::<usize>()])
+        .collect();
+    let views: Vec<_> = inputs
+        .iter()
+        .zip(&strides)
+        .zip(&data)
+        .map(|(((dtype, shape), strides), data)| {
+            TensorView::new(
+                DevicePtr(data.as_ptr().cast_mut().cast()),
+                *dtype,
+                shape,
+                strides,
+                onnx_runtime_ir::DeviceId::cpu(),
+            )
+        })
+        .collect();
+    infer_shapes_for_test(&rule, &views)
+}
+
+#[test]
+fn lowered_ggml_shape_preserving_families_use_runtime_metadata() {
+    use onnx_runtime_ir::DataType::Float32;
+
+    for op in [
+        "Expm1",
+        "GeluErf",
+        "GeluQuick",
+        "Sgn",
+        "Step",
+        "Trunc",
+        "Xielu",
+        "GroupNorm",
+        "L2Norm",
+        "Norm",
+        "RmsNorm",
+        "RmsNormBack",
+        "RmsNormMul",
+    ] {
+        let arity = if matches!(op, "RmsNormBack" | "RmsNormMul") {
+            2
+        } else {
+            1
+        };
+        let mut attrs = Vec::new();
+        if matches!(
+            op,
+            "GroupNorm" | "L2Norm" | "Norm" | "RmsNorm" | "RmsNormBack" | "RmsNormMul"
+        ) {
+            attrs.push(("epsilon", Attribute::Float(1e-5)));
+        }
+        if op == "GroupNorm" {
+            attrs.push(("groups", Attribute::Int(2)));
+        }
+        if op == "Xielu" {
+            attrs = vec![
+                ("alpha_n", Attribute::Float(1.0)),
+                ("alpha_p", Attribute::Float(1.0)),
+                ("beta", Attribute::Float(0.5)),
+                ("epsilon", Attribute::Float(1e-6)),
+            ];
+        }
+        let node = ggml_node(op, arity, &attrs);
+        for shape in [&[2, 4][..], &[3, 2, 8][..]] {
+            assert_eq!(
+                ggml_shapes(&node, &vec![(Float32, shape); arity]).unwrap(),
+                vec![shape.to_vec()],
+                "{op}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lowered_ggml_geometry_uses_signatures_not_onnx_namesakes() {
+    use onnx_runtime_ir::DataType::{Float32, Int32, Uint8};
+
+    let cases = [
+        (
+            "ArgSort",
+            vec![(Float32, vec![2, 8])],
+            vec![("order", Attribute::Int(1))],
+            vec![2, 8],
+        ),
+        (
+            "TopK",
+            vec![(Float32, vec![2, 8])],
+            vec![("k", Attribute::Int(3))],
+            vec![2, 3],
+        ),
+        ("CountEqual", vec![(Int32, vec![2, 8]); 2], vec![], vec![1]),
+        (
+            "SumRows",
+            vec![(Float32, vec![2, 3, 8])],
+            vec![],
+            vec![2, 3, 1],
+        ),
+        ("Sum", vec![(Float32, vec![2, 8])], vec![], vec![1]),
+        ("Mean", vec![(Float32, vec![2, 8])], vec![], vec![2, 1]),
+        ("ArgMax", vec![(Float32, vec![2, 8])], vec![], vec![2]),
+        ("CumSum", vec![(Float32, vec![2, 8])], vec![], vec![2, 8]),
+        (
+            "GetRowsBack",
+            vec![(Float32, vec![2, 8]), (Int32, vec![2])],
+            vec![("rows", Attribute::Int(5))],
+            vec![5, 8],
+        ),
+        (
+            "RepeatBack",
+            vec![(Float32, vec![4, 6, 8])],
+            vec![("shape", Attribute::Ints(vec![3, 4]))],
+            vec![3, 4],
+        ),
+        (
+            "Im2ColBack",
+            vec![(Float32, vec![1, 3, 3, 18])],
+            vec![
+                ("shape", Attribute::Ints(vec![1, 2, 5, 5])),
+                ("kernel_shape", Attribute::Ints(vec![3, 3])),
+            ],
+            vec![1, 2, 5, 5],
+        ),
+        (
+            "Pool2dBack",
+            vec![(Float32, vec![1, 2, 2, 3]), (Float32, vec![1, 2, 4, 6])],
+            vec![],
+            vec![1, 2, 4, 6],
+        ),
+        (
+            "Upscale",
+            vec![(Float32, vec![1, 2, 3, 4])],
+            vec![
+                ("sizes", Attribute::Ints(vec![1, 2, 6, 8])),
+                ("mode", Attribute::String(b"nearest".to_vec())),
+            ],
+            vec![1, 2, 6, 8],
+        ),
+        (
+            "GgmlPackedAdd",
+            vec![(Uint8, vec![36]), (Float32, vec![2, 32])],
+            vec![
+                ("shape", Attribute::Ints(vec![2, 32])),
+                ("format", Attribute::String(b"gguf:q4_0".to_vec())),
+            ],
+            vec![36],
+        ),
+        (
+            "GgmlPackedCpy",
+            vec![(Float32, vec![2, 32])],
+            vec![
+                ("shape", Attribute::Ints(vec![2, 32])),
+                ("format", Attribute::String(b"gguf:q4_0".to_vec())),
+            ],
+            vec![36],
+        ),
+    ];
+    for (op, inputs, attrs, expected) in cases {
+        let node = ggml_node(op, inputs.len(), &attrs);
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(dtype, shape)| (*dtype, shape.as_slice()))
+            .collect();
+        assert_eq!(ggml_shapes(&node, &inputs).unwrap(), vec![expected], "{op}");
+    }
+
+    let empty_topk = ggml_node("TopK", 1, &[("k", Attribute::Int(0))]);
+    assert_eq!(
+        ggml_shapes(&empty_topk, &[(Float32, &[2, 8])]).unwrap(),
+        vec![vec![2, 0]]
+    );
+    let invalid_topk = ggml_node("TopK", 1, &[("k", Attribute::Int(9))]);
+    let error = ggml_shapes(&invalid_topk, &[(Float32, &[2, 8])]).unwrap_err();
+    assert!(error.contains("exceeds row width"), "{error}");
+
+    let mut onnx_topk = ggml_node("TopK", 2, &[]);
+    onnx_topk.domain.clear();
+    onnx_topk.version = Some(11);
+    onnx_topk.outputs.push(Some(ValueId(101)));
+    assert!(matches!(
+        ShapeInference::for_node(&onnx_topk, &[vec![None, None], vec![Some(1)]], 2),
+        ShapeInference::TopK { legacy_k: None, .. }
+    ));
+}
+
 #[test]
 fn linear_attention_plugin_shape_admission_uses_resolved_schema_revision() {
     let input_shapes = vec![vec![Some(1), Some(2), Some(4)]; 3];
