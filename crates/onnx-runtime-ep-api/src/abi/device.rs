@@ -342,7 +342,6 @@ pub(super) struct InvocationStream {
 }
 
 impl InvocationStream {
-    #[allow(dead_code)] // No producer acquisition API yet.
     pub(super) fn validate_external_device_range(
         &self,
         runtime: &Arc<PluginRuntime>,
@@ -1008,6 +1007,11 @@ fn compute_and_flush(
 enum SubmissionInput<'a> {
     Staged(HostOrtValue),
     Resident(&'a HostOrtValue),
+    // The closure owns the producer and its code image before acquisition.
+    // It must order producer work on the given stream and return the address
+    // of a stable, nonaliasing view matching the compiled input spec.
+    #[allow(dead_code)] // No public producer adapter yet.
+    External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
 enum SubmissionCompletion {
@@ -1073,9 +1077,15 @@ fn submit(
     }
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
+    let mut producers = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
+            SubmissionInput::External(producer) => {
+                producers.push((index, producer));
+                device_inputs.push(None);
+                continue;
+            }
             SubmissionInput::Resident(value) => {
                 let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                     unreachable!("resident tensor owns a Device allocation");
@@ -1128,7 +1138,69 @@ fn submit(
         }));
     }
     let state = State::create(shared)?;
+    context.stream = stream;
+    if !producers.is_empty() {
+        let stream = context.stream.as_ref().ok_or_else(|| {
+            kernel_error("external producer requires a stream-aware Device invocation")
+        })?;
+        let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
+        let handle = unsafe { get_handle(stream.raw) } as usize;
+        if handle == 0 {
+            return Err(kernel_error(
+                "external producer requires a non-null native invocation stream",
+            ));
+        }
+        let acquired = (|| {
+            for (index, producer) in &mut producers {
+                let index = *index;
+                let spec = &contract.inputs[index];
+                let address =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(handle)))
+                        .map_err(|_| {
+                        kernel_error("external producer panicked during stream acquisition")
+                    })??;
+                let stream = context.stream.as_ref().expect("retained stream");
+                stream.validate_external_device_range(runtime, address, spec.len)?;
+                let ptr = ptr::without_provenance_mut(address);
+                let scratch = context
+                    .device_scratch
+                    .as_mut()
+                    .expect("stream scratch")
+                    .get_mut();
+                if !scratch.live.insert(ptr) {
+                    return Err(kernel_error(
+                        "external producer address aliases another invocation binding",
+                    ));
+                }
+                context.device_inputs_mut()[index] =
+                    Some(spec.value(HostOrtValueStorage::ExternalDevice {
+                        ptr,
+                        len: spec.len,
+                        info: boundary.info,
+                    })?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = acquired {
+            return match context
+                .stream
+                .as_ref()
+                .expect("retained stream")
+                .flush(shared.index)
+            {
+                Ok(()) => Err(error),
+                Err(fence) => Err(quarantine_submission(
+                    &mut quarantined,
+                    (state, context, producers),
+                    kernel_error(format!(
+                        "{error}; fencing external acquisition failed: {fence}"
+                    )),
+                )),
+            };
+        }
+    }
     let submitted = (|| {
+        let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
             for (index, src) in &uploads {
                 transfer
@@ -1168,7 +1240,7 @@ fn submit(
     if let Err(error) = submitted {
         return Err(quarantine_submission(
             &mut quarantined,
-            (state, context, transfer, uploads, completion),
+            (state, context, transfer, uploads, completion, producers),
             error,
         ));
     }
@@ -1392,6 +1464,7 @@ mod tests {
             api: ort::OrtSyncStreamImpl,
             pending: [*mut u32; 2],
             scratch: *mut u32,
+            producer: *mut u32,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1403,6 +1476,15 @@ mod tests {
             }
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
             let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
+            let producer = unsafe { (*raw.cast::<Stream>()).producer };
+            if !producer.is_null() {
+                if unsafe { *producer } != 42 {
+                    return status_error("external producer was not retained through flush");
+                }
+                if pending[0].is_null() {
+                    return ptr::null_mut();
+                }
+            }
             if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
                 return status_error("fake compute scratch was not retained through flush");
             }
@@ -1434,6 +1516,7 @@ mod tests {
                     },
                     pending: [ptr::null_mut(); 2],
                     scratch: ptr::null_mut(),
+                    producer: ptr::null_mut(),
                 }))
                 .cast();
             }
@@ -1549,7 +1632,7 @@ mod tests {
                 }
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
-                    HostOrtValueStorage::Resident(_)
+                    HostOrtValueStorage::Resident(_) | HostOrtValueStorage::ExternalDevice { .. }
                 ) {
                     let mut writable = ptr::null_mut();
                     let status = api.GetTensorMutableData.unwrap()(input.cast_mut(), &mut writable);
@@ -1851,6 +1934,82 @@ mod tests {
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/external_device_range.c");
+            let dylib = std::env::temp_dir().join(format!(
+                "nxrt-external-device-range-{}.so",
+                std::process::id()
+            ));
+            assert!(
+                std::process::Command::new("cc")
+                    .args(["-shared", "-fPIC"])
+                    .arg(fixture)
+                    .arg("-o")
+                    .arg(&dylib)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let library = unsafe { libloading::Library::new(&dylib) }.unwrap();
+            std::fs::remove_file(&dylib).unwrap();
+            let image = super::super::code::NativeCodeImage::new(library);
+            for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut exact = runtime(&mut factory, &mut ep, boundary());
+                exact.lib = image.clone();
+                let exact = Arc::new(exact);
+                let shared = shared(exact.clone(), 0);
+                let mut value = Rc::new(42_u32);
+                let address = Rc::get_mut(&mut value).unwrap() as *mut u32;
+                let weak = Rc::downgrade(&value);
+                let producer = SubmissionInput::External(Box::new(move |handle| {
+                    assert_eq!(*value, 42);
+                    unsafe { (*(handle as *mut Stream)).producer = address };
+                    if error {
+                        Err(kernel_error("fake producer enqueued then failed"))
+                    } else {
+                        Ok(address as usize)
+                    }
+                }));
+                FAIL_FLUSH.store(fail_fence, std::sync::atomic::Ordering::Relaxed);
+                let result = submit(
+                    &shared,
+                    shared.device_contract.as_ref().unwrap(),
+                    vec![producer],
+                    SubmissionCompletion::Resident,
+                    |_| Ok(()),
+                );
+                FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    *exact.device.as_ref().unwrap().quarantined.lock().unwrap(),
+                    fail_fence
+                );
+                assert_eq!(weak.strong_count(), usize::from(fail_fence));
+                if error || fail_fence {
+                    let message = result.err().unwrap().to_string();
+                    if error {
+                        assert!(
+                            message.contains("fake producer enqueued then failed"),
+                            "{message}"
+                        );
+                    }
+                    if fail_fence {
+                        assert!(
+                            message.contains("fake flush could not prove completion"),
+                            "{message}"
+                        );
+                    }
+                } else {
+                    let outputs = result.unwrap();
+                    let HostOrtValueStorage::Device(buffer) = &outputs[0].storage else {
+                        unreachable!()
+                    };
+                    assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 43);
+                }
+            }
+        }
         unsafe { memory_info::release(memory) };
     }
 
