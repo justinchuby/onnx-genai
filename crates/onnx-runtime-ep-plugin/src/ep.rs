@@ -1671,15 +1671,14 @@ fn ep_compile_inner(
         let mut sealed_slots = std::collections::HashMap::new();
         if owns_initializers {
             let result = unsafe {
-                reader.with_weight_bytes(
-                    graph_ptr,
-                    &owned_initializers,
-                    |id, dtype, dims, bytes| {
-                        let slot = sealed.push_sealed(&exported.ep, dtype, dims, bytes)?;
-                        sealed_slots.insert(id, slot);
-                        Ok(())
-                    },
-                )
+                reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
+                    sealed = crate::weights::BoundWeights::bind_sealed(
+                        &exported.ep,
+                        weights,
+                        &mut sealed_slots,
+                    )?;
+                    Ok(())
+                })
             };
             if let Err(reason) = result {
                 cleanup_partial_infos(out_infos, i);

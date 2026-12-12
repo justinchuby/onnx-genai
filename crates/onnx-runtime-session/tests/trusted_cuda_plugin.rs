@@ -204,6 +204,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         graph.opset_imports.insert(String::new(), 13);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
         let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        let next_bias = graph.create_named_value("next_bias", DataType::Float32, static_shape([1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
         let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
         graph.add_input(x);
@@ -213,7 +214,15 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Float32,
                 vec![1],
-                2_f32.to_le_bytes().to_vec(),
+                1_f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        graph.set_initializer(
+            next_bias,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                3_f32.to_le_bytes().to_vec(),
             ))),
         );
         graph.insert_node(Node::new(
@@ -225,7 +234,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         graph.insert_node(Node::new(
             NodeId(1),
             "Add",
-            vec![Some(y), Some(bias)],
+            vec![Some(y), Some(next_bias)],
             vec![z],
         ));
         graph

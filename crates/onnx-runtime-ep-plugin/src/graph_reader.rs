@@ -12,6 +12,13 @@ use std::sync::Arc;
 use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
 
+pub(crate) struct BorrowedWeight<'a> {
+    pub id: ValueId,
+    pub dtype: DataType,
+    pub dims: Vec<usize>,
+    pub bytes: &'a [u8],
+}
+
 // A cold-path optimization budget, not a restriction on executable tensors.
 const MAX_METADATA_BYTES: usize = 512;
 const MAX_METADATA_RANK: usize = 64;
@@ -686,7 +693,7 @@ impl OutboundGraphReader {
         &self,
         graph: *const ort::OrtGraph,
         ids: &[ValueId],
-        upload: impl FnMut(ValueId, DataType, Vec<usize>, &[u8]) -> Result<(), String>,
+        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<(), String>,
     ) -> Result<(), String> {
         unsafe { self.with_weight_bytes_from_api(crate::status::host_api(), graph, ids, upload) }
     }
@@ -696,7 +703,7 @@ impl OutboundGraphReader {
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         ids: &[ValueId],
-        mut upload: impl FnMut(ValueId, DataType, Vec<usize>, &[u8]) -> Result<(), String>,
+        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut pending = ids
             .iter()
@@ -710,6 +717,7 @@ impl OutboundGraphReader {
                 Ok((name, id))
             })
             .collect::<Result<HashMap<_, _>, String>>()?;
+        let mut weights = Vec::with_capacity(ids.len());
         for info in unsafe { Self::initializer_infos(api, graph) }? {
             let mut name = ptr::null();
             Self::check(unsafe {
@@ -737,8 +745,12 @@ impl OutboundGraphReader {
                 })?;
             // The initializer OrtValue is borrowed from the callback graph.
             let bytes = unsafe { std::slice::from_raw_parts(data, layout.bytes) };
-            upload(id, layout.dtype, layout.dims, bytes)
-                .map_err(|error| format!("initializer '{name}': {error}"))?;
+            weights.push(BorrowedWeight {
+                id,
+                dtype: layout.dtype,
+                dims: layout.dims,
+                bytes,
+            });
         }
         if !pending.is_empty() {
             return Err(format!(
@@ -746,7 +758,7 @@ impl OutboundGraphReader {
                 pending.keys()
             ));
         }
-        Ok(())
+        upload(weights)
     }
 
     /// An absent slot can still have an authoritative ORT element type.
@@ -2156,22 +2168,31 @@ mod tests {
         assert_eq!(reader.ownable_partition_initializers(), Some(vec![weight]));
         let mut uploads = 0;
         unsafe {
-            reader.with_weight_bytes_from_api(
-                &api,
-                info.cast(),
-                &[weight],
-                |id, dtype, dims, bytes| {
-                    assert_eq!((id, dtype, dims), (weight, DataType::Float32, vec![256]));
-                    assert_eq!(bytes.len(), 1024);
-                    assert_eq!(
-                        bytes.as_ptr(),
-                        large.data[1..].as_ptr(),
-                        "Compile borrows original storage"
-                    );
-                    uploads += 1;
-                    Ok(())
-                },
-            )
+            reader.with_weight_bytes_from_api(&api, info.cast(), &[weight], |weights| {
+                let [
+                    BorrowedWeight {
+                        id,
+                        dtype,
+                        dims,
+                        bytes,
+                    },
+                ] = weights.as_slice()
+                else {
+                    panic!("expected exactly one borrowed initializer");
+                };
+                assert_eq!(
+                    (*id, *dtype, dims.as_slice()),
+                    (weight, DataType::Float32, &[256][..])
+                );
+                assert_eq!(bytes.len(), 1024);
+                assert_eq!(
+                    bytes.as_ptr(),
+                    large.data[1..].as_ptr(),
+                    "Compile borrows original storage"
+                );
+                uploads += 1;
+                Ok(())
+            })
         }
         .unwrap();
         assert_eq!(uploads, 1);

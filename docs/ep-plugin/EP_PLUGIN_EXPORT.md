@@ -67,8 +67,8 @@ nested graphs. Capability discovery uses declarations, not initializer values. T
 supported immutable host payloads are nonempty fixed-width tensors with
 addressable storage and rank at most 64. The 512-byte optimization metadata
 limit does not constrain weights. Compile borrows each required initializer
-from the callback graph for synchronous upload into sealed, host-funded CUDA
-storage without a host staging copy; Compute
+from the callback graph for synchronous upload into aligned slots of one
+sealed, host-funded CUDA arena without a host staging copy; Compute
 receives only caller inputs and binds the retained constants by routing slot.
 Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.

@@ -166,51 +166,64 @@ impl WeightPlan {
         Ok(BoundWeights {
             arena: Some(arena),
             descriptors,
-            sealed: Vec::new(),
+            sealed: None,
         })
     }
 }
 
 impl BoundWeights {
-    pub(crate) fn push_sealed(
-        &mut self,
+    pub(crate) fn bind_sealed(
         provider: &EpHandle,
-        dtype: DataType,
-        dims: Vec<usize>,
-        payload: &[u8],
-    ) -> Result<usize, String> {
-        let strides = onnx_runtime_ir::compute_contiguous_strides(&dims)
-            .map_err(|error| format!("governed initializer strides: {error}"))?;
+        weights: Vec<crate::graph_reader::BorrowedWeight<'_>>,
+        slots: &mut HashMap<ValueId, usize>,
+    ) -> Result<Self, String> {
+        let mut size = 0usize;
+        let mut parts = Vec::with_capacity(weights.len());
+        let mut descriptors = Vec::with_capacity(weights.len());
+        for crate::graph_reader::BorrowedWeight {
+            id,
+            dtype,
+            dims,
+            bytes,
+        } in weights
+        {
+            let offset = size
+                .checked_next_multiple_of(ALIGNMENT)
+                .ok_or("governed initializer alignment overflows; reduce partition weights")?;
+            size = offset
+                .checked_add(bytes.len())
+                .ok_or("governed initializer arena size overflows; reduce partition weights")?;
+            let strides = onnx_runtime_ir::compute_contiguous_strides(&dims)
+                .map_err(|error| format!("governed initializer {id:?} strides: {error}"))?;
+            slots.insert(id, descriptors.len());
+            parts.push((offset, bytes));
+            descriptors.push(WeightDescriptor {
+                dtype,
+                dims,
+                strides,
+                offset,
+            });
+        }
         let (owner, device) = provider
             .with(|ep| {
-                ep.upload_sealed_constant(payload, ALIGNMENT)
+                ep.upload_sealed_constant_parts(size, ALIGNMENT, &parts)
                     .map(|owner| (owner, ep.device_id()))
             })
-            .map_err(|error| {
-                format!(
-                    "upload {}-byte governed initializer: {error}",
-                    payload.len()
-                )
-            })?;
+            .map_err(|error| format!("upload {size}-byte governed initializer arena: {error}"))?;
         if owner.device() != device
-            || owner.len() != payload.len()
+            || owner.len() != size
             || owner.ptr().0.is_null()
             || !(owner.ptr().0 as usize).is_multiple_of(ALIGNMENT)
         {
             return Err(format!(
-                "provider returned invalid sealed initializer storage: expected {} bytes aligned to {ALIGNMENT} on {device:?}; inspect the governed upload contract",
-                payload.len()
+                "provider returned invalid sealed initializer storage: expected {size} bytes aligned to {ALIGNMENT} on {device:?}; inspect the governed upload contract",
             ));
         }
-        let slot = self.descriptors.len();
-        self.descriptors.push(WeightDescriptor {
-            dtype,
-            dims,
-            strides,
-            offset: 0,
-        });
-        self.sealed.push(owner);
-        Ok(slot)
+        Ok(Self {
+            arena: None,
+            descriptors,
+            sealed: Some(owner),
+        })
     }
 }
 
@@ -249,7 +262,7 @@ impl Drop for WeightArena {
 pub(crate) struct BoundWeights {
     arena: Option<WeightArena>,
     descriptors: Vec<WeightDescriptor>,
-    sealed: Vec<Arc<dyn SealedDeviceAllocation>>,
+    sealed: Option<Arc<dyn SealedDeviceAllocation>>,
 }
 
 impl BoundWeights {
@@ -263,7 +276,7 @@ impl BoundWeights {
             None => {
                 let owner = self
                     .sealed
-                    .get(index)
+                    .as_ref()
                     .ok_or("fusion weights have no retained backing; recreate the session")?;
                 (owner.ptr(), owner.device())
             }
