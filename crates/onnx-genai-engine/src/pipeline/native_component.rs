@@ -570,10 +570,19 @@ impl NativeComponentSet {
         );
         for name in names {
             if let Some(native) = self.components.get(name) {
+                self.require_component_host_arena(name)?;
                 let funding=native.private_host_funding.as_ref().with_context(||format!("Native component '{name}' has no governed ordinary Host funding for private invocation storage; load with the Engine Host/process authority"))?;
                 native.session.validate_temporary_host_arena(funding).with_context(||format!("validate private working storage for Native component '{name}' before model execution"))?;
             }
         }
+        Ok(())
+    }
+
+    fn require_component_host_arena(&self, component: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self.reload.device, NativeDecodeDevice::TrustedDevicePlugin(_)),
+            "trusted Device component '{component}' cannot use private Host arenas; select a Host plugin or reusable workflow storage"
+        );
         Ok(())
     }
 
@@ -590,6 +599,9 @@ impl NativeComponentSet {
         observation: Option<&super::execution_observation::ProviderObservation>,
         input_lifetime: NativeHostInvocationStorage,
     ) -> anyhow::Result<Vec<(String, Value)>> {
+        if matches!(input_lifetime, NativeHostInvocationStorage::PrivateScratch) {
+            self.require_component_host_arena(component)?;
+        }
         let cuda_ordinal = self.cuda_ordinal;
         let (produced, device_inputs, device_outputs) = {
             let native = self.components.get_mut(component).with_context(|| {
@@ -1205,6 +1217,9 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
         NativeDecodeDevice::Plugin { provider_name, .. } => {
             format!("native-plugin:{provider_name}")
         }
+        NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
+            format!("native-plugin:{}", plugin.provider_name())
+        }
         NativeDecodeDevice::HybridExperts {
             provider_name,
             device_label,
@@ -1323,6 +1338,14 @@ fn load_native_component(
                  lacks the `native-cuda` feature. Rebuild with --features native-cuda, or select \
                  the CPU native device / the ORT backend."
             );
+        }
+        NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
+            let ep = plugin.execution_provider(Arc::clone(&cpu)).with_context(|| {
+                format!("initialize the trusted Device plugin for component '{component}'")
+            })?;
+            builder = builder
+                .device(DevicePreference::Cpu)
+                .execution_provider(Arc::new(ep));
         }
         NativeDecodeDevice::Plugin {
             library,

@@ -1,5 +1,6 @@
 //! Execution-side Prometheus observations. This authority outlives model unload
 //! and transaction rollback; HTTP publication never creates compute events.
+
 use std::{
     cell::RefCell,
     marker::PhantomData,
@@ -10,6 +11,120 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Snapshot of the native CUDA backend's process-wide weight-offload counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaOffloadSnapshot {
+    pub page_ins: u64,
+    pub hits: u64,
+    pub evictions: u64,
+    pub materialize_ns: u64,
+    pub htod_ns: u64,
+    pub admit_sync_ns: u64,
+    pub staging_fill_bytes: u64,
+    pub staging_fill_regions: u64,
+    pub staging_fill_calls: u64,
+    pub materialize_fallback_calls: u64,
+    pub htod_bytes: u64,
+    pub vram_alloc_ns: u64,
+    pub vram_free_ns: u64,
+    pub budget_bytes: u64,
+    pub peak_resident_bytes: u64,
+    pub content_resident_bytes: u64,
+    pub mapped_physical_bytes: u64,
+    pub physical_owned_bytes: u64,
+    pub zero_copy_bytes: u64,
+    pub zero_copy_reads: u64,
+    pub zero_copy_binds: u64,
+    pub host_registered_bytes: u64,
+    pub hit_bytes: u64,
+    pub bypassed_page_ins: u64,
+    pub bypassed_page_in_bytes: u64,
+    pub vram_free_sync_ns: u64,
+    pub pinned_alloc_calls: u64,
+    pub pinned_reuses: u64,
+    pub byte_hit_rate: Option<f64>,
+    pub zero_copy_byte_hit_rate: Option<f64>,
+    pub bypassed_byte_share: Option<f64>,
+}
+
+/// Read the native CUDA backend's current weight-offload counters.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_offload_stats() -> CudaOffloadSnapshot {
+    let stats = onnx_runtime_ep_cuda::global_offload_stats();
+    CudaOffloadSnapshot {
+        page_ins: stats.page_ins,
+        hits: stats.hits,
+        evictions: stats.evictions,
+        materialize_ns: stats.materialize_ns,
+        htod_ns: stats.htod_ns,
+        admit_sync_ns: stats.admit_sync_ns,
+        staging_fill_bytes: stats.staging_fill_bytes,
+        staging_fill_regions: stats.staging_fill_regions,
+        staging_fill_calls: stats.staging_fill_calls,
+        materialize_fallback_calls: stats.materialize_fallback_calls,
+        htod_bytes: stats.htod_bytes,
+        vram_alloc_ns: stats.vram_alloc_ns,
+        vram_free_ns: stats.vram_free_ns,
+        budget_bytes: stats.budget_bytes,
+        peak_resident_bytes: stats.peak_resident_bytes,
+        content_resident_bytes: stats.content_resident_bytes,
+        mapped_physical_bytes: stats.mapped_physical_bytes,
+        physical_owned_bytes: stats.physical_owned_bytes,
+        zero_copy_bytes: stats.zero_copy_bytes,
+        zero_copy_reads: stats.zero_copy_reads,
+        zero_copy_binds: stats.zero_copy_binds,
+        host_registered_bytes: stats.host_registered_bytes,
+        hit_bytes: stats.hit_bytes,
+        bypassed_page_ins: stats.bypassed_page_ins,
+        bypassed_page_in_bytes: stats.bypassed_page_in_bytes,
+        vram_free_sync_ns: stats.vram_free_sync_ns,
+        pinned_alloc_calls: stats.pinned_alloc_calls,
+        pinned_reuses: stats.pinned_reuses,
+        byte_hit_rate: stats.byte_hit_rate(),
+        zero_copy_byte_hit_rate: stats.zero_copy_byte_hit_rate(),
+        bypassed_byte_share: stats.bypassed_byte_share(),
+    }
+}
+
+/// Reset the process-wide CUDA weight-offload measurement window.
+#[cfg(feature = "native-cuda")]
+pub fn reset_cuda_offload_stats() {
+    onnx_runtime_ep_cuda::reset_global_offload_stats();
+}
+
+/// Return the number of pinned weight keys and their total bytes.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_pinned_hot_set() -> (u64, u64) {
+    onnx_runtime_ep_cuda::pinned_hot_set()
+}
+
+/// One key in the process-wide CUDA weight-paging trace.
+#[cfg(feature = "native-cuda")]
+pub struct CudaWeightPagingKeySnapshot {
+    pub key: u64,
+    pub len: u64,
+    pub reads: u64,
+    pub hits: u64,
+    pub retained_page_ins: u64,
+    pub bypass_page_ins: u64,
+}
+
+/// Read the CUDA weight-paging trace in descending order of bypassed bytes.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_weight_paging_key_trace() -> Vec<CudaWeightPagingKeySnapshot> {
+    onnx_runtime_ep_cuda::weight_paging_key_trace()
+        .into_iter()
+        .map(|(key, row)| CudaWeightPagingKeySnapshot {
+            key,
+            len: row.len,
+            reads: row.reads(),
+            hits: row.hits,
+            retained_page_ins: row.retained_page_ins,
+            bypass_page_ins: row.bypass_page_ins,
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionClass {

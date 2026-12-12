@@ -31,6 +31,21 @@ platform path list of absolute wheel roots (for example, Python site-packages
 directories). This must be configured before the first probe; it does not
 invalidate already loaded CUDA libraries or modify the process environment.
 
+Rust hosts can opt into device execution with
+`PluginExecutionProvider::new_trusted_device`. The caller must verify the
+plugin's documented stream, completion, and resource-lifetime guarantees.
+This entry point disables CPU fallback and can explicitly allow plugins to
+report hardware when the host supplies no device candidates. The ordinary
+constructor still uses the Host profile.
+
+For Native Engine workflows, set `EngineConfig::native_device` to
+`NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
+`unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
+Session path for complete, static, stateless components with synchronous Host
+input and output staging. Decoder state, portable state files and private Host
+arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
+Host profile even when `require_full_graph` is set.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.

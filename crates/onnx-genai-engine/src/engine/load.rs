@@ -686,7 +686,7 @@ impl Engine {
             "model directory {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select an original GGUF instead of an authored package",
             model_dir.display()
         );
-        let config = admit_startup_lora_backend(admit_hybrid_expert_backend(config)?)?;
+        let config = admit_startup_lora_backend(admit_native_only_device_backend(config)?)?;
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -865,7 +865,7 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        let config = admit_hybrid_expert_backend(config)?;
+        let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
         let (config, shared_kv) = {
@@ -887,6 +887,7 @@ impl Engine {
                 config.native_decode_batch = Some(1);
                 let device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
+                device.require_retained_state_support()?;
                 let mut initial_device = device.clone();
                 let crate::NativeDecodeDevice::Plugin {
                     require_full_graph: true,
@@ -1098,6 +1099,7 @@ impl Engine {
             {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
+                native_device.require_retained_state_support()?;
                 // An imported GGUF retains original keyed mappings under its
                 // admitted Host authority, including with unscoped plugins.
                 let domain = if prepared.is_imported() {
@@ -1885,7 +1887,7 @@ impl Engine {
         let governed_physical_pool = uses_governed_physical_pool(
             cuda_offload_resolution,
             dynamic_lending_enabled(),
-            onnx_runtime_ep_cuda::vmm_allocator::production_physical_pool_enabled(),
+            onnx_runtime_cuda_memory::vmm_allocator::production_physical_pool_enabled(),
         );
         #[cfg(feature = "native-cuda")]
         let weight_reservation_bytes = cuda_weight_startup_reservation(
@@ -3022,6 +3024,7 @@ fn native_device_domain(
 ) -> DeviceCompatibilityDomain {
     match device {
         crate::native_decode::NativeDecodeDevice::Cpu
+        | crate::native_decode::NativeDecodeDevice::TrustedDevicePlugin(_)
         | crate::native_decode::NativeDecodeDevice::HybridExperts { .. }
         | crate::native_decode::NativeDecodeDevice::Plugin {
             plugin_host_resources: Some(_),

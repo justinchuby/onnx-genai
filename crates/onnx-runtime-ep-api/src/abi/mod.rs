@@ -41,6 +41,7 @@ pub use session_options::PluginSessionOptions;
 pub mod shared_tensor;
 mod weights;
 
+pub use device::{PluginDeviceInput, PluginDeviceTensor};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
@@ -175,12 +176,16 @@ impl PluginLibrary {
 
     /// Opt in to opaque device I/O for a complete, static, stateless partition.
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
+    /// Immutable dense initializers are available in Compile, not Compute.
     ///
     /// # Safety
+    /// If claiming with `drop_constant_initializers`, the plugin must copy or
+    /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
-    /// The selected plugin must order its synchronous readback after the sole
-    /// output's producer on the calling thread. For an admitted partition it
+    /// A single-output plugin without stream support must order its synchronous
+    /// readback after the output's producer on the calling thread. Multiple
+    /// outputs require a stream completion proof. For an admitted partition it
     /// must not retain or use boundary allocations or Compute state in any
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
@@ -502,10 +507,27 @@ impl PluginExecutionPlan {
         };
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
+        if device_contract.is_some()
+            && !graph.initializers.is_empty()
+            && !support.owns_initializers_for_complete_claim()
+        {
+            return Err(device::kernel_error(
+                "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
+            ));
+        }
         let mut claims = support.into_claims(graph, EpId(0));
+        if device_contract.is_some() {
+            for claim in &mut claims {
+                claim
+                    .input_values
+                    .retain(|id| !graph.initializers.contains_key(id));
+            }
+        }
         if device_contract.is_some()
             && (claims.len() != 1
-                || claims[0].node_ids.len() != 1
+                || claims[0].node_ids.len() != graph.nodes.len()
+                || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
+                    != graph.nodes.keys().collect::<HashSet<_>>()
                 || claims[0].input_values != graph.inputs
                 || claims[0].output_values != graph.outputs)
         {
@@ -603,11 +625,6 @@ impl PluginExecutionPlan {
                 })?,
             );
         }
-        // Install before Compile, including its failure/partial-info cleanup.
-        // No source owner holds a Runtime/Plan back-reference.
-        for subgraph in &subgraphs {
-            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
-        }
         let mut graph_ptrs: Vec<*const ort::OrtGraph> =
             subgraphs.iter().map(HostGraph::as_ort_graph).collect();
         let mut fused_ptrs: Vec<*const ort::OrtNode> = fused_nodes
@@ -629,6 +646,11 @@ impl PluginExecutionPlan {
                 ep_context_nodes.as_mut_ptr(),
             )
         };
+        // Retain payloads requested during Compile before any error path can
+        // release partially created compute infos.
+        for subgraph in &subgraphs {
+            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
+        }
         runtime.compute_infos = infos
             .iter()
             .copied()

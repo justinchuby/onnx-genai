@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use onnx_runtime_ep_cuda::deferred_release::{
+use onnx_runtime_cuda_memory::deferred_release::{
     CudaDeferredReleaseQueue, DeferredActionOutcome, DeferredReleaseAction, ReleaseFence,
     ReleaseFenceSource, RetainedOwnership,
 };

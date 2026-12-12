@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use onnx_genai_bench::{fixture_path, synthetic_decoder};
+use onnx_genai_engine::execution_metrics::{
+    CudaOffloadSnapshot, cuda_offload_stats, cuda_pinned_hot_set, cuda_weight_paging_key_trace,
+    reset_cuda_offload_stats,
+};
 use onnx_genai_engine::logits::{
     MinPProcessor, PenaltiesProcessor, TemperatureProcessor, TopKProcessor, TopPProcessor,
 };
@@ -19,6 +23,7 @@ use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::Tokenizer;
 use onnx_genai_model_io::Value;
 use onnx_genai_ort::{available_execution_providers, profile};
+use onnx_runtime_ep_api::RawDeviceAllocationSiteStats;
 use onnx_runtime_session::InferenceSession;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.
@@ -936,8 +941,8 @@ fn print_cuda_observability(
 
 fn print_raw_allocation_profile(
     label: &str,
-    sites: &[onnx_runtime_ep_cuda::CudaRawAllocationSiteStats],
-    before: Option<&[onnx_runtime_ep_cuda::CudaRawAllocationSiteStats]>,
+    sites: &[RawDeviceAllocationSiteStats],
+    before: Option<&[RawDeviceAllocationSiteStats]>,
 ) {
     let mut deltas = sites
         .iter()
@@ -947,7 +952,7 @@ fn print_raw_allocation_profile(
                     .iter()
                     .find(|prior| prior.file == site.file && prior.line == site.line)
             });
-            let delta = onnx_runtime_ep_cuda::CudaRawAllocationSiteStats {
+            let delta = RawDeviceAllocationSiteStats {
                 file: site.file,
                 line: site.line,
                 requests: site
@@ -1013,7 +1018,7 @@ fn print_raw_allocation_profile(
     }
 }
 
-fn weight_offload_hit_rate(stats: &onnx_runtime_ep_cuda::GlobalOffloadStats) -> Option<f64> {
+fn weight_offload_hit_rate(stats: &CudaOffloadSnapshot) -> Option<f64> {
     let lookups = stats.page_ins.saturating_add(stats.hits);
     (lookups > 0).then(|| stats.hits as f64 / lookups as f64 * 100.0)
 }
@@ -1030,10 +1035,7 @@ fn per_emitted_token(total: u64, emitted_tokens: u64) -> Option<f64> {
     (emitted_tokens > 0).then(|| total as f64 / emitted_tokens as f64)
 }
 
-fn print_weight_offload_amortization(
-    stats: &onnx_runtime_ep_cuda::GlobalOffloadStats,
-    emitted_tokens: u64,
-) {
+fn print_weight_offload_amortization(stats: &CudaOffloadSnapshot, emitted_tokens: u64) {
     let fmt = |value: Option<f64>| {
         value
             .map(|ratio| format!("{ratio:.1}"))
@@ -1054,7 +1056,7 @@ fn print_weight_offload_amortization(
 }
 
 fn print_weight_offload_observability(emitted_tokens: u64) {
-    let stats = onnx_runtime_ep_cuda::global_offload_stats();
+    let stats = cuda_offload_stats();
     let hit_rate = weight_offload_hit_rate(&stats)
         .map(|rate| format!("{rate:.2}%"))
         .unwrap_or_else(|| "n/a".to_string());
@@ -1062,21 +1064,21 @@ fn print_weight_offload_observability(emitted_tokens: u64) {
     // count-based rate weights a 10 KiB norm like an 11 MiB projection, so it can
     // improve while streamed bytes get worse (#857, #837 item 3).
     let byte_hit_rate = stats
-        .byte_hit_rate()
+        .byte_hit_rate
         .map(|rate| format!("{:.2}%", rate * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
     // When the hybrid reads cold weights zero-copy in place, those bytes never
     // appear in htod traffic, so byte_hit_rate() falsely reads ~100%. Include
     // zero-copy PCIe traffic in the denominator for an honest residency figure.
     let zero_copy_byte_hit_rate = stats
-        .zero_copy_byte_hit_rate()
+        .zero_copy_byte_hit_rate
         .map(|rate| format!("{:.2}%", rate * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
     // Byte-weighted attribution of the bypass count: what share of streamed
     // bytes is bypass traffic that residency policy keeps no benefit from and
     // re-streams every step (#837 item 3).
     let bypassed_byte_share = stats
-        .bypassed_byte_share()
+        .bypassed_byte_share
         .map(|rate| format!("{:.2}%", rate * 100.0))
         .unwrap_or_else(|| "n/a".to_string());
     println!(
@@ -1124,7 +1126,7 @@ fn print_weight_offload_observability(emitted_tokens: u64) {
         stats.pinned_alloc_calls, stats.pinned_reuses, htod_gbps
     );
     print_weight_paging_key_trace(emitted_tokens);
-    let (pinned_keys, pinned_bytes) = onnx_runtime_ep_cuda::pinned_hot_set();
+    let (pinned_keys, pinned_bytes) = cuda_pinned_hot_set();
     if pinned_keys > 0 {
         println!(
             "weight_offload_pin: pinned_keys={pinned_keys} pinned_bytes={pinned_bytes} \
@@ -1140,7 +1142,7 @@ fn print_weight_offload_observability(emitted_tokens: u64) {
 /// `reads_per_step ~= 1` is read once per step, so admitting it saves its `len`
 /// bytes per step but a reuse-frequency reservation has nothing to rank it on.
 fn print_weight_paging_key_trace(emitted_tokens: u64) {
-    let rows = onnx_runtime_ep_cuda::weight_paging_key_trace();
+    let rows = cuda_weight_paging_key_trace();
     if rows.is_empty() {
         return;
     }
@@ -1148,7 +1150,7 @@ fn print_weight_paging_key_trace(emitted_tokens: u64) {
     let mut bypass_keys = 0u64;
     let mut bypass_bytes_per_step = 0.0f64;
     let mut retained_keys = 0u64;
-    for (_, row) in &rows {
+    for row in &rows {
         if row.bypass_page_ins > 0 {
             bypass_keys += 1;
             bypass_bytes_per_step += (row.bypass_page_ins * row.len) as f64 / steps;
@@ -1167,13 +1169,14 @@ fn print_weight_paging_key_trace(emitted_tokens: u64) {
         emitted_tokens
     );
     // Head of the list is sorted by bytes re-streamed (bypass_page_ins * len).
-    for (key, row) in rows.iter().take(40) {
+    for row in rows.iter().take(40) {
+        let key = row.key;
         println!(
             "weight_paging_key: key={key} len={} reads={} reads_per_step={:.3} hits={} \
              retained_page_ins={} bypass_page_ins={} bypass_bytes_per_step={:.0}",
             row.len,
-            row.reads(),
-            row.reads() as f64 / steps,
+            row.reads,
+            row.reads as f64 / steps,
             row.hits,
             row.retained_page_ins,
             row.bypass_page_ins,
@@ -1265,7 +1268,7 @@ fn run_fused_forward_amortization(
         }
         report_foreign_compute_apps(own_pid);
         let tokens = fused_tokens(prompt_tokens, batch);
-        onnx_runtime_ep_cuda::reset_global_offload_stats();
+        reset_cuda_offload_stats();
         let rows = session
             .run_fused_batch_prefill(&tokens)
             .with_context(|| format!("fused forward at batch {batch}"))?;
@@ -1332,7 +1335,7 @@ fn run_fused_forward_kv_sweep(
     for (batch, past_len) in parsed {
         report_foreign_compute_apps(own_pid);
         let tokens = fused_tokens(prompt_tokens, batch);
-        onnx_runtime_ep_cuda::reset_global_offload_stats();
+        reset_cuda_offload_stats();
         let rows = session
             .run_fused_batch_forward(&tokens, past_len)
             .with_context(|| format!("fused forward at batch {batch} past_len {past_len}"))?;
@@ -1442,7 +1445,7 @@ fn run_native_decode_batch_sweep(
             );
         }
 
-        onnx_runtime_ep_cuda::reset_global_offload_stats();
+        reset_cuda_offload_stats();
         let before = session.cuda_kv_debug_stats();
 
         let step_token = prompt_tokens[0];
@@ -1462,7 +1465,7 @@ fn run_native_decode_batch_sweep(
             debug_assert_eq!(rows.len(), batch);
         }
 
-        onnx_runtime_ep_cuda::reset_global_offload_stats();
+        reset_cuda_offload_stats();
         let before_measured = session.cuda_kv_debug_stats();
 
         let mut row0_stream = Vec::with_capacity(tokens);
@@ -3173,7 +3176,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     profile::reset();
     onnx_runtime_session::reset_exec_phase_profile();
     onnx_runtime_session::reset_dense_prefetch_gap_stats();
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    reset_cuda_offload_stats();
     let cuda_before = engine.native_cuda_debug_stats();
 
     let mut prefills_ms = Vec::with_capacity(args.runs);
@@ -3908,10 +3911,10 @@ fn main() -> Result<()> {
         std::hint::black_box(generate(&mut session, &prompt_tokens, args.tokens, &args)?);
     }
     profile::reset();
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    reset_cuda_offload_stats();
 
     onnx_runtime_session::reset_dense_prefetch_gap_stats();
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    reset_cuda_offload_stats();
 
     let stats_before = session.cuda_kv_debug_stats();
     let mut generated = 0usize;
@@ -3995,7 +3998,7 @@ fn main() -> Result<()> {
                 .context("decode generated tokens")?
         );
     }
-    let offload = onnx_runtime_ep_cuda::global_offload_stats();
+    let offload = cuda_offload_stats();
     println!(
         "weight_offload_cache: page_ins={} hits={} evictions={}",
         offload.page_ins, offload.hits, offload.evictions
@@ -4030,14 +4033,14 @@ mod tests {
 
     #[test]
     fn weight_offload_hit_rate_counts_hits_and_misses() {
-        let stats = onnx_runtime_ep_cuda::GlobalOffloadStats {
+        let stats = CudaOffloadSnapshot {
             page_ins: 7,
             hits: 21,
             ..Default::default()
         };
         assert_eq!(weight_offload_hit_rate(&stats), Some(75.0));
         assert_eq!(
-            weight_offload_hit_rate(&onnx_runtime_ep_cuda::GlobalOffloadStats::default()),
+            weight_offload_hit_rate(&CudaOffloadSnapshot::default()),
             None
         );
     }
