@@ -212,6 +212,12 @@ fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<Path
         role: { kind: opaque }
         source: { kind: application, name: initial_generic_feature }
         required: true
+      generic_feature_iterations:
+        contract: { dtype: int64, shape: [], batch_layout: { kind: shared } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 1
       token_ids:"#,
         1,
     );
@@ -257,10 +263,15 @@ fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<Path
     );
     document = document.replacen(
         "      - { kind: emit, value: context.output, output: hidden_states, mode: replace }",
-        r#"      - kind: invoke
-        component: generic_feature
-        inputs: { feature_state: initial_generic_feature, delta: accepted_len }
-        outputs: { next_feature: generic_feature }
+        r#"      - kind: loop
+        steps:
+          - kind: invoke
+            component: generic_feature
+            inputs: { feature_state: generic_feature, delta: accepted_len }
+            outputs: { next_feature: generic_feature.next }
+        continue_when: active
+        max_iterations: generic_feature_iterations
+        carried: [{ cell: generic_feature, next: generic_feature.next }]
       - { kind: emit, value: context.output, output: hidden_states, mode: replace }"#,
         1,
     );
