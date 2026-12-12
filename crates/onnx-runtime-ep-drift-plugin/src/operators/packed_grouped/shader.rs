@@ -291,26 +291,27 @@ MAIN_FUNCTION($0) {{
     }}
     float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
     float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
+    uint shift = uint(s_off) * 8u;
     device const uchar* ptrs[8] = {{pg0, pg1, pg2, pg3, pu0, pu1, pu2, pu3}};
     float dls[8] = {{dlg0, dlg1, dlg2, dlg3, dlu0, dlu1, dlu2, dlu3}};
     float dhs[8] = {{dhg0, dhg1, dhg2, dhg3, dhu0, dhu1, dhu2, dhu3}};
     float res[8];
     for (int k = 0; k < 8; ++k) {{
-      device const uchar* p = ptrs[k];
-      half2 dm = half2(*reinterpret_cast<device const packed_half2*>(p));
+      uint4 hdr = uint4(*reinterpret_cast<device const packed_uint4*>(ptrs[k]));
+      half2 dm = as_type<half2>(hdr.x);
       float d = float(dm.x);
       float dmin = float(dm.y);
-      uint sl0 = uint(p[4 + s_off]);
-      uint sl1 = uint(p[5 + s_off]);
-      uint ml0 = uint(p[8 + s_off]);
-      uint ml1 = uint(p[9 + s_off]);
+      uint sl0 = (hdr.y >> shift) & 255u;
+      uint sl1 = (hdr.y >> (shift + 8u)) & 255u;
+      uint ml0 = (hdr.z >> shift) & 255u;
+      uint ml1 = (hdr.z >> (shift + 8u)) & 255u;
       uint sc0 = sl0 & 63u;
       uint sc1 = sl1 & 63u;
       uint m0 = ml0 & 63u;
       uint m1 = ml1 & 63u;
       if (hi_pair != 0) {{
-        uint h0 = uint(p[12 + s_off]);
-        uint h1 = uint(p[13 + s_off]);
+        uint h0 = (hdr.w >> shift) & 255u;
+        uint h1 = (hdr.w >> (shift + 8u)) & 255u;
         sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
         m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
         sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
@@ -363,29 +364,36 @@ pub(super) fn fast_q4k_down_mixture(
   if (local_id >= {expert_threads}) {{
     struct Q8Block {{ half scale; packed_char4 values[8]; }};
     int sh_lane = local_id - {expert_threads};
-    int col_off = sh_lane / 8;
-    int part8 = sh_lane % 8;
-    int col = min(base_col + col_off, {last_col});
     device const Q8Block* bw =
-        reinterpret_cast<device const Q8Block*>(args.shared_weights.GetHandle()) + col * {sh_blocks};
-    float acc = 0.0f;
-    for (int b = part8; b < {sh_blocks}; b += 8) {{
-      device const Q8Block& blk = bw[b];
-      float d = 0.0f;
+        reinterpret_cast<device const Q8Block*>(args.shared_weights.GetHandle());
+    device const Q8Block* bw0 = bw + c0 * {sh_blocks};
+    device const Q8Block* bw1 = bw + c1 * {sh_blocks};
+    device const Q8Block* bw2 = bw + c2 * {sh_blocks};
+    device const Q8Block* bw3 = bw + c3 * {sh_blocks};
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int b = sh_lane; b < {sh_blocks}; b += 32) {{
+      device const Q8Block& b0 = bw0[b];
+      device const Q8Block& b1 = bw1[b];
+      device const Q8Block& b2 = bw2[b];
+      device const Q8Block& b3 = bw3[b];
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
       for (int word = 0; word < 8; ++word) {{
         float4 xv = args.shared_x.Read(token_id, 0, b * 8 + word);
-        d += dot(xv, float4(blk.values[word]));
+        d0 += dot(xv, float4(b0.values[word]));
+        d1 += dot(xv, float4(b1.values[word]));
+        d2 += dot(xv, float4(b2.values[word]));
+        d3 += dot(xv, float4(b3.values[word]));
       }}
-      acc = fma(float(blk.scale), d, acc);
+      s0 = fma(float(b0.scale), d0, s0);
+      s1 = fma(float(b1.scale), d1, s1);
+      s2 = fma(float(b2.scale), d2, s2);
+      s3 = fma(float(b3.scale), d3, s3);
     }}
-    acc += ucl::SubGroupShuffleDown(acc, 4u);
-    acc += ucl::SubGroupShuffleDown(acc, 2u);
-    acc += ucl::SubGroupShuffleDown(acc, 1u);
     float4 sh_val = float4(
-        ucl::SubGroupBroadcast(acc, 0u),
-        base_col + 1 < {n} ? ucl::SubGroupBroadcast(acc, 8u) : 0.0f,
-        base_col + 2 < {n} ? ucl::SubGroupBroadcast(acc, 16u) : 0.0f,
-        base_col + 3 < {n} ? ucl::SubGroupBroadcast(acc, 24u) : 0.0f);
+        ucl::SubGroupReduceAdd(s0),
+        base_col + 1 < {n} ? ucl::SubGroupReduceAdd(s1) : 0.0f,
+        base_col + 2 < {n} ? ucl::SubGroupReduceAdd(s2) : 0.0f,
+        base_col + 3 < {n} ? ucl::SubGroupReduceAdd(s3) : 0.0f);
     if (sh_lane == 0) {{
       shared_output = sh_val * args.shared_gate.Read(token_id, 0, 0).x;
     }}
@@ -453,26 +461,27 @@ MAIN_FUNCTION($0) {{
       }}
       float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
       float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
+      uint shift = uint(s_off) * 8u;
       device const uchar* ptrs[4] = {{p0, p1, p2, p3}};
       float dls[4] = {{dl0, dl1, dl2, dl3}};
       float dhs[4] = {{dh0, dh1, dh2, dh3}};
       float res[4];
       for (int ci = 0; ci < 4; ++ci) {{
-        device const uchar* p = ptrs[ci];
-        half2 dm = half2(*reinterpret_cast<device const packed_half2*>(p));
+        uint4 hdr = uint4(*reinterpret_cast<device const packed_uint4*>(ptrs[ci]));
+        half2 dm = as_type<half2>(hdr.x);
         float d = float(dm.x);
         float dmin = float(dm.y);
-        uint sl0 = uint(p[4 + s_off]);
-        uint sl1 = uint(p[5 + s_off]);
-        uint ml0 = uint(p[8 + s_off]);
-        uint ml1 = uint(p[9 + s_off]);
+        uint sl0 = (hdr.y >> shift) & 255u;
+        uint sl1 = (hdr.y >> (shift + 8u)) & 255u;
+        uint ml0 = (hdr.z >> shift) & 255u;
+        uint ml1 = (hdr.z >> (shift + 8u)) & 255u;
         uint sc0 = sl0 & 63u;
         uint sc1 = sl1 & 63u;
         uint m0 = ml0 & 63u;
         uint m1 = ml1 & 63u;
         if (hi_pair != 0) {{
-          uint h0 = uint(p[12 + s_off]);
-          uint h1 = uint(p[13 + s_off]);
+          uint h0 = (hdr.w >> shift) & 255u;
+          uint h1 = (hdr.w >> (shift + 8u)) & 255u;
           sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
           m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
           sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
