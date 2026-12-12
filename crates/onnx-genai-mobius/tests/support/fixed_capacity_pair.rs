@@ -33,7 +33,7 @@ pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
 }
 
 pub(super) struct CapacityPair {
-    source: AdmittedWeightSource,
+    sources: Vec<AdmittedWeightSource>,
     old: BuiltModel,
     new: BuiltModel,
 }
@@ -61,27 +61,45 @@ impl CapacityPair {
         old: usize,
         new: usize,
     ) -> Result<Self, String> {
-        if old == 0 || old >= new {
-            return Err(format!(
-                "invalid growth {old} -> {new}; choose increasing fixed capacities within the source and build limits"
-            ));
-        }
-        let group = AdmittedGgufGroup::from_sources(
+        Self::build_sources(
             std::slice::from_ref(source),
-            1,
-            source.bytes().len(),
-            || Ok(()),
-        )
-        .map_err(|error| error.to_string())?;
-        let build = |capacity| {
-            let options = BuildOptions {
-                context_limit: NonZeroUsize::new(capacity),
+            BuildOptions {
+                context_limit: None,
                 cache_dtype: DataType::Float16,
                 sequence_source: SequenceInputKind::TokenIds,
                 max_layers: 8,
                 max_tensors: 1024,
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
+            },
+            old,
+            new,
+        )
+    }
+
+    pub(super) fn build_sources(
+        sources: &[AdmittedWeightSource],
+        options: BuildOptions,
+        old: usize,
+        new: usize,
+    ) -> Result<Self, String> {
+        if old == 0 || old >= new {
+            return Err(format!(
+                "invalid growth {old} -> {new}; choose increasing fixed capacities within the source and build limits"
+            ));
+        }
+        let total = sources
+            .iter()
+            .try_fold(0usize, |total, source| {
+                total.checked_add(source.bytes().len())
+            })
+            .ok_or("admitted GGUF source size overflows")?;
+        let group = AdmittedGgufGroup::from_sources(sources, sources.len(), total, || Ok(()))
+            .map_err(|error| error.to_string())?;
+        let build = |capacity| {
+            let options = BuildOptions {
+                context_limit: NonZeroUsize::new(capacity),
+                ..options
             };
             gguf::resolve(&group, options, None)
                 .and_then(|resolved| {
@@ -99,7 +117,7 @@ impl CapacityPair {
                 .map_err(|error| error.to_string())
         };
         let pair = Self {
-            source: source.clone(),
+            sources: sources.to_vec(),
             old: build(old)?,
             new: build(new)?,
         };
@@ -126,28 +144,43 @@ impl CapacityPair {
     pub(super) fn prepare<T>(
         &self,
         mut bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
-    ) -> Result<(TransferPlan, T, T, T), String> {
+    ) -> Result<(TransferPlan, T, T), String> {
         let plan = TransferPlan(self.plan()?);
-        let mut compile = |model: &BuiltModel| {
-            bind(
-                model,
-                InferenceSession::builder()
-                    .model_graph_with_keyed_weights(
-                        model.graph.clone(),
-                        vec![KeyedWeightFile::gguf_source(self.source.clone())],
-                    )
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", "none")
-                    .build()
-                    .map_err(|error| error.to_string())?,
-            )
-        };
-        Ok((
-            plan,
-            compile(&self.old)?,
-            compile(&self.new)?,
-            compile(&self.new)?,
-        ))
+        let source = self.compile(&self.old, &mut bind)?;
+        let target = self.compile(&self.new, &mut bind)?;
+        Ok((plan, source, target))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn oracle<T>(
+        &self,
+        bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.compile(&self.new, bind)
+    }
+
+    #[allow(dead_code)]
+    fn compile<T>(
+        &self,
+        model: &BuiltModel,
+        mut bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
+    ) -> Result<T, String> {
+        bind(
+            model,
+            InferenceSession::builder()
+                .model_graph_with_keyed_weights(
+                    model.graph.clone(),
+                    self.sources
+                        .iter()
+                        .cloned()
+                        .map(KeyedWeightFile::gguf_source)
+                        .collect(),
+                )
+                .device(DevicePreference::Cpu)
+                .option("optimization", "none")
+                .build()
+                .map_err(|error| error.to_string())?,
+        )
     }
 
     fn plan(&self) -> Result<Vec<Transfer>, String> {

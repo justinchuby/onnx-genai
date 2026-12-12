@@ -44,6 +44,13 @@ pub struct PreparedModel {
     file_workflow: Option<Arc<crate::pipeline::PreparedFileWorkflow>>,
 }
 impl PreparedModel {
+    #[cfg(all(test, feature = "native-backend"))]
+    pub(crate) fn admitted_gguf_sources_for_test(
+        &self,
+    ) -> anyhow::Result<&[onnx_runtime_loader::AdmittedWeightSource]> {
+        Ok(&self.import().context("test requires a prepared bare GGUF source")?.sources)
+    }
+
     #[cfg(feature = "native-backend")]
     pub(super) fn hosted_workflow(&self) -> Option<crate::pipeline::HostedWorkflowSource<'_>> {
         self.file_workflow

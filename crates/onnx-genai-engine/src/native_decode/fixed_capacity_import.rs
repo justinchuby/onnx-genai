@@ -113,26 +113,8 @@ impl PrefixCopy {
 impl PairedImport {
     fn prepare(
         pair: &CapacityPair,
-    ) -> anyhow::Result<(
-        Self,
-        NativeDecodeSession,
-        NativeDecodeSession,
-        NativeDecodeSession,
-    )> {
-        let (transfer, source, target, oracle) = pair
-            .prepare(|model, session| {
-                NativeDecodeSession::from_session_with_cuda_options_and_io(
-                    session,
-                    NativeDecodeCudaOptions {
-                        metadata_max_len: Some(model.max_sequence_length),
-                        ..Default::default()
-                    },
-                    Some(&model.decoder),
-                    None,
-                )
-                .map_err(|error| format!("{error:#}"))
-            })
-            .map_err(anyhow::Error::msg)?;
+    ) -> anyhow::Result<(Self, NativeDecodeSession, NativeDecodeSession)> {
+        let (transfer, source, target) = pair.prepare(bind).map_err(anyhow::Error::msg)?;
         let plan = Self {
             source: source.physical_output_origin.clone(),
             target: target.physical_output_origin.clone(),
@@ -141,7 +123,7 @@ impl PairedImport {
             )?,
             transfer,
         };
-        Ok((plan, source, target, oracle))
+        Ok((plan, source, target))
     }
 
     fn stage(
@@ -305,13 +287,165 @@ impl PairedImport {
     }
 }
 
+fn bind(
+    model: &onnx_genai_mobius::models::decoder::BuiltModel,
+    session: InferenceSession,
+) -> Result<NativeDecodeSession, String> {
+    NativeDecodeSession::from_session_with_cuda_options_and_io(
+        session,
+        NativeDecodeCudaOptions {
+            metadata_max_len: Some(model.max_sequence_length),
+            ..Default::default()
+        },
+        Some(&model.decoder),
+        None,
+    )
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[test]
+#[ignore = "opt-in original 35B checkpoint; set NXRT_REAL_QWEN4_GGUF and NXRT_REAL_QWEN4_HOST_BYTES"]
+fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
+    use crate::{Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice};
+    use onnx_genai_mobius::gguf::BuildOptions;
+
+    let path = std::env::var_os("NXRT_REAL_QWEN4_GGUF")
+        .context("set NXRT_REAL_QWEN4_GGUF to the pinned Qwen4 GGUF directory")?;
+    let bytes = std::env::var("NXRT_REAL_QWEN4_HOST_BYTES")
+        .context("set NXRT_REAL_QWEN4_HOST_BYTES to the explicit Host admission allowance")?
+        .parse()
+        .context("NXRT_REAL_QWEN4_HOST_BYTES must be an integer byte allowance")?;
+    let mut config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(NativeDecodeDevice::Cpu),
+        context_limit: NonZeroUsize::new(8),
+        ..Default::default()
+    };
+    config.gguf_import.kv_storage = ImportedKvStorage::Float16;
+    config.limits.host_ram_limit = crate::ResourceLimit::Bytes(bytes);
+    eprintln!("admit pinned Qwen4 split GGUF; Host allowance {bytes} bytes");
+    let prepared = Engine::prepare_model_source(
+        Path::new(&path),
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )
+    .context("prepare original Qwen4 GGUF with explicit Native CPU Host admission")?;
+    let sources = prepared.admitted_gguf_sources_for_test()?;
+    let pins: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../docs/validation/2026-12-05-qwen4-full-native/validation.json"
+    ))?;
+    let expected = pins["source_files"]
+        .as_array()
+        .context("missing pinned Qwen4 shard inventory")?;
+    anyhow::ensure!(
+        sources.len() == expected.len()
+            && sources.iter().all(|source| {
+                let digest = source.digest().map(|byte| format!("{byte:02x}")).join("");
+                expected
+                    .iter()
+                    .any(|entry| entry["sha256"].as_str() == Some(digest.as_str()))
+            }),
+        "Qwen4 source bytes differ from the documented pinned checkpoint; provide all three original shards"
+    );
+    let pair = CapacityPair::build_sources(
+        sources,
+        BuildOptions {
+            context_limit: None,
+            cache_dtype: DataType::Float16,
+            sequence_source: SequenceInputKind::TokenIds,
+            max_layers: config.onnx_load_limits.expanded_nodes.get(),
+            max_tensors: config.gguf_import.max_fact_values.get(),
+            max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+            max_inline_bytes: config.gguf_import.graph_bytes.get(),
+        },
+        8,
+        16,
+    )
+    .map_err(anyhow::Error::msg)
+    .context("qualify the emitted fixed all-visible Qwen4 graphs")?;
+    drop(prepared);
+
+    eprintln!("prepare the two qualified Native CPU fixed-capacity executors");
+    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
+    let history = [100, 200, 300, 400, 248044, 500, 600, 700];
+    let suffix = [800, 900];
+    let prefix_rows = source
+        .decode(&history, 0)
+        .context("materialize all eight source positions")?;
+    assert_eq!(prefix_rows.len(), history.len());
+    drop(prefix_rows);
+    assert_eq!(target.current_len(), 0);
+    let cut = FixedCut::capture(
+        &source,
+        TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &history,
+            crate::ProcessorAllocationRole::History,
+        )?,
+    )?;
+    plan.stage(&mut source, &cut, &mut target, &history)
+        .context("import committed Qwen4 Host buffers without a destination forward")?;
+    assert_eq!(source.current_len(), 8);
+    assert_eq!(target.current_len(), 8);
+    drop(cut);
+    drop(source);
+
+    let continuation = |decoder: &mut NativeDecodeSession| -> anyhow::Result<Vec<Vec<u32>>> {
+        suffix
+            .into_iter()
+            .enumerate()
+            .map(|(index, token)| {
+                let pos = history.len() + index;
+                let logits = decoder
+                    .decode(&[token], pos)
+                    .with_context(|| format!("decode full logits at position {pos}"))?;
+                assert_eq!(decoder.current_len(), pos + 1);
+                assert_eq!(logits.len(), 1);
+                assert_eq!(logits[0].len(), 248_320);
+                Ok(logits[0].iter().map(|value| value.to_bits()).collect())
+            })
+            .collect()
+    };
+    eprintln!("run positions 8 and 9 on the migrated destination");
+    let actual = continuation(&mut target)?;
+    assert_eq!(target.current_len(), 10);
+    drop(target);
+
+    eprintln!("build fresh 16-slot oracle, replay its prefix, and compare every logit");
+    let mut oracle = pair.oracle(bind).map_err(anyhow::Error::msg)?;
+    assert_eq!(oracle.current_len(), 0);
+    let prefix_rows = oracle
+        .decode(&history, 0)
+        .context("materialize the clean oracle history")?;
+    assert_eq!(prefix_rows.len(), history.len());
+    assert_eq!(oracle.current_len(), 8);
+    drop(prefix_rows);
+    let expected = continuation(&mut oracle)?;
+    for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        if let Some((token, (a, b))) = got.iter().zip(want).enumerate().find(|(_, (a, b))| a != b) {
+            bail!(
+                "Qwen4 migration changed logit {token} at position {}: {:08x} vs {:08x}",
+                history.len() + index,
+                a,
+                b
+            );
+        }
+    }
+    assert_eq!(oracle.current_len(), 10);
+    eprintln!(
+        "Qwen4 8->16: 248320 bitwise-equal logits at each of positions 8 and 9; final cursor 10"
+    );
+    Ok(())
+}
 #[test]
 fn fixed_capacity_import_preserves_committed_cut_and_continues_without_replay() -> anyhow::Result<()>
 {
     let dir = tempfile::tempdir()?;
     let weights = producer::open_fixture(dir.path());
     let pair = CapacityPair::build(&weights, 8, 16).map_err(anyhow::Error::msg)?;
-    let (plan, mut source, mut target, mut oracle) = PairedImport::prepare(&pair)?;
+    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
+    let mut oracle = pair.oracle(bind).map_err(anyhow::Error::msg)?;
     let scope = target.fixture_state_scope(3)?;
     let memory = scope.memory_governor();
     target.bind_semantic_payload_scope(scope.clone())?;

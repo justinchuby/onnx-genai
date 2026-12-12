@@ -269,6 +269,24 @@ Native CPU fixture stages the qualified pair into a separate owner and
 compares it with a fresh larger run. The normal load and decode paths cannot
 issue or consume this test plan.
 
+For the opt-in original-checkpoint qualification, set `NXRT_REAL_QWEN4_GGUF`
+to the directory of the three pinned Q4_K_M shards in
+[`validation.json`](../validation/2026-12-05-qwen4-full-native/validation.json)
+and `NXRT_REAL_QWEN4_HOST_BYTES` to an explicit Host admission budget in bytes.
+Under the shared host lock, run the exact ignored test:
+
+```sh
+cargo test --offline -p onnx-genai-engine --no-default-features \
+  --features native-backend --lib \
+  native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16 \
+  -- --exact --ignored --nocapture
+```
+
+The test prepares fixed all-visible Native CPU graphs from one admitted source
+and checks all logits at positions 8 and 9 against a fresh 16-slot executor, as
+well as the final cursor. It does not enable fixed attention on the normal CPU
+load path or add a runtime import API.
+
 ## FP8 KV cache
 
 FP8 KV storage is a property of the *attention operator*, not of the cache
