@@ -1349,7 +1349,9 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
         product.directory.preprocessing = None;
         let document = serde_json::json!({
             "schema_version": imported.metadata.schema_version,
-            "pipeline": product.directory.spec,
+            "pipeline": {
+                "workflow": &product.directory.spec.workflow,
+            },
         });
         std::fs::write(&metadata_path, serde_json::to_vec(&document)?)?;
         let metadata = onnx_genai_metadata::load_metadata(&metadata_path)?;
