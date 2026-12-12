@@ -89,6 +89,58 @@ fn nonpooled_teardown_keeps_funding_until_release_is_confirmed() {
     }
 }
 
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn failed_second_commit_retains_current_handle_only_when_cleanup_fails() {
+    for (failure, cleanup_failure, mapped) in [
+        (DriverOperation::Map, None, false),
+        (DriverOperation::Map, Some(DriverOperation::Dispose), false),
+        (
+            DriverOperation::SetAccess,
+            Some(DriverOperation::Dispose),
+            false,
+        ),
+        (
+            DriverOperation::SetAccess,
+            Some(DriverOperation::Unmap),
+            true,
+        ),
+    ] {
+        let (mut allocator, governor, _context) = allocator(32 << 20);
+        assert!(allocator.physical_pool_stats().is_none());
+        let first = allocator.allocate(4096, 4096).expect("commit one granule");
+        let granule = allocator.committed_and_reserved().0;
+        // SAFETY: `first` is a live allocation with the exact size and alignment.
+        assert!(unsafe { allocator.release(first, 4096, 4096) }.is_complete());
+        let mut faults = DriverFaultPlan::new().fail_nth(failure, 2);
+        if let Some(operation) = cleanup_failure {
+            faults = faults.fail_nth(operation, 1);
+        }
+        install_faults(&mut allocator, Arc::new(faults));
+
+        let error = allocator.allocate(granule * 2, 4096).unwrap_err();
+        assert!(error.to_string().contains(failure.name()), "{error}");
+        let retained = if cleanup_failure.is_some() {
+            granule as u64
+        } else {
+            0
+        };
+        assert_eq!(governor.ledger().used(Tier::Device), retained);
+        assert_eq!(
+            allocator.committed_and_reserved().0,
+            if mapped { granule } else { 0 }
+        );
+        drop(allocator);
+        assert_eq!(
+            governor.ledger().used(Tier::Device),
+            if mapped { 0 } else { retained }
+        );
+    }
+}
+
 fn allocator(capacity: usize) -> (CudaVmmAllocator, LedgerGovernor, Arc<CudaContext>) {
     let context = match CudaContext::new(0) {
         Ok(context) => context,

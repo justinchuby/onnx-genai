@@ -1401,7 +1401,9 @@ impl CudaVmmAllocator {
                 // still owned. Poison it and keep its bytes on the books:
                 // reporting the commit as "never happened" while a granule
                 // stays mapped is how a later allocation inherits it.
-                let residual_bytes = block_bytes(&failure.residual_mapped) as usize;
+                let residual_bytes = (block_bytes(&failure.residual_mapped)
+                    + block_bytes(&failure.residual_unmapped))
+                    as usize;
                 for block in &failure.residual_mapped {
                     let granule = block.offset / granularity;
                     arena.spans.granule_refs[granule] = 1;
@@ -1417,13 +1419,14 @@ impl CudaVmmAllocator {
                 // arm keeps the cause in `source` and so must not restate it
                 // in `detail`, or a reader is shown the same sentence twice.
                 let rendered = failure.to_string();
-                let residual_note = if failure.residual_mapped.is_empty() {
+                let residual_note = if failure.unwound_cleanly() {
                     String::new()
                 } else {
                     format!(
-                        " ({} granule(s), {residual_bytes} B, remained mapped after the rollback \
-                         and are retained)",
-                        failure.residual_mapped.len()
+                        " (rollback retained {residual_bytes} B across {} mapped and {} \
+                         unmapped handle(s))",
+                        failure.residual_mapped.len(),
+                        failure.residual_unmapped.len()
                     )
                 };
                 return Err(match failure.error {
