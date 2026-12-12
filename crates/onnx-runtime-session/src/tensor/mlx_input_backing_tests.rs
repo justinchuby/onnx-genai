@@ -12,10 +12,15 @@ use onnx_runtime_memory_governor::{
 };
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+#[path = "mlx_input_backing_tests/staged_kv_tail.rs"]
+mod staged_kv_tail;
+
 struct Books {
     inner: LedgerGovernor,
     requests: AtomicUsize,
 }
+
 impl MemoryGovernor for Books {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
