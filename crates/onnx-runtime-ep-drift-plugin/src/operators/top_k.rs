@@ -114,6 +114,7 @@ impl TopK {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
         builder: &mut crate::drift::builder::Builder,
@@ -255,10 +256,12 @@ impl TopK {
     }
 }
 
+type CompiledTopK = ((usize, i32, [i32; 4]), DeviceGraph);
+
 struct TopKKernel {
     backend: Arc<Backend>,
     spec: TopK,
-    graph: Mutex<Option<((usize, i32, [i32; 4]), DeviceGraph)>>,
+    graph: Mutex<Option<CompiledTopK>>,
 }
 
 impl Kernel for TopKKernel {

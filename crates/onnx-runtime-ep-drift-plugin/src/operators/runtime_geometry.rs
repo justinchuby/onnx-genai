@@ -16,11 +16,13 @@ where
     })
 }
 
+type GeometryKernel = (Vec<Vec<usize>>, Box<dyn Kernel>);
+
 struct RuntimeGeometry<F> {
     name: &'static str,
     compile: F,
     constants: Vec<bool>,
-    cache: Mutex<Option<(Vec<Vec<usize>>, Box<dyn Kernel>)>>,
+    cache: Mutex<Option<GeometryKernel>>,
 }
 
 impl<F> Kernel for RuntimeGeometry<F>

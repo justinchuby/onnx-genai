@@ -45,8 +45,7 @@ pub(super) fn compile(
     if arity == 2 {
         let shape = broadcast_shape(shapes).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift cannot broadcast {} inputs {shapes:?}",
-                name
+                "ML Drift cannot broadcast {name} inputs {shapes:?}"
             ))
         })?;
         let handle = region::builder::broadcast(
@@ -64,8 +63,7 @@ pub(super) fn compile(
     }
     let shape = drift_shape(shapes).ok_or_else(|| {
         EpError::KernelFailed(format!(
-            "ML Drift {} requires equal nonempty inputs, got {shapes:?}",
-            name
+            "ML Drift {name} requires equal nonempty inputs, got {shapes:?}"
         ))
     })?;
     let channels = shape.iter().product();

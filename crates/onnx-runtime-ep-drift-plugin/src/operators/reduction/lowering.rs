@@ -261,8 +261,8 @@ pub(super) fn scan_int64_sources(
     while step < length {
         let body = format!(
             r#"
-    uint low = ucl::Reinterpret<int, uint>(packed[lane]);
-    uint high = ucl::Reinterpret<int, uint>(packed[lane + 1]);
+    uint low = ucl::Reinterpret<int, uint>(packed_word[lane]);
+    uint high = ucl::Reinterpret<int, uint>(packed_word[lane + 1]);
     int previous = coord {direction} {step};
     if (previous >= 0 && previous < {length}) {{
       int word = (element + (previous - coord) * {inner}) * 2;
@@ -302,7 +302,7 @@ fn int64_scan_shader([gx, gy, _]: [i32; 3], length: usize, inner: usize, body: &
 MAIN_FUNCTION($0) {{
   int slice = (ucl::GetGlobalId<2>() * {gy} + ucl::GetGlobalId<1>()) * {gx} + ucl::GetGlobalId<0>();
   if (slice >= args.output.Slices()) return;
-  int4 packed = args.source.Read(0, 0, slice);
+  int4 packed_word = args.source.Read(0, 0, slice);
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; lane += 2) {{
     int word = slice * 4 + lane;
@@ -334,6 +334,7 @@ pub(super) fn extreme_int64(
     )
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) fn extreme_int64_source(
     input: &[usize],
     output: &[usize],

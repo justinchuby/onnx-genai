@@ -1423,8 +1423,8 @@ pub(crate) fn unsupported_reason(
     // The CUDA kernel is Phase-2 all-f32: activations, router logits/weights, and
     // the output are Float32; packed weights and the optional FC3 weights are
     // Uint8. Decline anything else so the CPU oracle keeps ownership.
-    for index in 0..node.inputs.len() {
-        if node.inputs[index].is_none() {
+    for (index, input) in node.inputs.iter().enumerate() {
+        if input.is_none() {
             continue;
         }
         let Some(dtype) = input_dtypes.get(index) else {

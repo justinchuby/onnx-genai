@@ -62,6 +62,7 @@ pub fn geometry(metadata: &Metadata, batch_dims: usize) -> Result<(usize, usize)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn layout(
     metadata: &Metadata,
     batch_dims: usize,
