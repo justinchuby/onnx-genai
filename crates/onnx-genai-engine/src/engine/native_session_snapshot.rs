@@ -717,6 +717,98 @@ pub(super) fn reserve(governor: &dyn MemoryGovernor, bytes: u64) -> anyhow::Resu
 mod tests {
     use super::*;
 
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires a CUDA device; enable gpu-tests to execute"
+    )]
+    fn parked_cuda_restore_fence_failure_quarantines_only_parked_owner() -> anyhow::Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-scalar-gqa");
+        let mut engine = Engine::from_dir(
+            &fixture,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+                native_decode_batch: Some(1),
+                ..EngineConfig::default()
+            },
+        )?;
+        let parked = engine.create_session()?;
+        let peer = engine.create_session()?;
+        engine.generate_in_session(parked, request([0, 1], 4))?;
+        let checkpoint = engine.checkpoint_native_session(parked)?;
+        let checkpoint_len = engine.session_token_count(parked)?;
+        let mut append = request([2], 2);
+        append.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        engine.generate_in_session(parked, append)?;
+        assert!(engine.session_token_count(parked)? > checkpoint_len);
+        engine.generate_in_session(peer, request([2, 3], 4))?;
+        let revision = engine.native_sessions[&parked].commit_version;
+        let stamp = engine.native_sessions[&parked].last_access;
+        let tokens = engine.native_sessions[&parked].tokens.clone();
+        let peer_revision = engine.native_sessions[&peer].commit_version;
+        let peer_before = engine
+            .native_cuda_debug_stats()
+            .context("active CUDA peer")?;
+
+        for undo_fails in [false, true] {
+            let error = {
+                let _fault = crate::native_decode::fail_cuda_fixed_completion(undo_fails);
+                engine
+                    .restore_native_session_checkpoint(&checkpoint)
+                    .expect_err("injected post-write commit fence failure must refuse restore")
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("commit CUDA state restore: injected CUDA completion failure"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("undo CUDA state restore: injected CUDA completion failure"),
+                undo_fails,
+                "{message}"
+            );
+            let state = &engine.native_sessions[&parked];
+            assert_eq!(state.poison.is_some(), undo_fails);
+            assert_eq!(state.commit_version, revision);
+            assert_eq!(state.last_access, stamp);
+            assert_eq!(state.tokens, tokens);
+            assert_eq!(
+                state
+                    .parked_cuda_owner
+                    .as_ref()
+                    .context("parked decoder was not swapped")?
+                    .cuda_state_restore_poisoned(),
+                undo_fails
+            );
+            assert_eq!(engine.native_active_session, Some(peer));
+            assert_eq!(engine.native_sessions[&peer].commit_version, peer_revision);
+            let current = engine
+                .native_cuda_debug_stats()
+                .context("unchanged CUDA peer")?;
+            assert_eq!(current.device_ptrs, peer_before.device_ptrs);
+            assert_eq!(current.logical_len, peer_before.logical_len);
+            assert_eq!(current.graph, peer_before.graph);
+        }
+
+        let retry = engine
+            .restore_native_session_checkpoint(&checkpoint)
+            .expect_err("the poisoned checkpoint owner must not be reused");
+        assert!(
+            format!("{retry:#}").contains("previous rollback failed"),
+            "{retry:#}"
+        );
+        let retry = engine
+            .generate_in_session(parked, request([0, 1], 1))
+            .err()
+            .expect("generation must not reuse a poisoned owner");
+        assert!(format!("{retry:#}").contains("poison"), "{retry:#}");
+        assert_eq!(engine.native_active_session, Some(peer));
+        Ok(())
+    }
+
     fn engine(fixture: &str) -> anyhow::Result<Engine> {
         Engine::from_dir(
             &Path::new(env!("CARGO_MANIFEST_DIR"))

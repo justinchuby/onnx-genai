@@ -27,6 +27,8 @@ mod backend;
 mod cpu;
 mod csa;
 mod cuda;
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) use cuda::fail_cuda_fixed_completion;
 mod external_kv;
 pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
