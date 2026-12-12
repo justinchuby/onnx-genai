@@ -93,8 +93,13 @@ fn q8_0_neon_staged_half_keeps_fused_epilogue() {
         std::arch::is_aarch64_feature_detected!("neon"),
         "admit this gated branch test on an ARM64 host with NEON"
     );
-    let mut k = kernel(ActivationArithmetic::Float32, false);
-    k.node_state.epilogue = PackedEpilogue::Silu;
+    let k = BlockQuantizedMatMulKernel {
+        node_state: BlockNodeState::with_epilogue(
+            WeightCache::new(Default::default(), 0),
+            PackedEpilogue::Silu,
+        ),
+        ..kernel(ActivationArithmetic::Float32, false)
+    };
     let mut f = fixture();
     let mut x = [0.; 64];
     x[0] = 1.;
