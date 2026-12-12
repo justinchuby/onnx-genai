@@ -574,14 +574,14 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 impl<'a> HostKernelContext<'a> {
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
-        output: HostOrtValue,
+        outputs: Vec<HostOrtValue>,
     ) -> HostKernelContext<'static> {
         HostKernelContext {
             input_views: InputViews::Borrowed(&[]),
             inputs,
-            outputs: vec![output],
+            acquired_bound_outputs: Some(vec![false; outputs.len()]),
+            outputs,
             requested_outputs: None,
-            acquired_bound_outputs: Some(vec![false]),
             scratch: None,
             resources: None,
             native_code: None,
@@ -593,12 +593,23 @@ impl<'a> HostKernelContext<'a> {
         &mut self.inputs
     }
 
-    pub(super) fn acquired_device_output(&self) -> Option<&HostOrtValue> {
-        self.acquired_bound_outputs.as_ref()?[0].then(|| &self.outputs[0])
+    pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
+        if let Some(index) = self
+            .acquired_bound_outputs
+            .as_ref()
+            .expect("device output tracking")
+            .iter()
+            .position(|&acquired| !acquired)
+        {
+            return Err(super::device::kernel_error(format!(
+                "Compute did not acquire output {index}; use KernelContext_GetOutput for every Device output"
+            )));
+        }
+        Ok(&self.outputs)
     }
 
-    pub(super) fn take_device_output(mut self) -> HostOrtValue {
-        self.outputs.pop().expect("one bound device output")
+    pub(super) fn take_device_outputs(self) -> Vec<HostOrtValue> {
+        self.outputs
     }
 
     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
@@ -5071,7 +5082,7 @@ mod tests {
                     &inputs,
                     &mut outputs,
                     |staging| {
-                        let staging = ptr::from_mut(staging).cast();
+                        let staging = ptr::from_mut(&mut staging[0]).cast();
                         let mut data = ptr::null();
                         let mut writable = ptr::null_mut();
                         // Match the pinned MLX transfer's destination access.

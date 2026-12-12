@@ -516,28 +516,30 @@ impl TensorSpec {
 #[derive(Clone)]
 pub(super) struct Partition {
     inputs: Vec<TensorSpec>,
-    output: TensorSpec,
+    outputs: Vec<TensorSpec>,
 }
 
 impl Partition {
+    pub(super) fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
     pub(super) fn new(graph: &Graph) -> Result<Self> {
-        let [output] = graph.outputs.as_slice() else {
-            return Err(kernel_error(
-                "one output is required for a single readback receipt; use the Host profile for multiple outputs",
-            ));
-        };
         let inputs: HashSet<_> = graph.inputs.iter().copied().collect();
+        let outputs: HashSet<_> = graph.outputs.iter().copied().collect();
         if graph.nodes.is_empty()
             || inputs.is_empty()
             || inputs.len() != graph.inputs.len()
-            || inputs.contains(output)
+            || outputs.is_empty()
+            || outputs.len() != graph.outputs.len()
+            || !inputs.is_disjoint(&outputs)
             || !graph.initializers.is_empty()
             || !graph.sparse_initializers.is_empty()
             || !graph.subgraphs.is_empty()
             || !graph.model_functions.is_empty()
         {
             return Err(kernel_error(
-                "a nonempty graph with distinct explicit inputs and a separate output is required; use the Host profile for initializers, control flow, or aliases",
+                "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for initializers, control flow, or aliases",
             ));
         }
         let order = graph.topological_order().map_err(|error| {
@@ -576,8 +578,8 @@ impl Partition {
                 }
             }
         }
-        // The sole readback must depend on the entire submitted region.
-        let mut pending = vec![*output];
+        // No work may lie outside the dependency closure of the output boundary.
+        let mut pending = graph.outputs.clone();
         let mut reached = HashSet::new();
         let mut used_inputs = HashSet::new();
         while let Some(value) = pending.pop() {
@@ -594,7 +596,7 @@ impl Partition {
             || inputs.iter().any(|&id| !graph.values.contains(id))
         {
             return Err(kernel_error(
-                "the sole Device output must depend on every node and every explicit input; use one closed region or the Host profile",
+                "the Device outputs must depend on every node and every explicit input; use one closed region or the Host profile",
             ));
         }
         Ok(Self {
@@ -603,7 +605,11 @@ impl Partition {
                 .iter()
                 .map(|&id| TensorSpec::new(graph, id))
                 .collect::<Result<_>>()?,
-            output: TensorSpec::new(graph, *output)?,
+            outputs: graph
+                .outputs
+                .iter()
+                .map(|&id| TensorSpec::new(graph, id))
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -900,7 +906,7 @@ enum SubmissionInput {
 }
 
 enum SubmissionCompletion {
-    Readback(HostOrtValue),
+    Readback(Vec<HostOrtValue>),
     Resident,
 }
 
@@ -917,8 +923,8 @@ fn submit(
     contract: &Partition,
     inputs: Vec<SubmissionInput>,
     mut completion: SubmissionCompletion,
-    before_readback: impl FnOnce(&mut HostOrtValue) -> Result<()>,
-) -> Result<HostOrtValue> {
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
+) -> Result<Vec<HostOrtValue>> {
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
@@ -933,9 +939,9 @@ fn submit(
         ));
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if !readback && stream.is_none() {
+    if stream.is_none() && (!readback || contract.output_count() > 1) {
         return Err(kernel_error(
-            "resident execution requires a stream-aware plugin with Flush",
+            "resident or multiple-output execution requires a stream-aware plugin with Flush",
         ));
     }
     let mut live = HashSet::new();
@@ -993,10 +999,16 @@ fn submit(
     } else {
         None
     };
-    let output = allocator
-        .allocate(&contract.output, boundary.info, &mut live)?
-        .bind(runtime, &contract.output)?;
-    let mut context = HostKernelContext::device(device_inputs, output);
+    let outputs = contract
+        .outputs
+        .iter()
+        .map(|spec| {
+            allocator
+                .allocate(spec, boundary.info, &mut live)?
+                .bind(runtime, spec)
+        })
+        .collect::<Result<_>>()?;
+    let mut context = HostKernelContext::device(device_inputs, outputs);
     let state = State::create(shared)?;
     let submitted = (|| {
         let uploaded: Result<()> = (|| {
@@ -1021,17 +1033,17 @@ fn submit(
         compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
             (shared.compute)(shared.info, state.raw, context)
         })?;
-        let written = context.acquired_device_output().ok_or_else(|| {
-            kernel_error("Compute did not acquire the sole output; use KernelContext_GetOutput")
-        })?;
+        let written = context.acquired_device_outputs()?;
         if let SubmissionCompletion::Readback(staging) = &mut completion {
             before_readback(staging)?;
-            transfer.as_ref().expect("readback transfer").copy(
-                shared.index,
-                "device-to-Host readback",
-                written,
-                staging,
-            )?;
+            for (src, dst) in written.iter().zip(staging) {
+                transfer.as_ref().expect("readback transfer").copy(
+                    shared.index,
+                    "device-to-Host readback",
+                    src,
+                    dst,
+                )?;
+            }
         }
         Ok(())
     })();
@@ -1049,7 +1061,7 @@ fn submit(
     drop(transfer);
     Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
-        SubmissionCompletion::Resident => context.take_device_output(),
+        SubmissionCompletion::Resident => context.take_device_outputs(),
     })
 }
 
@@ -1057,7 +1069,7 @@ pub(super) fn execute_to_device(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-) -> Result<PluginDeviceTensor> {
+) -> Result<Vec<PluginDeviceTensor>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -1091,7 +1103,7 @@ pub(super) fn execute_to_device(
         SubmissionCompletion::Resident,
         |_| Ok(()),
     )
-    .map(PluginDeviceTensor)
+    .map(|values| values.into_iter().map(PluginDeviceTensor).collect())
 }
 
 pub(super) fn execute(
@@ -1099,13 +1111,15 @@ pub(super) fn execute(
     contract: &Partition,
     inputs: &[TensorView<'_>],
     outputs: &mut [TensorMut<'_>],
-    before_readback: impl FnOnce(&mut HostOrtValue) -> Result<()>,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<()> {
-    let [output] = outputs else {
-        return Err(kernel_error(
-            "expected one output; bind the complete graph boundary",
-        ));
-    };
+    if outputs.len() != contract.output_count() {
+        return Err(kernel_error(format!(
+            "expected {} outputs, got {}; bind the complete graph boundary",
+            contract.output_count(),
+            outputs.len()
+        )));
+    }
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} inputs, got {}; bind the complete graph boundary",
@@ -1113,23 +1127,33 @@ pub(super) fn execute(
             inputs.len()
         )));
     }
-    output.validate()?;
-    contract.output.validate(
-        "output",
-        output.dtype,
-        output.shape,
-        output.device == DeviceId::cpu()
-            && output.byte_offset == 0
-            && !output.is_absent()
-            && output.is_contiguous(),
-    )?;
-    let mut host_inputs = Vec::with_capacity(inputs.len());
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start
-        .checked_add(contract.output.len)
-        .ok_or_else(|| {
+    let mut output_ranges = Vec::with_capacity(outputs.len());
+    for (index, (spec, output)) in contract.outputs.iter().zip(outputs.iter_mut()).enumerate() {
+        output.validate()?;
+        spec.validate(
+            &format!("output {index}"),
+            output.dtype,
+            output.shape,
+            output.device == DeviceId::cpu()
+                && output.byte_offset == 0
+                && !output.is_absent()
+                && output.is_contiguous(),
+        )?;
+        let start = output.data_ptr_mut::<u8>() as usize;
+        let end = start.checked_add(spec.len).ok_or_else(|| {
             kernel_error("output address range overflows; supply a valid Host allocation")
         })?;
+        if output_ranges
+            .iter()
+            .any(|&(other_start, other_end)| start < other_end && other_start < end)
+        {
+            return Err(kernel_error(format!(
+                "output {index} overlaps another output; bind separate Host allocations"
+            )));
+        }
+        output_ranges.push((start, end));
+    }
+    let mut host_inputs = Vec::with_capacity(inputs.len());
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         input.validate()?;
         spec.validate(
@@ -1145,7 +1169,10 @@ pub(super) fn execute(
         let end = start.checked_add(spec.len).ok_or_else(|| {
             kernel_error("input address range overflows; supply a valid Host allocation")
         })?;
-        if start < output_end && output_start < end {
+        if output_ranges
+            .iter()
+            .any(|&(output_start, output_end)| start < output_end && output_start < end)
+        {
             return Err(kernel_error(format!(
                 "input {index} overlaps the output; bind separate Host allocations"
             )));
@@ -1156,10 +1183,10 @@ pub(super) fn execute(
         host_inputs.push(stage_input(spec, bytes)?);
     }
     let staging = contract
-        .output
-        .value(HostOrtValueStorage::Staging(HostStaging::new(
-            &contract.output,
-        )?))?;
+        .outputs
+        .iter()
+        .map(|spec| spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?)))
+        .collect::<Result<_>>()?;
     let staging = submit(
         shared,
         contract,
@@ -1167,12 +1194,13 @@ pub(super) fn execute(
         SubmissionCompletion::Readback(staging),
         before_readback,
     )?;
-    // The out-of-place, stateless partition exposes only this one dependent
-    // output. A synchronous readback proves this result, not a global fence.
-    let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
-        unreachable!("the readback staging value owns private Host bytes");
-    };
-    unsafe { ptr::copy_nonoverlapping(bytes.ptr(), output.data_ptr_mut::<u8>(), bytes.len()) };
+    // Publish only after all readbacks have succeeded.
+    for (staging, output) in staging.iter().zip(outputs) {
+        let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
+            unreachable!("the readback staging value owns private Host bytes");
+        };
+        unsafe { ptr::copy_nonoverlapping(bytes.ptr(), output.data_ptr_mut::<u8>(), bytes.len()) };
+    }
     Ok(())
 }
 
@@ -1227,17 +1255,20 @@ mod tests {
         #[repr(C)]
         struct Stream {
             api: ort::OrtSyncStreamImpl,
-            pending: *mut u32,
+            pending: [*mut u32; 2],
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
         }
         unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
+            FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
-            if pending.is_null() {
+            if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
             }
-            unsafe { *pending += 1 };
+            for value in pending.into_iter().filter(|value| !value.is_null()) {
+                unsafe { *value += 1 };
+            }
             ptr::null_mut()
         }
         unsafe extern "C" fn release_stream(raw: *mut ort::OrtSyncStreamImpl) {
@@ -1258,7 +1289,7 @@ mod tests {
                         Release: Some(release_stream),
                         ..Default::default()
                     },
-                    pending: ptr::null_mut(),
+                    pending: [ptr::null_mut(); 2],
                 }))
                 .cast();
             }
@@ -1268,6 +1299,7 @@ mod tests {
             true
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static SYNCHRONOUS_COPIES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         unsafe extern "C" fn can_copy(
@@ -1342,7 +1374,7 @@ mod tests {
         }
         unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
         unsafe extern "C" fn compute(
-            _: *mut ort::OrtNodeComputeInfo,
+            info: *mut ort::OrtNodeComputeInfo,
             _: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
@@ -1367,7 +1399,36 @@ mod tests {
                     }
                 }
                 *dst.cast::<u32>() = *src.cast::<u32>();
-                (*stream.cast::<Stream>()).pending = dst.cast();
+                (*stream.cast::<Stream>()).pending[0] = dst.cast();
+                let mut count = 0;
+                let status = api.KernelContext_GetOutputCount.unwrap()(ctx, &mut count);
+                if !status.is_null() {
+                    return status;
+                }
+                if count == 2 && info.addr() != 2 {
+                    let mut second = ptr::null_mut();
+                    let extent = [if info.addr() == 3 { 2_i64 } else { 1 }];
+                    let status = api.KernelContext_GetOutput.unwrap()(
+                        ctx,
+                        1,
+                        extent.as_ptr(),
+                        extent.len(),
+                        &mut second,
+                    );
+                    if !status.is_null() {
+                        return status;
+                    }
+                    let mut second_data = ptr::null_mut();
+                    let status = api.GetTensorMutableData.unwrap()(second, &mut second_data);
+                    if !status.is_null() {
+                        return status;
+                    }
+                    if second_data == dst {
+                        return status_error("fake outputs alias");
+                    }
+                    *second_data.cast::<u32>() = *src.cast::<u32>() + 10;
+                    (*stream.cast::<Stream>()).pending[1] = second_data.cast();
+                }
             }
             ptr::null_mut()
         }
@@ -1409,10 +1470,15 @@ mod tests {
             registered_device: None,
             device,
         };
-        let shared = |runtime| {
+        let shared = |runtime, mode| {
+            let spec = TensorSpec {
+                dtype: DataType::Uint32,
+                shape: vec![1],
+                len: 4,
+            };
             Arc::new(PluginKernelShared {
                 runtime,
-                info: ptr::null_mut(),
+                info: ptr::without_provenance_mut(mode),
                 semantic_state: super::super::semantic_state::Declaration::Stateless,
                 compute_context: super::super::host::HostNodeComputeContext(c"fake".to_owned()),
                 create_state,
@@ -1436,11 +1502,7 @@ mod tests {
                         shape: vec![1],
                         len: 4,
                     }],
-                    output: TensorSpec {
-                        dtype: DataType::Uint32,
-                        shape: vec![1],
-                        len: 4,
-                    },
+                    outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
                 }),
             })
         };
@@ -1467,7 +1529,7 @@ mod tests {
         };
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
-            shared: shared(owner.clone()),
+            shared: shared(owner.clone(), 0),
         };
         let first = kernel
             .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
@@ -1515,7 +1577,7 @@ mod tests {
             2
         );
         let other = super::super::PluginCompiledKernel {
-            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary()))),
+            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 0),
         };
         assert!(
             other
@@ -1525,7 +1587,62 @@ mod tests {
                 .to_string()
                 .contains("this exact runtime")
         );
-        drop((kernel, other, owner));
+        let multi = super::super::PluginCompiledKernel {
+            shared: shared(owner.clone(), 1),
+        };
+        let seed = 7_u32.to_ne_bytes();
+        assert!(
+            multi
+                .execute_to_device(vec![PluginDeviceInput::Host(&seed)])
+                .is_err()
+        );
+        let flushes = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let resident = multi
+            .execute_to_device_outputs(vec![PluginDeviceInput::Host(&seed)])
+            .unwrap();
+        let contents: Vec<_> = resident
+            .iter()
+            .map(|value| {
+                let HostOrtValueStorage::Device(buffer) = &value.0.storage else {
+                    unreachable!()
+                };
+                unsafe { *buffer.token.cast::<u32>() }
+            })
+            .collect();
+        assert_eq!(contents, [8, 18]);
+        assert_eq!(
+            FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+            flushes + 1
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        drop(resident);
+        for (mode, expected) in [
+            (2, "did not acquire output 1"),
+            (3, "requested shape differs"),
+        ] {
+            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let kernel = super::super::PluginCompiledKernel {
+                shared: shared(runtime.clone(), mode),
+            };
+            let error = kernel
+                .execute_to_device_outputs(vec![PluginDeviceInput::Host(&seed)])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(*runtime.device.as_ref().unwrap().quarantined.lock().unwrap());
+            assert_eq!(
+                kernel
+                    .shared
+                    .calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        }
+        drop((multi, kernel, other, owner));
         unsafe { memory_info::release(memory) };
     }
 
@@ -1671,7 +1788,7 @@ mod tests {
                     HostStaging::new(&spec).unwrap(),
                 ))
                 .unwrap();
-            let mut context = HostKernelContext::device(vec![], output);
+            let mut context = HostKernelContext::device(vec![], vec![output]);
             context.stream = Some(InvocationStream {
                 raw: raw.cast(),
                 release,
@@ -1954,7 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn device_partition_requires_one_separate_output() {
+    fn device_partition_requires_distinct_separate_outputs() {
         use onnx_runtime_ir::{Node, NodeId, static_shape};
         let mut graph = Graph::new();
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -1964,10 +2081,18 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
         assert!(Partition::new(&graph).is_ok());
         graph.outputs.push(x);
-        assert!(matches!(Partition::new(&graph), Err(e) if e.to_string().contains("one output")));
+        assert!(
+            matches!(Partition::new(&graph), Err(e) if e.to_string().contains("separate outputs"))
+        );
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
+        graph.insert_node(Node::new(NodeId(1), "Identity", vec![Some(x)], vec![z]));
+        graph.outputs = vec![z, y];
+        assert_eq!(Partition::new(&graph).unwrap().output_count(), 2);
+        graph.outputs = vec![z, z];
+        assert!(Partition::new(&graph).is_err());
         graph.outputs = vec![x];
         assert!(
-            matches!(Partition::new(&graph), Err(e) if e.to_string().contains("separate output"))
+            matches!(Partition::new(&graph), Err(e) if e.to_string().contains("separate outputs"))
         );
     }
 }
