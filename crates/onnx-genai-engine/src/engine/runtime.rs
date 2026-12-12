@@ -2672,6 +2672,8 @@ impl Engine {
         control: Option<crate::pipeline::GenerationControl>,
         mut admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
+        #[cfg(feature = "native-backend")]
+        self.require_nonresident_decoder("standalone prefill")?;
         let _phase =
             crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         self.require_workflow_execution_admitted()?;
@@ -3132,6 +3134,7 @@ impl Engine {
 
     #[cfg(feature = "native-backend")]
     fn external_kv_model_path(&self) -> anyhow::Result<std::path::PathBuf> {
+        self.require_nonresident_decoder("external KV")?;
         self.require_workflow_execution_admitted()?;
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native,
@@ -3316,11 +3319,14 @@ impl Engine {
     /// conservative pointer-unstable default and would decline capture by
     /// construction, so a harness that wants to observe the real
     /// capture-plus-streaming behaviour must go through the engine.
+    /// Trusted resident decoders are only accessible through named turns.
     #[cfg(feature = "native-backend")]
     pub fn native_decode_session_mut(
         &mut self,
     ) -> Option<&mut crate::native_decode::NativeDecodeSession> {
-        self.native_session.as_mut()
+        self.native_session
+            .as_mut()
+            .filter(|decoder| !decoder.has_resident_plan())
     }
 
     /// Teacher-forced native generation over an exact token prefix.
@@ -3338,6 +3344,7 @@ impl Engine {
         chain: &crate::logits::ProcessorChain,
         tokenizer: &Tokenizer,
     ) -> anyhow::Result<GenerateResult> {
+        self.require_nonresident_decoder("teacher-forced generation")?;
         // The public audit API borrows its options; consume the Native
         // selection in one local options snapshot, without copying the prefix.
         let mut options = options.clone();
@@ -3774,6 +3781,8 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        #[cfg(feature = "native-backend")]
+        self.require_nonresident_decoder("stateless generation")?;
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         #[cfg(feature = "native-backend")]
@@ -5096,6 +5105,18 @@ impl Engine {
                 .iter()
                 .all(|group| group.reuse.prefix_reusable)
         })
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn require_nonresident_decoder(&self, operation: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self
+                .native_session
+                .as_ref()
+                .is_some_and(|decoder| decoder.has_resident_plan()),
+            "trusted Device decoder does not support {operation}; use buffered named-session generation"
+        );
+        Ok(())
     }
 
     // Called only after DecoderTurnParticipant captures both decoder participants.
@@ -7100,7 +7121,7 @@ mod tests {
     ))]
     #[test]
     fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
-        use crate::pipeline::{GenerationBoundary, GenerationControl};
+        use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
 
         let mut engine = tiny_native_cold_engine()?;
         let (_directory, decoder) =
@@ -7118,6 +7139,43 @@ mod tests {
         let first = engine.generate_in_session(owner, request(7))?;
         assert_eq!(first.token_ids, [0]);
         assert_eq!(first.retained_cache_tokens, 1);
+        for cold_start in [false, true] {
+            let mut stateless = request(1);
+            stateless.options.cold_start = cold_start;
+            let error = engine.generate(stateless).unwrap_err();
+            assert!(format!("{error:#}").contains("does not support stateless generation"));
+            let error = engine
+                .prefill(PrefillRequest {
+                    prompt: vec![1].into(),
+                    max_context: None,
+                    cold_start,
+                })
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("does not support standalone prefill"));
+        }
+        let error = engine
+            .generate_committed_stream_with_tool_policy_callbacks(
+                Some(owner),
+                request(1),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support resumable streaming"));
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(64));
+        let error = engine
+            .generate_native_from_token_ids(&[1], &request(1).options, &chain, &tokenizer)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support teacher-forced generation"));
+        let error = engine.external_kv_model_path().unwrap_err();
+        assert!(format!("{error:#}").contains("does not support external KV"));
+        assert!(engine.native_decode_session_mut().is_none());
+        assert!(engine.reset_session(owner).is_err());
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        assert_eq!(engine.session_token_count(owner)?, 2);
         let error = engine.generate_in_session(other, request(1)).unwrap_err();
         assert!(format!("{error:#}").contains("one named, append-only conversation"));
         let error = engine
