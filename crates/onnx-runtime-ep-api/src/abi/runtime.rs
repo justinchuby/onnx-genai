@@ -110,7 +110,7 @@ impl PluginRuntime {
             ))?;
             runtime.device = Some(super::device::DeviceBoundary {
                 info,
-                quarantined: Mutex::new(false),
+                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
             });
         } else {
             runtime.require_host_memory_boundary()?;

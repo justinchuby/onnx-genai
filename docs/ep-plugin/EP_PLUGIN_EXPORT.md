@@ -593,7 +593,9 @@ another runtime even when the image is shared. Missing support fails closed.
 Validation checks the device allocation's CUDA context and bounds. It does not
 order producer work, retain the allocation, or authorize binding or reading it.
 The private Device submission path can acquire a read-only input from a
-producer on that invocation's native stream. The producer is responsible for
+producer on that invocation's native stream. The runtime reserves the stream
+before calling the producer, releases its transaction mutex during acquisition,
+and rejects nested submissions that would reuse the reserved stream. The producer is responsible for
 ordering its writes and retains its backing and deleter image until the
 invocation fences. An acquisition error still fences; if completion cannot be
 proved, the submission quarantines the producer and stream. No Python import

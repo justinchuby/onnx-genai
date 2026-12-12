@@ -329,7 +329,14 @@ impl RegisteredDevice {
 
 pub(super) struct DeviceBoundary {
     pub(super) info: *const ort::OrtMemoryInfo,
-    pub(super) quarantined: Mutex<bool>,
+    pub(super) transaction: Mutex<DeviceTransaction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceTransaction {
+    Idle,
+    Acquiring,
+    Quarantined,
 }
 
 type ValidateExternalRangeV1 =
@@ -981,8 +988,8 @@ impl Drop for HostStaging {
     clippy::mem_forget,
     reason = "unfenced device work may retain these owners until process exit"
 )]
-fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
-    *quarantined = true;
+fn quarantine_submission(transaction: &mut DeviceTransaction, owners: impl Sized, error: EpError) -> EpError {
+    *transaction = DeviceTransaction::Quarantined;
     // Without completion, owners must survive for the process lifetime.
     let _owners = std::mem::ManuallyDrop::new(owners);
     kernel_error(format!(
@@ -1005,7 +1012,7 @@ fn compute_and_flush(
 }
 
 enum SubmissionInput<'a> {
-    Staged(HostOrtValue),
+    Staged(Option<HostOrtValue>),
     Resident(&'a HostOrtValue),
     // The closure owns the producer and its code image before acquisition.
     // It must order producer work on the given stream and return the address
@@ -1024,7 +1031,7 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'stati
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
     spec.value(HostOrtValueStorage::Staging(staging))
-        .map(SubmissionInput::Staged)
+        .map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn submit(
@@ -1037,15 +1044,24 @@ fn submit(
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
-    let mut quarantined = boundary.quarantined.lock().map_err(|_| {
+    // Producers and unprocessed inputs must drop after the transaction guard.
+    let mut producers = Vec::new();
+    let mut inputs = inputs;
+    let mut transaction = boundary.transaction.lock().map_err(|_| {
         kernel_error(
             "transaction lock is poisoned; restart the process before using this device profile",
         )
     })?;
-    if *quarantined {
-        return Err(kernel_error(
-            "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
-        ));
+    match *transaction {
+        DeviceTransaction::Idle => {}
+        DeviceTransaction::Acquiring => {
+            return Err(kernel_error("Device invocation is reserved by an external producer; retry after its acquisition completes"));
+        }
+        DeviceTransaction::Quarantined => {
+            return Err(kernel_error(
+                "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
+            ));
+        }
     }
     let stream = InvocationStream::create(runtime, boundary)?;
     if stream.is_none() && (!readback || contract.output_count() > 1) {
@@ -1077,12 +1093,11 @@ fn submit(
     }
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
-    let mut producers = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
-    for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
+    for (index, (spec, input)) in contract.inputs.iter().zip(&mut inputs).enumerate() {
         let value = match input {
-            SubmissionInput::External(producer) => {
-                producers.push((index, producer));
+            SubmissionInput::External(_) => {
+                producers.push(index);
                 device_inputs.push(None);
                 continue;
             }
@@ -1093,7 +1108,7 @@ fn submit(
                 spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
             }
             SubmissionInput::Staged(staging) => {
-                uploads.push((index, staging));
+                uploads.push((index, staging.take().expect("unprocessed staged input")));
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
@@ -1150,15 +1165,23 @@ fn submit(
                 "external producer requires a non-null native invocation stream",
             ));
         }
-        let acquired = (|| {
-            for (index, producer) in &mut producers {
-                let index = *index;
+        let mut addresses = Vec::with_capacity(producers.len());
+        *transaction = DeviceTransaction::Acquiring;
+        drop(transaction);
+        let acquired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for &index in &producers {
+                let SubmissionInput::External(producer) = &mut inputs[index] else {
+                    unreachable!("reserved producer input")
+                };
+                addresses.push((index, producer(handle)?));
+            }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(kernel_error("external producer panicked during stream acquisition")));
+        transaction = boundary.transaction.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = acquired.and_then(|()| {
+            for (index, address) in addresses {
                 let spec = &contract.inputs[index];
-                let address =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(handle)))
-                        .map_err(|_| {
-                        kernel_error("external producer panicked during stream acquisition")
-                    })??;
                 let stream = context.stream.as_ref().expect("retained stream");
                 stream.validate_external_device_range(runtime, address, spec.len)?;
                 let ptr = ptr::without_provenance_mut(address);
@@ -1180,7 +1203,7 @@ fn submit(
                     })?);
             }
             Ok(())
-        })();
+        });
         if let Err(error) = acquired {
             return match context
                 .stream
@@ -1188,10 +1211,13 @@ fn submit(
                 .expect("retained stream")
                 .flush(shared.index)
             {
-                Ok(()) => Err(error),
+                Ok(()) => {
+                    *transaction = DeviceTransaction::Idle;
+                    Err(error)
+                }
                 Err(fence) => Err(quarantine_submission(
-                    &mut quarantined,
-                    (state, context, producers),
+                    &mut transaction,
+                    (state, context, inputs),
                     kernel_error(format!(
                         "{error}; fencing external acquisition failed: {fence}"
                     )),
@@ -1239,11 +1265,12 @@ fn submit(
     })();
     if let Err(error) = submitted {
         return Err(quarantine_submission(
-            &mut quarantined,
-            (state, context, transfer, uploads, completion, producers),
+            &mut transaction,
+            (state, context, transfer, uploads, completion, inputs),
             error,
         ));
     }
+    *transaction = DeviceTransaction::Idle;
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1787,7 +1814,7 @@ mod tests {
         let boundary = || {
             Some(DeviceBoundary {
                 info: memory,
-                quarantined: Mutex::new(false),
+                transaction: Mutex::new(DeviceTransaction::Idle),
             })
         };
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
@@ -1899,7 +1926,7 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(*runtime.device.as_ref().unwrap().quarantined.lock().unwrap());
+            assert_eq!(*runtime.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
             assert_eq!(
                 kernel
                     .shared
@@ -1930,7 +1957,7 @@ mod tests {
             error.contains("fake flush could not prove completion"),
             "{error}"
         );
-        assert!(*owner.device.as_ref().unwrap().quarantined.lock().unwrap());
+        assert_eq!(*owner.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
@@ -1964,8 +1991,22 @@ mod tests {
                 let mut value = Rc::new(42_u32);
                 let address = Rc::get_mut(&mut value).unwrap() as *mut u32;
                 let weak = Rc::downgrade(&value);
+                let nested = shared.clone();
                 let producer = SubmissionInput::External(Box::new(move |handle| {
                     assert_eq!(*value, 42);
+                    assert_eq!(
+                        *nested.runtime.device.as_ref().unwrap().transaction.try_lock().unwrap(),
+                        DeviceTransaction::Acquiring,
+                    );
+                    let nested_error = submit(
+                        &nested,
+                        nested.device_contract.as_ref().unwrap(),
+                        vec![],
+                        SubmissionCompletion::Resident,
+                        |_| Ok(()),
+                    )
+                    .err().expect("nested submission must reject the busy stream");
+                    assert!(nested_error.to_string().contains("reserved by an external producer"));
                     unsafe { (*(handle as *mut Stream)).producer = address };
                     if error {
                         Err(kernel_error("fake producer enqueued then failed"))
@@ -1983,8 +2024,8 @@ mod tests {
                 );
                 FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
-                    *exact.device.as_ref().unwrap().quarantined.lock().unwrap(),
-                    fail_fence
+                    *exact.device.as_ref().unwrap().transaction.lock().unwrap(),
+                    if fail_fence { DeviceTransaction::Quarantined } else { DeviceTransaction::Idle },
                 );
                 assert_eq!(weak.strong_count(), usize::from(fail_fence));
                 if error || fail_fence {
@@ -2230,9 +2271,10 @@ mod tests {
                 ptr::null_mut()
             });
             if fail {
-                let mut quarantined = false;
+                let mut quarantined = DeviceTransaction::Idle;
                 let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
-                assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                assert_eq!(quarantined, DeviceTransaction::Quarantined);
+                assert!(error.to_string().contains("OrtSyncStreamImpl.Flush"));
                 assert!(!released.load(Ordering::Acquire));
             } else {
                 result.unwrap();
@@ -2279,7 +2321,7 @@ mod tests {
                 registered_device: None,
                 device: Some(DeviceBoundary {
                     info,
-                    quarantined: Mutex::new(false),
+                    transaction: Mutex::new(DeviceTransaction::Idle),
                 }),
             })
         };
