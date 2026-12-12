@@ -336,6 +336,20 @@ impl SessionRegistry {
         Ok(self.lock()?.touch(client_id))
     }
 
+    /// Inspect the current binding without renewing its eviction priority.
+    /// This is a snapshot, not a lease or a guarantee of future placement.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn inspect_placement(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ModelSessionPlacement>, SessionRegistryError> {
+        Ok(self
+            .lock()?
+            .sessions
+            .get(client_id)
+            .map(|entry| entry.binding.clone()))
+    }
+
     /// Unbind a client id and hand its conversation over to be closed, under
     /// the lease that proves no turn is in flight on it.
     ///
@@ -679,6 +693,21 @@ mod tests {
 
         drop(turn);
         assert!(registry.take_for_close("sess-a").is_ok());
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn inspecting_placement_does_not_refresh_eviction_priority() {
+        let registry = SessionRegistry::new(2);
+        registry.insert("older".into(), binding(1)).unwrap();
+        registry.insert("newer".into(), binding(2)).unwrap();
+        assert_eq!(
+            registry.inspect_placement("older").unwrap(),
+            Some(binding(1))
+        );
+        assert_eq!(registry.inspect_placement("missing").unwrap(), None);
+        let evicted = registry.insert("replacement".into(), binding(3)).unwrap();
+        assert_eq!(evicted_binding(&evicted), Some(binding(1)));
     }
 
     /// The registry is capped, and the binding evicted to make room is the one

@@ -1920,7 +1920,7 @@ impl EngineDriver {
         let driver = self.clone();
         tokio::spawn(async move {
             let (from, imported) = async {
-            let binding = registry.get(&client_id)?.context("migration source is not bound; create the serving session first")?;
+            let binding = registry.inspect_placement(&client_id)?.context("migration source is not bound; create the serving session first")?;
             driver.validate_session_binding(&binding)?;
             let source = registry.acquire(binding.clone(), &client_id)?;
             let from = source.placement();
@@ -4885,7 +4885,7 @@ mod admission_tests {
                 .await,
             Err(WorkflowMigrationError::Refused(_))
         ));
-        assert_eq!(registry.get("moving")?, Some(binding.clone()));
+        assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         let count = driver.session_token_count(first).await?;
         assert!(count > 0);
         let (response, imported) = oneshot::channel();
@@ -4908,7 +4908,7 @@ mod admission_tests {
             migration_ack(imported.await),
             Err(WorkflowMigrationError::Refused(_))
         ));
-        assert_eq!(registry.get("moving")?, Some(binding.clone()));
+        assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         assert_eq!(driver.session_token_count(first).await?, count);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
         let moved = if fail_retirement {
@@ -4949,7 +4949,10 @@ mod admission_tests {
                 )
                 .await?
         };
-        assert_eq!(registry.get("moving")?, Some(driver.binding(moved)));
+        assert_eq!(
+            registry.inspect_placement("moving")?,
+            Some(driver.binding(moved))
+        );
         assert!(matches!(
             registry.acquire(binding, "moving"),
             Err(onnx_genai_engine::PackageExecutionError::SessionPlacementChanged { .. })
