@@ -270,7 +270,7 @@ quarantines both. This does not register a production capability or expand
 the public Device profile.
 
 `PluginResidentKv::compile` is a separate opt-in entry point. It negotiates
-`nxrt_get_resident_kv_api(1)` from `nxrt_resident_kv.h`; ordinary plugin
+`nxrt_get_resident_kv_api(2)` from `nxrt_resident_kv.h`; ordinary plugin
 dispatch never invokes it. The profile fixes a batch-one FP16 BNSH pair,
 proves shared contiguous ScatterElements positions, and binds the exact two
 compiled update ports and allowed reader ports from the same pinned provider
@@ -288,7 +288,7 @@ capability or a declined binding leaves ordinary plugin dispatch available.
 This opt-in API does not wire a decoder automatically or eliminate the
 full-prefix FP32 Cast materialization.
 
-Pass the **whole run's** maximum logical row count to `compile`. The v1
+Pass the **whole run's** maximum logical row count to `compile`. The
 static route admits at most 16 readers and requires one exact reader for
 every reachable committed length, in increasing order. A long run, an
 uncovered length, or a plugin that cannot prove a complete body returns
@@ -297,6 +297,16 @@ for the entire run in that case; do not switch caches mid-run. Invalid
 metadata and runtime failures are errors, not fallback signals.
 `step` checks the next reader's visibility and query extents before
 appending, and returns the reader result only after the paired commit.
+
+The provider must declare the physical funding source for its pair before
+opening it. Native reserves two dense FP16 buffer lengths in the model's
+registered KV-cache authority. An unavailable authority or insufficient
+capacity declines before allocation. The resident route does not create
+an ordinary mirror; any simultaneously live ordinary backing must already
+be funded in its own authority and counts against the same process policy.
+Normal close destroys the backing before releasing its grant; uncertainty
+retains the native handle, code, and grant even after the decoder drops.
+Providers exposing only the unfunded v1 evidence ABI are not eligible.
 
 ## 4. Dual-ABI Coexistence
 

@@ -44,6 +44,7 @@ pub(super) struct Binding {
 }
 
 type Describe = unsafe extern "C" fn(*const Reader) -> i32;
+type FundingSource = unsafe extern "C" fn(*const Binding, *mut u32, *mut u32) -> i32;
 type Open = unsafe extern "C" fn(*const Binding, *mut *mut c_void) -> i32;
 type DropHandle = unsafe extern "C" fn(*mut c_void);
 type Append = unsafe extern "C" fn(
@@ -65,6 +66,7 @@ struct RawApi {
     struct_size: u32,
     version: u32,
     describe_reader: Option<Describe>,
+    funding_source: Option<FundingSource>,
     open: Option<Open>,
     close: Option<DropHandle>,
     append: Option<Append>,
@@ -77,6 +79,7 @@ struct RawApi {
 #[derive(Clone, Copy)]
 pub(super) struct Api {
     pub(super) describe_reader: Describe,
+    pub(super) funding_source: FundingSource,
     pub(super) open: Open,
     pub(super) close: DropHandle,
     pub(super) append: Append,
@@ -91,7 +94,7 @@ pub(super) fn load(image: &NativeCodeImage) -> Result<Option<Api>> {
     let Ok(get) = (unsafe { image.library().get::<Get>(b"nxrt_get_resident_kv_api\0") }) else {
         return Ok(None);
     };
-    let raw = unsafe { get(1) };
+    let raw = unsafe { get(2) };
     if raw.is_null() {
         return Ok(None);
     }
@@ -101,12 +104,13 @@ pub(super) fn load(image: &NativeCodeImage) -> Result<Option<Api>> {
 unsafe fn validate(raw: *const RawApi) -> Result<Api> {
     if unsafe { std::ptr::read_unaligned(raw.cast::<u32>()) } < size_of::<RawApi>() as u32 {
         return Err(kernel_error(
-            "resident KV SDK table is smaller than v1; use ordinary buffers or update the plugin",
+            "resident KV SDK table is smaller than v2; use ordinary buffers or update the plugin",
         ));
     }
     let RawApi {
-        version: 1,
+        version: 2,
         describe_reader: Some(describe_reader),
+        funding_source: Some(funding_source),
         open: Some(open),
         close: Some(close),
         append: Some(append),
@@ -118,11 +122,12 @@ unsafe fn validate(raw: *const RawApi) -> Result<Api> {
     } = (unsafe { std::ptr::read_unaligned(raw) })
     else {
         return Err(kernel_error(
-            "resident KV SDK v1 table has a wrong version or missing callback; update the plugin",
+            "resident KV SDK v2 table has a wrong version or missing callback; update the plugin",
         ));
     };
     Ok(Api {
         describe_reader,
+        funding_source,
         open,
         close,
         append,
@@ -143,8 +148,9 @@ mod tests {
         assert!(unsafe { validate((&raw const size).cast()) }.is_err());
         let empty = RawApi {
             struct_size: size_of::<RawApi>() as u32,
-            version: 1,
+            version: 2,
             describe_reader: None,
+            funding_source: None,
             open: None,
             close: None,
             append: None,

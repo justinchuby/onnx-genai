@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <onnxruntime_c_api.h>
+#include "nxrt_resources.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,16 +33,25 @@ typedef struct NxrtResidentKvBindingV1 {
   size_t reader_count;
 } NxrtResidentKvBindingV1;
 
-typedef struct NxrtResidentKvApiV1 {
+typedef struct NxrtResidentKvApiV2 {
   uint32_t struct_size;
   uint32_t version;
   /* Cold proof for this live Compile result. Rows may be zero here only;
    * open binds the exact positive row count. 1: proved, 0: unsupported,
    * -1: invalid or failed. */
   int32_t (*describe_reader)(const NxrtResidentKvReaderV1*);
+  /* Before allocation, identify the physical authority for BOTH buffers
+   * (NxrtFundingTier and its index). No allocation here. The host charges
+   * exactly two dense FP16 buffers at heads * capacity * width elements
+   * each, and keeps that grant until proven release. Open must use that
+   * same authority and may not allocate extra persistent tensor backing.
+   * 1: proved, 0: unsupported authority, -1: invalid or failed. */
+  int32_t (*funding_source)(const NxrtResidentKvBindingV1*, uint32_t* tier,
+                            uint32_t* index);
   /* Verify the exact producer ports are stateless and the exact reader
    * bindings are read-only before opening. Native will not run the bodies
-   * before this proof. 1: opened, 0: unsupported, -1: invalid or failed. */
+   * before this proof. 1: opened, 0: unsupported, -1: invalid or failed.
+   * On non-success the output must remain NULL. */
   int32_t (*open)(const NxrtResidentKvBindingV1*, void** pair);
   void (*close)(void* pair);
   /* Both values MUST be the live outputs of the negotiated producer ports.
@@ -60,10 +70,10 @@ typedef struct NxrtResidentKvApiV1 {
   int32_t (*bind)(void* lease, const OrtNodeComputeInfo* reader,
                   uint32_t input, const void* token);
   void (*unbind)(void);
-} NxrtResidentKvApiV1;
+} NxrtResidentKvApiV2;
 
 /* Optional SDK extension. NULL means the requested version is unavailable. */
-const NxrtResidentKvApiV1* nxrt_get_resident_kv_api(uint32_t version);
+const NxrtResidentKvApiV2* nxrt_get_resident_kv_api(uint32_t version);
 
 #ifdef __cplusplus
 }

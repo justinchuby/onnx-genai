@@ -1,6 +1,13 @@
-use std::{ffi::c_void, mem::size_of, ptr, rc::Rc, sync::Arc};
+use std::{
+    ffi::c_void,
+    mem::{ManuallyDrop, size_of},
+    ptr,
+    rc::Rc,
+    sync::Arc,
+};
 
 use onnx_runtime_ir::{DataType, Graph, ValueId, as_static_shape, checked_expected_bytes};
+use onnx_runtime_memory_api::{DeviceKey, Tier};
 
 use super::{
     ort_api,
@@ -15,7 +22,11 @@ use crate::abi::{
     },
     resident_kv::{self, Api, Binding, Reader},
 };
-use crate::{error::Result, provider::ExecutionProvider};
+use crate::{
+    error::Result,
+    provider::ExecutionProvider,
+    resources::{ResourceClass, ResourceGrant},
+};
 
 // Cold compilation is proportional to admitted steps, never to cache capacity.
 const MAX_STATIC_READERS: usize = 16;
@@ -75,6 +86,8 @@ pub struct PluginResidentKv {
     readers: Vec<PluginCompiledKernel>,
     physical: [i32; 3],
     committed: Option<i32>,
+    funding: Option<ResourceGrant>,
+    uncertain: bool,
 }
 
 #[derive(Clone)]
@@ -107,6 +120,16 @@ impl GraphUpdates {
 
 impl Drop for PluginResidentKv {
     fn drop(&mut self) {
+        if self.uncertain {
+            // Neither the native handle nor its funding or callback code may
+            // be released while device work can still reference the pair.
+            let _ = ManuallyDrop::new((
+                self.funding.take(),
+                std::mem::take(&mut self.readers),
+                self.graph.producers.clone(),
+            ));
+            return;
+        }
         unsafe { (self.api.close)(self.pair) };
     }
 }
@@ -319,6 +342,47 @@ impl PluginResidentKv {
             readers: specs.as_ptr(),
             reader_count: specs.len(),
         };
+        let Some(domain) = &attention.shared.resource_domain else {
+            return Ok(None);
+        };
+        let mut tier = u32::MAX;
+        let mut index = u32::MAX;
+        match unsafe { (api.funding_source)(&binding, &mut tier, &mut index) } {
+            0 => return Ok(None),
+            1 => {}
+            status => {
+                return Err(kernel_error(format!(
+                    "resident KV SDK funding proof returned status {status}; use ordinary buffers or update the plugin"
+                )));
+            }
+        }
+        let tier = match tier {
+            0 => Tier::Device,
+            1 => Tier::Host,
+            _ => {
+                return Err(kernel_error(format!(
+                    "resident KV SDK reported invalid physical funding tier {tier}; update the plugin"
+                )));
+            }
+        };
+        let source = DeviceKey { tier, index };
+        if !domain.has_funding(source)? {
+            return Ok(None);
+        }
+        let bytes = checked_expected_bytes(DataType::Float16, &graph.plan.shape)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(|| {
+                kernel_error(
+                    "resident KV pair capacity overflows byte accounting; reduce cache capacity",
+                )
+            })?;
+        let Some(funding) = domain
+            .funding(source)?
+            .try_reserve(ResourceClass::KvCache, bytes)?
+        else {
+            return Ok(None);
+        };
         let mut pair = ptr::null_mut();
         match unsafe { (api.open)(&binding, &mut pair) } {
             0 if pair.is_null() => Ok(None),
@@ -329,10 +393,23 @@ impl PluginResidentKv {
                 readers: readers.iter().map(|r| (*r).clone()).collect(),
                 physical,
                 committed: Some(0),
+                funding: Some(funding),
+                uncertain: false,
             })),
-            status => Err(kernel_error(format!(
-                "resident KV SDK rejected allocation or returned an invalid pair (status {status}); use ordinary buffers"
-            ))),
+            status => {
+                if !pair.is_null() {
+                    // Bad provider contract: a live handle might own the
+                    // allocation. Unknown ownership cannot refund its grant.
+                    let _ = ManuallyDrop::new((
+                        funding,
+                        readers.iter().map(|r| (*r).clone()).collect::<Vec<_>>(),
+                        graph.producers.clone(),
+                    ));
+                }
+                Err(kernel_error(format!(
+                    "resident KV SDK rejected allocation or returned an invalid pair (status {status}); update the plugin before enabling resident KV"
+                )))
+            }
         }
     }
 
@@ -400,6 +477,7 @@ impl PluginResidentKv {
         });
         if status.is_some_and(|result| !matches!(result, 0 | 1)) {
             self.committed = None;
+            self.uncertain = true;
         }
         produced?;
         match status {
@@ -503,6 +581,7 @@ impl PluginResidentKv {
         });
         if result.is_err() && fixture_is_quarantined(&attention.shared) {
             self.committed = None;
+            self.uncertain = true;
         }
         result
     }
@@ -513,9 +592,11 @@ mod tests {
     use super::*;
     type Prefix = PluginResidentKv;
     use crate::abi::host::{
-        resident_append_fixture::paired_scatter_graph, tests::interval_fixture_provider,
+        resident_append_fixture::paired_scatter_graph,
+        tests::{funded_interval_fixture_provider, interval_fixture_provider},
     };
     use onnx_runtime_ir::{Attribute, Node, NodeId, static_shape};
+    use onnx_runtime_memory_governor::MemoryGovernor;
     use std::path::Path;
 
     #[test]
@@ -570,6 +651,8 @@ mod tests {
         const QUERY_HEADS: usize = 4;
         const WIDTH: usize = 128;
         const PHYSICAL: [i32; 3] = [HEADS as i32, 4, WIDTH as i32];
+        const PAIR_BYTES: u64 = 2 * HEADS as u64 * 4 * WIDTH as u64 * 2;
+        const ORDINARY_BYTES: u64 = 1024;
         let path =
             std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the FP16 prefix MLX fixture path");
         let library = unsafe {
@@ -581,10 +664,37 @@ mod tests {
         let (reader_two, _) = attention_reader(&library, [HEADS, 2, WIDTH]);
         let readers = [&reader_one, &reader_two];
         let mut graph = paired_scatter_graph(DataType::Float16, [HEADS, 4, WIDTH]);
-        let mut prefix =
+        let (host, books) = funded_interval_fixture_provider(2 * PAIR_BYTES + ORDINARY_BYTES);
+        let funding = host
+            .resource_domain()
+            .unwrap()
+            .funding(DeviceKey::HOST)
+            .unwrap();
+        let ordinary_grant = funding
+            .reserve(ResourceClass::KvCache, ORDINARY_BYTES)
+            .unwrap();
+        let ordinary = vec![0u8; ORDINARY_BYTES as usize].into_boxed_slice();
+        {
+            let competing = funding
+                .reserve(ResourceClass::KvCache, PAIR_BYTES + 1)
+                .unwrap();
+            assert!(
+                Prefix::compile(&graph, &readers, 2, &library, Arc::clone(&host))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(books.used(Tier::Host), ORDINARY_BYTES + PAIR_BYTES + 1);
+            drop(competing);
+        }
+        assert!(
             Prefix::compile(&graph, &readers, 2, &library, interval_fixture_provider())
                 .unwrap()
-                .expect("use an opt-in registered FP16 pair");
+                .is_none()
+        );
+        let mut prefix = Prefix::compile(&graph, &readers, 2, &library, Arc::clone(&host))
+            .unwrap()
+            .expect("use an opt-in registered FP16 pair");
+        assert_eq!(books.used(Tier::Host), ORDINARY_BYTES + PAIR_BYTES);
         let complete = prefix.graph.clone();
         let first_reader = prefix.readers[0].clone();
         let second_reader = prefix.readers[1].clone();
@@ -837,6 +947,11 @@ mod tests {
         let (_, foreign_reader) = attention_reader(&library, [HEADS, 2, WIDTH]);
         assert!(prefix.acquire(&foreign_reader, 2).is_err());
         if !inject_faults {
+            drop(prefix);
+            assert_eq!(books.used(Tier::Host), ORDINARY_BYTES);
+            drop(ordinary);
+            drop(ordinary_grant);
+            assert_eq!(books.used(Tier::Host), 0);
             return;
         }
         let (_, failed_reader) = attention_reader(&library, [HEADS, 1, WIDTH]);
@@ -844,6 +959,7 @@ mod tests {
         let mut read_fault_pair = Prefix::open(&complete, &fault_readers, PHYSICAL)
             .unwrap()
             .unwrap();
+        assert_eq!(books.used(Tier::Host), ORDINARY_BYTES + 2 * PAIR_BYTES);
         assert!(
             read_fault_pair
                 .append((position, &[0]), first_sources)
@@ -870,6 +986,7 @@ mod tests {
         );
         drop(read_fault_pair);
         assert!(pinned.iter().all(|lease| lease.strong_count() == 1));
+        assert_eq!(books.used(Tier::Host), ORDINARY_BYTES + 2 * PAIR_BYTES);
         assert!(
             prefix
                 .append_with((position, &[2]), second_sources, || {
@@ -889,6 +1006,16 @@ mod tests {
         assert!(prefix.acquire(&second_reader, 2).is_err());
         reject_provider_scope(&prefix, 2);
         assert!(prefix.append((position, &[2]), second_sources).is_err());
+        drop(prefix);
+        drop(ordinary);
+        drop(ordinary_grant);
+        assert_eq!(books.used(Tier::Host), 2 * PAIR_BYTES);
+        assert!(
+            funding
+                .try_reserve(ResourceClass::KvCache, ORDINARY_BYTES + 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn attention_reader(

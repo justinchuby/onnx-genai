@@ -5003,12 +5003,17 @@ mod tests {
     }
     struct ScratchProvider {
         pool: onnx_runtime_memory_governor::HostWorkspacePool,
+        domain: Option<crate::resources::ResourceDomain>,
         loans: AtomicUsize,
         returns: AtomicUsize,
         reject_return: std::sync::atomic::AtomicBool,
         quarantined: Mutex<Vec<crate::WorkspaceAllocation>>,
     }
     impl crate::ExecutionProvider for ScratchProvider {
+        fn resource_domain(&self) -> Option<&crate::resources::ResourceDomain> {
+            self.domain.as_ref()
+        }
+
         fn name(&self) -> &str {
             "host_scratch_test"
         }
@@ -5120,6 +5125,7 @@ mod tests {
         let manager = ProcessMemoryManager::new().unwrap();
         let provider = Arc::new(ScratchProvider {
             pool: HostWorkspacePool::governed(&manager, books.clone()).unwrap(),
+            domain: None,
             loans: AtomicUsize::new(0),
             returns: AtomicUsize::new(0),
             reject_return: std::sync::atomic::AtomicBool::new(false),
@@ -5130,6 +5136,23 @@ mod tests {
 
     pub(super) fn interval_fixture_provider() -> Arc<dyn crate::provider::ExecutionProvider> {
         scratch_provider(1024).0
+    }
+
+    pub(super) fn funded_interval_fixture_provider(
+        budget: u64,
+    ) -> (
+        Arc<dyn crate::provider::ExecutionProvider>,
+        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    ) {
+        let (mut provider, books) = scratch_provider(budget);
+        let inner = Arc::get_mut(&mut provider).unwrap();
+        let (manager, authority) = inner.pool.registered_funding();
+        let domain = crate::resources::ResourceDomain::new(manager);
+        domain
+            .register_funding(authority.clone(), "resident KV fixture")
+            .unwrap();
+        inner.domain = Some(domain);
+        (provider, books)
     }
 
     #[test]
