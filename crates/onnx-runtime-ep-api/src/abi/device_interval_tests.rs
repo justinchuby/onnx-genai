@@ -1,16 +1,21 @@
-//! Host-side protocol fixture. The MLX Metal probe currently reports only its
-//! suite result; no shipped plugin exports this submission/wait capability.
+//! Host-side protocol fixture. The optional Metal producer is test-feature-only;
+//! no shipped plugin exports this submission/wait capability.
 
 use std::{mem::ManuallyDrop, ops::Range, rc::Rc};
 
 use super::kernel_error;
 use crate::Result;
 
+#[cfg(target_os = "macos")]
+#[path = "device_interval_metal_tests.rs"]
+mod metal;
+
 #[derive(Clone)]
 struct WriteScope {
     allocation: Rc<()>,
     submission: Rc<()>,
     bytes: Range<usize>,
+    producer: Option<(usize, u64)>,
 }
 
 impl WriteScope {
@@ -18,6 +23,7 @@ impl WriteScope {
         Rc::ptr_eq(&self.allocation, &other.allocation)
             && Rc::ptr_eq(&self.submission, &other.submission)
             && self.bytes == other.bytes
+            && self.producer == other.producer
     }
 }
 
@@ -56,6 +62,7 @@ impl<T> Resident<T> {
                 allocation: Rc::clone(&self.generation),
                 submission: Rc::new(()),
                 bytes,
+                producer: None,
             },
             resident: self,
             pins: Some((owner, other_pins)),
