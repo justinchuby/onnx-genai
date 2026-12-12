@@ -18,7 +18,7 @@ pub(crate) const DTYPES: &[DataType] = super::FLOAT_DTYPES;
 use super::add::broadcast_apply;
 use super::check_arity;
 use super::half_gemm::{self, HalfFormat, MatrixLayout};
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use super::half_gemv;
 use super::matmul::{self, MatMulPrepack};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
@@ -40,7 +40,7 @@ pub struct GemmKernel {
 /// Optional packed preparation may decline, so it retains the blocked plan.
 enum HalfExecution {
     Other,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     Decode(HalfFormat),
     Blocked {
         format: HalfFormat,
@@ -209,13 +209,22 @@ impl GemmKernel {
         let (m, k, n) = (geometry.rows, geometry.k, geometry.n);
         // This is the original decode predicate, resolved once for planning
         // and execution. Dense A has exactly K values by validated geometry.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if !trans_a
             && m == 1
             && b.is_contiguous()
             && b.numel() == k.saturating_mul(n)
             && half_gemv::simd_available(format)
-            && matmul::half_decode_gemv_enabled()
+            && {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    matmul::half_decode_gemv_enabled()
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    true
+                }
+            }
         {
             return Ok(HalfExecution::Decode(format));
         }
@@ -357,7 +366,7 @@ impl GemmKernel {
         trans_b: bool,
         output: &mut [f32],
     ) -> Result<bool> {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if let HalfExecution::Decode(format) = route {
             b.validate()?;
             let a_dense = self.prepack.dense(0, a)?;
@@ -376,18 +385,29 @@ impl GemmKernel {
                     output.len()
                 )));
             }
-            count_half_decode_gemv();
-            matmul::half_decode_gemv_dispatch(
-                *format,
-                &self.prepack,
-                b,
-                &a_dense,
-                b_bits,
-                output,
-                k,
-                n,
-                trans_b,
-            )?;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                count_half_decode_gemv();
+                matmul::half_decode_gemv_dispatch(
+                    *format,
+                    &self.prepack,
+                    b,
+                    &a_dense,
+                    b_bits,
+                    output,
+                    k,
+                    n,
+                    trans_b,
+                )?;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if trans_b {
+                    half_gemv::gemv_half_nk(*format, &a_dense, b_bits, output, k, n);
+                } else {
+                    half_gemv::gemv_half_kn(*format, &a_dense, b_bits, output, k, n);
+                }
+            }
             return Ok(true);
         }
 
@@ -593,6 +613,29 @@ impl GemmKernel {
                     bound,
                     out,
                 )?;
+            } else if m == 1
+                && !trans_a
+                && self.trans_b
+                && inputs[0].dtype == DataType::Float32
+                && inputs[1].dtype == DataType::Float32
+                && inputs[0].is_contiguous()
+                && inputs[1].is_contiguous()
+                && inputs[0].numel() == k
+                && inputs[1].numel() == k.saturating_mul(n)
+                && inputs[0].device.is_host_accessible()
+                && inputs[1].device.is_host_accessible()
+            {
+                inputs[0].validate()?;
+                inputs[1].validate()?;
+                // SAFETY: contiguous host Float32 storage with exact validated
+                // extents `k` and `n * k`.
+                let (a_slice, b_slice) = unsafe {
+                    (
+                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), k),
+                        std::slice::from_raw_parts(inputs[1].data_ptr::<f32>(), n * k),
+                    )
+                };
+                gemv_f32_nk_fast(a_slice, b_slice, out, k, n);
             } else {
                 // Each operand owns a distinct region until GEMM completes. Binding
                 // checks arithmetic/alignment, not pointer validity: the executor
@@ -699,6 +742,120 @@ impl GemmKernel {
         }
 
         write_dense_f32_narrow("Gemm", &mut outputs[0], out)
+    }
+}
+
+/// Decode (`M == 1`, `transB = 1`) F32 GEMV reading `[N, K]` directly without
+/// transposing B, dispatched across the persistent SPMD pool when available.
+fn gemv_f32_nk_fast(a: &[f32], b: &[f32], out: &mut [f32], k: usize, n: usize) {
+    let compute_chunk = |row_start: usize, dst: &mut [f32]| {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON detected; row_start + dst.len() <= n and b.len() == n * k.
+            unsafe {
+                gemv_f32_nk_neon(a, b, row_start, dst, k);
+            }
+            return;
+        }
+        for (offset, slot) in dst.iter_mut().enumerate() {
+            let row = &b[(row_start + offset) * k..(row_start + offset + 1) * k];
+            let mut sum = 0.0f32;
+            for (&av, &bv) in a.iter().zip(row) {
+                sum = bv.mul_add(av, sum);
+            }
+            *slot = sum;
+        }
+    };
+    let work = k.saturating_mul(n);
+    if work >= 32 * 1024 && rayon::current_num_threads() > 1 {
+        if let Some(spmd) = crate::decode_spmd::pools() {
+            spmd.dispatch_output_rows_indexed(out, 4, &|_worker, start, dst| {
+                compute_chunk(start, dst);
+            });
+            return;
+        }
+        use rayon::prelude::*;
+        let stripe = n
+            .div_ceil(rayon::current_num_threads().max(1) * 4)
+            .clamp(8, 128);
+        out.par_chunks_mut(stripe)
+            .enumerate()
+            .for_each(|(tile, dst)| compute_chunk(tile * stripe, dst));
+    } else {
+        compute_chunk(0, out);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gemv_f32_nk_neon(a: &[f32], b: &[f32], row_start: usize, dst: &mut [f32], k: usize) {
+    use std::arch::aarch64::*;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let full_rows = dst.len() / 4 * 4;
+    unsafe {
+        for local in (0..full_rows).step_by(4) {
+            let r = row_start + local;
+            let p0 = bp.add(r * k);
+            let p1 = bp.add((r + 1) * k);
+            let p2 = bp.add((r + 2) * k);
+            let p3 = bp.add((r + 3) * k);
+            let mut s0a = vdupq_n_f32(0.0);
+            let mut s0b = vdupq_n_f32(0.0);
+            let mut s1a = vdupq_n_f32(0.0);
+            let mut s1b = vdupq_n_f32(0.0);
+            let mut s2a = vdupq_n_f32(0.0);
+            let mut s2b = vdupq_n_f32(0.0);
+            let mut s3a = vdupq_n_f32(0.0);
+            let mut s3b = vdupq_n_f32(0.0);
+            let mut i = 0;
+            while i + 8 <= k {
+                let xa = vld1q_f32(ap.add(i));
+                let xb = vld1q_f32(ap.add(i + 4));
+                s0a = vfmaq_f32(s0a, xa, vld1q_f32(p0.add(i)));
+                s0b = vfmaq_f32(s0b, xb, vld1q_f32(p0.add(i + 4)));
+                s1a = vfmaq_f32(s1a, xa, vld1q_f32(p1.add(i)));
+                s1b = vfmaq_f32(s1b, xb, vld1q_f32(p1.add(i + 4)));
+                s2a = vfmaq_f32(s2a, xa, vld1q_f32(p2.add(i)));
+                s2b = vfmaq_f32(s2b, xb, vld1q_f32(p2.add(i + 4)));
+                s3a = vfmaq_f32(s3a, xa, vld1q_f32(p3.add(i)));
+                s3b = vfmaq_f32(s3b, xb, vld1q_f32(p3.add(i + 4)));
+                i += 8;
+            }
+            let mut d0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+            let mut d1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+            let mut d2 = vaddvq_f32(vaddq_f32(s2a, s2b));
+            let mut d3 = vaddvq_f32(vaddq_f32(s3a, s3b));
+            while i < k {
+                let av = *ap.add(i);
+                d0 = (*p0.add(i)).mul_add(av, d0);
+                d1 = (*p1.add(i)).mul_add(av, d1);
+                d2 = (*p2.add(i)).mul_add(av, d2);
+                d3 = (*p3.add(i)).mul_add(av, d3);
+                i += 1;
+            }
+            dst[local] = d0;
+            dst[local + 1] = d1;
+            dst[local + 2] = d2;
+            dst[local + 3] = d3;
+        }
+        for (offset, slot) in dst[full_rows..].iter_mut().enumerate() {
+            let p = bp.add((row_start + full_rows + offset) * k);
+            let mut sa = vdupq_n_f32(0.0);
+            let mut sb = vdupq_n_f32(0.0);
+            let mut i = 0;
+            while i + 8 <= k {
+                sa = vfmaq_f32(sa, vld1q_f32(ap.add(i)), vld1q_f32(p.add(i)));
+                sb = vfmaq_f32(sb, vld1q_f32(ap.add(i + 4)), vld1q_f32(p.add(i + 4)));
+                i += 8;
+            }
+            let mut sum = vaddvq_f32(vaddq_f32(sa, sb));
+            while i < k {
+                sum = (*p.add(i)).mul_add(*ap.add(i), sum);
+                i += 1;
+            }
+            *slot = sum;
+        }
     }
 }
 
@@ -1114,6 +1271,55 @@ mod tests {
                 .to_string()
                 .contains("rank 2 before opset 29")
         );
+    }
+
+    #[test]
+    fn gemm_decode_trans_b_fast_gemv_matches_scalar_reference() {
+        for (n, k, alpha, beta) in [(13, 37, 1.0_f32, 0.0_f32), (257, 515, 0.75_f32, 0.5_f32)] {
+            let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+            node.attributes.insert("transB".into(), Attribute::Int(1));
+            node.attributes
+                .insert("alpha".into(), Attribute::Float(alpha));
+            node.attributes
+                .insert("beta".into(), Attribute::Float(beta));
+            let kernel = GemmFactory::default().create(&node, &[]).unwrap();
+
+            let a_vals: Vec<f32> = (0..k)
+                .map(|i| ((i * 13 % 31) as f32 - 15.0) * 0.0625)
+                .collect();
+            let b_vals: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 7 % 29) as f32 - 14.0) * 0.03125)
+                .collect();
+            let c_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.05 - 0.5).collect();
+            let a = Owned::f32(&[1, k], &a_vals);
+            let b = Owned::f32(&[n, k], &b_vals);
+            let c = Owned::f32(&[n], &c_vals);
+            let mut y = Owned::zeros_f32(&[1, n]);
+
+            if beta == 0.0 {
+                kernel
+                    .execute_prepared(&[a.view(), b.view()], &mut [y.view_mut()])
+                    .unwrap();
+            } else {
+                kernel
+                    .execute_prepared(&[a.view(), b.view(), c.view()], &mut [y.view_mut()])
+                    .unwrap();
+            }
+
+            let got = y.to_f32();
+            for col in 0..n {
+                let mut sum = 0.0f32;
+                for i in 0..k {
+                    sum += a_vals[i] * b_vals[col * k + i];
+                }
+                let expected = alpha * sum + if beta == 0.0 { 0.0 } else { beta * c_vals[col] };
+                assert!(
+                    (got[col] - expected).abs() < 1e-4,
+                    "n={n} k={k} col={col}: got={} expected={expected}",
+                    got[col]
+                );
+            }
+        }
     }
 
     #[test]

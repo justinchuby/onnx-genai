@@ -410,6 +410,12 @@ impl Geometry {
     }
 }
 
+pub(crate) struct FusedRecurrentGates {
+    pub(crate) decay_softplus: Option<(crate::drift::builder::Value, crate::drift::builder::Value)>,
+    pub(crate) beta_sigmoid: bool,
+    pub(crate) gate_offsets: [i32; 2],
+}
+
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let fused = is_readout(node, opset);
@@ -1034,6 +1040,7 @@ impl Spec {
         outputs: &[(Vec<usize>, crate::drift::builder::Tensor)],
         gate_transposes: [Option<[i32; 2]>; 2],
         value_view: Option<([i32; 3], bool)>,
+        fused_gates: Option<FusedRecurrentGates>,
         subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -1084,6 +1091,7 @@ impl Spec {
             .scale
             .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());
         let [batch, sequence, _, _, heads, _, _, decay, beta, ..] = geom.descriptor;
+        let gate_offsets = fused_gates.as_ref().map_or([0, 0], |f| f.gate_offsets);
         let gate_storage = |slot: usize, scalar_per_head: bool| -> Result<Option<_>> {
             let Some(value) = inputs
                 .get(slot)
@@ -1096,15 +1104,22 @@ impl Spec {
                 .checked_mul(sequence)
                 .ok_or_else(|| error("gate row count overflows"))?;
             let transpose = gate_transposes[slot - 4];
+            let channel_offset = gate_offsets[slot - 4];
             let stored = value.storage_view()?;
             let shape = stored.shape();
-            if transpose.is_some() && shape == [1, 1, tokens, heads] {
+            if (transpose.is_some() || channel_offset != 0 || fused_gates.is_some())
+                && shape[0] == 1
+                && shape[1] == 1
+                && shape[2] == tokens
+                && shape[3] >= channel_offset + heads
+            {
                 return Ok(Some((
                     stored,
                     shader::GateStorage {
                         shape,
                         transpose,
                         tokens_in_width: true,
+                        channel_offset,
                     },
                 )));
             }
@@ -1112,6 +1127,7 @@ impl Spec {
                 && rows == tokens
                 && channels > 1
                 && groups.checked_mul(channels) == Some(heads)
+                && channel_offset == 0
             {
                 return Ok(Some((
                     stored,
@@ -1119,12 +1135,13 @@ impl Spec {
                         shape,
                         transpose,
                         tokens_in_width: false,
+                        channel_offset: 0,
                     },
                 )));
             }
-            if transpose.is_some() {
+            if transpose.is_some() || channel_offset != 0 {
                 return Err(error(
-                    "transposed scalar gate storage does not match recurrence geometry",
+                    "transposed or sliced scalar gate storage does not match recurrence geometry",
                 ));
             }
             Ok(None)
@@ -1132,6 +1149,17 @@ impl Spec {
         let decay_storage = gate_storage(4, decay == 1)?;
         let beta_storage = gate_storage(5, beta == 2)?;
         let mut gates = self.gates;
+        let decay_params = if let Some(fused) = fused_gates {
+            gates.beta_sigmoid = fused.beta_sigmoid;
+            if let Some((dt_bias, decay_mult)) = fused.decay_softplus {
+                gates.decay_softplus = true;
+                Some((dt_bias, decay_mult))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut flat_value = false;
         if let Some(([groups, channels, width], flat)) = value_view {
             if batch != 1
@@ -1156,7 +1184,7 @@ impl Spec {
             subgroup && builder.supports_x_workgroup(shader::TILED_STATE_WORKGROUP)?,
         )?;
         let enabled = [true, true, true, self.past, self.decay, self.beta];
-        let bindings = enabled
+        let mut input_values: Vec<Result<&crate::drift::builder::Value>> = enabled
             .into_iter()
             .enumerate()
             .filter(|&(_, enabled)| enabled)
@@ -1170,6 +1198,13 @@ impl Spec {
                     .or_else(|| inputs.get(slot).and_then(Option::as_ref))
                     .ok_or_else(|| error(format!("missing recurrent input slot {slot}")))
             })
+            .collect();
+        if let Some((ref dt_bias, ref decay_mult)) = decay_params {
+            input_values.push(Ok(dt_bias));
+            input_values.push(Ok(decay_mult));
+        }
+        let bindings = input_values
+            .into_iter()
             .zip(&program.inputs)
             .map(|(value, port)| Ok((port.name, builder.reshape(value?, port.shape)?)))
             .collect::<Result<Vec<_>>>()?;
