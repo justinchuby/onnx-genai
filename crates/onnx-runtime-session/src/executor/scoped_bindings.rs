@@ -271,11 +271,149 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
+        self.run_scoped_bound_outputs(inputs, bindings, Default::default())
+    }
+
+    pub(crate) fn run_with_caller_sized_kv_tails(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+        require_retained: bool,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        let invalid = |reason: String| SessionError::UnsupportedModel {
+            reason: format!("caller-sized compact KV: {reason}"),
+        };
+        let input = |name| {
+            inputs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, view)| *view)
+        };
+        let positions_input = input(positions)
+            .ok_or_else(|| invalid(format!("supply the position Host input '{positions}'")))?;
+        let &[1, rows] = positions_input.shape() else {
+            return Err(invalid(format!(
+                "positions '{positions}' must be batch-one [1,draft]"
+            )));
+        };
+        if rows == 0 || !matches!(positions_input.dtype(), DataType::Int32 | DataType::Int64) {
+            return Err(invalid(format!(
+                "positions '{positions}' must describe a nonempty integer draft"
+            )));
+        }
+        let captures = self.graph.captured_inputs_by_node();
+        let mut full_shapes = HashMap::new();
+        if pairs.is_empty() {
+            return Err(invalid(
+                "supply the names of the certified past/present pairs".into(),
+            ));
+        }
+        for &(past, present) in pairs {
+            let history = input(past)
+                .ok_or_else(|| invalid(format!("supply the retained Host input '{past}'")))?;
+            let &[1, heads, capacity, width] = history.shape() else {
+                return Err(invalid(format!("history '{past}' must be batch-one BNSH")));
+            };
+            if history.dtype() != DataType::Float16 || heads == 0 || width == 0 || rows >= capacity
+            {
+                return Err(invalid(format!(
+                    "history '{past}' must be FP16 with nonempty heads and width and capacity larger than draft width {rows}"
+                )));
+            }
+            if require_retained
+                && (!history.has_live_retained_backing()
+                    || !(history.try_as_bytes()?.as_ptr() as usize)
+                        .is_multiple_of(host_dtype_alignment(history.dtype()))
+                    || self
+                        .input_index
+                        .get(past)
+                        .is_none_or(|id| self.graph.outputs.contains(id)))
+            {
+                return Err(invalid(format!(
+                    "history '{past}' needs a live original aligned Host backing and cannot also be a graph output; use ordinary full output"
+                )));
+            }
+            let expected = [1, heads, rows, width];
+            let mut matching = bindings.iter().filter(|b| b.output_name() == Some(present));
+            let exact = matching.next().is_some_and(|b| {
+                !b.binds_input()
+                    && b.dtype == DataType::Float16
+                    && b.physical_shape() == expected
+                    && b.logical_shape() == expected
+            });
+            if !exact || matching.next().is_some() {
+                return Err(invalid(format!(
+                    "bind '{present}' once as an output-only FP16 buffer with exact draft shape {expected:?}"
+                )));
+            }
+            let value = self
+                .graph
+                .outputs
+                .iter()
+                .copied()
+                .find(|&id| self.graph.value(id).name.as_deref() == Some(present))
+                .ok_or_else(|| invalid(format!("'{present}' must be a graph output")))?;
+            let info = self.graph.value(value);
+            let terminal =
+                info.consumers.is_empty() && !captures.values().any(|ids| ids.contains(&value));
+            let limit = info.producer.filter(|_| terminal).and_then(|producer| {
+                let node = self.graph.node(producer);
+                if require_retained {
+                    let history_value = *self.input_index.get(past)?;
+                    if !matches!(
+                        self.graph.value(history_value).consumers.uses().as_slice(),
+                        [(consumer, _)] if *consumer == producer
+                    ) || captures.values().any(|ids| ids.contains(&history_value))
+                    {
+                        return None;
+                    }
+                    return crate::plugin_host_retained_kv_tail_rows(
+                        node, past, present, positions,
+                    );
+                }
+                #[cfg(feature = "staged-kv-tail-test-probe")]
+                {
+                    crate::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                        node, past, present, positions,
+                    )
+                }
+                #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+                None
+            });
+            if !limit.is_some_and(|limit| rows <= limit as usize) {
+                return Err(invalid(format!(
+                    "terminal output '{present}' from '{past}' has no caller-sized compact declaration covering {rows} rows; use ordinary full output"
+                )));
+            }
+            if full_shapes
+                .insert(value, [1, heads, capacity, width])
+                .is_some()
+            {
+                return Err(invalid(format!(
+                    "'{present}' was requested twice; list each output once"
+                )));
+            }
+        }
+        self.run_scoped_bound_outputs(inputs, bindings, full_shapes)
+    }
+
+    fn run_scoped_bound_outputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
+    ) -> Result<crate::DeviceBindingOutputs> {
         if !self.ep.device_id().is_host_accessible() || self.heterogeneous.is_some() {
             return Err(SessionError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() });
         }
         let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
         let external = self.prepare_external_bindings(bindings)?;
+        let external = ExternalBindings {
+            compact_tail_full_shapes,
+            ..external
+        };
         let preserved = external.inputs.keys().copied().collect();
         let mut scope = ScopedBindings::with_external(self, external, inputs);
         let copied = scope.bind_host_inputs(inputs, preserved)?;
