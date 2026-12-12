@@ -42,6 +42,11 @@ eviction, or poison. Restoring advances the commit revision and invalidates
 pending fork plans without changing the reset epoch. Portable state files
 and logical rewind markers are separate from these owner-affine checkpoints.
 
+Host append and conditioning-only rollback use the same state-group restore
+preparation as exact restore. Their publication scopes differ: append rollback
+restores the rewindable KV cut, while conditioning-only rollback leaves the KV
+cursor unchanged.
+
 Eligible CUDA sessions can capture an independent, device-resident checkpoint
 for the active owner when the entire reported physical KV extent is mapped.
 Restore copies into the same live bindings after device
