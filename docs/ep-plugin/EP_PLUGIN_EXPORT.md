@@ -313,6 +313,12 @@ and run it with `--plan-only` to report the exact extent proof for K/V
 writer edges of the original compiled Attention bodies without a forward.
 With `--resident-one-row POSITION_INPUT` it also specializes a copy at one
 row of the named position input and rechecks the extracted writer pair.
+For axes exposed as a partition input, it follows the exact compiled input
+slot to an immutable outer initializer and checks its INT64 `[1,3]` payload
+before retaining that initializer in the diagnostic copy.
+The one-row plan also lists original and fused state uses, lexical captures,
+resolved decoder bindings, and the query/Bool visibility cut dependencies.
+Internal cut values are not exposed as executable Session ports.
 This diagnostic does not establish resident decoder or reader admission.
 
 The provider must declare the physical funding source for its pair before

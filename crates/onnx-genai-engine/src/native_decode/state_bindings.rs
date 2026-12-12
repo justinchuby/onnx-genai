@@ -705,6 +705,20 @@ impl NativeStateBindings {
     }
 }
 impl NativeStateBinding {
+    #[cfg(feature = "resident-kv-diagnostics")]
+    pub(super) fn diagnostic_facts(&self) -> serde_json::Value {
+        serde_json::json!({
+            "update": format!("{:?}", self.update),
+            "sequence_axis": self.sequence_axis,
+            "batch_axis": self.batch_axis,
+            "bounded": self.bounded,
+            "shape": format!("{:?}", self.shape),
+            "seed_shape": self.seed_shape,
+            "dtype": format!("{:?}", self.dtype),
+            "single_slot_alias": self.single_slot_alias,
+        })
+    }
+
     pub fn shared_output_shape(
         &self,
         logical_len: usize,

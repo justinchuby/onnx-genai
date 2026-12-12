@@ -182,6 +182,27 @@ fn update_source(graph: &Graph, node: &Node, update: ValueId, dtype: DataType) -
     }
 }
 
+fn canonical_append_axes(graph: &Graph, axes: ValueId) -> std::result::Result<&WeightRef, String> {
+    let refusal = || {
+        format!("axes {axes:?} must be an immutable inline INT64[2] initializer containing [1,3]")
+    };
+    let Some(weight @ WeightRef::Inline(value)) = graph.initializers.get(&axes) else {
+        return Err(refusal());
+    };
+    let canonical = [1_i64, 3].map(i64::to_le_bytes).concat();
+    if !graph.is_constant_initializer(axes)
+        || graph.value(axes).producer.is_some()
+        || graph.value(axes).tensor_dtype() != Some(DataType::Int64)
+        || graph.value(axes).tensor_shape() != Some(&static_shape([2]))
+        || value.dtype != DataType::Int64
+        || value.dims != [2]
+        || value.data.as_slice() != canonical
+    {
+        return Err(refusal());
+    }
+    Ok(weight)
+}
+
 pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     // Admit only a closed terminal pair and closed update producers.
     if graph.outputs.len() != 2
@@ -267,17 +288,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             return None;
         }
 
-        let WeightRef::Inline(axes_value) = graph.initializers.get(axes)? else {
-            return None;
-        };
-        let canonical_axes = [1_i64, 3].map(i64::to_le_bytes).concat();
-        if !graph.is_constant_initializer(*axes)
-            || axes_value.dtype != DataType::Int64
-            || axes_value.dims != [2]
-            || axes_value.data.as_slice() != canonical_axes
-        {
-            return None;
-        }
+        canonical_append_axes(graph, *axes).ok()?;
         let geometry = (shape, *rows, *position, unsqueeze.id);
         if shared
             .replace(geometry)
@@ -325,10 +336,13 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
 
 /// Observe only the extent proof on exact Attention K/V writer edges. This
 /// neither extracts a decoder nor establishes whole-graph admission.
+/// When supplied, `outer_partition` must be the owning graph and the fused
+/// node whose retained shape body is the source of `graph`.
 #[cfg(feature = "resident-kv-diagnostics")]
 pub fn audit_resident_update_extents(
     graph: &Graph,
     bound_position: Option<ValueId>,
+    outer_partition: Option<(&Graph, &Node)>,
 ) -> Vec<String> {
     let describe = |id: ValueId| {
         let value = graph.value(id);
@@ -402,8 +416,12 @@ pub fn audit_resident_update_extents(
             let (value, value_cast, value_extent) = site(*v)?;
             let mut report = format!("Attention {:?}: K {key_extent}; V {value_extent}", node.id);
             if let Some(position) = bound_position {
-                let status =
-                    audit_one_row_pair(graph, [(key, key_cast), (value, value_cast)], position);
+                let status = audit_one_row_pair(
+                    graph,
+                    [(key, key_cast), (value, value_cast)],
+                    position,
+                    outer_partition,
+                );
                 report.push_str(&format!("; append recognizer: {status}"));
             }
             Some(report)
@@ -412,11 +430,56 @@ pub fn audit_resident_update_extents(
 }
 
 #[cfg(feature = "resident-kv-diagnostics")]
-fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: ValueId) -> String {
-    let check = || -> std::result::Result<(), String> {
+fn outer_axes_binding<'a>(
+    partition: &Graph,
+    axes: ValueId,
+    outer: &'a Graph,
+    fused: &Node,
+) -> std::result::Result<(usize, &'a WeightRef), String> {
+    let invalid = || {
+        format!(
+            "axes {axes:?} do not have a unique exact input-slot binding to outer node {:?}",
+            fused.id
+        )
+    };
+    let slots: Vec<_> = partition
+        .inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id == axes)
+        .collect();
+    let [(slot, _)] = slots.as_slice() else {
+        return Err(invalid());
+    };
+    if !outer
+        .try_node(fused.id)
+        .is_some_and(|node| std::ptr::eq(node, fused))
+        || !fused
+            .inputs
+            .iter()
+            .copied()
+            .eq(partition.inputs.iter().copied().map(Some))
+        || outer.try_value(axes).is_none()
+    {
+        return Err(invalid());
+    }
+    let owner = canonical_append_axes(outer, axes)
+        .map_err(|reason| format!("outer node {:?} input {slot}: {reason}", fused.id))?;
+    Ok((*slot, owner))
+}
+
+#[cfg(feature = "resident-kv-diagnostics")]
+fn audit_one_row_pair(
+    graph: &Graph,
+    sites: [(&Node, &Node); 2],
+    position: ValueId,
+    outer_partition: Option<(&Graph, &Node)>,
+) -> String {
+    let check = || -> std::result::Result<String, String> {
         let mut selected = HashSet::new();
         let mut outputs = Vec::new();
         let mut update_sources = Vec::new();
+        let mut shared_axes = None;
         for (writer, reader_cast) in sites {
             let [Some(history), Some(indices), Some(updates)] = writer.inputs.as_slice() else {
                 return Err("writer needs history, indices, and updates".into());
@@ -441,6 +504,15 @@ fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: Value
                 producer(graph, *view, "Unsqueeze").ok_or("no canonical position Unsqueeze")?;
             if unsqueeze.inputs.first() != Some(&Some(position)) {
                 return Err("writer position does not match the explicitly bound input".into());
+            }
+            let [_, Some(axes)] = unsqueeze.inputs.as_slice() else {
+                return Err("position Unsqueeze needs an exact axes operand".into());
+            };
+            if shared_axes
+                .replace((unsqueeze.id, *axes))
+                .is_some_and(|previous| previous != (unsqueeze.id, *axes))
+            {
+                return Err("K/V writers do not share one Unsqueeze axes binding".into());
             }
             let shape =
                 producer(graph, *size, "Shape").ok_or("Expand size has no canonical Shape")?;
@@ -471,17 +543,39 @@ fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: Value
         let mut append = graph
             .isolate_region(&selected, &boundary, &outputs)
             .map_err(|e| e.to_string())?;
+        let (_, axes) = shared_axes.expect("two checked writers");
+        let (owner, origin) = if graph.is_constant_initializer(axes) {
+            (
+                canonical_append_axes(graph, axes)?,
+                format!("partition initializer {axes:?}"),
+            )
+        } else {
+            let (outer, fused) = outer_partition.ok_or_else(|| format!(
+                "axes {axes:?} are not an immutable partition initializer; supply the original compiled outer binding"
+            ))?;
+            let (slot, owner) = outer_axes_binding(graph, axes, outer, fused)?;
+            (
+                owner,
+                format!(
+                    "outer initializer {axes:?} at fused node {:?} input {slot}",
+                    fused.id
+                ),
+            )
+        };
         append.set_inputs(
             boundary
                 .into_iter()
-                .filter(|id| !graph.is_constant_initializer(*id))
+                .filter(|id| *id != axes && !graph.is_constant_initializer(*id))
                 .collect(),
         );
+        append.set_initializer(axes, owner.clone());
         append
             .validate()
             .map_err(|e| format!("invalid extracted append: {e:?}"))?;
         if recognize(&append, DataType::Float16).is_some() {
-            return Ok(());
+            return Ok(format!(
+                "proved closed FP16 append for one supplied row (diagnostic only); axes [1,3] from {origin}"
+            ));
         }
         for (node, update) in update_sources {
             if update_source(graph, node, update, DataType::Float16).is_none() {
@@ -517,7 +611,7 @@ fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: Value
         ))
     };
     match check() {
-        Ok(()) => "proved closed FP16 append for one supplied row (diagnostic only)".into(),
+        Ok(proof) => proof,
         Err(reason) => format!("refused: {reason}"),
     }
 }
@@ -966,19 +1060,74 @@ fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
         vec![None, Some(key), Some(value), None],
         vec![result],
     ));
-    let report = audit_resident_update_extents(&body, None);
+    let report = audit_resident_update_extents(&body, None, None);
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].matches("exact extent proved").count(), 2);
     let position = body.inputs[0];
     assert!(
-        audit_resident_update_extents(&body, Some(position))[0]
+        audit_resident_update_extents(&body, Some(position), None)[0]
             .contains("proved closed FP16 append")
     );
+
+    let axes = body.node(NodeId(0)).inputs[1].unwrap();
+    let mut outer = body.clone();
+    let mut partition = body.clone();
+    partition.add_input(axes);
+    let fused = outer.insert_node(Node::new(
+        NodeId(0),
+        "Fused",
+        partition.inputs.iter().copied().map(Some).collect(),
+        vec![],
+    ));
+    let report = |partition: &Graph, outer: &Graph| {
+        audit_resident_update_extents(partition, Some(position), Some((outer, outer.node(fused))))
+            .remove(0)
+    };
+    let proof = report(&partition, &outer);
+    assert!(proof.contains("proved closed FP16 append"), "{proof}");
+    assert!(proof.contains(&format!("outer initializer {axes:?}")));
+    assert!(partition.inputs.contains(&axes));
+    let mut no_origin = outer.clone();
+    no_origin.initializers.remove(&axes);
+    assert!(report(&partition, &no_origin).contains("immutable inline INT64"));
+    let mut overridable = outer.clone();
+    overridable.add_input(axes);
+    assert!(report(&partition, &overridable).contains("immutable inline INT64"));
+    for (dtype, bytes) in [
+        (DataType::Int64, [3_i64, 1].map(i64::to_le_bytes).concat()),
+        (DataType::Int32, [1_i32, 3].map(i32::to_le_bytes).concat()),
+    ] {
+        let mut malformed = outer.clone();
+        malformed.set_initializer(
+            axes,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                dtype,
+                vec![2],
+                bytes,
+            ))),
+        );
+        assert!(report(&partition, &malformed).contains("immutable inline INT64"));
+    }
+    let mut wrong_slot = outer.clone();
+    wrong_slot.replace_input(fused, partition.inputs.len() - 1, Some(position));
+    assert!(report(&partition, &wrong_slot).contains("exact input-slot binding"));
+    let mut split = partition.clone();
+    let separate_axes = split.create_value(DataType::Int64, static_shape([2]));
+    split.set_initializer(separate_axes, outer.initializers[&axes].clone());
+    let separate_view = split.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+    split.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(position), Some(separate_axes)],
+        vec![separate_view],
+    ));
+    split.replace_input(NodeId(7), 0, Some(separate_view));
+    assert!(report(&split, &outer).contains("do not share one Unsqueeze axes binding"));
 
     let update = body.node(NodeId(8)).inputs[2].unwrap();
     let unresolved = body.intern_symbol("unresolved_width");
     body.value_mut(update).shape[3] = Dim::Symbolic(unresolved);
-    let report = audit_resident_update_extents(&body, None);
+    let report = audit_resident_update_extents(&body, None, None);
     assert_eq!(report[0].matches("exact extent proved").count(), 1);
     assert!(report[0].contains("Shape operand lacks a static BNSH extent"));
     assert!(report[0].contains("unresolved_width"));

@@ -484,6 +484,10 @@ fn main() -> anyhow::Result<()> {
     // Retain actual claim boundaries, not inferred device labels. A consumer
     // can audit packed source/consumer co-location before permitting forward.
     #[cfg(feature = "resident-kv-diagnostics")]
+    let mut resident_outer_audit = Vec::new();
+    #[cfg(not(feature = "resident-kv-diagnostics"))]
+    let resident_outer_audit: Vec<serde_json::Value> = Vec::new();
+    #[cfg(feature = "resident-kv-diagnostics")]
     if let Some(name) = resident_position.as_deref() {
         let mut matched = false;
         for (id, node) in graph.nodes.iter() {
@@ -502,9 +506,12 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("specialize position port {name:?} in partition {}", id.0)
                 })?;
-            for report in
-                onnx_runtime_ep_api::abi::audit_resident_update_extents(&specialized, Some(port))
-            {
+            resident_outer_audit.extend(native.resident_outer_audit(&specialized, node));
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(
+                &specialized,
+                Some(port),
+                Some((graph, node)),
+            ) {
                 eprintln!("resident one-row audit partition {}: {report}", id.0);
             }
         }
@@ -517,7 +524,7 @@ fn main() -> anyhow::Result<()> {
         let source = onnx_runtime_session::plugin_shape_graph(node)?;
         #[cfg(feature = "resident-kv-diagnostics")]
         if plan_only {
-            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source, None) {
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source, None, None) {
                 eprintln!("resident extent audit partition {}: {report}", id.0);
             }
         }
@@ -562,7 +569,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
