@@ -36,7 +36,7 @@
 //! Tier B path are deferred — see the PR description.
 
 use anyhow::{Context, Result};
-use onnx_genai_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
+use onnx_genai_kv::{KvCacheOps, KvKind, LayerKv, PagedKvCache, SequenceId};
 use onnx_runtime_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,6 +119,35 @@ pub fn paged_gqa_decode_step(
     past_len: usize,
     out: &mut [f32],
 ) -> Result<()> {
+    paged_gqa_decode_step_with_sinks(cache, seq, cfg, q, k, v, q_seq, past_len, 0, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paged_gqa_decode_step_with_sinks(
+    cache: &mut PagedKvCache,
+    seq: SequenceId,
+    cfg: &PagedGqaConfig,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    q_seq: usize,
+    past_len: usize,
+    sink_tokens: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    anyhow::ensure!(
+        cache.len(seq)? == past_len,
+        "paged GQA cannot append at {past_len}: restore the matching cache cursor first"
+    );
+    if q_seq > 0 {
+        past_len
+            .checked_add(q_seq)
+            .context("paged GQA context length overflow")?;
+        let (lo, _) = cfg.window(past_len);
+        cache
+            .validate_attention_cut(seq, past_len, sink_tokens.min(lo), lo)
+            .context("paged GQA cannot continue: restore the required sink and window rows before appending")?;
+    }
     let d = cfg.head_dim;
     let nkv = cfg.num_kv_heads;
     debug_assert_eq!(q.len(), cfg.num_heads * q_seq * d);
@@ -157,6 +186,14 @@ pub fn paged_gqa_decode_step(
         for qs in 0..q_seq {
             let query_pos = past_len + qs;
             let (lo, hi) = cfg.window(query_pos);
+            let sinks = sink_tokens.min(lo);
+            let absolute = |slot| {
+                if slot < sinks {
+                    slot
+                } else {
+                    lo + (slot - sinks)
+                }
+            };
             let q_base = (qh * q_seq + qs) * d;
             let q_row = &q[q_base..q_base + d];
             let out_base = (qh * q_seq + qs) * d;
@@ -165,18 +202,18 @@ pub fn paged_gqa_decode_step(
                 q_row,
                 |s| {
                     cache
-                        .head_token_row(seq, 0, KvKind::Key, kvh, s)
+                        .head_token_row(seq, 0, KvKind::Key, kvh, absolute(s))
                         .expect("paged key row in range")
                         .expect("paged key row is f32")
                 },
                 |s| {
                     cache
-                        .head_token_row(seq, 0, KvKind::Value, kvh, s)
+                        .head_token_row(seq, 0, KvKind::Value, kvh, absolute(s))
                         .expect("paged value row in range")
                         .expect("paged value row is f32")
                 },
-                lo,
-                hi,
+                0,
+                sinks + (hi - lo),
                 cfg.scale,
                 cfg.softcap,
                 SoftmaxExp::F64Intermediate,
@@ -444,6 +481,67 @@ mod tests {
         let mut c = cfg(4, 2, 8);
         c.local_window = 3;
         assert_parity(&c, 4, 1, 12);
+    }
+
+    #[test]
+    fn compact_paged_gqa_continues_with_pinned_sinks_after_eviction() -> Result<()> {
+        let _serial = serial();
+        let mut cfg = cfg(1, 1, 1);
+        cfg.local_window = 3;
+        let mut cache = make_cache(&cfg, 2, 16);
+        let seq = cache.create_sequence();
+        let values = [0., 4., 8., 12., 16., 20., 24., 28., 32., 36.];
+        paged_gqa_decode_step(
+            &mut cache,
+            seq,
+            &cfg,
+            &[0.; 10],
+            &[0.; 10],
+            &values,
+            10,
+            0,
+            &mut [0.; 10],
+        )?;
+        cache.apply_sliding_window_with_sinks(seq, 3, 2)?;
+        assert!(cache.retained_buffer_len(seq)? < values.len());
+        let mut output = [77.];
+        cfg.local_window = 6;
+        let error = paged_gqa_decode_step_with_sinks(
+            &mut cache,
+            seq,
+            &cfg,
+            &[0.],
+            &[0.],
+            &[40.],
+            1,
+            10,
+            2,
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("required sink and window rows"));
+        assert_eq!(cache.len(seq)?, 10);
+        assert_eq!(output, [77.]);
+
+        cfg.local_window = 3;
+        paged_gqa_decode_step_with_sinks(
+            &mut cache,
+            seq,
+            &cfg,
+            &[0.],
+            &[0.],
+            &[40.],
+            1,
+            10,
+            2,
+            &mut output,
+        )?;
+        let expected = [values[0], values[1], values[8], values[9], 40.]
+            .iter()
+            .sum::<f32>()
+            / 5.;
+        assert!((output[0] - expected).abs() < 1e-5);
+        Ok(())
     }
 
     #[test]
