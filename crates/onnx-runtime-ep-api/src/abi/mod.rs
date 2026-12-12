@@ -138,6 +138,7 @@ pub struct PluginLibrary {
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
     device_execution: bool,
+    empty_device_enumeration: bool,
 }
 
 impl PluginLibrary {
@@ -161,6 +162,7 @@ impl PluginLibrary {
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
             device_execution: false,
+            empty_device_enumeration: false,
         })
     }
 
@@ -184,6 +186,14 @@ impl PluginLibrary {
     /// device or stream fence.
     pub unsafe fn with_device_execution(mut self) -> Self {
         self.device_execution = true;
+        self
+    }
+
+    /// In the Device profile, let the plugin register hardware from an empty
+    /// candidate list using ORT's hardware creation callbacks. Host execution
+    /// and the default platform discovery path are unchanged.
+    pub fn with_empty_device_enumeration(mut self) -> Self {
+        self.empty_device_enumeration = true;
         self
     }
 

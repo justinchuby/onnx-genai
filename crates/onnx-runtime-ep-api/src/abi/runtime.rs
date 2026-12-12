@@ -56,7 +56,10 @@ impl PluginRuntime {
                     "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
                 ));
             }
-            runtime.registered_device = Some(super::device::RegisteredDevice::open(&runtime)?);
+            runtime.registered_device = Some(super::device::RegisteredDevice::open(
+                &runtime,
+                library.empty_device_enumeration,
+            )?);
         }
         let hardware = [runtime.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,

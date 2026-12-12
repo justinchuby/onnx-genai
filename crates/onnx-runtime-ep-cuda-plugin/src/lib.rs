@@ -532,6 +532,11 @@ pub unsafe extern "C" fn CreateEpFactories(
                 && unsafe { *out_num_raw } > 0
             {
                 let factory = unsafe { *out_factories };
+                // This factory already owns the CUDA device it can advertise.
+                unsafe {
+                    (*factory.cast::<onnx_runtime_ep_plugin::factory::ExportedFactory>())
+                        .bound_hardware_vendor = Some(c"NVIDIA");
+                }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
                     onnx_runtime_ep_plugin::factory::exclude_operators(

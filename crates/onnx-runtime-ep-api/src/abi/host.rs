@@ -1579,6 +1579,8 @@ fn ort_ep_api() -> *const ort::OrtEpApi {
     EP_API.get_or_init(|| ort::OrtEpApi {
         CreateEpDevice: Some(super::device::create_ep_device),
         ReleaseEpDevice: Some(super::device::release_ep_device),
+        CreateHardwareDevice: Some(super::device::create_hardware_device),
+        ReleaseHardwareDevice: Some(super::device::release_hardware_device),
         EpDevice_AddAllocatorInfo: Some(super::device::add_allocator_info),
         NodeComputeContext_NodeName: Some(host_node_compute_context_name),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),

@@ -84,13 +84,55 @@ pub(super) unsafe extern "C" fn hardware_id(device: *const ort::OrtHardwareDevic
 }
 
 struct EpDevice {
-    allocators: Option<Vec<*const ort::OrtMemoryInfo>>,
+    allocators: Option<Vec<memory_info::RegisteredMemoryInfo>>,
+    hardware: *const ort::OrtHardwareDevice,
 }
 
 struct Discovery {
     factory: *mut ort::OrtEpFactory,
     hardware: *const ort::OrtHardwareDevice,
+    virtual_hardware: Option<HashMap<*const ort::OrtHardwareDevice, (Arc<Hardware>, bool)>>,
     devices: HashMap<*mut ort::OrtEpDevice, Box<EpDevice>>,
+}
+
+pub(super) unsafe extern "C" fn create_hardware_device(
+    kind: ort::OrtHardwareDeviceType,
+    vendor: u32,
+    id: u32,
+    vendor_name: *const std::ffi::c_char,
+    metadata: *const ort::OrtKeyValuePairs,
+    out: *mut *mut ort::OrtHardwareDevice,
+) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error("CreateHardwareDevice: pass a writable output pointer");
+    }
+    unsafe { *out = ptr::null_mut() };
+    if kind != ort::OrtHardwareDeviceType_GPU || id > i32::MAX as u32
+        || vendor_name.is_null() || !metadata.is_null()
+    {
+        return status_error("CreateHardwareDevice: Native Device requires GPU hardware, a representable ordinal, a vendor name, and no metadata");
+    }
+    DISCOVERY.with_borrow_mut(|slot| {
+        let Some(devices) = slot.as_mut().and_then(|d| d.virtual_hardware.as_mut()) else {
+            return status_error("CreateHardwareDevice: enable empty Device enumeration and create hardware during GetSupportedDevices");
+        };
+        let hardware = Arc::new(Hardware { kind, vendor, id });
+        let handle = Arc::as_ptr(&hardware).cast();
+        devices.insert(handle, (hardware, true));
+        unsafe { *out = handle.cast_mut() };
+        ptr::null_mut()
+    })
+}
+
+pub(super) unsafe extern "C" fn release_hardware_device(device: *mut ort::OrtHardwareDevice) {
+    DISCOVERY.with_borrow_mut(|slot| {
+        if let Some((_, active)) = slot.as_mut()
+            .and_then(|d| d.virtual_hardware.as_mut())
+            .and_then(|devices| devices.get_mut(&device.cast_const()))
+        {
+            *active = false;
+        }
+    });
 }
 
 thread_local! {
@@ -114,11 +156,18 @@ pub(super) unsafe extern "C" fn create_ep_device(
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
-        let Some(discovery) = slot.as_mut().filter(|d| d.factory == factory && d.hardware == hardware)
+        let Some(discovery) = slot.as_mut().filter(|d| {
+            d.factory == factory && !hardware.is_null() && (d.hardware == hardware
+                || d.virtual_hardware.as_ref().and_then(|devices| devices.get(&hardware))
+                    .is_some_and(|(_, active)| *active))
+        })
         else {
             return status_error("CreateEpDevice: register the discovered hardware from GetSupportedDevices on its calling thread");
         };
-        let mut entry = Box::new(EpDevice { allocators: Some(Vec::new()) });
+        let mut entry = Box::new(EpDevice {
+            allocators: Some(Vec::new()),
+            hardware,
+        });
         let handle = ptr::from_mut(entry.as_mut()).cast();
         discovery.devices.insert(handle, entry);
         unsafe { *out = handle };
@@ -140,11 +189,12 @@ pub(super) unsafe extern "C" fn add_allocator_info(
     device: *mut ort::OrtEpDevice,
     info: *const ort::OrtMemoryInfo,
 ) -> ort::OrtStatusPtr {
-    let Some((desc, allocator)) = memory_info::identity(info) else {
+    let Some(info) = memory_info::RegisteredMemoryInfo::copy_from(info) else {
         return status_error(
             "EpDevice_AddAllocatorInfo: create a live descriptor with CreateMemoryInfo_V2",
         );
     };
+    let (desc, allocator) = memory_info::identity(info.as_ptr()).expect("live registration copy");
     if !matches!(
         desc.memory_type,
         ort::OrtDeviceMemoryType_DEFAULT | ort::OrtDeviceMemoryType_HOST_ACCESSIBLE
@@ -157,12 +207,14 @@ pub(super) unsafe extern "C" fn add_allocator_info(
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
-        let Some(allocators) = slot.as_mut().and_then(|d| d.devices.get_mut(&device))
-            .and_then(|entry| entry.allocators.as_mut()) else {
+        let Some(entry) = slot.as_mut().and_then(|d| d.devices.get_mut(&device)) else {
             return status_error("EpDevice_AddAllocatorInfo: register a live device returned by CreateEpDevice in this discovery call");
         };
-        allocators.retain(|&old| {
-            !memory_info::identity(old).is_some_and(|(old, ty)| {
+        let Some(allocators) = entry.allocators.as_mut() else {
+            return status_error("EpDevice_AddAllocatorInfo: register a live device returned by CreateEpDevice in this discovery call");
+        };
+        allocators.retain(|old| {
+            !memory_info::identity(old.as_ptr()).is_some_and(|(old, ty)| {
                 ty == allocator && old.memory_type == desc.memory_type
             })
         });
@@ -180,16 +232,18 @@ impl Discovery {
 }
 
 pub(super) struct RegisteredDevice {
-    hardware: Box<Hardware>,
+    hardware: Arc<Hardware>,
     device: Box<EpDevice>,
 }
 
 impl RegisteredDevice {
-    pub(super) fn open(runtime: &super::runtime::PluginRuntime) -> Result<Self> {
-        let hardware = Box::new(discover().ok_or_else(|| runtime.load_error(
+    pub(super) fn open(runtime: &super::runtime::PluginRuntime, empty: bool) -> Result<Self> {
+        let hardware = if empty { None } else { Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
             "Native device execution needs a detected system default Metal GPU on Apple Silicon; use the Host profile on this system",
-        ))?);
-        let hardware_ptr = ptr::from_ref(hardware.as_ref()).cast();
+        ))?)) };
+        let hardware_ptr: *const ort::OrtHardwareDevice =
+            hardware.as_ref().map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
+        let candidates = (!hardware_ptr.is_null()).then_some(hardware_ptr);
         let factory = runtime.factory;
         let get_supported = unsafe { (*factory).GetSupportedDevices }.ok_or_else(|| {
             runtime.load_error("OrtEpFactory.GetSupportedDevices is missing; use a plugin that registers device allocators")
@@ -198,25 +252,31 @@ impl RegisteredDevice {
             if slot.is_some() {
                 return Err(runtime.load_error("nested device discovery is unsupported; register plugins without re-entering discovery"));
             }
-            *slot = Some(Discovery { factory, hardware: hardware_ptr, devices: HashMap::new() });
+            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: empty.then(HashMap::new), devices: HashMap::new() });
             Ok(())
         })?;
         let mut out = ptr::null_mut();
         let mut count = 0;
-        let status = unsafe { get_supported(factory, &hardware_ptr, 1, &mut out, 1, &mut count) };
+        let candidates = candidates.as_slice();
+        let status = unsafe { get_supported(factory, candidates.as_ptr(), candidates.len(), &mut out, 1, &mut count) };
         let mut discovery = DISCOVERY
             .with_borrow_mut(Option::take)
             .expect("active discovery");
         super::host::check_status(&runtime.path, "OrtEpFactory.GetSupportedDevices", status)?;
         let device = discovery.adopt(out);
         match (count, device) {
-            (1, Some(device)) => Ok(Self { hardware, device }),
+            (1, Some(device)) => {
+                let hardware = hardware.or_else(|| {
+                    discovery.virtual_hardware.as_mut()?.remove(&device.hardware).map(|(owner, _)| owner)
+                }).ok_or_else(|| runtime.load_error("GetSupportedDevices returned an EP device without owned hardware"))?;
+                Ok(Self { hardware, device })
+            }
             _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device for the discovered GPU; select a plugin supporting this device")),
         }
     }
 
     pub(super) fn hardware(&self) -> *const ort::OrtHardwareDevice {
-        ptr::from_ref(self.hardware.as_ref()).cast()
+        Arc::as_ptr(&self.hardware).cast()
     }
 
     pub(super) fn ordinal(&self) -> u32 {
@@ -231,7 +291,7 @@ impl RegisteredDevice {
             .allocators
             .as_ref()?
             .iter()
-            .copied()
+            .map(memory_info::RegisteredMemoryInfo::as_ptr)
             .find(|&info| {
                 memory_info::identity(info).is_some_and(|(desc, ty)| {
                     ty == ort::OrtDeviceAllocator
@@ -894,6 +954,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
+        unsafe extern "C" fn discover_fake(
+            factory: *mut ort::OrtEpFactory,
+            _: *const *const ort::OrtHardwareDevice,
+            num: usize,
+            out: *mut *mut ort::OrtEpDevice,
+            _: usize,
+            count: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            if num != 0 {
+                return status_error("fake factory expected no candidates");
+            }
+            let mut hw = ptr::null_mut();
+            let api = unsafe { &*(*host::ort_api()).GetEpApi.unwrap()() };
+            unsafe {
+                let status = api.CreateHardwareDevice.unwrap()(
+                    ort::OrtHardwareDeviceType_GPU, 4321, 7, c"Fake".as_ptr(), ptr::null(), &mut hw,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
+                api.ReleaseHardwareDevice.unwrap()(hw);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut info = ptr::null_mut();
+                let status = memory_info::create(
+                    c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 4321, 7,
+                    ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.EpDevice_AddAllocatorInfo.unwrap()(*out, info);
+                memory_info::release(info);
+                if !status.is_null() {
+                    return status;
+                }
+                *count = 1;
+                ptr::null_mut()
+            }
+        }
+        let library: libloading::Library = libloading::os::unix::Library::this().into();
+        let mut factory = ort::OrtEpFactory {
+            GetSupportedDevices: Some(discover_fake),
+            ..Default::default()
+        };
+        let runtime = PluginRuntime {
+            initializer_owners: vec![],
+            path: "fake-discovery".into(),
+            lib: super::super::code::NativeCodeImage::new(library),
+            factory: &mut factory,
+            ep: ptr::null_mut(),
+            release_factory: None,
+            compute_infos: vec![],
+            registered_device: None,
+            device: None,
+        };
+        let registered = RegisteredDevice::open(&runtime, true).unwrap();
+        assert_eq!(registered.hardware(), registered.device.hardware);
+        assert_eq!(registered.ordinal(), 7);
+        assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
+        let info = registered.resolve(None).unwrap();
+        let mut wrong = memory_info::identity(info).unwrap().0;
+        wrong.id += 1;
+        assert!(registered.resolve(Some(wrong)).is_none());
+        drop(registered);
+        assert!(memory_info::identity(info).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
         #[repr(C)]
         struct FakeStream {
@@ -1055,7 +1188,7 @@ mod tests {
 
     #[test]
     fn registration_resolves_default_and_rejects_alignment_mismatch() {
-        let hardware = Box::new(Hardware {
+        let hardware = Arc::new(Hardware {
             kind: ort::OrtHardwareDeviceType_GPU,
             vendor: 123,
             id: 7,
@@ -1067,6 +1200,7 @@ mod tests {
             *slot = Some(Discovery {
                 factory,
                 hardware: hardware_ptr,
+                virtual_hardware: None,
                 devices: HashMap::new(),
             });
         });
@@ -1100,11 +1234,53 @@ mod tests {
         };
         let mut actual = memory_info::identity(info).unwrap().0;
         assert_eq!(registration.ordinal(), 7);
-        assert_eq!(registration.resolve(None), Some(info.cast_const()));
-        assert_eq!(registration.resolve(Some(actual)), Some(info.cast_const()));
+        let copied = registration.resolve(None).unwrap();
+        assert_ne!(copied, info.cast_const());
+        assert_eq!(memory_info::identity(copied), memory_info::identity(info));
+        assert_eq!(registration.resolve(Some(actual)), Some(copied));
         actual.alignment = 32;
         assert!(registration.resolve(Some(actual)).is_none());
         drop(registration);
+        assert!(memory_info::identity(copied).is_none());
+        assert!(memory_info::identity(info).is_some());
+        unsafe { memory_info::release(info) };
+    }
+
+    #[test]
+    fn two_registrations_do_not_free_each_other_or_the_caller_descriptor() {
+        let hardware = cpu_hardware_device();
+        let factory = &mut ort::OrtEpFactory::default();
+        let factory = ptr::from_mut(factory);
+        DISCOVERY.with_borrow_mut(|slot| {
+            *slot = Some(Discovery {
+                factory,
+                hardware,
+                virtual_hardware: None,
+                devices: HashMap::new(),
+            });
+        });
+        let mut info = ptr::null_mut();
+        let mut handles = [ptr::null_mut(); 2];
+        unsafe {
+            assert!(memory_info::create(
+                c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 123, 0,
+                ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
+            ).is_null());
+            for handle in &mut handles {
+                assert!(create_ep_device(factory, hardware, ptr::null(), ptr::null(), handle).is_null());
+                assert!(add_allocator_info(*handle, info).is_null());
+            }
+        }
+        let copies = DISCOVERY.with_borrow(|slot| handles.map(|handle| {
+            slot.as_ref().unwrap().devices[&handle].allocators.as_ref().unwrap()[0].as_ptr()
+        }));
+        assert_ne!(copies[0], copies[1]);
+        unsafe { release_ep_device(handles[0]) };
+        assert!(memory_info::identity(copies[0]).is_none());
+        assert_eq!(memory_info::identity(copies[1]), memory_info::identity(info));
+        drop(DISCOVERY.with_borrow_mut(Option::take));
+        assert!(memory_info::identity(copies[1]).is_none());
+        assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }
 
@@ -1117,6 +1293,7 @@ mod tests {
             *slot = Some(Discovery {
                 factory,
                 hardware,
+                virtual_hardware: None,
                 devices: HashMap::new(),
             });
         });
