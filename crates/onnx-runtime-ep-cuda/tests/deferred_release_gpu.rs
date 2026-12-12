@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::ExecutionProvider;
 use onnx_runtime_ep_cuda::CudaExecutionProvider;
-use onnx_runtime_ep_cuda::deferred_release::CudaDeferredReleaseQueue;
+use onnx_runtime_cuda_memory::deferred_release::CudaDeferredReleaseQueue;
 use onnx_runtime_ep_cuda::runtime::{CudaRuntime, cuptr};
 
 const SPIN_MODULE: &str = "cuda_ep_deferred_release_gpu";

@@ -3206,7 +3206,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         }
     }
 
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let error = match NativeDecodeSession::load_with_cuda_options_and_io_spec(
         dir.join("model.onnx.textproto"),
         NativeDecodeDevice::Cuda { index: Some(0) },
@@ -3234,7 +3234,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         "axis refusal must remain typed and actionable: {error:#}"
     );
     assert_eq!(
-        onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats(),
+        onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats(),
         Default::default(),
         "invalid record axes must fail before any VMM state allocation"
     );
@@ -4359,7 +4359,7 @@ fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Resu
     let _vmm = EnvVarGuard::set("ONNX_GENAI_CUDA_VMM", "1");
     let _graph = EnvVarGuard::set("ONNX_GENAI_CUDA_GRAPH", "0");
     let _kv_max = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_MAX_LEN", "32768");
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 
     let mut session = NativeDecodeSession::load_with_resolved_io(
         model_dir.join("model.onnx"),
