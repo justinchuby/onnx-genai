@@ -2083,7 +2083,15 @@ impl CudaExecutionProvider {
             return Err(error);
         }
         validate_offload_policy(&offload_policy)?;
-        let runtime = Arc::new(CudaRuntime::new(ordinal)?);
+        // Only the stateless governed factory combines the plugin contract
+        // with an authority. It must not allocate the raw bootstrap latch.
+        let runtime = Arc::new(if matches!(conv_transpose_contract, ConvTransposeContract::OrtPlugin)
+            && governor.is_some()
+        {
+            CudaRuntime::new_without_capture_latch(ordinal)?
+        } else {
+            CudaRuntime::new(ordinal)?
+        });
         // CSA telemetry has no allocation authority; its scratch uses the same
         // caller workspace owner/admission/settlement as other kernels.
         let csa_metrics = Arc::new(CsaMetrics::default());
@@ -7835,6 +7843,8 @@ extern "C" __global__ void write_after_delay(unsigned int* out, long long spin) 
             Arc::new(LedgerGovernor::new(ledger.clone())),
         )
         .expect("governed CUDA plugin provider");
+        assert_eq!(provider.runtime().allocation_counts().allocations, 0);
+        assert!(provider.runtime().check_capture_error().is_err());
         assert!(provider.allocate(512 * 1024, 256).is_err());
         assert_eq!(ledger.used(Tier::Device), 0);
         ledger.set_limit(Tier::Device, 64 << 20);

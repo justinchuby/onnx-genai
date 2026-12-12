@@ -178,15 +178,14 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
-        let entries = &library.session_options.pre_factory;
         let action = if let Some(memory) = &library.governed_device {
             let error = |reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if !library.device_execution || !entries.is_empty() {
+            if !library.device_execution {
                 return Err(error(
-                    "governed factory requires the trusted Native Device profile and no legacy pre-factory options; select that profile and remove nxrt.pre_factory entries".into(),
+                    "governed factory requires the trusted Native Device profile; select that profile".into(),
                 ));
             }
             // SAFETY: the explicitly trusted image exports this versioned signature.
@@ -199,6 +198,7 @@ impl PluginRuntime {
             if release_factory.is_none() {
                 return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
+            configure_before_factory(library)?;
             // Even failed construction can retire backing asynchronously.
             let _pin = lib.retain_for_callback()?;
             let status = unsafe { create(&memory.abi(), name_ptr, ort_api_base(), &mut factories[0]) };
@@ -220,30 +220,7 @@ impl PluginRuntime {
                     ),
                 }
             })?;
-            if !entries.is_empty() {
-                type Configure =
-                    unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
-                // SAFETY: The versioned hook borrows both string arrays synchronously.
-                let configure = unsafe { lib.library().get::<Configure>(b"nxrt_ep_configure_v1") }
-                    .map_err(|err| EpError::EpLoadFailed {
-                        path: library_path.to_path_buf(),
-                        reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
-                    })?;
-                let (keys, values): (Vec<_>, Vec<_>) = entries
-                    .iter()
-                    .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
-                    .unzip();
-                let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
-                if code != 0 {
-                    return Err(EpError::EpLoadFailed {
-                        path: library_path.to_path_buf(),
-                        reason: format!(
-                            "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
-                            entries.keys().collect::<Vec<_>>()
-                        ),
-                    });
-                }
-            }
+            configure_before_factory(library)?;
             // SAFETY: Output pointers reference live stack storage and API base is static.
             let status = unsafe {
                 create(
@@ -293,6 +270,36 @@ impl PluginRuntime {
             device: None,
         })
     }
+}
+
+fn configure_before_factory(library: &super::PluginLibrary) -> Result<()> {
+    let entries = &library.session_options.pre_factory;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    type Configure =
+        unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
+    // SAFETY: The versioned hook borrows both string arrays synchronously.
+    let configure = unsafe { library.image.library().get::<Configure>(b"nxrt_ep_configure_v1") }
+        .map_err(|err| EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
+        })?;
+    let (keys, values): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+        .unzip();
+    let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
+    if code != 0 {
+        return Err(EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason: format!(
+                "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
+                entries.keys().collect::<Vec<_>>()
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl Drop for PluginRuntime {
@@ -786,6 +793,18 @@ mod factory_release_tests {
             let requested = legacy.require_governed_factory(memory);
             assert!(error(&requested).contains("requires the trusted Native Device profile"));
             let device = unsafe { requested.with_device_execution() };
+            let options = |roots: &str| {
+                super::super::PluginSessionOptions::new([(
+                    "nxrt.pre_factory.fixture.roots".into(),
+                    roots.into(),
+                )])
+                .unwrap()
+            };
+            if hook {
+                let invalid = device.clone().with_session_config(options("/wrong"));
+                assert!(error(&invalid).contains("plugin rejected pre-factory options"));
+            }
+            let device = device.with_session_config(options("/wheel-b:/wheel-a"));
             let message = error(&device);
             assert!(message.contains(if hook { "nxrt_ep_create_governed_factory_v1 returned no factories" } else {
                 "governed factory requires nxrt_ep_create_governed_factory_v1"
