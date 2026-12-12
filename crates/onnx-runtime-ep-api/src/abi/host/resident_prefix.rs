@@ -866,6 +866,17 @@ mod tests {
     enum QwenGeometry {
         EagerComparison,
         PublicationBarrier,
+        RealStage,
+    }
+
+    #[test]
+    #[ignore = "requires a real Qwen stage-zero capture and the resource-enabled MLX probe"]
+    fn mlx_direct_prefix_replays_real_stage_zero() {
+        assert_eq!(
+            std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").as_deref(),
+            Ok("1")
+        );
+        check_runtime_prefix_profile(true, false, Some(QwenGeometry::RealStage));
     }
 
     #[test]
@@ -1007,7 +1018,12 @@ mod tests {
         }
         let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 25);
+        let opset = if matches!(geometry, Some(QwenGeometry::RealStage)) {
+            29
+        } else {
+            25
+        };
+        graph.opset_imports.insert(String::new(), opset);
         let heads = if run_owned || exceptional { 2 } else { 1 };
         let capacity = if qwen_geometry {
             QWEN_CAPACITY
@@ -1138,6 +1154,7 @@ mod tests {
                     &split_uint8,
                     false,
                     matches!(geometry, Some(QwenGeometry::PublicationBarrier)),
+                    matches!(geometry, Some(QwenGeometry::RealStage)),
                 );
             } else {
                 check_scoped_owned_read::<WIDTH, { 4 * WIDTH }, DIRECT_CAPACITY>(
@@ -1145,6 +1162,7 @@ mod tests {
                     &uint8,
                     &split_uint8,
                     exceptional,
+                    false,
                     false,
                 );
             }
@@ -1448,6 +1466,7 @@ mod tests {
             split_bounds: &Graph,
             exceptional: bool,
             barrier: bool,
+            real_stage: bool,
         ) {
             use crate::{CapacityRange, resources::ExecutionResources};
             use onnx_genai_ort_sys::{OrtKernelContext, OrtNodeComputeInfo};
@@ -1478,7 +1497,7 @@ mod tests {
                     .with_device_execution()
             };
             let (host, books) = funded_interval_fixture_provider(24 * 1024 * 1024);
-            let compile = |graph| {
+            let compile = |graph: &Graph| {
                 PluginExecutionPlan::compile_resident_body(graph, &library, Arc::clone(&host))
                     .unwrap()
                     .expect("compile the Uint8 eager reader on the registered device")
@@ -1494,7 +1513,21 @@ mod tests {
                 unsafe { module.get::<Seal>(b"nxrt_mlx_probe_seal_owned_prefix_v1\0") }.unwrap();
             let read =
                 unsafe { module.get::<Read>(b"nxrt_mlx_probe_read_owned_prefix_v1\0") }.unwrap();
-            let append = mixed_paired_scatter_graph([HEADS, CAP, WIDTH]);
+            let capture = real_stage.then(|| {
+                std::path::PathBuf::from(
+                    std::env::var_os("NXRT_RESIDENT_STAGE_CAPTURE")
+                        .expect("set NXRT_RESIDENT_STAGE_CAPTURE to a completed Host capture"),
+                )
+            });
+            let append = if let Some(capture) = &capture {
+                onnx_runtime_loader::load_model_ir(
+                    capture.join("append.onnx"),
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .expect("reload the original extracted append; do not substitute fixture producers")
+            } else {
+                mixed_paired_scatter_graph([HEADS, CAP, WIDTH])
+            };
             let domain = host.resource_domain().unwrap().clone();
             let funding = domain.funding(DeviceKey::HOST).unwrap();
             const STEP_BYTES: u64 = 1024 * 1024;
@@ -1594,7 +1627,76 @@ mod tests {
                 let candidate = compile(&fp16_precision);
                 assert_eq!(unsafe { seal(pair.pair, candidate.shared.info) }, 0);
             }
+            if real_stage {
+                let mut unaudited_import = reader_graph.clone();
+                unaudited_import.node_mut(NodeId(6)).version = Some(28);
+                let candidate = compile(&unaudited_import);
+                assert_eq!(
+                    unsafe { seal(pair.pair, candidate.shared.info) },
+                    0,
+                    "another import selecting schema 25 is not independently attested"
+                );
+            }
             assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
+            if let Some(capture) = capture {
+                let raw = |name| std::fs::read(capture.join(name)).unwrap();
+                let floats = |name| -> [f32; OUTPUT] {
+                    let bytes = raw(name);
+                    assert_eq!(bytes.len(), OUTPUT * size_of::<f32>());
+                    std::array::from_fn(|i| {
+                        f32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                    })
+                };
+                let query = floats("query.bin");
+                let eager = floats("eager.bin");
+                let visibility = raw("visibility.bin");
+                assert_eq!(visibility.len(), CAP);
+                assert_eq!(visibility[0], 1);
+                assert!(visibility[1..].iter().all(|&lane| lane == 0));
+                let [key, value] = pair.graph.plan.sources;
+                let position = pair.graph.plan.position;
+                let key_bytes = raw("key.bin");
+                let value_bytes = raw("value.bin");
+                assert_eq!(pair.committed_rows().unwrap(), 0);
+                assert!(
+                    pair.append((position, &[0]), [(key, &key_bytes), (value, &value_bytes)])
+                        .expect(
+                            "run both original compiled update producers and join the paired write"
+                        )
+                );
+                assert_eq!(pair.committed_rows().unwrap(), 1);
+                let mut out = [f32::NAN; OUTPUT];
+                assert_eq!(
+                    invoke_scoped(
+                        &mut pair,
+                        &reader,
+                        &resources,
+                        &query,
+                        &visibility,
+                        &mut out,
+                        false
+                    ),
+                    1,
+                    "real query and visibility must complete on the pair's original FP16 backing"
+                );
+                let mut max_abs = 0.0f32;
+                for (index, (resident, eager)) in out.into_iter().zip(eager).enumerate() {
+                    let delta = (resident - eager).abs();
+                    assert!(
+                        resident.is_finite()
+                            && eager.is_finite()
+                            && delta <= 1e-5 + 1e-5 * resident.abs().max(eager.abs()),
+                        "real stage-zero output lane {index}: direct={resident}, eager={eager}, absolute delta={delta}"
+                    );
+                    max_abs = max_abs.max(delta);
+                }
+                println!(
+                    "real stage-zero: compared {OUTPUT} lanes, max_abs={max_abs:e}, pair_bytes={pair_bytes}, committed=1"
+                );
+                drop(pair);
+                assert_eq!(books.used(Tier::Host), baseline);
+                return;
+            }
             let query = if exceptional {
                 [0.25; OUTPUT]
             } else {

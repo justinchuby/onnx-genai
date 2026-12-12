@@ -346,6 +346,15 @@ body with full-capacity ScatterElements, K/V Casts, and Bool-masked
 Attention. An omitted softmax precision resolves to FP32; an explicit
 FP16 precision is not sealed. This does not exercise Qwen4 or a 4096-step run.
 
+`mlx_direct_prefix_replays_real_stage_zero` uses a local
+`NXRT_RESIDENT_STAGE_CAPTURE` from the separate Native Host probe. It reloads
+the audited original append, replays the exact producer inputs for token
+position zero, and compares the joined direct reader output to the original
+Host Scatter/Cast/Attention output. It preserves the imported opset 29
+through compilation; use the schema-attested completion-probe image and
+enable Device tensors and the eager-only MLX switches. It does not continue
+to later decoder stages or change the ordinary execution route.
+
 A separate test-only two-pair publication barrier passes the first joined
 result privately as the second reader's query. It publishes neither result
 nor the logical cursor until both reads join. An input refusal before any
