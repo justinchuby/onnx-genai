@@ -76,6 +76,58 @@ fn check(y: &Owned) {
     assert_eq!(y.to_f32(), [127.5, 126.75, -126.5, -127.25]);
 }
 
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static Q8_0_NEON_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn record_q8_0_neon_return() {
+    Q8_0_NEON_RETURNS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn q8_0_neon_staged_half_keeps_fused_epilogue() {
+    assert!(
+        std::arch::is_aarch64_feature_detected!("neon"),
+        "admit this gated branch test on an ARM64 host with NEON"
+    );
+    let mut k = kernel(ActivationArithmetic::Float32, false);
+    k.node_state.epilogue = PackedEpilogue::Silu;
+    let mut f = fixture();
+    let mut x = [0.; 64];
+    x[0] = 1.;
+    x[32] = -1.;
+    f[0] = Owned::f16(&[2, 32], &x);
+    f[2] = Owned::f16(&[2], &[0.5, -0.25]);
+    let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+    let mut y = Owned::f16(&[2, 2], &[37.; 4]);
+    assert!(
+        !crate::dtype::output_direct_write_eligible(&y.view_mut(), 4, &[]),
+        "half output must positively select staging, not the earlier direct-write return"
+    );
+    let req = prepare(&k, &inputs);
+    let mut scratch = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
+    let before = Q8_0_NEON_RETURNS.with(std::cell::Cell::get);
+    k.execute_admitted_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut scratch)))
+        .unwrap();
+    assert_eq!(
+        Q8_0_NEON_RETURNS.with(std::cell::Cell::get),
+        before + 1,
+        "generic/direct projection cannot substitute for the Q8_0 NEON early return"
+    );
+    let raw = [1.5, 0.75, -0.5, -1.25];
+    let mut expected = raw;
+    PackedEpilogue::Silu.apply_in_place(&mut expected);
+    let expected = Owned::f16(&[2, 2], &expected);
+    assert_ne!(expected.bytes, Owned::f16(&[2, 2], &raw).bytes);
+    assert_eq!(
+        y.bytes, expected.bytes,
+        "NEON must apply the epilogue exactly once before narrowing"
+    );
+}
+
 #[test]
 fn dense_hit_preserves_streamed_scratch_outside_operation_prefix() {
     let k = kernel(ActivationArithmetic::Float32, true);

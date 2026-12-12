@@ -428,6 +428,8 @@ impl Packed {
         output: &mut [f32],
         values: &mut [f32; 256],
     ) -> Result<()> {
+        #[cfg(test)]
+        let witness = tests::unique_witness();
         for (index, slot) in order.iter_mut().enumerate() {
             *slot = index;
         }
@@ -476,6 +478,13 @@ impl Packed {
                             let (head, tail) = dst.split_at_mut(take);
                             let token = route / l.selections;
                             let expert = routes[route];
+                            #[cfg(test)]
+                            tests::record_unique_fragment(
+                                &witness,
+                                tests::UniqueDispatch::Spmd,
+                                pos,
+                                take,
+                            );
                             bank.project_serial(expert * l.n + col_off, token_rows[token], head);
                             pos += take;
                             dst = tail;
@@ -515,6 +524,13 @@ impl Packed {
                             col_len,
                         )
                     };
+                    #[cfg(test)]
+                    tests::record_unique_fragment(
+                        &witness,
+                        tests::UniqueDispatch::Native,
+                        slot * l.n + col_start,
+                        col_len,
+                    );
                     bank.project_serial(expert * l.n + col_start, activation, out_slice);
                 };
 
@@ -542,6 +558,13 @@ impl Packed {
                             let col_off = (task % chunks_per_route) * flat_chunk;
                             let token = route / l.selections;
                             let expert = routes[route];
+                            #[cfg(test)]
+                            tests::record_unique_fragment(
+                                &witness,
+                                tests::UniqueDispatch::Rayon,
+                                route * l.n + col_off,
+                                dst.len(),
+                            );
                             bank.project_serial(expert * l.n + col_off, token_rows[token], dst);
                         });
                 } else {
@@ -558,6 +581,13 @@ impl Packed {
                 let activation = rows.get(token)?;
                 for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
                     let expert = routes[token * l.selections + selection];
+                    #[cfg(test)]
+                    tests::record_unique_fragment(
+                        &witness,
+                        tests::UniqueDispatch::Serial,
+                        (token * l.selections + selection) * l.n,
+                        row.len(),
+                    );
                     bank.project(expert * l.n, activation, row);
                 }
             }

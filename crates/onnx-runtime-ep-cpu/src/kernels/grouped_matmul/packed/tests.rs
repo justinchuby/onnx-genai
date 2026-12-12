@@ -608,6 +608,252 @@ fn unique_experts_keep_original_output_order_and_accumulation_bits() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UniqueDispatch {
+    Serial,
+    Rayon,
+    Spmd,
+    Native,
+}
+
+#[derive(Debug)]
+struct UniqueFragment {
+    dispatch: UniqueDispatch,
+    start: usize,
+    len: usize,
+    thread: std::thread::ThreadId,
+    rayon_index: Option<usize>,
+    in_native_task: bool,
+}
+
+#[derive(Default)]
+pub(super) struct UniqueWitness(std::sync::Mutex<Vec<UniqueFragment>>);
+
+thread_local! {
+    static UNIQUE_WITNESS: std::cell::RefCell<Option<std::sync::Arc<UniqueWitness>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn unique_witness() -> Option<std::sync::Arc<UniqueWitness>> {
+    UNIQUE_WITNESS.with(|slot| slot.borrow().clone())
+}
+
+pub(super) fn record_unique_fragment(
+    witness: &Option<std::sync::Arc<UniqueWitness>>,
+    dispatch: UniqueDispatch,
+    start: usize,
+    len: usize,
+) {
+    if let Some(witness) = witness {
+        witness.0.lock().unwrap().push(UniqueFragment {
+            dispatch,
+            start,
+            len,
+            thread: std::thread::current().id(),
+            rayon_index: rayon::current_thread_index(),
+            in_native_task: crate::task_runtime::in_task(),
+        });
+    }
+}
+
+fn with_unique_witness<R>(witness: &std::sync::Arc<UniqueWitness>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::sync::Arc<UniqueWitness>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNIQUE_WITNESS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(UNIQUE_WITNESS.with(|slot| slot.replace(Some(witness.clone()))));
+    f()
+}
+
+fn admitted_unique_experts(
+    format: Format,
+    expected_dispatch: UniqueDispatch,
+    caller_threads: Option<&[std::thread::ThreadId]>,
+) {
+    const TOKENS: usize = 3;
+    const SELECTIONS: usize = 2;
+    const EXPERTS: usize = TOKENS * SELECTIONS;
+    const N: usize = 67;
+    const K: usize = 512;
+    assert!(EXPERTS * N * K >= 64 * 1024);
+    assert_ne!(N % 64, 0);
+    assert_ne!((EXPERTS * N) % 4, 0);
+    let k = kernel(format, [EXPERTS, N, K]);
+    let (width, block_bytes) = format.block();
+    let mut packed = vec![0u8; EXPERTS * N * (K / width) * block_bytes];
+    for (block, bytes) in packed.chunks_exact_mut(block_bytes).enumerate() {
+        for (lane, byte) in bytes.iter_mut().enumerate() {
+            *byte = (block * 37 + lane * 19) as u8;
+        }
+        bytes[..2].copy_from_slice(&half::f16::from_f32(0.03125).to_le_bytes());
+        if format == Format::Q4K {
+            bytes[2..4].copy_from_slice(&half::f16::from_f32(0.015625).to_le_bytes());
+        }
+    }
+    let x = Owned::f32(
+        &[TOKENS, K],
+        &(0..TOKENS * K)
+            .map(|i| ((i * 13 % 47) as f32 - 23.) / 32.)
+            .collect::<Vec<_>>(),
+    );
+    let bank = Owned::u8(&[packed.len()], &packed);
+    let routes = Owned::i64(&[TOKENS, SELECTIONS], &[5, 0, 3, 1, 4, 2]);
+    let inputs = [x.view(), bank.view(), routes.view()];
+    let expected = reference(&k, &inputs);
+    assert!(expected.iter().all(|x| x.is_finite()));
+    assert!(expected.iter().any(|&x| x != 0.));
+    assert!(
+        expected
+            .chunks_exact(N)
+            .skip(1)
+            .any(|row| row != &expected[..N])
+    );
+    let mut output = Owned::zeros_f32(&[TOKENS, SELECTIONS, N]);
+    let req = requirement(&k, &inputs, &output.view_mut());
+    let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
+    let lane = WorkspaceView::new(
+        DevicePtrMut(backing.as_mut_ptr().cast()),
+        req.capacity.minimum() as usize,
+    );
+    let witness = std::sync::Arc::new(UniqueWitness::default());
+    with_unique_witness(&witness, || {
+        k.execute_in_context(
+            &inputs,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+        )
+        .unwrap();
+    });
+    assert_eq!(bits(output.to_f32()), bits(expected), "{format:?}");
+    let fragments = witness.0.lock().unwrap();
+    assert!(
+        !fragments.is_empty(),
+        "actual unique-expert route was not witnessed"
+    );
+    let mut coverage = vec![0u8; EXPERTS * N];
+    for fragment in fragments.iter() {
+        assert_eq!(fragment.dispatch, expected_dispatch, "{fragment:?}");
+        assert!(fragment.len > 0);
+        for count in &mut coverage[fragment.start..fragment.start + fragment.len] {
+            *count += 1;
+        }
+        if let Some(threads) = caller_threads {
+            assert!(
+                threads.contains(&fragment.thread),
+                "{fragment:?} escaped caller Rayon pool"
+            );
+            assert!(fragment.rayon_index.is_some(), "{fragment:?}");
+            assert!(!fragment.in_native_task, "{fragment:?}");
+        } else {
+            assert!(fragment.rayon_index.is_none(), "{fragment:?} used Rayon");
+            if expected_dispatch == UniqueDispatch::Native {
+                assert!(
+                    fragment.in_native_task,
+                    "{fragment:?} did not enter native task runtime"
+                );
+            }
+        }
+    }
+    assert!(coverage.iter().all(|&count| count == 1), "{coverage:?}");
+}
+
+#[test]
+#[ignore = "isolated process with SPMD enabled; explicit Rayon budget regression"]
+fn large_unique_experts_honor_explicit_rayon_budget() {
+    assert_eq!(
+        std::env::var(crate::decode_spmd::PERSISTENT_POOL_ENV).unwrap(),
+        "1"
+    );
+    let spmd = crate::decode_spmd::pools().expect("admit this case on a host with SPMD workers");
+    assert!(
+        spmd.total_workers() > 1,
+        "SPMD escape control must not be vacuous"
+    );
+    for threads in [1, 3] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let caller_threads = pool.broadcast(|_| std::thread::current().id());
+        let before = spmd.counters().dispatches;
+        pool.install(|| {
+            for format in [Format::Q4K, Format::Q8_0] {
+                admitted_unique_experts(
+                    format,
+                    if threads == 1 {
+                        UniqueDispatch::Serial
+                    } else {
+                        UniqueDispatch::Rayon
+                    },
+                    Some(&caller_threads),
+                );
+            }
+        });
+        assert_eq!(
+            spmd.counters().dispatches,
+            before,
+            "explicit Rayon escaped into SPMD"
+        );
+    }
+}
+
+fn check_native_unique_experts(spmd_enabled: bool) {
+    assert_eq!(
+        std::env::var(crate::decode_spmd::PERSISTENT_POOL_ENV).unwrap(),
+        if spmd_enabled { "1" } else { "0" },
+        "run each persistent-pool mode in a separate fresh test process"
+    );
+    assert!(rayon::current_thread_index().is_none());
+    assert!(
+        crate::task_runtime::planning_width() > 1,
+        "admit at least two native lanes"
+    );
+    assert!(
+        crate::decode_spmd::counters().is_none(),
+        "run only this exact test in a fresh process"
+    );
+    let before = crate::task_runtime::testing::counters();
+    for format in [Format::Q4K, Format::Q8_0] {
+        admitted_unique_experts(
+            format,
+            if spmd_enabled {
+                UniqueDispatch::Spmd
+            } else {
+                UniqueDispatch::Native
+            },
+            None,
+        );
+    }
+    if spmd_enabled {
+        let counters = crate::decode_spmd::counters().expect("SPMD must actually dispatch");
+        assert!(counters.dispatches >= 2, "{counters:?}");
+    } else {
+        assert!(
+            crate::decode_spmd::counters().is_none(),
+            "SPMD was not disabled"
+        );
+        let after = crate::task_runtime::testing::counters();
+        assert!(
+            after.dispatches >= before.dispatches + 2,
+            "native pool did not dispatch both formats"
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated admitted native process with persistent decode pool enabled"]
+fn large_unique_experts_native_spmd() {
+    check_native_unique_experts(true);
+}
+
+#[test]
+#[ignore = "isolated admitted native process with persistent decode pool disabled"]
+fn large_unique_experts_native_no_spmd() {
+    check_native_unique_experts(false);
+}
+
 #[test]
 fn single_occurrence_needs_only_the_normalized_route_slot() {
     let k = kernel(Format::Q4_0, [3, 2, 64]);

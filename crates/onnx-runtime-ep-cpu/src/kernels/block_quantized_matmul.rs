@@ -1296,6 +1296,8 @@ impl BlockQuantizedMatMulKernel {
                 unsafe {
                     project_q8_0_f32_neon(packed, activations, m, self.k, self.n, bias, result);
                 }
+                #[cfg(test)]
+                output_workspace_tests::record_q8_0_neon_return();
                 self.node_state.epilogue.apply_in_place(result);
                 return write_dense_f32_narrow(OP, &mut outputs[0], result);
             }
