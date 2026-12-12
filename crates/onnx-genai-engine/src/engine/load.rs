@@ -268,6 +268,8 @@ impl OrtEngineWorkerFactory {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
+            #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]
             weight_placement: None,
@@ -1063,7 +1065,6 @@ impl Engine {
             {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
-                native_device.require_retained_state_support()?;
                 // An imported GGUF retains original keyed mappings under its
                 // admitted Host authority, including with unscoped plugins.
                 let domain = if prepared.is_imported() {
@@ -1388,6 +1389,8 @@ impl Engine {
             session: Some(session),
             #[cfg(feature = "native-backend")]
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
             #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]
@@ -2489,6 +2492,7 @@ impl Engine {
             workflow_session_ids: SharedSessionIds::new(),
             session: None,
             native_session: Some(native_session),
+            resident_decoder_state: Default::default(),
             native_adapters,
             weight_placement,
             memory_strategy_plan,

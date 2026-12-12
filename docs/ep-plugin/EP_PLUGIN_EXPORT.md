@@ -42,9 +42,14 @@ For Native Engine workflows, set `EngineConfig::native_device` to
 `NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
 `unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
 Session path for complete, static, stateless components with synchronous Host
-input and output staging. Decoder state, portable state files and private Host
-arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
-Host profile even when `require_full_graph` is set.
+input and output staging. The same opt-in supports buffered named-session
+decoding for one append-only conversation with authored, fixed replacement
+state. The Engine runs one token per invocation, reads back only logits, and
+publishes recurrent owners on the enclosing turn's commit. Rewind, owner
+switching, resumable streaming, growing KV and speculative decoding are not
+supported. Portable state files and private Host arenas are outside this
+profile. `NativeDecodeDevice::Plugin` remains the Host profile even when
+`require_full_graph` is set.
 
 For an explicit resident dispatch, `PluginExecutionProvider::run_resident_partition`
 accepts a Session lowered to one complete Device partition owned by that
@@ -52,7 +57,7 @@ provider. It returns opaque, thread-local output owners only after the
 invocation fence; those owners can be borrowed as inputs to the same compiled
 runtime without Host readback. The caller retains its previous bindings and
 is responsible for publishing replacements through its state transaction.
-This does not change ordinary Engine dispatch or enable retained decoder state.
+This does not change default Engine dispatch.
 
 For mixed outputs, `run_partition_with_output_dispositions` accepts one
 disposition per Session output. A stream-aware plugin completes the invocation

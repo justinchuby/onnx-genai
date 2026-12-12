@@ -789,6 +789,10 @@ fn native_semantic_prefix_key(
 #[cfg(feature = "native-backend")]
 enum NativeTurnBaseline {
     Empty,
+    Resident {
+        candidate: crate::native_decode::resident::ResidentCandidate,
+        length: usize,
+    },
     ExactCpu(crate::native_decode::sequence_state::SequenceState),
     CudaPrefix {
         length: usize,
@@ -812,6 +816,7 @@ impl NativeTurnBaseline {
     fn len(&self) -> Option<usize> {
         match self {
             Self::Empty => None,
+            Self::Resident { length, .. } => Some(*length),
             Self::ExactCpu(boundary) => Some(boundary.position()),
             Self::PreservedPrefix { length, .. } | Self::CudaPrefix { length, .. } => Some(*length),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
@@ -911,6 +916,48 @@ impl NativeDecoderTurnParticipant {
     ) -> anyhow::Result<Self> {
         let session_id = target.id();
         let identity = engine.native_turn_identity(session_id)?;
+        if let Some(native) = engine
+            .native_session
+            .as_ref()
+            .filter(|native| native.has_resident_plan())
+        {
+            let length = native.current_len();
+            let owner = engine.native_active_session;
+            anyhow::ensure!(
+                matches!(target, NativeSessionTarget::Conversation(_))
+                    && matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                    && engine.native_proposer.is_none()
+                    && (owner == Some(session_id) || (owner.is_none() && length == 0)),
+                "trusted Device decoder only supports one named, append-only conversation without speculation; reload the model to change physical owners"
+            );
+            let tokens = engine.native_sessions[&session_id].tokens.as_slice();
+            anyhow::ensure!(
+                length < prompt.len() && tokens.get(..length) == prompt.get(..length),
+                "trusted Device decoder cannot rewind or replace resident state at position {length}; append to the committed prefix"
+            );
+            return Ok(Self {
+                #[cfg(feature = "native-cuda")]
+                cuda_owner_swap: None,
+                output_authority: NativeTurnOutputAuthority {
+                    turn: std::rc::Rc::new(std::cell::Cell::new(NativeOutputPhase::Open)),
+                    physical_origin: native.physical_output_origin().clone(),
+                    logical_identity: identity,
+                },
+                turn: crate::pipeline::TurnTransaction::admit_runtime_participant(
+                    engine.workflow.next_turn_transaction_id(),
+                ),
+                session_id,
+                identity,
+                baseline: NativeTurnBaseline::Resident {
+                    candidate: engine.resident_decoder_state.begin(),
+                    length,
+                },
+                node_undo: None,
+                proposer_undo: None,
+                speculative_stats: engine.last_speculative_stats,
+                connector_stats: engine.connector.stats().clone(),
+            });
+        }
         #[cfg(feature = "native-cuda")]
         {
             anyhow::ensure!(
@@ -1129,6 +1176,9 @@ impl NativeDecoderTurnParticipant {
             self.output_authority.turn.get()
         );
         let outcome = self.turn.commit_runtime_participant()?;
+        if let NativeTurnBaseline::Resident { candidate, .. } = self.baseline {
+            candidate.commit();
+        }
         self.output_authority.turn.set(NativeOutputPhase::Committed);
         Ok(NativeCommittedTurn {
             authority: self.output_authority,
@@ -1144,6 +1194,14 @@ impl NativeDecoderTurnParticipant {
         self.output_authority.turn.set(NativeOutputPhase::Aborted);
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
+        if let NativeTurnBaseline::Resident { length, .. } = &self.baseline {
+            let decoder = engine
+                .native_session
+                .as_mut()
+                .context("trusted Device decoder disappeared during abort; reload the model")?;
+            decoder.current_len = *length;
+            return Ok(self.turn.abort(reason)?);
+        }
         #[cfg(feature = "native-cuda")]
         if let Some(undo) = self.cuda_owner_swap.take() {
             undo.rollback(engine);
@@ -1167,6 +1225,9 @@ impl NativeDecoderTurnParticipant {
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
             let restored = match self.baseline {
+                NativeTurnBaseline::Resident { .. } => {
+                    unreachable!("resident abort handled before snapshot rollback")
+                }
                 NativeTurnBaseline::CudaPrefix {
                     checkpoint,
                     conditioning,
@@ -2553,7 +2614,14 @@ impl Engine {
             let Some(victim) = self
                 .native_sessions
                 .iter()
-                .filter(|(id, _)| **id != keep)
+                .filter(|(id, _)| {
+                    **id != keep
+                        && !(self.native_active_session == Some(**id)
+                            && self
+                                .native_session
+                                .as_ref()
+                                .is_some_and(|native| native.has_resident_plan()))
+                })
                 .min_by_key(|(_, state)| state.last_access)
                 .map(|(&id, _)| id)
             else {
@@ -2604,6 +2672,8 @@ impl Engine {
         control: Option<crate::pipeline::GenerationControl>,
         mut admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
+        #[cfg(feature = "native-backend")]
+        self.require_nonresident_decoder("standalone prefill")?;
         let _phase =
             crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
         self.require_workflow_execution_admitted()?;
@@ -3064,6 +3134,7 @@ impl Engine {
 
     #[cfg(feature = "native-backend")]
     fn external_kv_model_path(&self) -> anyhow::Result<std::path::PathBuf> {
+        self.require_nonresident_decoder("external KV")?;
         self.require_workflow_execution_admitted()?;
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native,
@@ -3248,11 +3319,14 @@ impl Engine {
     /// conservative pointer-unstable default and would decline capture by
     /// construction, so a harness that wants to observe the real
     /// capture-plus-streaming behaviour must go through the engine.
+    /// Trusted resident decoders are only accessible through named turns.
     #[cfg(feature = "native-backend")]
     pub fn native_decode_session_mut(
         &mut self,
     ) -> Option<&mut crate::native_decode::NativeDecodeSession> {
-        self.native_session.as_mut()
+        self.native_session
+            .as_mut()
+            .filter(|decoder| !decoder.has_resident_plan())
     }
 
     /// Teacher-forced native generation over an exact token prefix.
@@ -3270,6 +3344,7 @@ impl Engine {
         chain: &crate::logits::ProcessorChain,
         tokenizer: &Tokenizer,
     ) -> anyhow::Result<GenerateResult> {
+        self.require_nonresident_decoder("teacher-forced generation")?;
         // The public audit API borrows its options; consume the Native
         // selection in one local options snapshot, without copying the prefix.
         let mut options = options.clone();
@@ -3706,6 +3781,8 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        #[cfg(feature = "native-backend")]
+        self.require_nonresident_decoder("stateless generation")?;
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         #[cfg(feature = "native-backend")]
@@ -5028,6 +5105,18 @@ impl Engine {
                 .iter()
                 .all(|group| group.reuse.prefix_reusable)
         })
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(super) fn require_nonresident_decoder(&self, operation: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self
+                .native_session
+                .as_ref()
+                .is_some_and(|decoder| decoder.has_resident_plan()),
+            "trusted Device decoder does not support {operation}; use buffered named-session generation"
+        );
+        Ok(())
     }
 
     // Called only after DecoderTurnParticipant captures both decoder participants.
@@ -6474,6 +6563,17 @@ impl Engine {
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
             .flatten();
+        let resident_dispatch = self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| native.has_resident_plan());
+        anyhow::ensure!(
+            !resident_dispatch
+                || (speculation.is_none()
+                    && options.semantic_prefix_len.is_none()
+                    && !options.cold_start),
+            "trusted Device decoder does not support speculation, cold starts or semantic prefix snapshots; remove those request options"
+        );
         let block_runtime = speculation
             .as_ref()
             .map(|_| {
@@ -6528,7 +6628,9 @@ impl Engine {
         };
 
         self.last_speculative_stats = SpeculativeStats::default();
-        let workspace = {
+        let workspace = if resident_dispatch {
+            Ok(())
+        } else {
             let native = self
                 .native_session
                 .as_mut()
@@ -6555,13 +6657,20 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            let mut prepared = self.prepare_native_session_prompt(
-                target,
-                identity,
-                &prompt_tokens,
-                &options,
-                control,
-            )?;
+            let mut prepared = if let NativeTurnBaseline::Resident { length, .. } = &turn.baseline {
+                NativePreparedSessionPrompt {
+                    prefix: crate::decode_loop::PreparedPrompt::Exact { tokens: *length },
+                    semantic_snapshot: None,
+                }
+            } else {
+                self.prepare_native_session_prompt(
+                    target,
+                    identity,
+                    &prompt_tokens,
+                    &options,
+                    control,
+                )?
+            };
             if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
                 turn.retain_exact_cpu_baseline(self, &prompt_tokens, &mut prepared.prefix)?;
             }
@@ -6650,6 +6759,10 @@ impl Engine {
                             control,
                             tool_observer.as_mut(),
                             Some(&mut stage_token),
+                            match &mut turn.baseline {
+                                NativeTurnBaseline::Resident { candidate, .. } => Some(candidate),
+                                _ => None,
+                            },
                         )
                         .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
                 }
@@ -6672,6 +6785,9 @@ impl Engine {
         let result = match result {
             Ok(prepared) => {
                 let committed = turn.commit()?;
+                if resident_dispatch {
+                    self.native_active_session = Some(session_id);
+                }
                 self.native_sessions
                     .get_mut(&session_id)
                     .expect("exclusive Native commit retains its logical owner")
@@ -6997,6 +7113,104 @@ mod tests {
                 ..EngineConfig::default()
             },
         )
+    }
+
+    #[cfg(all(
+        feature = "native-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
+        use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
+
+        let mut engine = tiny_native_cold_engine()?;
+        let (_directory, decoder) =
+            crate::native_decode::resident::fixture_decoder(engine.governor())?;
+        engine.native_session = Some(decoder);
+        let owner = engine.create_session()?;
+        let other = engine.create_session()?;
+        let request = |token| {
+            let mut request = GenerateRequest::new(vec![token]);
+            request.options.max_new_tokens = 1;
+            request.options.temperature = 0.0;
+            request.options.stop_on_eos = false;
+            request
+        };
+        let first = engine.generate_in_session(owner, request(7))?;
+        assert_eq!(first.token_ids, [0]);
+        assert_eq!(first.retained_cache_tokens, 1);
+        for cold_start in [false, true] {
+            let mut stateless = request(1);
+            stateless.options.cold_start = cold_start;
+            let error = engine.generate(stateless).unwrap_err();
+            assert!(format!("{error:#}").contains("does not support stateless generation"));
+            let error = engine
+                .prefill(PrefillRequest {
+                    prompt: vec![1].into(),
+                    max_context: None,
+                    cold_start,
+                })
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("does not support standalone prefill"));
+        }
+        let error = engine
+            .generate_committed_stream_with_tool_policy_callbacks(
+                Some(owner),
+                request(1),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support resumable streaming"));
+        let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(64));
+        let error = engine
+            .generate_native_from_token_ids(&[1], &request(1).options, &chain, &tokenizer)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support teacher-forced generation"));
+        let error = engine.external_kv_model_path().unwrap_err();
+        assert!(format!("{error:#}").contains("does not support external KV"));
+        let error = engine
+            .generate_with_pipeline_request(crate::pipeline::PipelineGenerateRequest::new(request(
+                1,
+            )))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support pipeline generation"));
+        assert!(engine.native_decode_session_mut().is_none());
+        assert!(engine.reset_session(owner).is_err());
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        assert_eq!(engine.session_token_count(owner)?, 2);
+        let error = engine.generate_in_session(other, request(1)).unwrap_err();
+        assert!(format!("{error:#}").contains("one named, append-only conversation"));
+        let error = engine
+            .rewind_session_to(owner, SessionPosition::new(0))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot rewind resident state"));
+        let authority = GenerationControl::new();
+        let cancellation = authority.clone();
+        let control = authority.with_checkpoint(move |boundary| {
+            if boundary == GenerationBoundary::BeforeSemanticCommit {
+                assert!(cancellation.cancel());
+            }
+            Ok(())
+        });
+        let error = engine
+            .generate_in_session_with_control_callbacks(owner, request(9), control, None, None)
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::pipeline::GenerationCancelled>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        assert_eq!(engine.session_token_count(owner)?, 2);
+        let retry = engine.generate_in_session(owner, request(9))?;
+        assert_eq!(retry.token_ids, [0]);
+        assert_eq!(retry.retained_cache_tokens, 3);
+        Ok(())
     }
 
     #[cfg(feature = "native-backend")]
@@ -9799,6 +10013,7 @@ mod tests {
             sessions: HashMap::new(),
             session: None,
             native_session: None,
+            resident_decoder_state: Default::default(),
             #[cfg(feature = "native-backend")]
             native_adapters: None,
             weight_placement: None,
@@ -10429,6 +10644,7 @@ mod tests {
             sessions: HashMap::new(),
             session: None,
             native_session: None,
+            resident_decoder_state: Default::default(),
             #[cfg(feature = "native-backend")]
             native_adapters: None,
             weight_placement: None,

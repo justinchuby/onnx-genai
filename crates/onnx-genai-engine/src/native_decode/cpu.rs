@@ -1408,7 +1408,7 @@ impl NativeDecodeSession {
     /// validating that every supplied routed tensor maps to a declared graph
     /// port. KV inputs are appended by the caller: `decode_cpu` adds growable
     /// host past tensors, while `decode_cpu_inplace` binds them on-device.
-    fn prepare_cpu_step_inputs(
+    pub(super) fn prepare_cpu_step_inputs(
         &self,
         token_ids: &[TokenId],
         past_len: usize,
