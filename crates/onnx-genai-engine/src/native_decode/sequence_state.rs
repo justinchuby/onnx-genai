@@ -233,16 +233,41 @@ impl SequenceState {
         self.restore(decoder, self.identity)
     }
 
+    /// Restore the same owner's exact boundary before a speculative branch is
+    /// published. The caller still owns proposer rollback and output staging.
+    pub(crate) fn restore_unpublished_proposal(
+        &self,
+        decoder: &mut NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        self.restore(decoder, self.identity)
+    }
+
+    pub(crate) fn validate_unpublished_extension(
+        &self,
+        decoder: &NativeDecodeSession,
+        base: MaterializedPosition,
+        history: &[TokenId],
+    ) -> anyhow::Result<()> {
+        self.require_owner(decoder)?;
+        self.continuation(decoder, base, history)?;
+        Ok(())
+    }
+
+    fn require_owner(&self, decoder: &NativeDecodeSession) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&self.origin, &decoder.physical_output_origin),
+            "CPU checkpoint belongs to a different decoder; restore on its original physical owner"
+        );
+        Ok(())
+    }
+
     fn restore(
         &self,
         decoder: &mut NativeDecodeSession,
         identity: Option<NativeConditioningIdentity>,
     ) -> anyhow::Result<()> {
         Self::admit(decoder)?;
-        anyhow::ensure!(
-            Arc::ptr_eq(&self.origin, &decoder.physical_output_origin),
-            "CPU checkpoint belongs to a different decoder; restore on its original physical owner"
-        );
+        self.require_owner(decoder)?;
         let graph = self.graph.prepare_restore(decoder)?;
         let outputs = self.conditioning.prepare_restore(decoder)?;
         #[cfg(test)]

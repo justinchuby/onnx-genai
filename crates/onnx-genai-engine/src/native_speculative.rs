@@ -20,7 +20,8 @@ use crate::decode_loop::{
     DecodeLoopState, commit_selected_token, finish_result, reached_context_limit,
 };
 use crate::logits::{ProcessorChain, TokenId};
-use crate::native_decode::NativeDecodeSession;
+use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
+use crate::native_decode::{NativeDecodeSession, NativeReplayBoundary};
 use crate::sampling::sample_greedy;
 use crate::speculative::{
     MtpEmbedder, MtpLmHead, MtpProposer, NgramProposer, ProposalPrefix, SpeculativeProposal,
@@ -476,6 +477,75 @@ enum NativeIndependentProposal<'e, 'c> {
     Draft(FundedNativeDraftProposal<'e, 'c>),
     Eagle(crate::engine::native_eagle::NativeEagleProposal<'e, 'c>),
 }
+
+enum SpeculativeTargetUndo {
+    Exact(SequenceState),
+    Complete(NativeReplayBoundary),
+}
+
+impl SpeculativeTargetUndo {
+    fn capture(
+        target: &mut NativeDecodeSession,
+        context: &crate::TokenIds,
+    ) -> anyhow::Result<Option<Self>> {
+        anyhow::ensure!(
+            context.len() == target.current_len(),
+            "Native speculative target context has {} tokens at materialized position {}; fold the pending input before opening a proposal",
+            context.len(),
+            target.current_len(),
+        );
+        if SequenceState::eligible(target)? {
+            Ok(Some(Self::Exact(SequenceState::capture(
+                target,
+                context.clone(),
+            )?)))
+        } else if target.supports_past_snapshots() {
+            Ok(Some(Self::Complete(target.capture_replay_boundary()?)))
+        } else {
+            // Device-backed owners use the enclosing turn's device-aware undo.
+            Ok(None)
+        }
+    }
+
+    fn restore(&self, target: &mut NativeDecodeSession) -> anyhow::Result<()> {
+        match self {
+            Self::Exact(state) => state.restore_unpublished_proposal(target),
+            Self::Complete(state) => target.restore_replay_boundary(state),
+        }
+    }
+}
+
+/// Joint proof from the actual target cursor and the active proposal's exact
+/// token trace. A selected-but-pending token need not match the proposal.
+struct VerifiedTargetBranch<'a> {
+    history: &'a [TokenId],
+}
+
+impl<'a> VerifiedTargetBranch<'a> {
+    fn from_target(
+        target: &NativeDecodeSession,
+        context: &[TokenId],
+        proposed: &[TokenId],
+        history: &'a [TokenId],
+    ) -> anyhow::Result<Self> {
+        let materialized = MaterializedPosition(target.current_len());
+        anyhow::ensure!(
+            history.starts_with(context)
+                && matches!(history.len().checked_sub(materialized.0), Some(0 | 1))
+                && history.len() - context.len() <= proposed.len(),
+            "Native verified branch does not extend its exact proposal context with at most one pending selection; discard the unpublished branch"
+        );
+        let inputs = history.get(context.len()..materialized.0).context(
+            "Native target moved behind its materialized proposal context; restore its exact boundary",
+        )?;
+        anyhow::ensure!(
+            proposed.starts_with(inputs),
+            "Native target materialized input outside its active proposal trace; discard the unpublished target and proposer branches"
+        );
+        Ok(Self { history })
+    }
+}
+
 impl NativeIndependentProposal<'_, '_> {
     fn tokens(&self) -> &crate::TokenIds {
         match self {
@@ -493,9 +563,10 @@ impl NativeIndependentProposal<'_, '_> {
     }
     fn commit_verified(
         self,
-        history: &[TokenId],
+        branch: VerifiedTargetBranch<'_>,
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
+        let history = branch.history;
         match self {
             Self::Mtp(proposal) => proposal.commit_verified(history, target),
             Self::Draft(proposal) => proposal.commit_verified(history, target),
@@ -990,6 +1061,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         mut logits: crate::logits_batch::LogitsRow,
         block: &mut NativeSpeculativeBlock<'_, '_>,
         independent: Option<NativeIndependentProposal<'_, '_>>,
+        context: &crate::TokenIds,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
             prompt_tokens,
@@ -1045,9 +1117,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Independent heads can reject a verified branch after real target
         // forwards. Keep the materialized target boundary until both owners
         // have accepted, and do not deliver any staged output before then.
-        // Device decoders still use the enclosing turn's device-aware undo.
-        let target_undo = if independent.is_some() && self.session.supports_past_snapshots() {
-            Some(self.session.capture_replay_boundary()?)
+        let target_undo = if independent.is_some() {
+            SpeculativeTargetUndo::capture(self.session, context)?
         } else {
             None
         };
@@ -1127,16 +1198,29 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     control.check(crate::GenerationBoundary::AfterVerifier)?;
                 }
                 state.clock.resume_work();
-                if independent.is_some() {
+                if let Some(active) = independent.as_ref() {
                     let committed = crate::TokenIds::copy_from_slices(
                         chain.allocation_scope().clone(),
                         prompt_tokens,
                         &state.generated_tokens,
                         crate::ProcessorAllocationRole::Scratch,
                     )?;
+                    if let Some(SpeculativeTargetUndo::Exact(state)) = &target_undo {
+                        state.validate_unpublished_extension(
+                            self.session,
+                            MaterializedPosition(context.len()),
+                            &committed,
+                        )?;
+                    }
+                    let branch = VerifiedTargetBranch::from_target(
+                        self.session,
+                        context,
+                        active.tokens(),
+                        &committed,
+                    )?;
                     let started = phase_profile.then(std::time::Instant::now);
                     let proposal = independent.take().expect("proposal is present");
-                    proposal.commit_verified(&committed, self.session).context(
+                    proposal.commit_verified(branch, self.session).context(
                         "commit the actual independent Native proposer accepted-input branch before token delivery",
                     )?;
                     if let Some(started) = started {
@@ -1160,7 +1244,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 if let Some(undo) = target_undo
                     && let Err(rollback) = crate::engine::native_state_boundary(
                         "Native sequential target rollback",
-                        || self.session.restore_replay_boundary(&undo),
+                        || undo.restore(self.session),
                     )
                 {
                     error = error.context(format!("target rollback also failed: {rollback:#}; the enclosing turn must restore or quarantine this owner before reuse"));
@@ -1615,7 +1699,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             || canonical_prompt_lookup
             || !self.session.batch_verification_is_admitted()?
         {
-            return self.verify_sequential(draft, base_logits, block, independent);
+            return self.verify_sequential(draft, base_logits, block, independent, &context_tokens);
         }
         stats.verification_steps += 1;
 

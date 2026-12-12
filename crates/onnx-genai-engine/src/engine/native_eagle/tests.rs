@@ -149,13 +149,16 @@ fn write_head(path: &Path, delta: usize) -> anyhow::Result<()> {
     write_head_lanes(path, delta, 3)
 }
 fn write_head_lanes(path: &Path, delta: usize, lanes: usize) -> anyhow::Result<()> {
+    write_head_projection(path, std::array::from_fn(|row| (row + delta) % 3), lanes)
+}
+fn write_head_projection(path: &Path, mapping: [usize; 3], lanes: usize) -> anyhow::Result<()> {
     let fused = lanes
         .checked_mul(3)
         .context("test head fused width overflows")?;
     let matrix = (0..3)
         .flat_map(|row| {
             (0..3).map(move |col| {
-                if col == (row + delta) % 3 {
+                if col == mapping[row] {
                     "float_data: 20"
                 } else {
                     "float_data: 0"
@@ -647,9 +650,17 @@ fn engine_files(
     head: Option<&Fixture>,
     policy: crate::NativeStateFilePolicy,
 ) -> anyhow::Result<crate::Engine> {
+    engine_with_projection(target, head, policy, [0, 1, 2])
+}
+fn engine_with_projection(
+    target: &onnx_genai_model_io::ModelDirectory,
+    head: Option<&Fixture>,
+    policy: crate::NativeStateFilePolicy,
+    projection: [usize; 3],
+) -> anyhow::Result<crate::Engine> {
     let speculative_mode = if let Some(head) = head {
         let graph = head.root.path().join("eagle.onnx.textproto");
-        write_head(&graph, 0)?;
+        write_head_projection(&graph, projection, 3)?;
         crate::SpeculativeMode::Eagle3(crate::Eagle3Config {
             head_model: graph,
             target_hidden_outputs: hidden_names(),
@@ -875,6 +886,73 @@ fn engine_actual_eagle_committed_batches_cancel_and_success_keep_complete_head_a
             )?;
             assert!(model(&actual)?.lock()?.completed_forwards > 0);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn engine_eagle_rejected_partial_and_full_prefixes_match_native_serial_continuation()
+-> anyhow::Result<()> {
+    for (projection, accepted) in [([0, 1, 2], 0), ([0, 1, 0], 1), ([1, 2, 0], 2)] {
+        let target_fixture = Fixture::new()?;
+        let head_fixture = Fixture::new()?;
+        let target = package(&target_fixture)?;
+        let graph = std::fs::read_to_string(&target.model_path)?;
+        let deterministic = graph.replace(
+            r#"op_type: "RandomUniformLike" input: "onehot" output: "noise" attribute { name: "seed" type: FLOAT f: 7 }"#,
+            r#"op_type: "Identity" input: "onehot" output: "noise""#,
+        );
+        assert_ne!(
+            deterministic, graph,
+            "fixture must exercise exact target state"
+        );
+        std::fs::write(&target.model_path, deterministic)?;
+        let mut actual = engine_with_projection(
+            &target,
+            Some(&head_fixture),
+            crate::NativeStateFilePolicy::Disabled,
+            projection,
+        )?;
+        assert!(
+            crate::native_decode::sequence_state::SequenceState::eligible(
+                actual.native_session.as_mut().unwrap()
+            )?
+        );
+        let mut serial = engine(&target, None)?;
+        let actual_id = actual.create_session()?;
+        let serial_id = serial.create_session()?;
+        let prompt = [0, 1];
+        if accepted == 1 {
+            let control =
+                GenerationControl::from_cancellation_probe(|| false).with_checkpoint(|boundary| {
+                    anyhow::ensure!(
+                        boundary != GenerationBoundary::AfterVerifier,
+                        "injected verifier fault on exact target checkpoint"
+                    );
+                    Ok(())
+                });
+            let error = actual
+                .generate_in_session_with_control_callbacks(
+                    actual_id,
+                    request(&prompt, 3),
+                    control,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("injected verifier fault on exact target"));
+        }
+        let result = actual.generate_in_session(actual_id, request(&prompt, 3))?;
+        let reference = serial.generate_in_session(serial_id, request(&prompt, 3))?;
+        assert_eq!(actual.last_speculative_stats().accepted_tokens, accepted);
+        assert_eq!(result.token_ids, reference.token_ids);
+        target_same(&mut actual, &mut serial)?;
+        let mut history = prompt.to_vec();
+        history.extend_from_slice(&result.token_ids);
+        let result = actual.generate_in_session(actual_id, request(&history, 3))?;
+        let reference = serial.generate_in_session(serial_id, request(&history, 3))?;
+        assert_eq!(result.token_ids, reference.token_ids);
+        target_same(&mut actual, &mut serial)?;
     }
     Ok(())
 }
