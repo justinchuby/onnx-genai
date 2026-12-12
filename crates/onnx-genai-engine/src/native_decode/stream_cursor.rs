@@ -155,6 +155,7 @@ impl NativeGenerationCursor {
             let mut backend = NativeLoopAdapter {
                 session: native,
                 state: &mut backend_state,
+                resident: None,
             };
             let mut host = GenerationNodeHost::new(
                 &mut backend,
@@ -314,6 +315,7 @@ impl NativeGenerationCursor {
                 let mut backend = NativeLoopAdapter {
                     session: native,
                     state: &mut self.backend,
+                    resident: None,
                 };
                 if reached_context_limit(backend.context_len(), self.options.max_context) {
                     reason = Some(FinishReason::Length);

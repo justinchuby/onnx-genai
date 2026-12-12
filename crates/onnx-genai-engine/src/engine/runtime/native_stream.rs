@@ -169,6 +169,13 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         mut delivery: NativeStreamDelivery<'_, '_>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            !self
+                .native_session
+                .as_ref()
+                .is_some_and(|decoder| decoder.has_resident_plan()),
+            "trusted Device decoder does not support resumable streaming; use buffered named-session generation"
+        );
         let _decoded_text_control =
             crate::decoded_text_control::bind(Some(authority.generation_control()));
         self.workflow.discard_committed_output_publications();

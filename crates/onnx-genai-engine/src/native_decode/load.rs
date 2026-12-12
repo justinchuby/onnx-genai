@@ -385,7 +385,6 @@ impl NativeDecodeSession {
                 precision: options.decode_precision,
                 batch: options.decode_batch,
             });
-        device.require_retained_state_support()?;
         anyhow::ensure!(
             options.parameter_overlay_sources.is_empty() || device == NativeDecodeDevice::Cpu,
             "ordinary Native parameter overlays require the Native CPU request-owned factor capability; select Native CPU or omit adapter discovery, rather than implicitly falling back across providers"
@@ -406,9 +405,7 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
             NativeDecodeDevice::Plugin { .. }
             | NativeDecodeDevice::TrustedDevicePlugin(_)
-            | NativeDecodeDevice::HybridExperts { .. } => {
-                DevicePreference::Cpu
-            }
+            | NativeDecodeDevice::HybridExperts { .. } => DevicePreference::Cpu,
         };
         let program_context = crate::native_model_source::NativeExecutorContext {
             device: device.clone(),
@@ -518,6 +515,17 @@ impl NativeDecodeSession {
             builder = builder.execution_provider(Arc::new(ep));
         }
         let mut shared_state_allocator = None;
+        let resident_provider = if let NativeDecodeDevice::TrustedDevicePlugin(config) = &device {
+            anyhow::ensure!(
+                options.io.is_some(),
+                "trusted Device decoder requires authored decoder I/O and fixed replacement state metadata"
+            );
+            let provider = Arc::new(config.execution_provider(Arc::clone(&cpu))?);
+            builder = builder.execution_provider(provider.clone());
+            Some(provider)
+        } else {
+            None
+        };
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
@@ -611,6 +619,14 @@ impl NativeDecodeSession {
         native.parameter_inputs = parameter_inputs;
         native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
+        if let Some(provider) = resident_provider {
+            native.configure_resident_plan(
+                provider,
+                options
+                    .io
+                    .context("trusted Device decoder is missing authored decoder I/O metadata")?,
+            )?;
+        }
         Ok(native)
     }
 
@@ -790,9 +806,7 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
             NativeDecodeDevice::Plugin { .. }
             | NativeDecodeDevice::TrustedDevicePlugin(_)
-            | NativeDecodeDevice::HybridExperts { .. } => {
-                DevicePreference::Cpu
-            }
+            | NativeDecodeDevice::HybridExperts { .. } => DevicePreference::Cpu,
         };
         let path = path.as_ref();
         let mut builder = InferenceSession::builder()
@@ -1569,6 +1583,7 @@ impl NativeDecodeSession {
             #[cfg(feature = "native-cuda")]
             cuda_owner_leases: None,
             session,
+            resident_plan: None,
             compact_gqa,
             prefix_window,
             step_inputs,

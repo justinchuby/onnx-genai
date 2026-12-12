@@ -8,6 +8,7 @@ static int mode;
 static float compiled_weight;
 static size_t copies;
 static size_t resident_calls;
+static size_t resident_uploads, resident_readbacks;
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
 
@@ -67,19 +68,34 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         OrtValue *output;
         void *value, *stream;
         const int64_t shape[] = {1};
-        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        const int64_t decoder_shape[] = {1, 1};
+        size_t input_count = 1;
+        if (mode == 5)
+            CHECK(api->KernelContext_GetInputCount(context, &input_count));
+        const size_t rank = input_count == 2 ? 2 : 1;
+        const int64_t *dims = rank == 2 ? decoder_shape : shape;
+        CHECK(api->KernelContext_GetInput(context, input_count == 2 ? 1 : 0, &input));
         CHECK(api->GetTensorData(input, &seed));
+        if (input_count == 2) {
+            const void *token;
+            CHECK(api->KernelContext_GetInput(context, 0, &input));
+            CHECK(api->GetTensorData(input, &token));
+            int64_t expected = *(const int64_t *)token;
+            if (expected && *(const float *)seed != (float)expected)
+                return api->CreateStatus(ORT_FAIL, "decoder did not resume from the expected committed owner");
+        }
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
         if (!stream || (mode == 4 && (copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))))
             return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
-        if (mode == 5 && copies != resident_calls + 1)
+        if (mode == 5 && (!stream || resident_readbacks != resident_calls ||
+                          resident_uploads != 1 + resident_calls * (input_count - 1) + (input_count - 1)))
             return api->CreateStatus(ORT_FAIL, "expected one seed upload and one logits readback per completed invocation");
-        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 1 : 0, dims, rank, &output));
         CHECK(api->GetTensorMutableData(output, &value));
         *(float *)value = *(const float *)seed;
         ((struct ResidentStream *)stream)->pending = value;
         if (mode == 5) {
-            CHECK(api->KernelContext_GetOutput(context, 1, shape, 1, &output));
+            CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 0 : 1, dims, rank, &output));
             CHECK(api->GetTensorMutableData(output, &value));
             *(float *)value = *(const float *)seed;
         }
@@ -261,13 +277,20 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
                        OrtSyncStream **streams, size_t count) {
     if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
-    if (mode == 5 && ((copies == 0) != (streams && *streams)))
-        return api->CreateStatus(ORT_FAIL, "expected streamed seed upload followed by synchronous logits readbacks");
+    if (mode == 5) {
+        if (streams && *streams)
+            ++resident_uploads;
+        else
+            ++resident_readbacks;
+    }
     const void *from;
     void *to;
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
-    memcpy(to, from, sizeof(float));
+    size_t bytes = sizeof(float);
+    if (mode == 5)
+        CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
+    memcpy(to, from, bytes);
     ++copies;
     return NULL;
 }
