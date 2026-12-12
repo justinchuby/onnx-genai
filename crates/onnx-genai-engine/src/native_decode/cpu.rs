@@ -1,5 +1,57 @@
 use super::*;
 
+/// One provisional logical append to a fixed-capacity Host cache. The
+/// cursor comes from the actual bound position tensor. Admission neither
+/// publishes the outgoing version nor authorizes asynchronous writes.
+struct FixedKvAppend {
+    row: usize,
+}
+
+impl FixedKvAppend {
+    fn admit(positions: &Tensor, committed_len: usize, next_len: usize) -> Option<Self> {
+        if positions.shape != [1, 1]
+            || !positions.layout.is_contiguous(&positions.shape)
+            || committed_len.checked_add(1)? != next_len
+        {
+            return None;
+        }
+        let bytes = positions.try_as_host_bytes().ok()?;
+        let index = match positions.dtype {
+            DataType::Int32 => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
+            DataType::Int64 => i64::from_le_bytes(bytes.try_into().ok()?),
+            _ => return None,
+        };
+        let row = usize::try_from(index).ok()?;
+        (row == committed_len).then_some(Self { row })
+    }
+
+    /// Covers exactly one new row in each head. Check the entire backing
+    /// before lending any mutable range to the synchronous binding.
+    fn byte_ranges(
+        &self,
+        shape: &[usize],
+        element_bytes: usize,
+        backing_bytes: usize,
+    ) -> Option<impl Iterator<Item = std::ops::Range<usize>> + use<>> {
+        let &[1, heads, capacity, width] = shape else {
+            return None;
+        };
+        if self.row >= capacity || heads == 0 || width == 0 || element_bytes == 0 {
+            return None;
+        }
+        let row_bytes = width.checked_mul(element_bytes)?;
+        let head_bytes = capacity.checked_mul(row_bytes)?;
+        if heads.checked_mul(head_bytes)? != backing_bytes {
+            return None;
+        }
+        let start = self.row * row_bytes;
+        Some((0..heads).map(move |head| {
+            let offset = head * head_bytes + start;
+            offset..offset + row_bytes
+        }))
+    }
+}
+
 fn scoped_native_host_inputs<'input>(
     inputs: &[(&'input str, &'input Tensor)],
 ) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
@@ -1322,15 +1374,19 @@ impl NativeDecodeSession {
             );
         }
         bindings.reserve(previous.len());
-        let allow_alias = self.has_plugin_fused
-            && self.position_rank == 1
+        let append = (self.has_plugin_fused
             && !self.has_request_static_inputs()
             && supplied_inputs.is_empty()
-            && sequence_rows == 1
             && past_len == self.current_len
-            && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
+            && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
+        .then(|| self.step_input_name(NativeStepInputSource::PositionIds))
+        .flatten()
+        .and_then(|name| bindings.iter().find(|(input, _)| *input == name))
+        .and_then(|(_, positions)| FixedKvAppend::admit(positions, self.current_len, total_len));
         let mut bound = Vec::new();
-        if allow_alias && previous.has_exclusive_entries() {
+        if let Some(append) = append
+            && previous.has_exclusive_entries()
+        {
             let entries = previous
                 .exclusive_entries()
                 .expect("exclusivity was checked");
@@ -1346,25 +1402,18 @@ impl NativeDecodeSession {
                     .and_then(|_| Arc::get_mut(owner))
                     .and_then(past_state::NativePastTensor::ready_mut);
                 if let (Some(present), Some(tensor)) = (present, tensor)
-                    && let [batch, heads, capacity, width] = tensor.shape.as_slice()
-                    && past_len < *capacity
                     && tensor.device() == self.session.device_id()
                     && tensor.layout.is_contiguous(&tensor.shape)
+                    && let Ok(bytes) = tensor.try_as_host_bytes()
+                    && let Some(ranges) =
+                        append.byte_ranges(&tensor.shape, tensor.dtype.byte_size(), bytes.len())
+                    && let Ok(bytes) = tensor.unique_host_bytes_mut()
                 {
-                    let (slabs, capacity, row_bytes) =
-                        (batch * heads, *capacity, width * tensor.dtype.byte_size());
-                    if let Ok(bytes) = tensor.unique_host_bytes_mut() {
-                        for slab in 0..slabs {
-                            let start = (slab * capacity + past_len) * row_bytes;
-                            undo.push((
-                                name.clone(),
-                                start,
-                                bytes[start..start + row_bytes].to_vec(),
-                            ));
-                        }
-                        bound.push((name.as_str(), present, owner));
-                        continue;
+                    for range in ranges {
+                        undo.push((name.clone(), range.start, bytes[range].to_vec()));
                     }
+                    bound.push((name.as_str(), present, owner));
+                    continue;
                 }
                 bindings.push((name.as_str(), &***owner));
             }
@@ -1824,5 +1873,33 @@ impl NativeDecodeSession {
 
         self.current_len = total_len;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod fixed_kv_append_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_kv_append_uses_the_actual_position_and_checks_capacity() -> anyhow::Result<()> {
+        let allocator = onnx_runtime_session::HostTensorAllocator::standalone();
+        let position = |value| tensor::i64_tensor_with(&allocator, vec![1, 1], |_| value);
+        let step = position(3)?;
+        let append = FixedKvAppend::admit(&step, 3, 4).context("one contiguous position")?;
+        let ranges = append
+            .byte_ranges(&[1, 2, 4, 5], 2, 80)
+            .context("two complete physical heads")?
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [30..40, 70..80]);
+        assert!(append.byte_ranges(&[1, 2, 3, 5], 2, 60).is_none());
+        assert!(append.byte_ranges(&[1, 2, 4, 5], 2, 79).is_none());
+        assert!(append.byte_ranges(&[1, 2, usize::MAX, 5], 2, 80).is_none());
+        assert!(FixedKvAppend::admit(&step, 3, 5).is_none());
+        assert!(FixedKvAppend::admit(&position(2)?, 3, 4).is_none());
+        assert!(FixedKvAppend::admit(&position(4)?, 3, 4).is_none());
+        assert!(FixedKvAppend::admit(&position(-1)?, 3, 4).is_none());
+        let repeated = tensor::i64_tensor_with(&allocator, vec![1, 2], |_| 3)?;
+        assert!(FixedKvAppend::admit(&repeated, 3, 4).is_none());
+        Ok(())
     }
 }

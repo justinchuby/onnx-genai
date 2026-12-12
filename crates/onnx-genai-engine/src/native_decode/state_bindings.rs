@@ -26,7 +26,6 @@ fn fixed_slot_partition(
     present: &str,
     positions: &str,
 ) -> Option<()> {
-    use onnx_runtime_ir::Attribute;
     let past_id = graph
         .inputs
         .iter()
@@ -53,6 +52,17 @@ fn fixed_slot_partition(
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(present))?;
+    fixed_slot_body(body, input, output, positions)
+}
+
+fn fixed_slot_body(
+    body: &onnx_runtime_ir::Graph,
+    input: onnx_runtime_ir::ValueId,
+    output: onnx_runtime_ir::ValueId,
+    positions: &str,
+) -> Option<()> {
+    use onnx_runtime_ir::Attribute;
+
     let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
     let scatter = producer_of(output)?;
     if !scatter.domain.is_empty()
@@ -61,6 +71,12 @@ fn fixed_slot_partition(
         || scatter.attributes.get("reduction").is_some()
         || scatter.inputs.first().copied().flatten() != Some(input)
     {
+        return None;
+    }
+    // All other consumers must read the outgoing state. Aliasing could
+    // otherwise expose overwritten rows to a reader of the previous version.
+    let incoming = body.value(input);
+    if incoming.consumers.uses() != [(scatter.id, 0)] || body.outputs.contains(&input) {
         return None;
     }
     let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
@@ -589,5 +605,58 @@ impl NativeDecodeSession {
             next.insert_owned(name, tensor, rank)?;
         }
         next.finish()
+    }
+}
+
+#[cfg(test)]
+mod fixed_slot_tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId, static_shape};
+
+    #[test]
+    fn fixed_slot_scatter_requires_exclusive_use_of_the_incoming_version() {
+        let mut body = Graph::new();
+        let past = body.create_named_value("past", DataType::Float16, static_shape([1, 2, 8, 4]));
+        let present =
+            body.create_named_value("present", DataType::Float16, static_shape([1, 2, 8, 4]));
+        let positions = body.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
+        let axes = body.create_value(DataType::Int64, static_shape([2]));
+        let shape = body.create_value(DataType::Int64, static_shape([4]));
+        let view = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+        let indices = body.create_value(DataType::Int64, static_shape([1, 2, 1, 4]));
+        let updates = body.create_value(DataType::Float16, static_shape([1, 2, 1, 4]));
+        body.add_input(past);
+        body.add_input(positions);
+        body.add_output(present);
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(positions), Some(axes)],
+            vec![view],
+        ));
+        body.insert_node(Node::new(
+            NodeId(1),
+            "Expand",
+            vec![Some(view), Some(shape)],
+            vec![indices],
+        ));
+        let mut scatter = Node::new(
+            NodeId(2),
+            "ScatterElements",
+            vec![Some(past), Some(indices), Some(updates)],
+            vec![present],
+        );
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        body.insert_node(scatter);
+        assert!(fixed_slot_body(&body, past, present, "positions").is_some());
+
+        let old_reader = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
+        body.insert_node(Node::new(
+            NodeId(3),
+            "Identity",
+            vec![Some(past)],
+            vec![old_reader],
+        ));
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
     }
 }
