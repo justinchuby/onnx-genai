@@ -364,39 +364,87 @@ unsafe fn dot_8rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: 
     let mut s5 = vdupq_n_f32(0.0);
     let mut s6 = vdupq_n_f32(0.0);
     let mut s7 = vdupq_n_f32(0.0);
+    let mut t0 = vdupq_n_f32(0.0);
+    let mut t1 = vdupq_n_f32(0.0);
+    let mut t2 = vdupq_n_f32(0.0);
+    let mut t3 = vdupq_n_f32(0.0);
+    let mut t4 = vdupq_n_f32(0.0);
+    let mut t5 = vdupq_n_f32(0.0);
+    let mut t6 = vdupq_n_f32(0.0);
+    let mut t7 = vdupq_n_f32(0.0);
     let zero = vdupq_n_u16(0);
     let mut p = 0usize;
-    unsafe {
-        while p + 8 <= k {
-            let a0 = vld1q_f32(a.add(p));
-            let a1 = vld1q_f32(a.add(p + 4));
-            let w0 = vld1q_u16(r0.add(p));
-            let w1 = vld1q_u16(r1.add(p));
-            let w2 = vld1q_u16(r2.add(p));
-            let w3 = vld1q_u16(r3.add(p));
-            s0 = vfmaq_f32(s0, vreinterpretq_f32_u16(vzip1q_u16(zero, w0)), a0);
-            s1 = vfmaq_f32(s1, vreinterpretq_f32_u16(vzip1q_u16(zero, w1)), a0);
-            s2 = vfmaq_f32(s2, vreinterpretq_f32_u16(vzip1q_u16(zero, w2)), a0);
-            s3 = vfmaq_f32(s3, vreinterpretq_f32_u16(vzip1q_u16(zero, w3)), a0);
-            s0 = vfmaq_f32(s0, vreinterpretq_f32_u16(vzip2q_u16(zero, w0)), a1);
-            s1 = vfmaq_f32(s1, vreinterpretq_f32_u16(vzip2q_u16(zero, w1)), a1);
-            s2 = vfmaq_f32(s2, vreinterpretq_f32_u16(vzip2q_u16(zero, w2)), a1);
-            s3 = vfmaq_f32(s3, vreinterpretq_f32_u16(vzip2q_u16(zero, w3)), a1);
+    macro_rules! step8 {
+        ($off:expr, $acc0:expr, $acc1:expr, $acc2:expr, $acc3:expr, $acc4:expr, $acc5:expr, $acc6:expr, $acc7:expr) => {{
+            let a0 = vld1q_f32(a.add($off));
+            let a1 = vld1q_f32(a.add($off + 4));
+            let w0 = vld1q_u16(r0.add($off));
+            let w1 = vld1q_u16(r1.add($off));
+            let w2 = vld1q_u16(r2.add($off));
+            let w3 = vld1q_u16(r3.add($off));
+            $acc0 = vfmaq_f32($acc0, vreinterpretq_f32_u16(vzip1q_u16(zero, w0)), a0);
+            $acc1 = vfmaq_f32($acc1, vreinterpretq_f32_u16(vzip1q_u16(zero, w1)), a0);
+            $acc2 = vfmaq_f32($acc2, vreinterpretq_f32_u16(vzip1q_u16(zero, w2)), a0);
+            $acc3 = vfmaq_f32($acc3, vreinterpretq_f32_u16(vzip1q_u16(zero, w3)), a0);
+            $acc0 = vfmaq_f32($acc0, vreinterpretq_f32_u16(vzip2q_u16(zero, w0)), a1);
+            $acc1 = vfmaq_f32($acc1, vreinterpretq_f32_u16(vzip2q_u16(zero, w1)), a1);
+            $acc2 = vfmaq_f32($acc2, vreinterpretq_f32_u16(vzip2q_u16(zero, w2)), a1);
+            $acc3 = vfmaq_f32($acc3, vreinterpretq_f32_u16(vzip2q_u16(zero, w3)), a1);
 
-            let w4 = vld1q_u16(r4.add(p));
-            let w5 = vld1q_u16(r5.add(p));
-            let w6 = vld1q_u16(r6.add(p));
-            let w7 = vld1q_u16(r7.add(p));
-            s4 = vfmaq_f32(s4, vreinterpretq_f32_u16(vzip1q_u16(zero, w4)), a0);
-            s5 = vfmaq_f32(s5, vreinterpretq_f32_u16(vzip1q_u16(zero, w5)), a0);
-            s6 = vfmaq_f32(s6, vreinterpretq_f32_u16(vzip1q_u16(zero, w6)), a0);
-            s7 = vfmaq_f32(s7, vreinterpretq_f32_u16(vzip1q_u16(zero, w7)), a0);
-            s4 = vfmaq_f32(s4, vreinterpretq_f32_u16(vzip2q_u16(zero, w4)), a1);
-            s5 = vfmaq_f32(s5, vreinterpretq_f32_u16(vzip2q_u16(zero, w5)), a1);
-            s6 = vfmaq_f32(s6, vreinterpretq_f32_u16(vzip2q_u16(zero, w6)), a1);
-            s7 = vfmaq_f32(s7, vreinterpretq_f32_u16(vzip2q_u16(zero, w7)), a1);
+            let w4 = vld1q_u16(r4.add($off));
+            let w5 = vld1q_u16(r5.add($off));
+            let w6 = vld1q_u16(r6.add($off));
+            let w7 = vld1q_u16(r7.add($off));
+            $acc4 = vfmaq_f32($acc4, vreinterpretq_f32_u16(vzip1q_u16(zero, w4)), a0);
+            $acc5 = vfmaq_f32($acc5, vreinterpretq_f32_u16(vzip1q_u16(zero, w5)), a0);
+            $acc6 = vfmaq_f32($acc6, vreinterpretq_f32_u16(vzip1q_u16(zero, w6)), a0);
+            $acc7 = vfmaq_f32($acc7, vreinterpretq_f32_u16(vzip1q_u16(zero, w7)), a0);
+            $acc4 = vfmaq_f32($acc4, vreinterpretq_f32_u16(vzip2q_u16(zero, w4)), a1);
+            $acc5 = vfmaq_f32($acc5, vreinterpretq_f32_u16(vzip2q_u16(zero, w5)), a1);
+            $acc6 = vfmaq_f32($acc6, vreinterpretq_f32_u16(vzip2q_u16(zero, w6)), a1);
+            $acc7 = vfmaq_f32($acc7, vreinterpretq_f32_u16(vzip2q_u16(zero, w7)), a1);
+        }};
+    }
+    unsafe {
+        while p + 16 <= k {
+            if p + 96 < k {
+                let pf = p + 96;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    "prfm pldl1strm, [{p4}]",
+                    "prfm pldl1strm, [{p5}]",
+                    "prfm pldl1strm, [{p6}]",
+                    "prfm pldl1strm, [{p7}]",
+                    p0 = in(reg) r0.add(pf),
+                    p1 = in(reg) r1.add(pf),
+                    p2 = in(reg) r2.add(pf),
+                    p3 = in(reg) r3.add(pf),
+                    p4 = in(reg) r4.add(pf),
+                    p5 = in(reg) r5.add(pf),
+                    p6 = in(reg) r6.add(pf),
+                    p7 = in(reg) r7.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            step8!(p, s0, s1, s2, s3, s4, s5, s6, s7);
+            step8!(p + 8, t0, t1, t2, t3, t4, t5, t6, t7);
+            p += 16;
+        }
+        if p + 8 <= k {
+            step8!(p, s0, s1, s2, s3, s4, s5, s6, s7);
             p += 8;
         }
+        s0 = vaddq_f32(s0, t0);
+        s1 = vaddq_f32(s1, t1);
+        s2 = vaddq_f32(s2, t2);
+        s3 = vaddq_f32(s3, t3);
+        s4 = vaddq_f32(s4, t4);
+        s5 = vaddq_f32(s5, t5);
+        s6 = vaddq_f32(s6, t6);
+        s7 = vaddq_f32(s7, t7);
         let mut sums = [0.0f32; 8];
         vst1q_f32(
             sums.as_mut_ptr(),

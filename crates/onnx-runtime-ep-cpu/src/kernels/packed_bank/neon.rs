@@ -320,6 +320,36 @@ unsafe fn project_q4_k_fp16(bank: &Bank<'_>, first: usize, input: &[f32], output
             let mut acc_a = vdupq_n_f32(0.);
             let mut acc_b = vdupq_n_f32(0.);
             for block in 0..blocks {
+                if block + 2 < blocks {
+                    let pf = (block + 2) * 144;
+                    std::arch::asm!(
+                        "prfm pldl1strm, [{p0}]",
+                        "prfm pldl1strm, [{p0}, #64]",
+                        "prfm pldl1strm, [{p1}]",
+                        "prfm pldl1strm, [{p1}, #64]",
+                        "prfm pldl1strm, [{p2}]",
+                        "prfm pldl1strm, [{p2}, #64]",
+                        "prfm pldl1strm, [{p3}]",
+                        "prfm pldl1strm, [{p3}, #64]",
+                        "prfm pldl1strm, [{p4}]",
+                        "prfm pldl1strm, [{p4}, #64]",
+                        "prfm pldl1strm, [{p5}]",
+                        "prfm pldl1strm, [{p5}, #64]",
+                        "prfm pldl1strm, [{p6}]",
+                        "prfm pldl1strm, [{p6}, #64]",
+                        "prfm pldl1strm, [{p7}]",
+                        "prfm pldl1strm, [{p7}, #64]",
+                        p0 = in(reg) r0.add(pf),
+                        p1 = in(reg) r1.add(pf),
+                        p2 = in(reg) r2.add(pf),
+                        p3 = in(reg) r3.add(pf),
+                        p4 = in(reg) r4.add(pf),
+                        p5 = in(reg) r5.add(pf),
+                        p6 = in(reg) r6.add(pf),
+                        p7 = in(reg) r7.add(pf),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
                 let boff = block * 144;
                 let (b0, b1, b2, b3) = (r0.add(boff), r1.add(boff), r2.add(boff), r3.add(boff));
                 let (b4, b5, b6, b7) = (r4.add(boff), r5.add(boff), r6.add(boff), r7.add(boff));
