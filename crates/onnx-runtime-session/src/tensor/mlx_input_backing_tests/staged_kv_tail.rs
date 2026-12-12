@@ -382,6 +382,28 @@ fn mlx_staged_kv_tail_through_native() {
             .prepare_retained_host_cache(source, page)
             .unwrap()
     });
+    if std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").as_deref() == Ok("fail") {
+        let mut session = build(true, false);
+        let mut buffers = bind_outputs(&session, 2);
+        let loans = retained_history
+            .each_ref()
+            .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
+        let error = run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected exact retained-tail failure after Metal commit"),
+            "{error}"
+        );
+        for out in &mut buffers {
+            assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
+        }
+        for (tensor, expected) in retained_history.iter().zip(&history) {
+            assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
+        }
+        return;
+    }
     for kernel_sized in [true, false] {
         let pairs = (!kernel_sized).then_some(PAIRS);
         let mut session = build(true, kernel_sized);
