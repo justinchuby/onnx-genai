@@ -356,9 +356,21 @@ final stage. The first-stage probe does not invoke this resident callback.
 Use `--plan-only --resident-one-row POSITION_INPUT --resident-eager-control`
 to compare the original unspecialized whole Host partition against the same
 operators executed in the staged order, with ordinary Host tensors at every
-barrier. Both arms use the same captured one-token boundary values, including
-initial state. The report compares every partition output, including logical
+barrier. Both arms use the same captured one-token boundary values. When a
+second prompt token is supplied, both position-1 arms consume the original
+position-0 state through the decoder's declared present-to-past wiring and
+outer prefix. The report compares every partition output, including logical
 state, without publishing any state or exercising the resident Device path.
+
+The separate `--resident-device-control PROBE_DYLIB` diagnostic retains the
+same funded pairs for the optional second prompt token. It compares newly
+joined rows and the preserved first row directly against the exact Host
+feedback, and checks the unwritten suffix as logical zero seeds, never as
+Device bytes. A row mismatch withholds the step and reports the last
+published cursor. The refusal separates whole-Host row parity from a second
+check using the original Cast on the candidate's exact writer taps; an
+independent eager trace localizes prior Attention or tap differences. Neither
+the diagnostic nor its refusal changes dispatch or retries on the Host path.
 
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's

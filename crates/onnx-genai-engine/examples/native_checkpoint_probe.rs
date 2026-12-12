@@ -573,11 +573,14 @@ fn main() -> anyhow::Result<()> {
                 node,
                 compile_ordinary,
                 prompt.first().copied().filter(|_| forward_first),
-                prompt.first().copied().filter(|_| eager_control),
+                prompt
+                    .first()
+                    .filter(|_| eager_control)
+                    .map(|&first| (first, prompt.get(1).copied())),
                 resident_device_image
                     .as_deref()
                     .zip(prompt.first().copied())
-                    .map(|(path, token)| (token, port, path)),
+                    .map(|(path, token)| ((token, prompt.get(1).copied()), port, path)),
             );
             resident_outer_audit.extend(claims);
             resident_region_schedules.push(schedule);

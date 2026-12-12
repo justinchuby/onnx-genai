@@ -22,7 +22,7 @@ type Read = unsafe extern "C" fn(
     *mut OrtKernelContext,
     *const ReadRequest,
 ) -> i32;
-type Compare = unsafe extern "C" fn(*const c_void, i32, *const u8, *const u8, usize) -> bool;
+type Compare = unsafe extern "C" fn(*const c_void, i32, i32, *const u8, *const u8, usize) -> i32;
 
 /// A diagnostic Device image and Step scope pinned independently of Host dispatch.
 pub struct DiagnosticResidentImage {
@@ -66,7 +66,7 @@ impl DiagnosticResidentImage {
         };
         let compare = unsafe {
             *image
-                .get::<Compare>(b"nxrt_mlx_probe_compare_joined_prefix_row_v1\0")
+                .get::<Compare>(b"nxrt_mlx_probe_compare_joined_prefix_row_v2\0")
                 .map_err(load_error)?
         };
         if !select() {
@@ -188,12 +188,14 @@ impl DiagnosticResidentPair<'_> {
         mask: &[u8],
         query: &[u8],
     ) -> Result<Vec<u8>> {
-        if self.pair.committed_rows()? != 0 {
+        let committed = self.pair.committed_rows()?;
+        if committed >= 2 || (committed > 0 && !self.joined) {
             return Err(kernel_error(
-                "this diagnostic pair is single-use; reopen all pairs for a fresh schedule",
+                "the diagnostic pair covers only two joined steps from a fresh cache; do not replay or extend the schedule",
             ));
         }
-        ResidentVisibility::FullCapacityBool(mask).prefix(1, self.pair.physical[1] as usize)?;
+        ResidentVisibility::FullCapacityBool(mask)
+            .prefix(committed as usize + 1, self.pair.physical[1] as usize)?;
         if query.len() != self.query_bytes
             || query.chunks_exact(4).any(|bytes| {
                 let lane = f32::from_ne_bytes(bytes.try_into().expect("one FP32 query lane"));
@@ -253,20 +255,40 @@ impl DiagnosticResidentPair<'_> {
         }
     }
 
-    pub fn matches_joined_row(&self, end: i32, key: &[u8], value: &[u8]) -> Result<bool> {
+    pub fn compare_joined_row(
+        &self,
+        end: i32,
+        row: i32,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<[bool; 2]> {
         let [heads, _, width] = self.pair.physical;
         let bytes = heads as usize * width as usize * 2;
         if !self.joined
             || self.pair.committed_rows()? != end
+            || !(0..end).contains(&row)
             || key.len() != bytes
             || value.len() != bytes
         {
             return Err(kernel_error(
-                "compare only the exact just-joined row of this pair with matching packed FP16 reference bytes",
+                "compare only one row inside this pair's exact joined prefix with matching packed FP16 reference bytes",
             ));
         }
-        Ok(unsafe {
-            (self.image.compare)(self.pair.pair, end, key.as_ptr(), value.as_ptr(), bytes)
-        })
+        let result = unsafe {
+            (self.image.compare)(
+                self.pair.pair,
+                end,
+                row,
+                key.as_ptr(),
+                value.as_ptr(),
+                bytes,
+            )
+        };
+        match result {
+            0..=3 => Ok([result & 1 == 0, result & 2 == 0]),
+            status => Err(kernel_error(format!(
+                "resident joined-row comparison status {status} refused row {row} at prefix {end}; verify the live pair and release all reader leases"
+            ))),
+        }
     }
 }

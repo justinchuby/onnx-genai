@@ -137,6 +137,17 @@ pub(super) fn prepare_stage_inputs(
     runtime_inputs: &[ValueId],
     token: u32,
 ) -> anyhow::Result<BTreeMap<ValueId, Tensor>> {
+    prepare_stage_inputs_at(native, excluded_partition, runtime_inputs, token, 0, None)
+}
+
+pub(super) fn prepare_stage_inputs_at(
+    native: &NativeDecodeSession,
+    excluded_partition: NodeId,
+    runtime_inputs: &[ValueId],
+    token: u32,
+    position: usize,
+    mut feedback: Option<HashMap<String, Tensor>>,
+) -> anyhow::Result<BTreeMap<ValueId, Tensor>> {
     let session = native.inference_session();
     let outer = session.graph();
     let captures = outer.captured_inputs_by_node();
@@ -157,7 +168,7 @@ pub(super) fn prepare_stage_inputs(
         }
     }
     let mut generated: HashMap<_, _> = native
-        .prepare_cpu_step_inputs(&[token], 0, 1, &[], false)?
+        .prepare_cpu_step_inputs(&[token], position, position + 1, &[], false)?
         .into_iter()
         .collect();
     let mut tensors = BTreeMap::new();
@@ -174,12 +185,23 @@ pub(super) fn prepare_stage_inputs(
         );
         let tensor = if let Some(tensor) = generated.remove(name) {
             tensor
+        } else if let Some(feedback) = &mut feedback {
+            feedback.remove(name).with_context(|| {
+                format!("position {position} outer root {root:?} ({name}) has no committed reference feedback; supply its exact original present port")
+            })?
         } else {
             native.state_bindings.get(name).with_context(|| format!(
                 "no legal one-token source for decoder input {root:?} ({name}); supply the original routed input rather than synthesizing an activation"
             ))?.seed(session, 1)?
         };
         tensors.insert(root, tensor);
+    }
+    if let Some(feedback) = &feedback {
+        ensure!(
+            feedback.is_empty(),
+            "position {position} outer prefix did not consume reference state for {:?}; audit the full state feedback boundary",
+            feedback.keys().collect::<BTreeSet<_>>()
+        );
     }
     if !computed.is_empty() {
         let mut prefix = outer.isolate_region(
