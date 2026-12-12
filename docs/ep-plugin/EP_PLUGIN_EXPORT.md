@@ -45,10 +45,14 @@ Session path for complete, static, stateless components with synchronous Host
 input and output staging. The same opt-in supports buffered named-session
 decoding for one append-only conversation with authored, fixed replacement
 state. The Engine runs one token per invocation, reads back only logits, and
-publishes recurrent owners on the enclosing turn's commit. Rewind, owner
-switching, resumable streaming, growing KV and speculative decoding are not
-supported. Portable state files and private Host arenas are outside this
-profile. `NativeDecodeDevice::Plugin` remains the Host profile even when
+publishes recurrent owners on the enclosing turn's commit. An additional
+unsafe `with_explicit_device_extents` opt-in supports authored append-growing
+state with a zero-history seed, distinct symbolic history and successor
+extents, a resolved literal maximum, and static non-growing axes. The Engine
+checks the pending suffix against the maximum before submitting any of it.
+Rewind, owner switching, resumable streaming and speculative decoding are not supported. Portable state files
+and private Host arenas are outside this profile.
+`NativeDecodeDevice::Plugin` remains the Host profile even when
 `require_full_graph` is set.
 
 For mixed graphs, `PluginExecutionProvider::new_trusted_device_partitions`
@@ -121,6 +125,18 @@ On a CUDA runner, build the producer separately with
 `cargo build -p onnx-runtime-ep-cuda-plugin --features cuda`. Set
 `NXRT_CUDA_PLUGIN_PATH` to the resulting library and run
 `cargo test -p onnx-runtime-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
+
+To exercise the Engine's named append-growing decoder on CUDA device 0, use
+the same trusted shared image and run:
+
+```sh
+cargo test --locked -p onnx-genai-engine --lib resident_named_growing_governed_cuda_shared_image -- --ignored
+```
+
+The test uses the real governed factory through the plugin ABI, not a linked
+CUDA EP. It covers empty history, cancellation before commit, retry, and
+settlement of the Device ledger after Engine drop. On a non-CUDA host, build
+the test with `--no-run` instead of running the ignored test.
 
 ## TRUE NOW (verified 2026-08-10)
 

@@ -518,11 +518,18 @@ impl NativeDecodeSession {
         let resident_provider = if let NativeDecodeDevice::TrustedDevicePlugin(config) = &device {
             anyhow::ensure!(
                 options.io.is_some(),
-                "trusted Device decoder requires authored decoder I/O and fixed replacement state metadata"
+                "trusted Device decoder requires authored decoder I/O and recurrent state metadata"
             );
-            let provider = Arc::new(config.execution_provider(Arc::clone(&cpu))?);
+            let provider = config.execution_provider(Arc::clone(&cpu))?;
+            let provider = if config.explicit_device_extents() {
+                // SAFETY: the decoder-specific geometry opt-in carries this contract.
+                unsafe { provider.with_explicit_device_extents() }?
+            } else {
+                provider
+            };
+            let provider = Arc::new(provider);
             builder = builder.execution_provider(provider.clone());
-            Some(provider)
+            Some((provider, config.explicit_device_extents()))
         } else {
             None
         };
@@ -619,12 +626,13 @@ impl NativeDecodeSession {
         native.parameter_inputs = parameter_inputs;
         native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
-        if let Some(provider) = resident_provider {
+        if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
                 provider,
                 options
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
+                explicit_extents,
             )?;
         }
         Ok(native)
