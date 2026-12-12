@@ -300,9 +300,9 @@ pub(crate) struct CudaOwnerLeases {
 #[cfg(feature = "native-cuda")]
 impl CudaOwnerLeases {
     pub(crate) fn has_fixed_device_claim(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.holder == Holder::FixedDeviceReservation && entry.lease.bytes() != 0
-        })
+        self.entries
+            .iter()
+            .any(|entry| entry.holder == Holder::FixedDeviceReservation && entry.lease.bytes() != 0)
     }
 
     pub(crate) fn reserve_peer(&self) -> Result<Self, MemoryError> {
@@ -335,7 +335,11 @@ impl CudaOwnerLeases {
         &self,
         session: &crate::native_decode::NativeDecodeSession,
     ) -> anyhow::Result<u64> {
-        ModelMemoryPlan::adopt_native_provider_pool(&self.governor, session, Holder::WeightResidency)
+        ModelMemoryPlan::adopt_native_provider_pool(
+            &self.governor,
+            session,
+            Holder::WeightResidency,
+        )
     }
 }
 
@@ -656,10 +660,18 @@ mod tests {
         plan.reserve_on(Holder::RecurrentState, Tier::Device, 10)?;
         plan.reserve_on(Holder::NativeKvCache, Tier::Device, 20)?;
         let owner = plan.take_cuda_owner_leases();
-        let kv_bytes = || plan.kv_pool_bytes_handle().load(std::sync::atomic::Ordering::Relaxed);
+        let kv_bytes = || {
+            plan.kv_pool_bytes_handle()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         assert_eq!((authority.used(Tier::Device), kv_bytes()), (60, 20));
 
-        let competing = authority.reserve(Tier::Device, 10, MemoryRole::Weights, Holder::FixedDeviceReservation.id())?;
+        let competing = authority.reserve(
+            Tier::Device,
+            10,
+            MemoryRole::Weights,
+            Holder::FixedDeviceReservation.id(),
+        )?;
         assert!(owner.reserve_peer().is_err());
         assert_eq!((authority.used(Tier::Device), kv_bytes()), (70, 20));
         drop(competing);

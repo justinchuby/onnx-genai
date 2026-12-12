@@ -118,10 +118,16 @@ impl NativeDecodeSession {
 
     pub(crate) fn supports_independent_cuda_owner(&self) -> bool {
         self.cuda.is_some()
-            && self.cuda_owner_recipe.as_ref().is_some_and(|recipe| !recipe.policy.enabled)
+            && self
+                .cuda_owner_recipe
+                .as_ref()
+                .is_some_and(|recipe| !recipe.policy.enabled)
     }
 
-    #[allow(dead_code, reason = "cold candidate constructor for the CUDA owner parking coordinator")]
+    #[allow(
+        dead_code,
+        reason = "cold candidate constructor for the CUDA owner parking coordinator"
+    )]
     pub(crate) fn prepare_cuda_owner_candidate(&self) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.supports_independent_cuda_owner(),
@@ -180,7 +186,8 @@ impl NativeDecodeSession {
                 && candidate.session.device_id() == self.session.device_id()
                 && candidate.commits_on_demand() == self.commits_on_demand()
                 && candidate.native_decode_batch() == self.native_decode_batch()
-                && candidate.recurrent_state_reservation()? == self.recurrent_state_reservation()?,
+                && candidate.recurrent_state_reservation()?
+                    == self.recurrent_state_reservation()?,
             "CUDA candidate does not match its funded device, allocator or recurrent geometry; restore the original loader configuration"
         );
         let hard_max = self
@@ -188,13 +195,15 @@ impl NativeDecodeSession {
             .context("original CUDA binding capacity is unavailable")?
             .hard_max_len;
         anyhow::ensure!(
-            candidate.cuda_kv_debug_stats().is_some_and(|stats| stats.hard_max_len == hard_max)
+            candidate
+                .cuda_kv_debug_stats()
+                .is_some_and(|stats| stats.hard_max_len == hard_max)
                 && candidate.kv_reservation(hard_max)? == self.kv_reservation(hard_max)?,
             "CUDA candidate KV geometry does not match the admitted device budget; restore the original KV capacity configuration"
         );
-        leases
-            .adopt_provider_pool(&candidate)
-            .context("admit the independent CUDA owner's provider residency pool before publication")?;
+        leases.adopt_provider_pool(&candidate).context(
+            "admit the independent CUDA owner's provider residency pool before publication",
+        )?;
         candidate.declare_target_verification(self.target_verification)?;
         candidate.declare_conditioning_outputs(&self.conditioning_outputs)?;
         candidate.set_prefill_chunk_size(self.prefill_chunk_size.map(NonZeroUsize::get));
@@ -358,24 +367,23 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
-            #[cfg(feature = "native-cuda")]
-            let cuda_owner_recipe = matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| {
-                CudaOwnerLoadRecipe {
-                    device: device.clone(),
-                    limits: *options.onnx_load_limits,
-                    state_scope: options.state_scope.clone(),
-                    cpu_resources: options.cpu_resources.clone(),
-                    policy: options
-                        .cuda_offload_policy
-                        .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env),
-                    governor: Arc::clone(&options.cuda_memory_governor),
-                    manager: options.process_memory_manager.clone(),
-                    io: options.io.cloned(),
-                    metadata_max_len: options.metadata_max_len,
-                    key_sequence_lengths_policy: options.key_sequence_lengths_policy,
-                    precision: options.decode_precision,
-                    batch: options.decode_batch,
-                }
+        #[cfg(feature = "native-cuda")]
+        let cuda_owner_recipe =
+            matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| CudaOwnerLoadRecipe {
+                device: device.clone(),
+                limits: *options.onnx_load_limits,
+                state_scope: options.state_scope.clone(),
+                cpu_resources: options.cpu_resources.clone(),
+                policy: options
+                    .cuda_offload_policy
+                    .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env),
+                governor: Arc::clone(&options.cuda_memory_governor),
+                manager: options.process_memory_manager.clone(),
+                io: options.io.cloned(),
+                metadata_max_len: options.metadata_max_len,
+                key_sequence_lengths_policy: options.key_sequence_lengths_policy,
+                precision: options.decode_precision,
+                batch: options.decode_batch,
             });
         anyhow::ensure!(
             options.parameter_overlay_sources.is_empty() || device == NativeDecodeDevice::Cpu,
