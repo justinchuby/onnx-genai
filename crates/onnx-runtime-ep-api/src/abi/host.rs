@@ -520,6 +520,7 @@ pub(super) struct HostKernelContext<'a> {
     outputs: Vec<HostOrtValue>,
     requested_outputs: Option<Vec<bool>>,
     acquired_bound_outputs: Option<Vec<bool>>,
+    caller_sized_tail_slots: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
     pub(super) stream: Option<super::device::InvocationStream>,
 }
@@ -536,6 +537,11 @@ pub(super) unsafe extern "C" fn bound_output_extent(
     let Some(output) = context.outputs.get(slot) else {
         return -1;
     };
+    if let Some(slots) = &context.caller_sized_tail_slots
+        && !slots[slot]
+    {
+        return -1;
+    }
     if context.acquired_bound_outputs.is_none()
         || !matches!(output.storage, HostOrtValueStorage::Borrowed { .. })
     {
@@ -586,6 +592,7 @@ impl<'a> HostKernelContext<'a> {
             acquired_bound_outputs: Some(vec![false; outputs.len()]),
             outputs,
             requested_outputs: None,
+            caller_sized_tail_slots: None,
             scratch: None,
             resources: None,
             native_code: None,
@@ -667,6 +674,13 @@ impl<'a> HostKernelContext<'a> {
             }
         };
         let inputs = inputs.iter().map(caller).collect::<Result<Vec<_>>>()?;
+        let caller_sized_tail_slots = outputs
+            .iter()
+            .any(|out| out.compact_kv_tail)
+            .then(|| outputs.iter().map(|out| out.compact_kv_tail).collect());
+        let acquired_bound_outputs = caller_sized_tail_slots
+            .as_ref()
+            .map(|_| vec![false; outputs.len()]);
         let outputs = outputs
             .iter_mut()
             .map(borrowed_output)
@@ -676,12 +690,27 @@ impl<'a> HostKernelContext<'a> {
             inputs,
             outputs,
             requested_outputs: None,
-            acquired_bound_outputs: None,
+            acquired_bound_outputs,
+            caller_sized_tail_slots,
             scratch: None,
             stream: None,
             resources: None,
             native_code: None,
         })
+    }
+
+    pub(super) fn require_compact_kv_outputs_acquired(&self) -> Result<()> {
+        if let Some(slots) = &self.caller_sized_tail_slots
+            && let Some(slot) = slots
+                .iter()
+                .zip(self.acquired_bound_outputs.as_ref().unwrap())
+                .position(|(&required, &acquired)| required && !acquired)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "plugin did not acquire certified compact KV output slot {slot}; discard speculative outputs and check the staged-tail Compute implementation"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn dynamic(
@@ -4725,6 +4754,41 @@ mod tests {
                 .to_string()
                 .contains("did not allocate")
         );
+    }
+
+    #[test]
+    fn caller_sized_tail_exposes_only_certified_loan_and_requires_exact_acquisition() {
+        let mut compact = [0_u16; 2];
+        let mut ordinary = [0_u16; 2];
+        let view = |ptr: *mut u16| {
+            TensorMut::new(
+                crate::DevicePtrMut(ptr.cast()),
+                DataType::Float16,
+                &[1, 1, 2, 1],
+                &[2, 2, 1, 1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            )
+        };
+        let mut outputs = [
+            view(compact.as_mut_ptr()).mark_compact_kv_tail(),
+            view(ordinary.as_mut_ptr()),
+        ];
+        let mut context = HostKernelContext::new(&[], &mut outputs).unwrap();
+        let ctx = (&raw mut context).cast::<ort::OrtKernelContext>();
+        assert_eq!(unsafe { bound_output_extent(ctx, 0, 2) }, 2);
+        assert_eq!(unsafe { bound_output_extent(ctx, 1, 2) }, -1);
+        let mut value = ptr::null_mut();
+        let error = unsafe {
+            host_kernel_context_get_output(ctx, 0, [1_i64, 1, 3, 1].as_ptr(), 4, &mut value)
+        };
+        assert!(!error.is_null());
+        release_status(error);
+        assert!(context.require_compact_kv_outputs_acquired().is_err());
+        let status = unsafe {
+            host_kernel_context_get_output(ctx, 0, [1_i64, 1, 2, 1].as_ptr(), 4, &mut value)
+        };
+        assert!(status.is_null());
+        context.require_compact_kv_outputs_acquired().unwrap();
     }
 
     #[test]

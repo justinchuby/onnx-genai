@@ -25,6 +25,11 @@ use std::sync::Arc;
 
 mod backend;
 mod cpu;
+pub(crate) use cpu::NativeCpuVerifyTail;
+#[cfg(all(test, unix))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
 mod csa;
 mod cuda;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -39,6 +44,7 @@ mod shared_state_pool;
 mod state_binding_tests;
 mod state_bindings;
 use hidden::NativeConditioningOutputs;
+mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
@@ -46,6 +52,7 @@ mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
 pub(crate) mod sequence_state;
+pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
@@ -1500,7 +1507,7 @@ impl NativeDecodeSession {
             binding.single_slot_alias
                 || matches!(
                     binding.verify_state,
-                    state_bindings::VerifyState::CompactKv(_)
+                    state_bindings::VerifyState::CompactKv(..)
                 )
         })
     }
@@ -1931,6 +1938,15 @@ impl NativeDecodeSession {
         self.past
             .get(past_name)
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
+        Ok(self
+            .past
+            .get(name)
+            .with_context(|| format!("test fixture has not materialized state '{name}'"))?
+            .try_as_host_bytes()?)
     }
 
     /// Seed the growable host KV cache from a materialized paged prefix so a
@@ -3430,11 +3446,11 @@ impl NativeDecodeSession {
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
         use sequence_state::StateGroup as _;
-        let past = checkpoint.past.prepare_restore(self)?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
         );
+        let past = checkpoint.past.prepare_restore(self)?;
         #[cfg(test)]
         self.check_rewind_failure_for_test()?;
         anyhow::ensure!(

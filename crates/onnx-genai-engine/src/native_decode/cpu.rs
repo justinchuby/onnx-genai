@@ -55,13 +55,38 @@ impl FixedKvAppend {
 fn scoped_native_host_inputs<'input>(
     inputs: &[(&'input str, &'input Tensor)],
 ) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
-    inputs.iter().map(|&(name,tensor)| {
-        anyhow::ensure!(tensor.device().is_host_accessible() && tensor.layout.is_contiguous(&tensor.shape),
-            "Native scoped input '{name}' must have contiguous Host backing; gather/transfer explicitly before selecting the Native parameter capability");
-        let input=onnx_runtime_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())
-            .with_context(||format!("borrow Native input '{name}' {:?} {:?} for this synchronous forward",tensor.dtype,tensor.shape))?;
-        Ok((name,input))
-    }).collect()
+    inputs
+        .iter()
+        .map(|&(name, tensor)| scoped_native_host_input(name, tensor, false))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn retained_cache_alignment() -> anyhow::Result<usize> {
+    // SAFETY: this sysconf query takes no pointer arguments.
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .context("query page alignment for the fixed Host KV allocation")
+}
+
+fn scoped_native_host_input<'input>(
+    name: &'input str,
+    tensor: &'input Tensor,
+    retain_original: bool,
+) -> anyhow::Result<(&'input str, onnx_runtime_session::HostTensorRef<'input>)> {
+    let borrow_context = || {
+        format!(
+            "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
+            tensor.dtype, tensor.shape
+        )
+    };
+    let input = if retain_original {
+        onnx_runtime_session::HostTensorRef::from_tensor(tensor)
+    } else {
+        let bytes = tensor.try_as_host_bytes().with_context(borrow_context)?;
+        onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
+    }
+    .with_context(borrow_context)?;
+    Ok((name, input))
 }
 
 /// Explicit invocation lifetime, independent of model family or cache profile.
@@ -103,6 +128,32 @@ impl VerifyTailBinding {
             let len = accepted * self.row_bytes;
             history[dst..dst + len].copy_from_slice(&self.bytes[src..src + len]);
         }
+    }
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn trace_verify_commit(
+    tails: &[VerifyTailBinding],
+    base: usize,
+    rows: usize,
+    accepted: usize,
+    inplace: &HashSet<&str>,
+) {
+    if std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() != Ok("1") {
+        return;
+    }
+    for tail in tails {
+        let row = tail.heads * tail.row_bytes;
+        println!(
+            "{}",
+            serde_json::json!({
+                "phase":"staged_kv_commit", "binding":tail.past, "base":base,
+                "accepted":accepted, "draft":rows, "commit_bytes":row * accepted,
+                "history_copy_bytes":if accepted != 0 && !inplace.contains(tail.past.as_str()) {
+                    row * tail.capacity
+                } else { 0 }
+            })
+        );
     }
 }
 
@@ -893,6 +944,7 @@ impl NativeDecodeSession {
             "Native verification exceeds the Host position range; reduce the draft width",
         )?;
         let mut plans = Vec::new();
+        let mut output_policy = None;
         for (present, past) in &self.present_to_past {
             let Some(state) = self.state_bindings.get(past) else {
                 return Ok(None);
@@ -900,8 +952,8 @@ impl NativeDecodeSession {
             let Some(tensor) = self.past.get(past) else {
                 return Ok(None);
             };
-            let limit = match state.verify_state {
-                state_bindings::VerifyState::CompactKv(limit) => limit as usize,
+            let (limit, policy) = match state.verify_state {
+                state_bindings::VerifyState::CompactKv(limit, policy) => (limit as usize, policy),
                 state_bindings::VerifyState::WholeReplacement => continue,
                 state_bindings::VerifyState::Unsupported => {
                     tracing::debug!(
@@ -912,6 +964,15 @@ impl NativeDecodeSession {
                     return Ok(None);
                 }
             };
+            if output_policy
+                .replace(policy)
+                .is_some_and(|prior| prior != policy)
+            {
+                tracing::debug!(
+                    "compact Native KV verification declined: bindings mix incompatible compiled output policies"
+                );
+                return Ok(None);
+            }
             let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
                 return Ok(None);
             };
@@ -949,15 +1010,17 @@ impl NativeDecodeSession {
             return Ok(None);
         }
         let owned = self.prepare_cpu_step_inputs(draft, base, total, &[], false)?;
-        let positions = owned
-            .iter()
-            .find(|(name, _)| name == position_name)
-            .map(|(_, tensor)| tensor);
-        if !positions
-            .is_some_and(|positions| NativeCpuVerifyTail::verify_positions(positions, base, rows))
-        {
+        let Some((owned_position_name, positions)) =
+            owned.iter().find(|(name, _)| name == position_name)
+        else {
             tracing::debug!(
-                "compact Native KV verification declined: position input '{position_name}' does not name a contiguous append at {base}"
+                "compact Native KV verification declined: prepared inputs omit position input '{position_name}'"
+            );
+            return Ok(None);
+        };
+        if !NativeCpuVerifyTail::verify_positions(positions, base, rows) {
+            tracing::debug!(
+                "compact Native KV verification declined: position input '{owned_position_name}' does not name a contiguous append at {base}"
             );
             return Ok(None);
         }
@@ -969,8 +1032,23 @@ impl NativeDecodeSession {
                     .iter()
                     .map(|(name, owner)| (name.as_str(), &***owner)),
             )
-            .collect::<Vec<_>>();
-        let inputs = scoped_native_host_inputs(&inputs)?;
+            .map(|(name, tensor)| {
+                let retain_original = plans.iter().any(|(past, ..)| past == name);
+                scoped_native_host_input(name, tensor, retain_original)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if output_policy == Some(state_bindings::VerifyOutputPolicy::CallerSizedRetained) {
+            for (name, view) in &inputs {
+                if plans.iter().any(|(past, ..)| past == name) && !view.has_live_retained_backing()
+                {
+                    tracing::debug!(
+                        past = name,
+                        "compact Native KV verification declined: no live original retained Host backing"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
         let mut outputs = Vec::with_capacity(plans.len());
         for (_, present, heads, _, width) in &plans {
             let shape = vec![1, *heads, rows, *width];
@@ -990,7 +1068,35 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(total),
             crate::execution_metrics::ForwardRows(1),
         );
-        let result = self.session.run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+        let pairs = || {
+            plans
+                .iter()
+                .map(|(past, present, ..)| (past.as_str(), present.as_str()))
+                .collect::<Vec<_>>()
+        };
+        let result = match output_policy.expect("nonempty compact plans have a policy") {
+            state_bindings::VerifyOutputPolicy::CallerSizedRetained => {
+                self.session.run_host_inputs_with_retained_kv_tails(
+                    &inputs,
+                    &mut outputs,
+                    &pairs(),
+                    owned_position_name,
+                )
+            }
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            state_bindings::VerifyOutputPolicy::CallerSizedProbe => self
+                .session
+                .run_host_inputs_with_caller_sized_kv_tails_for_test(
+                    &inputs,
+                    &mut outputs,
+                    &pairs(),
+                    owned_position_name,
+                ),
+            state_bindings::VerifyOutputPolicy::KernelSized => self
+                .session
+                .run_host_inputs_with_device_bindings(&inputs, &mut outputs),
+        };
+        let result = result
             .context("run Native compact KV verification; committed history was not lent for writing, recreate the provider if completion failed")?;
         forward.completed();
         let mut tails = Vec::with_capacity(plans.len());
@@ -1031,6 +1137,7 @@ impl NativeDecodeSession {
                 });
                 continue;
             }
+
             let Some(tensor) = tensor else {
                 bail!(
                     "compact Native verification omitted output '{}'; return every unbound graph output",
@@ -1078,6 +1185,62 @@ impl NativeDecodeSession {
         )))
     }
 
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    #[doc(hidden)]
+    pub fn exercise_caller_sized_verify_for_test(
+        &mut self,
+        draft: &[TokenId],
+        accepted: usize,
+    ) -> anyhow::Result<(LogitsBatch, usize, usize)> {
+        anyhow::ensure!(
+            self.present_to_past
+                .values()
+                .any(
+                    |past| self.state_bindings.get(past).is_some_and(|b| matches!(
+                        b.verify_state,
+                        state_bindings::VerifyState::CompactKv(
+                            _,
+                            state_bindings::VerifyOutputPolicy::CallerSizedProbe
+                        )
+                    ))
+                ),
+            "caller-sized staged verification has no certified Native state bindings; inspect the compiled writer proofs and load a staged probe plugin"
+        );
+        if let Some((present, past)) = self.present_to_past.iter().find(|(_, past)| {
+            self.state_bindings
+                .get(past)
+                .is_none_or(|b| matches!(b.verify_state, state_bindings::VerifyState::Unsupported))
+        }) {
+            bail!(
+                "caller-sized staged verification cannot prove state '{past}' -> '{present}'; check the decoder state declarations and the compiled writer topology"
+            );
+        }
+        let (logits, staged) = self.stage_cpu_verify_tail(draft, self.current_len)?
+            .context("caller-sized staged verification declined the real draft; inspect Native state admission and compiled output limits")?;
+        let counts = (staged.tails.len(), staged.replacements.len());
+        let verify_unique = std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() == Ok("1");
+        let original: Vec<_> = if verify_unique {
+            staged
+                .tails
+                .iter()
+                .map(|tail| {
+                    let bytes = self.past[&tail.past].as_bytes();
+                    (tail.past.clone(), bytes.as_ptr())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.finish_cpu_verify_tail(staged, accepted)?;
+        for (binding, before) in original {
+            anyhow::ensure!(
+                self.past[&binding].as_bytes().as_ptr() == before,
+                "repeated compact verification replaced uniquely owned history '{binding}'; inspect the acceptance path for retained owners"
+            );
+        }
+        Ok((logits, counts.0, counts.1))
+    }
+
     pub(crate) fn finish_cpu_verify_tail(
         &mut self,
         stage: NativeCpuVerifyTail<'_>,
@@ -1093,6 +1256,13 @@ impl NativeDecodeSession {
         let base = stage.base;
         let accepted = &stage.draft[..accepted];
         drop(stage);
+        // One replay stage can fail before commit but cannot fail after any
+        // write. A rollback owner is needed only across multiple commits.
+        if accepted.len() == 1 {
+            let (_, tail) = self.stage_cpu_verify_tail(accepted, base)?
+                .context("compact Native KV verification could not replay the accepted row; check the provider's v1 row capability")?;
+            return self.commit_cpu_verify_tail(tail, 1);
+        }
         let history = self.past.clone();
         let conditioning = self.last_conditioning.clone();
         let result = (|| {
@@ -1148,6 +1318,8 @@ impl NativeDecodeSession {
         let rows = draft.len();
         drop(history);
         if accepted == 0 {
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            trace_verify_commit(&tails, base, rows, accepted, &HashSet::new());
             return Ok(());
         }
         let mut inplace = HashSet::new();
@@ -1179,7 +1351,24 @@ impl NativeDecodeSession {
                 next.insert_shared(&tail.past, Arc::clone(old));
             } else {
                 // An independently retained state version must remain immutable.
-                let mut copy = old.host_tensor_allocator()?.copy_tensor(old)?;
+                let allocator = old.host_tensor_allocator()?;
+                #[cfg(target_os = "macos")]
+                let mut copy = if self
+                    .state_bindings
+                    .get(&tail.past)
+                    .is_some_and(state_bindings::NativeStateBinding::has_retained_kv_tail)
+                {
+                    allocator
+                        .try_copy_retained_host_cache(old, retained_cache_alignment()?)?
+                        .with_context(|| format!(
+                            "copy shared KV history '{}' into retained Host storage; use a provider with registered Host allocations",
+                            tail.past
+                        ))?
+                } else {
+                    allocator.copy_tensor(old)?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mut copy = allocator.copy_tensor(old)?;
                 tail.publish(copy.unique_host_bytes_mut()?, base, rows, accepted);
                 next.insert_owned(&tail.past, copy, old.shape.len())?;
             }
@@ -1209,6 +1398,8 @@ impl NativeDecodeSession {
         self.past = next;
         self.current_len = base + accepted;
         self.last_conditioning = conditioning;
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        trace_verify_commit(&tails, base, rows, accepted, &inplace);
         Ok(())
     }
 
@@ -2174,15 +2365,10 @@ impl NativeDecodeSession {
                     .len();
                 #[cfg(target_os = "macos")]
                 let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
-                    && self
-                        .state_bindings
-                        .get(past)
-                        .is_some_and(|state| state.single_slot_alias)
-                {
-                    // SAFETY: this sysconf query takes no pointer arguments.
-                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-                        .context("query page alignment for the fixed Host KV allocation")?;
-                    allocator.prepare_retained_host_cache(tensor, page)?
+                    && self.state_bindings.get(past).is_some_and(|state| {
+                        state.wants_retained_host_cache(self.target_verification)
+                    }) {
+                    allocator.prepare_retained_host_cache(tensor, retained_cache_alignment()?)?
                 } else {
                     tensor
                 };
@@ -2408,6 +2594,23 @@ impl NativeDecodeSession {
 mod fixed_kv_append_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn scoped_host_inputs_refuse_out_of_bounds_backing_without_panicking() -> anyhow::Result<()> {
+        let mut input = Tensor::from_f32(&[1], &[42.])?;
+        let bindings = scoped_native_host_inputs(&[("past_key", &input)])?;
+        assert_eq!(bindings[0].1.as_bytes().as_ptr(), input.as_bytes().as_ptr());
+
+        input.shape[0] = 2;
+        let error = scoped_native_host_inputs(&[("past_key", &input)]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("borrow Native input 'past_key'"),
+            "{message}"
+        );
+        assert!(message.contains("requires 8 logical bytes"), "{message}");
+        Ok(())
+    }
 
     #[test]
     fn host_step_preparation_does_not_publish_conditioning() -> anyhow::Result<()> {
