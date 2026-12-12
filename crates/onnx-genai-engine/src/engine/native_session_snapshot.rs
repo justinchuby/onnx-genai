@@ -155,6 +155,16 @@ fn installation_phase(phase: &'static str) {
 }
 
 impl Engine {
+    fn require_active_cuda_checkpoint_owner(&self, session: SessionId) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.native_active_session == Some(session),
+            "cannot use a CUDA checkpoint for dormant session {session}: the shared decoder \
+             can only restore into its original active physical generation; use a host-state \
+             executor if the conversation must be switched out and restored exactly"
+        );
+        Ok(())
+    }
+
     /// Capture the exact committed boundary of an active or retained dormant
     /// Native conversation. CUDA checkpoints require the active owner and
     /// fully allocated single-row bindings. Missing state is never replayed.
@@ -168,13 +178,12 @@ impl Engine {
             "cannot checkpoint the private Native default cache; create and use a named conversation"
         );
         let position = self.session_token_count(session)?;
-        if let Some(native) = self.native_session.as_mut()
-            && !native.supports_past_snapshots()
+        if self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| !native.supports_past_snapshots())
         {
-            anyhow::ensure!(
-                self.native_active_session == Some(session),
-                "cannot checkpoint dormant CUDA session {session}; only the active physical owner can capture a CUDA boundary"
-            );
+            self.require_active_cuda_checkpoint_owner(session)?;
             anyhow::ensure!(
                 self.native_proposer.is_none() && self.draft.is_none() && self.eagle3.is_none(),
                 "cannot checkpoint CUDA session {session} with separately owned proposer state; disable the proposer or use a supported host checkpoint"
@@ -184,6 +193,10 @@ impl Engine {
                 .get(&session)
                 .with_context(|| format!("CUDA checkpoint session {session} is missing"))?;
             require_healthy(session, logical)?;
+            let native = self
+                .native_session
+                .as_mut()
+                .expect("CUDA checkpoint decoder was admitted");
             let identity = crate::native_decode::NativeLogicalStateIdentity {
                 session_id: session,
                 generation: logical.generation,
@@ -232,6 +245,9 @@ impl Engine {
             logical.generation
         );
         let next_revision = self.next_native_commit_version(target)?;
+        if matches!(&checkpoint.boundary, NativeCheckpointBoundary::Cuda(_)) {
+            self.require_active_cuda_checkpoint_owner(target)?;
+        }
         let tokens = checkpoint.tokens.clone();
         let ngram = checkpoint.ngram.clone();
         let native = self.native_session.as_mut().context(
@@ -246,10 +262,6 @@ impl Engine {
                 })?;
             }
             NativeCheckpointBoundary::Cuda(boundary) => {
-                anyhow::ensure!(
-                    self.native_active_session == Some(target),
-                    "cannot restore CUDA checkpoint for dormant session {target}; restore only on its still-active original physical owner"
-                );
                 let identity = crate::native_decode::NativeLogicalStateIdentity {
                     session_id: target,
                     generation: checkpoint.epoch,
@@ -676,6 +688,34 @@ mod tests {
         assert_eq!(actual.host_contents(), expected.host_contents());
         assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
         Ok(())
+    }
+
+    #[test]
+    fn cuda_checkpoint_admission_refuses_dormant_owner_without_clobbering_active_state()
+    -> anyhow::Result<()> {
+        // Exercise the same logical owner gate on a real Native engine without
+        // pretending that the CPU executor supplies CUDA device state.
+        let mut engine = engine("tiny-native-random-state")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 3))?;
+        engine.require_active_cuda_checkpoint_owner(source)?;
+        engine.generate_in_session(sibling, request([0], 2))?;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let source_revision = engine.native_sessions[&source].commit_version;
+        let sibling_revision = engine.native_sessions[&sibling].commit_version;
+        let access_counter = engine.native_access_counter;
+
+        let error = engine
+            .require_active_cuda_checkpoint_owner(source)
+            .expect_err("dormant CUDA admission cannot reset or claim a different live owner");
+        assert!(error.to_string().contains(&format!("dormant session {source}")));
+        engine.require_active_cuda_checkpoint_owner(sibling)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_eq!(engine.native_sessions[&source].commit_version, source_revision);
+        assert_eq!(engine.native_sessions[&sibling].commit_version, sibling_revision);
+        assert_eq!(engine.native_access_counter, access_counter);
+        assert_same_physical(&mut engine, &before)
     }
 
     #[test]

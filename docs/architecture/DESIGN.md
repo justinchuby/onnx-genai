@@ -34,13 +34,20 @@ boundary. Its graph and conditioning roots retain their existing allocation
 owners and are published together after validation. It is not a portable
 checkpoint.
 
-Named Native sessions can capture an exact `NativeSessionCheckpoint` at their
+Named Native CPU sessions can capture an exact `NativeSessionCheckpoint` at their
 committed boundary. Active capture and dormant capsule lookup use the same
 planner as session fork; neither replays token history. A checkpoint stays
 reusable on its original decoder and named session until reset, close,
 eviction, or poison. Restoring advances the commit revision and invalidates
 pending fork plans without changing the reset epoch. Portable state files
 and logical rewind markers are separate from these owner-affine checkpoints.
+
+Eligible CUDA sessions can capture an independent, device-resident checkpoint
+for the active owner. Restore copies into the same live bindings after device
+admission; it does not reactivate dormant owners. A CUDA owner switch resets
+the shared decoder and retires the old physical generation's capture, so
+retaining the checkpoint's device bytes alone cannot authorize later reuse of
+those capture bindings.
 
 For materialized CPU attention, an append buffer proves retention only when
 its token axis covers the entire cut. This includes global KV, MLA and
