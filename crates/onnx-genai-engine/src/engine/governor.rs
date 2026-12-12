@@ -287,6 +287,30 @@ impl HostPlanningDomain {
     ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
+
+    #[cfg(feature = "native-backend")]
+    pub(super) fn exclusive_cpu_resources(
+        &self,
+    ) -> anyhow::Result<(
+        onnx_runtime_ep_cpu::CpuMemoryResources,
+        crate::ProcessorAllocationScope,
+    )> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources, DerivedWeightMemory};
+        let memory: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync> =
+            Arc::new(self.local.clone());
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(&self.local, Holder::CpuDerivedWeights.id())?,
+            Default::default(),
+        )?
+        .with_workspace_pool(onnx_runtime_memory_governor::HostWorkspacePool::governed(
+            &self.manager,
+            memory.clone(),
+        )?)?
+        .with_resource_domain(self.host_sources.domain().clone())?
+        .with_buffer_memory(CpuBufferMemory::governed(&self.manager, memory.clone())?)?;
+        let scope = crate::ProcessorAllocationScope::external_host(memory, &self.manager)?;
+        Ok((resources, scope))
+    }
 }
 
 enum GovernorMemorySource<'a> {
