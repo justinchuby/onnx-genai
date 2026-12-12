@@ -1410,6 +1410,89 @@ mod domain_tests {
         );
         let invalid = compile(&graph(0), c"whole").err().unwrap().to_string();
         assert!(invalid.contains("empty or oversized"), "{invalid}");
+
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
+        use onnx_runtime_ir::{TensorData, WeightRef};
+        let mut weighted = Graph::new();
+        let mut value =
+            |name| weighted.create_named_value(name, DataType::Float32, static_shape([1]));
+        let (x, y, w, sum, out) = (
+            value("x"),
+            value("y"),
+            value("w"),
+            value("sum"),
+            value("out"),
+        );
+        weighted.add_input(x);
+        weighted.add_input(y);
+        weighted.add_output(out);
+        weighted.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                6_f32.to_ne_bytes().to_vec(),
+            ))),
+        );
+        weighted.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(w), Some(x)],
+            vec![sum],
+        ));
+        weighted.insert_node(Node::new(
+            NodeId(1),
+            "Sub",
+            vec![Some(sum), Some(y)],
+            vec![out],
+        ));
+        let missing_opt_in = compile(&weighted, c"whole").err().unwrap().to_string();
+        assert!(
+            missing_opt_in.contains("drop_constant_initializers"),
+            "{missing_opt_in}"
+        );
+        let mut unresolved = weighted.clone();
+        unresolved.initializers.insert(
+            w,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![1],
+            },
+        );
+        let error = compile(&unresolved, c"initializer")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("immutable dense backing"), "{error}");
+        let (claims, plan) = compile(&weighted, c"initializer").unwrap();
+        assert_eq!(claims[0].input_values, [x, y]);
+        assert_eq!(claims[0].output_values, [out]);
+        drop(weighted);
+        let kernel = plan.kernel(0).unwrap();
+        drop(plan);
+        for (x, y, expected) in [(5_f32, 2_f32, 9_f32), (1., 4., 3.)] {
+            let view = |v: &f32| {
+                TensorView::new(
+                    DevicePtr(std::ptr::from_ref(v).cast()),
+                    DataType::Float32,
+                    &[1],
+                    &[1],
+                    DeviceId::cpu(),
+                )
+            };
+            let mut result = f32::NAN;
+            let output = TensorMut::new(
+                DevicePtrMut(std::ptr::from_mut(&mut result).cast()),
+                DataType::Float32,
+                &[1],
+                &[1],
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(&[view(&x), view(&y)], &mut [output])
+                .unwrap();
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]
