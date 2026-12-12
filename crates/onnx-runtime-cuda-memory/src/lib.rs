@@ -67,6 +67,7 @@
 
 pub mod capability;
 pub mod capture_gate;
+pub mod deferred_release;
 pub mod release;
 pub mod virtual_memory;
 pub mod vmm_allocator;
