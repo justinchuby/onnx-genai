@@ -46,6 +46,19 @@ input and output staging. Decoder state, portable state files and private Host
 arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
 Host profile even when `require_full_graph` is set.
 
+For an explicit resident dispatch, `PluginExecutionProvider::run_resident_partition`
+accepts a Session lowered to one complete Device partition owned by that
+provider. It returns opaque, thread-local output owners only after the
+invocation fence; those owners can be borrowed as inputs to the same compiled
+runtime without Host readback. The caller retains its previous bindings and
+is responsible for publishing replacements through its state transaction.
+This does not change ordinary Engine dispatch or enable retained decoder state.
+
+For mixed outputs, `run_partition_with_output_dispositions` accepts one
+disposition per Session output. A stream-aware plugin completes the invocation
+once, then only `Host` outputs are copied back. `Resident` outputs retain their
+Device backing, and neither kind is returned if completion or readback fails.
+
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
 `require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`

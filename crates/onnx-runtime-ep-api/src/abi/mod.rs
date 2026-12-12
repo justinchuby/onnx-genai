@@ -55,7 +55,9 @@ pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
 pub mod shared_tensor;
 mod weights;
 
-pub use device::{PluginDeviceInput, PluginDeviceTensor};
+pub use device::{
+    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
+};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};

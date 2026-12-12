@@ -420,6 +420,20 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Complete one stream-aware invocation and read back only the selected
+    /// outputs. No output is published until the common fence and every
+    /// selected readback succeed.
+    pub fn execute_with_output_dispositions(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
+            super::device::kernel_error("selective completion requires an opted-in Device plan")
+        })?;
+        super::device::execute_with_dispositions(&self.shared, contract, inputs, dispositions)
+    }
+
     /// Execute an opted-in, stream-aware Device kernel without output readback.
     /// Resident inputs are read-only and must come from this exact compiled
     /// runtime. The caller keeps its handles. A successful result is returned

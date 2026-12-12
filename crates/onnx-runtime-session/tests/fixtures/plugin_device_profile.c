@@ -7,8 +7,37 @@ static OrtHardwareDevice *advertised;
 static int mode;
 static float compiled_weight;
 static size_t copies;
+static size_t resident_calls;
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
+
+struct ResidentStream {
+    OrtSyncStreamImpl api;
+    float *pending;
+};
+
+static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
+static void stream_release(OrtSyncStreamImpl *stream) { free(stream); }
+static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
+    float *pending = ((struct ResidentStream *)stream)->pending;
+    if (!pending)
+        return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
+    *pending += 1;
+    return NULL;
+}
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 4; }
+static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
+                                const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    struct ResidentStream *stream = calloc(1, sizeof(*stream));
+    if (!stream)
+        return api->CreateStatus(ORT_FAIL, "fixture could not allocate stream");
+    stream->api = (OrtSyncStreamImpl){
+        .ort_version_supported = ORT_API_VERSION, .GetHandle = stream_handle,
+        .Flush = stream_flush, .Release = stream_release,
+    };
+    *out = &stream->api;
+    return NULL;
+}
 
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
     const OrtNode *nodes[2];
@@ -32,6 +61,24 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 4) {
+        const OrtValue *input;
+        const void *seed;
+        OrtValue *output;
+        void *value, *stream;
+        const int64_t shape[] = {1};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &seed));
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream || copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))
+            return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &value));
+        *(float *)value = *(const float *)seed;
+        ((struct ResidentStream *)stream)->pending = value;
+        ++resident_calls;
+        return NULL;
+    }
     if (mode == 3) {
         size_t count;
         const OrtValue *a, *b;
@@ -104,6 +151,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->GetTensorData(value, &data));
         memcpy(&compiled_weight, data, sizeof(compiled_weight));
         copies = 0;
+        resident_calls = 0;
     }
     infos[0] = &info;
     return NULL;
@@ -204,7 +252,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || streams)
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     const void *from;
     void *to;
@@ -235,10 +283,14 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         .CreateAllocator = create_allocator,
         .ReleaseAllocator = release_allocator,
         .CreateDataTransfer = create_transfer,
+        .IsStreamAware = stream_aware,
+        .CreateSyncStreamForDevice = create_stream,
     };
     api = base->GetApi(ORT_API_VERSION);
     mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
-           name && !strcmp(name, "initializer") ? 3 : 0;
+           name && !strcmp(name, "initializer") ? 3 :
+           name && !strcmp(name, "resident") ? 4 : 0;
+    copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
         *out = &factory;

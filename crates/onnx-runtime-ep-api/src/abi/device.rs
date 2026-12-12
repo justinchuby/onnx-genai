@@ -417,6 +417,20 @@ pub enum PluginDeviceInput<'a> {
     Resident(&'a PluginDeviceTensor),
 }
 
+/// Completion disposition for one compiled output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginOutputDisposition {
+    Host,
+    Resident,
+}
+
+/// One completed output, in compiled port order.
+pub enum PluginDeviceOutput {
+    /// Contiguous native-endian tensor bytes.
+    Host(Vec<u8>),
+    Resident(PluginDeviceTensor),
+}
+
 struct DeviceAllocator {
     raw: *mut ort::OrtAllocator,
     release: unsafe extern "C" fn(*mut ort::OrtEpFactory, *mut ort::OrtAllocator),
@@ -966,6 +980,7 @@ enum SubmissionInput<'a> {
 enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
+    Selective(Vec<(usize, HostOrtValue)>),
 }
 
 fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
@@ -983,7 +998,9 @@ fn submit(
     mut completion: SubmissionCompletion,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
-    let readback = matches!(completion, SubmissionCompletion::Readback(_));
+    let legacy_readback = matches!(completion, SubmissionCompletion::Readback(_));
+    let readback = legacy_readback
+        || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut quarantined = boundary.quarantined.lock().map_err(|_| {
@@ -997,7 +1014,7 @@ fn submit(
         ));
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!readback || contract.output_count() > 1) {
+    if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
         return Err(kernel_error(
             "resident or multiple-output execution requires a stream-aware plugin with Flush",
         ));
@@ -1044,7 +1061,7 @@ fn submit(
         };
         device_inputs.push(Some(value));
     }
-    let upload_action = if readback {
+    let upload_action = if legacy_readback {
         "Host-to-device upload"
     } else {
         "resident Host upload"
@@ -1094,7 +1111,11 @@ fn submit(
                         context.device_inputs_mut()[*index]
                             .as_mut()
                             .expect("required input"),
-                        if readback { None } else { stream.as_ref() },
+                        if legacy_readback {
+                            None
+                        } else {
+                            stream.as_ref()
+                        },
                     )?;
             }
             Ok(())
@@ -1105,16 +1126,27 @@ fn submit(
             (shared.compute)(shared.info, state.raw, context)
         })?;
         let written = context.acquired_device_outputs()?;
-        if let SubmissionCompletion::Readback(staging) = &mut completion {
-            before_readback(staging)?;
-            for (src, dst) in written.iter().zip(staging) {
-                transfer.as_ref().expect("readback transfer").copy(
-                    shared.index,
-                    "device-to-Host readback",
-                    src,
-                    dst,
-                )?;
+        let copy = |src: &HostOrtValue, dst: &mut HostOrtValue| {
+            transfer.as_ref().expect("readback transfer").copy(
+                shared.index,
+                "device-to-Host readback",
+                src,
+                dst,
+            )
+        };
+        match &mut completion {
+            SubmissionCompletion::Readback(staging) => {
+                before_readback(staging)?;
+                for (src, dst) in written.iter().zip(staging) {
+                    copy(src, dst)?;
+                }
             }
+            SubmissionCompletion::Selective(staging) => {
+                for (index, dst) in staging {
+                    copy(&written[*index], dst)?;
+                }
+            }
+            SubmissionCompletion::Resident => {}
         }
         Ok(())
     })();
@@ -1133,6 +1165,13 @@ fn submit(
     Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
         SubmissionCompletion::Resident => context.take_device_outputs(),
+        SubmissionCompletion::Selective(staging) => {
+            let mut outputs = context.take_device_outputs();
+            for (index, host) in staging {
+                outputs[index] = host;
+            }
+            outputs
+        }
     })
 }
 
@@ -1141,6 +1180,70 @@ pub(super) fn execute_to_device(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
 ) -> Result<Vec<PluginDeviceTensor>> {
+    submit_device_inputs(shared, contract, inputs, SubmissionCompletion::Resident)
+        .map(|values| values.into_iter().map(resident_output).collect())
+}
+
+fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
+    let HostOrtValueStorage::Device(buffer) = value.storage else {
+        unreachable!("completed resident output owns a Device allocation");
+    };
+    PluginDeviceTensor(HostOrtValue {
+        tensor: value.tensor,
+        storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+    })
+}
+
+pub(super) fn execute_with_dispositions(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    dispositions: &[PluginOutputDisposition],
+) -> Result<Vec<PluginDeviceOutput>> {
+    if dispositions.len() != contract.output_count() {
+        return Err(kernel_error(format!(
+            "expected {} output dispositions, got {}; specify one disposition per compiled port",
+            contract.output_count(),
+            dispositions.len()
+        )));
+    }
+    let staging = dispositions
+        .iter()
+        .zip(&contract.outputs)
+        .enumerate()
+        .filter(|(_, (disposition, _))| **disposition == PluginOutputDisposition::Host)
+        .map(|(index, (_, spec))| {
+            Ok((
+                index,
+                spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let values = submit_device_inputs(
+        shared,
+        contract,
+        inputs,
+        SubmissionCompletion::Selective(staging),
+    )?;
+    Ok(values
+        .into_iter()
+        .map(|value| match &value.storage {
+            // SAFETY: successful submission completed all writes and staging owns
+            // this initialized byte range until the copy returns.
+            HostOrtValueStorage::Staging(bytes) => PluginDeviceOutput::Host(
+                unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec(),
+            ),
+            _ => PluginDeviceOutput::Resident(resident_output(value)),
+        })
+        .collect())
+}
+
+fn submit_device_inputs(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    completion: SubmissionCompletion,
+) -> Result<Vec<HostOrtValue>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -1167,27 +1270,7 @@ pub(super) fn execute_to_device(
             ))),
         })
         .collect::<Result<_>>()?;
-    submit(
-        shared,
-        contract,
-        inputs,
-        SubmissionCompletion::Resident,
-        |_| Ok(()),
-    )
-    .map(|values| {
-        values
-            .into_iter()
-            .map(|value| {
-                let HostOrtValueStorage::Device(buffer) = value.storage else {
-                    unreachable!("completed output owns a Device allocation");
-                };
-                PluginDeviceTensor(HostOrtValue {
-                    tensor: value.tensor,
-                    storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
-                })
-            })
-            .collect()
-    })
+    submit(shared, contract, inputs, completion, |_| Ok(()))
 }
 
 pub(super) fn execute(
@@ -1402,6 +1485,8 @@ mod tests {
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static FAIL_READBACK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         static SYNCHRONOUS_COPIES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         unsafe extern "C" fn can_copy(
@@ -1428,6 +1513,9 @@ mod tests {
                 return status_error(
                     "fake transfer requires one tensor and a live stream if supplied",
                 );
+            }
+            if streams.is_null() && FAIL_READBACK.load(std::sync::atomic::Ordering::Relaxed) {
+                return status_error("fake readback failure");
             }
             let api = unsafe { &*host::ort_api() };
             let (mut src_data, mut dst_data) = (ptr::null(), ptr::null_mut());
@@ -1755,6 +1843,85 @@ mod tests {
             2
         );
         drop(resident);
+        let dispositions = [
+            PluginOutputDisposition::Resident,
+            PluginOutputDisposition::Host,
+        ];
+        let flushes = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            multi
+                .execute_with_output_dispositions(
+                    vec![PluginDeviceInput::Host(&seed)],
+                    &dispositions[..1]
+                )
+                .is_err()
+        );
+        let mixed = multi
+            .execute_with_output_dispositions(vec![PluginDeviceInput::Host(&seed)], &dispositions)
+            .unwrap();
+        let [
+            PluginDeviceOutput::Resident(retained),
+            PluginDeviceOutput::Host(logits),
+        ] = mixed.as_slice()
+        else {
+            panic!("mixed outputs must follow the compiled port order");
+        };
+        assert_eq!(logits, &18_u32.to_ne_bytes());
+        assert_eq!(
+            FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+            flushes + 1
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies + 1
+        );
+        let next = multi
+            .execute_with_output_dispositions(
+                vec![PluginDeviceInput::Resident(retained)],
+                &dispositions,
+            )
+            .unwrap();
+        assert!(
+            matches!(&next[1], PluginDeviceOutput::Host(bytes) if bytes == &19_u32.to_ne_bytes())
+        );
+        assert_eq!(
+            UPLOADS.load(std::sync::atomic::Ordering::Relaxed),
+            uploads + 1
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies + 2
+        );
+        let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let failed = super::super::PluginCompiledKernel {
+            shared: shared(failed_runtime.clone(), 1),
+        };
+        FAIL_READBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = failed
+            .execute_with_output_dispositions(vec![PluginDeviceInput::Host(&seed)], &dispositions)
+            .err()
+            .unwrap()
+            .to_string();
+        FAIL_READBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(error.contains("fake readback failure"), "{error}");
+        assert!(
+            *failed_runtime
+                .device
+                .as_ref()
+                .unwrap()
+                .quarantined
+                .lock()
+                .unwrap()
+        );
+        assert_eq!(
+            failed
+                .shared
+                .calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         for (mode, expected) in [
             (2, "did not acquire output 1"),
             (3, "requested shape differs"),
