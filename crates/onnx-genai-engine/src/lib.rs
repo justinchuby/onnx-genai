@@ -106,7 +106,8 @@ pub mod transcription;
 
 #[cfg(feature = "native-backend")]
 pub use engine::{
-    NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
+    NativeSessionCheckpoint, NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError,
+    NativeStateFileSummary,
 };
 #[cfg(feature = "native-backend")]
 pub use native_decode::NativeStateFileLimits;

@@ -11,6 +11,12 @@ use std::ops::{Deref, DerefMut};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeConditioningIdentity([u8; 32]);
 
+impl NativeConditioningIdentity {
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Portable logical inputs. Binding copies their payload once into the selected
 /// decoder owner's governed Host allocation domain; foreign mutable aliases do
 /// not become immutable merely by placing their handles in an Arc.
@@ -381,10 +387,15 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn request_conditioning_matches_materialized(&self) -> bool {
+        self.active_request_conditioning_identity() == self.conditioning_identity
+    }
+
+    pub(super) fn active_request_conditioning_identity(
+        &self,
+    ) -> Option<NativeConditioningIdentity> {
         self.request_bindings
             .as_ref()
             .and_then(|bindings| bindings.identity)
-            == self.conditioning_identity
     }
 
     // Engine calls this only inside an admitted turn with its old-state

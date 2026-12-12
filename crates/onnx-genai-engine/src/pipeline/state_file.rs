@@ -236,7 +236,11 @@ struct DecodedFile {
 }
 
 impl WorkflowRuntime {
-    fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
+    pub(crate) fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
+        anyhow::ensure!(
+            !self.has_session_encoder_source(),
+            "portable workflow state files do not encode hosted encoder source identity; keep this state in its original runtime"
+        );
         self.backend.native_components.as_ref().and_then(|set| set.borrow().portable_identity)
             .context("portable workflow state files are disabled or unsupported; reload an ordinary Native CPU package with native_state_files=Required")
     }
@@ -655,16 +659,22 @@ impl WorkflowRuntime {
         let identity = self.portable_identity()?;
         let mut header = [0u8; HEADER as usize];
         reader
-            .read_exact(&mut header)
-            .context("read complete workflow state header; restore an intact NXRTWF01 file")?;
+            .read_exact(&mut header[..8])
+            .context("read workflow state format marker; restore an intact NXRTWF01 file")?;
         anyhow::ensure!(
             &header[..8] == MAGIC,
-            "unsupported workflow state magic/version; decoder/llama.cpp cache files are not generic workflow files"
+            "unsupported workflow state magic/version; restore a portable NXRTWF01 workflow file, not a decoder cache or runtime checkpoint"
         );
+        reader
+            .read_exact(&mut header[8..40])
+            .context("read workflow state package identity; restore an intact NXRTWF01 file")?;
         anyhow::ensure!(
             header[8..40] == identity,
             "workflow state package identity differs from actual loaded artifacts/metadata/tokenizers/provider; restore the original package before reading payloads"
         );
+        reader
+            .read_exact(&mut header[40..])
+            .context("read workflow state inventory lengths; restore an intact NXRTWF01 file")?;
         let manifest_len = u64::from_le_bytes(header[40..48].try_into()?);
         let payload_len = u64::from_le_bytes(header[48..56].try_into()?);
         let total = add(add(HEADER + CHECKSUM, manifest_len)?, payload_len)?;

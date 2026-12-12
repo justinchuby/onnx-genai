@@ -221,6 +221,29 @@ impl SessionRegistry {
         binding: ModelSessionPlacement,
         client_id: &str,
     ) -> Result<SessionLeaseGuard, PackageExecutionError> {
+        let inner = self
+            .lock()
+            .map_err(|_| PackageExecutionError::ExclusiveLeaseConflict {
+                session: client_id.into(),
+            })?;
+        if inner
+            .sessions
+            .get(client_id)
+            .is_none_or(|entry| entry.binding != binding)
+        {
+            return Err(PackageExecutionError::SessionPlacementChanged {
+                session: client_id.into(),
+            });
+        }
+        self.leases.acquire(binding, client_id)
+    }
+
+    /// Lease a newly opened placement before it is published or discarded.
+    pub(crate) fn acquire_unpublished(
+        &self,
+        binding: ModelSessionPlacement,
+        client_id: &str,
+    ) -> Result<SessionLeaseGuard, PackageExecutionError> {
         self.leases.acquire(binding, client_id)
     }
 
@@ -269,6 +292,20 @@ impl SessionRegistry {
         Ok(())
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn publish_migration(
+        &self,
+        client_id: &str,
+        source: &SessionLeaseGuard,
+        destination: ModelSessionPlacement,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.lock()?;
+        let entry = inner.sessions.get_mut(client_id).filter(|entry| &entry.binding == source.binding())
+            .ok_or_else(|| anyhow::anyhow!("session binding changed before migration publication; leave the source in place and refresh its placement"))?;
+        entry.binding = destination;
+        Ok(())
+    }
+
     /// Bind a client id to a conversation, atomically.
     ///
     /// Two requests carrying the same session id race to open it. Reading and
@@ -297,6 +334,20 @@ impl SessionRegistry {
         client_id: &str,
     ) -> Result<Option<ModelSessionPlacement>, SessionRegistryError> {
         Ok(self.lock()?.touch(client_id))
+    }
+
+    /// Inspect the current binding without renewing its eviction priority.
+    /// This is a snapshot, not a lease or a guarantee of future placement.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn inspect_placement(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ModelSessionPlacement>, SessionRegistryError> {
+        Ok(self
+            .lock()?
+            .sessions
+            .get(client_id)
+            .map(|entry| entry.binding.clone()))
     }
 
     /// Unbind a client id and hand its conversation over to be closed, under
@@ -642,6 +693,21 @@ mod tests {
 
         drop(turn);
         assert!(registry.take_for_close("sess-a").is_ok());
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn inspecting_placement_does_not_refresh_eviction_priority() {
+        let registry = SessionRegistry::new(2);
+        registry.insert("older".into(), binding(1)).unwrap();
+        registry.insert("newer".into(), binding(2)).unwrap();
+        assert_eq!(
+            registry.inspect_placement("older").unwrap(),
+            Some(binding(1))
+        );
+        assert_eq!(registry.inspect_placement("missing").unwrap(), None);
+        let evicted = registry.insert("replacement".into(), binding(3)).unwrap();
+        assert_eq!(evicted_binding(&evicted), Some(binding(1)));
     }
 
     /// The registry is capped, and the binding evicted to make room is the one

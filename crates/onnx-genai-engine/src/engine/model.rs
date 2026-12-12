@@ -264,6 +264,8 @@ impl Engine {
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativePrefixSnapshot {
     pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
+    pub(crate) loaded_identity: Option<[u8; 32]>,
+    pub(crate) origin: std::sync::Arc<()>,
     pub(crate) _lease: onnx_runtime_memory_governor::MemoryLease,
 }
 
@@ -277,6 +279,8 @@ pub(crate) struct NativeSessionState {
     /// A dormant logical owner's complete boundary. Token replay is insufficient
     /// when a graph has mutable semantic kernels (for example a seeded stream).
     pub(crate) retained_execution: Option<NativeRetainedExecution>,
+    #[cfg(feature = "native-cuda")]
+    pub(crate) parked_cuda_owner: Option<Box<crate::native_decode::NativeDecodeSession>>,
     /// Full token history of this session (prompt + generated tokens from all turns).
     pub(crate) tokens: TokenIds,
     /// A verified immutable Host proposer cache, never provisional feedback.
@@ -336,6 +340,28 @@ impl NativeRetainedExecution {
     }
     pub(crate) fn proposer(&self) -> &super::native_proposer_state::NativeProposerState {
         &self.0.proposer
+    }
+    pub(crate) fn prepare_host_cut(
+        &self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+        logical_len: usize,
+    ) -> anyhow::Result<()> {
+        self.ensure_origin(native.physical_output_origin())?;
+        anyhow::ensure!(
+            self.snapshot().len() <= logical_len,
+            "physical cursor exceeds logical history; reset or restore a consistent complete boundary"
+        );
+        crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
+            native,
+            self.snapshot(),
+            logical_len,
+        )
+    }
+    pub(crate) fn restore_exact(
+        &self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        native.restore_affine_host_snapshot(self.snapshot(), &self.0.physical_origin)
     }
     pub(crate) fn ensure_origin(&self, origin: &std::sync::Arc<()>) -> anyhow::Result<()> {
         anyhow::ensure!(

@@ -257,9 +257,13 @@ impl LocalTieredConnector {
         path.push(256);
         path.extend(key.model_id.bytes().map(u32::from));
         path.push(256);
+        let start = key.layer_range.start as u64;
+        let end = key.layer_range.end as u64;
         path.extend([
-            key.layer_range.start as u32,
-            key.layer_range.end as u32,
+            (start >> 32) as u32,
+            start as u32,
+            (end >> 32) as u32,
+            end as u32,
             key.chunk_index,
             (key.chunk_hash >> 32) as u32,
             key.chunk_hash as u32,
@@ -1144,6 +1148,34 @@ mod tests {
         assert_eq!(first_pages, second_pages);
         // Only one page was allocated for the shared content (no duplication).
         assert_eq!(first_pages.len(), 1);
+    }
+
+    #[tokio::test]
+    #[cfg(target_pointer_width = "64")]
+    async fn distinct_layer_ranges_do_not_share_prefix_pages() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let low = key("m", 0, 0xFEED, 4);
+        let mut high = low.clone();
+        let offset = 1usize << 32;
+        high.layer_range = (low.layer_range.start + offset)..(low.layer_range.end + offset);
+        for key in [&low, &high] {
+            conn.store(store_entry(key.clone(), CachePriority::Session))
+                .await
+                .unwrap();
+        }
+        let KvCacheLocation::LocalGpu {
+            page_ids: low_pages,
+        } = conn.lookup(&low).await.unwrap()
+        else {
+            panic!("expected low layer range to be resident");
+        };
+        let KvCacheLocation::LocalGpu {
+            page_ids: high_pages,
+        } = conn.lookup(&high).await.unwrap()
+        else {
+            panic!("expected high layer range to be resident");
+        };
+        assert_ne!(low_pages, high_pages);
     }
 
     #[tokio::test]

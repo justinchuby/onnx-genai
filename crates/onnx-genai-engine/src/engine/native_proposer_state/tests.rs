@@ -1082,6 +1082,87 @@ fn zero_rank_two_coefficients(path: &Path) -> anyhow::Result<()> {
 }
 
 #[test]
+fn native_mtp_zero_partial_and_full_acceptance_match_serial_continuation() -> anyhow::Result<()> {
+    for (reject_position, accepted) in [(2, 0), (3, 1), (-1, 2)] {
+        let root = accepted_fixture("accepted_prefix", None)?;
+        let graph = root.path().join("model.onnx.textproto");
+        zero_rank_two_coefficients(&graph)?;
+        let source = std::fs::read_to_string(&graph)?;
+        let marker = "  name: \"main_graph\"";
+        assert_eq!(source.matches("output: \"logits\"").count(), 1);
+        assert_eq!(source.matches(marker).count(), 1);
+        // The zero LM head proposes token zero. Only the target's declared
+        // position at the rejection seam instead predicts token one.
+        let probe = format!(
+            r#"
+  initializer {{name:"probe.reject" data_type:7 int64_data:{reject_position}}}
+  initializer {{name:"probe.width" data_type:7 int64_data:32}}
+  initializer {{name:"probe.scores" data_type:1 dims:2 float_data:0 float_data:20}}
+  node {{op_type:"Equal" input:"position_ids" input:"probe.reject" output:"probe.rejects"}}
+  node {{op_type:"Cast" input:"probe.rejects" output:"probe.token" attribute {{name:"to" type:INT i:7}}}}
+  node {{op_type:"OneHot" input:"probe.token" input:"probe.width" input:"probe.scores" output:"logits" attribute {{name:"axis" type:INT i:-1}}}}
+"#
+        );
+        std::fs::write(
+            &graph,
+            source
+                .replacen("output: \"logits\"", "output: \"probe.unused_logits\"", 1)
+                .replacen(marker, &format!("{probe}{marker}"), 1),
+        )?;
+        let mut actual = engine(root.path())?;
+        let mut serial = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                auto_enable_mtp: false,
+                ..Default::default()
+            },
+        )?;
+        let actual_id = actual.create_session()?;
+        let serial_id = serial.create_session()?;
+        let mut history = vec![0, 1];
+        for count in [3, 4] {
+            let result = actual.generate_in_session(actual_id, request(&history, count))?;
+            let expected = serial.generate_in_session(serial_id, request(&history, count))?;
+            assert_eq!(result.token_ids, expected.token_ids);
+            if count == 3 {
+                let stats = &actual.last_speculative_stats;
+                assert!(stats.proposed_tokens >= 2);
+                assert_eq!(
+                    stats.accepted_tokens, accepted,
+                    "reject at {reject_position}"
+                );
+            }
+            history.extend_from_slice(&result.token_ids);
+            let actual_target = actual.native_session.as_mut().unwrap();
+            let serial_target = serial.native_session.as_mut().unwrap();
+            assert_eq!(actual_target.current_len(), history.len() - 1);
+            assert_eq!(
+                actual_target.primary_conditioning(),
+                serial_target.primary_conditioning()
+            );
+            let actual_snapshot = actual_target.snapshot_past()?;
+            let serial_snapshot = serial_target.snapshot_past()?;
+            assert_eq!(actual_snapshot.len(), serial_snapshot.len());
+            assert_eq!(
+                actual_snapshot.host_contents(),
+                serial_snapshot.host_contents()
+            );
+            assert_eq!(
+                actual_snapshot.cpu_kv_snapshot(),
+                serial_snapshot.cpu_kv_snapshot()
+            );
+            assert_eq!(
+                actual_snapshot.semantic_contents(),
+                serial_snapshot.semantic_contents()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_mtp_declared_prefix_batch_retains_plain_last_token_cursor_and_features()
 -> anyhow::Result<()> {
     let root = session_fixture()?;

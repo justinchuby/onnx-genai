@@ -1023,7 +1023,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
         &[expected_seed; 7]
     );
     let error = rejected
-        .commit_verified(&[], &mut target)
+        .commit_test_history(&[], &mut target)
         .err()
         .context("invalid real commit must abort its prepared transaction")?;
     assert!(
@@ -1073,7 +1073,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     assert_eq!(correction, delta as crate::TokenId);
     let history = [prompt, 0, correction];
     let saved_target = MtpTargetAnchor::capture(&mut target, &history[..2])?;
-    prepared.commit_verified(&history, &mut target)?;
+    prepared.commit_test_history(&history, &mut target)?;
     assert_eq!(target.current_len(), 2);
     assert_eq!(
         head.completed_executions()?,

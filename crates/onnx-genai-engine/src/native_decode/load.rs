@@ -91,6 +91,128 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) decode_batch: Option<usize>,
 }
 
+#[cfg(feature = "native-cuda")]
+pub(super) struct CudaOwnerLoadRecipe {
+    device: NativeDecodeDevice,
+    limits: onnx_runtime_loader::OnnxLoadLimits,
+    state_scope: crate::ProcessorAllocationScope,
+    cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    policy: onnx_runtime_ep_cuda::DeviceOffloadPolicy,
+    governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    io: Option<DecoderAbi>,
+    metadata_max_len: Option<usize>,
+    key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
+    precision: DecodePrecision,
+    batch: Option<usize>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl NativeDecodeSession {
+    pub(crate) fn attach_cuda_owner_leases(
+        &mut self,
+        leases: crate::engine::memory_plan::CudaOwnerLeases,
+    ) {
+        self.cuda_owner_leases = Some(leases);
+    }
+
+    pub(crate) fn supports_independent_cuda_owner(&self) -> bool {
+        self.cuda.is_some()
+            && self
+                .cuda_owner_recipe
+                .as_ref()
+                .is_some_and(|recipe| !recipe.policy.enabled)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "cold candidate constructor for the CUDA owner parking coordinator"
+    )]
+    pub(crate) fn prepare_cuda_owner_candidate(&self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.supports_independent_cuda_owner(),
+            "independent CUDA owners require a governed CUDA loader and static weight placement; a shared elastic residency budget cannot fund a second owner"
+        );
+        let recipe = self.cuda_owner_recipe.as_ref().context(
+            "CUDA decoder has no replayable load recipe; load it through the governed Engine constructor",
+        )?;
+        let original = self.cuda_owner_leases.as_ref().context(
+            "CUDA decoder has no owner-affine device funding; rebuild it through the governed Engine constructor",
+        )?;
+        anyhow::ensure!(
+            self.commits_on_demand() || original.has_fixed_device_claim(),
+            "independent CUDA owner has no admitted static weight claim to size its peer; reload with an explicit device budget or governed mapped allocation"
+        );
+        let leases = original.reserve_peer().context(
+            "reserve a separate CUDA decoder owner before construction; close an inactive owner or raise the device budget",
+        )?;
+        let mut candidate = Self::load_with_resources(
+            NativeModelSource::BoundGraph {
+                graph: Box::new(self.session.graph().clone()),
+                weights: Arc::clone(self.session.initializer_store()),
+            },
+            recipe.device.clone(),
+            NativeDecodeLoadOptions {
+                onnx_load_limits: &recipe.limits,
+                state_scope: recipe.state_scope.clone(),
+                external_mapping_admission: None,
+                parameter_overlay_sources: &[],
+                keyed_weight_files: &[],
+                cpu_resources: recipe.cpu_resources.clone(),
+                cuda_offload_policy: Some(recipe.policy),
+                cuda_memory_governor: Arc::clone(&recipe.governor),
+                process_memory_manager: recipe.manager.clone(),
+                io: recipe.io.as_ref(),
+                metadata_max_len: recipe.metadata_max_len,
+                key_sequence_lengths_policy: recipe.key_sequence_lengths_policy,
+                decode_precision: recipe.precision,
+                decode_batch: recipe.batch,
+            },
+        )
+        .context("construct an independent CUDA decoder without changing the active owner")?;
+        let runtime_identity = |decoder: &Self| {
+            decoder
+                .cuda
+                .as_ref()?
+                .bindings
+                .first()?
+                .allocator()
+                .runtime_identity()
+        };
+        let candidate_runtime = runtime_identity(&candidate)
+            .context("cold CUDA candidate did not construct an independent device runtime")?;
+        anyhow::ensure!(
+            runtime_identity(self).is_some_and(|original| original != candidate_runtime)
+                && candidate.session.device_id() == self.session.device_id()
+                && candidate.commits_on_demand() == self.commits_on_demand()
+                && candidate.native_decode_batch() == self.native_decode_batch()
+                && candidate.recurrent_state_reservation()?
+                    == self.recurrent_state_reservation()?,
+            "CUDA candidate does not match its funded device, allocator or recurrent geometry; restore the original loader configuration"
+        );
+        let hard_max = self
+            .cuda_kv_debug_stats()
+            .context("original CUDA binding capacity is unavailable")?
+            .hard_max_len;
+        anyhow::ensure!(
+            candidate
+                .cuda_kv_debug_stats()
+                .is_some_and(|stats| stats.hard_max_len == hard_max)
+                && candidate.kv_reservation(hard_max)? == self.kv_reservation(hard_max)?,
+            "CUDA candidate KV geometry does not match the admitted device budget; restore the original KV capacity configuration"
+        );
+        leases.adopt_provider_pool(&candidate).context(
+            "admit the independent CUDA owner's provider residency pool before publication",
+        )?;
+        candidate.declare_target_verification(self.target_verification)?;
+        candidate.declare_conditioning_outputs(&self.conditioning_outputs)?;
+        candidate.set_prefill_chunk_size(self.prefill_chunk_size.map(NonZeroUsize::get));
+        candidate.set_trace_context(self.trace.clone());
+        candidate.attach_cuda_owner_leases(leases);
+        Ok(candidate)
+    }
+}
+
 /// Resolve native `inference_metadata.{yaml,yml,json}` adjacent to the graph.
 /// `Ok(None)` means no native sidecar is present; direct graph callers retain
 /// their explicit/graph-derived ABI path. A malformed existing declaration is
@@ -245,6 +367,24 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-cuda")]
+        let cuda_owner_recipe =
+            matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| CudaOwnerLoadRecipe {
+                device: device.clone(),
+                limits: *options.onnx_load_limits,
+                state_scope: options.state_scope.clone(),
+                cpu_resources: options.cpu_resources.clone(),
+                policy: options
+                    .cuda_offload_policy
+                    .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env),
+                governor: Arc::clone(&options.cuda_memory_governor),
+                manager: options.process_memory_manager.clone(),
+                io: options.io.cloned(),
+                metadata_max_len: options.metadata_max_len,
+                key_sequence_lengths_policy: options.key_sequence_lengths_policy,
+                precision: options.decode_precision,
+                batch: options.decode_batch,
+            });
         anyhow::ensure!(
             options.parameter_overlay_sources.is_empty() || device == NativeDecodeDevice::Cpu,
             "ordinary Native parameter overlays require the Native CPU request-owned factor capability; select Native CPU or omit adapter discovery, rather than implicitly falling back across providers"
@@ -273,6 +413,30 @@ impl NativeDecodeSession {
             limits: *options.onnx_load_limits,
         };
         let builder = InferenceSession::builder();
+        let source = if device == NativeDecodeDevice::Cpu
+            && options.parameter_overlay_sources.is_empty()
+            && let Some(io) = options.io
+        {
+            use crate::native_model_source::NativeModelSource;
+            match source {
+                NativeModelSource::BoundGraph { graph, weights } => {
+                    let lowered =
+                        paged_gqa::CompactGqaBinding::lower_admitted_compact_gqa(&graph, io)?;
+                    NativeModelSource::BoundGraph {
+                        graph: lowered.map_or(graph, Box::new),
+                        weights,
+                    }
+                }
+                NativeModelSource::KeyedGraph(graph) => {
+                    let lowered =
+                        paged_gqa::CompactGqaBinding::lower_admitted_compact_gqa(&graph, io)?;
+                    NativeModelSource::KeyedGraph(lowered.map_or(graph, Box::new))
+                }
+                file => file,
+            }
+        } else {
+            source
+        };
         let optimization = source.optimization_for("basic");
         let mut builder = source
             .configure(builder, options.keyed_weight_files)
@@ -437,6 +601,10 @@ impl NativeDecodeSession {
             Some(options.state_scope),
         )?;
         native.program_context = Some(program_context);
+        #[cfg(feature = "native-cuda")]
+        {
+            native.cuda_owner_recipe = cuda_owner_recipe;
+        }
         native.parameter_inputs = parameter_inputs;
         native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
@@ -1359,6 +1527,27 @@ impl NativeDecodeSession {
             compressed_state_stats.device_zero_fill_bytes = device_zero_fill_bytes;
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
+        let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
+        let prefix_window = if session.device_id().device_type == DeviceType::Cpu
+            && cpu_kv.is_none()
+            && !has_plugin_fused
+            && compact_gqa.is_empty()
+        {
+            io.and_then(|abi| super::prefix_window::Binding::resolve(session.graph(), abi))
+        } else {
+            None
+        };
+        for compact in &compact_gqa {
+            anyhow::ensure!(
+                session.device_id().device_type == DeviceType::Cpu
+                    && cpu_kv.is_none()
+                    && compact
+                        .past
+                        .iter()
+                        .all(|name| present_to_past.values().any(|past| past == name)),
+                "private compact GQA requires paired Host state ports on the non-aliasing Native CPU path; lower an admitted sliding-attention decoder"
+            );
+        }
         let mut decoder = Self {
             program_context: None,
             target_verification: onnx_genai_metadata::TargetVerification::Sequential,
@@ -1369,11 +1558,26 @@ impl NativeDecodeSession {
             shared_state_allocator: None,
             shared_state_pool: None,
             snapshot_funding: None,
+            #[cfg(feature = "native-cuda")]
+            cuda_owner_recipe: None,
+            #[cfg(feature = "native-cuda")]
+            cuda_owner_leases: None,
             session,
+            compact_gqa,
+            prefix_window,
             step_inputs,
             request_bindings: None,
             parameter_inputs: Vec::new(),
             conditioning_identity: None,
+            exact_source_ports: io
+                .into_iter()
+                .flat_map(|abi| {
+                    abi.encoder_hidden_states_input
+                        .iter()
+                        .chain(abi.cross_kv_inputs.iter().flatten())
+                })
+                .cloned()
+                .collect(),
             logits,
             conditioning_outputs: hidden_output.iter().cloned().collect::<Vec<_>>().into(),
             hidden_output,
