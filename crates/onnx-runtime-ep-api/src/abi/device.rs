@@ -219,6 +219,10 @@ impl RegisteredDevice {
         ptr::from_ref(self.hardware.as_ref()).cast()
     }
 
+    pub(super) fn ordinal(&self) -> u32 {
+        self.hardware.id
+    }
+
     pub(super) fn resolve(
         &self,
         explicit: Option<memory_info::MemoryDevice>,
@@ -780,7 +784,7 @@ mod tests {
         let hardware = Box::new(Hardware {
             kind: ort::OrtHardwareDeviceType_GPU,
             vendor: 123,
-            id: 0,
+            id: 7,
         });
         let hardware_ptr = ptr::from_ref(hardware.as_ref()).cast();
         let mut factory = ort::OrtEpFactory::default();
@@ -805,7 +809,7 @@ mod tests {
                     c"Test GPU".as_ptr(),
                     ort::OrtMemoryInfoDeviceType_GPU,
                     123,
-                    0,
+                    7,
                     ort::OrtDeviceMemoryType_DEFAULT,
                     64,
                     ort::OrtDeviceAllocator,
@@ -821,6 +825,7 @@ mod tests {
             device: discovery.adopt(device).unwrap(),
         };
         let mut actual = memory_info::identity(info).unwrap().0;
+        assert_eq!(registration.ordinal(), 7);
         assert_eq!(registration.resolve(None), Some(info.cast_const()));
         assert_eq!(registration.resolve(Some(actual)), Some(info.cast_const()));
         actual.alignment = 32;

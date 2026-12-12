@@ -393,6 +393,8 @@ impl ExecutionProvider for PluginExecutionProvider {
     }
 
     fn device_id(&self) -> DeviceId {
+        // The executor binds host tensors here; the fused node separately
+        // records the plugin's execution device.
         DeviceId::cpu()
     }
 
@@ -984,6 +986,7 @@ impl OptimizationPass for PluginFusionPass {
                     "plugin claim {index} has no actual compiled kernel"
                 ))
             })?;
+            let device_index = kernel.registered_device_ordinal().unwrap_or(0);
             node.set_runtime_artifact(Arc::new(PluginArtifact {
                 kernel,
                 provider: self.identity.clone(),
@@ -1001,12 +1004,12 @@ impl OptimizationPass for PluginFusionPass {
             //
             // Always set, including for a device label we do not recognise:
             // that resolves to `Custom(0)`, which says "some device we cannot
-            // name" and is strictly more informative than silence. Resolved
-            // the same way the provider resolves its own `device_type`, so the
-            // node and the provider cannot disagree about where work ran.
+            // name" and is strictly more informative than silence. The kind
+            // comes from package metadata, and the registered ordinal takes
+            // precedence over the Host profile's default trace ordinal.
             node.device = Some(DeviceId::new(
                 DeviceType::from_trace_name(&self.device_label).unwrap_or(UNKNOWN_PLUGIN_DEVICE),
-                0,
+                device_index,
             ));
             groups.push((claim.node_ids.clone(), node));
             accepted.push(ClaimDecisionAudit {

@@ -342,6 +342,16 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Ordinal of the hardware accepted by the plugin's device registration.
+    /// Host-profile plugins do not register execution hardware.
+    pub fn registered_device_ordinal(&self) -> Option<u32> {
+        self.shared
+            .runtime
+            .registered_device
+            .as_ref()
+            .map(super::device::RegisteredDevice::ordinal)
+    }
+
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
         type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
@@ -495,10 +505,15 @@ impl PluginCompiledKernel {
                 )
                 .without_source();
             onnx_runtime_tracer::annotate_current_span_with(|| {
-                onnx_runtime_tracer::Args::new()
+                let args = onnx_runtime_tracer::Args::new()
                     .with(ARG_DEVICE, self.shared.device_label.to_string())
                     .with(ARG_BYTES, bytes as u64)
-                    .with(ARG_FLOPS, 0_u64)
+                    .with(ARG_FLOPS, 0_u64);
+                if let Some(index) = self.registered_device_ordinal() {
+                    args.with("device_index", u64::from(index))
+                } else {
+                    args
+                }
             });
             span
         });
