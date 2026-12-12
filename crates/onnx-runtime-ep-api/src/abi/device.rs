@@ -253,6 +253,73 @@ pub(super) struct DeviceBoundary {
     pub(super) quarantined: Mutex<bool>,
 }
 
+pub(super) struct InvocationStream {
+    pub(super) raw: *mut ort::OrtSyncStreamImpl,
+    release: unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl),
+    runtime: Arc<PluginRuntime>,
+}
+
+impl InvocationStream {
+    fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
+        let factory = unsafe { &*runtime.factory };
+        if !factory
+            .IsStreamAware
+            .is_some_and(|is_aware| unsafe { is_aware(runtime.factory) })
+        {
+            return Ok(None);
+        }
+        let mut raw = ptr::null_mut();
+        let ep = unsafe { &*runtime.ep };
+        let status = if ep.ort_version_supported >= 23
+            && let Some(create) = ep.CreateSyncStreamForDevice
+        {
+            unsafe { create(runtime.ep, boundary.info.cast(), &mut raw) }
+        } else {
+            let create = factory.CreateSyncStreamForDevice.ok_or_else(|| {
+                kernel_error(
+                    "stream-aware plugin has no stream creator; supply CreateSyncStreamForDevice",
+                )
+            })?;
+            unsafe { create(runtime.factory, boundary.info.cast(), ptr::null(), &mut raw) }
+        };
+        let owner = if raw.is_null() {
+            None
+        } else {
+            unsafe { (*raw).Release }.map(|release| Self {
+                raw,
+                release,
+                runtime: Arc::clone(runtime),
+            })
+        };
+        super::host::check_status(&runtime.path, "CreateSyncStreamForDevice", status)?;
+        let owner = owner
+            .ok_or_else(|| kernel_error("stream creator did not return a stream with Release"))?;
+        let table = unsafe { &*raw };
+        if !(23..=ort::ORT_API_VERSION).contains(&table.ort_version_supported)
+            || table.Flush.is_none()
+            || table.GetHandle.is_none()
+        {
+            return Err(kernel_error(
+                "stream requires a compatible ABI, GetHandle, and Flush; use a complete stream-aware plugin",
+            ));
+        }
+        Ok(Some(owner))
+    }
+
+    fn flush(&self, index: usize) -> Result<()> {
+        let flush = unsafe { (*self.raw).Flush }.expect("validated stream");
+        let status = unsafe { flush(self.raw) };
+        check_compute_status(&self.runtime.path, index, status)
+            .map_err(|e| kernel_error(format!("OrtSyncStreamImpl.Flush: {e}")))
+    }
+}
+
+impl Drop for InvocationStream {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.raw) };
+    }
+}
+
 pub(super) struct DeviceBuffer {
     pub(super) token: *mut c_void,
     pub(super) len: usize,
@@ -654,6 +721,29 @@ impl Drop for HostStaging {
     }
 }
 
+fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
+    *quarantined = true;
+    // Without completion, owners must survive for the process lifetime.
+    std::mem::forget(owners);
+    kernel_error(format!(
+        "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
+    ))
+}
+
+fn compute_and_flush(
+    context: &mut HostKernelContext<'_>,
+    runtime: &PluginRuntime,
+    index: usize,
+    compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
+) -> Result<()> {
+    let status = compute(ptr::from_mut(context).cast());
+    check_compute_status(&runtime.path, index, status)?;
+    if let Some(stream) = &context.stream {
+        stream.flush(index)?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
@@ -753,6 +843,7 @@ pub(super) fn execute(
         .allocate(&contract.output, boundary.info, &mut live)?
         .bind(runtime, &contract.output)?;
     let mut context = HostKernelContext::device(device_inputs, device_output);
+    context.stream = InvocationStream::create(runtime, boundary)?;
     let state = State::create(shared)?;
     let submitted = (|| {
         for (src, dst) in host_inputs.iter().zip(context.device_inputs_mut()) {
@@ -763,9 +854,9 @@ pub(super) fn execute(
                 dst.as_mut().expect("required input"),
             )?;
         }
-        let status =
-            unsafe { (shared.compute)(shared.info, state.raw, ptr::from_mut(&mut context).cast()) };
-        check_compute_status(&runtime.path, shared.index, status)?;
+        compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
+            (shared.compute)(shared.info, state.raw, context)
+        })?;
         let written = context.acquired_device_output().ok_or_else(|| kernel_error(
             "Compute did not acquire the sole output; fix the plugin to write through KernelContext_GetOutput",
         ))?;
@@ -778,14 +869,11 @@ pub(super) fn execute(
         )
     })();
     if let Err(error) = submitted {
-        *quarantined = true;
-        // Transfer these owners to process-lifetime quarantine: without a
-        // fence they cannot be freed. The disabled plan retains at most one run.
-        let _quarantined_owners =
-            std::mem::ManuallyDrop::new((state, context, transfer, host_inputs, staging));
-        return Err(kernel_error(format!(
-            "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
-        )));
+        return Err(quarantine_submission(
+            &mut quarantined,
+            (state, context, transfer, host_inputs, staging),
+            error,
+        ));
     }
     // The out-of-place, stateless partition exposes only this one dependent
     // output. A synchronous readback proves this result, not a global fence.
@@ -803,6 +891,94 @@ pub(super) fn execute(
 mod tests {
     use super::super::host;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
+        #[repr(C)]
+        struct FakeStream {
+            table: ort::OrtSyncStreamImpl,
+            seen_by_compute: bool,
+            fail: bool,
+        }
+        unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
+            raw.cast()
+        }
+        unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
+            let stream = unsafe { &*raw.cast::<FakeStream>() };
+            if !stream.seen_by_compute || stream.fail {
+                status_error("fake stream did not complete")
+            } else {
+                ptr::null_mut()
+            }
+        }
+        unsafe extern "C" fn release(raw: *mut ort::OrtSyncStreamImpl) {
+            drop(unsafe { Box::from_raw(raw.cast::<FakeStream>()) });
+        }
+        let image: libloading::Library = libloading::os::unix::Library::this().into();
+        let runtime = Arc::new(PluginRuntime {
+            initializer_owners: vec![],
+            path: "fake-stream".into(),
+            lib: super::super::code::NativeCodeImage::new(image),
+            factory: ptr::null_mut(),
+            ep: ptr::null_mut(),
+            release_factory: None,
+            compute_infos: vec![],
+            registered_device: None,
+            device: None,
+        });
+        for fail in [false, true] {
+            let raw = Box::into_raw(Box::new(FakeStream {
+                table: ort::OrtSyncStreamImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    GetHandle: Some(handle),
+                    Flush: Some(flush),
+                    Release: Some(release),
+                    ..Default::default()
+                },
+                seen_by_compute: false,
+                fail,
+            }));
+            let spec = TensorSpec {
+                dtype: DataType::Float32,
+                shape: vec![1],
+                len: 4,
+            };
+            let output = spec
+                .value(HostOrtValueStorage::Staging(
+                    HostStaging::new(&spec).unwrap(),
+                ))
+                .unwrap();
+            let mut context = HostKernelContext::device(vec![], output);
+            context.stream = Some(InvocationStream {
+                raw: raw.cast(),
+                release,
+                runtime: runtime.clone(),
+            });
+            let result = compute_and_flush(&mut context, &runtime, 0, |context| unsafe {
+                let api = &*host::ort_api();
+                let mut sync = ptr::null_mut();
+                let mut gpu = ptr::null_mut();
+                assert!(api.KernelContext_GetSyncStream.unwrap()(context, &mut sync).is_null());
+                assert!(
+                    api.KernelContext_GetGPUComputeStream.unwrap()(context, &mut gpu).is_null()
+                );
+                assert_eq!(sync, raw.cast());
+                assert_eq!(gpu, raw.cast());
+                assert_eq!(api.SyncStream_GetHandle.unwrap()(sync), gpu);
+                (*raw).seen_by_compute = true;
+                ptr::null_mut()
+            });
+            if fail {
+                let mut quarantined = false;
+                let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
+                assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                assert!(unsafe { (*raw).seen_by_compute });
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

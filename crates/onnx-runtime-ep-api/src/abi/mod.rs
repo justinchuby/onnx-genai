@@ -175,6 +175,8 @@ impl PluginLibrary {
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
     ///
     /// # Safety
+    /// A stream-aware plugin must submit invocation work to the supplied stream
+    /// (or order it before that stream's `Flush` completes).
     /// The selected plugin must order its synchronous readback after the sole
     /// output's producer on the calling thread. For an admitted partition it
     /// must not retain or use boundary allocations or Compute state in any
