@@ -74,6 +74,12 @@ pub(super) fn memory_device(device: *const ort::OrtMemoryDevice) -> Option<Memor
     inspect(device.cast(), |descriptor, _, _| descriptor)
 }
 
+pub(super) fn identity(
+    info: *const ort::OrtMemoryInfo,
+) -> Option<(MemoryDevice, ort::OrtAllocatorType)> {
+    inspect(info, |device, _, allocator| (device, allocator))
+}
+
 pub(super) unsafe extern "C" fn create(
     name: *const c_char,
     kind: ort::OrtMemoryInfoDeviceType,
