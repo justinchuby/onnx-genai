@@ -235,6 +235,19 @@ pub fn input_dtype_constraints_for_op(
     ];
     // Native packed projections use byte storage independently of activation arithmetic.
     static BLOCK_MATMUL_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY)];
+    static BLOCK_MULTI_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
+        (1, U8_ONLY),
+        (3, U8_ONLY),
+        (5, U8_ONLY),
+        (7, U8_ONLY),
+        (9, U8_ONLY),
+        (11, U8_ONLY),
+        (13, U8_ONLY),
+        (15, U8_ONLY),
+    ];
+    static BLOCK_SWIGLU_SLOTS: &[(usize, &[DataType])] =
+        &[(1, U8_ONLY), (2, U8_ONLY), (3, U8_ONLY)];
+    static BLOCK_SHORTCONV_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY), (4, U8_ONLY)];
     static BLOCK_MOE_SLOTS: &[(usize, &[DataType])] = &[(2, U8_ONLY), (4, U8_ONLY), (6, U8_ONLY)];
     // a, a_scale, a_zero_point, b, b_scale, b_zero_point, y_scale, y_zp.
     static QLINEAR_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
@@ -308,6 +321,9 @@ pub fn input_dtype_constraints_for_op(
     static TEXT_STRING_INPUT: &[(usize, &[DataType])] = &[(0, STRING_ONLY)];
     static STRING_CONCAT_INPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, STRING_ONLY)];
     match (op_type, domain) {
+        (onnx_runtime_ir::storage_attention::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::storage_attention::INPUT_DTYPES
+        }
         ("ReverseSequence", "") => onnx_runtime_ep_api::reverse_sequence::INPUT_DTYPES,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::INPUT_DTYPES,
         (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
@@ -315,6 +331,9 @@ pub fn input_dtype_constraints_for_op(
         }
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
+        ("BlockQuantizedMultiMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MULTI_MATMUL_SLOTS,
+        ("BlockQuantizedSwiGLU", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_SWIGLU_SLOTS,
+        ("BlockQuantizedShortConv", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_SHORTCONV_SLOTS,
         ("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
@@ -635,6 +654,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("QMoE", "com.microsoft") => F32_ONLY,
 
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_DTYPES,
+        (onnx_runtime_ir::storage_attention::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::storage_attention::DTYPES
+        }
 
         // Remaining pkg.nxrt._private custom ops: f32-only (fail closed).
         (_, onnx_runtime_ir::RUNTIME_DOMAIN) => F32_ONLY,
@@ -686,6 +708,7 @@ mod bit_packing;
 pub mod bitshift;
 pub mod bitwise;
 pub mod block_dequant;
+pub mod block_quantized_fused;
 pub mod block_quantized_matmul;
 pub mod block_quantized_moe;
 pub mod cast;
@@ -1378,6 +1401,39 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_MULTI,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(
+            block_quantized_fused::BlockQuantizedMultiMatMulFactory::new(derived_weights.clone()),
+        ),
+    );
+    rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_SWIGLU,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(block_quantized_fused::BlockQuantizedSwiGluFactory::new(
+            derived_weights.clone(),
+        )),
+    );
+    rec.register(
+        OpKey::new(
+            block_quantized_fused::OP_SHORTCONV,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(block_quantized_fused::BlockQuantizedShortConvFactory::new(
+            derived_weights.clone(),
+        )),
+    );
+    rec.register(
         OpKey::new("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN, 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_moe::BlockQuantizedMoEFactory::new(
@@ -1579,13 +1635,22 @@ pub(crate) fn build_cpu_registry_with_resources(
     // softcap, and up to four outputs. Distinct from the contrib
     // `FusedAttention` above. The registry selects the newest revision at or
     // below the model opset; external KV lengths start at 24, windows at 25.
-    for since_version in [23, 24, 25] {
+    for since_version in onnx_runtime_ir::storage_attention::SOURCE_VERSIONS {
         rec.register(
             OpKey::new("Attention", "", u64::from(since_version)),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(attention::AttentionFactory { since_version }),
         );
     }
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::storage_attention::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(attention::StorageAttentionFactory),
+    );
     // The optimizer's exact-GELU fusion emits `com.microsoft::Gelu`; bind its
     // CPU kernel in the same contrib domain (there is no standard-domain `Gelu`
     // op, so it is registered only under `com.microsoft`).
@@ -4162,7 +4227,14 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 154
+                + 158
+                + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
+                + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
+                + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()
+                + onnx_runtime_ir::ai_ggml::unary::Kind::ALL
+                    .iter()
+                    .filter(|kind| !kind.direct())
+                    .count()
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()
@@ -4230,6 +4302,30 @@ mod tests {
         assert!(
             reg.lookup("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_MULTI,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_SWIGLU,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
+        );
+        assert!(
+            reg.lookup(
+                block_quantized_fused::OP_SHORTCONV,
+                onnx_runtime_ir::RUNTIME_DOMAIN,
+                1
+            )
+            .is_some()
         );
         assert!(
             reg.lookup("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN, 1)

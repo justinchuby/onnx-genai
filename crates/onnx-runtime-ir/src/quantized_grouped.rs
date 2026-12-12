@@ -70,13 +70,17 @@ pub fn recognize_packed(
         || !dq.overload.is_empty()
         || dq.outputs.as_slice() != [Some(*w)]
         || g.effective_opset(dq) != Some(29)
-        || !dq
-            .attributes
-            .keys()
-            .all(|name| matches!(name.as_str(), "format" | "shape" | "output_dtype"))
+        || !dq.attributes.keys().all(|name| {
+            matches!(name.as_str(), "format" | "shape" | "output_dtype")
+                || crate::packed_arithmetic::is_attribute(name)
+        })
     {
         return Err("expected standard DequantizePacked-29 attributes");
     }
+    // A declared arithmetic is copied to the replacement with the other decode
+    // attributes; the executing grouped kernel must honor or refuse it.
+    crate::packed_arithmetic::ActivationArithmetic::from_node(dq)
+        .map_err(|_| "invalid declared packed activation arithmetic")?;
     let [Some(packed)] = dq.inputs.as_slice() else {
         return Err("DequantizePacked requires one packed input");
     };

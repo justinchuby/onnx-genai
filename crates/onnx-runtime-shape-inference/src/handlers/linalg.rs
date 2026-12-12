@@ -120,6 +120,298 @@ fn packed_quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
     quantized_matmul(ctx)
 }
 
+fn packed_positive_i64_attr(ctx: &InferenceContext, name: &str) -> Result<i64, ShapeInferError> {
+    let raw = ctx
+        .node
+        .attr(name)
+        .and_then(Attribute::as_int)
+        .ok_or_else(|| ShapeInferError::MissingAttribute {
+            op: ctx.node.op_type.clone(),
+            attr: name.into(),
+        })?;
+    if raw <= 0 {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("attribute '{name}' must be positive, got {raw}"),
+        });
+    }
+    Ok(raw)
+}
+
+fn validate_fused_packed_metadata(
+    ctx: &InferenceContext,
+    expected_banks: usize,
+) -> Result<(), ShapeInferError> {
+    onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(ctx.node).map_err(
+        |detail| ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        },
+    )?;
+    let formats = ctx
+        .node
+        .attr("formats")
+        .ok_or_else(|| ShapeInferError::MissingAttribute {
+            op: ctx.node.op_type.clone(),
+            attr: "formats".into(),
+        })?;
+    let Attribute::Strings(fmt_list) = formats else {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: "attribute 'formats' must be a list of strings".into(),
+        });
+    };
+    if fmt_list.len() != expected_banks {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "attribute 'formats' length {} must equal bank count {expected_banks}",
+                fmt_list.len()
+            ),
+        });
+    }
+    if let Some(attr) = ctx.node.attr("bank_arithmetics") {
+        let Attribute::Strings(entries) = attr else {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "attribute 'bank_arithmetics' must be a list of strings".into(),
+            });
+        };
+        if entries.len() != expected_banks {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: format!(
+                    "attribute 'bank_arithmetics' length {} must equal bank count {expected_banks}",
+                    entries.len()
+                ),
+            });
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if !matches!(std::str::from_utf8(entry), Ok("float32" | "q8_0" | "q8_k")) {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: format!("bank_arithmetics[{idx}] must be 'float32', 'q8_0', or 'q8_k'"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_u8_weight_slot(ctx: &InferenceContext, slot: usize) -> Result<(), ShapeInferError> {
+    if let Some(dtype) = ctx.input_dtype(slot)
+        && dtype != DataType::Uint8
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("packed weight slot {slot} must have dtype Uint8, got {dtype:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let k = packed_positive_i64_attr(ctx, "K")?;
+    let ns = ctx
+        .node
+        .attr("ns")
+        .and_then(Attribute::as_ints)
+        .ok_or_else(|| ShapeInferError::MissingAttribute {
+            op: ctx.node.op_type.clone(),
+            attr: "ns".into(),
+        })?;
+    if !(2..=8).contains(&ns.len()) || ns.iter().any(|&w| w <= 0) {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("attribute 'ns' must contain 2..=8 positive widths, got {ns:?}"),
+        });
+    }
+    validate_fused_packed_metadata(ctx, ns.len())?;
+    for bank_idx in 0..ns.len() {
+        require_u8_weight_slot(ctx, 1 + 2 * bank_idx)?;
+    }
+
+    let (Some(x_shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    let Some((last, prefix)) = x_shape.split_last() else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: 0,
+            detail: "activation input must have rank >= 1".into(),
+        });
+    };
+    if let Some(actual_k) = last.as_const()
+        && actual_k != k
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K={actual_k} must equal attribute K={k}"),
+        });
+    }
+    let out_count = ns.len().min(ctx.num_outputs());
+    for (idx, &width) in ns.iter().take(out_count).enumerate() {
+        let mut out_shape = prefix.to_vec();
+        out_shape.push(DimExpr::constant(width));
+        ctx.set_output(idx, dtype, out_shape);
+    }
+    Ok(())
+}
+
+fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let k = packed_positive_i64_attr(ctx, "K")?;
+    let n_ff = packed_positive_i64_attr(ctx, "N_ff")?;
+    let n = packed_positive_i64_attr(ctx, "N")?;
+    let has_down = match ctx.node.attr("has_down").and_then(Attribute::as_int) {
+        Some(0) => false,
+        Some(1) | None => true,
+        Some(other) => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: format!("attribute 'has_down' must be 0 or 1, got {other}"),
+            });
+        }
+    };
+    if !has_down && n != n_ff {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("when has_down=0, N ({n}) must equal N_ff ({n_ff})"),
+        });
+    }
+    let expected_banks = if has_down { 3 } else { 2 };
+    validate_fused_packed_metadata(ctx, expected_banks)?;
+    require_u8_weight_slot(ctx, 1)?;
+    require_u8_weight_slot(ctx, 2)?;
+    if has_down {
+        require_u8_weight_slot(ctx, 3)?;
+    }
+
+    let (Some(mut shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    let Some(last) = shape.last_mut() else {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: 0,
+            detail: "activation input must have rank >= 1".into(),
+        });
+    };
+    if let Some(actual_k) = last.as_const()
+        && actual_k != k
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K={actual_k} must equal attribute K={k}"),
+        });
+    }
+    *last = DimExpr::constant(n);
+    ctx.set_output(0, dtype, shape);
+    Ok(())
+}
+
+fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let k = packed_positive_i64_attr(ctx, "K")?;
+    let h = packed_positive_i64_attr(ctx, "H")?;
+    let n_out = packed_positive_i64_attr(ctx, "N_out")?;
+    let conv_kernel = packed_positive_i64_attr(ctx, "conv_kernel")?;
+    let has_out_proj = match ctx.node.attr("has_out_proj").and_then(Attribute::as_int) {
+        Some(0) => false,
+        Some(1) | None => true,
+        Some(other) => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: format!("attribute 'has_out_proj' must be 0 or 1, got {other}"),
+            });
+        }
+    };
+    if !has_out_proj && n_out != h {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
+        });
+    }
+    let raw_dil = match ctx.node.attr("dilation") {
+        None => 1,
+        Some(Attribute::Int(v)) => *v,
+        Some(_) => {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "attribute 'dilation' must be an integer".into(),
+            });
+        }
+    };
+    let dil = onnx_runtime_ir::causal_conv_with_state::Dilation::from_value(raw_dil).map_err(
+        |detail| ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        },
+    )?;
+    let history = dil
+        .history(conv_kernel)
+        .map_err(|detail| ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail,
+        })?;
+    let expected_banks = if has_out_proj { 2 } else { 1 };
+    validate_fused_packed_metadata(ctx, expected_banks)?;
+    require_u8_weight_slot(ctx, 1)?;
+    if has_out_proj {
+        require_u8_weight_slot(ctx, 4)?;
+    }
+
+    let (Some(x_shape), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    if x_shape.len() != 3 {
+        return Err(ShapeInferError::InvalidRank {
+            op: ctx.node.op_type.clone(),
+            index: 0,
+            rank: x_shape.len(),
+            detail: "BlockQuantizedShortConv activation must have rank 3 [B, S, K]".into(),
+        });
+    }
+    if let Some(actual_k) = x_shape[2].as_const()
+        && actual_k != k
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!("activation K={actual_k} must equal attribute K={k}"),
+        });
+    }
+    ctx.set_output(
+        0,
+        dtype,
+        vec![
+            x_shape[0].clone(),
+            x_shape[1].clone(),
+            DimExpr::constant(n_out),
+        ],
+    );
+    if ctx.num_outputs() >= 2 {
+        ctx.set_output(
+            1,
+            dtype,
+            vec![
+                x_shape[0].clone(),
+                DimExpr::constant(h),
+                DimExpr::constant(history),
+            ],
+        );
+    }
+    Ok(())
+}
+
 fn parallel_packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail: &str| ShapeInferError::Invalid {
         op: ctx.node.op_type.clone(),
@@ -396,6 +688,14 @@ pub fn fused_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
 /// input 4). For 3D inputs the per-head sizes come from the `q_num_heads` /
 /// `kv_num_heads` attributes (`head_size = hidden / num_heads`).
 pub fn attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let key_dtype = ctx.input_dtype(0);
+    attention_with_key_dtype(ctx, key_dtype)
+}
+
+pub(super) fn attention_with_key_dtype(
+    ctx: &mut InferenceContext,
+    key_dtype: Option<DataType>,
+) -> Result<(), ShapeInferError> {
     let q = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let k = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
     let v = ctx.input_shape(2).map(<[DimExpr]>::to_vec);
@@ -479,10 +779,12 @@ pub fn attention(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ctx.set_output(0, dtype, y_shape);
 
     // present_key / present_value (4D), when those outputs exist.
-    if ctx.num_outputs() > 1 {
+    if ctx.num_outputs() > 1
+        && let Some(key_dtype) = key_dtype
+    {
         ctx.set_output(
             1,
-            dtype,
+            key_dtype,
             vec![
                 batch.clone(),
                 kv_heads.clone(),
@@ -1038,6 +1340,24 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMatMul",
         1,
         packed_quantized_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedMultiMatMul",
+        1,
+        packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedSwiGLU",
+        1,
+        packed_quantized_swiglu,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedShortConv",
+        1,
+        packed_quantized_shortconv,
     );
     reg.register(
         "pkg.nxrt._private",

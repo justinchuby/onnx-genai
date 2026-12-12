@@ -281,6 +281,57 @@ Two consequences:
   it. The dtype describes the exported graph; kernel availability is a property
   of the runtime that happens to be installed.
 
+## Streaming audio
+
+`onnx-genai.streaming-audio@1` provides atomic host operations for ordinary
+workflow components. It never loads or invokes an encoder, backbone,
+depthformer, feedback head or codec. Those are separate graph components with
+explicit ports and state carries; branches and loops author their execution.
+
+The adapter contract's `action` selects the operation. Analysis declares its
+sample rate, FFT/hop/window, mel bins, encoder alignment, log floor and
+normalization. Synthesis declares its FFT/hop/window, boundary trims and maximum
+spectral frames. `log_mel` carries pending PCM and analysis status; `istft`
+carries the unnormalized overlap, squared-window envelope and boundary status.
+Their `reset` and `finalize` inputs are explicit. An empty final chunk flushes
+pending samples exactly once, including a speech block ending with an EOS frame.
+Neural recurrent/KV state and sequence positions remain independent carries.
+
+`mask_init` produces a random codebook order and masked codes. A bounded loop
+invokes the depthformer and `mask_sample` according to an explicit reveal
+schedule. Codebooks, vocabulary, temperature, optional top-k, repetition
+penalty and bounded per-book history are declared, not inferred from a model
+name. RNG is an integer tensor carry. `text_sample` is greedy and consumes the
+optional vocabulary admission mask and explicit `suppressed_tokens` IDs before
+selection. Source builders suppress raw media placeholders and unrequested
+mode transitions; requested speech/mixed modes are selected by their authored
+response prefixes. Invalid or exhausted
+sampling inputs fail rather than selecting a default token.
+
+`begin`, `text`, `audio` and `cancel` implement explicit interleaving state.
+`quantum` and `finish` enforce operation admission and bounded output slots.
+Audio EOS goes through feedback but not the codec; it ends a speech block,
+not necessarily the assistant turn. Cancellation drops unfinished output;
+subsequent response/utterance branches reset their declared audio state.
+`layout`, `scalar_add` and `not` supply position, last-row and scalar controls.
+Bounded `append` collects a quantum's PCM and final synthesis tail in
+invocation-scoped buffers before one publication binds each public output shape.
+All persistent data is visible in workflow tensor state; no transport-owned
+neural cache or hidden model-generation loop is introduced.
+
+The original LFM3-Omni source builder uses these primitives for turn-based
+realtime audio: incremental input prefill, then response generation after
+commit. Its backbone publishes hidden/state outputs; a structurally extracted
+vocabulary graph runs only before a text sample. Both graphs retain their
+original immutable weight owners, without duplicating packed payloads.
+Assistant-open/ended cells author the next turn's closing delimiter, including
+budget and cancellation boundaries; an unfinished audio-input wrapper is
+closed before admitting a subsequent turn.
+
+That is not a full-duplex capability declaration. See
+[`BARE_GGUF_IMPORT.md`](../BARE_GGUF_IMPORT.md) for admission of original
+companion sources and explicitly supplied math constants.
+
 ## Compact examples
 
 ### Encoder embeddings

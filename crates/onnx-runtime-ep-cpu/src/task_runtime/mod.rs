@@ -265,7 +265,7 @@ where
 }
 
 /// Observe or resolve the native width without creating its pool.
-pub(crate) fn planning_width() -> usize {
+pub fn planning_width() -> usize {
     built_pool().map_or_else(resolve_width, TaskPool::width)
 }
 

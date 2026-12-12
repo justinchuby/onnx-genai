@@ -53,6 +53,7 @@ impl PreparedModel {
                 self.imported
                     .as_ref()
                     .and_then(|imported| imported.paired_workflow.as_deref())
+                    .filter(|product| product.uses_hosted_decoder())
                     .map(crate::pipeline::HostedWorkflowSource::Keyed)
             })
     }
@@ -186,15 +187,7 @@ impl PreparedModel {
         self.control.check(phase)?;
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
-            for source in &imported.sources {
-                source.verify_unchanged()?;
-            }
-            for source in &imported.companion_sources {
-                source.verify_unchanged()?;
-            }
-            if let Some(source) = &imported.model_config_source {
-                source.verify_unchanged()?;
-            }
+            imported.verify_sources_unchanged()?;
         }
         Ok(())
     }
@@ -221,8 +214,8 @@ impl PreparedModel {
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<()> {
         ensure!(
-            self.is_imported() || config.gguf_import.hf_config.is_none(),
-            "prepared package has no GGUF companion model configuration consumer; remove hf_config or prepare the original GGUF source with that explicit configuration"
+            self.is_imported() || !config.gguf_import.has_source_configs(),
+            "prepared package has no GGUF JSON source configuration consumer; remove --hf-config/--gguf-source-config or prepare the original GGUF source with those explicit configurations"
         );
         #[cfg(feature = "native-backend")]
         if self.file_workflow.is_some() {
@@ -242,21 +235,24 @@ impl PreparedModel {
                 if !config.startup_lora.is_empty() {
                     imported.adapter_product.as_ref().context("prepared GGUF has no complete original GGUF linear adapter source product; prepare a fresh model with the actual startup sources before enabling LoRA")?.validate_capacity(config.startup_lora.len())?;
                 }
-                let requested_config = config
-                    .gguf_import
-                    .hf_config
-                    .as_deref()
-                    .map(absolute_model_config_selection)
-                    .transpose()?;
-                let canonical_config = imported
-                    .model_config_source
-                    .as_ref()
-                    .map(|source| source.source().path());
+                let requested = config_selections(&config.gguf_import)?;
                 ensure!(
-                    requested_config == imported.model_config_selection
-                        || requested_config.as_deref() == canonical_config,
-                    "prepared GGUF model configuration selection changed; prepare a fresh capability for the new source instead of adding/removing/replacing its admitted config role"
+                    requested.len() == imported.config_sources.len(),
+                    "prepared GGUF configuration role set changed (admitted {:?}, requested {:?}); prepare a fresh capability instead of adding/removing an admitted config role",
+                    imported.config_sources.keys().collect::<Vec<_>>(),
+                    requested.keys().collect::<Vec<_>>()
                 );
+                for (role, admitted) in &imported.config_sources {
+                    ensure!(
+                        requested
+                            .get(role)
+                            .is_some_and(|path| path == &admitted.selection
+                                || path == admitted.source.source().path()),
+                        "prepared GGUF configuration selection for role {role:?} changed (admitted {}, requested {:?}); prepare a fresh capability for the selected source",
+                        admitted.selection.display(),
+                        requested.get(role)
+                    );
+                }
                 let requested = config
                     .mmproj
                     .as_ref()
@@ -366,8 +362,8 @@ impl PreparedModel {
             "mmproj companion configuration requires an explicit GGUF decoder file; authored packages already declare their own component sources"
         );
         ensure!(
-            config.gguf_import.hf_config.is_none() || path.is_file(),
-            "explicit HF configuration requires an original GGUF decoder file; authored packages declare their own semantic metadata, so remove hf_config for package loads"
+            !config.gguf_import.has_source_configs() || path.is_file(),
+            "explicit --hf-config/--gguf-source-config requires an original GGUF decoder file; authored packages declare their own semantic metadata, so remove these options for package loads"
         );
         if path.is_file() {
             #[cfg(feature = "native-backend")]
@@ -469,6 +465,12 @@ impl PreparedModel {
 }
 
 #[cfg(feature = "native-backend")]
+struct AdmittedConfig {
+    selection: std::path::PathBuf,
+    source: onnx_runtime_loader::AdmittedWeightSource,
+}
+
+#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
@@ -483,8 +485,7 @@ pub(crate) struct PreparedImport {
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
     pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
     // A semantic JSON source is not a weight file and never enters mmproj roles.
-    pub(super) model_config_source: Option<onnx_runtime_loader::AdmittedWeightSource>,
-    pub(super) model_config_selection: Option<std::path::PathBuf>,
+    config_sources: std::collections::BTreeMap<String, AdmittedConfig>,
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
@@ -504,6 +505,20 @@ impl PreparedImport {
     pub(crate) fn metadata(&self) -> &InferenceMetadata {
         &self.metadata
     }
+
+    pub(super) fn verify_sources_unchanged(&self) -> anyhow::Result<()> {
+        for source in self.sources.iter().chain(&self.companion_sources) {
+            source.verify_unchanged()?;
+        }
+        for (role, config) in &self.config_sources {
+            config
+                .source
+                .verify_unchanged()
+                .with_context(|| format!("verify prepared GGUF configuration role {role:?}"))?;
+        }
+        Ok(())
+    }
+
     fn prepare(
         selection: &crate::GgufSourceSelection,
         config: &EngineConfig,
@@ -543,12 +558,58 @@ impl PreparedImport {
             super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
-        let model_config_selection = policy
-            .hf_config
-            .as_deref()
-            .map(absolute_model_config_selection)
+        let selection_mmproj = config.mmproj.as_ref();
+        if selection_mmproj.is_some() {
+            ensure!(
+                matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                    && config.draft_model.is_none(),
+                "paired GGUF workflow has no authored speculative propose/verify branch; remove the draft/speculative override or select a package declaring that combined workflow"
+            );
+            ensure!(
+                matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
+                "paired GGUF workflow has no declared external KV transfer participant; select the null connector or use a package declaring that capability"
+            );
+        }
+        let companion_sources = selection_mmproj
+            .map(|selection| {
+                super::gguf_sources::admit(selection, &mapping, policy, control, "mmproj.gguf")
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let companion_group = selection_mmproj
+            .map(|selection| {
+                let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+                    &companion_sources,
+                    policy.max_shards.get(),
+                    policy.header_bytes.get(),
+                    || {
+                        control
+                            .check(ModelLoadPhase::ResolveModel)
+                            .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+                    },
+                )
+                .with_context(|| {
+                    format!("index mmproj companion {}", selection.anchor().display())
+                })?;
+                super::gguf_sources::validate_source_order(selection, &group)?;
+                let frontend = gguf::mmproj_frontend(&group.index().index).with_context(|| {
+                    format!(
+                        "select mmproj source frontend for {}",
+                        selection.anchor().display()
+                    )
+                })?;
+                Ok::<_, anyhow::Error>((group, frontend))
+            })
             .transpose()?;
-        let model_config_source = if let Some(path) = &model_config_selection {
+        let audio_frontend = matches!(
+            companion_group.as_ref().map(|(_, frontend)| frontend),
+            Some(gguf::MmprojFrontend::RealtimeAudio)
+        );
+        let selections = config_selections(policy)?;
+        super::prepared_audio::validate_config_roles(&selections, audio_frontend)?;
+        let mut config_sources = std::collections::BTreeMap::new();
+        let mut parsed_configs = std::collections::BTreeMap::new();
+        for (role, path) in selections {
             let parent = path
                 .parent()
                 .context("explicit model configuration has no containing source directory")?;
@@ -558,39 +619,48 @@ impl PreparedImport {
             let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
                 parent,
                 std::path::Path::new(member),
-                "model-config.json",
+                "gguf-source-config.json",
             )
             .with_context(|| {
                 format!(
-                    "open explicitly selected original model configuration {}",
+                    "open explicitly selected GGUF configuration role {role:?} at {}",
                     path.display()
                 )
             })?;
             ensure!(
                 opened.length() <= policy.metadata_bytes.get() as u64,
-                "model configuration '{}' has {} bytes, above coarse metadata_bytes={}; select the original small config or raise that construction bound",
+                "GGUF configuration role {role:?} at '{}' has {} bytes, above coarse metadata_bytes={}; select the original small config or raise that construction bound",
                 path.display(),
                 opened.length(),
                 policy.metadata_bytes
             );
-            Some(opened.admit_and_map(mapping.clone(), || {
-                control
-                    .check(ModelLoadPhase::ResolveModel)
-                    .map_err(|error| Box::new(error) as onnx_runtime_loader::SourceCheckError)
-            })?)
-        } else {
-            None
-        };
-        let model_config = model_config_source
-            .as_ref()
-            .map(|source| {
-                gguf::CompanionModelConfig::parse(
-                    source.bytes(),
-                    source.source().path().display().to_string(),
-                    policy.metadata_bytes.get(),
-                )
-            })
-            .transpose()?;
+            let source = opened
+                .admit_and_map(mapping.clone(), || {
+                    control
+                        .check(ModelLoadPhase::ResolveModel)
+                        .map_err(|error| Box::new(error) as onnx_runtime_loader::SourceCheckError)
+                })
+                .with_context(|| {
+                    format!(
+                        "admit GGUF configuration role {role:?} at {}",
+                        path.display()
+                    )
+                })?;
+            let parsed = gguf::CompanionModelConfig::parse(
+                source.bytes(),
+                source.source().path().display().to_string(),
+                policy.metadata_bytes.get(),
+            )
+            .with_context(|| format!("parse GGUF configuration role {role:?}"))?;
+            parsed_configs.insert(role.clone(), parsed);
+            config_sources.insert(
+                role,
+                AdmittedConfig {
+                    selection: path,
+                    source,
+                },
+            );
+        }
         let sources =
             super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
         let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
@@ -613,11 +683,11 @@ impl PreparedImport {
             .context("GGUF metadata source has no containing directory")?;
         let checkpoint = |phase| -> anyhow::Result<()> {
             control.check(phase)?;
-            for source in &sources {
+            for source in sources.iter().chain(&companion_sources) {
                 source.verify_unchanged()?
             }
-            if let Some(source) = &model_config_source {
-                source.verify_unchanged()?;
+            for source in config_sources.values() {
+                source.source.verify_unchanged()?;
             }
             Ok(())
         };
@@ -687,7 +757,12 @@ impl PreparedImport {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let module = gguf::resolve(&group, options, model_config.as_ref())
+        let decoder_config = if audio_frontend {
+            None // The selected audio frontend consumes the entire original Omni config.
+        } else {
+            parsed_configs.get(HF_CONFIG)
+        };
+        let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
         let logits_indices = (matches!(device, crate::NativeDecodeDevice::Plugin { .. })
@@ -788,6 +863,13 @@ impl PreparedImport {
         {
             hash_compiler_source(&mut hash, label, bytes);
         }
+        if format == TokenizerArtifactFormat::GgufVocabulary {
+            hash_compiler_source(
+                &mut hash,
+                "model-io/gguf_vocabulary.rs",
+                include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
+            );
+        }
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
             hash_compiler_source(
@@ -796,13 +878,11 @@ impl PreparedImport {
                 include_bytes!("gguf_adapters.rs"),
             );
         }
-        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v3");
-        match &model_config_source {
-            Some(source) => {
-                crate::state_identity::part(&mut hash, b"model-config.present");
-                crate::state_identity::part(&mut hash, &source.digest());
-            }
-            None => crate::state_identity::part(&mut hash, b"model-config.absent"),
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v4");
+        crate::state_identity::part(&mut hash, &(config_sources.len() as u64).to_le_bytes());
+        for (role, config) in &config_sources {
+            crate::state_identity::part(&mut hash, role.as_bytes());
+            crate::state_identity::part(&mut hash, &config.source.digest());
         }
         for &ordinal in &group.index().source_order {
             crate::state_identity::part(&mut hash, &sources[ordinal].digest());
@@ -834,10 +914,21 @@ impl PreparedImport {
         drop(group);
         let mut imported = Self {
             paired_workflow: None,
-            companion_sources: Vec::new(),
-            model_config_source,
-            model_config_selection,
-            companion_selection: None,
+            companion_sources: companion_group
+                .as_ref()
+                .map(|(group, _)| {
+                    group
+                        .index()
+                        .source_order
+                        .iter()
+                        .map(|&i| companion_sources[i].clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            config_sources,
+            companion_selection: selection_mmproj
+                .map(crate::GgufSourceSelection::absolute)
+                .transpose()?,
             image_geometry: None,
             adapter_product,
             directory,
@@ -855,15 +946,29 @@ impl PreparedImport {
             device,
             graph,
         };
-        if let Some(selection) = config.mmproj.as_ref() {
-            super::prepared_image::attach(
-                &mut imported,
-                paired_product.context("paired task graph was not retained")?,
-                metadata_document,
-                selection,
-                config,
-                control,
-            )?;
+        if let Some((group, frontend)) = companion_group {
+            let product = paired_product.context("paired task graph was not retained")?;
+            match frontend {
+                gguf::MmprojFrontend::Vision => super::prepared_image::attach(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    &group,
+                    config,
+                    control,
+                )?,
+                gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    &group,
+                    &parsed_configs,
+                    options,
+                    policy.metadata_bytes.get(),
+                )?,
+            }
+            control.check(ModelLoadPhase::BuildGraph)?;
+            imported.verify_sources_unchanged()?;
         }
         Ok(imported)
     }
@@ -874,12 +979,27 @@ impl PreparedImport {
 mod tests;
 
 #[cfg(feature = "native-backend")]
-fn absolute_model_config_selection(path: &Path) -> anyhow::Result<std::path::PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir().context("resolve explicitly selected relative model configuration from the current directory")?.join(path))
-    }
+pub(super) const HF_CONFIG: &str = "hf_config";
+
+#[cfg(feature = "native-backend")]
+fn config_selections(
+    policy: &super::GgufImportPolicy,
+) -> anyhow::Result<std::collections::BTreeMap<String, std::path::PathBuf>> {
+    ensure!(
+        !policy.auxiliary_configs.contains_key(HF_CONFIG),
+        "GGUF config role {HF_CONFIG:?} is reserved for --hf-config; supply the original model configuration through --hf-config, not --gguf-source-config"
+    );
+    policy.auxiliary_configs.iter().map(|(role, path)| (role.as_str(), path))
+        .chain(policy.hf_config.iter().map(|path| (HF_CONFIG, path)))
+        .map(|(role, path)| {
+            ensure!(path.file_name().is_some(), "GGUF configuration role {role:?} requires an explicit file path, received {}", path.display());
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                std::env::current_dir().context("resolve explicitly selected relative GGUF configuration from the current directory")?.join(path)
+            };
+            Ok((role.to_owned(), absolute))
+        }).collect()
 }
 
 // Fixed sparse state reserves its full context on session start. Limit the

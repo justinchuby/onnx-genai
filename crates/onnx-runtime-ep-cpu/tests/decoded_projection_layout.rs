@@ -1,4 +1,6 @@
 //! Exercise the private layout/resource seam without expanding the public EP API.
+use onnx_runtime_ep_cpu::task_runtime;
+
 #[path = "../src/kernels/decoded_projection.rs"]
 mod decoded_projection;
 
@@ -55,7 +57,7 @@ fn tiled_decoder_reuses_shard_state_and_preserves_partial_columns_and_bias() {
                         }
                         Ok(())
                     },
-                    decoded_projection::rayon_decoded_columns,
+                    decoded_projection::dispatch_decoded_columns,
                 )
                 .unwrap()
             });
@@ -131,6 +133,7 @@ fn fixed_plan_bounds_shards_in_a_larger_pool_and_reuses_borrowed_scratch() {
     use decoded_projection::DecodedProjectionPlan;
     use std::num::NonZeroUsize as Nz;
     let plan = DecodedProjectionPlan::new(Nz::new(2).unwrap(), Nz::new(4).unwrap());
+    assert_eq!(plan.shard_limit(), 2);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(6)
         .build()
@@ -427,7 +430,7 @@ fn caller_destination_preserves_rows_bias_zero_axes_and_guards() {
                             "multirow columns need separate transpose staging"
                         );
                     }
-                    decoded_projection::rayon_decoded_columns(columns, rows, compute)
+                    decoded_projection::dispatch_decoded_columns(columns, rows, compute)
                 },
             )
             .unwrap();

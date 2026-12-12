@@ -12,8 +12,8 @@ fn kernel(format: Format, shape: [usize; 3]) -> Packed {
     );
     Packed {
         skip_minus_one: false,
-        q8: None,
         metadata: Metadata::from_node(&node).unwrap(),
+        integer: None,
     }
 }
 fn fixture(format: Format) -> [Owned; 3] {
@@ -958,4 +958,301 @@ fn preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank
         .to_string();
     assert!(error.contains("group_indices[13] is 3"), "{error}");
     assert_eq!(output.to_f32(), [123.; 28]);
+}
+
+fn integer_kernel(
+    format: Format,
+    shape: [usize; 3],
+    arithmetic: &str,
+    version: i64,
+) -> Result<Packed> {
+    let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
+    node.attributes
+        .insert("format".into(), Attribute::String(format.name().into()));
+    node.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(shape.map(|d| d as i64).to_vec()),
+    );
+    node.attributes.insert(
+        "activation_arithmetic".into(),
+        Attribute::String(arithmetic.as_bytes().to_vec()),
+    );
+    node.attributes
+        .insert("block_layout_version".into(), Attribute::Int(version));
+    Packed::from_node(&node)
+}
+#[test]
+fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() {
+    for (format, arithmetic, version) in [
+        (Format::Q8_0, "q8_0", 2),
+        (Format::Q4_0, "q8_0", 2),
+        (Format::Q4K, "q8_k", 3),
+        (Format::Q6K, "q8_k", 3),
+    ] {
+        let width = format.block().0;
+        let k = integer_kernel(format, [3, 2, 2 * width], arithmetic, version).unwrap();
+        let integer = k.integer.expect("explicit integer arithmetic");
+        let f = fixture(format);
+        let float = kernel(format, [3, 2, 2 * width]);
+        let float_expected = reference(&float, &f.iter().map(Owned::view).collect::<Vec<_>>());
+        let activation = f[0].to_f32();
+        let packed = crate::dtype::to_dense::<u8>(&f[1].view()).unwrap();
+        let routes = [2usize, 0, 1, 2];
+        let row_bytes = 2 * format.block().1;
+        let mut expected = Vec::new();
+        for (route, &expert) in routes.iter().enumerate() {
+            let token = route / 2;
+            let values = &activation[token * 2 * width..(token + 1) * 2 * width];
+            let mut quantized = vec![0u8; integer.activation_bytes(2 * width).unwrap()];
+            integer.quantize(token, values, &mut quantized).unwrap();
+            for column in 0..2 {
+                let feature = expert * 2 + column;
+                expected.push(
+                    integer
+                        .dot(
+                            feature,
+                            &packed[feature * row_bytes..(feature + 1) * row_bytes],
+                            &quantized,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+        for mode in 0..6 {
+            let x = Repacked::new(&f[0], mode);
+            let route_view = Repacked::new(&f[2], mode);
+            let inputs = [x.view(), f[1].view(), route_view.view()];
+            let mut output = Owned::zeros_f32(&[2, 2, 2]);
+            let req = requirement(&k, &inputs, &output.view_mut());
+            assert_eq!(req.capacity.minimum(), req.capacity.preferred());
+            k.execute_prepared(&inputs, &mut [output.view_mut()])
+                .unwrap();
+            let actual = output.to_f32();
+            assert_eq!(
+                bits(actual.clone()),
+                bits(expected.clone()),
+                "{} mode={mode}",
+                format.name()
+            );
+            // Changed precision, not changed meaning: close to float32.
+            let scale = float_expected.iter().fold(1f32, |m, v| m.max(v.abs()));
+            for (a, e) in actual.iter().zip(&float_expected) {
+                assert!(
+                    a.is_finite() && (a - e).abs() <= 0.05 * scale,
+                    "{} {a} vs {e}",
+                    format.name()
+                );
+            }
+        }
+    }
+}
+#[test]
+fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() {
+    let tokens = 5;
+    let selections = 2;
+    let groups = 3;
+    let n = 131;
+    for (format, arithmetic, version) in [
+        (Format::Q8_0, "q8_0", 2),
+        (Format::Q4_0, "q8_0", 2),
+        (Format::Q4K, "q8_k", 3),
+        (Format::Q6K, "q8_k", 3),
+    ] {
+        let (width, bytes) = format.block();
+        let depth = 4 * width;
+        let row_bytes = 4 * bytes;
+        let kernel = integer_kernel(format, [groups, n, depth], arithmetic, version).unwrap();
+        let integer = kernel.integer.unwrap();
+        let activation: Vec<_> = (0..tokens * depth)
+            .map(|i| (i as f32 % 29. - 14.) * 0.125)
+            .collect();
+        let packed: Vec<_> = (0..groups * n * row_bytes)
+            .map(|i| ((i * 17 + 93) % 117) as u8)
+            .collect();
+        let routes: Vec<_> = (0..tokens * selections)
+            .map(|i| ((i * 2 + i / selections) % groups) as i64)
+            .collect();
+        let x = Owned::f32(&[tokens, depth], &activation);
+        let weights = Owned::u8(&[packed.len()], &packed);
+        let indices = Owned::i64(&[tokens, selections], &routes);
+        let mut expected = Vec::new();
+        for token in 0..tokens {
+            let mut quantized = vec![0; integer.activation_bytes(depth).unwrap()];
+            integer
+                .quantize(
+                    token,
+                    &activation[token * depth..(token + 1) * depth],
+                    &mut quantized,
+                )
+                .unwrap();
+            for selection in 0..selections {
+                let first = routes[token * selections + selection] as usize * n;
+                for feature in first..first + n {
+                    expected.push(
+                        integer
+                            .dot(
+                                feature,
+                                &packed[feature * row_bytes..(feature + 1) * row_bytes],
+                                &quantized,
+                            )
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        let run = || {
+            for mode in 0..6 {
+                let x = Repacked::new(&x, mode);
+                let indices = Repacked::new(&indices, mode);
+                let inputs = [x.view(), weights.view(), indices.view()];
+                let mut output = Owned::zeros_f32(&[tokens, selections, n]);
+                kernel
+                    .execute_prepared(&inputs, &mut [output.view_mut()])
+                    .unwrap();
+                assert_eq!(
+                    bits(output.to_f32()),
+                    bits(expected.clone()),
+                    "{} mode={mode}",
+                    format.name()
+                );
+            }
+        };
+        run();
+        for threads in [1, 3] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(run);
+        }
+        if format == Format::Q8_0 {
+            let feature = groups * n - 1;
+            let mut invalid = packed.clone();
+            invalid[feature * row_bytes..feature * row_bytes + 2]
+                .copy_from_slice(&0x7c00u16.to_le_bytes());
+            let invalid = Owned::u8(&[invalid.len()], &invalid);
+            let mut output = Owned::f32(&[tokens, selections, n], &vec![-123.; expected.len()]);
+            let error = kernel
+                .execute_prepared(
+                    &[x.view(), invalid.view(), indices.view()],
+                    &mut [output.view_mut()],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("non-finite scale") && error.contains(&format!("output {feature}")),
+                "{error}"
+            );
+            assert_eq!(output.to_f32(), vec![-123.; expected.len()]);
+        }
+    }
+}
+
+#[test]
+fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations() {
+    for (format, arithmetic, version) in [
+        (Format::Q8_0, "q8_0", 2),
+        (Format::Q4_0, "q8_0", 2),
+        (Format::Q4K, "q8_k", 3),
+        (Format::Q6K, "q8_k", 3),
+    ] {
+        let depth = 2 * format.block().0;
+        let mut kernel = integer_kernel(format, [3, 2, depth], arithmetic, version).unwrap();
+        kernel.skip_minus_one = true;
+        let integer = kernel.integer.unwrap();
+        let fixture = fixture(format);
+        let mut activation: Vec<_> = (0..4 * depth)
+            .map(|i| (i as f32 % 19. - 9.) * 0.125)
+            .collect();
+        activation[depth..2 * depth].fill(f32::NAN);
+        let x = Owned::f32(&[2, 2, depth], &activation);
+        let routes = [2, -1, 0, -1, 1, 2, 0, 1];
+        let indices = Owned::i64(&[2, 4], &routes);
+        let packed = crate::dtype::to_dense::<u8>(&fixture[1].view()).unwrap();
+        let row_bytes = 2 * format.block().1;
+        let mut expected = Vec::new();
+        for (route, &expert) in routes.iter().enumerate() {
+            if expert == -1 {
+                expected.extend([0., 0.]);
+                continue;
+            }
+            let row = (route / 4) * 2 + route % 2;
+            let mut quantized = vec![0; integer.activation_bytes(depth).unwrap()];
+            integer
+                .quantize(
+                    row,
+                    &activation[row * depth..(row + 1) * depth],
+                    &mut quantized,
+                )
+                .unwrap();
+            for column in 0..2 {
+                let feature = expert as usize * 2 + column;
+                expected.push(
+                    integer
+                        .dot(
+                            feature,
+                            &packed[feature * row_bytes..(feature + 1) * row_bytes],
+                            &quantized,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+        for mode in [0, 2, 4] {
+            let x = Repacked::new(&x, mode);
+            let indices = Repacked::new(&indices, mode);
+            let inputs = [x.view(), fixture[1].view(), indices.view()];
+            let mut output = Owned::f32(&[2, 4, 2], &[123.; 16]);
+            kernel
+                .execute_prepared(&inputs, &mut [output.view_mut()])
+                .unwrap();
+            assert_eq!(
+                bits(output.to_f32()),
+                bits(expected.clone()),
+                "{format:?}, mode={mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn integer_arithmetic_rejects_unimplemented_formats_and_wrong_abi() {
+    for (format, arithmetic, version, needle) in [
+        (Format::Q4K, "q8_0", 2, "q8_0"),
+        (Format::Q8_0, "q8_k", 3, "q8_k"),
+        (Format::Q8_0, "q8_0", 3, "block_layout_version"),
+    ] {
+        let width = format.block().0;
+        let error = integer_kernel(format, [3, 2, width], arithmetic, version)
+            .err()
+            .expect("unsupported selection must fail")
+            .to_string();
+        assert!(
+            error.contains(PACKED_OP) && error.contains(needle),
+            "{error}"
+        );
+    }
+}
+#[test]
+fn integer_arithmetic_declines_float32_expert_programs() {
+    use onnx_runtime_ep_api::KernelFactory;
+    let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
+    node.attributes.insert(
+        "format".into(),
+        Attribute::String(Format::Q8_0.name().into()),
+    );
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![3, 2, 32]));
+    node.attributes.insert(
+        "activation_arithmetic".into(),
+        Attribute::String(b"q8_0".to_vec()),
+    );
+    node.attributes
+        .insert("block_layout_version".into(), Attribute::Int(2));
+    assert!(
+        super::super::PackedFactory
+            .expert_program(&onnx_runtime_ir::Graph::default(), &node)
+            .unwrap()
+            .is_none()
+    );
 }

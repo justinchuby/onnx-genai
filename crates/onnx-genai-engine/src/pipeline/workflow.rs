@@ -12,6 +12,8 @@ use super::*;
 use crate::decode::clone_value;
 use onnx_genai_metadata::{StateAliasing, StatePortAccess};
 use onnx_genai_ort::{IoBinding, Session};
+#[path = "streaming_audio.rs"]
+mod streaming_audio;
 
 type ResolvedComponentInvocation<'a> = (
     &'a str,
@@ -377,6 +379,10 @@ fn workflow_adapter_registry()
         HashMap<(&'static str, &'static str), WorkflowAdapterExecutor>,
     > = std::sync::LazyLock::new(|| {
         HashMap::from([
+            (
+                ("onnx-genai.streaming-audio", "1"),
+                streaming_audio::execute as WorkflowAdapterExecutor,
+            ),
             (
                 ("onnx-genai.image-preprocess", "1"),
                 WorkflowRuntime::run_image_preprocess_adapter as WorkflowAdapterExecutor,
@@ -1748,6 +1754,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
+        let _pass_span = onnx_genai_ort::profile::Span::new("workflow.pass");
         #[cfg(not(feature = "native-backend"))]
         {
             self.execute_controlled_pass_inner(host, before_commit)
@@ -2893,6 +2900,10 @@ impl WorkflowRuntime {
                 ..
             } => {
                 let stage_started = std::time::Instant::now();
+                let mut component_span = onnx_genai_ort::profile::Span::new("workflow.component");
+                if component_span.is_tracing() {
+                    component_span.set_arg("component", component.clone());
+                }
                 telemetry.component_invocations += 1;
                 let declaration = workflow
                     .components

@@ -94,6 +94,44 @@ pub(crate) fn read_parameter_rows(
     }
 }
 
+/// Collapse leading table axes as row-major views before selected-row lookup.
+/// Original parameter geometry remains unchanged at the source boundary.
+pub(crate) fn read_flattened_parameter_rows(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    indices: &Value,
+    dtype: DataType,
+) -> Result<Value> {
+    compute_dtype(dtype)?;
+    let rank = parameter.binding().logical_shape.len();
+    if rank < 2 {
+        return Err(invalid(
+            "flattened row lookup needs a table of rank at least two",
+        ));
+    }
+    let raw = if parameter.binding().packed_format.is_some() {
+        read_parameter(op, parameter, dtype)?
+    } else {
+        parameter.validate_geometry()?;
+        op.parameter(parameter)?
+    };
+    let table = op.onnx(
+        "Flatten",
+        &[(&raw).into()],
+        &[("axis", Attribute::Int(rank as i64 - 1))],
+    )?;
+    let rows = op.onnx(
+        "Gather",
+        &[(&table).into(), indices.into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
+        op.cast(&rows, dtype)
+    } else {
+        Ok(rows)
+    }
+}
+
 #[derive(Clone)]
 pub struct Linear {
     weight: Parameter,

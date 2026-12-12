@@ -11,6 +11,7 @@ use onnx_runtime_ir::{
 };
 
 use crate::{OptimizationPass, PassContext, Result};
+use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 
 pub struct PackedMatMulFusion {
     accepts: fn(&Node) -> bool,
@@ -71,12 +72,23 @@ pub(crate) fn projection(
             Format::parse(name).map(Format::block)
         }) {
         let decode = graph.node(*pattern.removed.last().expect("recognizer includes decode"));
+        // Runtime PackedMatMul kernels implement float32 activations only;
+        // leave a declared integer arithmetic unfused so placement refuses it.
+        if pattern
+            .declared_arithmetic
+            .is_some_and(|declared| declared != ActivationArithmetic::Float32)
+        {
+            return None;
+        }
         let mut replacement = source.clone();
         replacement.domain = RUNTIME_DOMAIN.into();
         replacement.op_type = packed_matmul::OP.into();
         replacement.version = Some(1);
         replacement.inputs = vec![Some(pattern.activation), Some(pattern.weight)];
         replacement.attributes = decode.attributes.clone();
+        replacement
+            .attributes
+            .retain(|name, _| !onnx_runtime_ir::packed_arithmetic::is_attribute(name));
         (pattern.removed, replacement)
     } else {
         packed_matmul::recognize_half(graph, source, captured).ok()?
@@ -421,8 +433,7 @@ fn extend_swiglu(
     graph: &Graph,
     captured: &std::collections::HashSet<ValueId>,
     siblings: &[Sibling],
-    projection_group: &Node,
-    members: &[NodeId],
+    proposal: &ClosedReplacement,
     matcher: &MatchSession<'_>,
     accepts: fn(&Node) -> bool,
     parallel_inputs: &std::collections::HashSet<ValueId>,
@@ -505,7 +516,7 @@ fn extend_swiglu(
                     {
                         continue;
                     }
-                    let mut fused = projection_group.clone();
+                    let mut fused = proposal.replacement.clone();
                     fused.id = down.id;
                     fused.inputs.push(Some(*bank));
                     fused.outputs = siblings
@@ -523,7 +534,7 @@ fn extend_swiglu(
                             i64::try_from(down_width).ok()?,
                         ]),
                     );
-                    let mut source_nodes = members.to_vec();
+                    let mut source_nodes = proposal.source_nodes.clone();
                     source_nodes.extend(down_nodes);
                     source_nodes.extend([swish.id, mul.id, down.id]);
                     source_nodes.sort_unstable();
@@ -800,23 +811,26 @@ impl ParallelPackedMatMulFusion {
                             .collect(),
                     ),
                 );
+                let proposal = ClosedReplacement {
+                    source_nodes: members,
+                    replacement: fused,
+                };
                 if let Some(chain) = extend_swiglu(
                     graph,
                     &captured,
                     siblings,
-                    &fused,
-                    &members,
+                    &proposal,
                     &matcher,
                     self.accepts,
                     &parallel_inputs,
                 ) {
                     return Some(chain);
                 }
-                (matcher.first_escaping_use(&members, &outputs).is_none() && (self.accepts)(&fused))
-                    .then_some(ClosedReplacement {
-                        source_nodes: members,
-                        replacement: fused,
-                    })
+                (matcher
+                    .first_escaping_use(&proposal.source_nodes, &outputs)
+                    .is_none()
+                    && (self.accepts)(&proposal.replacement))
+                .then_some(proposal)
             };
             for candidates in siblings.chunks(8) {
                 if candidates.len() > 4
@@ -1315,6 +1329,48 @@ mod tests {
                     .values()
                     .any(|node| node.op_type == packed_matmul::OP)
             );
+        }
+    }
+
+    #[test]
+    fn packed_matmul_declines_declared_integer_arithmetic_and_strips_float32() {
+        for (arithmetic, layout, fused) in [("float32", 1, true), ("q8_0", 2, false)] {
+            let mut graph = projection(None, false);
+            let decode = graph
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (node.op_type == "DequantizePacked").then_some(id))
+                .unwrap();
+            let attributes = &mut graph.node_mut(decode).attributes;
+            attributes.insert(
+                "activation_arithmetic".into(),
+                Attribute::String(arithmetic.as_bytes().to_vec()),
+            );
+            attributes.insert("block_layout_version".into(), Attribute::Int(layout));
+            PackedMatMulFusion::selecting(|_| true)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let replacement = graph
+                .nodes
+                .values()
+                .find(|node| node.op_type == packed_matmul::OP);
+            assert_eq!(replacement.is_some(), fused, "{arithmetic}");
+            if let Some(node) = replacement {
+                assert!(
+                    !node
+                        .attributes
+                        .keys()
+                        .any(|name| onnx_runtime_ir::packed_arithmetic::is_attribute(name)),
+                    "runtime PackedMatMul must not carry projection arithmetic tags"
+                );
+            } else {
+                assert!(
+                    graph
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked")
+                );
+            }
         }
     }
 }

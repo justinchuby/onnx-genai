@@ -11072,6 +11072,9 @@ mod weight_cache_accounting {
             | "DynamicQuantizeMatMul"
             | "MatMulIntegerToFloat"
             | "BlockQuantizedMatMul"
+            | "BlockQuantizedMultiMatMul"
+            | "BlockQuantizedSwiGLU"
+            | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
             | "GatherBlockQuantized" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
@@ -11119,6 +11122,10 @@ mod weight_cache_accounting {
                     "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
                 )
             }
+
+            onnx_runtime_ir::storage_attention::OP => NoWeightCache(
+                "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
+            ),
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no

@@ -1201,13 +1201,22 @@ pub(crate) struct PreparedWorkflow {
 
 #[cfg(feature = "native-backend")]
 impl PreparedWorkflow {
-    /// Admit the original full hosted program, then project only its selected
-    /// graph's canonical ABI for the Native decoder core. This never edits the
-    /// package's workflow, preprocessing or extension declarations.
-    pub(crate) fn admit_hosted_decoder_io(
-        &self,
-    ) -> anyhow::Result<onnx_genai_metadata::DecoderAbi> {
-        let metadata=self.directory.metadata.as_ref().context("prepared hosted workflow has no original full metadata to admit; retain its typed program and preprocessing contracts")?;
+    pub(crate) fn uses_hosted_decoder(&self) -> bool {
+        self.directory
+            .spec
+            .workflow
+            .components
+            .values()
+            .any(|component| {
+                component.contract.as_ref().is_some_and(|contract| {
+                    contract.id
+                        == onnx_genai_metadata::decoder_workflow::AUTOREGRESSIVE_DECODE_CONTRACT
+                })
+            })
+    }
+
+    fn admit_graphs(&self) -> anyhow::Result<()> {
+        let metadata=self.directory.metadata.as_ref().context("prepared workflow has no original full metadata to admit; retain its typed program and preprocessing contracts")?;
         onnx_genai_metadata::validate_metadata(metadata).map_err(|errors| {
             anyhow::anyhow!("invalid prepared hosted metadata: {}", errors.join("; "))
         })?;
@@ -1218,15 +1227,14 @@ impl PreparedWorkflow {
                 .is_some_and(|spec| spec.workflow == self.directory.spec.workflow
                     && spec.additional_workflows == self.directory.spec.additional_workflows)
                 && metadata.preprocessing == self.directory.preprocessing,
-            "prepared hosted workflow disagrees with its full metadata program; retain one canonical source before selecting its decoder"
+            "prepared workflow disagrees with its full metadata program; retain one canonical source"
         );
         anyhow::ensure!(
             metadata.adapters.is_none(),
-            "prepared hosted workflow has a top-level adapter service but no admitted hosted adapter-service owner; use its complete service executor instead of skipping that required extension"
+            "prepared workflow has a top-level adapter service but no admitted adapter-service owner; use its complete service executor instead of skipping that required extension"
         );
         let workflow = &self.directory.spec.workflow;
         validate_workflow_adapter_support(workflow)?;
-        validate_generation_workflow(workflow)?;
         onnx_genai_model_io::validate_prepared_graph_admission(
             &self.directory.spec,
             self.graphs
@@ -1253,6 +1261,17 @@ impl PreparedWorkflow {
                 })?;
             }
         }
+        Ok(())
+    }
+
+    /// Project the selected graph's canonical ABI for the Native decoder core
+    /// without editing the full admitted program or its extensions.
+    pub(crate) fn admit_hosted_decoder_io(
+        &self,
+    ) -> anyhow::Result<onnx_genai_metadata::DecoderAbi> {
+        self.admit_graphs()?;
+        let workflow = &self.directory.spec.workflow;
+        validate_generation_workflow(workflow)?;
         let decoder = self.hosted_decoder()?;
         anyhow::ensure!(
             matches!(
@@ -1293,10 +1312,110 @@ impl WorkflowRuntime {
         config: &EngineConfig,
     ) -> anyhow::Result<Self> {
         let decoder = prepared.hosted_decoder()?;
+        prepared.admit_hosted_decoder_io()?;
+        Self::load_prepared_components(
+            prepared,
+            Some(decoder),
+            device,
+            memory_plan,
+            governor,
+            config,
+        )
+    }
+
+    /// The authored program invokes all keyed graphs itself; no hosted decoder
+    /// core (or fabricated decoder ABI) owns any of these components.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn interpreted_prepared(
+        product: &PreparedWorkflow,
+        config: &EngineConfig,
+        device: crate::NativeDecodeDevice,
+        provider: Option<&SharedMemoryAuthorityProvider>,
+        host_planning: crate::engine::HostPlanningDomain,
+    ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        anyhow::ensure!(
+            device == crate::NativeDecodeDevice::Cpu,
+            "all-component prepared GGUF workflow requires Native CPU placement; got {device:?}; select --device cpu"
+        );
+        anyhow::ensure!(
+            config.native_state_files != crate::NativeStateFilePolicy::Required,
+            "all-component prepared GGUF workflow has no portable state-file participant; do not require native state files for this source"
+        );
+        anyhow::ensure!(
+            matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                && config.draft_model.is_none()
+                && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
+            "all-component prepared GGUF workflow has no declared draft or external KV participant; clear draft/speculation and select the null KV connector"
+        );
+        anyhow::ensure!(
+            !product.uses_hosted_decoder(),
+            "prepared workflow declares a hosted decoder; load its generation ABI rather than an all-component runtime"
+        );
+        let domain = crate::memory_authority::DeviceCompatibilityDomain::Host;
+        crate::engine::validate_shared_authority_limit(
+            provider,
+            &domain,
+            config.limits.vram_limit,
+        )?;
+        product.admit_graphs()?;
+        let source = HostedWorkflowSource::Keyed(product);
+        let (source_bytes, graph) = source.memory_profile(&config.onnx_load_limits)?;
+        let resident_f32_cache_bytes = product.graphs.values().fold(0u64, |total, graph| {
+            total.saturating_add(crate::engine::cpu_weight_cache_predicted_bytes(
+                &graph.graph,
+            ))
+        });
+        let memory_plan = build_memory_strategy_plan(MemoryStrategyPlanInput {
+            config,
+            resolved_vram_bytes: resolve_vram_limit_bytes(&config.limits, None)?,
+            residency_ceiling_bytes: resolve_memory_strategy_hot_tier_bytes(&config.limits, None)?,
+            model_weight_bytes: source_bytes,
+            resident_f32_cache_bytes,
+            kv_config: crate::engine::governor_no_paged_kv_config(config)?,
+            minimum_useful_weight_budget_bytes: graph
+                .per_layer_weight_bytes
+                .iter()
+                .map(|layer| layer.bytes)
+                .max()
+                .unwrap_or(0),
+            graph,
+            required_device_non_weight_bytes: 0,
+            default_dynamic_device_budget_bytes: None,
+            inferred_policy_enabled: false,
+            managed_vmm: false,
+            overrides: Default::default(),
+            advisory_only: true,
+            shared_memory_weight_fallback: false,
+            force_managed_weight_streaming: false,
+        });
+        log_memory_strategy_plan(&memory_plan, "prepared keyed workflow");
+        let governor = component_governor(
+            config,
+            None,
+            source_bytes,
+            0,
+            None,
+            provider,
+            &domain,
+            Some(host_planning),
+        )?;
+        let runtime =
+            Self::load_prepared_components(source, None, device, &memory_plan, &governor, config)?;
+        runtime.admit_named_programs()?;
+        Ok((runtime, governor))
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn load_prepared_components(
+        prepared: HostedWorkflowSource<'_>,
+        hosted_decoder: Option<&str>,
+        device: crate::NativeDecodeDevice,
+        memory_plan: &MemoryStrategyPlan,
+        governor: &EngineResourceGovernor,
+        config: &EngineConfig,
+    ) -> anyhow::Result<Self> {
         let directory = prepared.directory();
         let workflow = &directory.spec.workflow;
-        validate_generation_workflow(workflow)?;
-        prepared.admit_hosted_decoder_io()?;
         let scope = crate::ProcessorAllocationScope::external_host(
             Arc::new(governor.memory().clone()),
             &governor.process_memory_manager(),
@@ -1351,7 +1470,7 @@ impl WorkflowRuntime {
                 let auxiliary = product
                     .graphs
                     .iter()
-                    .filter(|(name, _)| name.as_str() != decoder)
+                    .filter(|(name, _)| Some(name.as_str()) != hosted_decoder)
                     .map(|(name, model)| {
                         (
                             name.clone(),
@@ -1374,7 +1493,7 @@ impl WorkflowRuntime {
                 let auxiliary = directory
                     .model_paths
                     .iter()
-                    .filter(|(name, _)| name.as_str() != decoder)
+                    .filter(|(name, _)| Some(name.as_str()) != hosted_decoder)
                     .map(|(name, path)| (name.clone(), path.clone()))
                     .collect();
                 native_component::NativeComponentSet::load(
@@ -1393,7 +1512,7 @@ impl WorkflowRuntime {
         runtime.backend.native_components = Some(RefCell::new(components));
         // Preprocessing is part of the same actual authored workflow, not a second pipeline.
         let plan = Arc::get_mut(&mut runtime.plan)
-            .context("new prepared hosted workflow unexpectedly shares its initialization plan")?;
+            .context("new prepared workflow unexpectedly shares its initialization plan")?;
         plan.preprocessing = directory.preprocessing.clone();
         plan.audio_memory = Some(governor.memory_accounting());
         plan.audio_decode_limits = config.audio_decode_limits;
@@ -1516,6 +1635,11 @@ impl WorkflowRuntime {
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         session_options.onnx_load_limits = config.onnx_load_limits;
+        anyhow::ensure!(
+            !config.gguf_import.has_source_configs(),
+            "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",
+            pipeline_dir.display()
+        );
         anyhow::ensure!(
             config.startup_lora.is_empty(),
             "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"

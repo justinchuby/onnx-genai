@@ -13588,6 +13588,116 @@ fn producer_backed_initializer_is_not_borrowed() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn scoped_shape_operands_follow_live_external_loans() {
+    use onnx_runtime_ir::static_shape;
+
+    for (dtype, through_view) in [
+        (DataType::Int64, false),
+        (DataType::Float32, false),
+        (DataType::Int64, true),
+        (DataType::Float32, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let offset = graph.create_named_value("offset", dtype, static_shape([]));
+        let width_input = graph.create_named_value("width", dtype, static_shape([]));
+        let delta = graph.create_named_value("delta", dtype, static_shape([]));
+        for value in [offset, width_input, delta] {
+            graph.add_input(value);
+        }
+        let range_offset = if through_view {
+            let view = graph.create_named_value("offset_view", dtype, static_shape([]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(offset)],
+                vec![view],
+            ));
+            view
+        } else {
+            offset
+        };
+        let end = graph.create_named_value("end", dtype, static_shape([]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(offset), Some(width_input)],
+            vec![end],
+        ));
+        let length = graph.intern_symbol("range_length");
+        let output = graph.create_named_value("positions", dtype, vec![length.into()]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Range",
+            vec![Some(range_offset), Some(end), Some(delta)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        let mut exec = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let encode = |values: &[i64]| -> Vec<u8> {
+            match dtype {
+                DataType::Int64 => values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+                DataType::Float32 => values
+                    .iter()
+                    .flat_map(|&value| (value as f32).to_le_bytes())
+                    .collect(),
+                _ => unreachable!(),
+            }
+        };
+        let mut retained = Vec::new();
+        for (start, width, step, expected) in [
+            (2, 4, 1, vec![2, 3, 4, 5]),
+            (-3, 3, 1, vec![-3, -2, -1]),
+            (9, 0, 1, vec![]),
+            (8, -6, -2, vec![8, 6, 4]),
+        ] {
+            let tensors = [start, width, step]
+                .map(|value| Tensor::from_raw(dtype, vec![], &encode(&[value])).unwrap());
+            let inputs = ["offset", "width", "delta"]
+                .into_iter()
+                .zip(&tensors)
+                .map(|(name, tensor)| {
+                    (
+                        name,
+                        crate::HostTensorRef::new(dtype, &[], tensor.as_bytes()).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let outputs = exec.run_scoped_host_inputs(&inputs).unwrap();
+            assert_eq!(outputs[0].shape, [expected.len()]);
+            assert_eq!(outputs[0].as_bytes(), encode(&expected));
+            for value in [offset, width_input, delta] {
+                assert!(
+                    !exec.buffers.contains_key(&value),
+                    "the regression must exercise external loans, not owned input staging"
+                );
+            }
+            assert!(
+                exec.scratch_external_bindings
+                    .inputs
+                    .values()
+                    .all(|binding| binding.ptr == 0)
+            );
+            retained.push((outputs, encode(&expected)));
+        }
+        for (outputs, expected) in retained {
+            assert_eq!(outputs[0].as_bytes(), expected);
+        }
+    }
+}
+
 /// Stage-0 capture prerequisite: a data-dependent decode shape that
 /// `resolve_soft` omits (here `Range`'s runtime-length output feeding a
 /// capture-safe `Cast`) forms an *unresolved-shape* eager seam. After one

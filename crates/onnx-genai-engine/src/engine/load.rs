@@ -82,6 +82,8 @@ enum NativeCpuWorkerProfile {
     #[cfg(feature = "native-backend")]
     Decoder,
     #[cfg(feature = "native-backend")]
+    PreparedPair([u8; 32]),
+    #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
 }
 
@@ -102,7 +104,7 @@ impl NativeCpuEngineWorkerFactory {
         .context("load an independently owned Native CPU worker from its shared prepared source")?;
         anyhow::ensure!(
             engine.native_cpu_worker_profile()? == self.profile,
-            "Native CPU worker loaded a different execution profile or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
+            "Native CPU worker loaded a different execution profile, prepared source identity or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
         );
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
@@ -127,27 +129,32 @@ impl Engine {
 
     fn native_cpu_worker_profile(&self) -> anyhow::Result<NativeCpuWorkerProfile> {
         #[cfg(feature = "native-backend")]
+        if let Some((imported, workflow)) = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.import())
+            .and_then(|imported| {
+                imported
+                    .paired_workflow
+                    .as_ref()
+                    .map(|workflow| (imported, workflow))
+            })
+        {
+            anyhow::ensure!(
+                self.decode_backend == EngineDecodeBackend::Native
+                    && imported.device == crate::NativeDecodeDevice::Cpu
+                    && (!workflow.uses_hosted_decoder() || self.holds_decode_core())
+                    && self.workflow.native_component_run_count().is_some(),
+                "parallel prepared GGUF owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
+            );
+            return Ok(NativeCpuWorkerProfile::PreparedPair(imported.identity));
+        }
+        #[cfg(feature = "native-backend")]
         if !self.holds_decode_core() {
             return self
                 .workflow_file_identity()
                 .map(NativeCpuWorkerProfile::PortableWorkflow)
                 .context("parallel interpreted Native workers require a portable Native CPU workflow; enable exact workflow state files or use --parallel 1");
-        }
-        #[cfg(feature = "native-backend")]
-        if let Some(imported) = self
-            ._prepared_model
-            .as_ref()
-            .and_then(|prepared| prepared.import())
-            && imported.paired_workflow.is_some()
-        {
-            anyhow::ensure!(
-                self.decode_backend == EngineDecodeBackend::Native
-                    && imported.device == crate::NativeDecodeDevice::Cpu
-                    && self.holds_decode_core()
-                    && self.workflow.native_component_run_count().is_some(),
-                "parallel prepared image owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
-            );
-            return Ok(NativeCpuWorkerProfile::Decoder);
         }
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
@@ -674,6 +681,11 @@ impl Engine {
         programmatic: bool,
         provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !model_dir.is_dir() || !config.gguf_import.has_source_configs(),
+            "model directory {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select an original GGUF instead of an authored package",
+            model_dir.display()
+        );
         let config = admit_startup_lora_backend(admit_native_only_device_backend(config)?)?;
         let selection = package_selection_from_session_options(
             &session_options,
@@ -907,6 +919,30 @@ impl Engine {
             (config, shared_kv)
         };
         prepared.checkpoint(crate::ModelLoadPhase::LoadSession)?;
+        #[cfg(feature = "native-backend")]
+        if let Some((imported, product)) = prepared.import().and_then(|imported| {
+            imported
+                .paired_workflow
+                .as_ref()
+                .filter(|product| !product.uses_hosted_decoder())
+                .map(|product| (imported, product))
+        }) {
+            let (workflow, governor) = crate::pipeline::WorkflowRuntime::interpreted_prepared(
+                product,
+                &config,
+                imported.device.clone(),
+                authority_provider.as_ref(),
+                imported.planning.clone(),
+            )?;
+            let mut engine = Self::from_workflow(workflow, governor, config.context_limit)?;
+            #[cfg(feature = "workflow-test-support")]
+            {
+                engine.workflow_selection_test_gate = config.workflow_selection_test_gate;
+            }
+            engine._prepared_model = Some(Arc::clone(&prepared));
+            prepared.checkpoint(crate::ModelLoadPhase::PublishModel)?;
+            return Ok(engine);
+        }
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -1735,15 +1771,7 @@ impl Engine {
         // Apple also by `MatMul`). We ask the CPU EP to predict its bytes from
         // the same graph and fold them into the resident total, so the single
         // admission verdict below governs it alongside the other two.
-        let retained_bytes = |graph: &onnx_runtime_ir::Graph| {
-            onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
-                .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
-                    graph,
-                ))
-                .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
-                    graph,
-                ))
-        };
+        let retained_bytes = cpu_weight_cache_predicted_bytes;
         let mut resident_f32_cache_bytes = if native_cuda_load {
             0
         } else if let Some(planning) = &cpu_planning {

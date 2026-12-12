@@ -2692,7 +2692,7 @@ impl QuantizedExpertProjection<'_, '_> {
             |input, row, output, rows, k, _features| {
                 super::matmul::gemm_bt_serial(input, row, output, rows, k, 1)
             },
-            super::decoded_projection::rayon_decoded_columns,
+            super::decoded_projection::dispatch_decoded_columns,
         )
     }
 }

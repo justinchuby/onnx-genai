@@ -395,6 +395,7 @@ pub struct ServeArgs {
     /// Storage dtype for the host-side paged KV cache mirror.
     /// Accepted values: f32, int8, fp8_e4m3fn, fp8_e5m2.
     /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f32 (no quantisation).
+    /// Bare GGUF requires f32 here; select its graph KV storage with --gguf-kv-storage.
     #[arg(
         long,
         env = "ONNX_GENAI_KV_CACHE_DTYPE",
@@ -462,6 +463,16 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         Some(crate::runtime_args::SpeculationType::None)
     ) {
         eprintln!("spec-type resolved: none; automatic canonical MTP loading is disabled");
+    }
+    // Mirrors onnx_runtime_ep_cpu::optimizer::PACKED_ACTIVATION_ARITHMETIC_ENV,
+    // which the CPU EP reads when it builds its pass list. Selected nodes also
+    // carry activation_arithmetic/block_layout_version attributes and record
+    // the packed_projection.q8_k / packed_projection.q8_0 kernel variants in
+    // profiles.
+    if let Some(value) = std::env::var_os("ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC") {
+        eprintln!(
+            "cpu packed activation arithmetic: {value:?} (explicit opt-in, ordered per weight format; 'q8_k' quantizes Q4_K/Q6_K projection activations to ggml Q8_K (per-256, f32 scale), 'q8_0' quantizes Q4_0/Q8_0 projection activations to per-32 f16-scale Q8_0; unlisted formats and non-projection operators stay float32; outputs can differ from float32)"
+        );
     }
     engine_config.kv_cache_dtype = args.kv_cache_dtype;
     // #1064: `--max-batch N` is what *requests* the native persistent decode

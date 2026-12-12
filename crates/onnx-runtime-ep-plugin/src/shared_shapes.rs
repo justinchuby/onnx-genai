@@ -243,6 +243,10 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             && matches!(
                 op,
                 "BlockQuantizedMatMul"
+                    | "BlockQuantizedMultiMatMul"
+                    | "BlockQuantizedSwiGLU"
+                    | "BlockQuantizedShortConv"
+                    | onnx_runtime_ir::storage_attention::OP
                     | "BlockQuantizedMoE"
                     | onnx_runtime_ir::affine_gather::OP
                     | onnx_runtime_ir::quantized_grouped::OP

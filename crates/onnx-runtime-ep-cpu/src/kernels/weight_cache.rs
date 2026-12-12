@@ -260,6 +260,10 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
         self.max_bytes
     }
 
+    pub(super) fn memory(&self) -> &DerivedWeightMemory {
+        &self.memory
+    }
+
     /// Cold-path query for the vector last-hit slot. A single member needs no
     /// recency update; multi-entry consumers keep the canonical lookup path.
     pub(super) fn has_single_entry(&self) -> bool {

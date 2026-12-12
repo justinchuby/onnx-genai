@@ -389,8 +389,8 @@ where
 /// features, not f32 elements. Callbacks must not enter a nested scheduler.
 pub(super) type DecodedShard<'a> = dyn Fn(usize, &mut [f32]) -> Result<()> + Sync + 'a;
 
-/// Default scheduling on the caller's already selected Rayon pool.
-pub(super) fn rayon_decoded_columns(
+/// Reuse native workers unless the caller explicitly selected a Rayon pool.
+pub(super) fn dispatch_decoded_columns(
     columns: &mut [f32],
     rows: usize,
     compute: &DecodedShard<'_>,
@@ -402,11 +402,32 @@ pub(super) fn rayon_decoded_columns(
         return Err(EpError::KernelFailed("decoded projection dispatch requires complete nonempty columns; supply a positive token count dividing the output buffer".into()));
     }
     let features = columns.len() / rows;
-    let per_shard = features.div_ceil(rayon::current_num_threads().max(1));
-    columns
-        .par_chunks_mut(per_shard * rows)
-        .enumerate()
-        .try_for_each(|(shard, output)| compute(shard * per_shard, output))
+    let width = active_projection_pool_width();
+    let per_shard = features.div_ceil(width);
+    if width == 1 {
+        return compute(0, columns);
+    }
+    if in_explicit_rayon_pool() {
+        return columns
+            .par_chunks_mut(per_shard * rows)
+            .enumerate()
+            .try_for_each(|(shard, output)| compute(shard * per_shard, output));
+    }
+    let failure = std::sync::Mutex::new(None);
+    let backend = crate::task_runtime::chunks_mut(columns, per_shard * rows, 1, |shard, output| {
+        if let Err(error) = compute(shard * per_shard, output) {
+            failure.lock().unwrap().get_or_insert(error);
+        }
+    });
+    onnx_runtime_ep_api::record_kernel_variant_stage!(
+        "dispatch",
+        "decoded_projection.dispatch",
+        "backend={backend:?}, rows={rows}, features={features}, planned_width={width}"
+    );
+    match failure.into_inner().unwrap() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn zeroed_f32(context: &str, buffer: &str, elements: usize) -> Result<Vec<f32>> {
@@ -467,8 +488,33 @@ where
     Ok(())
 }
 
+/// Returns `true` only when the calling thread is currently inside an explicit
+/// Rayon worker context (such as a unit test's `rayon::ThreadPool::install`),
+/// and NOT inside a [`crate::task_runtime`] worker.
+///
+/// Production `InferenceSession` and ORT plugin calls execute outside Rayon, so
+/// routing them through [`crate::task_runtime`] keeps one persistent adaptive-spin
+/// worker team across all operators instead of waking a competing Rayon pool.
+#[inline]
+pub(crate) fn in_explicit_rayon_pool() -> bool {
+    rayon::current_thread_index().is_some() && !crate::task_runtime::in_task()
+}
+
+/// Effective worker width for projection planning without prematurely spawning
+/// [`crate::task_runtime`]'s native worker pool during kernel construction.
+#[inline]
+pub(crate) fn active_projection_pool_width() -> usize {
+    if in_explicit_rayon_pool() {
+        rayon::current_num_threads().max(1)
+    } else if crate::task_runtime::in_task() {
+        1
+    } else {
+        crate::task_runtime::planning_width().max(1)
+    }
+}
+
 /// A fixed logical concurrency bound. Tasks carry their exclusive scratch slice;
-/// the Rayon worker that happens to execute a task is irrelevant to ownership.
+/// the worker thread that happens to execute a task is irrelevant to ownership.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DecodedProjectionPlan {
     shards: std::num::NonZeroUsize,
@@ -482,9 +528,14 @@ impl DecodedProjectionPlan {
 
     pub(super) fn for_current_pool(tile: std::num::NonZeroUsize) -> Self {
         Self::new(
-            std::num::NonZeroUsize::new(rayon::current_num_threads().max(1)).unwrap(),
+            std::num::NonZeroUsize::new(active_projection_pool_width()).unwrap(),
             tile,
         )
+    }
+
+    #[inline]
+    pub(super) fn shard_limit(self) -> usize {
+        self.shards.get()
     }
 
     fn geometry(self, rows: usize, k: usize, n: usize) -> Result<(usize, usize, usize)> {
@@ -548,15 +599,15 @@ impl DecodedProjectionPlan {
         })
     }
 
-    /// Partition only this projection's prefix, leaving the rest of a larger
-    /// shared lane untouched. Safe slice borrowing enforces non-overlap.
-    pub(super) fn split_scratch<'s>(
+    /// Validate scratch capacity for `(rows, k, n)` without touching or zero-filling
+    /// backing memory, enabling register-fused kernels to keep workspace contracts intact.
+    pub(super) fn validate_scratch_capacity(
         self,
         rows: usize,
         k: usize,
         n: usize,
-        scratch: &'s mut ProjectionScratch<'_>,
-    ) -> Result<(&'s mut [f32], &'s mut [f32])> {
+        scratch: &ProjectionScratch<'_>,
+    ) -> Result<usize> {
         let [columns, decoded] = self.workspace_elements(rows, k, n)?;
         let elements = columns.checked_add(decoded).ok_or_else(|| EpError::KernelFailed(format!(
             "decoded projection workspace element count overflows for rows={rows}, K={k}, N={n}; reduce projection dimensions"
@@ -567,6 +618,20 @@ impl DecodedProjectionPlan {
                 "decoded projection needs {elements} initialized scratch f32 values for rows={rows}, K={k}, N={n}, received {available}; prepare and pass the matching projection workspace"
             )));
         }
+        Ok(elements)
+    }
+
+    /// Partition only this projection's prefix, leaving the rest of a larger
+    /// shared lane untouched. Safe slice borrowing enforces non-overlap.
+    pub(super) fn split_scratch<'s>(
+        self,
+        rows: usize,
+        k: usize,
+        n: usize,
+        scratch: &'s mut ProjectionScratch<'_>,
+    ) -> Result<(&'s mut [f32], &'s mut [f32])> {
+        let [columns, _] = self.workspace_elements(rows, k, n)?;
+        let elements = self.validate_scratch_capacity(rows, k, n, scratch)?;
         Ok(scratch.initialized_prefix(elements)?.split_at_mut(columns))
     }
 
@@ -613,31 +678,85 @@ impl DecodedProjectionPlan {
         } else {
             &mut *output
         };
-        if tile_elements == 0 {
-            // K=0 needs no decoded storage, but still writes output and bias.
-            columns
-                .par_chunks_mut(per_shard * rows)
-                .enumerate()
-                .try_for_each(|(shard, values)| {
-                    project_shard::<FEATURE_TILE, _>(
-                        input,
-                        rows,
-                        k,
-                        bias,
-                        shard * per_shard,
-                        values,
-                        &mut [],
-                        &make_decoder,
-                        &project,
-                    )
-                })?;
+        if in_explicit_rayon_pool() {
+            if tile_elements == 0 {
+                // K=0 needs no decoded storage, but still writes output and bias.
+                columns
+                    .par_chunks_mut(per_shard * rows)
+                    .enumerate()
+                    .try_for_each(|(shard, values)| {
+                        project_shard::<FEATURE_TILE, _>(
+                            input,
+                            rows,
+                            k,
+                            bias,
+                            shard * per_shard,
+                            values,
+                            &mut [],
+                            &make_decoder,
+                            &project,
+                        )
+                    })?;
+            } else {
+                columns
+                    .par_chunks_mut(per_shard * rows)
+                    .zip(decoded.par_chunks_mut(tile_elements))
+                    .enumerate()
+                    .try_for_each(|(shard, (values, weights))| {
+                        project_shard::<FEATURE_TILE, _>(
+                            input,
+                            rows,
+                            k,
+                            bias,
+                            shard * per_shard,
+                            values,
+                            weights,
+                            &make_decoder,
+                            &project,
+                        )
+                    })?;
+            }
         } else {
-            columns
-                .par_chunks_mut(per_shard * rows)
-                .zip(decoded.par_chunks_mut(tile_elements))
-                .enumerate()
-                .try_for_each(|(shard, (values, weights))| {
-                    project_shard::<FEATURE_TILE, _>(
+            #[derive(Clone, Copy)]
+            struct SendF32Ptr(*mut f32);
+            impl SendF32Ptr {
+                #[inline]
+                fn ptr(self) -> *mut f32 {
+                    self.0
+                }
+            }
+            // SAFETY: Each `shard` index in `0..shards` accesses disjoint slices of
+            // `columns` (`per_shard * rows` stride) and `decoded` (`tile_elements` stride),
+            // and `for_each_range` blocks synchronously before returning.
+            unsafe impl Send for SendF32Ptr {}
+            unsafe impl Sync for SendF32Ptr {}
+
+            let col_len = columns.len();
+            let col_ptr = SendF32Ptr(columns.as_mut_ptr());
+            let dec_ptr = SendF32Ptr(decoded.as_mut_ptr());
+            let shard_elems = per_shard * rows;
+            let err_slot = std::sync::Mutex::new(None::<EpError>);
+
+            crate::task_runtime::for_each_range(shards, 1, |start, end| {
+                for shard in start..end {
+                    let col_off = shard * shard_elems;
+                    let this_col_len = shard_elems.min(col_len.saturating_sub(col_off));
+                    // SAFETY: `shard` is visited by at most one task and slices are disjoint.
+                    let values = unsafe {
+                        std::slice::from_raw_parts_mut(col_ptr.ptr().add(col_off), this_col_len)
+                    };
+                    let weights: &mut [f32] = if tile_elements == 0 {
+                        &mut []
+                    } else {
+                        // SAFETY: `decoded.len() == shards * tile_elements`.
+                        unsafe {
+                            std::slice::from_raw_parts_mut(
+                                dec_ptr.ptr().add(shard * tile_elements),
+                                tile_elements,
+                            )
+                        }
+                    };
+                    if let Err(e) = project_shard::<FEATURE_TILE, _>(
                         input,
                         rows,
                         k,
@@ -647,8 +766,18 @@ impl DecodedProjectionPlan {
                         weights,
                         &make_decoder,
                         &project,
-                    )
-                })?;
+                    ) {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap() {
+                return Err(e);
+            }
         }
         if transpose {
             for (row, target) in output.chunks_exact_mut(n).enumerate() {
@@ -666,6 +795,84 @@ mod tests {
     use super::*;
     use onnx_runtime_ep_api::DevicePtrMut;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn column_dispatch_reuses_native_workers_and_preserves_explicit_and_nested_routes() {
+        fn check(context: impl Fn() + Sync, calls: Option<usize>) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let count = AtomicUsize::new(0);
+            let visits: Vec<_> = (0..257).map(|_| AtomicUsize::new(0)).collect();
+            let mut output = vec![f32::NAN; 257 * 3];
+            dispatch_decoded_columns(&mut output, 3, &|first, values| {
+                context();
+                assert!(values.len().is_multiple_of(3));
+                count.fetch_add(1, Ordering::Relaxed);
+                for visit in &visits[first..first + values.len() / 3] {
+                    assert_eq!(visit.fetch_add(1, Ordering::Relaxed), 0);
+                }
+                for (offset, value) in values.iter_mut().enumerate() {
+                    *value = (first * 3 + offset) as f32;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(output.iter().enumerate().all(|(i, v)| *v == i as f32));
+            assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+            if let Some(calls) = calls {
+                assert_eq!(count.load(Ordering::Relaxed), calls);
+            } else {
+                assert!(count.load(Ordering::Relaxed) > 1);
+            }
+        }
+        let parallel = active_projection_pool_width() > 1;
+        check(
+            || {
+                assert_eq!(crate::task_runtime::in_task(), parallel);
+                assert!(!in_explicit_rayon_pool());
+            },
+            (!parallel).then_some(1),
+        );
+        for width in [1, 3] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap()
+                .install(|| {
+                    check(
+                        || {
+                            assert!(in_explicit_rayon_pool());
+                            assert_eq!(rayon::current_num_threads(), width);
+                        },
+                        (width == 1).then_some(1),
+                    );
+                });
+        }
+        crate::task_runtime::for_each_range(2, 1, |_, _| {
+            let caller = std::thread::current().id();
+            check(|| assert_eq!(std::thread::current().id(), caller), Some(1));
+        });
+        let mut output = vec![0.; 257 * 3];
+        let error = dispatch_decoded_columns(&mut output, 3, &|first, _| {
+            if first == 0 {
+                Err(EpError::KernelFailed(
+                    "injected column failure; supply valid projection weights".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected column failure"));
+        for rows in [0, 2] {
+            assert!(
+                dispatch_decoded_columns(&mut output[..3], rows, &|_, _| panic!(
+                    "invalid columns must fail before callbacks"
+                ))
+                .is_err()
+            );
+        }
+        dispatch_decoded_columns(&mut [], 0, &|_, _| panic!("empty dispatch")).unwrap();
+    }
 
     #[test]
     fn operation_layout_checks_actual_pointer_alignment_and_complete_capacity() {

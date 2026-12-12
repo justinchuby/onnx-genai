@@ -20,9 +20,9 @@
 //! loop iteration) reuses one native session rather than reloading or
 //! re-serializing — observable through [`NativeComponentSet::run_count`].
 //!
-//! The CPU path admits input copies through its explicitly registered Host
-//! provider and retains output Tensor owners without copying their Host
-//! payload. The CUDA path
+//! The CPU path lends ordinary inputs for a synchronous invocation, retaining
+//! allocator-owned staging for heterogeneous plans and private proposals. It
+//! retains output Tensor owners without copying their Host payload. The CUDA path
 //! keeps tensors device-resident end-to-end: a device-resident input `Value` is
 //! bound zero-copy into the native session through an external-memory
 //! [`onnx_runtime_session::DeviceIoBinding`], and each device output
@@ -116,6 +116,11 @@ pub(crate) fn value_to_native_tensor(
     value: &Value,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<Tensor> {
+    ensure_host_input(component, port, value)?;
+    host_value_to_tensor(component, port, value, allocator)
+}
+
+fn ensure_host_input(component: &str, port: &str, value: &Value) -> anyhow::Result<()> {
     if !value.is_host_resident().with_context(|| {
         format!(
             "native workflow component '{component}' could not classify input '{port}' residency"
@@ -129,7 +134,7 @@ pub(crate) fn value_to_native_tensor(
             value.device_id().unwrap_or(-1)
         );
     }
-    host_value_to_tensor(component, port, value, allocator)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -267,8 +272,9 @@ fn native_tensor_to_value_inner(
     // SAFETY: the validated contiguous Host tensor owns at least `bytes`
     // initialized uniquely writable bytes at pointer. Value retains this tensor
     // (and its original funding) until its final alias is dropped. Native
-    // component inputs are copied through their destination allocator, so a
-    // later mutable execution cannot mutate this retained output owner.
+    // input loans end at the synchronous run boundary; borrowed/shared outputs
+    // have detached above, so later input refills or executions cannot mutate
+    // this retained output owner.
     match publication {
         None => unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(tensor.publish())) }
             .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner")),
@@ -283,12 +289,14 @@ fn native_tensor_to_value_inner(
 /// The scoped variant carries its actual Host/process authority; it is not a
 /// boolean exemption from input admission or a promise of persistent backing.
 enum NativeHostInputBinding {
-    Owned,
+    Ordinary,
     Scoped(crate::ProcessorAllocationScope),
 }
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
+    trace: Option<onnx_runtime_tracer::TraceContext>,
+    trace_session_id: onnx_runtime_tracer::TraceSessionId,
     host_allocator: onnx_runtime_session::HostTensorAllocator,
     // Some only for the actual governed ordinary Host payload authority.
     // Explicit unmanaged low-level graphs retain their existing SystemHost path.
@@ -298,7 +306,7 @@ struct NativeComponent {
 }
 
 /// CPU bridge ownership is selected by the actual invocation protocol.
-/// Ordinary completed workflows may reuse their copied input storage; proposer
+/// Ordinary completed workflows may reuse executor-owned fallback storage; proposer
 /// copies are private scratch and never become a published proposal payload.
 #[derive(Clone, Copy)]
 pub(super) enum NativeHostInvocationStorage {
@@ -602,6 +610,17 @@ impl NativeComponentSet {
                      was not present in the package's component model files"
                 )
             })?;
+            let _span = native
+                .trace
+                .as_ref()
+                .filter(|trace| trace.is_enabled())
+                .map(|trace| {
+                    trace.span("native.component", "workflow").with_args(
+                        onnx_runtime_tracer::Args::new()
+                            .with("component", component)
+                            .with("component_session", native.trace_session_id.get()),
+                    )
+                });
             match cuda_ordinal {
                 // A CUDA native device keeps intermediate and loop-carried/state
                 // tensors device-resident across the component boundary.
@@ -654,8 +673,8 @@ impl NativeComponentSet {
     }
 }
 
-/// CPU path: admit input copies through the actual session allocator and
-/// transfer output tensor ownership into immutable workflow values.
+/// CPU path: lend eligible ordinary inputs for the synchronous run, preserving
+/// private input copies and independently writable output owners.
 fn run_native_component_host(
     component: &str,
     native: &mut NativeComponent,
@@ -664,22 +683,72 @@ fn run_native_component_host(
     input_lifetime: NativeHostInvocationStorage,
     private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
-    let allocator = &native.host_allocator;
-    let inputs = resolved
+    let trace = native.trace.as_ref().filter(|trace| trace.is_enabled());
+    let input_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.input_bridge", "workflow"));
+    let borrow_inputs = matches!(
+        input_lifetime,
+        NativeHostInvocationStorage::CompletedReusable
+    ) && matches!(
+        &native.host_input_lifetime,
+        NativeHostInputBinding::Ordinary
+    ) && private_host_funding.is_none()
+        && native.session.device_id().is_host_accessible()
+        && native.session.heterogeneous_placement_report().is_none();
+    let shapes = if borrow_inputs {
+        resolved
+            .iter()
+            .map(|(port, value)| native_shape(component, port, value.shape()))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let borrowed = resolved
         .iter()
-        .map(|(port, value)| {
-            Ok(((*port).to_string(), {
-                let tensor = value_to_native_tensor(component, port, value, allocator)?;
-                #[cfg(test)]
-                observe_host_tensor("copied-input", component, port, &tensor);
-                onnx_runtime_session::PendingHostTensor::new(tensor)
-            }))
+        .zip(&shapes)
+        .map(|((port, value), shape)| {
+            ensure_host_input(component, port, value)?;
+            let bytes = value.as_raw_bytes().with_context(|| {
+                format!("native workflow component '{component}' could not read input '{port}' bytes")
+            })?;
+            Ok((
+                *port,
+                onnx_runtime_session::HostTensorRef::new(value.dtype(), shape, bytes).with_context(
+                    || format!("native workflow component '{component}' could not borrow input '{port}'; supply contiguous fixed-width Host tensor bytes matching its shape"),
+                )?,
+            ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let allocator = &native.host_allocator;
+    let inputs = if borrow_inputs {
+        Vec::new()
+    } else {
+        resolved
+            .iter()
+            .map(|(port, value)| {
+                Ok(((*port).to_string(), {
+                    let tensor = value_to_native_tensor(component, port, value, allocator)?;
+                    #[cfg(test)]
+                    observe_host_tensor("copied-input", component, port, &tensor);
+                    onnx_runtime_session::PendingHostTensor::new(tensor)
+                }))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    drop(input_span);
+    // Synchronous caller wall, including binding/arena setup and retirement;
+    // nested op spans are inclusive dispatch intervals, not worker CPU time.
+    let session_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.session", "workflow"));
     let active = observation.map(super::execution_observation::ProviderObservation::start);
     let outputs = match private_host_funding {
         None => (match &native.host_input_lifetime {
-        NativeHostInputBinding::Owned => {
+        NativeHostInputBinding::Ordinary if borrow_inputs => {
+            native.session.run_scoped_host_inputs(&borrowed)
+        }
+        NativeHostInputBinding::Ordinary => {
             let input_refs: Vec<(&str,&Tensor)> = inputs.iter().map(|(port,tensor)|(port.as_str(),tensor.tensor())).collect();
             native.session.run(&input_refs)
         }
@@ -754,6 +823,10 @@ fn run_native_component_host(
     if let Some(active) = active {
         active.completed();
     }
+    drop(session_span);
+    let _output_span = trace
+        .as_ref()
+        .map(|trace| trace.span("native.output_bridge", "workflow"));
 
     anyhow::ensure!(
         outputs.len() == native.output_names.len(),
@@ -1308,14 +1381,20 @@ fn load_native_component(
                 .execution_provider(Arc::new(ep));
         }
     }
-    let session = builder.build().with_context(|| {
+    let mut session = builder.build().with_context(|| {
         format!(
             "Native workflow component '{component}' failed to build its admitted graph; inspect the causal graph/input/source error and select an execution provider supporting its declared operators"
         )
     })?;
+    let trace = crate::runtime_trace::context();
+    if let Some(trace) = &trace {
+        session.set_trace_context(trace.clone());
+    }
     let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
     Ok(NativeComponent {
-        host_input_lifetime: NativeHostInputBinding::Owned,
+        trace,
+        trace_session_id: onnx_runtime_tracer::TraceSessionId::next(),
+        host_input_lifetime: NativeHostInputBinding::Ordinary,
         session,
         host_allocator,
         private_host_funding,
@@ -1377,7 +1456,7 @@ impl NativeProposerGraph {
         let scope = physical.semantic_payload_scope()?.clone();
         for component in physical.components.components.values_mut() {
             match &component.host_input_lifetime {
-                NativeHostInputBinding::Owned => {
+                NativeHostInputBinding::Ordinary => {
                     component.host_input_lifetime = NativeHostInputBinding::Scoped(scope.clone())
                 }
                 NativeHostInputBinding::Scoped(existing) => anyhow::ensure!(

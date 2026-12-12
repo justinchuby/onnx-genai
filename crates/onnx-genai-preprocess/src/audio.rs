@@ -10,7 +10,12 @@ use rustfft::{Fft, FftPlanner};
 
 mod audio_format;
 mod opus;
+mod streaming;
 pub use onnx_genai_symphonia_isomp4::PacketStagingLimit as Mp4PacketStagingLimit;
+pub use streaming::{
+    StreamingIstft, StreamingIstftConfig, StreamingIstftState, StreamingLogMel,
+    StreamingLogMelState,
+};
 
 // One private content probe; maintain Ogg/Matroska clocks, never global codecs.
 fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
@@ -260,14 +265,17 @@ impl MelLogarithm {
 pub enum CenterPadding {
     Reflect,
     Zero,
+    /// No centering: the first complete window starts at sample zero.
+    None,
 }
 impl CenterPadding {
     fn from_declared(value: Option<&str>) -> Result<Self, AudioPreprocessError> {
         match value {
             None | Some("reflect") => Ok(Self::Reflect),
             Some("zero") => Ok(Self::Zero),
+            Some("none") => Ok(Self::None),
             other => Err(AudioPreprocessError::InvalidConfig(format!(
-                "center_padding {other:?} is unsupported; declare reflect or zero"
+                "center_padding {other:?} is unsupported; declare reflect, zero or none"
             ))),
         }
     }
@@ -378,7 +386,7 @@ impl AnalysisWindow {
     }
 }
 
-/// Shared centered FFT analysis. The compiled window, boundary and projection
+/// Shared FFT analysis. The compiled window, centering, boundary and projection
 /// are explicit; log-mel keeps its power projection and declared window.
 struct SpectrumAnalysis {
     n_fft: usize,
@@ -417,6 +425,13 @@ impl SpectrumAnalysis {
                 "spectral analysis requires n_fft >= 2, positive hop_length and 1 <= win_length <= n_fft; got n_fft={n_fft}, hop_length={hop_length}, win_length={win_length}; correct the declared analysis geometry"
             )));
         }
+        if center_padding == CenterPadding::None
+            && frame_count != AnalysisFrameCount::CompleteWindows
+        {
+            return Err(AudioPreprocessError::InvalidConfig(
+                "uncentered analysis requires frame_count=complete_windows; declare complete_windows with center_padding=none".into(),
+            ));
+        }
         let mut window = Vec::new();
         window.try_reserve_exact(n_fft).map_err(|error| {
             AudioPreprocessError::InvalidConfig(format!(
@@ -441,6 +456,13 @@ impl SpectrumAnalysis {
         self.n_fft / 2 + 1
     }
     fn frames(&self, samples: &[f32]) -> usize {
+        if self.center_padding == CenterPadding::None {
+            return if samples.len() < self.n_fft {
+                0
+            } else {
+                (samples.len() - self.n_fft) / self.hop_length + 1
+            };
+        }
         match self.frame_count {
             AnalysisFrameCount::HopFloor => samples.len() / self.hop_length,
             AnalysisFrameCount::CompleteWindows => {
@@ -511,11 +533,15 @@ impl SpectrumAnalysis {
         for frame in 0..self.frames(samples) {
             let frame_start = frame * self.hop_length;
             for (index, value) in fft_buffer.iter_mut().enumerate() {
-                let sample_index =
-                    frame_start as isize + index as isize - (self.n_fft / 2) as isize;
+                let center = if self.center_padding == CenterPadding::None {
+                    0
+                } else {
+                    self.n_fft / 2
+                };
+                let sample_index = frame_start as isize + index as isize - center as isize;
                 let sample = match self.center_padding {
                     CenterPadding::Reflect => reflected_sample(samples, sample_index),
-                    CenterPadding::Zero => usize::try_from(sample_index)
+                    CenterPadding::Zero | CenterPadding::None => usize::try_from(sample_index)
                         .ok()
                         .and_then(|index| samples.get(index))
                         .copied()
@@ -771,6 +797,13 @@ impl LogMelExtractor {
         &self,
         frames: std::num::NonZeroUsize,
     ) -> Result<usize, AudioPreprocessError> {
+        if self.analysis.center_padding == CenterPadding::None {
+            return (frames.get() - 1).checked_mul(self.analysis.hop_length)
+                .and_then(|n| n.checked_add(self.analysis.n_fft))
+                .ok_or_else(|| AudioPreprocessError::InvalidConfig(
+                    "uncentered frame window exceeds host indexing; reduce the frame count or FFT geometry".into(),
+                ));
+        }
         let samples = frames.get().checked_mul(self.analysis.hop_length)
             .ok_or_else(|| AudioPreprocessError::InvalidConfig(
                 "requested frames times analysis hop overflows the waveform window; reduce the frame count or hop".into()

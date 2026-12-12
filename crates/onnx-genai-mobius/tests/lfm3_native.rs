@@ -6,6 +6,8 @@ use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
+#[path = "support/native_projection_inventory.rs"]
+mod projection_inventory;
 #[path = "support/admitted_gguf_source.rs"]
 mod source;
 #[path = "support/build_gguf_lora.rs"]
@@ -166,7 +168,12 @@ impl Fixture {
         &self.values[&format!("blk.{layer}.{role}.weight")]
     }
 
-    fn expected(&self, end: usize, local_window: usize) -> BTreeMap<String, Vec<f32>> {
+    fn expected(
+        &self,
+        end: usize,
+        local_window: usize,
+        cache_dtype: DataType,
+    ) -> BTreeMap<String, Vec<f32>> {
         let mut outputs = BTreeMap::<String, Vec<f32>>::new();
         let mut history = [[0.; KERNEL - 1]; H];
         let mut cache: [[Vec<f32>; 2]; 2] = std::array::from_fn(|_| [vec![], vec![]]);
@@ -220,8 +227,14 @@ impl Fixture {
                         r
                     };
                     let [keys, vals] = &mut cache[i - 1];
-                    keys.extend(rotate(&k, norm("attn_k_norm")));
-                    vals.extend(v);
+                    let store = |value| match cache_dtype {
+                        DataType::Float32 => value,
+                        DataType::Float16 => half::f16::from_f32(value).to_f32(),
+                        DataType::BFloat16 => half::bf16::from_f32(value).to_f32(),
+                        other => panic!("unsupported scalar KV storage {other:?}"),
+                    };
+                    keys.extend(rotate(&k, norm("attn_k_norm")).into_iter().map(store));
+                    vals.extend(v.into_iter().map(store));
                     let gate = matvec(norm("attn_gate"), &h);
                     let context = q
                         .chunks_exact(d)
@@ -287,8 +300,17 @@ impl Fixture {
             history.into_iter().flatten().collect(),
         );
         for (i, [k, v]) in cache.into_iter().enumerate() {
-            outputs.insert(format!("present.{}.key", i + 1), k);
-            outputs.insert(format!("present.{}.value", i + 1), v);
+            for (role, values) in [("key", k), ("value", v)] {
+                if i == 1 {
+                    let retained = values.len().min(local_window * 6);
+                    outputs.insert(
+                        format!("present_state.{}.{}", i + 1, role),
+                        values[values.len() - retained..].to_vec(),
+                    );
+                } else {
+                    outputs.insert(format!("present.{}.{}", i + 1, role), values);
+                }
+            }
         }
         outputs
     }
@@ -325,10 +347,40 @@ fn options() -> BuildOptions {
     }
 }
 
+fn tensor_values(tensor: &Tensor) -> Vec<f32> {
+    match tensor.dtype {
+        DataType::Float32 => tensor.to_vec_f32(),
+        DataType::Float16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        DataType::BFloat16 => tensor
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        other => panic!("unexpected Native output dtype {other:?}"),
+    }
+}
+
 #[test]
 fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weights() {
-    for packed in [false, true] {
-        let fixture = Fixture::new(packed);
+    for (cache_dtype, packed, window) in [DataType::Float32, DataType::Float16, DataType::BFloat16]
+        .into_iter()
+        .flat_map(|dtype| {
+            [false, true].into_iter().flat_map(move |packed| {
+                [1, WINDOW, IDS.len() + 1].map(move |window| (dtype, packed, window))
+            })
+        })
+    {
+        let mut fixture = Fixture::new(packed);
+        fixture
+            .facts
+            .iter_mut()
+            .find(|f| f.0 == "lfm3.attention.sliding_window")
+            .unwrap()
+            .2 = (window as u32).to_le_bytes().to_vec();
         let bytes = fixture.bytes();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("original.gguf");
@@ -341,9 +393,60 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             || Ok(()),
         )
         .unwrap();
-        let built = gguf::build(&group, options()).unwrap();
+        let built = gguf::build(
+            &group,
+            BuildOptions {
+                cache_dtype,
+                ..options()
+            },
+        )
+        .unwrap();
         assert_eq!(built.max_sequence_length, 8);
         assert_eq!(built.decoder.state_groups.len(), 3);
+        for (i, group) in built.decoder.state_groups.iter().enumerate() {
+            let dtype = if i == 0 {
+                "float32"
+            } else {
+                match cache_dtype {
+                    DataType::Float32 => "float32",
+                    DataType::Float16 => "float16",
+                    DataType::BFloat16 => "bfloat16",
+                    _ => unreachable!(),
+                }
+            };
+            for port in &group.ports {
+                assert_eq!(port.contract.dtype, dtype);
+                assert_eq!(port.initializer.as_ref().unwrap().contract.dtype, dtype);
+            }
+        }
+        let metadata = onnx_genai_mobius::metadata::decoder_metadata(
+            built.decoder.clone(),
+            0,
+            &built.graph_info().unwrap(),
+            onnx_genai_metadata::ComponentImplementation::Graph,
+            built.metadata_facts(),
+            &onnx_genai_metadata::TokenFacts {
+                eos_token_id: vec![3],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let metadata = metadata.into_metadata();
+        onnx_genai_metadata::validate_metadata(&metadata).unwrap();
+        let local = &built.decoder.state_groups[2];
+        assert_eq!(
+            local.update,
+            Some(onnx_genai_metadata::StateUpdate::Replace)
+        );
+        assert!(!local.reuse.prefix_reusable);
+        assert!(local.ports.iter().all(|p| {
+            p.role.is_none()
+                && p.maximum_extent == Some(window)
+                && matches!(
+                    p.recurrence,
+                    onnx_genai_metadata::ShapeRecurrence::Bounded { axis: 2, .. }
+                )
+        }));
         assert!(
             built
                 .decoder
@@ -360,6 +463,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             .option("optimization", "none")
             .build()
             .unwrap();
+        projection_inventory::record("fixture_backbone", &session);
         if packed {
             assert!(
                 session
@@ -378,15 +482,17 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             );
         }
         let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
-        let full = fixture.expected(IDS.len(), WINDOW);
-        let no_window = fixture.expected(IDS.len(), IDS.len());
-        assert!(
-            full["logits"]
-                .iter()
-                .zip(&no_window["logits"])
-                .any(|(a, b)| (a - b).abs() > 0.001),
-            "oracle must discriminate omission of the window"
-        );
+        let full = fixture.expected(IDS.len(), window, cache_dtype);
+        let no_window = fixture.expected(IDS.len(), IDS.len(), cache_dtype);
+        if window < IDS.len() {
+            assert!(
+                full["logits"]
+                    .iter()
+                    .zip(&no_window["logits"])
+                    .any(|(a, b)| (a - b).abs() > 0.001),
+                "oracle must discriminate omission of window {window}"
+            );
+        }
         for chunks in [&[5][..], &[2, 1, 2][..], &[1, 1, 1, 1, 1][..]] {
             let mut carry = BTreeMap::from([(
                 "past_state.0.shortconv".to_owned(),
@@ -395,8 +501,12 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             for (i, d) in [(1, 4), (2, 6)] {
                 for role in ["key", "value"] {
                     carry.insert(
-                        format!("past_key_values.{i}.{role}"),
-                        Tensor::zeros(DataType::Float32, vec![1, 1, 0, d]).unwrap(),
+                        if i == 2 {
+                            format!("past_state.{i}.{role}")
+                        } else {
+                            format!("past_key_values.{i}.{role}")
+                        },
+                        Tensor::zeros(cache_dtype, vec![1, 1, 0, d]).unwrap(),
                     );
                 }
             }
@@ -413,7 +523,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                     .cloned()
                     .zip(session.run(&inputs).unwrap())
                     .collect();
-                let expected = fixture.expected(end, WINDOW);
+                let expected = fixture.expected(end, window, cache_dtype);
                 assert_eq!(expected.len(), actual.len());
                 for (name, tensor) in actual {
                     let e = &expected[&name];
@@ -422,13 +532,22 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                         "last_hidden_state" => &e[start * H..],
                         _ => &e[..],
                     };
-                    let a = tensor.try_as_slice_f32().unwrap();
+                    let expected_dtype = if name == "logits"
+                        || name == "last_hidden_state"
+                        || name.ends_with("shortconv")
+                    {
+                        DataType::Float32
+                    } else {
+                        cache_dtype
+                    };
+                    assert_eq!(tensor.dtype, expected_dtype, "{name}");
+                    let a = tensor_values(&tensor);
                     assert_eq!(a.len(), e.len(), "{name}");
                     for (i, (&a, &e)) in a.iter().zip(e).enumerate() {
                         let tolerance = if packed { 0.025 } else { 0.0004 };
                         assert!(
                             (a - e).abs() <= tolerance * (1. + e.abs()),
-                            "{name}[{i}] at {start}..{end}, packed={packed}: Native {a}, scalar {e}"
+                            "{name}[{i}] at {start}..{end}, packed={packed}, cache={cache_dtype:?}: Native {a}, scalar {e}"
                         );
                     }
                     if let Some(state) = name.strip_prefix("present_state.") {
@@ -475,13 +594,49 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
         .unwrap();
     field.2[12] = 1;
     assert!(inspect(&bad_window).contains("layer 0 is short convolution"));
+
+    let fixture = Fixture::new(false);
+    let bytes = fixture.bytes();
+    let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
+    for cache_dtype in [DataType::Int8, DataType::Float64] {
+        let error = gguf::inspect_headers(
+            &index,
+            BuildOptions {
+                cache_dtype,
+                ..options()
+            },
+            None,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("select Float32, Float16 or BFloat16 attention KV storage"));
+        assert!(error.contains("short-convolution history remains Float32"));
+    }
 }
 
 #[test]
 #[ignore = "requires the original LiquidAI LFM3-1.7B Q4_K_M checkpoint in LFM3_GGUF"]
 fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
     let path = std::env::var_os("LFM3_GGUF").expect("set LFM3_GGUF to the original vendor file");
-    let original = source::open(std::path::Path::new(&path));
+    vendor_lfm3(std::path::Path::new(&path), Some([38362, 1007, 1007]), None);
+}
+
+#[test]
+#[ignore = "requires the original LiquidAI LFM3-Omni-2B Q4_K_M backbone in LFM3_OMNI_GGUF"]
+fn vendor_lfm3_omni_backbone_prefill_and_cached_decode_keep_weights_packed() {
+    let path = std::env::var_os("LFM3_OMNI_GGUF")
+        .expect("set LFM3_OMNI_GGUF to the original Omni backbone, not its mmproj");
+    let oracle = std::env::var_os("LFM3_OMNI_ORACLE_DIR").map(std::path::PathBuf::from);
+    vendor_lfm3(std::path::Path::new(&path), None, oracle.as_deref());
+}
+
+fn vendor_lfm3(
+    path: &std::path::Path,
+    reference_tokens: Option<[usize; 3]>,
+    oracle: Option<&std::path::Path>,
+) {
+    let original = source::open(path);
     let group = AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&original),
         1,
@@ -522,6 +677,7 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
     for (_, node) in session.graph().nodes.iter() {
         *counts.entry(node.op_type.as_str()).or_insert(0) += 1;
     }
+    projection_inventory::record("backbone_and_head", &session);
     assert_eq!(counts.get("BlockQuantizedMatMul"), Some(&154));
     assert_eq!(counts.get("DequantizePackedGather"), Some(&1));
     assert!(!counts.contains_key("DequantizePacked"));
@@ -556,6 +712,48 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
         .collect();
     let decode = turn(&[1007], 2, &cached);
     let full = turn(&[1000, 1007, 1007], 0, &initial());
+    if let Some(dir) = oracle {
+        let ids: Vec<i64> =
+            serde_json::from_slice(&std::fs::read(dir.join("reference-input-ids.json")).unwrap())
+                .unwrap();
+        let actual = turn(&ids, 0, &initial());
+        let hidden = actual["last_hidden_state"].try_as_slice_f32().unwrap();
+        let reference = std::fs::read(dir.join("reference-hidden.f32")).unwrap();
+        let reference: Vec<_> = reference
+            .chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        assert_eq!(hidden.len(), reference.len());
+        let dot = hidden
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum::<f64>();
+        let norm = |data: &[f32]| {
+            data.iter()
+                .map(|v| f64::from(*v).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let similarity = dot / (norm(hidden) * norm(&reference));
+        let maximum_error = hidden
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        eprintln!(
+            "independent original backbone hidden cosine={similarity}, max_error={maximum_error}"
+        );
+        std::fs::write(
+            dir.join("native-hidden.f32"),
+            hidden
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(similarity > 0.999, "original backbone reference mismatch");
+    }
     for (name, tensor) in &decode {
         let a = tensor.try_as_slice_f32().unwrap();
         let f = full[name].try_as_slice_f32().unwrap();
@@ -581,12 +779,15 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
             "{name}: cached-vs-recomputed max absolute delta {max}"
         );
     }
-    // llama.cpp CPU b12970, same GGUF and token histories, F32 KV.
-    for (label, result, reference) in [
-        ("prefill", &prefill, 38362),
-        ("decode", &decode, 1007),
-        ("recomputed", &full, 1007),
-    ] {
+    // Text-only reference tokens are not an accuracy oracle for an Omni checkpoint.
+    for (index, (label, result)) in [
+        ("prefill", &prefill),
+        ("decode", &decode),
+        ("recomputed", &full),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let logits = result["logits"]
             .try_as_slice_f32()
             .unwrap()
@@ -599,6 +800,10 @@ fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .unwrap();
         assert!(logits.iter().all(|x| x.is_finite()));
-        assert_eq!(best, reference, "{label} greedy token");
+        if let Some(reference) = reference_tokens {
+            // llama.cpp CPU b12970, original LFM3-1.7B Q4_K_M, F32 KV.
+            assert_eq!(best, reference[index], "{label} greedy token");
+        }
+        eprintln!("{label}: greedy token {best}, packed Native CPU");
     }
 }

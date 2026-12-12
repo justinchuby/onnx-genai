@@ -37,24 +37,30 @@
 //!
 //! ## Supported vs. unimplemented
 //!
-//! * dtype: **f32 only** for v1 (matches the crate's other reference kernels;
-//!   f16/bf16 is a follow-up — see the crate dtype-coverage effort). Non-f32
-//!   Q/K/V error actionably.
+//! * Arithmetic/softmax use f32. The private storage-aware lowering retains
+//!   Float32 Q/Y and independently typed Float32/Float16/BFloat16 K/V without
+//!   changing the standard operator's type contract.
 //! * `qk_matmul_output_mode`: modes **0, 1, 2, 3** implemented per spec; any
 //!   other value errors.
 
 use onnx_runtime_ep_api::{
-    EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
+    EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
+    WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
 };
+use onnx_runtime_ir::storage_attention::Metadata as StorageMetadata;
 use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
 use super::sdpa::{
-    AttnBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors, sdpa_f32,
-    sdpa_f32_windowed,
+    AttnBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors, StoragePlan,
+    StorageTensors, sdpa_f32, sdpa_f32_windowed, sdpa_storage,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+
+pub(super) mod storage;
+#[cfg(test)]
+mod storage_tests;
 
 /// f32 standard-`Attention` kernel carrying the resolved attributes.
 pub struct AttentionKernel {
@@ -70,6 +76,7 @@ pub struct AttentionKernel {
     /// The registered schema revision this kernel serves (23, 24 or 25).
     /// Controls `nonpad_kv_seqlen` acceptance (opset 24+ only).
     since_version: u32,
+    storage: Option<StorageMetadata>,
 }
 
 /// Factory for [`AttentionKernel`], reading the standard-`Attention` attributes.
@@ -143,7 +150,47 @@ fn attributes_from_node(
         qk_matmul_output_mode,
         softcap,
         since_version,
+        storage: None,
     })
+}
+
+pub struct StorageAttentionFactory;
+
+impl KernelFactory for StorageAttentionFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        shapes: &[onnx_runtime_ir::Shape],
+        input_dtypes: &[DataType],
+    ) -> Option<String> {
+        let metadata = match StorageMetadata::from_node(node) {
+            Ok(metadata) => metadata,
+            Err(reason) => return Some(reason),
+        };
+        if let Some(reason) = unsupported_reason(
+            node,
+            u64::from(metadata.source_opset),
+            shapes.first().map(Vec::len),
+        ) {
+            return Some(reason);
+        }
+        onnx_runtime_ir::storage_attention::validate_input_types(node, |index| {
+            input_dtypes.get(index).copied()
+        })
+        .err()
+    }
+
+    fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let metadata = StorageMetadata::from_node(node).map_err(EpError::KernelFailed)?;
+        let mut kernel = attributes_from_node(
+            node,
+            metadata.source_opset,
+            input_shapes.first().map(Vec::len),
+        )?;
+        kernel.storage = Some(metadata);
+        Ok(Box::new(kernel))
+    }
 }
 
 impl KernelFactory for AttentionFactory {
@@ -205,6 +252,99 @@ struct Bhsd {
     heads: usize,
     seq: usize,
     dim: usize,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep borrowed KV views on the stack, avoiding a decode-path allocation"
+)]
+enum AttentionKv<'a> {
+    Dense {
+        key: Bhsd,
+        value: Bhsd,
+    },
+    Storage {
+        key: storage::Cache<'a>,
+        value: storage::Cache<'a>,
+        compute: onnx_runtime_ir::storage_attention::KvComputePrecision,
+    },
+}
+
+impl<'a> AttentionKv<'a> {
+    fn new(
+        key: &'a TensorView<'_>,
+        value: &'a TensorView<'_>,
+        past: Option<(&'a TensorView<'_>, &'a TensorView<'_>)>,
+        heads: Option<usize>,
+        metadata: Option<StorageMetadata>,
+    ) -> Result<(Self, usize)> {
+        if let Some(metadata) = metadata {
+            let key = storage::Cache::new(key, past.map(|pair| pair.0), "K", heads)?;
+            let value = storage::Cache::new(value, past.map(|pair| pair.1), "V", heads)?;
+            let past_seq = key.past_seq();
+            if past_seq != value.past_seq() {
+                return Err(EpError::KernelFailed(
+                    "StorageAttention: past K/V sequence lengths differ; bind paired histories from the same conversation step".into(),
+                ));
+            }
+            return Ok((
+                Self::Storage {
+                    key,
+                    value,
+                    compute: metadata.compute,
+                },
+                past_seq,
+            ));
+        }
+        let key = to_bhsd(key, "K", heads)?;
+        let value = to_bhsd(value, "V", heads)?;
+        let past_key = past
+            .map(|pair| to_bhsd(pair.0, "past_key", heads))
+            .transpose()?;
+        let past_value = past
+            .map(|pair| to_bhsd(pair.1, "past_value", heads))
+            .transpose()?;
+        let past_seq = past_key.as_ref().map_or(0, |past| past.seq);
+        Ok((
+            Self::Dense {
+                key: concat_cache(past_key.as_ref(), &key, "key")?,
+                value: concat_cache(past_value.as_ref(), &value, "value")?,
+            },
+            past_seq,
+        ))
+    }
+
+    fn shapes(&self) -> ([usize; 4], [usize; 4]) {
+        match self {
+            Self::Dense { key, value } => (
+                [key.batch, key.heads, key.seq, key.dim],
+                [value.batch, value.heads, value.seq, value.dim],
+            ),
+            Self::Storage { key, value, .. } => (key.shape(), value.shape()),
+        }
+    }
+
+    fn write_present(&self, outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        match self {
+            Self::Dense { key, value } => {
+                if outputs.len() >= 2 {
+                    write_dense_f32_narrow("Attention", &mut outputs[1], &key.data)?;
+                }
+                if outputs.len() >= 3 {
+                    write_dense_f32_narrow("Attention", &mut outputs[2], &value.data)?;
+                }
+            }
+            Self::Storage { key, value, .. } => {
+                if outputs.len() >= 2 {
+                    key.write_present(&mut outputs[1])?;
+                }
+                if outputs.len() >= 3 {
+                    value.write_present(&mut outputs[2])?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Materialize a Q/K/V input into a dense `[batch, heads, seq, dim]` f32 buffer.
@@ -469,9 +609,60 @@ impl AttnBias for WindowMaskBias<'_> {
     }
 }
 
-impl Kernel for AttentionKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+impl AttentionKernel {
+    fn storage_plan(&self, inputs: &[TensorMetadata<'_>], capture: bool) -> Result<StoragePlan> {
+        if inputs.len() < 3 || inputs[..3].iter().any(|input| !input.present) {
+            return Err(EpError::KernelFailed(
+                "StorageAttention: workspace preparation requires present Q, K and V metadata; bind all three operands before preparing the operation".into()
+            ));
+        }
+        validate_attention_head_attributes(
+            u64::from(self.since_version),
+            Some(inputs[0].shape.len()),
+            self.q_num_heads.is_some(),
+            self.kv_num_heads.is_some(),
+        )?;
+        let q = storage::tensor_shape(inputs[0].shape, "Q", self.q_num_heads)?.0;
+        let has_key = inputs.get(4).is_some_and(|input| input.present);
+        let has_value = inputs.get(5).is_some_and(|input| input.present);
+        if has_key != has_value {
+            return Err(EpError::KernelFailed(
+                "StorageAttention: past_key/past_value metadata must be paired; bind both caches or omit both before workspace preparation".into()
+            ));
+        }
+        let cache_shape = |slot: usize, past: usize, name: &str| {
+            let current = storage::tensor_shape(inputs[slot].shape, name, self.kv_num_heads)?.0;
+            let previous = if has_key {
+                if inputs[slot].dtype != inputs[past].dtype {
+                    return Err(EpError::KernelFailed(format!(
+                        "StorageAttention: {name} and past cache dtypes {:?}/{:?} differ; retain the configured history dtype before workspace preparation",
+                        inputs[slot].dtype, inputs[past].dtype
+                    )));
+                }
+                Some(storage::tensor_shape(inputs[past].shape, name, self.kv_num_heads)?.0)
+            } else {
+                None
+            };
+            storage::joined_shape(current, previous, name)
+        };
+        StoragePlan::new(q, cache_shape(1, 4, "K")?, cache_shape(2, 5, "V")?, capture)
+    }
+
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
+        if self.storage.is_some()
+            && (inputs[0].dtype != DataType::Float32 || outputs[0].dtype != DataType::Float32)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "StorageAttention: Q/Y must remain Float32, got {:?}/{:?}; narrow K/V storage without narrowing query arithmetic",
+                inputs[0].dtype, outputs[0].dtype
+            )));
+        }
 
         let q_rank = inputs[0].shape.len();
         validate_attention_head_attributes(
@@ -481,8 +672,6 @@ impl Kernel for AttentionKernel {
             self.kv_num_heads.is_some(),
         )?;
         let q = to_bhsd(&inputs[0], "Q", self.q_num_heads)?;
-        let k_cur = to_bhsd(&inputs[1], "K", self.kv_num_heads)?;
-        let v_cur = to_bhsd(&inputs[2], "V", self.kv_num_heads)?;
 
         // Optional past KV cache (inputs 4 and 5). They must be used together.
         // Presence is decided by input-slot binding (a null "absent" view for an
@@ -496,17 +685,6 @@ impl Kernel for AttentionKernel {
                 "Attention: past_key and past_value must be provided together".into(),
             ));
         }
-        let past_key = if has_past_key {
-            Some(to_bhsd(&inputs[4], "past_key", self.kv_num_heads)?)
-        } else {
-            None
-        };
-        let past_value = if has_past_value {
-            Some(to_bhsd(&inputs[5], "past_value", self.kv_num_heads)?)
-        } else {
-            None
-        };
-        let past_seq = past_key.as_ref().map(|p| p.seq).unwrap_or(0);
 
         // `nonpad_kv_seqlen` (7th input, opset 24+): per-batch count of valid
         // (non-padding) KV tokens, used when the KV cache lives outside the op.
@@ -541,34 +719,42 @@ impl Kernel for AttentionKernel {
             None
         };
 
-        // present_key/value = concat(past, current) along the sequence axis.
-        let key = concat_cache(past_key.as_ref(), &k_cur, "key")?;
-        let value = concat_cache(past_value.as_ref(), &v_cur, "value")?;
+        let (operands, past_seq) = AttentionKv::new(
+            &inputs[1],
+            &inputs[2],
+            has_past_key.then(|| (&inputs[4], &inputs[5])),
+            self.kv_num_heads,
+            self.storage,
+        )?;
+        let (
+            [key_batch, kv_heads, total_seq, key_dim],
+            [value_batch, value_heads, value_seq, v_head_size],
+        ) = operands.shapes();
 
         let batch = q.batch;
         let q_heads = q.heads;
         let q_seq = q.seq;
         let head_size = q.dim;
-        let kv_heads = key.heads;
-        let total_seq = key.seq;
-        let v_head_size = value.dim;
 
-        if key.dim != head_size {
+        if key_dim != head_size {
             return Err(EpError::KernelFailed(format!(
-                "Attention: Q head_size {head_size} != K head_size {}",
-                key.dim
+                "Attention: Q head_size {head_size} != K head_size {key_dim}"
             )));
         }
-        if value.seq != total_seq {
+        if value_seq != total_seq {
             return Err(EpError::KernelFailed(format!(
-                "Attention: present_key seq {total_seq} != present_value seq {}",
-                value.seq
+                "Attention: present_key seq {total_seq} != present_value seq {value_seq}"
             )));
         }
-        if key.batch != batch || value.batch != batch {
+        if key_batch != batch || value_batch != batch {
             return Err(EpError::KernelFailed(
                 "Attention: Q, K, V must share the batch dimension".into(),
             ));
+        }
+        if value_heads != kv_heads {
+            return Err(EpError::KernelFailed(format!(
+                "Attention: K/V head counts differ ({kv_heads}/{value_heads}); bind the same KV-head geometry for both operands"
+            )));
         }
         if kv_heads == 0 || q_heads % kv_heads != 0 {
             return Err(EpError::KernelFailed(format!(
@@ -694,19 +880,6 @@ impl Kernel for AttentionKernel {
             past_seq: 0,
             causal_fill: f32::NEG_INFINITY,
         };
-        let tensors = SdpaTensors {
-            q: &q.data,
-            k: &key.data,
-            v: &value.data,
-            batch,
-            num_heads: q_heads,
-            num_kv_heads: kv_heads,
-            q_seq,
-            kv_seq: total_seq,
-            head_size,
-            v_head_size,
-        };
-
         let mut y = vec![0.0f32; batch * q_heads * q_seq * v_head_size];
         // qk_matmul_output buffer, produced only when a 4th output is present.
         // `qk_matmul_output_mode` has the same meaning across opsets 23–26: 0 =
@@ -731,10 +904,46 @@ impl Kernel for AttentionKernel {
             }
         });
 
-        if self.window.is_active() {
-            sdpa_f32_windowed(&tensors, &cfg, &window_bias, &mut y, qk_cap, &bounds);
-        } else {
-            sdpa_f32(&tensors, &cfg, &bias, &NoMask, &mut y, qk_cap);
+        match &operands {
+            AttentionKv::Dense { key, value } => {
+                let tensors = SdpaTensors {
+                    q: &q.data,
+                    k: &key.data,
+                    v: &value.data,
+                    batch,
+                    num_heads: q_heads,
+                    num_kv_heads: kv_heads,
+                    q_seq,
+                    kv_seq: total_seq,
+                    head_size,
+                    v_head_size,
+                };
+                if self.window.is_active() {
+                    sdpa_f32_windowed(&tensors, &cfg, &window_bias, &mut y, qk_cap, &bounds);
+                } else {
+                    sdpa_f32(&tensors, &cfg, &bias, &NoMask, &mut y, qk_cap);
+                }
+            }
+            AttentionKv::Storage {
+                key,
+                value,
+                compute,
+            } => {
+                let tensors = StorageTensors {
+                    q: &q.data,
+                    num_heads: q_heads,
+                    q_seq,
+                    k: key,
+                    v: value,
+                    compute_precision: *compute,
+                };
+                let bias: &dyn AttnBias = if self.window.is_active() {
+                    &window_bias
+                } else {
+                    &bias
+                };
+                sdpa_storage(&tensors, &cfg, bias, &mut y, qk_cap, &bounds, workspace)?;
+            }
         }
 
         // Write Y, reshaping back to the rank of Q.
@@ -758,17 +967,39 @@ impl Kernel for AttentionKernel {
             write_dense_f32_narrow("Attention", &mut outputs[0], &y)?;
         }
 
-        // present_key / present_value (outputs 1 and 2), always 4D.
-        if outputs.len() >= 2 {
-            write_dense_f32_narrow("Attention", &mut outputs[1], &key.data)?;
-        }
-        if outputs.len() >= 3 {
-            write_dense_f32_narrow("Attention", &mut outputs[2], &value.data)?;
-        }
+        operands.write_present(outputs)?;
         if want_qk {
             write_dense_f32_narrow("Attention", &mut outputs[3], &qk_out)?;
         }
         Ok(())
+    }
+}
+
+impl Kernel for AttentionKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let requirement = if self.storage.is_some() {
+            self.storage_plan(inputs, outputs.len() >= 4)?.requirement()
+        } else {
+            WorkspaceRequirement::NONE
+        };
+        Ok(WorkspacePreparation::Ready(requirement))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.run(inputs, outputs, context.workspace())
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -795,6 +1026,7 @@ mod tests {
                         let dst = ((b * heads + h) * total + j) * dim + d;
                         data[dst] = past.data[((b * heads + h) * past.seq + j) * dim + d];
                     }
+
                     for j in 0..cur.seq {
                         let dst = ((b * heads + h) * total + past.seq + j) * dim + d;
                         data[dst] = cur.data[((b * heads + h) * cur.seq + j) * dim + d];
@@ -1089,6 +1321,7 @@ mod tests {
             qk_matmul_output_mode: qk_mode,
             softcap,
             since_version,
+            storage: None,
         }
     }
 

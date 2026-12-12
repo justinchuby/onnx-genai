@@ -344,8 +344,8 @@ pub(crate) async fn debug_trace() -> Json<DebugTraceResponse> {
 /// and execution-provider spans, so a native `session_run` is no longer an
 /// opaque block. When no spans have been recorded the response is a well-formed
 /// but empty trace (`traceEvents: []`) — never fabricated events. The recorded
-/// events carry only static stage names and timings (no session IDs, paths, or
-/// user data), so no redaction is required.
+/// Workflow diagnostics include graph/node labels and opaque process-local
+/// component session IDs, not user conversation identifiers or tensor payloads.
 pub(crate) async fn debug_trace_perfetto() -> Response {
     let document = perfetto_trace_document();
     let body = match serde_json::to_vec(&document) {

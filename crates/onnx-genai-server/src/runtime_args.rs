@@ -23,7 +23,9 @@
 use std::num::NonZeroUsize;
 
 use clap::Args;
-use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, ResourceLimit, parse_resource_limit};
+use onnx_genai_engine::{
+    EngineConfig, EngineDecodeBackend, ImportedKvStorage, ResourceLimit, parse_resource_limit,
+};
 
 #[cfg(feature = "native-backend")]
 use onnx_genai_engine::NativeDecodeDevice;
@@ -46,7 +48,14 @@ pub struct EngineArgs {
     /// Explicit original HF config for missing GGUF semantic facts. No automatic discovery or download.
     #[arg(long, value_name = "FILE")]
     pub hf_config: Option<std::path::PathBuf>,
-    /// Original GGUF vision/projector companion for the selected decoder.
+    /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
+    #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
+    pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
+    /// Attention KV storage dtype in the graph built from a bare GGUF: f32 (default), f16 or bf16.
+    /// Distinct from --kv-cache-dtype (paged mirror codec), which must stay f32 for bare GGUF.
+    #[arg(long, value_name = "f32|f16|bf16", env = "ONNX_GENAI_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
+    pub gguf_kv_storage: Option<ImportedKvStorage>,
+    /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
     pub mmproj: Option<std::path::PathBuf>,
@@ -209,6 +218,40 @@ pub fn parse_limit(input: &str) -> Result<ResourceLimit, String> {
     })
 }
 
+/// Parse a `--gguf-kv-storage` value.
+pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "f32" => Ok(ImportedKvStorage::Float32),
+        "f16" => Ok(ImportedKvStorage::Float16),
+        "bf16" => Ok(ImportedKvStorage::Bfloat16),
+        _ => Err(format!(
+            "What: {input:?} is not a bare-GGUF graph KV storage dtype. \
+             Why: the imported attention cache supports only f32, f16 or bf16 storage. \
+             How: pass --gguf-kv-storage f32 (default), f16 or bf16; quantized codecs such as int8 \
+             belong to --kv-cache-dtype, which bare GGUF requires to stay f32."
+        )),
+    }
+}
+
+fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf), String> {
+    let (role, path) = value.split_once('=').ok_or_else(|| {
+        "expected ROLE=PATH, e.g. --gguf-source-config processor=processor_config.json".to_string()
+    })?;
+    if role.is_empty()
+        || !role.as_bytes()[0].is_ascii_lowercase()
+        || !role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || path.trim().is_empty()
+    {
+        return Err("expected a lowercase role identifier and nonempty path (ROLE=PATH)".into());
+    }
+    if role == "hf_config" {
+        return Err("use --hf-config FILE for the original model configuration".into());
+    }
+    Ok((role.into(), path.into()))
+}
+
 impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
@@ -221,6 +264,19 @@ impl EngineArgs {
             ..EngineConfig::default()
         };
         config.gguf_import.hf_config = self.hf_config.clone();
+        if let Some(storage) = self.gguf_kv_storage {
+            config.gguf_import.kv_storage = storage;
+        }
+        for (role, path) in &self.gguf_source_config {
+            anyhow::ensure!(
+                config
+                    .gguf_import
+                    .auxiliary_configs
+                    .insert(role.clone(), path.clone())
+                    .is_none(),
+                "duplicate --gguf-source-config role {role:?}; select exactly one JSON file per role"
+            );
+        }
         if let Some(limit) = self.vram_limit {
             config.limits.vram_limit = limit;
         }
@@ -738,5 +794,84 @@ mod model_config_cli_tests {
                 .hf_config
                 .is_none()
         );
+    }
+
+    #[test]
+    fn gguf_source_config_is_repeatable_and_refuses_duplicate_roles() {
+        let parse = |arguments: &[&str]| {
+            let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
+                .try_get_matches_from(arguments)?;
+            <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        let args = parse(&[
+            "nxrt",
+            "--gguf-source-config",
+            "processor=folder with spaces/processor.json",
+            "--gguf-source-config",
+            "audio_codec=second=path.json",
+        ])
+        .unwrap();
+        let roles = args.to_config().unwrap().gguf_import.auxiliary_configs;
+        assert_eq!(
+            roles["processor"],
+            std::path::Path::new("folder with spaces/processor.json")
+        );
+        assert_eq!(
+            roles["audio_codec"],
+            std::path::Path::new("second=path.json")
+        );
+        let args = parse(&[
+            "nxrt",
+            "--gguf-source-config",
+            "processor=a",
+            "--gguf-source-config",
+            "processor=b",
+        ])
+        .unwrap();
+        assert!(
+            args.to_config()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate --gguf-source-config role \"processor\"")
+        );
+        for malformed in ["=a", "processor=", "processor", "hf_config=a"] {
+            assert!(parse(&["nxrt", "--gguf-source-config", malformed]).is_err());
+        }
+    }
+
+    #[test]
+    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_f32() {
+        let parse = |arguments: &[&str]| {
+            let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
+                .try_get_matches_from(arguments)?;
+            <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        let default = EngineArgs::default().to_config().unwrap();
+        assert_eq!(default.gguf_import.kv_storage, ImportedKvStorage::Float32);
+        assert_eq!(
+            default.kv_cache_dtype,
+            onnx_genai_engine::KvDType::F32,
+            "the paged mirror codec is a separate setting"
+        );
+        for (value, expected) in [
+            ("f32", ImportedKvStorage::Float32),
+            ("f16", ImportedKvStorage::Float16),
+            ("BF16", ImportedKvStorage::Bfloat16),
+        ] {
+            let config = parse(&["nxrt", "--gguf-kv-storage", value])
+                .unwrap()
+                .to_config()
+                .unwrap();
+            assert_eq!(config.gguf_import.kv_storage, expected, "{value}");
+            assert_eq!(config.kv_cache_dtype, onnx_genai_engine::KvDType::F32);
+        }
+        for bad in ["int8", "fp8_e4m3fn", "float16", "q8_0"] {
+            let error = parse(&["nxrt", "--gguf-kv-storage", bad])
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"))
+                .to_string();
+            assert!(error.contains("--kv-cache-dtype"), "{error}");
+        }
     }
 }
