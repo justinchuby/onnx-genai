@@ -89,6 +89,7 @@ pub struct TrustedDevicePlugin {
     device_label: String,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     empty_enumeration: bool,
+    explicit_device_extents: bool,
     governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
 }
 
@@ -117,8 +118,24 @@ impl TrustedDevicePlugin {
             device_label,
             session_options,
             empty_enumeration,
+            explicit_device_extents: false,
             governed_device: None,
         }
+    }
+
+    /// Allow authored append-growing state to use symbolic Device geometry.
+    ///
+    /// # Safety
+    /// The selected plugin must compile symbolic boundaries and validate concrete
+    /// output shapes before writing, as required by the explicit Device ABI.
+    pub unsafe fn with_explicit_device_extents(mut self) -> Self {
+        self.explicit_device_extents = true;
+        self
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn explicit_device_extents(&self) -> bool {
+        self.explicit_device_extents
     }
 
     /// Require a Native factory funded by this explicitly bound host authority.
@@ -169,7 +186,7 @@ impl NativeDecodeDevice {
     pub(crate) fn require_retained_state_support(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !matches!(self, Self::TrustedDevicePlugin(_)),
-            "this execution path does not support trusted Device retained state; use buffered named-session decode for fixed replacement state, or select a Host plugin"
+            "this execution path does not support trusted Device retained state; use buffered named-session decode or select a Host plugin"
         );
         Ok(())
     }

@@ -534,7 +534,38 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
-        let (mut claims, plan) = Self::compile_checked(
+        let (mut claims, plan) = unsafe {
+            Self::compile_plan_with_explicit_device_extents(
+                graph,
+                initializer_resolver,
+                library,
+                registration_name,
+                device_label,
+                host_provider,
+            )
+        }?;
+        let kernel = plan.kernel(0).ok_or_else(|| {
+            device::kernel_error(
+                "complete Device plan has no compiled kernel; check plugin Compile",
+            )
+        })?;
+        Ok((claims.remove(0), kernel))
+    }
+
+    /// Compile the explicit Device partition for attachment to a lowered graph.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::compile_with_explicit_device_extents`].
+    #[doc(hidden)]
+    pub unsafe fn compile_plan_with_explicit_device_extents(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -543,13 +574,7 @@ impl PluginExecutionPlan {
             host_provider,
             PluginClaimRequirement::AtLeastOneNode,
             true,
-        )?;
-        let kernel = plan.kernel(0).ok_or_else(|| {
-            device::kernel_error(
-                "complete Device plan has no compiled kernel; check plugin Compile",
-            )
-        })?;
-        Ok((claims.remove(0), kernel))
+        )
     }
 
     /// Compile one complete tensor body without CPU fallback or splitting the
@@ -609,9 +634,9 @@ impl PluginExecutionPlan {
             (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
                 device::PartitionTemplate::new(graph)?,
             )),
-            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(device::Partition::new(
-                graph,
-            )?)),
+            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(
+                device::Partition::new(graph)?,
+            )),
             _ => None,
         };
         let host = HostGraph::new(

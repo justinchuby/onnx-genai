@@ -7121,11 +7121,20 @@ mod tests {
     ))]
     #[test]
     fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
+        for growing in [false, true] {
+            check_resident_named_turn(growing)
+                .with_context(|| format!("resident named turn, growing={growing}"))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
         use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
 
         let mut engine = tiny_native_cold_engine()?;
         let (_directory, decoder) =
-            crate::native_decode::resident::fixture_decoder(engine.governor())?;
+            crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
         engine.native_session = Some(decoder);
         let owner = engine.create_session()?;
         let other = engine.create_session()?;
@@ -7210,6 +7219,16 @@ mod tests {
         let retry = engine.generate_in_session(owner, request(9))?;
         assert_eq!(retry.token_ids, [0]);
         assert_eq!(retry.retained_cache_tokens, 3);
+        if growing {
+            let mut over_limit = request(12);
+            over_limit.prompt = vec![12, 13].into();
+            let error = engine.generate_in_session(owner, over_limit).unwrap_err();
+            assert!(format!("{error:#}").contains("above its authored maximum"), "{error:#}");
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 3);
+            assert_eq!(engine.session_token_count(owner)?, 4);
+            let continued = engine.generate_in_session(owner, request(12))?;
+            assert_eq!(continued.retained_cache_tokens, 5);
+        }
         Ok(())
     }
 

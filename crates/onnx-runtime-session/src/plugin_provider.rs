@@ -40,6 +40,7 @@ pub struct PluginExecutionProvider {
     device_label: String,
     cpu: Arc<dyn ExecutionProvider>,
     allow_cpu_fallback: bool,
+    explicit_device_extents: bool,
     identity: Arc<PluginIdentity>,
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
 }
@@ -319,6 +320,18 @@ impl PluginExecutionProvider {
             .execute_with_output_dispositions(inputs, dispositions)
     }
 
+    /// Execute an explicitly shaped complete Device partition without publishing state.
+    pub fn run_partition_with_extents(
+        &self,
+        session: &crate::InferenceSession,
+        extents: &std::collections::HashMap<onnx_runtime_ir::SymbolId, usize>,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
+        self.resident_partition_kernel(session)?
+            .execute_with_extents(extents, inputs, dispositions)
+    }
+
     fn resident_partition_kernel(
         &self,
         session: &crate::InferenceSession,
@@ -384,6 +397,7 @@ impl PluginExecutionProvider {
             device_label: device_label.into(),
             cpu,
             allow_cpu_fallback: true,
+            explicit_device_extents: false,
             identity: Arc::new(PluginIdentity {
                 path: library,
                 registration,
@@ -394,6 +408,26 @@ impl PluginExecutionProvider {
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Enable caller-supplied symbolic geometry for a strict Device provider.
+    ///
+    /// # Safety
+    /// The plugin must satisfy `PluginExecutionPlan::compile_with_explicit_device_extents`.
+    pub unsafe fn with_explicit_device_extents(mut self) -> onnx_runtime_ep_api::Result<Self> {
+        if !matches!(
+            self.identity.profile,
+            PluginProfile::TrustedDevice {
+                staged_partitions: false,
+                ..
+            }
+        ) {
+            return Err(EpError::KernelFailed(
+                "explicit extents require a strict trusted Device provider; select it instead of Host or staged Device".into(),
+            ));
+        }
+        self.explicit_device_extents = true;
+        Ok(self)
     }
 
     /// Create a strict Native plugin provider for one complete, static,
@@ -967,6 +1001,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
             allow_cpu_fallback: self.allow_cpu_fallback,
+            explicit_device_extents: self.explicit_device_extents,
             function_matcher: self.identity.function_matcher(),
         }));
         if self.allow_cpu_fallback {
@@ -978,6 +1013,7 @@ impl ExecutionProvider for PluginExecutionProvider {
 
 struct PluginFusionPass {
     allow_cpu_fallback: bool,
+    explicit_device_extents: bool,
     cpu: Arc<dyn ExecutionProvider>,
     device_label: String,
     identity: Arc<PluginIdentity>,
@@ -1236,17 +1272,33 @@ impl OptimizationPass for PluginFusionPass {
         } else {
             &*graph
         };
-        let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
-            plugin_graph,
-            ctx.initializer_resolver(),
-            self.identity
-                .library()
-                .map_err(|error| OptimizerError::Fusion(error.to_string()))?,
-            self.identity.registration.as_deref(),
-            self.device_label.clone(),
-            self.cpu.clone(),
-            requirement,
-        )
+        let library = self
+            .identity
+            .library()
+            .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        let (claims, plan) = if self.explicit_device_extents {
+            // SAFETY: only the explicit unsafe provider opt-in sets this flag.
+            unsafe {
+                PluginExecutionPlan::compile_plan_with_explicit_device_extents(
+                    plugin_graph,
+                    ctx.initializer_resolver(),
+                    library,
+                    self.identity.registration.as_deref(),
+                    self.device_label.clone(),
+                    self.cpu.clone(),
+                )
+            }
+        } else {
+            PluginExecutionPlan::compile_with_device_label(
+                plugin_graph,
+                ctx.initializer_resolver(),
+                library,
+                self.identity.registration.as_deref(),
+                self.device_label.clone(),
+                self.cpu.clone(),
+                requirement,
+            )
+        }
         .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
 
         let cost_model = PluginFusionCostModel::for_device_label(&self.device_label);

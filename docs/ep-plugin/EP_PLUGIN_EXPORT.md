@@ -45,10 +45,14 @@ Session path for complete, static, stateless components with synchronous Host
 input and output staging. The same opt-in supports buffered named-session
 decoding for one append-only conversation with authored, fixed replacement
 state. The Engine runs one token per invocation, reads back only logits, and
-publishes recurrent owners on the enclosing turn's commit. Rewind, owner
-switching, resumable streaming, growing KV and speculative decoding are not
-supported. Portable state files and private Host arenas are outside this
-profile. `NativeDecodeDevice::Plugin` remains the Host profile even when
+publishes recurrent owners on the enclosing turn's commit. An additional
+unsafe `with_explicit_device_extents` opt-in supports authored append-growing
+state with a zero-history seed, distinct symbolic history and successor
+extents, a resolved literal maximum, and static non-growing axes. The Engine
+checks the pending suffix against the maximum before submitting any of it.
+Rewind, owner switching, resumable streaming and speculative decoding are not supported. Portable state files
+and private Host arenas are outside this profile.
+`NativeDecodeDevice::Plugin` remains the Host profile even when
 `require_full_graph` is set.
 
 For mixed graphs, `PluginExecutionProvider::new_trusted_device_partitions`
