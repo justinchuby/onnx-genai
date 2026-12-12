@@ -302,7 +302,7 @@ impl CompactGqaBinding {
     }
 
     pub fn validate_cut(&self, past: &super::NativePastMap, cursor: usize) -> Result<()> {
-        let expected = cursor.min(self.max_rows);
+        let expected = RetainedRows::at(cursor, 0, self.max_rows).len();
         for port in &self.past {
             anyhow::ensure!(
                 past.get(port)
@@ -314,11 +314,63 @@ impl CompactGqaBinding {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetainedRows {
+    prefix_end: usize,
+    tail_start: usize,
+    end: usize,
+}
+
+impl RetainedRows {
+    fn at(end: usize, prefix: usize, tail: usize) -> Self {
+        let prefix_end = prefix.min(end);
+        Self {
+            prefix_end,
+            tail_start: end.saturating_sub(tail).max(prefix_end),
+            end,
+        }
+    }
+
+    fn len(self) -> usize {
+        self.prefix_end + (self.end - self.tail_start)
+    }
+
+    fn position(self, slot: usize) -> usize {
+        if slot < self.prefix_end {
+            slot
+        } else {
+            self.tail_start + (slot - self.prefix_end)
+        }
+    }
+
+    fn slot(self, position: usize) -> Option<usize> {
+        if position < self.prefix_end {
+            Some(position)
+        } else if (self.tail_start..self.end).contains(&position) {
+            Some(self.prefix_end + (position - self.tail_start))
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn stage_compact_host_rows(
     allocator: &onnx_runtime_session::HostTensorAllocator,
     previous: &onnx_runtime_session::Tensor,
     candidate: &onnx_runtime_session::Tensor,
     max_rows: usize,
+) -> Result<onnx_runtime_session::Tensor> {
+    let rows = previous.shape.get(2).copied().unwrap_or(0);
+    stage_retained_host_rows(allocator, previous, candidate, rows, 0, max_rows)
+}
+
+fn stage_retained_host_rows(
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+    previous: &onnx_runtime_session::Tensor,
+    candidate: &onnx_runtime_session::Tensor,
+    cursor: usize,
+    prefix: usize,
+    tail: usize,
 ) -> Result<onnx_runtime_session::Tensor> {
     use onnx_runtime_ir::DataType;
     let &[1, heads, rows, width] = previous.shape.as_slice() else {
@@ -331,13 +383,14 @@ pub(super) fn stage_compact_host_rows(
             "compact GQA candidate K/V must have shape [1, heads, rows, width]; bind the private candidate outputs"
         );
     };
+    let before = RetainedRows::at(cursor, prefix, tail);
     anyhow::ensure!(
         previous.dtype == DataType::Float32
             && candidate.dtype == DataType::Float32
             && candidate_heads == heads
             && candidate_width == width
             && candidate_rows > 0
-            && rows <= max_rows,
+            && rows == before.len(),
         "compact GQA retained/candidate geometry or dtype does not match; use matching f32 Host state and a bounded retained cut"
     );
     let previous = previous
@@ -346,22 +399,23 @@ pub(super) fn stage_compact_host_rows(
     let candidate = candidate
         .try_as_slice_f32()
         .context("compact GQA candidate K/V requires contiguous Host f32 backing")?;
-    let total = rows
+    let end = cursor
         .checked_add(candidate_rows)
         .context("compact GQA candidate window length overflows")?;
-    let next_rows = max_rows.min(total);
-    let first = total - next_rows;
+    let after = RetainedRows::at(end, prefix, tail);
+    let next_rows = after.len();
     Ok(allocator.fill(
         DataType::Float32,
         vec![1, heads, next_rows, width],
         |bytes| {
             for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
                 let head = index / (next_rows * width);
-                let row = first + index / width % next_rows;
+                let position = after.position(index / width % next_rows);
                 let dim = index % width;
-                let value = if row >= rows {
-                    candidate[(head * candidate_rows + row - rows) * width + dim]
+                let value = if position >= cursor {
+                    candidate[(head * candidate_rows + position - cursor) * width + dim]
                 } else {
+                    let row = before.slot(position).context("compact GQA append requires an evicted row; restore the matching prefix/window cut")?;
                     previous[(head * rows + row) * width + dim]
                 };
                 word.copy_from_slice(&value.to_le_bytes());
@@ -1611,6 +1665,34 @@ mod tests {
             hybrid.past["pv2"].try_as_slice_f32(),
             Some([3., 6., 9., 12., 15.].as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_host_rollover_replays_exact_cut_across_overlap_and_eviction() -> Result<()> {
+        use onnx_runtime_session::{InferenceSession, Tensor};
+        let (graph, abi, _, _) = compact_gqa_fixture();
+        let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
+            .context("allocator fixture was not admitted")?;
+        let session = InferenceSession::from_graph(graph)?;
+        let allocator = session.host_tensor_allocator()?;
+        let tensor = |values: &[f32]| Tensor::from_f32(&[1, 1, values.len(), 1], values);
+        let empty = tensor(&[])?;
+        let first = tensor(&[0., 1., 2.])?;
+        let checkpoint = stage_retained_host_rows(&allocator, &empty, &first, 0, 2, 2)?;
+        assert_eq!(checkpoint.try_as_slice_f32(), Some([0., 1., 2.].as_slice()));
+        let chunk = tensor(&[3., 4., 5.])?;
+        let advanced = stage_retained_host_rows(&allocator, &checkpoint, &chunk, 3, 2, 2)?;
+        assert_eq!(
+            advanced.try_as_slice_f32(),
+            Some([0., 1., 4., 5.].as_slice())
+        );
+        let next = tensor(&[6.])?;
+        assert!(stage_retained_host_rows(&allocator, &checkpoint, &next, 6, 2, 2).is_err());
+        assert_eq!(checkpoint.try_as_slice_f32(), Some([0., 1., 2.].as_slice()));
+        let replay = stage_retained_host_rows(&allocator, &checkpoint, &chunk, 3, 2, 2)?;
+        let result = stage_retained_host_rows(&allocator, &replay, &next, 6, 2, 2)?;
+        assert_eq!(result.try_as_slice_f32(), Some([0., 1., 5., 6.].as_slice()));
         Ok(())
     }
 
