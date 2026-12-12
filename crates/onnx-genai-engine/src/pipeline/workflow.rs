@@ -8405,7 +8405,8 @@ graph {
   input { name: "features" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
   output { name: "encoded" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
   initializer { name: "offset" data_type: 7 int64_data: 1 }
-  node { op_type: "Add" input: "features" input: "offset" output: "encoded" }
+  node { op_type: "Abs" input: "features" output: "magnitude" }
+  node { op_type: "Add" input: "magnitude" input: "offset" output: "encoded" }
 }
 "#,
             )?;
@@ -8512,10 +8513,25 @@ graph {
                 .to_vec_i64()?,
             if internal { [4, 6, 8] } else { [3, 5, 7] }
         );
-        assert_eq!(run(&runtime, "a", &[3, 5, 7], &mut host)?, tokens);
+        // The real graph may map different request bytes to the same frozen
+        // encoder output. After rewind, only the output identifies the source.
+        let equivalent_input = if internal { [-3, -5, -7] } else { [3, 5, 7] };
+        assert_eq!(run(&runtime, "a", &equivalent_input, &mut host)?, tokens);
         assert_eq!(runtime.session_conversation_len("a"), Some(4));
         runtime.restore_session_checkpoint("a", &checkpoint)?;
         assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        if internal {
+            let calls = host.invocations;
+            assert!(
+                format!(
+                    "{:#}",
+                    run(&runtime, "a", &[-4, -5, -7], &mut host).unwrap_err()
+                )
+                .contains("source changed")
+            );
+            assert_eq!(host.invocations, calls);
+            assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        }
         runtime.reset_session_state("a")?;
         run(&runtime, "a", &[4, 5, 7], &mut host)?;
         assert!(
