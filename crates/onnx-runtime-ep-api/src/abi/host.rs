@@ -146,6 +146,7 @@ pub(super) enum HostOrtValueStorage {
     },
     /// Original immutable bytes, including their actual map/grant/policy.
     Retained(onnx_runtime_ir::TensorBytes),
+    Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
 }
 
@@ -163,6 +164,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Strings(_) => ptr::null(),
             HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
+            HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
         }
     }
@@ -177,6 +179,7 @@ impl HostOrtValue {
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
             HostOrtValueStorage::Retained(_) => ptr::null_mut(),
+            HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
         }
     }
@@ -187,6 +190,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
             HostOrtValueStorage::Borrowed { len, .. } => *len,
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
+            HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
         }
     }
@@ -779,6 +783,18 @@ pub(super) struct HostValueInfo {
 pub(super) struct HostOpAttr {
     name: CString,
     attr: Attribute,
+}
+
+pub(super) struct HostNodeComputeContext(pub(super) CString);
+
+unsafe extern "C" fn host_node_compute_context_name(
+    context: *const ort::OrtNodeComputeContext,
+) -> *const c_char {
+    if context.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: the context borrows a live HostNodeComputeContext during CreateState.
+    unsafe { (*context.cast::<HostNodeComputeContext>()).0.as_ptr() }
 }
 
 #[repr(C)]
@@ -1397,6 +1413,10 @@ impl HostNode {
         });
         Ok(node)
     }
+
+    pub(super) fn compute_context(&self) -> HostNodeComputeContext {
+        HostNodeComputeContext(self.name.clone())
+    }
 }
 
 pub(super) fn dtype_to_ort(dtype: DataType) -> ort::ONNXTensorElementDataType {
@@ -1526,7 +1546,9 @@ fn ort_ep_api() -> *const ort::OrtEpApi {
     static EP_API: OnceLock<ort::OrtEpApi> = OnceLock::new();
     EP_API.get_or_init(|| ort::OrtEpApi {
         CreateEpDevice: Some(super::device::create_ep_device),
+        ReleaseEpDevice: Some(super::device::release_ep_device),
         EpDevice_AddAllocatorInfo: Some(super::device::add_allocator_info),
+        NodeComputeContext_NodeName: Some(host_node_compute_context_name),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
         MemoryInfo_GetMemoryDevice: Some(memory_info::device_from_info),
         Value_GetMemoryDevice: Some(host_value_get_memory_device),
@@ -3677,10 +3699,16 @@ mod tests {
     }
     unsafe extern "C" fn initializer_create_state(
         _: *mut ort::OrtNodeComputeInfo,
-        _: *mut ort::OrtNodeComputeContext,
+        context: *mut ort::OrtNodeComputeContext,
         _: *mut *mut c_void,
     ) -> ort::OrtStatusPtr {
-        ptr::null_mut()
+        let ep = unsafe { &*ort_ep_api() };
+        let name = unsafe { ep.NodeComputeContext_NodeName.unwrap()(context) };
+        if name.is_null() || unsafe { CStr::from_ptr(name) } != c"native_plugin_fused_0" {
+            status_error("CreateState fixture expected the compiled fused-node name")
+        } else {
+            ptr::null_mut()
+        }
     }
     unsafe extern "C" fn initializer_compute(
         _: *mut ort::OrtNodeComputeInfo,
@@ -3882,6 +3910,9 @@ mod tests {
                             "test plugin has no semantic declaration".into(),
                         ),
                         create_state: initializer_create_state,
+                        compute_context: HostNode::fused(&graph, &claim, index)
+                            .unwrap()
+                            .compute_context(),
                         compute: initializer_compute,
                         release_state: Some(initializer_release_state),
                         states: Mutex::new(HashMap::from([(
@@ -3900,6 +3931,13 @@ mod tests {
                     })
                 })
                 .collect();
+            let mut state = ptr::null_mut();
+            check_status(
+                Path::new("cold-fixture"),
+                "CreateState",
+                kernels[0].call_create_state(&mut state),
+            )
+            .unwrap();
             drop(host);
             drop(claimed);
             drop(graph);
@@ -4951,10 +4989,16 @@ mod tests {
                     &inputs,
                     &mut outputs,
                     |staging| {
-                        let HostOrtValueStorage::Owned(bytes) = &mut staging.storage else {
-                            panic!("readback must use private Host staging");
-                        };
-                        bytes[..4].copy_from_slice(&91.0_f32.to_ne_bytes());
+                        let staging = ptr::from_mut(staging).cast();
+                        let mut data = ptr::null();
+                        let mut writable = ptr::null_mut();
+                        // Match the pinned MLX transfer's destination access.
+                        unsafe {
+                            assert!(host_get_tensor_data(staging, &mut data).is_null());
+                            assert!(host_get_tensor_mutable_data(staging, &mut writable).is_null());
+                            assert_eq!(data, writable.cast_const());
+                            data.cast_mut().cast::<f32>().write(91.0);
+                        }
                         Err(EpError::KernelFailed(
                             "injected post-submit readback failure".into(),
                         ))

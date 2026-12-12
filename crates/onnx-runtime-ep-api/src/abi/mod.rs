@@ -662,6 +662,7 @@ impl PluginExecutionPlan {
                 info,
                 semantic_state,
                 create_state,
+                compute_context: fused_nodes[index].compute_context(),
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
                 states: Mutex::new(HashMap::new()),

@@ -206,7 +206,9 @@ opts into the experimental device profile. It discovers the system Metal GPU on
 Apple Silicon, calls the selected factory's `GetSupportedDevices`, and requires
 that the EP's default memory identity match a registered allocator, including
 alignment. The plugin must support synchronous Host-to-device and device-to-Host
-copies without a stream.
+copies without a stream. `CreateState` receives the compiled fused-node name via
+`NodeComputeContext_NodeName`. Transfer implementations should use
+`GetTensorMutableData` for destinations.
 
 The profile requires one fully claimed node with concrete contiguous numeric
 I/O, one separate output, and an explicit stateless compute declaration. The

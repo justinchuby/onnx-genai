@@ -84,7 +84,7 @@ pub(super) unsafe extern "C" fn hardware_id(device: *const ort::OrtHardwareDevic
 }
 
 struct EpDevice {
-    allocators: Vec<*const ort::OrtMemoryInfo>,
+    allocators: Option<Vec<*const ort::OrtMemoryInfo>>,
 }
 
 struct Discovery {
@@ -118,12 +118,22 @@ pub(super) unsafe extern "C" fn create_ep_device(
         else {
             return status_error("CreateEpDevice: register the discovered hardware from GetSupportedDevices on its calling thread");
         };
-        let mut entry = Box::new(EpDevice { allocators: Vec::new() });
+        let mut entry = Box::new(EpDevice { allocators: Some(Vec::new()) });
         let handle = ptr::from_mut(entry.as_mut()).cast();
         discovery.devices.insert(handle, entry);
         unsafe { *out = handle };
         ptr::null_mut()
     })
+}
+
+pub(super) unsafe extern "C" fn release_ep_device(device: *mut ort::OrtEpDevice) {
+    DISCOVERY.with_borrow_mut(|slot| {
+        if let Some(entry) = slot.as_mut().and_then(|d| d.devices.get_mut(&device)) {
+            // Keep the handle's address reserved until discovery ends so a
+            // late duplicate release cannot retire a new registration.
+            entry.allocators.take();
+        }
+    });
 }
 
 pub(super) unsafe extern "C" fn add_allocator_info(
@@ -147,17 +157,26 @@ pub(super) unsafe extern "C" fn add_allocator_info(
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
-        let Some(entry) = slot.as_mut().and_then(|d| d.devices.get_mut(&device)) else {
-            return status_error("EpDevice_AddAllocatorInfo: register a device returned by CreateEpDevice in this discovery call");
+        let Some(allocators) = slot.as_mut().and_then(|d| d.devices.get_mut(&device))
+            .and_then(|entry| entry.allocators.as_mut()) else {
+            return status_error("EpDevice_AddAllocatorInfo: register a live device returned by CreateEpDevice in this discovery call");
         };
-        entry.allocators.retain(|&old| {
+        allocators.retain(|&old| {
             !memory_info::identity(old).is_some_and(|(old, ty)| {
                 ty == allocator && old.memory_type == desc.memory_type
             })
         });
-        entry.allocators.push(info);
+        allocators.push(info);
         ptr::null_mut()
     })
+}
+
+impl Discovery {
+    fn adopt(&mut self, handle: *mut ort::OrtEpDevice) -> Option<Box<EpDevice>> {
+        self.devices
+            .remove(&handle)
+            .filter(|entry| entry.allocators.is_some())
+    }
 }
 
 pub(super) struct RegisteredDevice {
@@ -189,7 +208,7 @@ impl RegisteredDevice {
             .with_borrow_mut(Option::take)
             .expect("active discovery");
         super::host::check_status(&runtime.path, "OrtEpFactory.GetSupportedDevices", status)?;
-        let device = discovery.devices.remove(&out);
+        let device = discovery.adopt(out);
         match (count, device) {
             (1, Some(device)) => Ok(Self { hardware, device }),
             _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device for the discovered GPU; select a plugin supporting this device")),
@@ -204,18 +223,24 @@ impl RegisteredDevice {
         &self,
         explicit: Option<memory_info::MemoryDevice>,
     ) -> Option<*const ort::OrtMemoryInfo> {
-        self.device.allocators.iter().copied().find(|&info| {
-            memory_info::identity(info).is_some_and(|(desc, ty)| {
-                ty == ort::OrtDeviceAllocator
-                    && desc != memory_info::host_cpu_memory_device()
-                    && desc.kind == ort::OrtMemoryInfoDeviceType_GPU
-                    && desc.vendor == self.hardware.vendor
-                    && desc.id == self.hardware.id as i32
-                    && explicit.map_or(desc.memory_type == ort::OrtDeviceMemoryType_DEFAULT, |id| {
-                        id == desc
-                    })
+        self.device
+            .allocators
+            .as_ref()?
+            .iter()
+            .copied()
+            .find(|&info| {
+                memory_info::identity(info).is_some_and(|(desc, ty)| {
+                    ty == ort::OrtDeviceAllocator
+                        && desc != memory_info::host_cpu_memory_device()
+                        && desc.kind == ort::OrtMemoryInfoDeviceType_GPU
+                        && desc.vendor == self.hardware.vendor
+                        && desc.id == self.hardware.id as i32
+                        && explicit
+                            .map_or(desc.memory_type == ort::OrtDeviceMemoryType_DEFAULT, |id| {
+                                id == desc
+                            })
+                })
             })
-        })
     }
 }
 
@@ -551,7 +576,7 @@ impl State {
             raw: ptr::null_mut(),
             release,
         };
-        let status = unsafe { (shared.create_state)(shared.info, ptr::null_mut(), &mut state.raw) };
+        let status = shared.call_create_state(&mut state.raw);
         check_compute_status(&shared.runtime.path, shared.index, status)?;
         Ok(state)
     }
@@ -565,15 +590,46 @@ impl Drop for State {
     }
 }
 
-fn private_bytes(len: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|e| {
-        kernel_error(format!(
-            "cannot reserve {len} Host staging bytes ({e}); reduce the tensor size",
-        ))
-    })?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+pub(super) struct HostStaging {
+    data: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl HostStaging {
+    fn new(spec: &TensorSpec) -> Result<Self> {
+        let layout = std::alloc::Layout::from_size_align(spec.len, spec.dtype.byte_size())
+            .map_err(|e| {
+                kernel_error(format!(
+                    "invalid Host staging layout for {:?} {:?}: {e}; reduce the tensor size",
+                    spec.dtype, spec.shape
+                ))
+            })?;
+        // TensorSpec proves a nonzero extent. Keep the original writable
+        // allocation pointer, not one derived from a shared byte borrow.
+        let data = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or_else(
+            || {
+                kernel_error(format!(
+                    "cannot allocate {} Host staging bytes; reduce the tensor size",
+                    spec.len
+                ))
+            },
+        )?;
+        Ok(Self { data, layout })
+    }
+
+    pub(super) fn ptr(&self) -> *mut u8 {
+        self.data.as_ptr()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+impl Drop for HostStaging {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr(), self.layout) };
+    }
 }
 
 pub(super) fn execute(
@@ -644,16 +700,16 @@ pub(super) fn execute(
                 "input {index} overlaps the output; bind separate Host allocations"
             )));
         }
-        let mut bytes = private_bytes(spec.len)?;
+        let bytes = HostStaging::new(spec)?;
         // TensorView promises a live payload, and the exact CPU device and dense
         // geometry were checked above. No plugin address is ever read here.
-        unsafe { ptr::copy_nonoverlapping(input.data_ptr::<u8>(), bytes.as_mut_ptr(), spec.len) };
-        host_inputs.push(spec.value(HostOrtValueStorage::Owned(bytes))?);
+        unsafe { ptr::copy_nonoverlapping(input.data_ptr::<u8>(), bytes.ptr(), spec.len) };
+        host_inputs.push(spec.value(HostOrtValueStorage::Staging(bytes))?);
     }
     let mut staging = contract
         .output
-        .value(HostOrtValueStorage::Owned(private_bytes(
-            contract.output.len,
+        .value(HostOrtValueStorage::Staging(HostStaging::new(
+            &contract.output,
         )?))?;
     let transfer = Transfer::create(runtime)?;
     let host_mem = memory_info::host_cpu_memory_info().cast();
@@ -703,10 +759,10 @@ pub(super) fn execute(
     }
     // The out-of-place, stateless partition exposes only this one dependent
     // output. A synchronous readback proves this result, not a global fence.
-    let HostOrtValueStorage::Owned(bytes) = &staging.storage else {
+    let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
         unreachable!("the readback staging value owns private Host bytes");
     };
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.data_ptr_mut::<u8>(), bytes.len()) };
+    unsafe { ptr::copy_nonoverlapping(bytes.ptr(), output.data_ptr_mut::<u8>(), bytes.len()) };
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -715,6 +771,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use super::super::host;
     use super::*;
 
     #[test]
@@ -760,7 +817,7 @@ mod tests {
         let mut discovery = DISCOVERY.with_borrow_mut(Option::take).unwrap();
         let registration = RegisteredDevice {
             hardware,
-            device: discovery.devices.remove(&device).unwrap(),
+            device: discovery.adopt(device).unwrap(),
         };
         let mut actual = memory_info::identity(info).unwrap().0;
         assert_eq!(registration.resolve(None), Some(info.cast_const()));
@@ -769,6 +826,65 @@ mod tests {
         assert!(registration.resolve(Some(actual)).is_none());
         drop(registration);
         unsafe { memory_info::release(info) };
+    }
+
+    #[test]
+    fn release_ep_device_retires_pending_handle_without_reusing_it() {
+        let hardware = cpu_hardware_device();
+        let mut factory = ort::OrtEpFactory::default();
+        let factory = ptr::from_mut(&mut factory);
+        DISCOVERY.with_borrow_mut(|slot| {
+            *slot = Some(Discovery {
+                factory,
+                hardware,
+                devices: HashMap::new(),
+            });
+        });
+        let mut released = ptr::null_mut();
+        let mut live = ptr::null_mut();
+        unsafe {
+            let api = &*host::ort_api();
+            let ep = &*api.GetEpApi.unwrap()();
+            let create = ep.CreateEpDevice.unwrap();
+            let release = ep.ReleaseEpDevice.unwrap();
+            assert!(create(factory, hardware, ptr::null(), ptr::null(), &mut released).is_null());
+            release(released);
+            assert!(create(factory, hardware, ptr::null(), ptr::null(), &mut live).is_null());
+            assert_ne!(released, live);
+            release(released);
+            let status = ep.EpDevice_AddAllocatorInfo.unwrap()(
+                released,
+                memory_info::host_cpu_memory_info(),
+            );
+            assert!(!status.is_null());
+            host::release_status(status);
+        }
+        let mut discovery = DISCOVERY.with_borrow_mut(Option::take).unwrap();
+        assert!(discovery.adopt(released).is_none());
+        assert!(discovery.adopt(live).is_some());
+        assert!(discovery.adopt(live).is_none());
+    }
+
+    #[test]
+    fn staging_payload_is_writable_via_the_transfer_abi() {
+        let spec = TensorSpec {
+            dtype: DataType::Float32,
+            shape: vec![1],
+            len: 4,
+        };
+        let owner = HostStaging::new(&spec).unwrap();
+        let mut value = spec.value(HostOrtValueStorage::Staging(owner)).unwrap();
+        let value_ptr = ptr::from_mut(&mut value).cast();
+        unsafe {
+            let api = &*host::ort_api();
+            let mut data = ptr::null();
+            let mut write = ptr::null_mut();
+            assert!(api.GetTensorData.unwrap()(value_ptr, &mut data).is_null());
+            data.cast_mut().cast::<f32>().write(91.0);
+            assert!(api.GetTensorMutableData.unwrap()(value_ptr, &mut write).is_null());
+            assert_eq!(write.cast_const(), data);
+            assert_eq!(write.cast::<f32>().read(), 91.0);
+        }
     }
 
     #[test]

@@ -265,6 +265,7 @@ pub(super) struct PluginKernelShared {
     pub(super) runtime: Arc<PluginRuntime>,
     pub(super) info: *mut ort::OrtNodeComputeInfo,
     pub(super) semantic_state: super::semantic_state::Declaration,
+    pub(super) compute_context: super::host::HostNodeComputeContext,
     pub(super) create_state: unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
         *mut ort::OrtNodeComputeContext,
@@ -299,6 +300,15 @@ pub(super) struct PluginKernelShared {
 
 unsafe impl Send for PluginKernelShared {}
 unsafe impl Sync for PluginKernelShared {}
+
+impl PluginKernelShared {
+    pub(super) fn call_create_state(&self, state: &mut *mut c_void) -> ort::OrtStatusPtr {
+        // The ABI gives CreateState a mutable handle, but the host context
+        // only exposes the immutable fused name during this call.
+        let context = ptr::from_ref(&self.compute_context).cast_mut().cast();
+        unsafe { (self.create_state)(self.info, context, state) }
+    }
+}
 
 impl Drop for PluginKernelShared {
     /// Release every per-thread state.
@@ -381,13 +391,7 @@ impl PluginCompiledKernel {
                 )));
             }
             let mut state: *mut c_void = ptr::null_mut();
-            // SAFETY: `info` was allocated by the plugin and remains owned by
-            // `shared.runtime`; the native bridge does not expose a compute
-            // context to CreateState. Creating the state on the executing thread
-            // preserves plugins whose sessions are thread-affine.
-            let status = unsafe {
-                (self.shared.create_state)(self.shared.info, ptr::null_mut(), &mut state)
-            };
+            let status = self.shared.call_create_state(&mut state);
             check_status(
                 &self.shared.runtime.path,
                 "OrtNodeComputeInfo.CreateState",
