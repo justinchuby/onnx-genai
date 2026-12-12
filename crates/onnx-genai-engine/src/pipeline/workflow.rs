@@ -1941,6 +1941,58 @@ impl<'a> WorkflowExecutionPlan<'a> {
             )
         };
         let mut transaction = transaction?;
+        // Finish preparing carried bindings before opening a component or host turn.
+        let mut carried_values = PipelineTensors::new();
+        if let Some(session_id) = self.session_id.as_ref() {
+            for (cell, carrier) in session_state.carried() {
+                let resolved = state_plan.cell(cell).with_context(|| {
+                    format!("resolved state plan has no session state '{cell}'")
+                })?;
+                let value = if resolved.transaction.required {
+                    let Some(TurnStateBaseline::Present(value)) = transaction.baseline_state(cell)
+                    else {
+                        continue;
+                    };
+                    clone_value(value)?
+                } else {
+                    let Some(value) = engine
+                        .worker
+                        .session_state
+                        .borrow()
+                        .get_cell(session_id, cell)
+                        .map(|value| clone_value(value))
+                        .transpose()?
+                    else {
+                        continue;
+                    };
+                    value
+                };
+                let value = if let Some(plan) = &row_plan {
+                    let state = &workflow.state[cell];
+                    super::row_state::gather_value_rows(&value, &state.contract.batch_layout, plan)
+                        .with_context(|| format!("apply row plan to session state '{cell}'"))?
+                } else {
+                    value
+                };
+                match carrier {
+                    onnx_genai_metadata::SessionStateCarrier::LoopCarry => {
+                        carried_values.insert(session_state_value_name(cell), value);
+                    }
+                    onnx_genai_metadata::SessionStateCarrier::StateServiceGroup => {
+                        for reader in &resolved.readers {
+                            if let onnx_genai_metadata::StateReader::ComponentPort {
+                                binding, ..
+                            } = reader
+                            {
+                                carried_values.insert(binding.clone(), clone_value(&value)?);
+                            }
+                        }
+                    }
+                    onnx_genai_metadata::SessionStateCarrier::PromptContinuation => {}
+                }
+            }
+        }
+        values.extend(carried_values);
         #[cfg(feature = "native-backend")]
         if let Some(set) = engine.backend.native_components.as_ref() {
             *component_turn =
@@ -1975,58 +2027,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 host.turn_aborted(outcome);
             }
             return Err(error);
-        }
-        if let Some(session_id) = self.session_id.as_ref() {
-            for (cell, carrier) in session_state.carried() {
-                let resolved = state_plan.cell(cell).with_context(|| {
-                    format!("resolved state plan has no session state '{cell}'")
-                })?;
-                let value = if resolved.transaction.required {
-                    let Some(TurnStateBaseline::Present(value)) = transaction.baseline_state(cell)
-                    else {
-                        continue;
-                    };
-                    clone_value(value)?
-                } else {
-                    let Some(value) = engine
-                        .worker
-                        .session_state
-                        .borrow()
-                        .get_cell(session_id, cell)
-                        .map(|value| clone_value(value))
-                        .transpose()?
-                    else {
-                        continue;
-                    };
-                    value
-                };
-                let value = if let Some(plan) = &row_plan {
-                    let state = workflow
-                        .state
-                        .get(cell)
-                        .expect("a classified state cell is declared");
-                    super::row_state::gather_value_rows(&value, &state.contract.batch_layout, plan)
-                        .with_context(|| format!("apply row plan to session state '{cell}'"))?
-                } else {
-                    value
-                };
-                match carrier {
-                    onnx_genai_metadata::SessionStateCarrier::LoopCarry => {
-                        values.insert(session_state_value_name(cell), value);
-                    }
-                    onnx_genai_metadata::SessionStateCarrier::StateServiceGroup => {
-                        for reader in &resolved.readers {
-                            let onnx_genai_metadata::StateReader::ComponentPort { binding, .. } =
-                                reader
-                            else {
-                                continue;
-                            };
-                            values.insert(binding.clone(), clone_value(&value)?);
-                        }
-                    }
-                    onnx_genai_metadata::SessionStateCarrier::PromptContinuation => {}
-                }
-            }
         }
         // Request-aligned values now have the selected extent, not the
         // canonical extent recorded during preparation. Rebind symbols from
