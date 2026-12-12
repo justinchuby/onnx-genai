@@ -507,10 +507,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     assert!(result[0].is_none());
     expected[20..24].fill(2.);
     expected[52..56].fill(2.);
-    assert_eq!(
-        registered.try_as_host_bytes().unwrap(),
-        bytes(&expected)
-    );
+    assert_eq!(registered.try_as_host_bytes().unwrap(), bytes(&expected));
     if std::env::var_os("NXRT_MLX_TEST_ALIAS_FAILED_JOIN").is_some() {
         let probe = CompletionProbe::install(
             std::path::Path::new(&std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap()),
