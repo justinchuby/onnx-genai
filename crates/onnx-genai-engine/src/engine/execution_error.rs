@@ -80,7 +80,9 @@ pub enum PackageExecutionError {
         /// The session whose exclusive lease is already held.
         session: String,
     },
-    #[error("session {session} no longer has this placement; look up its current binding before retrying")]
+    #[error(
+        "session {session} no longer has this placement; look up its current binding before retrying"
+    )]
     SessionPlacementChanged { session: String },
     /// The package declares a canonical candidate tree this runtime can
     /// validate but cannot execute transactionally.
