@@ -620,16 +620,18 @@ impl NativeStateBindings {
                         })
                 })
                 .and_then(|positions| {
-                    if let Some(rows) = fixed_kv_partition(
-                        session.graph(), input, output, positions, false, false,
-                    )
-                    .and_then(|node| onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions))
+                    if let Some(rows) =
+                        fixed_kv_partition(session.graph(), input, output, positions, false, false)
+                            .and_then(|node| {
+                                onnx_runtime_session::plugin_host_kv_tail_rows(
+                                    node, input, output, positions,
+                                )
+                            })
                     {
                         return Some((rows, VerifyOutputPolicy::KernelSized));
                     }
-                    let node = fixed_kv_partition(
-                        session.graph(), input, output, positions, false, true,
-                    )?;
+                    let node =
+                        fixed_kv_partition(session.graph(), input, output, positions, false, true)?;
                     if let Some(rows) = onnx_runtime_session::plugin_host_retained_kv_tail_rows(
                         node, input, output, positions,
                     ) {
