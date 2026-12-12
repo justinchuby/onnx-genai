@@ -208,6 +208,54 @@ pub(crate) struct FusedSharedDown<'a> {
     pub k: usize,
 }
 
+/// Fused single-token Softmax + TopK + normalization router evaluated in a
+/// subgroup prelude inside `fast_q4k_swiglu`, eliminating the standalone router
+/// dispatch.
+pub(crate) struct FusedRouter<'a> {
+    pub scores: &'a crate::drift::builder::Value,
+    pub channels: usize,
+    pub k: usize,
+    pub floor: f32,
+}
+
+pub(crate) fn can_fuse_router(
+    node: &Node,
+    tokens: usize,
+    channels: usize,
+    k: usize,
+    subgroup: bool,
+) -> bool {
+    if !subgroup
+        || tokens != 1
+        || !(128..=1024).contains(&channels)
+        || !channels.is_multiple_of(128)
+        || !(4..=16).contains(&k)
+        || !k.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Ok(ProjectionMetadata {
+        gate,
+        up: Some(up),
+        down: Some(_),
+        mixture: Some(selections),
+    }) = projection_metadata(node)
+    else {
+        return false;
+    };
+    let &[groups, _n, depth] = gate.shape() else {
+        return false;
+    };
+    let bytes = expert_bytes(&gate);
+    selections == k
+        && channels <= groups
+        && gate.format() == Format::Q4K
+        && up.format() == Format::Q4K
+        && bytes.is_multiple_of(4)
+        && expert_bytes(&up) == bytes
+        && depth.is_multiple_of(Format::Q4K.block().0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     graph: &mut crate::drift::builder::Builder,
@@ -219,6 +267,7 @@ pub(crate) fn emit_graph(
     subgroup: bool,
     topk_index_limit: Option<usize>,
     shared_down: Option<FusedSharedDown<'_>>,
+    fused_router: Option<FusedRouter<'_>>,
 ) -> Result<(
     crate::drift::builder::Value,
     Option<crate::drift::builder::Value>,
@@ -294,14 +343,18 @@ pub(crate) fn emit_graph(
         _ => return Err(invalid("packed expert MLP requires a separate down bank")),
     };
     let tokens = facts[0].shape[0];
-    let coefficients = match (mixture, extra, extra_facts) {
+    let mut coefficients = match (mixture, extra, extra_facts) {
         (None, [], []) => None,
         (Some(count), [value], [facts])
             if count == layout.selections
                 && facts.dtype == DataType::Float32
                 && facts.shape == [tokens, count] =>
         {
-            Some(graph.reshape(value, [1, 1, extent(tokens)?, extent(count)?])?)
+            if fused_router.is_some() {
+                None
+            } else {
+                Some(graph.reshape(value, [1, 1, extent(tokens)?, extent(count)?])?)
+            }
         }
         _ => {
             return Err(invalid(
@@ -311,7 +364,8 @@ pub(crate) fn emit_graph(
     };
     if let Some((down, _)) = &down {
         let output_width = down.shape()[1];
-        let shape_matches = if coefficients.is_some() {
+        let has_mixture = coefficients.is_some() || (fused_router.is_some() && mixture.is_some());
+        let shape_matches = if has_mixture {
             output_shape == [tokens, output_width]
         } else {
             output_shape == [layout.routes, 1, output_width]
@@ -330,55 +384,58 @@ pub(crate) fn emit_graph(
         [1, 1, extent(facts[0].shape[0])?, extent(layout.k)?],
     )?;
     let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
-    let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
-    let local_topk =
-        index_words == 2 && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
-    let (routes, failed) = if local_topk {
-        // Local TopK already bounds every expert index and emits the same
-        // paired words; its high word is zero. The projection derives token
-        // rows from the selection count instead of materializing them.
-        (indices, None)
+    let (mut routes, failed) = if fused_router.is_some() {
+        (None, None)
     } else {
-        let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
-        // Decode routes fit in a few vectors. Emit the complete table and one
-        // status from a single invocation, avoiding a second reduction dispatch.
-        let compact = tokens == 1 && layout.routes <= 32;
-        let status_shape = if compact {
-            [1; 4]
+        let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
+        let local_topk =
+            index_words == 2 && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
+        if local_topk {
+            // Local TopK already bounds every expert index and emits the same
+            // paired words; its high word is zero. The projection derives token
+            // rows from the selection count instead of materializing them.
+            (Some(indices), None)
         } else {
-            route_tensor.shape()
-        };
-        let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
-        let [x, y, z] = if compact {
-            [1; 3]
-        } else {
-            builder::word_grid(words as usize)
-        };
-        let slices = if compact {
-            "bool any_failed = false;
+            let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
+            // Decode routes fit in a few vectors. Emit the complete table and one
+            // status from a single invocation, avoiding a second reduction dispatch.
+            let compact = tokens == 1 && layout.routes <= 32;
+            let status_shape = if compact {
+                [1; 4]
+            } else {
+                route_tensor.shape()
+            };
+            let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
+            let [x, y, z] = if compact {
+                [1; 3]
+            } else {
+                builder::word_grid(words as usize)
+            };
+            let slices = if compact {
+                "bool any_failed = false;
       for (int slice = 0; slice < args.routes.Slices(); ++slice) {"
-                .to_owned()
-        } else {
-            format!(
-                "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
+                    .to_owned()
+            } else {
+                format!(
+                    "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
       if (slice >= args.routes.Slices()) return;"
-            )
-        };
-        let status_update = if compact {
-            "any_failed = any_failed || bad;"
-        } else {
-            "failed[slot] = bad ? 1.0f : 0.0f;"
-        };
-        let status_write = if compact {
-            "}
+                )
+            };
+            let status_update = if compact {
+                "any_failed = any_failed || bad;"
+            } else {
+                "failed[slot] = bad ? 1.0f : 0.0f;"
+            };
+            let status_write = if compact {
+                "}
       args.failed.Write(ucl::Init<float4>(any_failed ? 1.0f : 0.0f), 0, 0, 0);"
-        } else {
-            "args.failed.Write(failed, 0, 0, slice);"
-        };
-        let groups = layout.groups;
-        let selections = layout.selections;
-        let route_shader = format!(
-            r#"
+            } else {
+                "args.failed.Write(failed, 0, 0, slice);"
+            };
+            let groups = layout.groups;
+            let selections = layout.selections;
+            let route_shader = format!(
+                r#"
     MAIN_FUNCTION($0) {{
       int gx = ucl::GetGlobalId<0>();
       int gy = ucl::GetGlobalId<1>();
@@ -402,27 +459,31 @@ pub(crate) fn emit_graph(
       {status_write}
     }}
     "#
-        );
-        // SAFETY: slices and input reads are bounded by the declared table sizes.
-        // Parallel invocations write disjoint slices; the compact path has one
-        // invocation. Every emitted expert ID is clamped to a valid bank.
-        let routes = unsafe {
-            graph.shader(
-                &route_shader,
-                &[(c"indices", &indices)],
-                &[(c"routes", route_tensor), (c"failed", status_tensor)],
-                Some([x as u32, y as u32, z as u32]),
-                compact.then_some([1; 3]),
-            )
-        }?;
-        let failed = if compact {
-            routes[1].clone()
-        } else {
-            graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
-        };
-        (routes[0].clone(), Some(failed))
+            );
+            // SAFETY: slices and input reads are bounded by the declared table sizes.
+            // Parallel invocations write disjoint slices; the compact path has one
+            // invocation. Every emitted expert ID is clamped to a valid bank.
+            let routes = unsafe {
+                graph.shader(
+                    &route_shader,
+                    &[(c"indices", &indices)],
+                    &[(c"routes", route_tensor), (c"failed", status_tensor)],
+                    Some([x as u32, y as u32, z as u32]),
+                    compact.then_some([1; 3]),
+                )
+            }?;
+            let failed = if compact {
+                routes[1].clone()
+            } else {
+                graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
+            };
+            (Some(routes[0].clone()), Some(failed))
+        }
     };
-    let route_row = if local_topk && tokens > 1 {
+    let local_topk = fused_router.is_none()
+        && index_words == 2
+        && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
+    let route_row = if fused_router.is_some() || (local_topk && tokens > 1) {
         shader::RouteRow::Selected(layout.selections)
     } else {
         shader::RouteRow::Encoded
@@ -435,6 +496,24 @@ pub(crate) fn emit_graph(
             .as_ref()
             .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
         && layout.k.is_multiple_of(Format::Q4K.block().0);
+    if let Some(fr) = &fused_router {
+        if !fast_q4k
+            || tokens != 1
+            || fr.k != layout.selections
+            || fr.channels > layout.groups
+            || !(128..=1024).contains(&fr.channels)
+            || !fr.channels.is_multiple_of(128)
+            || !(4..=16).contains(&fr.k)
+            || !fr.k.is_multiple_of(4)
+            || fr.scores.shape() != [1, 1, 1, fr.channels as i32]
+            || down.is_none()
+            || mixture != Some(fr.k)
+        {
+            return Err(invalid(
+                "fused router requires single-token subgroup fast Q4_K SwiGLU + down mixture with matching score geometry",
+            ));
+        }
+    }
     let slices = (columns as u32).div_ceil(4);
     let sg_per_wg = if fast_q4k && slices >= 4 && graph.supports_x_workgroup(128)? {
         4usize
@@ -442,7 +521,16 @@ pub(crate) fn emit_graph(
         1usize
     };
     let source = if fast_q4k {
-        shader::fast_q4k_swiglu(bytes, layout.n, layout.k, route_row, sg_per_wg)
+        shader::fast_q4k_swiglu(
+            bytes,
+            layout.n,
+            layout.k,
+            route_row,
+            sg_per_wg,
+            fused_router
+                .as_ref()
+                .map(|fr| (fr.channels, fr.k, fr.floor)),
+        )
     } else if let Some((up, _)) = &up {
         shader::separate_swiglu(
             (metadata.format(), bytes),
@@ -466,13 +554,25 @@ pub(crate) fn emit_graph(
             false,
         )
     };
-    let mut ports = vec![
-        (c"x", &activation),
-        (c"weights", &bank),
-        (c"routes", &routes),
-    ];
+    let mut ports = vec![(c"x", &activation), (c"weights", &bank)];
+    if let Some(fr) = &fused_router {
+        ports.push((c"router_scores", fr.scores));
+    } else {
+        ports.push((c"routes", routes.as_ref().expect("routes prepared")));
+    }
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
+    let mut shader_outputs = vec![(c"output", projected)];
+    if let Some(fr) = &fused_router {
+        shader_outputs.push((
+            c"router_weights",
+            Tensor::new([1, 1, 1, fr.k as i32], Scalar::F32)?,
+        ));
+        shader_outputs.push((
+            c"router_indices",
+            Tensor::new([1, 1, 1, fr.k as i32 * 2], Scalar::I32)?,
+        ));
+    }
     let (grid, group) = if fast_q4k {
         let groups_z = slices.div_ceil(sg_per_wg as u32);
         (
@@ -486,15 +586,14 @@ pub(crate) fn emit_graph(
     };
     // SAFETY: the validated packed layout and the checked route pairs bound
     // every activation and expert word read. The grid covers the output slices.
-    let values = unsafe {
-        graph.shader(
-            &source,
-            &ports,
-            &[(c"output", projected)],
-            Some(grid),
-            group,
-        )
-    }?;
+    let mut values = unsafe { graph.shader(&source, &ports, &shader_outputs, Some(grid), group)? };
+    if fused_router.is_some() {
+        let router_indices = values.pop().expect("fused router indices");
+        let router_weights = values.pop().expect("fused router weights");
+        routes = Some(router_indices);
+        coefficients = Some(router_weights);
+    }
+    let routes = routes.expect("routes available");
     let mut value = values.into_iter().next().expect("one expert output");
     if let Some((down, weights)) = down {
         let width = extent(down.shape()[1])?;

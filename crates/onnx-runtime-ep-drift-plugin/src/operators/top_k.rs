@@ -935,6 +935,8 @@ fn selection_source(dtype: DataType, largest: bool) -> String {
     code.replace("args.infinity_payload", &infinity.to_string())
 }
 
+pub(crate) const FLOAT_ORDER_SNIPPET: &str = FLOAT_ORDER;
+
 /// Evaluate the private Softmax/TopK/normalization chain with one SIMD group per row.
 pub(crate) fn emit_router(
     builder: &mut crate::drift::builder::Builder,
