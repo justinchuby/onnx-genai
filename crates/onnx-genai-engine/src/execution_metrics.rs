@@ -33,6 +33,19 @@ pub struct CudaOffloadSnapshot {
     pub content_resident_bytes: u64,
     pub mapped_physical_bytes: u64,
     pub physical_owned_bytes: u64,
+    pub zero_copy_bytes: u64,
+    pub zero_copy_reads: u64,
+    pub zero_copy_binds: u64,
+    pub host_registered_bytes: u64,
+    pub hit_bytes: u64,
+    pub bypassed_page_ins: u64,
+    pub bypassed_page_in_bytes: u64,
+    pub vram_free_sync_ns: u64,
+    pub pinned_alloc_calls: u64,
+    pub pinned_reuses: u64,
+    pub byte_hit_rate: Option<f64>,
+    pub zero_copy_byte_hit_rate: Option<f64>,
+    pub bypassed_byte_share: Option<f64>,
 }
 
 /// Read the native CUDA backend's current weight-offload counters.
@@ -58,7 +71,59 @@ pub fn cuda_offload_stats() -> CudaOffloadSnapshot {
         content_resident_bytes: stats.content_resident_bytes,
         mapped_physical_bytes: stats.mapped_physical_bytes,
         physical_owned_bytes: stats.physical_owned_bytes,
+        zero_copy_bytes: stats.zero_copy_bytes,
+        zero_copy_reads: stats.zero_copy_reads,
+        zero_copy_binds: stats.zero_copy_binds,
+        host_registered_bytes: stats.host_registered_bytes,
+        hit_bytes: stats.hit_bytes,
+        bypassed_page_ins: stats.bypassed_page_ins,
+        bypassed_page_in_bytes: stats.bypassed_page_in_bytes,
+        vram_free_sync_ns: stats.vram_free_sync_ns,
+        pinned_alloc_calls: stats.pinned_alloc_calls,
+        pinned_reuses: stats.pinned_reuses,
+        byte_hit_rate: stats.byte_hit_rate(),
+        zero_copy_byte_hit_rate: stats.zero_copy_byte_hit_rate(),
+        bypassed_byte_share: stats.bypassed_byte_share(),
     }
+}
+
+/// Reset the process-wide CUDA weight-offload measurement window.
+#[cfg(feature = "native-cuda")]
+pub fn reset_cuda_offload_stats() {
+    onnx_runtime_ep_cuda::reset_global_offload_stats();
+}
+
+/// Return the number of pinned weight keys and their total bytes.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_pinned_hot_set() -> (u64, u64) {
+    onnx_runtime_ep_cuda::pinned_hot_set()
+}
+
+/// One key in the process-wide CUDA weight-paging trace.
+#[cfg(feature = "native-cuda")]
+pub struct CudaWeightPagingKeySnapshot {
+    pub key: u64,
+    pub len: u64,
+    pub reads: u64,
+    pub hits: u64,
+    pub retained_page_ins: u64,
+    pub bypass_page_ins: u64,
+}
+
+/// Read the CUDA weight-paging trace in descending order of bypassed bytes.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_weight_paging_key_trace() -> Vec<CudaWeightPagingKeySnapshot> {
+    onnx_runtime_ep_cuda::weight_paging_key_trace()
+        .into_iter()
+        .map(|(key, row)| CudaWeightPagingKeySnapshot {
+            key,
+            len: row.len,
+            reads: row.reads(),
+            hits: row.hits,
+            retained_page_ins: row.retained_page_ins,
+            bypass_page_ins: row.bypass_page_ins,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

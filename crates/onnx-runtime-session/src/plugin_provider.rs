@@ -226,6 +226,7 @@ impl PluginExecutionProvider {
     /// stateless partition. Inputs and outputs still use synchronous Host
     /// staging. Set `empty_enumeration` to let the plugin register its own
     /// hardware instead of using platform discovery. There is no CPU fallback.
+    /// Select the returned provider with [`crate::SessionBuilder::execution_provider`].
     ///
     /// # Safety
     /// The image must be trusted native code. All invocation work must be
@@ -1467,7 +1468,6 @@ mod domain_tests {
         let (claims, plan) = compile(&weighted, c"initializer").unwrap();
         assert_eq!(claims[0].input_values, [x, y]);
         assert_eq!(claims[0].output_values, [out]);
-        drop(weighted);
         let kernel = plan.kernel(0).unwrap();
         drop(plan);
         for (x, y, expected) in [(5_f32, 2_f32, 9_f32), (1., 4., 3.)] {
@@ -1493,6 +1493,39 @@ mod domain_tests {
                 .unwrap();
             assert_eq!(result, expected);
         }
+        drop(kernel);
+
+        let build_session = |mut graph: Graph, registration: &str| {
+            graph.opset_imports.insert(String::new(), 24);
+            // The fixture synchronously completes all transfers and compute.
+            let provider = unsafe {
+                PluginExecutionProvider::new_trusted_device(
+                    library.clone(),
+                    Some(registration.to_owned()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .unwrap();
+            crate::InferenceSession::builder()
+                .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
+                .execution_provider(Arc::new(provider))
+                .build()
+        };
+        let mut session = build_session(weighted, "initializer").unwrap();
+        assert_eq!(session.device_id(), DeviceId::cpu());
+        let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
+        let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
+        let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
+        assert_eq!(outputs[0].device(), DeviceId::cpu());
+        assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
+        drop(session);
+
+        let error = build_session(valid, "partial").err().unwrap().to_string();
+        assert!(error.contains("did not claim the complete graph"), "{error}");
     }
 
     #[test]
