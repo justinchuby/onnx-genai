@@ -647,6 +647,13 @@ Session crate's `cuda` or `gpu-tests` features. The test host loads CUDA only
 through the trusted Device plugin, checks exact staged output, and requires
 an invalid Device boundary to fail even with a CPU fallback configured.
 
+Native Device plugin support is not yet a replacement for the built-in CUDA
+provider. Session can explicitly select a trusted Device plugin, and Engine
+supports that selection for static, stateless workflow components. Before
+removing the built-in provider, the plugin path needs funded, retained weights
+and decoder state, plus a completion and ownership contract for zero-copy
+CUDA DLPack handoffs.
+
 The H200 workspace harness exits `0` VALIDATED, `1` FAILED, `2` UNVALIDATED (preconditions absent —
 never a pass), and covers, in order: a served `StepScoped` consumer at prefill
 geometry; the compiled-node and workspace-placement counters read out of the
