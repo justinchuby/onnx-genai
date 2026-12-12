@@ -1938,6 +1938,15 @@ impl NativeDecodeSession {
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
     }
 
+    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
+        Ok(self
+            .past
+            .get(name)
+            .with_context(|| format!("test fixture has not materialized state '{name}'"))?
+            .try_as_host_bytes()?)
+    }
+
     /// Seed the growable host KV cache from a materialized paged prefix so a
     /// later request that shares a prompt prefix resumes without recomputing it.
     ///

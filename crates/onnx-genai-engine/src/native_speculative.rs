@@ -2157,6 +2157,267 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+#[test]
+#[ignore = "requires generated token-only ONNX fixture, clean retained-tail MLX image, and Metal"]
+fn compact_driver_refuses_unaudited_mlx_token_decoder() -> anyhow::Result<()> {
+    use onnx_genai_metadata::{
+        BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
+        DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue, LoopStatePair,
+        ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate,
+        TargetVerification, TensorContract, TensorDimension,
+    };
+    use onnx_runtime_ep_api::{
+        CapacityRange, ExecutionProvider,
+        abi::native_arena::NativeArenaFactory,
+        resources::{ExecutionResources, ResourceClass},
+    };
+    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use onnx_runtime_memory_api::DeviceKey;
+    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use onnx_runtime_session::{InferenceSession, PluginExecutionProvider};
+    use std::{path::PathBuf, sync::Arc};
+
+    let path =
+        PathBuf::from(std::env::var_os("NXRT_MLX_PLUGIN_PATH").context("set MLX plugin path")?);
+    let model = PathBuf::from(
+        std::env::var_os("NXRT_MLX_TOKEN_DECODER_ONNX")
+            .context("set generated token decoder path")?,
+    );
+    let manager = ProcessMemoryManager::new()?;
+    let resources = || -> anyhow::Result<CpuMemoryResources> {
+        let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64 << 20,
+            0,
+        )));
+        let memory = CpuBufferMemory::governed(&manager, ledger)?;
+        Ok(CpuMemoryResources::default().with_buffer_memory(memory)?)
+    };
+    let build = || -> anyhow::Result<NativeDecodeSession> {
+        let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+            resources()?,
+        )?);
+        let domain = cpu
+            .resource_domain()
+            .context("missing governed CPU domain")?
+            .clone();
+        let funding = domain
+            .funding(DeviceKey::HOST)
+            .context("missing Host funding")?;
+        let factory = NativeArenaFactory::load(&path)?;
+        let scopes = [
+            ResourceClass::Weights,
+            ResourceClass::SessionWorkspace,
+            ResourceClass::StepWorkspace,
+        ]
+        .into_iter()
+        .map(|class| factory.prepare_scope(&funding, class, CapacityRange::exact(8 << 20)))
+        .collect::<Result<Vec<_>, _>>()?;
+        let plugin = Arc::new(
+            PluginExecutionProvider::new(
+                path.clone(),
+                None,
+                "mlx_token_decoder_fixture",
+                "mlx",
+                cpu,
+                Default::default(),
+            )?
+            .without_cpu_fallback(),
+        );
+        let session = InferenceSession::builder()
+            .model(&model)
+            .execution_provider(plugin)
+            .execution_resources(Arc::new(ExecutionResources::new(domain, scopes)?))
+            .option("optimization", "none")
+            .build()?;
+        let port =
+            |input: &str, output: &str, dtype: &str, shape: &[i64], role: Option<StatePortRole>| {
+                let batch_axis = role.map(|_| 0);
+                let contract = TensorContract {
+                    dtype: dtype.into(),
+                    shape: shape.iter().copied().map(TensorDimension::Fixed).collect(),
+                    optional: false,
+                    batch_layout: batch_axis.map_or(BatchLayout::Shared, |axis| {
+                        BatchLayout::RequestAligned { axis }
+                    }),
+                    padding: vec![],
+                };
+                DecoderStatePort {
+                    input: input.into(),
+                    output: output.into(),
+                    contract: contract.clone(),
+                    batch_axis,
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    role,
+                    layer: Some(0),
+                    initializer: Some(DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract,
+                        value: LiteralValue::Scalar(if dtype == "int64" {
+                            ScalarValue::Integer(0)
+                        } else {
+                            ScalarValue::Float(0.)
+                        }),
+                    }),
+                }
+            };
+        let group = |name: &str, kind, layout: &str, ports| DecoderStateGroup {
+            name: name.into(),
+            kind,
+            update: Some(StateUpdate::Replace),
+            sequence_axis: None,
+            properties: None,
+            layout: layout.into(),
+            aliasing: StateAliasing::Forbidden,
+            reuse: Default::default(),
+            capabilities: Default::default(),
+            ports,
+        };
+        let io = DecoderAbi {
+            token_input: Some("input_ids".into()),
+            position_ids_input: Some("positions".into()),
+            logits_output: Some("vocab_logits".into()),
+            kv_ownership: Some(KvOwnership::Owned),
+            kv_inputs: Some(vec!["past_k".into(), "past_v".into()]),
+            kv_outputs: Some(vec!["present_k".into(), "present_v".into()]),
+            state_pairs: Some(vec![LoopStatePair {
+                input: "counter".into(),
+                output: "next_counter".into(),
+            }]),
+            state_groups: vec![
+                group(
+                    "attention",
+                    StateKind::FullAttention,
+                    "bnsh",
+                    vec![
+                        port(
+                            "past_k",
+                            "present_k",
+                            "float16",
+                            &[1, 2, 8, 64],
+                            Some(StatePortRole::Key),
+                        ),
+                        port(
+                            "past_v",
+                            "present_v",
+                            "float16",
+                            &[1, 2, 8, 64],
+                            Some(StatePortRole::Value),
+                        ),
+                    ],
+                ),
+                group(
+                    "counter",
+                    StateKind::Recurrent,
+                    "scalar_counter",
+                    vec![port("counter", "next_counter", "int64", &[1], None)],
+                ),
+            ],
+            ..Default::default()
+        };
+        NativeDecodeSession::from_session_with_io(session, &io)
+    };
+    let state = |decoder: &NativeDecodeSession| -> anyhow::Result<Vec<Vec<u8>>> {
+        ["past_k", "past_v", "counter"]
+            .into_iter()
+            .map(|name| Ok(decoder.host_state_bytes_for_test(name)?.to_vec()))
+            .collect()
+    };
+    let prompt = [62, 63, 63, 1, 62, 63];
+    let draft = [63, 1];
+    let mut oracle = build()?;
+    for (pos, &token) in prompt.iter().enumerate() {
+        oracle
+            .decode(&[token], pos)
+            .with_context(|| format!("dense single-token prefill at {pos}"))?;
+    }
+    let mut prefixes = vec![state(&oracle)?];
+    let mut expected = Vec::new();
+    for (i, &token) in draft.iter().enumerate() {
+        expected.push(oracle.decode(&[token], prompt.len() + i)?);
+        prefixes.push(state(&oracle)?);
+    }
+    let mut decoder = build()?;
+    // The test-only declaration enables retained allocation on the decoder
+    // under qualification; the driver is not exercised until the oracle agrees.
+    decoder.declare_target_verification(TargetVerification::PrefixEquivalent)?;
+    decoder.configure_retained_host_kv_allocator(resources)?;
+    for (pos, &token) in prompt.iter().enumerate() {
+        decoder
+            .decode(&[token], pos)
+            .with_context(|| format!("retained decoder single-token prefill at {pos}"))?;
+    }
+    for (accepted, prefix) in prefixes.iter().enumerate() {
+        let (rows, stage) = decoder
+            .stage_cpu_verify_tail(&draft, prompt.len())?
+            .context("normal Native decoder partitioning did not admit retained compact draft")?;
+        assert_eq!(rows.len(), expected.len());
+        for (row, want) in rows.iter().zip(&expected) {
+            assert!(
+                row.iter()
+                    .map(|x| x.to_bits())
+                    .eq(want[0].iter().map(|x| x.to_bits()))
+            );
+        }
+        decoder.finish_cpu_verify_tail(stage, accepted)?;
+        assert_eq!(decoder.current_len(), prompt.len() + accepted);
+        assert_eq!(&state(&decoder)?, prefix);
+        decoder.reset()?;
+        if accepted < draft.len() {
+            for (pos, &token) in prompt.iter().enumerate() {
+                decoder.decode(&[token], pos)?;
+            }
+        }
+    }
+    for (pos, &token) in prompt[..prompt.len() - 1].iter().enumerate() {
+        decoder.decode(&[token], pos)?;
+    }
+    let tokenizer = Tokenizer::from_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine/tokenizer.json"),
+    )?;
+    let options = GenerateOptions {
+        max_new_tokens: 3,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(1024 * 1024));
+    let mut stats = SpeculativeStats::default();
+    let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 2, 2, 2)?;
+    let mut block = NativeSpeculativeBlock {
+        prompt_tokens: &prompt,
+        options: &options,
+        chain: &chain,
+        tokenizer: &tokenizer,
+        prompt_len: prompt.len(),
+        phase_profile: true,
+        state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
+        pending: vec![63],
+        stats: &mut stats,
+        control: None,
+        callback: None,
+    };
+    let error = driver
+        .advance_block(&mut block)
+        .err()
+        .context("clean MLX image has not audited Attention's semantic state")?;
+    let reason = format!("{error:#}");
+    assert!(
+        reason.contains("inventory complete Native semantic participants")
+            && reason.contains("Attention at opset 29 has no stateless semantic audit"),
+        "{reason}"
+    );
+    assert_eq!(block.stats.proposed_tokens, 2);
+    assert_eq!(block.stats.accepted_tokens, 0);
+    assert_eq!(driver.execution.n_verify, 0);
+    assert_eq!(driver.session.current_len(), prompt.len());
+    assert_eq!(state(driver.session)?, prefixes[0]);
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyhow::Result<()> {

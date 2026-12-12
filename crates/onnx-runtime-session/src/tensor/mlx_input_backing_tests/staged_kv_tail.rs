@@ -190,6 +190,198 @@ fn graph_impl(kernel_sized: bool, canonical_keys: Option<bool>) -> Graph {
     g
 }
 
+fn token_decoder_graph() -> Graph {
+    let mut graph = graph_impl(false, Some(true));
+    let named = |name| {
+        graph
+            .values
+            .iter()
+            .find_map(|(id, v)| (v.name.as_deref() == Some(name)).then_some(id))
+            .unwrap()
+    };
+    let [query, new_k, new_v, axes, attention] =
+        ["q", "new_k", "new_v", "axes", "logits"].map(named);
+    let rows = graph.value(query).shape[2];
+    graph.set_inputs(
+        graph
+            .inputs
+            .iter()
+            .copied()
+            .filter(|id| ![query, new_k, new_v].contains(id))
+            .collect(),
+    );
+    graph.set_outputs(
+        graph
+            .outputs
+            .iter()
+            .copied()
+            .filter(|&id| id != attention)
+            .collect(),
+    );
+    let tokens = graph.create_named_value("input_ids", DataType::Int64, vec![1.into(), rows]);
+    graph.add_input(tokens);
+    let mut next = graph.nodes.keys().map(|n| n.0).max().unwrap() + 1;
+    let mut add = |graph: &mut Graph, name, ins: &[ValueId], out, cast: Option<DataType>| {
+        let mut node = Node::new(
+            NodeId(next),
+            name,
+            ins.iter().copied().map(Some).collect(),
+            vec![out],
+        );
+        next += 1;
+        if let Some(dtype) = cast {
+            node.attributes
+                .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        }
+        graph.insert_node(node);
+    };
+    // Float64 uses the provider's ordinary CPU-stream partition class. This
+    // discovers the real boundary without manually marking any node or port.
+    let token_float =
+        graph.create_named_value("token_float", DataType::Float64, vec![1.into(), rows]);
+    let token_view = graph.create_named_value(
+        "token_view",
+        DataType::Float64,
+        vec![1.into(), 1.into(), rows, 1.into()],
+    );
+    add(
+        &mut graph,
+        "Cast",
+        &[tokens],
+        token_float,
+        Some(DataType::Float64),
+    );
+    add(
+        &mut graph,
+        "Unsqueeze",
+        &[token_float, axes],
+        token_view,
+        None,
+    );
+    let coefficients = graph.create_named_value(
+        "token_coefficients",
+        DataType::Float64,
+        static_shape([1, HEADS, 1, WIDTH]),
+    );
+    graph.set_initializer(
+        coefficients,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float64,
+            vec![1, HEADS, 1, WIDTH],
+            (0..HEADS * WIDTH)
+                .flat_map(|i| (f64::from(u8::from(i % 3 != 0)) / 64.).to_le_bytes())
+                .collect(),
+        ))),
+    );
+    let wide_shape = vec![1.into(), HEADS.into(), rows, WIDTH.into()];
+    let token_heads =
+        graph.create_named_value("token_heads", DataType::Float64, wide_shape.clone());
+    add(
+        &mut graph,
+        "Mul",
+        &[token_view, coefficients],
+        token_heads,
+        None,
+    );
+    for (out, dtype) in [
+        (query, DataType::Float32),
+        (new_k, DataType::Float16),
+        (new_v, DataType::Float16),
+    ] {
+        add(&mut graph, "Cast", &[token_heads], out, Some(dtype));
+    }
+
+    let wide_attention = graph.create_named_value("wide_attention", DataType::Float64, wide_shape);
+    add(
+        &mut graph,
+        "Cast",
+        &[attention],
+        wide_attention,
+        Some(DataType::Float64),
+    );
+    let head_axis = graph.create_named_value("head_axis", DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        head_axis,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            1_i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    let counter = graph.create_named_value("counter", DataType::Int64, static_shape([1]));
+    let wide_counter =
+        graph.create_named_value("wide_counter", DataType::Float64, static_shape([1]));
+    let token_sum = graph.create_named_value("token_sum", DataType::Float64, static_shape([1]));
+    let updated = graph.create_named_value("updated_counter", DataType::Float64, static_shape([1]));
+    let next_counter = graph.create_named_value("next_counter", DataType::Int64, static_shape([1]));
+    graph.add_input(counter);
+    add(
+        &mut graph,
+        "Cast",
+        &[counter],
+        wide_counter,
+        Some(DataType::Float64),
+    );
+    add(
+        &mut graph,
+        "ReduceSum",
+        &[token_float, head_axis],
+        token_sum,
+        None,
+    );
+    let sum_node = graph.value(token_sum).producer.unwrap();
+    graph
+        .node_mut(sum_node)
+        .attributes
+        .insert("keepdims".into(), Attribute::Int(0));
+    add(&mut graph, "Add", &[wide_counter, token_sum], updated, None);
+    add(
+        &mut graph,
+        "Cast",
+        &[updated],
+        next_counter,
+        Some(DataType::Int64),
+    );
+    graph.add_output(next_counter);
+    let vocab_shape = vec![1.into(), rows, WIDTH.into()];
+    let summed = graph.create_named_value("summed_heads", DataType::Float64, vocab_shape.clone());
+    add(
+        &mut graph,
+        "ReduceSum",
+        &[wide_attention, head_axis],
+        summed,
+        None,
+    );
+    let sum_node = graph.value(summed).producer.unwrap();
+    graph
+        .node_mut(sum_node)
+        .attributes
+        .insert("keepdims".into(), Attribute::Int(0));
+    let bias = graph.create_named_value("vocab_bias", DataType::Float64, static_shape([WIDTH]));
+    graph.set_initializer(
+        bias,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float64,
+            vec![WIDTH],
+            (0..WIDTH)
+                .flat_map(|i| (if i == WIDTH - 1 { 16.0_f64 } else { 0.0 }).to_le_bytes())
+                .collect(),
+        ))),
+    );
+    let scores = graph.create_named_value("vocab_scores", DataType::Float64, vocab_shape.clone());
+    add(&mut graph, "Add", &[summed, bias], scores, None);
+    let logits = graph.create_named_value("vocab_logits", DataType::Float32, vocab_shape);
+    add(
+        &mut graph,
+        "Cast",
+        &[scores],
+        logits,
+        Some(DataType::Float32),
+    );
+    graph.add_output(logits);
+    graph
+}
+
 fn half_rows(rows: usize, value: impl Fn(usize, usize) -> f32) -> Vec<u8> {
     (0..HEADS * rows * WIDTH)
         .flat_map(|i| {
@@ -394,6 +586,8 @@ fn mlx_staged_kv_tail_through_native() {
     let clean = std::env::var("NXRT_MLX_CANONICAL_TAIL_CLEAN_TEST").as_deref() == Ok("1");
     let enabled = std::env::var("NXRT_MLX_CANONICAL_RETAINED_TAIL").as_deref() == Ok("1");
     let canonical = enabled || clean;
+    let token_decoder =
+        std::env::var("NXRT_MLX_TOKEN_DECODER_PARTITION_TEST").as_deref() == Ok("1");
     let bad_keys = canonical && std::env::var_os("NXRT_CANONICAL_TAIL_BAD_KEYS_TEST").is_some();
     // SAFETY: this test loads the same explicitly selected plugin image as the session.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
@@ -468,7 +662,9 @@ fn mlx_staged_kv_tail_through_native() {
         );
         let session = crate::InferenceSession::builder()
             .model_graph(
-                if canonical {
+                if token_decoder {
+                    token_decoder_graph()
+                } else if canonical {
                     graph_impl(false, Some(!bad_keys))
                 } else {
                     graph(kernel_sized)
@@ -482,6 +678,9 @@ fn mlx_staged_kv_tail_through_native() {
             .option("optimization", "none")
             .build()
             .unwrap();
+        if token_decoder {
+            return session;
+        }
         assert_eq!(
             session.graph().nodes.len(),
             1,
@@ -539,6 +738,42 @@ fn mlx_staged_kv_tail_through_native() {
         }
         session
     };
+    if token_decoder {
+        assert!(canonical && clean && enabled);
+        if let Some(path) = std::env::var_os("NXRT_MLX_TOKEN_DECODER_ONNX") {
+            use onnx_runtime_loader::encoder::{Model, write_model};
+            write_model(&Model::new(&token_decoder_graph()), path).unwrap();
+        }
+        let session = build(true, false);
+        let outer = session.graph();
+        let body = outer
+            .nodes
+            .values()
+            .find(|node| {
+                crate::plugin_shape_graph(node)
+                    .is_some_and(|body| body.nodes.values().any(|op| op.op_type == "Attention"))
+            })
+            .expect("normal MLX partitioning must claim the token decoder Attention");
+        let region = crate::plugin_shape_graph(body).unwrap();
+        let names = |graph: &Graph| {
+            graph
+                .nodes
+                .values()
+                .map(|n| n.op_type.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for (past, present) in PAIRS {
+            assert_eq!(
+                crate::plugin_host_retained_kv_tail_rows(body, past, present, "positions"),
+                Some(2),
+                "ordinary token decoder retained region refused: outer [{}], Attention region [{}]",
+                names(outer),
+                names(region)
+            );
+        }
+        return;
+    }
     let bind_outputs = |session: &crate::InferenceSession, rows| {
         ["present_k", "present_v"].map(|name| {
             let shape = vec![1, HEADS, rows, WIDTH];
