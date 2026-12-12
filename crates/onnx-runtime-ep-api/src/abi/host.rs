@@ -5126,22 +5126,14 @@ mod tests {
 
     #[test]
     #[ignore = "requires the new and old MLX dylibs, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
-    fn mlx_native_onnx_resident_interval_roundtrip() {
+    fn mlx_native_onnx_resident_interval_set_roundtrip() {
         use std::rc::Rc;
 
         use super::super::device::{
-            IntervalFixtureInput, IntervalFixtureUnbind, execute_interval_fixture as write,
+            FixtureWriteInterval as Interval, IntervalFixtureInput, IntervalFixtureUnbind,
+            execute_interval_fixture as write,
         };
         use onnx_runtime_ir::static_shape;
-
-        #[derive(Debug, Default, PartialEq, Eq)]
-        #[repr(C)]
-        struct Scope {
-            allocation: u64,
-            submission: u64,
-            start: usize,
-            end: usize,
-        }
 
         #[repr(C)]
         struct Table {
@@ -5151,22 +5143,41 @@ mod tests {
                 *mut c_void,
                 *const ort::OrtApi,
                 *const ort::OrtValue,
-                usize,
+                *const Interval,
                 usize,
                 *mut *mut c_void,
             ) -> i32,
-            scope: unsafe extern "C" fn(*mut c_void, *mut Scope),
+            scope: unsafe extern "C" fn(
+                *mut c_void,
+                *mut u64,
+                *mut u64,
+                *mut Interval,
+                usize,
+            ) -> usize,
             wait: unsafe extern "C" fn(*mut c_void) -> i32,
             release: unsafe extern "C" fn(*mut c_void),
             snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
             gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
-            acquire_read: unsafe extern "C" fn(*mut c_void, *const Scope) -> *mut c_void,
+            acquire_read:
+                unsafe extern "C" fn(*mut c_void, u64, u64, *const Interval, usize) -> *mut c_void,
             release_read: unsafe extern "C" fn(*mut c_void),
             bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
             unbind_read: extern "C" fn(),
         }
         type Query = unsafe extern "C" fn() -> *const Table;
-        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_roundtrip_fixture_v1\0";
+        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_interval_set_fixture_v1\0";
+        const WRITE_SET: [Interval; 2] = [
+            Interval {
+                source: 0,
+                start: 8,
+                bytes: 8,
+            },
+            Interval {
+                source: 8,
+                start: 32,
+                bytes: 8,
+            },
+        ];
 
         struct Owner {
             handle: *mut c_void,
@@ -5241,11 +5252,11 @@ mod tests {
             IntervalFixtureInput::Host(&input),
             &[1, 2, 3, 2],
             2,
-            1,
-            |_, _| panic!("noncontiguous BNSH must be rejected before Compute"),
+            3,
+            |_, _| panic!("out-of-bounds BNSH must be rejected before Compute"),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("noncontiguous"));
+        assert!(error.to_string().contains("in-bounds"));
         assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 0);
 
         let make_owner = || {
@@ -5260,35 +5271,43 @@ mod tests {
                 _image: Arc::clone(image),
             })
         };
-        let scope_of = |owner: &Owner| Scope {
-            allocation: owner.generation,
-            submission: 1,
-            start: 16,
-            end: 32,
-        };
         let run = |binding: Rc<Owner>, input, wrong_receipt| {
             write(
                 &kernel.shared,
                 input,
-                &[3, 2, 1, 2],
-                0,
+                &[1, 2, 3, 2],
+                2,
                 1,
-                move |value, bytes| {
-                    assert_eq!(bytes, 16..32);
+                move |value, intervals| {
+                    assert_eq!(intervals, WRITE_SET);
                     let fail = super::super::device::kernel_error;
                     let mut raw = ptr::null_mut();
                     // SAFETY: value belongs to the device context of this same
                     // plugin; pointers are borrowed only for this callback.
                     let status = unsafe {
                         assert_eq!(((*binding.table).gate)(binding.handle, false), 0);
-                        ((*binding.table).submit)(
-                            binding.handle,
-                            ort_api(),
-                            ptr::from_ref(value).cast(),
-                            bytes.start,
-                            bytes.len(),
-                            &mut raw,
-                        )
+                        let submit = |list: &[Interval], raw: &mut *mut c_void| {
+                            ((*binding.table).submit)(
+                                binding.handle,
+                                ort_api(),
+                                ptr::from_ref(value).cast(),
+                                list.as_ptr(),
+                                list.len(),
+                                raw,
+                            )
+                        };
+                        for start in [12, 48] {
+                            let overlapping_or_oob = [
+                                intervals[0],
+                                Interval {
+                                    start,
+                                    ..intervals[1]
+                                },
+                            ];
+                            assert_eq!(submit(&overlapping_or_oob, &mut raw), 0);
+                            assert!(raw.is_null());
+                        }
+                        submit(intervals, &mut raw)
                     };
                     let receipt = (!raw.is_null()).then_some(Receipt(&binding, raw));
                     let Some(receipt) = receipt else {
@@ -5296,23 +5315,59 @@ mod tests {
                             "MLX returned no command receipt (status {status})"
                         )));
                     };
-                    let mut scope = Scope::default();
+                    let (mut allocation, mut submission) = (0, 0);
+                    let mut actual = [Interval::default(); 2];
                     // SAFETY: Both the receipt and scope destination are live.
-                    unsafe { ((*binding.table).scope)(receipt.1, &mut scope) };
+                    let count = unsafe {
+                        ((*binding.table).scope)(
+                            receipt.1,
+                            &mut allocation,
+                            &mut submission,
+                            actual.as_mut_ptr(),
+                            actual.len(),
+                        )
+                    };
                     // SAFETY: The receipt scope is live; the command is still gated.
                     unsafe {
-                        assert!(((*binding.table).acquire_read)(binding.handle, &scope).is_null());
+                        assert!(
+                            ((*binding.table).acquire_read)(
+                                binding.handle,
+                                allocation,
+                                submission,
+                                actual.as_ptr(),
+                                actual.len(),
+                            )
+                            .is_null()
+                        );
                         assert_eq!(((*binding.table).gate)(binding.handle, true), 0);
                     }
-                    let expected = Scope {
-                        allocation: binding.generation,
-                        submission: if wrong_receipt { 2 } else { 1 },
-                        start: bytes.start,
-                        end: bytes.end,
-                    };
-                    if status != 1 || scope != expected {
+                    let mut expected = WRITE_SET;
+                    if wrong_receipt {
+                        expected[1].start += 4;
+                    }
+                    if status != 1
+                        || allocation != binding.generation
+                        || submission != 1
+                        || count != expected.len()
+                        || actual != expected
+                    {
+                        let mut retry = ptr::null_mut();
+                        // SAFETY: Same live device value and owner; this command
+                        // must be rejected while its predecessor is unproven.
+                        let retry_status = unsafe {
+                            ((*binding.table).submit)(
+                                binding.handle,
+                                ort_api(),
+                                ptr::from_ref(value).cast(),
+                                intervals.as_ptr(),
+                                intervals.len(),
+                                &mut retry,
+                            )
+                        };
+                        assert_eq!(retry_status, 0, "an unproven set must deny rollback writes");
+                        assert!(retry.is_null());
                         return Err(fail(format!(
-                            "MLX resident write scope {scope:?} cannot prove {expected:?} (status {status})"
+                            "MLX resident write set {allocation}/{submission} {actual:?} cannot prove {expected:?} (status {status})"
                         )));
                     }
                     // SAFETY: Wait on this exact receipt on the submitting thread.
@@ -5332,16 +5387,25 @@ mod tests {
             false,
         )
         .unwrap();
-        let scope = scope_of(&producer);
-        let wrong_scope = Scope {
-            start: 0,
-            end: 16,
-            ..scope
-        };
+        let superset = [Interval {
+            source: 0,
+            start: 8,
+            bytes: 32,
+        }];
         // SAFETY: The fixture table borrows this owner and live scopes.
         let lease = unsafe {
-            assert!(((*table).acquire_read)(producer.handle, &wrong_scope).is_null());
-            ((*table).acquire_read)(producer.handle, &scope)
+            let acquire = |intervals: &[Interval]| {
+                ((*table).acquire_read)(
+                    producer.handle,
+                    producer.generation,
+                    1,
+                    intervals.as_ptr(),
+                    intervals.len(),
+                )
+            };
+            assert!(acquire(&superset).is_null());
+            assert!(acquire(&WRITE_SET[..1]).is_null());
+            acquire(&WRITE_SET)
         };
         assert!(!lease.is_null());
         let lease = Lease(producer, lease);
@@ -5367,7 +5431,7 @@ mod tests {
         assert_eq!(
             observed,
             [
-                0.0, 0.0, 0.0, 0.0, 4.0, -8.0, 12.0, 16.0, 0.0, 0.0, 0.0, 0.0
+                91.0, 91.0, 4.0, -8.0, 91.0, 91.0, 91.0, 91.0, 12.0, 16.0, 91.0, 91.0
             ]
         );
 
@@ -5381,8 +5445,23 @@ mod tests {
         assert!(error.to_string().contains("quarantined"));
         // SAFETY: Neither a read nor a new gate may be admitted on this owner.
         unsafe {
-            assert!(((*table).acquire_read)(uncertain.handle, &scope_of(&uncertain)).is_null());
+            assert!(
+                ((*table).acquire_read)(
+                    uncertain.handle,
+                    uncertain.generation,
+                    1,
+                    WRITE_SET.as_ptr(),
+                    WRITE_SET.len(),
+                )
+                .is_null()
+            );
             assert_ne!(((*table).gate)(uncertain.handle, false), 0);
+            observed.fill(73.0);
+            assert_ne!(
+                ((*table).snapshot)(uncertain.handle, observed.as_mut_ptr().cast(), 48),
+                0
+            );
+            assert_eq!(observed, [73.0; 12]);
         }
         assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 2);
     }
