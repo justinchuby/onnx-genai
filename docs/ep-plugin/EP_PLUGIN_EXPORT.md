@@ -31,6 +31,13 @@ platform path list of absolute wheel roots (for example, Python site-packages
 directories). This must be configured before the first probe; it does not
 invalidate already loaded CUDA libraries or modify the process environment.
 
+Rust hosts can opt into device execution with
+`PluginExecutionProvider::new_trusted_device`. The caller must verify the
+plugin's documented stream, completion, and resource-lifetime guarantees.
+This entry point disables CPU fallback and can explicitly allow plugins to
+report hardware when the host supplies no device candidates. The ordinary
+constructor still uses the Host profile.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
