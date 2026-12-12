@@ -736,32 +736,52 @@ struct MappedTensorBinding final : HostImportBinding {
 
 // A long-lived MetalSharedTensor can keep an external port bound across
 // consecutive runs without restoring to an idle descriptor after every step.
-// Dropping the shared tensor invalidates the binding under backend_mutex
-// before its backing buffer can be reclaimed.
+// Keeps a 2-slot cache so ping-pong KV/state buffers switch with a single
+// SetTensor call and zero mutex attach/detach or CreateTensorSharedBuffer churn.
+// Dropping any attached shared tensor invalidates the binding under
+// backend_mutex before its backing buffer can be reclaimed.
 struct SharedPortBinding final : HostImportBinding {
-  SharedPortBinding(ml_drift::metal::InferenceContext &inference, bool &valid,
-                    const std::shared_ptr<std::mutex> &backend_mutex,
-                    const std::shared_ptr<MetalSharedTensor> &owner,
-                    const void *address, size_t bytes)
-      : binding(inference, valid), backend_mutex(backend_mutex), owner(owner),
-        address(address), bytes(bytes) {}
+  struct Slot {
+    std::weak_ptr<MetalSharedTensor> owner;
+    const void *address = nullptr;
+    size_t bytes = 0;
+    ml_drift::metal::MetalSpatialTensor borrowed;
 
-  bool Matches(const std::shared_ptr<MetalSharedTensor> &shared,
-               size_t size) const {
-    return binding.idle && shared && address == shared->Data() &&
-           bytes == size && !owner.owner_before(shared) &&
-           !shared.owner_before(owner);
+    bool Matches(const std::shared_ptr<MetalSharedTensor> &shared,
+                 size_t size) const {
+      return shared && address == shared->Data() && bytes == size &&
+             !owner.owner_before(shared) && !shared.owner_before(owner);
+    }
+
+    void Clear(HostImportBinding *key) noexcept {
+      if (auto shared = owner.lock()) shared->DetachBinding(key);
+      owner.reset();
+      address = nullptr;
+      bytes = 0;
+      borrowed = ml_drift::metal::MetalSpatialTensor{};
+    }
+  };
+
+  SharedPortBinding(ml_drift::metal::InferenceContext &inference, bool &valid,
+                    const std::shared_ptr<std::mutex> &backend_mutex)
+      : binding(inference, valid), backend_mutex(backend_mutex) {}
+
+  bool MatchesActive(const std::shared_ptr<MetalSharedTensor> &shared,
+                     size_t size) const {
+    return binding.idle && active_slot >= 0 &&
+           slots[active_slot].Matches(shared, size);
   }
 
   // Must be called with *backend_mutex held.
   void InvalidateLocked() noexcept {
-    if (auto shared = owner.lock()) shared->DetachBinding(this);
-    owner.reset();
     try {
       (void)binding.Restore();
     } catch (...) {
       binding.valid = false;
     }
+    slots[0].Clear(this);
+    slots[1].Clear(this);
+    active_slot = -1;
     binding.borrowed = ml_drift::metal::MetalSpatialTensor{};
   }
 
@@ -773,14 +793,14 @@ struct SharedPortBinding final : HostImportBinding {
   }
 
   ~SharedPortBinding() override {
-    if (binding.idle || !owner.expired()) Invalidate();
+    if (binding.idle || !slots[0].owner.expired() || !slots[1].owner.expired())
+      Invalidate();
   }
 
   ScopedTensorBinding binding;
   std::weak_ptr<std::mutex> backend_mutex;
-  std::weak_ptr<MetalSharedTensor> owner;
-  const void *address;
-  size_t bytes;
+  std::array<Slot, 2> slots;
+  int active_slot = -1;
 };
 
 class MetalBackend final : public Backend {
@@ -1850,25 +1870,40 @@ private:
     auto it = shared_bindings_.find(id);
     if (it != shared_bindings_.end() && it->second) {
       auto &entry = *it->second;
-      if (entry.Matches(shared, bytes)) return;
-      if (entry.binding.idle) {
-        // Rebind in-place (e.g. ping-pong KV/state buffers) with one SetTensor
-        // call instead of Restore(idle) + SetTensor(new).
-        if (auto old = entry.owner.lock()) old->DetachBinding(&entry);
-        entry.owner = shared;
-        entry.address = shared->Data();
-        entry.bytes = bytes;
-        shared->AttachBinding(&entry, it->second);
+      if (entry.MatchesActive(shared, bytes)) return;
+      if (entry.binding.idle && entry.active_slot >= 0) {
+        const int other = 1 - entry.active_slot;
+        if (entry.slots[other].Matches(shared, bytes)) {
+          // Ping-pong fast path: alternate slot is already attached and wrapped.
+          if (is_input && entry.binding.release_owned_buffer)
+            copied_imports_.erase(id);
+          bindings_valid_ = false;
+          Check(is_input ? "Bind borrowed ML Drift Metal input"
+                         : "Bind borrowed ML Drift Metal output",
+                inference_.SetTensor(id, &entry.slots[other].borrowed));
+          entry.active_slot = other;
+          bindings_valid_ = true;
+          return;
+        }
+        // Populate or replace the inactive slot without disturbing the active one
+        // until SetTensor succeeds.
+        entry.slots[other].Clear(&entry);
         if (is_input && entry.binding.release_owned_buffer)
           copied_imports_.erase(id);
         bindings_valid_ = false;
         Check(is_input ? "Create borrowed ML Drift Metal input"
                        : "Create borrowed ML Drift Metal output",
               ml_drift::metal::CreateTensorSharedBuffer(
-                  shared->buffer, idle.GetDescriptor(), &entry.binding.borrowed));
+                  shared->buffer, idle.GetDescriptor(),
+                  &entry.slots[other].borrowed));
         Check(is_input ? "Bind borrowed ML Drift Metal input"
                        : "Bind borrowed ML Drift Metal output",
-              inference_.SetTensor(id, &entry.binding.borrowed));
+              inference_.SetTensor(id, &entry.slots[other].borrowed));
+        entry.slots[other].owner = shared;
+        entry.slots[other].address = shared->Data();
+        entry.slots[other].bytes = bytes;
+        shared->AttachBinding(&entry, it->second);
+        entry.active_slot = other;
         bindings_valid_ = true;
         return;
       }
@@ -1878,25 +1913,28 @@ private:
     // Attach backend_mutex only after SetTensor succeeds so unwinding on error
     // lets ~ScopedTensorBinding restore directly without re-locking *binding_mutex_.
     auto persistent = std::make_shared<SharedPortBinding>(
-        inference_, bindings_valid_, std::shared_ptr<std::mutex>{}, shared,
-        shared->Data(), bytes);
+        inference_, bindings_valid_, std::shared_ptr<std::mutex>{});
     auto descriptor = idle.GetDescriptor();
     const bool release_owned = is_input ? (idle.GetBufferHandle() != nil) : true;
     if (is_input && release_owned) copied_imports_.erase(id);
     Check(is_input ? "Create borrowed ML Drift Metal input"
                    : "Create borrowed ML Drift Metal output",
           ml_drift::metal::CreateTensorSharedBuffer(
-              shared->buffer, descriptor, &persistent->binding.borrowed));
+              shared->buffer, descriptor, &persistent->slots[0].borrowed));
     persistent->binding.id = id;
     persistent->binding.idle = &idle;
     persistent->binding.release_owned_buffer = release_owned;
     Check(is_input ? "Bind borrowed ML Drift Metal input"
                    : "Bind borrowed ML Drift Metal output",
-          inference_.SetTensor(id, &persistent->binding.borrowed));
+          inference_.SetTensor(id, &persistent->slots[0].borrowed));
     if (release_owned && idle.GetBufferHandle() != nil) {
       Check("Release owned ML Drift Metal port buffer",
             ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, &idle));
     }
+    persistent->slots[0].owner = shared;
+    persistent->slots[0].address = shared->Data();
+    persistent->slots[0].bytes = bytes;
+    persistent->active_slot = 0;
     persistent->backend_mutex = binding_mutex_;
     shared->AttachBinding(persistent.get(), persistent);
     shared_bindings_.emplace(id, std::move(persistent));
