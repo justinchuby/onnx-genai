@@ -38,6 +38,14 @@ This entry point disables CPU fallback and can explicitly allow plugins to
 report hardware when the host supplies no device candidates. The ordinary
 constructor still uses the Host profile.
 
+For Native Engine workflows, set `EngineConfig::native_device` to
+`NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
+`unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
+Session path for complete, static, stateless components with synchronous Host
+input and output staging. Decoder state, portable state files and private Host
+arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
+Host profile even when `require_full_graph` is set.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
