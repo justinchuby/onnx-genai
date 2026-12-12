@@ -291,6 +291,10 @@ mod cuda_impl {
     /// EP's real registry so the caller advertises each kernel under its true
     /// domain.
     pub(crate) fn construct_ep_with_stream() -> Result<ConstructedEp, String> {
+        super::WHEEL_SEARCH
+            .lock()
+            .map_err(|_| "CUDA wheel configuration panicked; restart with a fresh plugin image")?
+            .begin_probe();
         let ep = CudaExecutionProvider::new_for_ort_plugin().map_err(|e| {
             format!("CUDA EP construction failed (no GPU or driver unavailable): {e}")
         })?;
@@ -594,6 +598,45 @@ pub unsafe extern "C" fn CreateEpFactories(
     }
 }
 
+#[cfg(any(feature = "cuda", test))]
+#[derive(Default)]
+enum WheelSearch {
+    #[default]
+    Unconfigured,
+    Configured(Vec<std::path::PathBuf>),
+    ProbedWithoutRoots,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl WheelSearch {
+    fn configure(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        install: impl FnOnce(&[std::path::PathBuf]),
+    ) -> u32 {
+        match self {
+            Self::Configured(current) if *current == paths => 0,
+            Self::Configured(_) => 4,
+            Self::ProbedWithoutRoots => 5,
+            Self::Unconfigured => {
+                install(&paths);
+                *self = Self::Configured(paths);
+                0
+            }
+        }
+    }
+
+    fn begin_probe(&mut self) {
+        if matches!(self, Self::Unconfigured) {
+            *self = Self::ProbedWithoutRoots;
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
+    std::sync::Mutex::new(WheelSearch::Unconfigured);
+
 /// Pre-factory configuration for this CUDA plugin image.
 ///
 /// Call before `CreateEpFactories` or any other CUDA probe; this does not
@@ -601,7 +644,9 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// `cuda.wheel_search_paths` key takes an ordered platform path list of
 /// absolute wheel roots (e.g. Python's site-packages).
 /// Returns 0 on success, 1 for invalid input (provide absolute UTF-8 paths),
-/// 2 when built without CUDA, or 3 if configuration panicked.
+/// 2 when built without CUDA, 3 if configuration panicked, 4 if different
+/// ordered roots are already installed, or 5 if probing started without roots.
+/// Identical ordered roots are accepted again without reinstalling them.
 ///
 /// # Safety
 /// For nonzero `count`, both arrays must hold `count` readable pointers.
@@ -631,8 +676,12 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         };
         #[cfg(feature = "cuda")]
         {
-            onnx_runtime_ep_cuda::set_wheel_search_paths(paths);
-            0
+            let Ok(mut search) = WHEEL_SEARCH.lock() else {
+                return 3;
+            };
+            search.configure(paths, |roots| {
+                onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+            })
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -652,6 +701,26 @@ fn parse_wheel_search_paths(roots: &std::ffi::CStr) -> Option<Vec<std::path::Pat
 #[cfg(test)]
 mod wheel_search_tests {
     use super::*;
+
+    #[test]
+    fn image_installs_roots_once_and_rejects_conflicting_or_late_roots() {
+        let base = std::env::current_dir().unwrap();
+        let roots = vec![base.join("wheel-b"), base.join("wheel-a")];
+        let mut search = WheelSearch::default();
+        assert_eq!(
+            search.configure(roots.clone(), |installed| assert_eq!(installed, &roots)),
+            0
+        );
+        let reversed = roots.iter().rev().cloned().collect();
+        assert_eq!(search.configure(reversed, |_| unreachable!()), 4);
+        search.begin_probe();
+        assert_eq!(search.configure(roots.clone(), |_| unreachable!()), 0);
+        assert_eq!(search.configure(vec![base], |_| unreachable!()), 4);
+
+        let mut search = WheelSearch::default();
+        search.begin_probe();
+        assert_eq!(search.configure(roots, |_| unreachable!()), 5);
+    }
 
     #[test]
     fn wheel_search_roots_are_ordered_and_validated_before_configuration() {
