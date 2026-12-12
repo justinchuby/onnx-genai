@@ -41,6 +41,7 @@ pub use session_options::PluginSessionOptions;
 pub mod shared_tensor;
 mod weights;
 
+pub use device::{PluginDeviceInput, PluginDeviceTensor};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};

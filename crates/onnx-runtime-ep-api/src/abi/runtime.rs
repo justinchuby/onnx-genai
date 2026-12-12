@@ -369,6 +369,20 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Execute an opted-in, stream-aware Device kernel without output readback.
+    /// Owned resident inputs must come from this exact compiled runtime.
+    /// Inputs are consumed even on failure. A successful result is returned
+    /// only after the invocation stream has completed.
+    pub fn execute_to_device(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
+            super::device::kernel_error("resident execution requires an opted-in Device plan")
+        })?;
+        super::device::execute_to_device(&self.shared, contract, inputs)
+    }
+
     /// Ordinal of the hardware accepted by the plugin's device registration.
     /// Host-profile plugins do not register execution hardware.
     pub fn registered_device_ordinal(&self) -> Option<u32> {
