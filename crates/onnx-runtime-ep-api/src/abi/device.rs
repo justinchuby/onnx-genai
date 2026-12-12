@@ -750,9 +750,10 @@ pub(super) fn execute(
     })();
     if let Err(error) = submitted {
         *quarantined = true;
-        // No trustworthy fence: these same-thread owners cannot be recycled or
-        // freed. The plan is disabled, bounding retention to one transaction.
-        std::mem::forget((state, context, transfer, host_inputs, staging));
+        // Transfer these owners to process-lifetime quarantine: without a
+        // fence they cannot be freed. The disabled plan retains at most one run.
+        let _quarantined_owners =
+            std::mem::ManuallyDrop::new((state, context, transfer, host_inputs, staging));
         return Err(kernel_error(format!(
             "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
         )));
