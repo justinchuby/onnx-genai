@@ -429,13 +429,15 @@ impl PluginCompiledKernel {
         // SAFETY: the compute info and optional symbol belong to the same
         // pinned image. Names are borrowed only for this query.
         let rows = unsafe {
-            let query = self
-                .shared
-                .runtime
-                .lib
-                .library()
-                .get::<Query>(b"nxrt_query_host_kv_tail_v1\0")
-                .ok()?;
+            let lib = self.shared.runtime.lib.library();
+            let symbol: &[u8] = b"nxrt_query_host_kv_tail_v1\0";
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            let symbol = if std::env::var("NXRT_STAGED_KV_TAIL_TEST_PROBE").as_deref() == Ok("1") {
+                b"nxrt_test_query_staged_kv_tail_v1\0"
+            } else {
+                symbol
+            };
+            let query = lib.get::<Query>(symbol).ok()?;
             query(
                 self.shared.info,
                 input.as_ptr(),
