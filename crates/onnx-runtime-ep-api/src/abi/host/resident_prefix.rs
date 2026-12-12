@@ -18,7 +18,7 @@ use crate::abi::{
     device::{
         IntervalFixtureInput, IntervalFixtureUnbind, fixture_is_quarantined,
         fp16_fixture_same_device, fp16_prefix_reader_layout, kernel_error,
-        read_interval_fixture_inputs, with_fp16_prefix_producer,
+        prepare_fp16_prefix_producer, read_interval_fixture_inputs,
     },
     resident_kv::{self, Api, Binding, Reader},
 };
@@ -445,17 +445,29 @@ impl PluginResidentKv {
             ));
         }
         let shape = [1, heads as usize, plan.rows, width as usize];
-        let len = checked_expected_bytes(DataType::Float16, &shape)
-            .ok_or_else(|| kernel_error("the FP16 update extent exceeds addressable storage"))?;
-        if sources.iter().any(|(_, bytes)| bytes.len() != len) {
-            return Err(kernel_error(format!(
-                "bind both complete FP16 update sources: expected {len} bytes each for {shape:?}"
-            )));
-        }
-        let [key, value] = &self.graph.producers;
+        let prepare = |index: usize| {
+            let (port, bytes) = sources[index];
+            let source_dtype = plan.updates[index]
+                .value(port)
+                .tensor_dtype()
+                .ok_or_else(|| {
+                    kernel_error(format!(
+                        "producer source {port:?} has no proven input dtype"
+                    ))
+                })?;
+            prepare_fp16_prefix_producer(
+                &self.graph.producers[index].shared,
+                port,
+                source_dtype,
+                shape,
+                bytes,
+            )
+        };
+        let key = prepare(0)?;
+        let value = prepare(1)?;
         let mut status = None;
-        let produced = with_fp16_prefix_producer(&key.shared, shape, sources[0].1, |key| {
-            with_fp16_prefix_producer(&value.shared, shape, sources[1].1, |value| {
+        let produced = key.run(|key| {
+            value.run(|value| {
                 before_append()?;
                 let result = unsafe {
                     (self.api.append)(
@@ -592,7 +604,7 @@ mod tests {
     use super::*;
     type Prefix = PluginResidentKv;
     use crate::abi::host::{
-        resident_append_fixture::paired_scatter_graph,
+        resident_append_fixture::{mixed_paired_scatter_graph, paired_scatter_graph},
         tests::{funded_interval_fixture_provider, interval_fixture_provider},
     };
     use onnx_runtime_ir::{Attribute, Node, NodeId, static_shape};
@@ -663,7 +675,7 @@ mod tests {
         let (reader_one, _) = attention_reader(&library, [HEADS, 1, WIDTH]);
         let (reader_two, _) = attention_reader(&library, [HEADS, 2, WIDTH]);
         let readers = [&reader_one, &reader_two];
-        let mut graph = paired_scatter_graph(DataType::Float16, [HEADS, 4, WIDTH]);
+        let mut graph = mixed_paired_scatter_graph([HEADS, 4, WIDTH]);
         let (host, books) = funded_interval_fixture_provider(2 * PAIR_BYTES + ORDINARY_BYTES);
         let funding = host
             .resource_domain()
@@ -750,10 +762,12 @@ mod tests {
             )
             .is_err()
         );
-        let key_shape = graph.node(NodeId(3)).inputs[1];
-        graph.replace_input(NodeId(7), 1, key_shape);
+        graph
+            .node_mut(NodeId(6))
+            .attributes
+            .insert("start".into(), Attribute::Int(1));
         assert!(
-            Prefix::compile(&graph, &readers, 2, &library, interval_fixture_provider())
+            Prefix::compile(&graph, &readers, 2, &library, Arc::clone(&host))
                 .unwrap()
                 .is_none()
         );
@@ -776,15 +790,26 @@ mod tests {
                 .flatten()
                 .collect::<Vec<_>>()
         };
-        let zero = fp16_heads([0, 0]);
+        let zero = vec![0; HEADS * WIDTH * size_of::<f32>()];
         let query = [1.0_f32; QUERY_HEADS * WIDTH]
             .map(f32::to_ne_bytes)
             .concat();
         let mut second_key = zero.clone();
-        second_key[..2].copy_from_slice(&0x3800_u16.to_ne_bytes());
-        second_key[WIDTH * 2..WIDTH * 2 + 2].copy_from_slice(&0xb800_u16.to_ne_bytes());
+        second_key[..4].copy_from_slice(&0.5001_f32.to_ne_bytes());
+        second_key[WIDTH * 4..WIDTH * 4 + 4].copy_from_slice(&(-0.5001_f32).to_ne_bytes());
         let first = fp16_heads([0x3c00, 0x4500]); // 1, 5 before Add
         let second = fp16_heads([0x4200, 0x4700]); // 3, 7 before Add
+        assert!(
+            prepare_fp16_prefix_producer(
+                &complete.producers[0].shared,
+                ports[0],
+                DataType::Float16,
+                [1, HEADS, 1, WIDTH],
+                &zero
+            )
+            .is_err(),
+            "a compiled FP32 port must not accept an FP16 source contract"
+        );
         let first_sources = [(ports[0], zero.as_slice()), (ports[1], first.as_slice())];
         let second_sources = [
             (ports[0], second_key.as_slice()),
@@ -827,19 +852,26 @@ mod tests {
                 }
             };
             let rows = mask.len();
-            // Independently replay the full-width replacements from the original
-            // inputs using the fixture's Add(x, x), then attend over the live rows.
+            // Independently replay the Cast and Add updates, then attend over
+            // the live rows. FP16 rounds +/-0.5001 to +/-0.5.
             let mut dense = [[[[0.0; WIDTH]; 4]; HEADS]; 2];
             for (row, sources) in [first_sources, second_sources]
                 .iter()
                 .take(rows)
                 .enumerate()
             {
-                for (plane, source) in dense.iter_mut().zip(sources) {
+                for (index, (plane, source)) in dense.iter_mut().zip(sources).enumerate() {
                     for (head, history) in plane.iter_mut().enumerate() {
                         for (lane, dst) in history[row].iter_mut().enumerate() {
-                            let value = decode(source.1, head * WIDTH + lane);
-                            *dst = value + value;
+                            *dst = if index == 0 {
+                                if row == 1 && lane == 0 {
+                                    [0.5, -0.5][head]
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                2.0 * decode(source.1, head * WIDTH + lane)
+                            };
                         }
                     }
                 }
@@ -915,8 +947,16 @@ mod tests {
             assert!(!prefix.append((position, &[1]), second_sources).unwrap());
             assert_eq!(prefix.committed, Some(1));
         }
-        let short = [second_sources[0], (ports[1], &second[..8])];
-        assert!(prefix.append((position, &[1]), short).is_err());
+        for (input, wrong) in [(0, second.as_slice()), (1, second_key.as_slice())] {
+            let mut wrong_sources = second_sources;
+            wrong_sources[input].1 = wrong;
+            let error = prefix.append((position, &[1]), wrong_sources).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("producer source {:?}", ports[input]))
+            );
+        }
         check_replay(prefix.read(0, &[1], &query).unwrap(), &[1]);
         assert!(
             prefix
