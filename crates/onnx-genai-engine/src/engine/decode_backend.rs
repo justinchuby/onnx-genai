@@ -2,18 +2,16 @@
 
 use super::*;
 
-/// Expert offloading is a Native execution request. An explicit ORT choice
-/// (including Auto resolved through the environment) must never ignore it.
-pub(crate) fn admit_hybrid_expert_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
-    if !matches!(
-        config.native_device,
-        Some(crate::NativeDecodeDevice::HybridExperts { .. })
-    ) {
-        return Ok(config);
-    }
+/// Explicit Native-only profiles cannot be silently ignored by ORT.
+pub(crate) fn admit_native_only_device_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
+    let profile = match config.native_device {
+        Some(crate::NativeDecodeDevice::HybridExperts { .. }) => "hybrid expert offloading",
+        Some(crate::NativeDecodeDevice::TrustedDevicePlugin(_)) => "trusted Device plugin execution",
+        _ => return Ok(config),
+    };
     anyhow::ensure!(
         requested_decode_backend(config.decode_backend)? != EngineDecodeBackend::Ort,
-        "hybrid expert offloading requires the Native backend; select decode_backend=Native and remove an ONNX_GENAI_BACKEND=ort override instead of silently running CPU/ORT"
+        "{profile} requires the Native backend; select decode_backend=Native and remove an ONNX_GENAI_BACKEND=ort override instead of silently running CPU/ORT"
     );
     #[cfg(feature = "native-backend")]
     {
@@ -23,7 +21,7 @@ pub(crate) fn admit_hybrid_expert_backend(config: EngineConfig) -> anyhow::Resul
     }
     #[cfg(not(feature = "native-backend"))]
     anyhow::bail!(
-        "hybrid expert offloading requires the native-backend build feature; rebuild with Native support before selecting HybridExperts"
+        "{profile} requires the native-backend build feature; rebuild with Native support before selecting this profile"
     )
 }
 
@@ -682,7 +680,7 @@ mod hybrid_expert_backend_tests {
             native_device: Some(device()),
             ..Default::default()
         };
-        let error = match admit_hybrid_expert_backend(config) {
+        let error = match admit_native_only_device_backend(config) {
             Ok(_) => panic!("ORT must not ignore an explicit hybrid expert request"),
             Err(error) => error.to_string(),
         };
@@ -705,7 +703,7 @@ mod hybrid_expert_backend_tests {
                 native_device: Some(selected.clone()),
                 ..Default::default()
             };
-            let actual = admit_hybrid_expert_backend(config).unwrap();
+            let actual = admit_native_only_device_backend(config).unwrap();
             assert_eq!(actual.decode_backend, EngineDecodeBackend::Native);
             assert_eq!(actual.native_device, Some(selected));
         }

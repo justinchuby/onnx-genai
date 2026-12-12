@@ -444,11 +444,6 @@ mod cuda_impl {
 /// Without the `cuda` feature, returns zero factories with a "not available"
 /// status.
 ///
-/// **Unvalidated on hardware.** All four implementation defects (separate
-/// context, NULL data transfer, NULL stream, Free size=0) are resolved in the
-/// code, but the result has not been run on a physical CUDA GPU. Issue #768
-/// tracks hardware validation.
-///
 /// # Safety
 ///
 /// Called by ORT's plugin loader. All pointer arguments must be valid per the
@@ -761,13 +756,9 @@ mod wheel_search_tests {
 /// # Why this is hand-written instead of using `export_ep_factories!`
 ///
 /// The `export_ep_factories!` macro emits *both* `CreateEpFactories` and
-/// `ReleaseEpFactory` as a single expansion. The CUDA shim needs a custom
-/// `CreateEpFactories` (fail-closed implementation gate with four blocking
-/// defects), so invoking the macro would conflict with the hand-written
-/// `CreateEpFactories` above. Until the four CUDA defects are resolved and
-/// the shim can delegate to `export_ep_factories!`, this function must be
-/// kept in sync with the macro's `ReleaseEpFactory` arm in
-/// `onnx-runtime-ep-plugin/src/lib.rs`.
+/// `ReleaseEpFactory` as a single expansion, which would conflict with the
+/// CUDA-specific `CreateEpFactories` above. Both this entry point and the
+/// macro delegate factory destruction to `factory::release_ep_factory`.
 ///
 /// # Safety
 ///
@@ -876,13 +867,13 @@ pub extern "C" fn nxrt_ep_reset_executed_node_count() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_allocator_teardown_stats() {
     onnx_runtime_ep_cuda::provider::reset_allocator_release_observation();
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_cuda_committed_bytes() -> u64 {
-    onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats().committed_bytes
+    onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats().committed_bytes
 }
 
 #[cfg(feature = "cuda")]

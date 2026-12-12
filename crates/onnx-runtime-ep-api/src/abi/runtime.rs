@@ -370,8 +370,8 @@ pub struct PluginCompiledKernel {
 
 impl PluginCompiledKernel {
     /// Execute an opted-in, stream-aware Device kernel without output readback.
-    /// Owned resident inputs must come from this exact compiled runtime.
-    /// Inputs are consumed even on failure. A successful result is returned
+    /// Resident inputs are read-only and must come from this exact compiled
+    /// runtime. The caller keeps its handles. A successful result is returned
     /// only after the invocation stream has completed.
     pub fn execute_to_device(
         &self,
