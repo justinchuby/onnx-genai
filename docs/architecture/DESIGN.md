@@ -58,14 +58,15 @@ and cross-attention inputs must be frozen request bindings: decoder rewind
 does not slice or reconstruct the source.
 
 For hosted Native workflows, a session-scoped encoder or cross-attention
-group can retain precomputed Host tensors bound directly as workflow inputs.
-Their dtype, shape, contents, and declared frame extent identify the source;
-each turn must present matching bindings. Reset the named session to switch
-sources. Decoder rewind truncates only an explicitly replayable prompt history
-and leaves encoder frames unchanged. The hosted path refuses internally
-produced, padded, row-remapped, and device-owned source state until it has
-an explicit provenance participant; portable state files do not yet encode
-this source identity.
+group can retain Host tensors bound directly as workflow inputs or produced by
+the first unconditional Native graph invocation from workflow inputs. The
+group's seed bindings must identify that invocation's outputs unambiguously.
+The runtime checks their dtype, shape, contents, and declared frame extent
+before exposing carried state to downstream consumers. Reset the named
+session to switch sources. Decoder rewind truncates only an explicitly
+replayable prompt history and leaves encoder frames unchanged. The hosted
+path refuses ambiguous producers, padded, row-remapped, and device-owned
+source state; portable state files do not encode source identity.
 
 ## Types and validation
 

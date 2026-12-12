@@ -1914,11 +1914,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 engine.prepare_session_version_advance(session, self.session_turn_version.as_ref().context("named workflow plan lost its pre-admitted incarnation; rebuild the plan before execution")?)
             })
             .transpose()?;
-        let encoder_sources = self
+        let native_session = self
             .session_id
             .as_deref()
-            .filter(|_| engine.plan.decode_backend == EngineDecodeBackend::Native)
-            .map(|session| engine.prepare_encoder_sources(session, &values, row_plan.is_some()))
+            .filter(|_| engine.plan.decode_backend == EngineDecodeBackend::Native);
+        let encoder_producer = native_session
+            .map(|_| engine.encoder_producer())
+            .transpose()?
+            .flatten();
+        let mut encoder_sources = native_session
+            .map(|session| {
+                engine.prepare_encoder_sources(session, &values, row_plan.is_some(), false)
+            })
             .transpose()?
             .unwrap_or_default();
         // Admission snapshots the complete canonical plan before any state,
@@ -1999,7 +2006,21 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 }
             }
         }
-        values.extend(carried_values);
+        if let Some(WorkflowNode::Invoke {
+            component, inputs, ..
+        }) = encoder_producer
+        {
+            anyhow::ensure!(
+                !self.component_overrides.contains_key(component)
+                    && inputs
+                        .values()
+                        .all(|binding| !carried_values.contains_key(binding)),
+                "internal encoder producer cannot use component overrides or overlap carried bindings"
+            );
+        }
+        if encoder_producer.is_none() {
+            values.extend(std::mem::take(&mut carried_values));
+        }
         #[cfg(feature = "native-backend")]
         if let Some(set) = engine.backend.native_components.as_ref() {
             *component_turn =
@@ -2058,20 +2079,54 @@ impl<'a> WorkflowExecutionPlan<'a> {
         };
         let mut emit_counts = HashMap::new();
         let mut final_state_refs = HashMap::new();
-        let result = engine.run_workflow_node(
-            &engine.plan.compiled_workflow.graph,
-            workflow,
-            &mut values,
-            &mut symbols,
-            &self.dynamic_symbols,
-            execution_request_count,
-            &mut emit_counts,
-            &mut final_state_refs,
-            &self.component_overrides,
-            &mut publication_journal,
-            &mut pass.telemetry,
-            host,
-        );
+        let mut producer_outputs = PipelineTensors::new();
+        let mut run_node = |node: &WorkflowNode, values: &mut PipelineTensors| {
+            engine.run_workflow_node(
+                node,
+                workflow,
+                values,
+                &mut symbols,
+                &self.dynamic_symbols,
+                execution_request_count,
+                &mut emit_counts,
+                &mut final_state_refs,
+                &self.component_overrides,
+                &mut publication_journal,
+                &mut pass.telemetry,
+                host,
+            )
+        };
+        let result = (|| {
+            if let (
+                Some(session),
+                Some(producer @ WorkflowNode::Invoke { outputs, .. }),
+                WorkflowNode::Sequence { nodes },
+            ) = (
+                native_session,
+                encoder_producer,
+                &engine.plan.compiled_workflow.graph,
+            ) {
+                run_node(producer, &mut values)?;
+                encoder_sources.extend(engine.prepare_encoder_sources(
+                    session,
+                    &values,
+                    row_plan.is_some(),
+                    true,
+                )?);
+                for binding in outputs.values() {
+                    if let Some(value) = values.get(binding) {
+                        producer_outputs.insert(binding.clone(), clone_value(value)?);
+                    }
+                }
+                values.extend(carried_values);
+                for node in &nodes[1..] {
+                    run_node(node, &mut values)?;
+                }
+                Ok(())
+            } else {
+                run_node(&engine.plan.compiled_workflow.graph, &mut values)
+            }
+        })();
         if let Err(error) = result {
             let outcome = abort_workflow_turn(
                 &mut publication_journal,
@@ -2229,7 +2284,13 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     }
                 };
                 if let Some(&source) = encoder_sources.get(cell) {
-                    engine.seal_encoder_state(cell, source, &value, &self.values)?;
+                    engine.seal_encoder_state(
+                        cell,
+                        source,
+                        &value,
+                        &self.values,
+                        &producer_outputs,
+                    )?;
                     transaction.stage_state_with_source(
                         resolved.identity.clone(),
                         &value,
@@ -8218,8 +8279,18 @@ steps:
     #[test]
     fn hosted_encoder_source_survives_decoder_rewind_and_refuses_source_switches()
     -> anyhow::Result<()> {
-        let workflow: WorkflowSpec = serde_yaml::from_str(
-            r#"
+        exercise_hosted_encoder_source(false)
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn hosted_encoder_source_from_native_graph_is_checked_before_decoder() -> anyhow::Result<()> {
+        exercise_hosted_encoder_source(true)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn exercise_hosted_encoder_source(internal: bool) -> anyhow::Result<()> {
+        let spec = r#"
 manifest: {}
 inputs:
   features:
@@ -8302,12 +8373,88 @@ steps:
     value: decoded
     output: tokens
     mode: append
-"#,
-        )?;
+"#;
+        let spec = if internal {
+            spec.replace(
+                "components:\n  decoder:\n    implementation: { kind: binding }\n    contract: { id: test.source.decoder, version: \"1\" }",
+                "components:\n  encoder:\n    implementation: { kind: onnx, artifact: encoder.onnx.textproto }\n    ports:\n      inputs: { features: { dtype: int64, shape: [3] } }\n      outputs: { encoded: { dtype: int64, shape: [3] } }\n  decoder:\n    implementation: { kind: onnx, artifact: decoder.onnx.textproto }",
+            )
+            .replace("initializer: features", "initializer: encoded")
+            .replace("steps:\n", "steps:\n  - kind: invoke\n    component: encoder\n    inputs: { features: features }\n    outputs: { encoded: encoded }\n")
+            .replace("inputs: { memory: features }", "inputs: { memory: encoded }")
+            .replace("        memory: { dtype:", "        present: { dtype:")
+            .replace("input: memory, output: memory", "input: memory, output: present")
+            .replace("outputs: { memory: recorded", "outputs: { present: recorded")
+        } else {
+            spec.to_owned()
+        };
+        let workflow: WorkflowSpec = serde_yaml::from_str(&spec)?;
         let mut runtime = test_runtime_with_backend(workflow, crate::EngineDecodeBackend::Native);
+        let models = tempfile::tempdir()?;
+        if internal {
+            use super::super::native_component::{NativeComponentSet, NativeComponentSources};
+            let encoder = models.path().join("encoder.onnx.textproto");
+            let decoder = models.path().join("decoder.onnx.textproto");
+            std::fs::write(
+                &encoder,
+                r#"
+ir_version: 9
+opset_import { version: 18 }
+graph {
+  name: "encoder"
+  input { name: "features" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "encoded" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  initializer { name: "offset" data_type: 7 int64_data: 1 }
+  node { op_type: "Add" input: "features" input: "offset" output: "encoded" }
+}
+"#,
+            )?;
+            std::fs::write(
+                &decoder,
+                r#"
+ir_version: 9
+opset_import { version: 18 }
+graph {
+  name: "decoder"
+  input { name: "memory" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "present" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "token" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+  initializer { name: "index" data_type: 7 dims: 1 int64_data: 0 }
+  node { op_type: "Identity" input: "memory" output: "present" }
+  node { op_type: "Gather" input: "memory" input: "index" output: "token" }
+}
+"#,
+            )?;
+            let mut components = NativeComponentSet::load(
+                NativeComponentSources::Files {
+                    models: &BTreeMap::from([
+                        ("encoder".into(), encoder),
+                        ("decoder".into(), decoder),
+                    ]),
+                    weights: &Default::default(),
+                },
+                &crate::NativeDecodeDevice::Cpu,
+                Default::default(),
+                None,
+                &Default::default(),
+            )?;
+            components
+                .bind_semantic_payload_scope(runtime.worker.session_allocation_scope.clone())?;
+            runtime.backend.native_components = Some(std::cell::RefCell::new(components));
+        }
         #[derive(Default)]
-        struct SourceHost(usize);
+        struct SourceHost {
+            invocations: usize,
+            node_boundaries: usize,
+        }
         impl WorkflowNodeHost for SourceHost {
+            fn observe_boundary(&mut self, boundary: GenerationBoundary) -> anyhow::Result<()> {
+                if matches!(boundary, GenerationBoundary::BeforeWorkflowNode) {
+                    self.node_boundaries += 1;
+                }
+                Ok(())
+            }
+
             fn hosted_contracts(&self) -> &'static [&'static str] {
                 &["test.source.decoder"]
             }
@@ -8315,7 +8462,7 @@ steps:
                 &mut self,
                 call: WorkflowNodeRequest<'_>,
             ) -> anyhow::Result<bool> {
-                self.0 += 1;
+                self.invocations += 1;
                 let source = clone_value(&call.values[&call.inputs["memory"]])?;
                 let token = source.to_vec_i64()?[0];
                 call.values.insert(call.outputs["memory"].clone(), source);
@@ -8331,7 +8478,7 @@ steps:
             id: &str,
             data: &[i64; 3],
             host: &mut SourceHost,
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<Vec<i64>> {
             let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
             generation.options.max_new_tokens = 1;
             let request = PipelineGenerateRequest::new(generation)
@@ -8339,16 +8486,19 @@ steps:
                 .with_input("features", Value::from_slice_i64(data, &[3])?);
             let mut execution =
                 WorkflowExecutionPlan::new_hosted(runtime, request, host.hosted_contracts())?;
-            execution.execute_retained_with_host(&mut Some(host))?;
-            Ok(())
+            let (outputs, _) = execution.execute_retained_with_host(&mut Some(host))?;
+            Ok(outputs["tokens"].to_vec_i64()?)
         }
         let mut host = SourceHost::default();
-        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        let tokens = run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert_eq!(tokens, [if internal { 4 } else { 3 }]);
         let checkpoint = runtime.checkpoint_session("a")?;
-        let calls = host.0;
+        let calls = host.invocations;
+        let boundaries = host.node_boundaries;
         let error = run(&runtime, "a", &[4, 5, 7], &mut host).unwrap_err();
         assert!(format!("{error:#}").contains("source changed"));
-        assert_eq!(host.0, calls);
+        assert_eq!(host.invocations, calls);
+        assert_eq!(host.node_boundaries - boundaries, usize::from(internal));
         assert_eq!(runtime.session_conversation_len("a"), Some(3));
         runtime.rewind_encoder_session_decoder("a", 1)?;
         assert_eq!(runtime.session_conversation_len("a"), Some(1));
@@ -8360,9 +8510,9 @@ steps:
                 .get_cell("a", "memory")
                 .unwrap()
                 .to_vec_i64()?,
-            [3, 5, 7]
+            if internal { [4, 6, 8] } else { [3, 5, 7] }
         );
-        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert_eq!(run(&runtime, "a", &[3, 5, 7], &mut host)?, tokens);
         assert_eq!(runtime.session_conversation_len("a"), Some(4));
         runtime.restore_session_checkpoint("a", &checkpoint)?;
         assert_eq!(runtime.session_conversation_len("a"), Some(3));
@@ -8383,7 +8533,7 @@ steps:
                 .get_cell("a", "memory")
                 .unwrap()
                 .to_vec_i64()?,
-            [4, 5, 7]
+            if internal { [5, 6, 8] } else { [4, 5, 7] }
         );
         runtime.reset_session_state("a")?;
         run(&runtime, "a", &[3, 5, 7], &mut host)?;

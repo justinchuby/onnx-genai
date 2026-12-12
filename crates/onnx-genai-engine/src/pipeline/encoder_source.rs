@@ -1,7 +1,9 @@
 //! The hosted source coordinate is independent of decoder token history.
 use super::{PipelineTensors, WorkflowRuntime, WorkflowStateValue};
 use anyhow::Context;
-use onnx_genai_metadata::{ResolvedStateCell, StateKind, WorkflowStateScope};
+use onnx_genai_metadata::{
+    ComponentImplementation, ResolvedStateCell, StateKind, WorkflowNode, WorkflowStateScope,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -25,6 +27,74 @@ fn extent(shape: &[i64], axis: usize) -> anyhow::Result<usize> {
 }
 
 impl WorkflowRuntime {
+    pub(super) fn encoder_producer(&self) -> anyhow::Result<Option<&WorkflowNode>> {
+        let workflow = &self.plan.workflow;
+        let plan = self.resolved_state_plan();
+        let mut internal = Vec::new();
+        for (_, group) in plan.groups().filter(|(_, group)| {
+            group.members.keys().any(|name| {
+                plan.cell(name).is_some_and(|cell| {
+                    is_encoder_cell(cell) && cell.lifecycle.scope == WorkflowStateScope::Session
+                })
+            })
+        }) {
+            let bindings = group.members.values().map(|member| &member.seed.binding);
+            let missing: Vec<_> = bindings
+                .clone()
+                .filter(|binding| !workflow.inputs.contains_key(*binding))
+                .collect();
+            anyhow::ensure!(
+                missing.is_empty() || missing.len() == group.members.len(),
+                "hosted encoder groups cannot mix external and internally produced source members"
+            );
+            internal.extend(missing);
+        }
+        if internal.is_empty() {
+            return Ok(None);
+        }
+        let WorkflowNode::Sequence { nodes } = &self.plan.compiled_workflow.graph else {
+            anyhow::bail!(
+                "internal encoder sources require a top-level producer followed by their consumers"
+            );
+        };
+        let Some(
+            producer @ WorkflowNode::Invoke {
+                component,
+                inputs,
+                outputs,
+                ..
+            },
+        ) = nodes.first()
+        else {
+            anyhow::bail!(
+                "internal encoder sources require an unconditional first component invocation"
+            );
+        };
+        let declaration = &workflow.components[component];
+        anyhow::ensure!(
+            matches!(
+                declaration.implementation,
+                ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }
+            ) && declaration.contract.is_none()
+                && workflow.effects.is_empty()
+                && inputs
+                    .values()
+                    .all(|binding| workflow.inputs.contains_key(binding))
+                && internal
+                    .iter()
+                    .all(|binding| outputs.iter().any(|(port, output)| {
+                        output == *binding
+                            && declaration
+                                .ports
+                                .outputs
+                                .get(port)
+                                .is_some_and(|contract| contract.padding.is_empty())
+                    })),
+            "internal encoder sources must be unpadded outputs of the first Native graph invocation, from workflow inputs only and without hosted contracts or effects"
+        );
+        Ok(Some(producer))
+    }
+
     pub(crate) fn has_session_encoder_source(&self) -> bool {
         self.resolved_state_plan()
             .session_cells()
@@ -36,6 +106,7 @@ impl WorkflowRuntime {
         session: &str,
         values: &PipelineTensors,
         remaps_rows: bool,
+        internal: bool,
     ) -> anyhow::Result<BTreeMap<String, EncoderSource>> {
         let plan = self.resolved_state_plan();
         let table = self.worker.session_state.borrow();
@@ -49,6 +120,14 @@ impl WorkflowRuntime {
                     .is_some_and(|cell| cell.lifecycle.scope == WorkflowStateScope::Session)
             })
         }) {
+            if group
+                .members
+                .values()
+                .any(|member| !self.plan.workflow.inputs.contains_key(&member.seed.binding))
+                != internal
+            {
+                continue;
+            }
             anyhow::ensure!(
                 !remaps_rows && group.logical_lengths.is_none(),
                 "hosted encoder group '{name}' requires an unremapped, fully materialized source; use a session without row remapping or explicit valid-length padding"
@@ -66,11 +145,12 @@ impl WorkflowRuntime {
             let mut frames = None;
             for (cell_name, member) in &group.members {
                 let binding = &member.seed.binding;
-                let input = self.plan.workflow.inputs.get(binding).with_context(|| format!(
-                    "hosted encoder group '{name}' has no bound source identity for '{binding}'; expose its frozen source as a workflow input or run this producer statelessly"
-                ))?;
                 anyhow::ensure!(
-                    input.contract.padding.is_empty(),
+                    self.plan
+                        .workflow
+                        .inputs
+                        .get(binding)
+                        .is_none_or(|input| input.contract.padding.is_empty()),
                     "hosted encoder source '{binding}' has padded frames without a supported valid-frame participant; bind the exact unpadded source"
                 );
                 let value = values.get(binding).with_context(|| {
@@ -128,6 +208,7 @@ impl WorkflowRuntime {
         source: EncoderSource,
         value: &onnx_genai_model_io::Value,
         inputs: &PipelineTensors,
+        producer_outputs: &PipelineTensors,
     ) -> anyhow::Result<()> {
         let group = self
             .resolved_state_plan()
@@ -147,7 +228,12 @@ impl WorkflowRuntime {
             frames
         );
         let binding = &group.members[cell].seed.binding;
-        let seed = inputs.get(binding).with_context(|| {
+        let seed = if self.plan.workflow.inputs.contains_key(binding) {
+            inputs.get(binding)
+        } else {
+            producer_outputs.get(binding)
+        }
+        .with_context(|| {
             format!("frozen encoder source '{binding}' disappeared before publication")
         })?;
         anyhow::ensure!(
