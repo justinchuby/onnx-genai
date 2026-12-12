@@ -64,9 +64,10 @@ use onnx_runtime_memory_governor::{
     ScopedMemoryBinding, ScopedVirtualBacking,
 };
 
-use crate::deferred_release::{
-    CudaDeferredReleaseQueue, CudaStreamFences, DEFAULT_DEFERRED_RELEASE_CAPACITY,
-    DeferredActionOutcome, DeferredReleaseAction, ReleaseObserver, StreamOrderedKeepAlive,
+use onnx_runtime_cuda_memory::deferred_release::{
+    CudaDeferredReleaseQueue, DEFAULT_DEFERRED_RELEASE_CAPACITY,
+    DeferredActionOutcome, DeferredReleaseAction, DeferredReleaseStats, ReleaseObserver,
+    StreamOrderedKeepAlive,
 };
 use crate::kernels::build_cuda_registry_for_contract;
 use crate::kernels::conv_transpose::Contract as ConvTransposeContract;
@@ -820,7 +821,7 @@ pub fn reset_allocator_release_observation() {
     LAST_ALLOCATOR_RELEASE_RETAINED.store(0, Ordering::Release);
 }
 
-fn record_allocator_release_observation(stats: crate::deferred_release::DeferredReleaseStats) {
+fn record_allocator_release_observation(stats: DeferredReleaseStats) {
     LAST_ALLOCATOR_RELEASE_QUARANTINED.fetch_max(stats.quarantined, Ordering::AcqRel);
     LAST_ALLOCATOR_RELEASE_RETAINED.fetch_max(stats.retained as u64, Ordering::AcqRel);
 }
@@ -2108,7 +2109,7 @@ impl CudaExecutionProvider {
         // reservations hand their teardown to it, so no reservation `Drop`
         // anywhere below can reach a stream synchronizer.
         let release_queue = CudaDeferredReleaseQueue::new(
-            Box::new(CudaStreamFences::new(&runtime)),
+            Box::new(runtime.deferred_release_fences()),
             DEFAULT_DEFERRED_RELEASE_CAPACITY,
         );
         // Declared before every allocator/reservation owner below so failure
@@ -2640,7 +2641,7 @@ impl CudaExecutionProvider {
     }
 
     /// Structured deferred-release observability for this provider.
-    pub fn deferred_release_stats(&self) -> crate::deferred_release::DeferredReleaseStats {
+    pub fn deferred_release_stats(&self) -> DeferredReleaseStats {
         self.allocation_domain.release_queue.stats()
     }
 
@@ -6739,7 +6740,7 @@ extern "C" __global__ void spin_delay(long long spin) {
     #[derive(Debug)]
     struct TestReleaseFence(bool);
 
-    impl crate::deferred_release::ReleaseFence for TestReleaseFence {
+    impl onnx_runtime_cuda_memory::deferred_release::ReleaseFence for TestReleaseFence {
         fn is_complete(&self) -> bool {
             self.0
         }
@@ -6750,10 +6751,10 @@ extern "C" __global__ void spin_delay(long long spin) {
         recorded: std::sync::atomic::AtomicUsize,
     }
 
-    impl crate::deferred_release::ReleaseFenceSource for SequencedFenceSource {
+    impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for SequencedFenceSource {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn crate::deferred_release::ReleaseFence>>, String>
+        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
         {
             let index = self
                 .recorded
@@ -6765,9 +6766,9 @@ extern "C" __global__ void spin_delay(long long spin) {
     #[derive(Debug)]
     struct UnrelatedRelease;
 
-    impl crate::deferred_release::DeferredReleaseAction for UnrelatedRelease {
-        fn execute(self: Box<Self>) -> crate::deferred_release::DeferredActionOutcome {
-            crate::deferred_release::DeferredActionOutcome::released(0)
+    impl DeferredReleaseAction for UnrelatedRelease {
+        fn execute(self: Box<Self>) -> DeferredActionOutcome {
+            DeferredActionOutcome::released(0)
         }
 
         fn label(&self) -> &'static str {
@@ -6804,7 +6805,7 @@ extern "C" __global__ void spin_delay(long long spin) {
 
     #[derive(Debug)]
     struct NativeReleaseFence(Arc<AtomicBool>);
-    impl crate::deferred_release::ReleaseFence for NativeReleaseFence {
+    impl onnx_runtime_cuda_memory::deferred_release::ReleaseFence for NativeReleaseFence {
         fn is_complete(&self) -> bool {
             self.0.load(Ordering::Acquire)
         }
@@ -6815,10 +6816,10 @@ extern "C" __global__ void spin_delay(long long spin) {
         ready: [Arc<AtomicBool>; 2],
         refuse_recording: bool,
     }
-    impl crate::deferred_release::ReleaseFenceSource for NativeReleaseFences {
+    impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for NativeReleaseFences {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn crate::deferred_release::ReleaseFence>>, String>
+        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
         {
             if self.refuse_recording {
                 return Err("test completion event unavailable".into());
@@ -6828,7 +6829,7 @@ extern "C" __global__ void spin_delay(long long spin) {
                 .iter()
                 .map(|ready| {
                     Box::new(NativeReleaseFence(ready.clone()))
-                        as Box<dyn crate::deferred_release::ReleaseFence>
+                        as Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>
                 })
                 .collect())
         }

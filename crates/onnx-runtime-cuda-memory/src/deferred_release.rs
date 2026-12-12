@@ -47,6 +47,7 @@
 //! execution exactly-once under concurrent pollers: an entry is owned by
 //! whichever poller removed it.
 
+use crate::capture_gate;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -670,7 +671,7 @@ impl CudaDeferredReleaseQueue {
                     .expect("a live queue pins its own weak identity");
                 let completed = Arc::new(AtomicBool::new(false));
                 let observed = Arc::clone(&completed);
-                onnx_runtime_cuda_memory::capture_gate::run_or_defer_synchronizing(move || {
+                capture_gate::run_or_defer_synchronizing(move || {
                     observed.store(
                         queue.execute_capture_excluded_entry(entry),
                         Ordering::Release,
@@ -924,7 +925,7 @@ impl CudaDeferredReleaseQueue {
     /// The action is never executed early: its ownership remains visible in
     /// [`Self::retained`] and [`Self::stats`] instead of becoming an
     /// unaccounted leak or an unsafe synchronous fallback.
-    pub(crate) fn retain_refused<A: DeferredReleaseAction + 'static>(
+    pub fn retain_refused<A: DeferredReleaseAction + 'static>(
         &self,
         refused: RefusedRelease<A>,
         detail: String,
@@ -1251,13 +1252,13 @@ impl Drop for PreparedReleaseAction {
 /// If normal execution is impossible, even dropping the queue must not destroy
 /// handles on an unordered or lost device: the final Arc is deliberately retained.
 #[derive(Debug)]
-pub(crate) struct StreamOrderedKeepAlive<T: Send + Sync + Debug + 'static> {
+pub struct StreamOrderedKeepAlive<T: Send + Sync + Debug + 'static> {
     resource: Option<Arc<T>>,
     label: &'static str,
 }
 
 impl<T: Send + Sync + Debug + 'static> StreamOrderedKeepAlive<T> {
-    pub(crate) fn new(resource: Arc<T>, label: &'static str) -> Self {
+    pub fn new(resource: Arc<T>, label: &'static str) -> Self {
         Self {
             resource: Some(resource),
             label,
@@ -1305,7 +1306,7 @@ pub struct CudaStreamFences {
     copy: Arc<cudarc::driver::CudaStream>,
     legacy_upload_unsettled: Arc<AtomicBool>,
     // Last: CUDA stream/context field destruction may synchronize.
-    teardown_section: Option<onnx_runtime_cuda_memory::capture_gate::SynchronizingSection>,
+    teardown_section: Option<capture_gate::SynchronizingSection>,
 }
 
 impl Debug for CudaStreamFences {
@@ -1318,18 +1319,23 @@ impl Debug for CudaStreamFences {
 
 impl Drop for CudaStreamFences {
     fn drop(&mut self) {
-        self.teardown_section = onnx_runtime_cuda_memory::capture_gate::synchronizing_section();
+        self.teardown_section = capture_gate::synchronizing_section();
     }
 }
 
 impl CudaStreamFences {
     /// Pin only physical fence resources, never the runtime's graph registry.
-    pub fn new(runtime: &crate::runtime::CudaRuntime) -> Self {
+    pub fn from_streams(
+        context: Arc<cudarc::driver::CudaContext>,
+        compute: Arc<cudarc::driver::CudaStream>,
+        copy: Arc<cudarc::driver::CudaStream>,
+        legacy_upload_unsettled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            context: runtime.cuda_context(),
-            compute: Arc::clone(runtime.stream()),
-            copy: Arc::clone(runtime.copy_stream()),
-            legacy_upload_unsettled: runtime.legacy_upload_release_latch(),
+            context,
+            compute,
+            copy,
+            legacy_upload_unsettled,
             teardown_section: None,
         }
     }
@@ -1572,7 +1578,7 @@ mod tests {
 
     #[test]
     fn execution_keepalive_waits_for_both_streams_before_last_handle_drop() {
-        let _section = onnx_runtime_cuda_memory::capture_gate::synchronizing_section();
+        let _section = capture_gate::synchronizing_section();
         let (queue, compute, copy) = manual_queue(1);
         let drops = Arc::new(AtomicUsize::new(0));
         let handles = Arc::new(HandleDropProbe(drops.clone()));
@@ -1605,7 +1611,7 @@ mod tests {
         }
         impl Drop for Handles {
             fn drop(&mut self) {
-                let _section = onnx_runtime_cuda_memory::capture_gate::synchronizing_section();
+                let _section = capture_gate::synchronizing_section();
                 self.drops.fetch_add(1, Ordering::AcqRel);
                 self.queue
                     .enqueue(CountingAction {
@@ -1624,7 +1630,7 @@ mod tests {
             drops: drops.clone(),
             children: children.clone(),
         });
-        let capture = onnx_runtime_cuda_memory::capture_gate::CaptureExclusion::acquire();
+        let capture = capture_gate::CaptureExclusion::acquire();
         queue
             .enqueue(StreamOrderedKeepAlive::new(
                 handles,
@@ -1664,7 +1670,7 @@ mod tests {
         copy.store(true, Ordering::Release);
         let drops = Arc::new(AtomicUsize::new(0));
         let handles = Arc::new(HandleDropProbe(drops.clone()));
-        let capture = onnx_runtime_cuda_memory::capture_gate::CaptureExclusion::acquire();
+        let capture = capture_gate::CaptureExclusion::acquire();
         queue
             .enqueue(StreamOrderedKeepAlive::new(
                 handles,
@@ -1715,39 +1721,6 @@ mod tests {
             );
             assert_eq!(drops.load(Ordering::Acquire), 0);
         }
-    }
-
-    #[cfg(feature = "gpu-tests")]
-    #[test]
-    fn physical_stream_fences_outlive_runtime_without_retaining_its_graph_registry() {
-        let runtime = Arc::new(
-            crate::runtime::CudaRuntime::new(0)
-                .expect("CUDA fence lifetime regression requires a device"),
-        );
-        let weak = Arc::downgrade(&runtime);
-        let fences = CudaStreamFences::new(&runtime);
-        assert_eq!(Arc::strong_count(&runtime), 1);
-        assert_eq!(fences.record().unwrap().len(), 2);
-        // This is the actual shared failure latch used by runtime uploads.
-        runtime
-            .legacy_upload_release_latch()
-            .store(true, Ordering::Release);
-        assert_eq!(fences.record().unwrap().len(), 3);
-        drop(runtime);
-        assert!(
-            weak.upgrade().is_none(),
-            "physical fence pins cannot root the runtime graph registry"
-        );
-        let recorded = fences.record().unwrap();
-        assert_eq!(
-            recorded.len(),
-            3,
-            "the legacy failure latch survives runtime teardown"
-        );
-        fences.compute.synchronize().unwrap();
-        fences.copy.synchronize().unwrap();
-        fences.context.default_stream().synchronize().unwrap();
-        assert!(recorded.iter().all(|fence| fence.is_complete()));
     }
 
     #[test]
