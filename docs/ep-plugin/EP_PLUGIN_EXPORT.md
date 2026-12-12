@@ -327,6 +327,14 @@ Normal close destroys the backing before releasing its grant; uncertainty
 retains the native handle, code, and grant even after the decoder drops.
 Providers exposing only the unfunded v1 evidence ABI are not eligible.
 
+The separate owned-reader Metal regression uses an experimental test-only
+callback instead of Device K/V tokens. The provider seals an exact eager
+reader before the first write, obtains both prefix views and their end from
+the same committed pair, and stages the query and canonical Uint8 mask.
+Native lends a resource-only context for the funded Step arena and retains
+the actual arena owner alongside the pair on an unknown receipt. The
+prototype neither changes SDK v2 nor admits this route into a decoder.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:

@@ -614,6 +614,21 @@ mod tests {
     #[test]
     #[ignore = "requires the MLX completion-test-probe image and real Metal"]
     fn mlx_runtime_prefix_profile_reuses_one_host_boundary_kernel() {
+        check_runtime_prefix_profile(false);
+    }
+
+    #[test]
+    #[ignore = "requires a resource-enabled MLX resident-kv,completion-test-probe image and real Metal"]
+    fn mlx_owned_prefix_reader_uses_pair_cursor_and_retains_unknown_grants() {
+        assert_eq!(
+            std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").as_deref(),
+            Ok("1"),
+            "enable the real device allocator for the registered append producers"
+        );
+        check_runtime_prefix_profile(true);
+    }
+
+    fn check_runtime_prefix_profile(run_owned: bool) {
         use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
         use onnx_runtime_ir::{DeviceId, Dim, TensorData, WeightRef};
 
@@ -623,8 +638,9 @@ mod tests {
         let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 25);
-        let q_shape = [1, 2, 1, WIDTH];
-        let kv_shape = [1, 1, CAPACITY, WIDTH];
+        let heads = if run_owned { 2 } else { 1 };
+        let q_shape = [1, 2 * heads, 1, WIDTH];
+        let kv_shape = [1, heads, CAPACITY, WIDTH];
         let mask_shape = [1, 1, 1, CAPACITY];
         let q = graph.create_named_value("q", DataType::Float32, static_shape(q_shape));
         let end = graph.create_named_value("live_rows", DataType::Int64, static_shape([1]));
@@ -703,6 +719,29 @@ mod tests {
             .insert("scale".into(), Attribute::Float(1.0));
         graph.insert_node(attention);
         graph.validate().unwrap();
+        let mut uint8 = graph.clone();
+        let mask_slice = NodeId(4);
+        let mask_source = runtime_inputs[4];
+        let mask_prefix = uint8.node(mask_slice).outputs[0].unwrap();
+        uint8.value_mut(mask_source).dtype = DataType::Uint8;
+        uint8.value_mut(mask_prefix).dtype = DataType::Uint8;
+        uint8.validate().unwrap();
+        let mut split_uint8 = uint8.clone();
+        let split_end =
+            split_uint8.create_named_value("other_live_rows", DataType::Int64, static_shape([1]));
+        split_uint8.add_input(split_end);
+        split_uint8.replace_input(mask_slice, 2, Some(split_end));
+        if run_owned {
+            let [q, end, k, v, visibility] = runtime_inputs[..] else {
+                unreachable!("owned fixture has five runtime inputs")
+            };
+            // Device compilation requires the declared order to be the
+            // complete claim's first-use order, not the Host control's order.
+            uint8.set_inputs(vec![k, end, v, visibility, q]);
+            split_uint8.set_inputs(vec![k, end, v, visibility, split_end, q]);
+            check_scoped_owned_read(&path, &uint8, &split_uint8);
+            return;
+        }
 
         let compile = |graph: &Graph| {
             PluginExecutionPlan::compile_tensor_body(
@@ -730,6 +769,21 @@ mod tests {
         assert_eq!(check(&kernel), 1);
         assert!(kernel.shared.semantic_state.require_stateless().is_err());
 
+        let owned_profile = |kernel: &PluginCompiledKernel| {
+            let symbol = unsafe {
+                kernel.shared.runtime.lib.library()
+                    .get::<unsafe extern "C" fn(*const onnx_genai_ort_sys::OrtNodeComputeInfo) -> i32>(
+                        b"nxrt_mlx_probe_owned_prefix_reader_v1\0",
+                    )
+            }
+            .unwrap();
+            unsafe { symbol(kernel.shared.info) }
+        };
+        assert_eq!(owned_profile(&kernel), 0, "Bool remains a Host control");
+        let (_, owned) = compile(&uint8);
+        assert_eq!(owned_profile(&owned), 1);
+        assert!(owned.shared.semantic_state.require_stateless().is_err());
+
         let mut wrong_start = graph.clone();
         wrong_start.set_initializer(
             start,
@@ -748,6 +802,8 @@ mod tests {
         split_bounds.replace_input(NodeId(2), 2, Some(split_end));
         let (_, invalid) = compile(&split_bounds);
         assert_eq!(check(&invalid), 0);
+        let (_, invalid) = compile(&split_uint8);
+        assert_eq!(owned_profile(&invalid), 0);
 
         let [k, v, visibility] = runtime_inputs[2..] else {
             unreachable!()
@@ -774,6 +830,191 @@ mod tests {
                     DeviceId::cpu(),
                 ),
             )
+        }
+
+        fn check_scoped_owned_read(
+            path: &std::ffi::OsStr,
+            reader_graph: &Graph,
+            split_bounds: &Graph,
+        ) {
+            use crate::{CapacityRange, resources::ExecutionResources};
+            use onnx_genai_ort_sys::{OrtKernelContext, OrtNodeComputeInfo};
+            use std::ffi::c_void;
+
+            const HEADS: usize = 2;
+            const WIDTH: usize = 128;
+            const OUTPUT: usize = 2 * HEADS * WIDTH;
+
+            #[repr(C)]
+            struct Request {
+                query: *const u8,
+                query_bytes: usize,
+                mask: *const u8,
+                mask_bytes: usize,
+                output: *mut u8,
+                output_bytes: usize,
+                lose_join: bool,
+            }
+            type Seal = unsafe extern "C" fn(*mut c_void, *const OrtNodeComputeInfo) -> i32;
+            type Read = unsafe extern "C" fn(
+                *mut c_void,
+                *const OrtNodeComputeInfo,
+                *mut OrtKernelContext,
+                *const Request,
+            ) -> i32;
+            let library = unsafe {
+                PluginLibrary::open(Path::new(path))
+                    .unwrap()
+                    .with_device_execution()
+            };
+            let (host, books) = funded_interval_fixture_provider(8 * 1024 * 1024);
+            let compile = |graph| {
+                PluginExecutionPlan::compile_resident_body(graph, &library, Arc::clone(&host))
+                    .unwrap()
+                    .expect("compile the Uint8 eager reader on the registered device")
+                    .1
+            };
+            let reader = compile(reader_graph);
+            let foreign = compile(reader_graph);
+            let invalid = compile(split_bounds);
+            assert_ne!(foreign.shared.info, reader.shared.info);
+            assert!(reader.shared.semantic_state.require_stateless().is_err());
+            let module = reader.shared.runtime.lib.library();
+            let seal =
+                unsafe { module.get::<Seal>(b"nxrt_mlx_probe_seal_owned_prefix_v1\0") }.unwrap();
+            let read =
+                unsafe { module.get::<Read>(b"nxrt_mlx_probe_read_owned_prefix_v1\0") }.unwrap();
+            let append = mixed_paired_scatter_graph([HEADS, 4, WIDTH]);
+            let domain = host.resource_domain().unwrap().clone();
+            let funding = domain.funding(DeviceKey::HOST).unwrap();
+            let scope = crate::abi::native_arena::NativeArenaFactory::load(Path::new(path))
+                .unwrap()
+                .prepare_scope(
+                    &funding,
+                    ResourceClass::StepWorkspace,
+                    CapacityRange::exact(1024 * 1024),
+                )
+                .unwrap();
+            let baseline = books.used(Tier::Host);
+            let resources = Arc::new(ExecutionResources::new(domain, vec![scope]).unwrap());
+            let (static_reader, _) = attention_reader(&library, [HEADS, 1, WIDTH]);
+            let mut pair = Prefix::compile(&append, &[&static_reader], 1, &library, host)
+                .unwrap()
+                .expect("open the funded mixed producer pair");
+            assert!(fp16_fixture_same_device(
+                &pair.readers[0].shared,
+                &reader.shared
+            ));
+            let pair_bytes = (2 * HEADS * 4 * WIDTH * 2) as u64;
+            assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
+            assert_eq!(unsafe { seal(pair.pair, invalid.shared.info) }, 0);
+            assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
+            let query = [0.0f32; OUTPUT];
+            let mut output = [91.0f32; OUTPUT];
+            let invoke = |pair: &mut Prefix,
+                          kernel: &PluginCompiledKernel,
+                          mask: &[u8],
+                          output: &mut [f32; OUTPUT],
+                          lose_join| {
+                let mut context = super::super::HostKernelContext::resource_only(
+                    &resources,
+                    &reader.shared.runtime.lib,
+                );
+                let request = Request {
+                    query: query.as_ptr().cast(),
+                    query_bytes: size_of_val(&query),
+                    mask: mask.as_ptr(),
+                    mask_bytes: mask.len(),
+                    output: output.as_mut_ptr().cast(),
+                    output_bytes: size_of_val(output),
+                    lose_join,
+                };
+                let status = unsafe {
+                    read(
+                        pair.pair,
+                        kernel.shared.info,
+                        (&raw mut context).cast(),
+                        &request,
+                    )
+                };
+                if !matches!(status, 0 | 1) && !pair.uncertain {
+                    pair.uncertain = true;
+                    pair.committed = None;
+                    // Keep the resource grants and compiled reader, not the
+                    // borrowed call context or any request descriptors.
+                    let _ = ManuallyDrop::new((Arc::clone(&resources), reader.clone()));
+                }
+                status
+            };
+            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, false), 0);
+            assert_eq!(output, [91.0; OUTPUT]);
+            let position = pair.graph.plan.position;
+            let [key, value] = pair.graph.plan.sources;
+            let key_bytes = [0u8; HEADS * WIDTH * 4];
+            let values = |heads: [u16; HEADS]| {
+                heads
+                    .into_iter()
+                    .flat_map(|bits| std::iter::repeat_n(bits.to_ne_bytes(), WIDTH))
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
+            for (start, (bits, expected)) in [
+                ([0x3c00, 0x4500], [2.0, 10.0]),
+                ([0x4200, 0x4700], [4.0, 12.0]),
+                ([0x4500, 0x4900], [0.0, 0.0]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let value_bytes = values(bits);
+                assert!(
+                    pair.append(
+                        (position, &[start as i64]),
+                        [(key, &key_bytes), (value, &value_bytes)]
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    !pair
+                        .append(
+                            (position, &[(start + 1) as i64]),
+                            [(key, &key_bytes), (value, &value_bytes)]
+                        )
+                        .unwrap(),
+                    "the sealed read must be joined before the next write"
+                );
+                let unchanged = output;
+                assert_eq!(invoke(&mut pair, &foreign, &[1; 4], &mut output, false), 0);
+                assert_eq!(invoke(&mut pair, &reader, &[1; 3], &mut output, false), 0);
+                assert_eq!(
+                    invoke(&mut pair, &reader, &[1, 1, 1, 2], &mut output, false),
+                    0
+                );
+                assert_eq!(output, unchanged);
+                let mask = if start == 2 { [0, 0, 0, 1] } else { [1; 4] };
+                assert_eq!(invoke(&mut pair, &reader, &mask, &mut output, false), 1);
+                for (head, want) in output.chunks_exact(2 * WIDTH).zip(expected) {
+                    assert!(head.iter().all(|&lane| lane == want));
+                }
+                assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
+            }
+            let value_bytes = values([0x4700, 0x4980]);
+            assert!(
+                pair.append((position, &[3]), [(key, &key_bytes), (value, &value_bytes)])
+                    .unwrap()
+            );
+            output.fill(91.0);
+            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, true), 2);
+            assert_eq!(output, [91.0; OUTPUT]);
+            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, false), 0);
+            assert_eq!(
+                unsafe { (pair.api.append)(pair.pair, 3, ort_api(), ptr::null(), ptr::null()) },
+                2,
+                "a lost read join also forbids further producer submissions"
+            );
+            drop(pair);
+            drop(resources);
+            assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
         }
         for (live, mask, expected) in [
             (1i64, [1u8, 1, 1, 1], 2.0),

@@ -582,6 +582,24 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 }
 
 impl<'a> HostKernelContext<'a> {
+    #[cfg(test)]
+    pub(super) fn resource_only(
+        resources: &'a crate::resources::ExecutionResources,
+        code: &'a Arc<super::code::NativeCodeImage>,
+    ) -> Self {
+        Self {
+            input_views: InputViews::Borrowed(&[]),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            requested_outputs: None,
+            acquired_bound_outputs: None,
+            scratch: None,
+            resources: Some(resources),
+            native_code: Some(code),
+            stream: None,
+        }
+    }
+
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,
