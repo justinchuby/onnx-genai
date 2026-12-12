@@ -15,6 +15,7 @@ use onnx_runtime_ep_api::{EpError, Result};
 pub(crate) mod builder;
 pub(crate) mod graph;
 mod packed_rhs_matmul;
+mod prologue_fusion;
 mod rank_lookup;
 mod rotary_layout;
 mod row_binding;
