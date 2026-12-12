@@ -1291,7 +1291,7 @@ mod domain_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn trusted_device_entry_point_reaches_empty_enumeration_without_host_fallback() {
+    fn trusted_device_entry_point_compiles_only_complete_closed_regions() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dir = manifest
             .join("target")
@@ -1344,11 +1344,11 @@ mod domain_tests {
         assert!(cold_load(&host).contains("fixture reached Host CreateEp"));
         let device = unsafe {
             PluginExecutionProvider::new_trusted_device(
-                library,
+                library.clone(),
                 None,
                 "fixture",
                 "custom:42",
-                cpu,
+                cpu.clone(),
                 Default::default(),
                 true,
             )
@@ -1360,6 +1360,56 @@ mod domain_tests {
             error.contains("fixture reached Device CreateEp with its exact hardware"),
             "{error}"
         );
+
+        let graph = |extent| {
+            let mut graph = Graph::new();
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
+            let z = graph.create_named_value("z", DataType::Float32, static_shape([extent]));
+            graph.inputs = vec![x];
+            graph.outputs = vec![z];
+            graph.value_mut(z).is_graph_output = true;
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+            graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
+            graph
+        };
+        let image = unsafe {
+            PluginLibrary::open(&library)
+                .unwrap()
+                .with_device_execution()
+        }
+        .with_empty_device_enumeration();
+        let compile = |graph: &Graph, registration: &std::ffi::CStr| {
+            PluginExecutionPlan::compile_with_device_label(
+                graph,
+                None,
+                &image,
+                Some(registration),
+                "custom:42",
+                cpu.clone(),
+                onnx_runtime_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
+            )
+        };
+        let valid = graph(2);
+        let (claims, plan) = compile(&valid, c"whole").unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].node_ids.len(), 2);
+        assert_eq!(claims[0].input_values, valid.inputs);
+        assert_eq!(claims[0].output_values, valid.outputs);
+        assert!(
+            plan.kernel(0)
+                .unwrap()
+                .require_stateless_semantic_inventory()
+                .is_ok()
+        );
+        drop(plan);
+        let partial = compile(&valid, c"partial").err().unwrap().to_string();
+        assert!(
+            partial.contains("did not claim the complete graph"),
+            "{partial}"
+        );
+        let invalid = compile(&graph(0), c"whole").err().unwrap().to_string();
+        assert!(invalid.contains("empty or oversized"), "{invalid}");
     }
 
     #[test]

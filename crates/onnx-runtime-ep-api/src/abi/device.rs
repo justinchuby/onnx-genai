@@ -527,7 +527,7 @@ impl Partition {
             ));
         };
         let inputs: HashSet<_> = graph.inputs.iter().copied().collect();
-        if graph.nodes.len() != 1
+        if graph.nodes.is_empty()
             || inputs.is_empty()
             || inputs.len() != graph.inputs.len()
             || inputs.contains(output)
@@ -535,21 +535,66 @@ impl Partition {
             || !graph.sparse_initializers.is_empty()
             || !graph.subgraphs.is_empty()
             || !graph.model_functions.is_empty()
-            || !graph.nodes.values().all(|node| {
-                !node.has_runtime_artifact()
-                    && node.outputs.as_slice() == [Some(*output)]
-                    && node.inputs.iter().all(Option::is_some)
-                    && node
-                        .inputs
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .collect::<HashSet<_>>()
-                        == inputs
-            })
         {
             return Err(kernel_error(
-                "one complete node with only explicit inputs and a separate output is required; use the Host profile for initializers, control flow, or aliases",
+                "a nonempty graph with distinct explicit inputs and a separate output is required; use the Host profile for initializers, control flow, or aliases",
+            ));
+        }
+        let order = graph.topological_order().map_err(|error| {
+            kernel_error(format!(
+                "invalid Device partition topology: {error}; supply an acyclic graph"
+            ))
+        })?;
+        let mut producers = HashMap::new();
+        for id in order {
+            let node = graph.node(id);
+            if node.has_runtime_artifact()
+                || node.inputs.iter().any(|input| {
+                    input.is_none_or(|value| {
+                        !inputs.contains(&value) && !producers.contains_key(&value)
+                    })
+                })
+            {
+                return Err(kernel_error(format!(
+                    "node {:?} has an opaque artifact or input outside the explicit Device partition; use the Host profile",
+                    node.name
+                )));
+            }
+            for value in &node.outputs {
+                let Some(value) =
+                    value.filter(|value| graph.values.contains(*value) && !inputs.contains(value))
+                else {
+                    return Err(kernel_error(format!(
+                        "node {:?} has an absent, unknown, or aliased output; use distinct explicit Device bindings",
+                        node.name
+                    )));
+                };
+                if producers.insert(value, id).is_some() {
+                    return Err(kernel_error(
+                        "Device partition has multiple producers for one value; supply an SSA graph",
+                    ));
+                }
+            }
+        }
+        // The sole readback must depend on the entire submitted region.
+        let mut pending = vec![*output];
+        let mut reached = HashSet::new();
+        let mut used_inputs = HashSet::new();
+        while let Some(value) = pending.pop() {
+            if let Some(&id) = producers.get(&value) {
+                if reached.insert(id) {
+                    pending.extend(graph.node(id).inputs.iter().flatten().copied());
+                }
+            } else {
+                used_inputs.insert(value);
+            }
+        }
+        if reached.len() != graph.nodes.len()
+            || used_inputs != inputs
+            || inputs.iter().any(|&id| !graph.values.contains(id))
+        {
+            return Err(kernel_error(
+                "the sole Device output must depend on every node and every explicit input; use one closed region or the Host profile",
             ));
         }
         Ok(Self {
