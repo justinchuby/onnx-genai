@@ -625,11 +625,6 @@ impl PluginExecutionPlan {
                 })?,
             );
         }
-        // Install before Compile, including its failure/partial-info cleanup.
-        // No source owner holds a Runtime/Plan back-reference.
-        for subgraph in &subgraphs {
-            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
-        }
         let mut graph_ptrs: Vec<*const ort::OrtGraph> =
             subgraphs.iter().map(HostGraph::as_ort_graph).collect();
         let mut fused_ptrs: Vec<*const ort::OrtNode> = fused_nodes
@@ -651,6 +646,11 @@ impl PluginExecutionPlan {
                 ep_context_nodes.as_mut_ptr(),
             )
         };
+        // Retain payloads requested during Compile before any error path can
+        // release partially created compute infos.
+        for subgraph in &subgraphs {
+            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
+        }
         runtime.compute_infos = infos
             .iter()
             .copied()

@@ -814,13 +814,42 @@ impl<'a> HostKernelContext<'a> {
 }
 
 #[repr(C)]
-pub(super) struct HostValueInfo {
+pub(super) struct HostValueInfo<'resolver> {
     id: ValueId,
     name: CString,
     type_info: HostTypeInfo,
-    initializer: Option<Arc<HostInitializer>>,
+    initializer: Option<LazyInitializer<'resolver>>,
     producer: Option<*const ort::OrtNode>,
     is_constant_initializer: bool,
+}
+
+struct LazyInitializer<'resolver> {
+    weight: onnx_runtime_ir::WeightRef,
+    resolver: Option<&'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+    // Callbacks may request the same OrtValue repeatedly; keep its address stable.
+    materialized: std::sync::OnceLock<std::result::Result<Option<Arc<HostInitializer>>, String>>,
+}
+
+impl HostValueInfo<'_> {
+    fn initializer(&self) -> std::result::Result<Option<&Arc<HostInitializer>>, String> {
+        let Some(source) = &self.initializer else {
+            return Ok(None);
+        };
+        source
+            .materialized
+            .get_or_init(|| {
+                host_ort_value_for_weight(&source.weight, source.resolver).map_err(|reason| {
+                    format!(
+                        "initializer {} ({:?}): {reason}",
+                        self.name.to_string_lossy(),
+                        self.id
+                    )
+                })
+            })
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
 }
 
 #[repr(C)]
@@ -842,7 +871,7 @@ unsafe extern "C" fn host_node_compute_context_name(
 }
 
 #[repr(C)]
-pub(super) struct HostNode {
+pub(super) struct HostNode<'resolver> {
     id: NodeId,
     pub(super) verified_function_specialization: Option<std::num::NonZeroU8>,
     pub(super) function_overload: CString,
@@ -854,7 +883,7 @@ pub(super) struct HostNode {
     implicit_inputs: Vec<*const ort::OrtValueInfo>,
     outputs: Vec<*const ort::OrtValueInfo>,
     attrs: Vec<HostOpAttr>,
-    subgraphs: Vec<(CString, Box<HostGraph>)>,
+    subgraphs: Vec<(CString, Box<HostGraph<'resolver>>)>,
     /// Value infos this node's `inputs`/`outputs` point into.
     ///
     /// Held here rather than leaked. The boxes must outlive the pointers we
@@ -863,21 +892,21 @@ pub(super) struct HostNode {
     /// them was also correct in the narrow sense and grew without bound in a
     /// process that builds sessions repeatedly.
     #[allow(clippy::vec_box)]
-    owned_values: Vec<Box<HostValueInfo>>,
+    owned_values: Vec<Box<HostValueInfo<'resolver>>>,
 }
 
 #[repr(C)]
-pub(super) struct HostGraph {
+pub(super) struct HostGraph<'resolver> {
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     ir_version: i64,
     model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
     opsets: Vec<(CString, i64)>,
     parent: *const ort::OrtNode,
-    values: HashMap<ValueId, Box<HostValueInfo>>,
+    values: HashMap<ValueId, Box<HostValueInfo<'resolver>>>,
     // Boxed nodes keep the `OrtNode` pointers handed to the plugin stable even
     // if the vector moves during construction.
     #[allow(clippy::vec_box)]
-    nodes: Vec<Box<HostNode>>,
+    nodes: Vec<Box<HostNode<'resolver>>>,
     node_index: HashMap<NodeId, usize>,
     inputs: Vec<*const ort::OrtValueInfo>,
     outputs: Vec<*const ort::OrtValueInfo>,
@@ -977,8 +1006,9 @@ impl HostSupportInfo {
 }
 
 /// Model metadata and lexical bindings inherited by one projected scope.
-struct HostGraphScope<'a> {
-    initializer_resolver: Option<&'a dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+struct HostGraphScope<'a, 'resolver> {
+    initializer_resolver:
+        Option<&'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
     resource_domain: Option<crate::resources::ResourceDomain>,
     opsets: &'a HashMap<String, u64>,
     values: &'a HashMap<String, *const ort::OrtValueInfo>,
@@ -1028,13 +1058,17 @@ fn projected_value_names<'a>(
     Ok(names)
 }
 
-impl HostGraph {
+impl<'resolver> HostGraph<'resolver> {
     /// Byte and OrtValue owners outlive every compiled state/info callback.
     /// Payloads were restricted to this projection's actual closed dependencies.
     pub(super) fn fixed_compute_input(&self, value: ValueId) -> Result<Option<HostFixedInput>> {
-        self.values
-            .get(&value)
-            .and_then(|value| value.initializer.clone())
+        let Some(value) = self.values.get(&value) else {
+            return Ok(None);
+        };
+        value
+            .initializer()
+            .map_err(EpError::KernelFailed)?
+            .cloned()
             .map(HostFixedInput::from_owner)
             .transpose()
             .map(Option::flatten)
@@ -1079,11 +1113,16 @@ impl HostGraph {
     }
 
     pub(super) fn retain_initializer_owners(&self, out: &mut Vec<Arc<HostInitializer>>) {
-        out.extend(
-            self.values
-                .values()
-                .filter_map(|value| value.initializer.clone()),
-        );
+        out.extend(self.values.values().filter_map(|value| {
+            value
+                .initializer
+                .as_ref()?
+                .materialized
+                .get()?
+                .as_ref()
+                .ok()?
+                .clone()
+        }));
         for node in &self.nodes {
             for (_, child) in &node.subgraphs {
                 child.retain_initializer_owners(out);
@@ -1094,7 +1133,9 @@ impl HostGraph {
     pub(super) fn new(
         graph: &Graph,
         resource_domain: Option<crate::resources::ResourceDomain>,
-        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        initializer_resolver: Option<
+            &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
+        >,
     ) -> std::result::Result<Self, String> {
         let order = graph.topological_order().map_err(|err| {
             format!("cannot expose graph to plugin because topological ordering failed: {err}")
@@ -1120,7 +1161,9 @@ impl HostGraph {
         graph: &Graph,
         claim: &SubgraphClaim,
         resource_domain: Option<crate::resources::ResourceDomain>,
-        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        initializer_resolver: Option<
+            &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
+        >,
     ) -> std::result::Result<Self, String> {
         let selected: HashSet<NodeId> = claim.node_ids.iter().copied().collect();
         let order = graph
@@ -1154,7 +1197,7 @@ impl HostGraph {
         graph_inputs: Vec<ValueId>,
         graph_outputs: Vec<ValueId>,
         depth: usize,
-        inherited: HostGraphScope<'_>,
+        inherited: HostGraphScope<'_, 'resolver>,
     ) -> std::result::Result<Self, String> {
         if depth > super::MAX_GRAPH_NESTING {
             return Err(format!(
@@ -1186,15 +1229,11 @@ impl HostGraph {
                 .initializers
                 .get(&value_id)
                 .filter(|_| required.contains(&value_id))
-                .map(|weight| host_ort_value_for_weight(weight, inherited.initializer_resolver))
-                .transpose()
-                .map_err(|reason| {
-                    format!(
-                        "initializer {} ({value_id:?}): {reason}",
-                        names[&value_id].to_string_lossy()
-                    )
-                })?
-                .flatten();
+                .map(|weight| LazyInitializer {
+                    weight: weight.clone(),
+                    resolver: inherited.initializer_resolver,
+                    materialized: std::sync::OnceLock::new(),
+                });
             values.insert(
                 value_id,
                 Box::new(HostValueInfo {
@@ -1391,7 +1430,7 @@ impl HostGraph {
     }
 }
 
-impl HostNode {
+impl HostNode<'_> {
     pub(super) fn fused(
         graph: &Graph,
         claim: &SubgraphClaim,
@@ -2395,10 +2434,20 @@ unsafe extern "C" fn host_value_info_get_initializer_value(
             "ValueInfo_GetInitializerValue failed: null value-info/output pointer; fix the plugin to pass valid ORT pointers",
         );
     }
-    let init = value_from_ptr(value_info)
-        .initializer
-        .as_deref()
-        .map_or(ptr::null(), HostInitializer::as_ort_value);
+    unsafe { *value = ptr::null() };
+    let info = value_from_ptr(value_info);
+    let init = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| info.initializer())) {
+        Ok(Ok(init)) => init.map_or(ptr::null(), |owner| owner.as_ort_value()),
+        Ok(Err(reason)) => {
+            return status_error(&format!("ValueInfo_GetInitializerValue failed: {reason}"));
+        }
+        Err(_) => {
+            return status_error(&format!(
+                "ValueInfo_GetInitializerValue failed: initializer resolver panicked for {}; check the model loader and retained initializer backing",
+                info.name.to_string_lossy()
+            ));
+        }
+    };
     // SAFETY: out is checked non-null and returned pointer borrows HostValueInfo.
     unsafe {
         *value = init;
@@ -2573,7 +2622,7 @@ fn graph_values(
     graph: *const ort::OrtGraph,
     values: *mut *const ort::OrtValueInfo,
     count: usize,
-    f: impl FnOnce(&HostGraph) -> &Vec<*const ort::OrtValueInfo>,
+    f: impl for<'a> FnOnce(&'a HostGraph<'a>) -> &'a Vec<*const ort::OrtValueInfo>,
     name: &str,
 ) -> ort::OrtStatusPtr {
     if graph.is_null() {
@@ -2803,7 +2852,7 @@ fn node_values(
     node: *const ort::OrtNode,
     values: *mut *const ort::OrtValueInfo,
     count: usize,
-    f: impl FnOnce(&HostNode) -> &Vec<*const ort::OrtValueInfo>,
+    f: impl for<'a> FnOnce(&'a HostNode<'a>) -> &'a Vec<*const ort::OrtValueInfo>,
     name: &str,
 ) -> ort::OrtStatusPtr {
     if node.is_null() {
@@ -3737,7 +3786,10 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
-    struct ColdResolver(Arc<onnx_runtime_loader::WeightStore>);
+    struct ColdResolver(
+        Arc<onnx_runtime_loader::WeightStore>,
+        std::sync::atomic::AtomicUsize,
+    );
     impl onnx_runtime_ir::graph_rewrite::InitializerResolver for ColdResolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
             self.0.bytes(weight)
@@ -3746,6 +3798,7 @@ mod tests {
             &self,
             weight: &onnx_runtime_ir::WeightRef,
         ) -> Option<onnx_runtime_ir::TensorBytes> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0.retained_bytes(weight)
         }
     }
@@ -3917,7 +3970,7 @@ mod tests {
                 vec![Some(x), Some(unused)],
                 vec![other],
             ));
-            let resolver = ColdResolver(Arc::new(store));
+            let resolver = ColdResolver(Arc::new(store), Default::default());
             let host = HostGraph::new(&graph, Some(domain.clone()), Some(&resolver)).unwrap();
             let claim = SubgraphClaim {
                 ep_id: EpId(0),
@@ -3929,6 +3982,36 @@ mod tests {
             let claimed =
                 HostGraph::new_for_claim(&graph, &claim, Some(domain.clone()), Some(&resolver))
                     .unwrap();
+            let reads = || resolver.1.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(reads(), 0);
+            let mut first = ptr::null();
+            let mut second = ptr::null();
+            let initializer = value_ptr(&claimed.values[&w]);
+            assert!(
+                unsafe { host_value_info_get_initializer_value(initializer, &mut first) }.is_null()
+            );
+            assert!(
+                unsafe { host_value_info_get_initializer_value(initializer, &mut second) }
+                    .is_null()
+            );
+            assert!(!first.is_null());
+            assert_eq!(first, second);
+            assert_eq!(ort_value_from_ptr(first).data_ptr() as usize, pointer);
+            assert_eq!(reads(), usize::from(external));
+            if external {
+                let missing = HostGraph::new_for_claim(&graph, &claim, None, None).unwrap();
+                let initializer = value_ptr(&missing.values[&w]);
+                let status =
+                    unsafe { host_value_info_get_initializer_value(initializer, &mut second) };
+                assert!(!status.is_null());
+                assert!(second.is_null());
+                let error =
+                    check_status(std::path::Path::new("fixture"), "Compile", status).unwrap_err();
+                assert!(
+                    error.to_string().contains("no retained original backing"),
+                    "{error}"
+                );
+            }
             let fixed = claimed.fixed_compute_input(w).unwrap();
             if external {
                 let fixed = fixed.expect("original external initializer is a fixed compute input");
