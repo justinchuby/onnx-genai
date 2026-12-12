@@ -62,7 +62,7 @@ pub struct ExportedFactory {
     workspace_execution: Option<crate::workspace::OrderedWorkspace>,
     /// Enable the Native governed initializer profile. Only set this on a
     /// factory whose sealed constant uploads use the host's Device governor.
-    pub capability_without_initializer_payloads: bool,
+    pub governed_initializer_ownership: bool,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -205,7 +205,7 @@ fn build_factory(
         shared_ep: None,
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
-        capability_without_initializer_payloads: false,
+        governed_initializer_ownership: false,
         custom_op_domains: Vec::new(),
     })
 }
@@ -1058,23 +1058,35 @@ unsafe extern "C" fn factory_create_ep(
         let mut exported_ep = exported_ep;
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
-        exported_ep.capability_without_initializer_payloads =
-            exported.capability_without_initializer_payloads;
-        if exported.capability_without_initializer_payloads && !session_options.is_null() {
+        exported_ep.governed_initializer_ownership =
+            exported.governed_initializer_ownership;
+        if exported.governed_initializer_ownership && !session_options.is_null() {
             let api = crate::status::host_api();
-            if let Some(has_entry) = unsafe { (*api).HasSessionConfigEntry } {
-                let mut enabled = 0;
+            let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
+                return fail_status("CreateEp: governed initializer ownership requires HasSessionConfigEntry; use a Native host that supports Device partition profiles");
+            };
+            let key = onnx_runtime_ep_api::abi::STAGED_DEVICE_PARTITIONS.as_ptr();
+            let mut present = 0;
+            let status = unsafe { has_entry(session_options, key, &mut present) };
+            if !status.is_null() {
+                return status;
+            }
+            if present != 0 {
+                let Some(get_entry) = (unsafe { (*api).GetSessionConfigEntry }) else {
+                    return fail_status("CreateEp: staged Device partitions require GetSessionConfigEntry; use an updated Native host");
+                };
+                let mut value = [0u8; 2];
+                let mut size = value.len();
                 let status = unsafe {
-                    has_entry(
-                        session_options,
-                        onnx_runtime_ep_api::abi::STAGED_DEVICE_PARTITIONS.as_ptr(),
-                        &mut enabled,
-                    )
+                    get_entry(session_options, key, value.as_mut_ptr().cast(), &mut size)
                 };
                 if !status.is_null() {
                     return status;
                 }
-                exported_ep.staged_device_partitions = enabled != 0;
+                if size != 2 || value != *b"1\0" {
+                    return fail_status("CreateEp: invalid Native staged Device profile marker; select the staged Device constructor instead of supplying the reserved session option");
+                }
+                exported_ep.staged_device_partitions = true;
             }
         }
         exported_ep.operator_exclusions = exported.operator_exclusions;

@@ -180,6 +180,22 @@ pub(super) unsafe extern "C" fn get_entry(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_native_profile_controls_the_staged_marker() {
+        let supplied = PluginSessionOptions::new([(
+            STAGED_DEVICE_PARTITIONS.to_str().unwrap().into(),
+            "malformed".into(),
+        )])
+        .unwrap();
+        let strict = supplied.clone().with_staged_marker(false);
+        assert!(!strict.entries.contains_key(STAGED_DEVICE_PARTITIONS));
+        let staged = supplied.with_staged_marker(true);
+        assert_eq!(
+            staged.entries.get(STAGED_DEVICE_PARTITIONS).map(CString::as_c_str),
+            Some(c"1")
+        );
+    }
+
     fn options() -> PluginSessionOptions {
         PluginSessionOptions::new([
             ("ep.test.cache".into(), "512".into()),

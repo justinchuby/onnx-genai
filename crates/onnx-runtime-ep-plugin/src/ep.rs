@@ -308,7 +308,7 @@ pub struct ExportedEp {
     /// built by a path that does not set it keeps the full memory-info scan.
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
-    pub(crate) capability_without_initializer_payloads: bool,
+    pub(crate) governed_initializer_ownership: bool,
     pub(crate) staged_device_partitions: bool,
 }
 
@@ -451,7 +451,7 @@ impl ExportedEp {
             operator_exclusions: &[],
             host_accessible: false,
             workspace_execution: None,
-            capability_without_initializer_payloads: false,
+            governed_initializer_ownership: false,
             staged_device_partitions: false,
         }
     }
@@ -526,7 +526,7 @@ fn ep_get_capability_inner(
 
     // Read ORT's graph into our IR-compatible structures.
     let reader = match unsafe {
-        if exported.capability_without_initializer_payloads {
+        if exported.governed_initializer_ownership {
             OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
         } else {
             OutboundGraphReader::from_ort_graph(graph)
@@ -548,7 +548,7 @@ fn ep_get_capability_inner(
         }
     };
     let view = onnx_runtime_ir::GraphView::new(ir_graph, &cache);
-    let owns_initializers = exported.capability_without_initializer_payloads
+    let owns_initializers = exported.governed_initializer_ownership
         && !reader.constant_initializer_names().is_empty();
     if owns_initializers
         && !exported.staged_device_partitions
@@ -1245,7 +1245,7 @@ fn ep_compile_inner(
         }
 
         let reader = match unsafe {
-            if exported.capability_without_initializer_payloads {
+            if exported.governed_initializer_ownership {
                 OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
             } else {
                 OutboundGraphReader::from_ort_graph(graph_ptr)
@@ -1265,7 +1265,7 @@ fn ep_compile_inner(
         };
 
         let source = reader.to_ir_graph();
-        let owned_initializers = if exported.capability_without_initializer_payloads
+        let owned_initializers = if exported.governed_initializer_ownership
             && !reader.constant_initializer_names().is_empty()
         {
             let Some(initializers) = reader
