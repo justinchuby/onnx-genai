@@ -107,10 +107,14 @@ pub(super) unsafe extern "C" fn create_hardware_device(
         return status_error("CreateHardwareDevice: pass a writable output pointer");
     }
     unsafe { *out = ptr::null_mut() };
-    if kind != ort::OrtHardwareDeviceType_GPU || id > i32::MAX as u32
-        || vendor_name.is_null() || !metadata.is_null()
+    if kind != ort::OrtHardwareDeviceType_GPU
+        || id > i32::MAX as u32
+        || vendor_name.is_null()
+        || !metadata.is_null()
     {
-        return status_error("CreateHardwareDevice: Native Device requires GPU hardware, a representable ordinal, a vendor name, and no metadata");
+        return status_error(
+            "CreateHardwareDevice: Native Device requires GPU hardware, a representable ordinal, a vendor name, and no metadata",
+        );
     }
     DISCOVERY.with_borrow_mut(|slot| {
         let Some(devices) = slot.as_mut().and_then(|d| d.virtual_hardware.as_mut()) else {
@@ -126,7 +130,8 @@ pub(super) unsafe extern "C" fn create_hardware_device(
 
 pub(super) unsafe extern "C" fn release_hardware_device(device: *mut ort::OrtHardwareDevice) {
     DISCOVERY.with_borrow_mut(|slot| {
-        if let Some((_, active)) = slot.as_mut()
+        if let Some((_, active)) = slot
+            .as_mut()
             .and_then(|d| d.virtual_hardware.as_mut())
             .and_then(|devices| devices.get_mut(&device.cast_const()))
         {
@@ -238,11 +243,16 @@ pub(super) struct RegisteredDevice {
 
 impl RegisteredDevice {
     pub(super) fn open(runtime: &super::runtime::PluginRuntime, empty: bool) -> Result<Self> {
-        let hardware = if empty { None } else { Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
+        let hardware = if empty {
+            None
+        } else {
+            Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
             "Native device execution needs a detected system default Metal GPU on Apple Silicon; use the Host profile on this system",
-        ))?)) };
-        let hardware_ptr: *const ort::OrtHardwareDevice =
-            hardware.as_ref().map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
+        ))?))
+        };
+        let hardware_ptr: *const ort::OrtHardwareDevice = hardware
+            .as_ref()
+            .map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
         let candidates = (!hardware_ptr.is_null()).then_some(hardware_ptr);
         let factory = runtime.factory;
         let get_supported = unsafe { (*factory).GetSupportedDevices }.ok_or_else(|| {
@@ -258,7 +268,16 @@ impl RegisteredDevice {
         let mut out = ptr::null_mut();
         let mut count = 0;
         let candidates = candidates.as_slice();
-        let status = unsafe { get_supported(factory, candidates.as_ptr(), candidates.len(), &mut out, 1, &mut count) };
+        let status = unsafe {
+            get_supported(
+                factory,
+                candidates.as_ptr(),
+                candidates.len(),
+                &mut out,
+                1,
+                &mut count,
+            )
+        };
         let mut discovery = DISCOVERY
             .with_borrow_mut(Option::take)
             .expect("active discovery");
@@ -385,6 +404,17 @@ pub(super) struct DeviceBuffer {
     pub(super) len: usize,
     pub(super) info: *const ort::OrtMemoryInfo,
     allocator: Rc<DeviceAllocator>,
+}
+
+/// An opaque, completed allocation from a Native plugin invocation.
+/// It is thread-local and can only be rebound to its originating runtime.
+pub struct PluginDeviceTensor(HostOrtValue);
+
+/// A Host seed or completed device allocation for a resident invocation.
+pub enum PluginDeviceInput<'a> {
+    /// Contiguous native-endian bytes of the compiled input's shape and dtype.
+    Host(&'a [u8]),
+    Resident(PluginDeviceTensor),
 }
 
 struct DeviceAllocator {
@@ -597,6 +627,17 @@ impl Transfer {
         src: &HostOrtValue,
         dst: &mut HostOrtValue,
     ) -> Result<()> {
+        self.copy_with_stream(index, action, src, dst, None)
+    }
+
+    fn copy_with_stream(
+        &self,
+        index: usize,
+        action: &str,
+        src: &HostOrtValue,
+        dst: &mut HostOrtValue,
+        stream: Option<&InvocationStream>,
+    ) -> Result<()> {
         let src_mem = src.memory_info().cast();
         let dst_mem = dst.memory_info().cast();
         let device = self
@@ -628,7 +669,11 @@ impl Transfer {
             unsafe { (*self.raw).CopyTensors }.expect("both copy directions were preflighted");
         let mut source = ptr::from_ref(src).cast();
         let mut destination = ptr::from_mut(dst).cast();
-        let status = unsafe { copy(self.raw, &mut source, &mut destination, ptr::null_mut(), 1) };
+        let mut stream_handle = stream.map(|stream| stream.raw.cast());
+        let streams = stream_handle
+            .as_mut()
+            .map_or(ptr::null_mut(), ptr::from_mut);
+        let status = unsafe { copy(self.raw, &mut source, &mut destination, streams, 1) };
         check_compute_status(&self.runtime.path, index, status)
             .map_err(|e| kernel_error(format!("{action}: {e}")))
     }
@@ -804,6 +849,206 @@ fn compute_and_flush(
     Ok(())
 }
 
+enum SubmissionInput {
+    Staged(HostOrtValue),
+    Resident(HostOrtValue),
+}
+
+enum SubmissionCompletion {
+    Readback(HostOrtValue),
+    Resident,
+}
+
+fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
+    let staging = HostStaging::new(spec)?;
+    debug_assert_eq!(staging.len(), bytes.len());
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
+    spec.value(HostOrtValueStorage::Staging(staging))
+        .map(SubmissionInput::Staged)
+}
+
+fn submit(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<SubmissionInput>,
+    mut completion: SubmissionCompletion,
+    before_readback: impl FnOnce(&mut HostOrtValue) -> Result<()>,
+) -> Result<HostOrtValue> {
+    let readback = matches!(completion, SubmissionCompletion::Readback(_));
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("device runtime");
+    let mut quarantined = boundary.quarantined.lock().map_err(|_| {
+        kernel_error(
+            "transaction lock is poisoned; restart the process before using this device profile",
+        )
+    })?;
+    if *quarantined {
+        return Err(kernel_error(
+            "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
+        ));
+    }
+    let stream = InvocationStream::create(runtime, boundary)?;
+    if !readback && stream.is_none() {
+        return Err(kernel_error(
+            "resident execution requires a stream-aware plugin with Flush",
+        ));
+    }
+    let mut live = HashSet::new();
+    for (spec, input) in contract.inputs.iter().zip(&inputs) {
+        if let SubmissionInput::Resident(value) = input {
+            let HostOrtValueStorage::Device(buffer) = &value.storage else {
+                unreachable!("resident tensor owns a Device allocation");
+            };
+            let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
+                .map_err(kernel_error)?;
+            if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+                || buffer.info != boundary.info
+                || buffer.len != spec.len
+                || value.tensor.dtype != expected.dtype
+                || value.tensor.dims != expected.dims
+                || !live.insert(buffer.token)
+            {
+                return Err(kernel_error(format!(
+                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
+                    spec.dtype, spec.shape
+                )));
+            }
+        }
+    }
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let mut uploads = Vec::new();
+    let mut device_inputs = Vec::with_capacity(inputs.len());
+    for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
+        let value = match input {
+            SubmissionInput::Resident(value) => value,
+            SubmissionInput::Staged(staging) => {
+                uploads.push((index, staging));
+                allocator
+                    .allocate(spec, boundary.info, &mut live)?
+                    .bind(runtime, spec)?
+            }
+        };
+        device_inputs.push(Some(value));
+    }
+    let upload_action = if readback {
+        "Host-to-device upload"
+    } else {
+        "resident Host upload"
+    };
+    let transfer = if readback || !uploads.is_empty() {
+        let transfer = Transfer::create(runtime)?;
+        let host = memory_info::host_cpu_memory_info().cast();
+        if !uploads.is_empty() {
+            transfer.check_pair(upload_action, host, boundary.info.cast())?;
+        }
+        if readback {
+            transfer.check_pair("device-to-Host readback", boundary.info.cast(), host)?;
+        }
+        Some(transfer)
+    } else {
+        None
+    };
+    let output = allocator
+        .allocate(&contract.output, boundary.info, &mut live)?
+        .bind(runtime, &contract.output)?;
+    let mut context = HostKernelContext::device(device_inputs, output);
+    let state = State::create(shared)?;
+    let submitted = (|| {
+        let uploaded: Result<()> = (|| {
+            for (index, src) in &uploads {
+                transfer
+                    .as_ref()
+                    .expect("upload transfer")
+                    .copy_with_stream(
+                        shared.index,
+                        upload_action,
+                        src,
+                        context.device_inputs_mut()[*index]
+                            .as_mut()
+                            .expect("required input"),
+                        if readback { None } else { stream.as_ref() },
+                    )?;
+            }
+            Ok(())
+        })();
+        context.stream = stream;
+        uploaded?;
+        compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
+            (shared.compute)(shared.info, state.raw, context)
+        })?;
+        let written = context.acquired_device_output().ok_or_else(|| {
+            kernel_error("Compute did not acquire the sole output; use KernelContext_GetOutput")
+        })?;
+        if let SubmissionCompletion::Readback(staging) = &mut completion {
+            before_readback(staging)?;
+            transfer.as_ref().expect("readback transfer").copy(
+                shared.index,
+                "device-to-Host readback",
+                written,
+                staging,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = submitted {
+        return Err(quarantine_submission(
+            &mut quarantined,
+            (state, context, transfer, uploads, completion),
+            error,
+        ));
+    }
+    shared
+        .calls
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    drop(state);
+    drop(transfer);
+    Ok(match completion {
+        SubmissionCompletion::Readback(staging) => staging,
+        SubmissionCompletion::Resident => context.take_device_output(),
+    })
+}
+
+pub(super) fn execute_to_device(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+) -> Result<PluginDeviceTensor> {
+    if inputs.len() != contract.inputs.len() {
+        return Err(kernel_error(format!(
+            "expected {} resident invocation inputs, got {}",
+            contract.inputs.len(),
+            inputs.len()
+        )));
+    }
+    let inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .enumerate()
+        .map(|(index, (spec, input))| match input {
+            PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
+                Ok(SubmissionInput::Resident(value))
+            }
+            PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
+            PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
+                "Host input {index} needs {} bytes for {:?} {:?}, got {}",
+                spec.len,
+                spec.dtype,
+                spec.shape,
+                bytes.len()
+            ))),
+        })
+        .collect::<Result<_>>()?;
+    submit(
+        shared,
+        contract,
+        inputs,
+        SubmissionCompletion::Resident,
+        |_| Ok(()),
+    )
+    .map(PluginDeviceTensor)
+}
+
 pub(super) fn execute(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
@@ -833,18 +1078,6 @@ pub(super) fn execute(
             && !output.is_absent()
             && output.is_contiguous(),
     )?;
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("device runtime");
-    let mut quarantined = boundary.quarantined.lock().map_err(|_| {
-        kernel_error(
-            "transaction lock is poisoned; restart the process before using this device profile",
-        )
-    })?;
-    if *quarantined {
-        return Err(kernel_error(
-            "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
-        ));
-    }
     let mut host_inputs = Vec::with_capacity(inputs.len());
     let output_start = output.data_ptr_mut::<u8>() as usize;
     let output_end = output_start
@@ -872,78 +1105,29 @@ pub(super) fn execute(
                 "input {index} overlaps the output; bind separate Host allocations"
             )));
         }
-        let bytes = HostStaging::new(spec)?;
         // TensorView promises a live payload, and the exact CPU device and dense
         // geometry were checked above. No plugin address is ever read here.
-        unsafe { ptr::copy_nonoverlapping(input.data_ptr::<u8>(), bytes.ptr(), spec.len) };
-        host_inputs.push(spec.value(HostOrtValueStorage::Staging(bytes))?);
+        let bytes = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), spec.len) };
+        host_inputs.push(stage_input(spec, bytes)?);
     }
-    let mut staging = contract
+    let staging = contract
         .output
         .value(HostOrtValueStorage::Staging(HostStaging::new(
             &contract.output,
         )?))?;
-    let transfer = Transfer::create(runtime)?;
-    let host_mem = memory_info::host_cpu_memory_info().cast();
-    transfer.check_pair("Host-to-device upload", host_mem, boundary.info.cast())?;
-    transfer.check_pair("device-to-Host readback", boundary.info.cast(), host_mem)?;
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let mut live = HashSet::new();
-    let device_inputs = contract
-        .inputs
-        .iter()
-        .map(|spec| {
-            allocator
-                .allocate(spec, boundary.info, &mut live)?
-                .bind(runtime, spec)
-                .map(Some)
-        })
-        .collect::<Result<_>>()?;
-    let device_output = allocator
-        .allocate(&contract.output, boundary.info, &mut live)?
-        .bind(runtime, &contract.output)?;
-    let mut context = HostKernelContext::device(device_inputs, device_output);
-    context.stream = InvocationStream::create(runtime, boundary)?;
-    let state = State::create(shared)?;
-    let submitted = (|| {
-        for (src, dst) in host_inputs.iter().zip(context.device_inputs_mut()) {
-            transfer.copy(
-                shared.index,
-                "Host-to-device upload",
-                src,
-                dst.as_mut().expect("required input"),
-            )?;
-        }
-        compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
-            (shared.compute)(shared.info, state.raw, context)
-        })?;
-        let written = context.acquired_device_output().ok_or_else(|| kernel_error(
-            "Compute did not acquire the sole output; fix the plugin to write through KernelContext_GetOutput",
-        ))?;
-        before_readback(&mut staging)?;
-        transfer.copy(
-            shared.index,
-            "device-to-Host readback",
-            written,
-            &mut staging,
-        )
-    })();
-    if let Err(error) = submitted {
-        return Err(quarantine_submission(
-            &mut quarantined,
-            (state, context, transfer, host_inputs, staging),
-            error,
-        ));
-    }
+    let staging = submit(
+        shared,
+        contract,
+        host_inputs,
+        SubmissionCompletion::Readback(staging),
+        before_readback,
+    )?;
     // The out-of-place, stateless partition exposes only this one dependent
     // output. A synchronous readback proves this result, not a global fence.
     let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
         unreachable!("the readback staging value owns private Host bytes");
     };
     unsafe { ptr::copy_nonoverlapping(bytes.ptr(), output.data_ptr_mut::<u8>(), bytes.len()) };
-    shared
-        .calls
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -951,6 +1135,354 @@ pub(super) fn execute(
 mod tests {
     use super::super::host;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
+        #[repr(C)]
+        struct Allocator {
+            api: ort::OrtAllocator,
+            info: *const ort::OrtMemoryInfo,
+        }
+        unsafe extern "C" fn alloc(_: *mut ort::OrtAllocator, _: usize) -> *mut c_void {
+            Box::into_raw(Box::new(0_u32)).cast()
+        }
+        unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
+            drop(unsafe { Box::from_raw(data.cast::<u32>()) });
+        }
+        unsafe extern "C" fn info(a: *const ort::OrtAllocator) -> *const ort::OrtMemoryInfo {
+            unsafe { (*a.cast::<Allocator>()).info }
+        }
+        unsafe extern "C" fn create_allocator(
+            _: *mut ort::OrtEpFactory,
+            info_ptr: *const ort::OrtMemoryInfo,
+            _: *const ort::OrtKeyValuePairs,
+            out: *mut *mut ort::OrtAllocator,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = Box::into_raw(Box::new(Allocator {
+                    api: ort::OrtAllocator {
+                        Alloc: Some(alloc),
+                        Free: Some(free),
+                        Info: Some(info),
+                        ..Default::default()
+                    },
+                    info: info_ptr,
+                }))
+                .cast();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_allocator(
+            _: *mut ort::OrtEpFactory,
+            raw: *mut ort::OrtAllocator,
+        ) {
+            drop(unsafe { Box::from_raw(raw.cast::<Allocator>()) });
+        }
+        #[repr(C)]
+        struct Stream {
+            api: ort::OrtSyncStreamImpl,
+            pending: *mut u32,
+        }
+        unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
+            raw.cast()
+        }
+        unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
+            let pending = unsafe { (*raw.cast::<Stream>()).pending };
+            if pending.is_null() {
+                return status_error("fake compute did not submit to this stream");
+            }
+            unsafe { *pending += 1 };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_stream(raw: *mut ort::OrtSyncStreamImpl) {
+            drop(unsafe { Box::from_raw(raw.cast::<Stream>()) });
+        }
+        unsafe extern "C" fn create_stream(
+            _: *mut ort::OrtEpFactory,
+            _: *const ort::OrtMemoryDevice,
+            _: *const ort::OrtKeyValuePairs,
+            out: *mut *mut ort::OrtSyncStreamImpl,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = Box::into_raw(Box::new(Stream {
+                    api: ort::OrtSyncStreamImpl {
+                        ort_version_supported: ort::ORT_API_VERSION,
+                        GetHandle: Some(handle),
+                        Flush: Some(flush),
+                        Release: Some(release_stream),
+                        ..Default::default()
+                    },
+                    pending: ptr::null_mut(),
+                }))
+                .cast();
+            }
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn stream_aware(_: *const ort::OrtEpFactory) -> bool {
+            true
+        }
+        static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SYNCHRONOUS_COPIES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn can_copy(
+            _: *const ort::OrtDataTransferImpl,
+            src: *const ort::OrtMemoryDevice,
+            dst: *const ort::OrtMemoryDevice,
+        ) -> bool {
+            let (src, dst) = (
+                memory_info::memory_device(src),
+                memory_info::memory_device(dst),
+            );
+            let cpu = Some(memory_info::host_cpu_memory_device());
+            (src == cpu && dst.is_some_and(|d| d.vendor == 42))
+                || (dst == cpu && src.is_some_and(|d| d.vendor == 42))
+        }
+        unsafe extern "C" fn copy(
+            _: *mut ort::OrtDataTransferImpl,
+            src: *mut *const ort::OrtValue,
+            dst: *mut *mut ort::OrtValue,
+            streams: *mut *mut ort::OrtSyncStream,
+            count: usize,
+        ) -> ort::OrtStatusPtr {
+            if count != 1 || (!streams.is_null() && unsafe { (*streams).is_null() }) {
+                return status_error(
+                    "fake transfer requires one tensor and a live stream if supplied",
+                );
+            }
+            let api = unsafe { &*host::ort_api() };
+            let (mut src_data, mut dst_data) = (ptr::null(), ptr::null_mut());
+            unsafe {
+                let status = api.GetTensorData.unwrap()(*src, &mut src_data);
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.GetTensorMutableData.unwrap()(*dst, &mut dst_data);
+                if !status.is_null() {
+                    return status;
+                }
+                *dst_data.cast::<u32>() = *src_data.cast::<u32>();
+            }
+            let counter = if streams.is_null() {
+                &SYNCHRONOUS_COPIES
+            } else {
+                &UPLOADS
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_transfer(raw: *mut ort::OrtDataTransferImpl) {
+            drop(unsafe { Box::from_raw(raw) });
+        }
+        unsafe extern "C" fn create_transfer(
+            _: *mut ort::OrtEpFactory,
+            out: *mut *mut ort::OrtDataTransferImpl,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = Box::into_raw(Box::new(ort::OrtDataTransferImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    CanCopy: Some(can_copy),
+                    CopyTensors: Some(copy),
+                    Release: Some(release_transfer),
+                }))
+            };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn create_state(
+            _: *mut ort::OrtNodeComputeInfo,
+            _: *mut ort::OrtNodeComputeContext,
+            _: *mut *mut c_void,
+        ) -> ort::OrtStatusPtr {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
+        unsafe extern "C" fn compute(
+            _: *mut ort::OrtNodeComputeInfo,
+            _: *mut c_void,
+            ctx: *mut ort::OrtKernelContext,
+        ) -> ort::OrtStatusPtr {
+            let api = unsafe { &*host::ort_api() };
+            let (mut input, mut output, mut src, mut dst, mut stream) = (
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            unsafe {
+                for status in [
+                    api.KernelContext_GetInput.unwrap()(ctx, 0, &mut input),
+                    api.KernelContext_GetOutput.unwrap()(ctx, 0, [1_i64].as_ptr(), 1, &mut output),
+                    api.GetTensorData.unwrap()(input, &mut src),
+                    api.GetTensorMutableData.unwrap()(output, &mut dst),
+                    api.KernelContext_GetGPUComputeStream.unwrap()(ctx, &mut stream),
+                ] {
+                    if !status.is_null() {
+                        return status;
+                    }
+                }
+                *dst.cast::<u32>() = *src.cast::<u32>();
+                (*stream.cast::<Stream>()).pending = dst.cast();
+            }
+            ptr::null_mut()
+        }
+        let mut memory = ptr::null_mut();
+        assert!(
+            unsafe {
+                memory_info::create(
+                    c"Fake".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    42,
+                    0,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    4,
+                    ort::OrtDeviceAllocator,
+                    &mut memory,
+                )
+            }
+            .is_null()
+        );
+        let mut factory = ort::OrtEpFactory {
+            IsStreamAware: Some(stream_aware),
+            CreateSyncStreamForDevice: Some(create_stream),
+            CreateAllocator: Some(create_allocator),
+            ReleaseAllocator: Some(release_allocator),
+            CreateDataTransfer: Some(create_transfer),
+            ..Default::default()
+        };
+        let mut ep = ort::OrtEp::default();
+        let image: libloading::Library = libloading::os::unix::Library::this().into();
+        let image = super::super::code::NativeCodeImage::new(image);
+        let runtime = |factory, ep, device| PluginRuntime {
+            initializer_owners: vec![],
+            path: "fake-resident".into(),
+            lib: image.clone(),
+            factory,
+            ep,
+            release_factory: None,
+            compute_infos: vec![],
+            registered_device: None,
+            device,
+        };
+        let shared = |runtime| {
+            Arc::new(PluginKernelShared {
+                runtime,
+                info: ptr::null_mut(),
+                semantic_state: super::super::semantic_state::Declaration::Stateless,
+                compute_context: super::super::host::HostNodeComputeContext(c"fake".to_owned()),
+                create_state,
+                compute,
+                release_state: Some(release_state),
+                states: Mutex::new(HashMap::new()),
+                index: 0,
+                calls: Default::default(),
+                device_label: "fake".into(),
+                dynamic_output_dtypes: None,
+                host_provider: Arc::new(super::super::LegacyOrtEp {
+                    _inner: runtime_without_device(&image),
+                    name: "unused".into(),
+                }),
+                resource_domain: None,
+                scratch_peak: Default::default(),
+                input_bindings: vec![],
+                device_contract: Some(Partition {
+                    inputs: vec![TensorSpec {
+                        dtype: DataType::Uint32,
+                        shape: vec![1],
+                        len: 4,
+                    }],
+                    output: TensorSpec {
+                        dtype: DataType::Uint32,
+                        shape: vec![1],
+                        len: 4,
+                    },
+                }),
+            })
+        };
+        fn runtime_without_device(
+            image: &Arc<super::super::code::NativeCodeImage>,
+        ) -> PluginRuntime {
+            PluginRuntime {
+                initializer_owners: vec![],
+                path: "unused".into(),
+                lib: image.clone(),
+                factory: ptr::null_mut(),
+                ep: ptr::null_mut(),
+                release_factory: None,
+                compute_infos: vec![],
+                registered_device: None,
+                device: None,
+            }
+        }
+        let boundary = || {
+            Some(DeviceBoundary {
+                info: memory,
+                quarantined: Mutex::new(false),
+            })
+        };
+        let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let kernel = super::super::PluginCompiledKernel {
+            shared: shared(owner.clone()),
+        };
+        let first = kernel
+            .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
+            .unwrap();
+        let second = kernel
+            .execute_to_device(vec![PluginDeviceInput::Resident(first)])
+            .unwrap();
+        let HostOrtValueStorage::Device(buffer) = &second.0.storage else {
+            unreachable!()
+        };
+        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let input = 80_u32;
+        let mut output = 0_u32;
+        let input = TensorView::new(
+            crate::tensor::DevicePtr(ptr::from_ref(&input).cast()),
+            DataType::Uint32,
+            &[1],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let out = TensorMut::new(
+            crate::tensor::DevicePtrMut(ptr::from_mut(&mut output).cast()),
+            DataType::Uint32,
+            &[1],
+            &[1],
+            DeviceId::cpu(),
+        );
+        execute(
+            &kernel.shared,
+            kernel.shared.device_contract.as_ref().unwrap(),
+            &[input],
+            &mut [out],
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(output, 81);
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        let other = super::super::PluginCompiledKernel {
+            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary()))),
+        };
+        assert!(
+            other
+                .execute_to_device(vec![PluginDeviceInput::Resident(second)])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("this exact runtime")
+        );
+        drop((kernel, other, owner));
+        unsafe { memory_info::release(memory) };
+    }
 
     #[cfg(unix)]
     #[test]
@@ -970,20 +1502,32 @@ mod tests {
             let api = unsafe { &*(*host::ort_api()).GetEpApi.unwrap()() };
             unsafe {
                 let status = api.CreateHardwareDevice.unwrap()(
-                    ort::OrtHardwareDeviceType_GPU, 4321, 7, c"Fake".as_ptr(), ptr::null(), &mut hw,
+                    ort::OrtHardwareDeviceType_GPU,
+                    4321,
+                    7,
+                    c"Fake".as_ptr(),
+                    ptr::null(),
+                    &mut hw,
                 );
                 if !status.is_null() {
                     return status;
                 }
-                let status = api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
+                let status =
+                    api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
                 api.ReleaseHardwareDevice.unwrap()(hw);
                 if !status.is_null() {
                     return status;
                 }
                 let mut info = ptr::null_mut();
                 let status = memory_info::create(
-                    c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 4321, 7,
-                    ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
+                    c"Fake".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    4321,
+                    7,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    64,
+                    ort::OrtDeviceAllocator,
+                    &mut info,
                 );
                 if !status.is_null() {
                     return status;
@@ -1262,22 +1806,42 @@ mod tests {
         let mut info = ptr::null_mut();
         let mut handles = [ptr::null_mut(); 2];
         unsafe {
-            assert!(memory_info::create(
-                c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 123, 0,
-                ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
-            ).is_null());
+            assert!(
+                memory_info::create(
+                    c"Fake".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    123,
+                    0,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    64,
+                    ort::OrtDeviceAllocator,
+                    &mut info,
+                )
+                .is_null()
+            );
             for handle in &mut handles {
-                assert!(create_ep_device(factory, hardware, ptr::null(), ptr::null(), handle).is_null());
+                assert!(
+                    create_ep_device(factory, hardware, ptr::null(), ptr::null(), handle).is_null()
+                );
                 assert!(add_allocator_info(*handle, info).is_null());
             }
         }
-        let copies = DISCOVERY.with_borrow(|slot| handles.map(|handle| {
-            slot.as_ref().unwrap().devices[&handle].allocators.as_ref().unwrap()[0].as_ptr()
-        }));
+        let copies = DISCOVERY.with_borrow(|slot| {
+            handles.map(|handle| {
+                slot.as_ref().unwrap().devices[&handle]
+                    .allocators
+                    .as_ref()
+                    .unwrap()[0]
+                    .as_ptr()
+            })
+        });
         assert_ne!(copies[0], copies[1]);
         unsafe { release_ep_device(handles[0]) };
         assert!(memory_info::identity(copies[0]).is_none());
-        assert_eq!(memory_info::identity(copies[1]), memory_info::identity(info));
+        assert_eq!(
+            memory_info::identity(copies[1]),
+            memory_info::identity(info)
+        );
         drop(DISCOVERY.with_borrow_mut(Option::take));
         assert!(memory_info::identity(copies[1]).is_none());
         assert!(memory_info::identity(info).is_some());

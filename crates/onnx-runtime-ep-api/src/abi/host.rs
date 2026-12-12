@@ -597,6 +597,10 @@ impl<'a> HostKernelContext<'a> {
         self.acquired_bound_outputs.as_ref()?[0].then(|| &self.outputs[0])
     }
 
+    pub(super) fn take_device_output(mut self) -> HostOrtValue {
+        self.outputs.pop().expect("one bound device output")
+    }
+
     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
         Self::new_with_bindings(inputs, outputs, &[])
     }
