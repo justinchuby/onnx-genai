@@ -461,7 +461,12 @@ impl Packed {
                     }
                     &heap_rows
                 };
-                if let Some(spmd) = crate::decode_spmd::pools() {
+                let spmd = if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    None
+                } else {
+                    crate::decode_spmd::pools()
+                };
+                if let Some(spmd) = spmd {
                     spmd.dispatch_output_rows_indexed(output, 4, &|_worker, start, mut dst| {
                         let mut pos = start;
                         while !dst.is_empty() {
