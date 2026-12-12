@@ -412,8 +412,71 @@ impl PluginCompiledKernel {
             .map(super::device::RegisteredDevice::ordinal)
     }
 
+    /// Inspect the allocation protocol selected for this compiled plan.
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub fn uses_kernel_sized_outputs_for_test(&self) -> bool {
+        self.shared.dynamic_output_dtypes.is_some()
+    }
+
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
+        self.shared.dynamic_output_dtypes.as_ref()?;
+        let symbol: &[u8] = b"nxrt_query_host_kv_tail_v1\0";
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        let symbol = if staged_tail_opted_in() {
+            b"nxrt_test_query_staged_kv_tail_v1\0"
+        } else {
+            symbol
+        };
+        self.query_host_kv_tail_rows(symbol, input, output, positions)
+    }
+
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub fn staged_caller_sized_kv_tail_rows_for_test(
+        &self,
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
+        if self.shared.dynamic_output_dtypes.is_some()
+            || self.shared.device_contract.is_some()
+            || !staged_tail_opted_in()
+        {
+            return None;
+        }
+        self.query_host_kv_tail_rows(
+            b"nxrt_test_query_staged_kv_tail_v1\0",
+            input,
+            output,
+            positions,
+        )
+    }
+
+    /// Maximum compact rows for caller-sized outputs with original retained Host history.
+    pub fn host_retained_kv_tail_rows(
+        &self,
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
+        if self.shared.dynamic_output_dtypes.is_some() || self.shared.device_contract.is_some() {
+            return None;
+        }
+        self.query_host_kv_tail_rows(
+            b"nxrt_query_host_retained_kv_tail_v1\0",
+            input,
+            output,
+            positions,
+        )
+    }
+
+    fn query_host_kv_tail_rows(
+        &self,
+        symbol: &[u8],
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
         type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
         type Query = unsafe extern "C" fn(
             *const ort::OrtNodeComputeInfo,
@@ -422,20 +485,14 @@ impl PluginCompiledKernel {
             *const c_char,
             BoundExtent,
         ) -> u32;
-        self.shared.dynamic_output_dtypes.as_ref()?;
         let input = CString::new(input).ok()?;
         let output = CString::new(output).ok()?;
         let positions = CString::new(positions).ok()?;
         // SAFETY: the compute info and optional symbol belong to the same
         // pinned image. Names are borrowed only for this query.
         let rows = unsafe {
-            let query = self
-                .shared
-                .runtime
-                .lib
-                .library()
-                .get::<Query>(b"nxrt_query_host_kv_tail_v1\0")
-                .ok()?;
+            let lib = self.shared.runtime.lib.library();
+            let query = lib.get::<Query>(symbol).ok()?;
             query(
                 self.shared.info,
                 input.as_ptr(),
@@ -607,6 +664,11 @@ impl PluginCompiledKernel {
     }
 }
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn staged_tail_opted_in() -> bool {
+    std::env::var("NXRT_STAGED_KV_TAIL_TEST_PROBE").as_deref() == Ok("1")
+}
+
 impl Kernel for PluginCompiledKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
@@ -632,15 +694,16 @@ impl Kernel for PluginCompiledKernel {
             }
             return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
         }
-        self.compute(
+        let context = self.compute(
             if self.shared.input_bindings.is_empty() {
                 HostKernelContext::new(inputs, outputs)?
             } else {
                 HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
             },
             kernel_execution_context,
-        )
-        .map(|_| ())
+        )?;
+        context.require_compact_kv_outputs_acquired()?;
+        Ok(())
     }
 
     fn has_kernel_sized_outputs(&self) -> bool {
