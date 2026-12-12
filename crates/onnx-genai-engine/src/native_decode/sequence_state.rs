@@ -71,6 +71,9 @@ impl SequenceState {
         Self::require_source(decoder)?;
         Self::admit(decoder)?;
         let len = decoder.current_len;
+        if let Some(compact) = &decoder.compact_gqa {
+            compact.validate_cut(&decoder.past, len)?;
+        }
         anyhow::ensure!(
             len == 0
                 || decoder.exact_source_ports.is_empty()
@@ -103,6 +106,13 @@ impl SequenceState {
             "logical history has {logical_len} tokens at materialized position {len}; retain the exact prefix and at most one pending sampled token"
         );
         for (output, name) in &decoder.present_to_past {
+            if decoder
+                .compact_gqa
+                .as_ref()
+                .is_some_and(|compact| compact.past.contains(name))
+            {
+                continue;
+            }
             let value = graph.get(name);
             if let Some(transition) = decoder.compressed_state.transition_for_present(output) {
                 use super::csa::CompressedStateTransitionSpec;
@@ -191,9 +201,13 @@ impl SequenceState {
                 .is_empty()
             && decoder.present_to_past.iter().all(|(output, name)| {
                 decoder
-                    .state_bindings
-                    .get(name)
-                    .is_some_and(|binding| binding.exact_cpu_update.is_some())
+                    .compact_gqa
+                    .as_ref()
+                    .is_some_and(|compact| compact.past.contains(name))
+                    || decoder
+                        .state_bindings
+                        .get(name)
+                        .is_some_and(|binding| binding.exact_cpu_update.is_some())
                     || decoder
                         .compressed_state
                         .transition_for_present(output)
@@ -308,6 +322,9 @@ impl SequenceState {
         Self::admit(decoder)?;
         self.require_owner(decoder)?;
         let graph = self.graph.prepare_restore(decoder)?;
+        if let Some(compact) = &decoder.compact_gqa {
+            compact.validate_cut(&graph, self.position())?;
+        }
         let outputs = self.conditioning.prepare_restore(decoder)?;
         #[cfg(test)]
         check_host_fixed_restore_stage(1, "conditioning")?;

@@ -652,6 +652,7 @@ impl Kernel for CompactGqa {
             return Err(reject("Q hidden extent does not divide into heads"));
         }
         let kv_shape = [1, 1, hidden / group];
+        let candidate_shape = [1, c.kv_num_heads, 1, d];
         let [rows] = slots.shape else {
             return Err(reject("retained positions must be a vector"));
         };
@@ -661,8 +662,8 @@ impl Kernel for CompactGqa {
             || past_k.shape != past_shape
             || past_v.shape != past_shape
             || y.shape != q.shape
-            || candidate_k.shape != kv_shape
-            || candidate_v.shape != kv_shape
+            || candidate_k.shape != candidate_shape
+            || candidate_v.shape != candidate_shape
         {
             return Err(reject("incompatible Q/K/V or retained/candidate geometry"));
         }

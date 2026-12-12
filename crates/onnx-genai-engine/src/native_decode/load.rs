@@ -413,6 +413,30 @@ impl NativeDecodeSession {
             limits: *options.onnx_load_limits,
         };
         let builder = InferenceSession::builder();
+        let source = if device == NativeDecodeDevice::Cpu
+            && options.parameter_overlay_sources.is_empty()
+            && let Some(io) = options.io
+        {
+            use crate::native_model_source::NativeModelSource;
+            match source {
+                NativeModelSource::BoundGraph { graph, weights } => {
+                    let lowered =
+                        paged_gqa::CompactGqaBinding::lower_admitted_compact_gqa(&graph, io)?;
+                    NativeModelSource::BoundGraph {
+                        graph: lowered.map_or(graph, Box::new),
+                        weights,
+                    }
+                }
+                NativeModelSource::KeyedGraph(graph) => {
+                    let lowered =
+                        paged_gqa::CompactGqaBinding::lower_admitted_compact_gqa(&graph, io)?;
+                    NativeModelSource::KeyedGraph(lowered.map_or(graph, Box::new))
+                }
+                file => file,
+            }
+        } else {
+            source
+        };
         let optimization = source.optimization_for("basic");
         let mut builder = source
             .configure(builder, options.keyed_weight_files)
@@ -1485,6 +1509,18 @@ impl NativeDecodeSession {
             compressed_state_stats.device_zero_fill_bytes = device_zero_fill_bytes;
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
+        let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
+        if let Some(compact) = &compact_gqa {
+            anyhow::ensure!(
+                session.device_id().device_type == DeviceType::Cpu
+                    && cpu_kv.is_none()
+                    && compact
+                        .past
+                        .iter()
+                        .all(|name| present_to_past.values().any(|past| past == name)),
+                "private compact GQA requires paired Host state ports on the non-aliasing Native CPU path; lower an admitted sliding-attention decoder"
+            );
+        }
         let mut decoder = Self {
             program_context: None,
             target_verification: onnx_genai_metadata::TargetVerification::Sequential,
@@ -1500,6 +1536,7 @@ impl NativeDecodeSession {
             #[cfg(feature = "native-cuda")]
             cuda_owner_leases: None,
             session,
+            compact_gqa,
             step_inputs,
             request_bindings: None,
             parameter_inputs: Vec::new(),

@@ -827,6 +827,25 @@ impl NativeDecodeSession {
 
         let mut owned = Vec::with_capacity(self.step_inputs.len());
         for binding in &self.step_inputs {
+            if let Some(compact) = &self.compact_gqa
+                && (binding.name == compact.positions || binding.name == compact.query)
+            {
+                anyhow::ensure!(
+                    !supplied.contains_key(binding.name.as_str()),
+                    "compact GQA position input '{}' is runtime-owned; remove the caller-supplied tensor",
+                    binding.name
+                );
+                let cursor = i64::try_from(past_len).context("compact GQA cursor exceeds Int64")?;
+                let tensor = if binding.name == compact.query {
+                    tensor::i64_tensor_with(&allocator, vec![], |_| cursor)?
+                } else {
+                    let rows = past_len.min(compact.max_rows);
+                    let start = i64::try_from(past_len - rows)?;
+                    tensor::i64_tensor_with(&allocator, vec![rows], |row| start + row as i64)?
+                };
+                owned.push((binding.name.clone(), tensor));
+                continue;
+            }
             if self
                 .request_bindings
                 .as_ref()
@@ -1348,6 +1367,14 @@ impl NativeDecodeSession {
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
+        if let Some(compact) = &self.compact_gqa {
+            anyhow::ensure!(
+                sequence_rows == 1 && past_len == self.current_len,
+                "compact Native CPU GQA requires one forward row at the current cursor {}; restore the exact checkpoint and execute serially",
+                self.current_len
+            );
+            compact.validate_cut(previous, past_len)?;
+        }
         let total_len = past_len
             .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
@@ -1559,6 +1586,26 @@ impl NativeDecodeSession {
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
+                if let Some(compact) = &self.compact_gqa
+                    && compact.past.contains(past)
+                {
+                    let prior = bindings
+                        .iter()
+                        .find(|(name, _)| *name == past)
+                        .map(|(_, tensor)| *tensor)
+                        .with_context(|| {
+                            format!("compact GQA lost retained input '{past}' before publication")
+                        })?;
+                    let allocator = tensor::host_tensors_for_session(&self.session)?;
+                    let retained = paged_gqa::stage_compact_host_rows(
+                        &allocator,
+                        prior,
+                        &tensor,
+                        compact.max_rows,
+                    )?;
+                    next_past.insert_owned(past, retained, 4)?;
+                    continue;
+                }
                 // Canonical resolved bindings distinguish whole replacement
                 // from append, including low-rank and dynamically bounded state.
                 // Typed compressed records retain their separate transition rule.

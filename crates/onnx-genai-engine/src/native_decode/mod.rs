@@ -172,6 +172,7 @@ pub struct NativeDecodeSession {
     kv_inputs: Vec<String>,
     present_to_past: HashMap<String, String>,
     state_bindings: state_bindings::NativeStateBindings,
+    compact_gqa: Option<paged_gqa::CompactGqaBinding>,
     /// Resolved CSA/HCA record transitions whose growth axis is a
     /// backend-owned compressed-record cursor, not the token count.
     ///
@@ -1805,6 +1806,7 @@ impl NativeDecodeSession {
     pub(crate) fn supports_host_kv_mirror(&self) -> bool {
         if self.cuda.is_some()
             || self.cpu_kv.is_some()
+            || self.compact_gqa.is_some()
             || self.kv_inputs.is_empty()
             || self.has_recurrent_state()
         {
@@ -1901,6 +1903,10 @@ impl NativeDecodeSession {
         entries: Vec<(String, Vec<f32>, Vec<usize>)>,
         current_len: usize,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.compact_gqa.is_none(),
+            "dense prefix seeding cannot restore compact Native CPU GQA; restore an exact retained window or reset and replay"
+        );
         if self.cuda.is_some() || self.cpu_kv.is_some() {
             bail!(
                 "native paged prefix reuse requires the host-growable KV path; this session keeps \

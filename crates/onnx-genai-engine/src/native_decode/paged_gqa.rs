@@ -29,17 +29,213 @@
 //!   **bit-for-bit identical** to the Tier A fresh-present path for identical
 //!   inputs.
 //!
-//! The primitive here is layer-local and drives one attention layer's paged
-//! cache. Wiring it into the live engine session (binding the decoder's
-//! `present.*`/`past.*` KV ports onto paged storage so the whole model decodes
-//! through it, replacing the kernel's present materialization) and the CUDA GQA
-//! Tier B path are deferred — see the PR description.
+//! Separately, the Native CPU binder lowers an explicitly declared single
+//! sliding-attention layer with single-row FP32 geometry to an internal graph
+//! operator. That binder retains a bounded, contiguous Host suffix rather than
+//! a dense absolute-length present tensor. The saved cursor and row count
+//! identify its absolute positions; pinned sinks and CUDA are not admitted.
 
 use anyhow::{Context, Result};
 use onnx_genai_kv::{KvCacheOps, KvKind, LayerKv, PagedKvCache, SequenceId};
 use onnx_runtime_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
 use onnx_runtime_ir::{Graph, NodeId, ValueId};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) struct CompactGqaBinding {
+    pub past: [String; 2],
+    pub positions: String,
+    pub query: String,
+    pub max_rows: usize,
+}
+
+impl CompactGqaBinding {
+    pub fn resolve(graph: &Graph) -> Result<Option<Self>> {
+        let mut nodes = graph.nodes.values().filter(|node| {
+            node.domain == "nxrt.internal" && node.op_type == "CompactGroupQueryAttention"
+        });
+        let Some(node) = nodes.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            nodes.next().is_none(),
+            "compact Native CPU binding currently admits one GQA layer; keep this decoder dense"
+        );
+        let port = |index: usize| {
+            node.inputs
+                .get(index)
+                .copied()
+                .flatten()
+                .filter(|value| graph.inputs.contains(value))
+                .and_then(|value| graph.value(value).name.clone())
+                .with_context(|| {
+                    format!("compact GQA input slot {index} must be a named Host graph port")
+                })
+        };
+        let window = node
+            .attr("local_window_size")
+            .and_then(|attr| attr.as_int())
+            .and_then(|window| usize::try_from(window).ok())
+            .filter(|window| *window > 0)
+            .context("compact GQA requires a positive local_window_size")?;
+        Ok(Some(Self {
+            past: [port(3)?, port(4)?],
+            positions: port(5)?,
+            query: port(6)?,
+            max_rows: window - 1,
+        }))
+    }
+
+    pub(super) fn lower_admitted_compact_gqa(
+        source: &Graph,
+        abi: &onnx_genai_metadata::DecoderAbi,
+    ) -> Result<Option<Graph>> {
+        use onnx_genai_metadata::{KvOwnership, StateAliasing, StateKind, StateUpdate};
+        use onnx_runtime_ir::{DataType, Dim};
+
+        let (Some(past_names), Some(present_names)) = (&abi.kv_inputs, &abi.kv_outputs) else {
+            return Ok(None);
+        };
+        if past_names.len() != 2
+            || present_names.len() != 2
+            || abi.kv_ownership != Some(KvOwnership::Owned)
+            || abi.state_groups.len() != 1
+            || !abi.state_groups.iter().any(|group| {
+                group.kind == StateKind::SlidingAttention
+                    && group.aliasing == StateAliasing::Forbidden
+                    && group.update == Some(StateUpdate::Append)
+                    && group.sequence_axis == Some(2)
+                    && group.ports.len() == 2
+                    && group.ports.iter().all(|port| {
+                        past_names
+                            .iter()
+                            .zip(present_names)
+                            .any(|(past, present)| &port.input == past && &port.output == present)
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        let mut nodes = source
+            .nodes
+            .values()
+            .filter(|node| node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention");
+        let Some(node) = nodes.next() else {
+            return Ok(None);
+        };
+        if nodes.next().is_some()
+            || node.has_runtime_artifact()
+            || !node.overload.is_empty()
+            || node.inputs.iter().skip(7).any(Option::is_some)
+            || node.outputs.iter().skip(3).any(Option::is_some)
+            || node
+                .attr("local_window_size")
+                .and_then(|attr| attr.as_int())
+                .unwrap_or(0)
+                <= 0
+            || node.attributes.keys().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "num_heads" | "kv_num_heads" | "local_window_size" | "scale" | "softcap"
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let [Some(q), Some(k), Some(v), Some(pk), Some(pv), ..] = node.inputs.as_slice() else {
+            return Ok(None);
+        };
+        let [Some(_), Some(ck), Some(cv), ..] = node.outputs.as_slice() else {
+            return Ok(None);
+        };
+        let heads = |name| {
+            node.attr(name)
+                .and_then(|attr| attr.as_int())
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count > 0)
+        };
+        let (Some(q_heads), Some(kv_heads)) = (heads("num_heads"), heads("kv_num_heads")) else {
+            return Ok(None);
+        };
+        let [_, _, Dim::Static(q_hidden)] = source.value(*q).shape.as_slice() else {
+            return Ok(None);
+        };
+        if *q_hidden == 0 || !q_hidden.is_multiple_of(q_heads) || !q_heads.is_multiple_of(kv_heads)
+        {
+            return Ok(None);
+        }
+        let width = q_hidden / q_heads;
+        if [k, v]
+            .iter()
+            .any(|&&id| source.value(id).shape.get(2) != Some(&Dim::Static(width * kv_heads)))
+            || [pk, pv].iter().any(|&&id| {
+                let shape = &source.value(id).shape;
+                shape.get(1) != Some(&Dim::Static(kv_heads))
+                    || shape.get(3) != Some(&Dim::Static(width))
+            })
+        {
+            return Ok(None);
+        }
+        if [q, k, v].iter().any(|&&id| {
+            let value = source.value(id);
+            value.dtype != DataType::Float32
+                || !matches!(value.shape.as_slice(), [Dim::Static(1), Dim::Static(1), Dim::Static(n)] if *n > 0)
+        }) || [pk, pv].iter().any(|&&id| {
+            let value = source.value(id);
+            value.dtype != DataType::Float32
+                || !matches!(value.shape.as_slice(), [Dim::Static(1), Dim::Static(_), Dim::Symbolic(_), Dim::Static(_)])
+        }) {
+            return Ok(None);
+        }
+        let pairs = present_names
+            .iter()
+            .cloned()
+            .zip(past_names.iter().cloned())
+            .collect();
+        if let Err(reason) =
+            prove_exclusive_state_ports(source, node.id, [*pk, *pv], [*ck, *cv], &pairs)
+        {
+            tracing::debug!(%reason, "retaining dense Native CPU GQA state ports");
+            return Ok(None);
+        }
+        let mut graph = source.clone();
+        let positions = graph.create_value(DataType::Int64, vec![source.value(*pk).shape[2]]);
+        let query = graph.create_value(DataType::Int64, vec![]);
+        for (id, name) in [
+            (positions, "__nxrt_compact_positions"),
+            (query, "__nxrt_compact_query"),
+        ] {
+            if source
+                .values
+                .values()
+                .any(|value| value.name.as_deref() == Some(name))
+            {
+                return Ok(None);
+            }
+            graph.value_mut(id).name = Some(name.into());
+        }
+        lower_exclusive_state_ports(
+            &graph,
+            node.id,
+            [*pk, *pv],
+            [*ck, *cv],
+            [positions, query],
+            &pairs,
+        )
+        .map(Some)
+    }
+
+    pub fn validate_cut(&self, past: &super::NativePastMap, cursor: usize) -> Result<()> {
+        let expected = cursor.min(self.max_rows);
+        for port in &self.past {
+            anyhow::ensure!(
+                past.get(port)
+                    .map_or(cursor == 0, |tensor| tensor.shape.get(2) == Some(&expected)),
+                "compact GQA state '{port}' is missing required rows at absolute cursor {cursor}; restore the matching retained window before forwarding"
+            );
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn stage_compact_host_rows(
     allocator: &onnx_runtime_session::HostTensorAllocator,
@@ -53,13 +249,10 @@ pub(super) fn stage_compact_host_rows(
             "compact GQA retained K/V must have shape [1, heads, rows, width]; restore a matching Host checkpoint"
         );
     };
-    let hidden = heads
-        .checked_mul(width)
-        .context("compact GQA head geometry overflows")?;
     anyhow::ensure!(
         previous.dtype == DataType::Float32
             && candidate.dtype == DataType::Float32
-            && candidate.shape == [1, 1, hidden]
+            && candidate.shape == [1, heads, 1, width]
             && rows <= max_rows,
         "compact GQA retained/candidate geometry or dtype does not match; use matching f32 Host state and a bounded retained cut"
     );
@@ -159,8 +352,11 @@ pub(super) fn lower_exclusive_state_ports(
         );
     };
     let (q, k, v) = (*q, *k, *v);
-    for (candidate, incoming) in present.into_iter().zip([k, v]) {
-        graph.value_mut(candidate).shape = graph.value(incoming).shape.clone();
+    for (candidate, retained) in present.into_iter().zip(past) {
+        let mut shape = graph.value(retained).shape.clone();
+        anyhow::ensure!(shape.len() == 4, "compact GQA state must be rank four");
+        shape[2] = onnx_runtime_ir::Dim::Static(1);
+        graph.value_mut(candidate).shape = shape;
     }
     node.domain = "nxrt.internal".into();
     node.op_type = "CompactGroupQueryAttention".into();
@@ -169,6 +365,7 @@ pub(super) fn lower_exclusive_state_ports(
         .into_iter()
         .map(Some)
         .collect();
+    node.outputs.truncate(3);
     graph.opset_imports.insert(node.domain.clone(), 1);
     graph.replace_node(attention, node);
     for position in positions {
@@ -705,8 +902,9 @@ mod tests {
         use onnx_runtime_ir::{DataType, Node};
 
         let mut graph = Graph::new();
-        let [q, k, v, pk, pv, nk, nv, y, extra] =
-            std::array::from_fn(|_| graph.create_value(DataType::Float32, vec![]));
+        let [q, k, v, pk, pv, nk, nv, y, extra] = std::array::from_fn(|_| {
+            graph.create_value(DataType::Float32, vec![onnx_runtime_ir::Dim::Static(1); 4])
+        });
         let positions = [
             graph.create_value(DataType::Int64, vec![]),
             graph.create_value(DataType::Int64, vec![]),
@@ -773,14 +971,18 @@ mod tests {
             ("positions", DataType::Int64, vec![2]),
             ("query", DataType::Int64, vec![]),
             ("y", DataType::Float32, vec![1, 1, 2]),
-            ("ck", DataType::Float32, vec![1, 1, 1]),
-            ("cv", DataType::Float32, vec![1, 1, 1]),
+            ("ck", DataType::Float32, vec![1, 1, 1, 1]),
+            ("cv", DataType::Float32, vec![1, 1, 1, 1]),
         ];
         let values = io.map(|(name, dtype, shape)| {
             let id = graph.create_value(dtype, shape.into_iter().map(Dim::Static).collect());
             graph.value_mut(id).name = Some(name.into());
             id
         });
+        let rows = Dim::Symbolic(graph.create_symbol(Some("retained_rows".into())));
+        graph.value_mut(values[3]).shape[2] = rows;
+        graph.value_mut(values[4]).shape[2] = rows;
+        graph.value_mut(values[5]).shape[0] = rows;
         graph.set_inputs(values[..5].to_vec());
         graph.set_outputs(values[7..].to_vec());
         let mut node = Node::new(
@@ -799,18 +1001,83 @@ mod tests {
             node.attributes.insert(name.into(), Attribute::Int(value));
         }
         let attention = graph.insert_node(node);
-        let graph = lower_exclusive_state_ports(
-            &graph,
-            attention,
-            [values[3], values[4]],
-            [values[8], values[9]],
-            [values[5], values[6]],
-            &std::collections::HashMap::from([
-                ("ck".into(), "pk".into()),
-                ("cv".into(), "pv".into()),
-            ]),
-        )?;
-        let mut session = InferenceSession::from_graph(graph)?;
+        use onnx_genai_metadata::{
+            BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
+            DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue,
+            ScalarValue, SequenceInputKind, ShapeRecurrence, StateAliasing, StateKind, StateUpdate,
+            TensorContract, TensorDimension,
+        };
+        let contract = |rows| TensorContract {
+            dtype: "float32".into(),
+            shape: vec![
+                TensorDimension::Fixed(1),
+                TensorDimension::Fixed(1),
+                rows,
+                TensorDimension::Fixed(1),
+            ],
+            optional: false,
+            batch_layout: BatchLayout::RequestAligned { axis: 0 },
+            padding: vec![],
+        };
+        let abi = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::InputsEmbeds),
+            inputs_embeds_input: Some("q".into()),
+            logits_output: Some("y".into()),
+            kv_inputs: Some(vec!["pk".into(), "pv".into()]),
+            kv_outputs: Some(vec!["ck".into(), "cv".into()]),
+            kv_ownership: Some(KvOwnership::Owned),
+            state_groups: vec![DecoderStateGroup {
+                name: "sliding_kv".into(),
+                kind: StateKind::SlidingAttention,
+                properties: None,
+                sequence_axis: Some(2),
+                layout: "head_major_bnsh".into(),
+                aliasing: StateAliasing::Forbidden,
+                update: Some(StateUpdate::Append),
+                reuse: Default::default(),
+                capabilities: Default::default(),
+                ports: [("pk", "ck"), ("pv", "cv")]
+                    .into_iter()
+                    .map(|(input, output)| DecoderStatePort {
+                        contract: contract(TensorDimension::Any),
+                        recurrence: ShapeRecurrence::Invariant,
+                        maximum_extent: None,
+                        initializer: Some(DecoderStateInitializer {
+                            origin: DecoderStateInitializerOrigin::Literal,
+                            contract: contract(TensorDimension::Fixed(0)),
+                            value: LiteralValue::Scalar(ScalarValue::Float(0.)),
+                        }),
+                        role: None,
+                        layer: Some(0),
+                        batch_axis: Some(0),
+                        input: input.into(),
+                        output: output.into(),
+                    })
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        let mut dense_abi = abi.clone();
+        dense_abi.state_groups.clear();
+        assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &dense_abi)?.is_none());
+        let mut dense = graph.clone();
+        dense.opset_imports.insert("com.microsoft".into(), 1);
+        dense.value_mut(values[5]).shape = vec![Dim::Static(1)];
+        dense.value_mut(values[5]).dtype = DataType::Int32;
+        dense.value_mut(values[6]).dtype = DataType::Int32;
+        dense.add_input(values[5]);
+        dense.add_input(values[6]);
+        dense.node_mut(attention).inputs.extend([None, None]);
+        dense.replace_input(attention, 5, Some(values[5]));
+        dense.replace_input(attention, 6, Some(values[6]));
+        let present_rows = Dim::Symbolic(dense.create_symbol(Some("present_rows".into())));
+        for id in [values[8], values[9]] {
+            dense.value_mut(id).shape[2] = present_rows;
+        }
+        let mut dense_session = InferenceSession::from_graph(dense)?;
+        let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
+            .context("canonical sliding state fixture was not admitted")?;
+        let mut session = InferenceSession::from_graph(graph.clone())?;
         let allocator = session.host_tensor_allocator()?;
         let run_inputs = |positions: [i64; 2]| -> Result<[Tensor; 7]> {
             Ok([
@@ -823,7 +1090,15 @@ mod tests {
                 Tensor::from_i64(&[], &[12])?,
             ])
         };
-        let names = ["q", "k", "v", "pk", "pv", "positions", "query"];
+        let names = [
+            "q",
+            "k",
+            "v",
+            "pk",
+            "pv",
+            "__nxrt_compact_positions",
+            "__nxrt_compact_query",
+        ];
         let mut run = |positions| -> Result<_> {
             let inputs = run_inputs(positions)?;
             let bindings = std::array::from_fn::<_, 7, _>(|i| (names[i], &inputs[i]));
@@ -836,10 +1111,98 @@ mod tests {
         assert_eq!(outputs[1].try_as_slice_f32(), Some([1.].as_slice()));
         assert_eq!(outputs[2].try_as_slice_f32(), Some([9.].as_slice()));
         let prior = run_inputs([10, 11])?;
+        let mut dense_values = [99.; 12];
+        dense_values[10..].copy_from_slice(&[3., 6.]);
+        let dense_inputs = [
+            Tensor::from_f32(&[1, 1, 12, 1], &[1.; 12])?,
+            Tensor::from_f32(&[1, 1, 12, 1], &dense_values)?,
+            Tensor::from_raw(DataType::Int32, vec![1], &12i32.to_le_bytes())?,
+            Tensor::from_raw(DataType::Int32, vec![], &13i32.to_le_bytes())?,
+        ];
+        let dense_outputs = dense_session.run(&[
+            ("q", &prior[0]),
+            ("k", &prior[1]),
+            ("v", &prior[2]),
+            ("pk", &dense_inputs[0]),
+            ("pv", &dense_inputs[1]),
+            ("positions", &dense_inputs[2]),
+            ("query", &dense_inputs[3]),
+        ])?;
+        assert_eq!(
+            outputs[0].try_as_slice_f32(),
+            dense_outputs[0].try_as_slice_f32()
+        );
         let rolled = stage_compact_host_rows(&allocator, &prior[4], &outputs[2], 2)?;
         assert_eq!(rolled.shape, [1, 1, 2, 1]);
         assert_eq!(rolled.try_as_slice_f32(), Some([6., 9.].as_slice()));
         assert_eq!(prior[4].try_as_slice_f32(), Some([3., 6.].as_slice()));
+
+        use super::super::{
+            NativeDecodeSession,
+            sequence_state::{MaterializedPosition, SequenceState},
+        };
+        let mut decoder =
+            NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
+        let step = |decoder: &mut NativeDecodeSession, cursor, value| -> Result<_> {
+            decoder.decode_next_logits_with_step_inputs(
+                &[],
+                cursor,
+                &[
+                    ("q".into(), Tensor::from_f32(&[1, 1, 2], &[0., 0.])?),
+                    ("k".into(), Tensor::from_f32(&[1, 1, 1], &[1.])?),
+                    ("v".into(), Tensor::from_f32(&[1, 1, 1], &[value])?),
+                ],
+            )
+        };
+        for (cursor, value) in [3., 6., 9.].into_iter().enumerate() {
+            step(&mut decoder, cursor, value)?;
+        }
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([6., 9.].as_slice())
+        );
+        let history = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[0, 0, 0],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let checkpoint = SequenceState::capture(&mut decoder, history)?;
+        step(&mut decoder, 3, 12.)?;
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([9., 12.].as_slice())
+        );
+        assert!(
+            decoder
+                .rewind(3)
+                .unwrap_err()
+                .to_string()
+                .contains("evicted window rows")
+        );
+        assert_eq!(decoder.current_len(), 4);
+        checkpoint.restore_for_continuation(
+            &mut decoder,
+            MaterializedPosition(3),
+            &[0, 0, 0, 0],
+        )?;
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([6., 9.].as_slice())
+        );
+        let retained = std::mem::replace(&mut decoder.past, super::super::NativePastMap::empty());
+        let error = step(&mut decoder, 3, 15.)
+            .err()
+            .context("missing compact state was accepted")?;
+        assert!(format!("{error:#}").contains("missing required rows"));
+        assert_eq!(decoder.current_len(), 3);
+        assert!(decoder.past.is_empty());
+        decoder.past = retained;
+        let resumed = step(&mut decoder, 3, 15.)?;
+        assert_eq!(resumed.last(), Some([10., 10.].as_slice()));
+        assert_eq!(
+            decoder.past["pv"].try_as_slice_f32(),
+            Some([9., 15.].as_slice())
+        );
         Ok(())
     }
 
