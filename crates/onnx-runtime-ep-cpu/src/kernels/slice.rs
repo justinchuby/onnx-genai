@@ -140,20 +140,140 @@ impl Kernel for SliceKernel {
             return None;
         }
 
-        let starts = to_dense_i64(&inputs[1]).ok()?;
-        let ends = to_dense_i64(&inputs[2]).ok()?;
-        let axes_in = if inputs.len() >= 4 && !inputs[3].is_absent() {
-            Some(to_dense_i64(&inputs[3]).ok()?)
+        // Fast zero-alloc stack path for contiguous aligned Int64 slice params
+        // (rank <= 8, which covers every standard decode Slice without heap churn).
+        #[inline]
+        fn try_i64_slice<'a>(t: &'a TensorView<'a>) -> Option<&'a [i64]> {
+            if t.dtype == onnx_runtime_ir::DataType::Int64
+                && t.is_contiguous()
+                && t.data_ptr::<i64>().is_aligned()
+                && crate::strided::validate_host_storage::<i64>("Slice", "param", t).is_ok()
+            {
+                let n = t.numel();
+                // SAFETY: validated host-accessible contiguous aligned Int64 slice.
+                Some(if n == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(t.data_ptr::<i64>(), n) }
+                })
+            } else {
+                None
+            }
+        }
+        let starts_vec;
+        let starts: &[i64] = if let Some(s) = try_i64_slice(&inputs[1]) {
+            s
+        } else {
+            starts_vec = to_dense_i64(&inputs[1]).ok()?;
+            &starts_vec
+        };
+        let ends_vec;
+        let ends: &[i64] = if let Some(s) = try_i64_slice(&inputs[2]) {
+            s
+        } else {
+            ends_vec = to_dense_i64(&inputs[2]).ok()?;
+            &ends_vec
+        };
+        let axes_vec;
+        let axes_in: Option<&[i64]> = if inputs.len() >= 4 && !inputs[3].is_absent() {
+            if let Some(s) = try_i64_slice(&inputs[3]) {
+                Some(s)
+            } else {
+                axes_vec = to_dense_i64(&inputs[3]).ok()?;
+                Some(&axes_vec)
+            }
         } else {
             None
         };
-        let steps_in = if inputs.len() >= 5 && !inputs[4].is_absent() {
-            Some(to_dense_i64(&inputs[4]).ok()?)
+        let steps_vec;
+        let steps_in: Option<&[i64]> = if inputs.len() >= 5 && !inputs[4].is_absent() {
+            if let Some(s) = try_i64_slice(&inputs[4]) {
+                Some(s)
+            } else {
+                steps_vec = to_dense_i64(&inputs[4]).ok()?;
+                Some(&steps_vec)
+            }
         } else {
             None
         };
-        let (axes, steps) = slice_axes_steps(starts.len(), axes_in.as_deref(), steps_in.as_deref());
-        let plan = slice_plan(in_shape, &starts, &ends, &axes, &steps).ok()?;
+
+        let n_params = starts.len();
+        if ends.len() != n_params
+            || axes_in.is_some_and(|a| a.len() != n_params)
+            || steps_in.is_some_and(|s| s.len() != n_params)
+        {
+            return None;
+        }
+        if rank <= 8 {
+            let mut out_shape_arr = [0usize; 8];
+            let mut out_strides_arr = [0i64; 8];
+            let mut seen = [false; 8];
+            for d in 0..rank {
+                if in_shape[d] == 0 {
+                    return None;
+                }
+                out_shape_arr[d] = in_shape[d];
+                out_strides_arr[d] = in_strides[d];
+            }
+            let mut origin_elems: i64 = 0;
+            for i in 0..n_params {
+                let raw_axis = axes_in.map_or(i as i64, |a| a[i]);
+                let axis = if raw_axis < 0 {
+                    raw_axis + rank as i64
+                } else {
+                    raw_axis
+                };
+                if axis < 0 || axis >= rank as i64 {
+                    return None;
+                }
+                let d = axis as usize;
+                if seen[d] {
+                    return None;
+                }
+                seen[d] = true;
+                let step = steps_in.map_or(1i64, |s| s[i]);
+                if step == 0 {
+                    return None;
+                }
+                let dim = in_shape[d] as i64;
+                let mut s = starts[i];
+                let mut e = ends[i];
+                if s < 0 {
+                    s += dim;
+                }
+                if e < 0 {
+                    e += dim;
+                }
+                let (start, count) = if step > 0 {
+                    let s = s.clamp(0, dim);
+                    let e = e.clamp(0, dim);
+                    if e <= s {
+                        return None;
+                    }
+                    (s, ((e - s - 1) / step + 1) as usize)
+                } else {
+                    let s = s.clamp(-1, dim - 1);
+                    let e = e.clamp(-1, dim - 1);
+                    if s <= e {
+                        return None;
+                    }
+                    (s, ((s - e - 1) / (-step) + 1) as usize)
+                };
+                out_shape_arr[d] = count;
+                out_strides_arr[d] = in_strides[d].checked_mul(step)?;
+                origin_elems = origin_elems.checked_add(in_strides[d].checked_mul(start)?)?;
+            }
+            let byte_offset = (data.byte_offset as i64 + origin_elems * esize as i64) as usize;
+            return Some(vec![ViewOutput {
+                input_index: 0,
+                shape: out_shape_arr[..rank].to_vec(),
+                strides: out_strides_arr[..rank].to_vec(),
+                byte_offset,
+            }]);
+        }
+
+        let (axes, steps) = slice_axes_steps(starts.len(), axes_in, steps_in);
+        let plan = slice_plan(in_shape, starts, ends, &axes, &steps).ok()?;
 
         let mut out_shape = Vec::with_capacity(rank);
         let mut out_strides = Vec::with_capacity(rank);
