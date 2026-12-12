@@ -56,6 +56,18 @@ fn parked_named_cuda_checkpoint_restores_original_capture_bindings() -> anyhow::
         .native_cuda_debug_stats()
         .expect("independent CUDA owner");
     assert_ne!(peer.device_ptrs, before.device_ptrs);
+    let error = engine
+        .generate_in_session(a, request(vec![0, 1], 1))
+        .err()
+        .expect("generation must not implicitly resume a parked owner");
+    assert!(format!("{error:#}").contains("parked decoder"), "{error:#}");
+    let after_refusal = engine.native_cuda_debug_stats().expect("unchanged peer");
+    assert_eq!(after_refusal.device_ptrs, peer.device_ptrs);
+    assert_eq!(after_refusal.logical_len, peer.logical_len);
+    assert_eq!(after_refusal.graph, peer.graph);
+    assert_eq!(engine.session_token_count(a)?, a_history_len);
+    assert_eq!(engine.session_token_count(b)?, b_history_len);
+
     engine.restore_native_session_checkpoint(&checkpoint)?;
     assert_eq!(engine.session_token_count(a)?, a_history_len);
     assert_eq!(engine.session_token_count(b)?, b_history_len);
@@ -66,6 +78,22 @@ fn parked_named_cuda_checkpoint_restores_original_capture_bindings() -> anyhow::
     assert_eq!(restored.graph.captures, before.graph.captures);
     assert_eq!(restored.graph.replays, before.graph.replays);
     assert_eq!(restored.graph.invalidations, before.graph.invalidations);
+    // Supply enough tokens to leave decode steps after the appended prompt.
+    let mut continuation = request(vec![2], 4);
+    continuation.options.session_prompt_mode = SessionPromptMode::Append;
+    let result = engine.generate_in_session(a, continuation)?;
+    assert_eq!(result.token_ids.len(), 4);
+    assert_eq!(engine.session_token_count(a)?, a_history_len + 5);
+    let replayed = engine
+        .native_cuda_debug_stats()
+        .expect("continued CUDA owner");
+    assert_eq!(replayed.device_ptrs, before.device_ptrs);
+    assert_eq!(replayed.graph.captures, before.graph.captures);
+    assert_eq!(replayed.graph.invalidations, before.graph.invalidations);
+    assert!(
+        replayed.graph.replays > restored.graph.replays,
+        "{replayed:?}"
+    );
     Ok(())
 }
 
