@@ -519,6 +519,8 @@ impl SpeculativeTargetUndo {
 /// token trace. A selected-but-pending token need not match the proposal.
 struct VerifiedTargetBranch<'a> {
     history: &'a [TokenId],
+    base: MaterializedPosition,
+    materialized: MaterializedPosition,
 }
 
 impl<'a> VerifiedTargetBranch<'a> {
@@ -542,7 +544,11 @@ impl<'a> VerifiedTargetBranch<'a> {
             proposed.starts_with(inputs),
             "Native target materialized input outside its active proposal trace; discard the unpublished target and proposer branches"
         );
-        Ok(Self { history })
+        Ok(Self {
+            history,
+            base: MaterializedPosition(context.len()),
+            materialized,
+        })
     }
 }
 
@@ -568,7 +574,7 @@ impl NativeIndependentProposal<'_, '_> {
     ) -> anyhow::Result<()> {
         let history = branch.history;
         match self {
-            Self::Mtp(proposal) => proposal.commit_verified(history, target),
+            Self::Mtp(proposal) => proposal.commit_verified(branch, target),
             Self::Draft(proposal) => proposal.commit_verified(history, target),
             Self::Eagle(proposal) => proposal.commit_verified(history, target),
         }
@@ -1615,11 +1621,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     first_step: state.step,
                     options,
                     chain,
-                    target_hidden: Some(target_hidden),
+                    target_hidden: None,
                     target_hidden_layers: None,
                     guaranteed_token: Some(guaranteed),
                 };
-                let proposal = proposer.propose(&proposer_context)?;
+                let proposal = prepared.propose_from_target(self.session, proposer_context)?;
                 let tokens = crate::TokenIds::copy_from_slices(
                     chain.allocation_scope().clone(),
                     &proposal.tokens,

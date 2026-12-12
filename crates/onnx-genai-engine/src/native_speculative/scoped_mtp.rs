@@ -500,6 +500,23 @@ pub(super) struct NativeMtpProposal {
     inner: Box<PreparedNativeMtpTransaction>,
 }
 impl NativeMtpProposal {
+    pub(super) fn propose_from_target<'a>(
+        &mut self,
+        target: &'a mut NativeDecodeSession,
+        mut context: SpeculativeProposerContext<'a>,
+    ) -> anyhow::Result<SpeculativeProposal> {
+        self.inner.anchor.validate_for_target(target)?;
+        anyhow::ensure!(
+            self.inner.anchor.history().values() == context.context_tokens
+                && target.current_len() == context.context_tokens.len(),
+            "Native MTP seed target has left its prepared materialized context; discard the proposal before forwarding its head"
+        );
+        context.target_hidden = Some(target.primary_conditioning().context(
+            "Native MTP seed is missing from its prepared target owner; execute the declared target hidden output before proposing",
+        )?);
+        self.inner.owner.propose(&context)
+    }
+
     pub(super) fn set_tokens(&mut self, tokens: crate::TokenIds) {
         self.inner.set_tokens(tokens);
     }
@@ -511,10 +528,24 @@ impl NativeMtpProposal {
     }
     pub(super) fn commit_verified(
         self,
+        cut: super::VerifiedTargetBranch<'_>,
+        target: &mut NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        (*self.inner).commit_verified(cut, target)
+    }
+    #[cfg(test)]
+    fn commit_test_history(
+        self,
         history: &[TokenId],
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
-        (*self.inner).commit_verified(history, target)
+        let cut = super::VerifiedTargetBranch::from_target(
+            target,
+            self.inner.anchor.history().values(),
+            self.tokens(),
+            history,
+        )?;
+        self.commit_verified(cut, target)
     }
 }
 struct PreparedNativeMtpTransaction {
@@ -584,11 +615,17 @@ impl NativeScopedMtpProposer {
             };
             let current = current.clone();
             let aligned = if let Some(previous) = previous_anchor {
+                let retained_history = current.history().values();
+                anyhow::ensure!(
+                    retained_history.len() == previous.history().values().len()
+                        || previous.state().hidden_state_elements() > 0,
+                    "Native MTP catch-up has no retained target conditioning at its replay anchor; restore a complete aligned proposal owner"
+                );
                 target_replay::replay_prefix(
                     target,
                     &previous,
-                    history,
-                    history.len(),
+                    retained_history,
+                    retained_history.len(),
                     |target, position, token| {
                         let seed = target.primary_conditioning().context("historical MTP target replay omitted its declared conditioning output; restore the complete target anchor")?;
                         self.0.try_borrow_mut().context("Native MTP owner is executing during catch-up; abort the overlapping proposal")?.catchup_input(token, seed, position)
@@ -656,11 +693,11 @@ impl PreparedNativeMtpTransaction {
     }
     pub(super) fn commit_verified(
         mut self,
-        history: &[TokenId],
+        cut: super::VerifiedTargetBranch<'_>,
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
         let result = crate::engine::native_state_boundary("Native MTP accepted prefix", || {
-            self.prepare_verified(history, target)
+            self.prepare_verified(cut, target)
         });
         if let Err(error) = result {
             return match self.rollback() {
@@ -676,16 +713,16 @@ impl PreparedNativeMtpTransaction {
 
     fn prepare_verified(
         &mut self,
-        history: &[TokenId],
+        cut: super::VerifiedTargetBranch<'_>,
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
         self.anchor.validate_for_target(target)?;
         let base = self.anchor.history().values();
+        let history = cut.history;
         let materialized = target.current_len();
         anyhow::ensure!(
-            materialized <= history.len()
-                && history.len() - materialized <= 1
-                && materialized >= base.len()
+            materialized == cut.materialized.0
+                && cut.base.0 == base.len()
                 && history.starts_with(base),
             "Native MTP verified branch does not extend its exact prepared target history/cursor; abort this proposal instead of deriving alignment from emitted token counts"
         );
@@ -696,9 +733,15 @@ impl PreparedNativeMtpTransaction {
                 let feedback = verified_inputs::VerifiedMtpInputs::from_target(
                     anchor,
                     target,
-                    history,
+                    &cut,
                     attempt.inputs.as_slice(),
                 )?;
+                anyhow::ensure!(
+                    feedback.inputs().is_empty()
+                        || (anchor.state().hidden_state_elements() > 0
+                            && !attempt.seed.as_slice().is_empty()),
+                    "Native MTP accepted-prefix replay has no retained target conditioning or actual proposal seed; discard the unpublished branch"
+                );
                 let mut physical = self.owner.0.try_borrow_mut().context("Native MTP physical owner is borrowed during accepted replay; finish its previous operation")?;
                 physical.replay_verified(self.replay_base.clone(), &feedback, &attempt)?;
                 drop(physical);
