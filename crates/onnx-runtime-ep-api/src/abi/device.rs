@@ -84,13 +84,55 @@ pub(super) unsafe extern "C" fn hardware_id(device: *const ort::OrtHardwareDevic
 }
 
 struct EpDevice {
-    allocators: Option<Vec<*const ort::OrtMemoryInfo>>,
+    allocators: Option<Vec<memory_info::RegisteredMemoryInfo>>,
+    hardware: *const ort::OrtHardwareDevice,
 }
 
 struct Discovery {
     factory: *mut ort::OrtEpFactory,
     hardware: *const ort::OrtHardwareDevice,
+    virtual_hardware: Option<HashMap<*const ort::OrtHardwareDevice, (Arc<Hardware>, bool)>>,
     devices: HashMap<*mut ort::OrtEpDevice, Box<EpDevice>>,
+}
+
+pub(super) unsafe extern "C" fn create_hardware_device(
+    kind: ort::OrtHardwareDeviceType,
+    vendor: u32,
+    id: u32,
+    vendor_name: *const std::ffi::c_char,
+    metadata: *const ort::OrtKeyValuePairs,
+    out: *mut *mut ort::OrtHardwareDevice,
+) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error("CreateHardwareDevice: pass a writable output pointer");
+    }
+    unsafe { *out = ptr::null_mut() };
+    if kind != ort::OrtHardwareDeviceType_GPU || id > i32::MAX as u32
+        || vendor_name.is_null() || !metadata.is_null()
+    {
+        return status_error("CreateHardwareDevice: Native Device requires GPU hardware, a representable ordinal, a vendor name, and no metadata");
+    }
+    DISCOVERY.with_borrow_mut(|slot| {
+        let Some(devices) = slot.as_mut().and_then(|d| d.virtual_hardware.as_mut()) else {
+            return status_error("CreateHardwareDevice: enable empty Device enumeration and create hardware during GetSupportedDevices");
+        };
+        let hardware = Arc::new(Hardware { kind, vendor, id });
+        let handle = Arc::as_ptr(&hardware).cast();
+        devices.insert(handle, (hardware, true));
+        unsafe { *out = handle.cast_mut() };
+        ptr::null_mut()
+    })
+}
+
+pub(super) unsafe extern "C" fn release_hardware_device(device: *mut ort::OrtHardwareDevice) {
+    DISCOVERY.with_borrow_mut(|slot| {
+        if let Some((_, active)) = slot.as_mut()
+            .and_then(|d| d.virtual_hardware.as_mut())
+            .and_then(|devices| devices.get_mut(&device.cast_const()))
+        {
+            *active = false;
+        }
+    });
 }
 
 thread_local! {
@@ -114,11 +156,18 @@ pub(super) unsafe extern "C" fn create_ep_device(
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
-        let Some(discovery) = slot.as_mut().filter(|d| d.factory == factory && d.hardware == hardware)
+        let Some(discovery) = slot.as_mut().filter(|d| {
+            d.factory == factory && !hardware.is_null() && (d.hardware == hardware
+                || d.virtual_hardware.as_ref().and_then(|devices| devices.get(&hardware))
+                    .is_some_and(|(_, active)| *active))
+        })
         else {
             return status_error("CreateEpDevice: register the discovered hardware from GetSupportedDevices on its calling thread");
         };
-        let mut entry = Box::new(EpDevice { allocators: Some(Vec::new()) });
+        let mut entry = Box::new(EpDevice {
+            allocators: Some(Vec::new()),
+            hardware,
+        });
         let handle = ptr::from_mut(entry.as_mut()).cast();
         discovery.devices.insert(handle, entry);
         unsafe { *out = handle };
@@ -140,11 +189,12 @@ pub(super) unsafe extern "C" fn add_allocator_info(
     device: *mut ort::OrtEpDevice,
     info: *const ort::OrtMemoryInfo,
 ) -> ort::OrtStatusPtr {
-    let Some((desc, allocator)) = memory_info::identity(info) else {
+    let Some(info) = memory_info::RegisteredMemoryInfo::copy_from(info) else {
         return status_error(
             "EpDevice_AddAllocatorInfo: create a live descriptor with CreateMemoryInfo_V2",
         );
     };
+    let (desc, allocator) = memory_info::identity(info.as_ptr()).expect("live registration copy");
     if !matches!(
         desc.memory_type,
         ort::OrtDeviceMemoryType_DEFAULT | ort::OrtDeviceMemoryType_HOST_ACCESSIBLE
@@ -157,12 +207,14 @@ pub(super) unsafe extern "C" fn add_allocator_info(
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
-        let Some(allocators) = slot.as_mut().and_then(|d| d.devices.get_mut(&device))
-            .and_then(|entry| entry.allocators.as_mut()) else {
+        let Some(entry) = slot.as_mut().and_then(|d| d.devices.get_mut(&device)) else {
             return status_error("EpDevice_AddAllocatorInfo: register a live device returned by CreateEpDevice in this discovery call");
         };
-        allocators.retain(|&old| {
-            !memory_info::identity(old).is_some_and(|(old, ty)| {
+        let Some(allocators) = entry.allocators.as_mut() else {
+            return status_error("EpDevice_AddAllocatorInfo: register a live device returned by CreateEpDevice in this discovery call");
+        };
+        allocators.retain(|old| {
+            !memory_info::identity(old.as_ptr()).is_some_and(|(old, ty)| {
                 ty == allocator && old.memory_type == desc.memory_type
             })
         });
@@ -180,16 +232,18 @@ impl Discovery {
 }
 
 pub(super) struct RegisteredDevice {
-    hardware: Box<Hardware>,
+    hardware: Arc<Hardware>,
     device: Box<EpDevice>,
 }
 
 impl RegisteredDevice {
-    pub(super) fn open(runtime: &super::runtime::PluginRuntime) -> Result<Self> {
-        let hardware = Box::new(discover().ok_or_else(|| runtime.load_error(
+    pub(super) fn open(runtime: &super::runtime::PluginRuntime, empty: bool) -> Result<Self> {
+        let hardware = if empty { None } else { Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
             "Native device execution needs a detected system default Metal GPU on Apple Silicon; use the Host profile on this system",
-        ))?);
-        let hardware_ptr = ptr::from_ref(hardware.as_ref()).cast();
+        ))?)) };
+        let hardware_ptr: *const ort::OrtHardwareDevice =
+            hardware.as_ref().map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
+        let candidates = (!hardware_ptr.is_null()).then_some(hardware_ptr);
         let factory = runtime.factory;
         let get_supported = unsafe { (*factory).GetSupportedDevices }.ok_or_else(|| {
             runtime.load_error("OrtEpFactory.GetSupportedDevices is missing; use a plugin that registers device allocators")
@@ -198,25 +252,35 @@ impl RegisteredDevice {
             if slot.is_some() {
                 return Err(runtime.load_error("nested device discovery is unsupported; register plugins without re-entering discovery"));
             }
-            *slot = Some(Discovery { factory, hardware: hardware_ptr, devices: HashMap::new() });
+            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: empty.then(HashMap::new), devices: HashMap::new() });
             Ok(())
         })?;
         let mut out = ptr::null_mut();
         let mut count = 0;
-        let status = unsafe { get_supported(factory, &hardware_ptr, 1, &mut out, 1, &mut count) };
+        let candidates = candidates.as_slice();
+        let status = unsafe { get_supported(factory, candidates.as_ptr(), candidates.len(), &mut out, 1, &mut count) };
         let mut discovery = DISCOVERY
             .with_borrow_mut(Option::take)
             .expect("active discovery");
         super::host::check_status(&runtime.path, "OrtEpFactory.GetSupportedDevices", status)?;
         let device = discovery.adopt(out);
         match (count, device) {
-            (1, Some(device)) => Ok(Self { hardware, device }),
+            (1, Some(device)) => {
+                let hardware = hardware.or_else(|| {
+                    discovery.virtual_hardware.as_mut()?.remove(&device.hardware).map(|(owner, _)| owner)
+                }).ok_or_else(|| runtime.load_error("GetSupportedDevices returned an EP device without owned hardware"))?;
+                Ok(Self { hardware, device })
+            }
             _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device for the discovered GPU; select a plugin supporting this device")),
         }
     }
 
     pub(super) fn hardware(&self) -> *const ort::OrtHardwareDevice {
-        ptr::from_ref(self.hardware.as_ref()).cast()
+        Arc::as_ptr(&self.hardware).cast()
+    }
+
+    pub(super) fn ordinal(&self) -> u32 {
+        self.hardware.id
     }
 
     pub(super) fn resolve(
@@ -227,7 +291,7 @@ impl RegisteredDevice {
             .allocators
             .as_ref()?
             .iter()
-            .copied()
+            .map(memory_info::RegisteredMemoryInfo::as_ptr)
             .find(|&info| {
                 memory_info::identity(info).is_some_and(|(desc, ty)| {
                     ty == ort::OrtDeviceAllocator
@@ -249,6 +313,73 @@ pub(super) struct DeviceBoundary {
     pub(super) quarantined: Mutex<bool>,
 }
 
+pub(super) struct InvocationStream {
+    pub(super) raw: *mut ort::OrtSyncStreamImpl,
+    release: unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl),
+    runtime: Arc<PluginRuntime>,
+}
+
+impl InvocationStream {
+    fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
+        let factory = unsafe { &*runtime.factory };
+        if !factory
+            .IsStreamAware
+            .is_some_and(|is_aware| unsafe { is_aware(runtime.factory) })
+        {
+            return Ok(None);
+        }
+        let mut raw = ptr::null_mut();
+        let ep = unsafe { &*runtime.ep };
+        let status = if ep.ort_version_supported >= 23
+            && let Some(create) = ep.CreateSyncStreamForDevice
+        {
+            unsafe { create(runtime.ep, boundary.info.cast(), &mut raw) }
+        } else {
+            let create = factory.CreateSyncStreamForDevice.ok_or_else(|| {
+                kernel_error(
+                    "stream-aware plugin has no stream creator; supply CreateSyncStreamForDevice",
+                )
+            })?;
+            unsafe { create(runtime.factory, boundary.info.cast(), ptr::null(), &mut raw) }
+        };
+        let owner = if raw.is_null() {
+            None
+        } else {
+            unsafe { (*raw).Release }.map(|release| Self {
+                raw,
+                release,
+                runtime: Arc::clone(runtime),
+            })
+        };
+        super::host::check_status(&runtime.path, "CreateSyncStreamForDevice", status)?;
+        let owner = owner
+            .ok_or_else(|| kernel_error("stream creator did not return a stream with Release"))?;
+        let table = unsafe { &*raw };
+        if !(23..=ort::ORT_API_VERSION).contains(&table.ort_version_supported)
+            || table.Flush.is_none()
+            || table.GetHandle.is_none()
+        {
+            return Err(kernel_error(
+                "stream requires a compatible ABI, GetHandle, and Flush; use a complete stream-aware plugin",
+            ));
+        }
+        Ok(Some(owner))
+    }
+
+    fn flush(&self, index: usize) -> Result<()> {
+        let flush = unsafe { (*self.raw).Flush }.expect("validated stream");
+        let status = unsafe { flush(self.raw) };
+        check_compute_status(&self.runtime.path, index, status)
+            .map_err(|e| kernel_error(format!("OrtSyncStreamImpl.Flush: {e}")))
+    }
+}
+
+impl Drop for InvocationStream {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.raw) };
+    }
+}
+
 pub(super) struct DeviceBuffer {
     pub(super) token: *mut c_void,
     pub(super) len: usize,
@@ -261,6 +392,24 @@ struct DeviceAllocator {
     release: unsafe extern "C" fn(*mut ort::OrtEpFactory, *mut ort::OrtAllocator),
     free: unsafe extern "C" fn(*mut ort::OrtAllocator, *mut c_void),
     runtime: Arc<PluginRuntime>,
+}
+
+impl DeviceBuffer {
+    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+        if !Arc::ptr_eq(&self.allocator.runtime, runtime)
+            || !runtime
+                .device
+                .as_ref()
+                .is_some_and(|device| device.info == self.info)
+            || self.len != spec.len
+        {
+            return Err(kernel_error(format!(
+                "cannot bind {:?} {:?}: expected {} bytes from this plan's registered device allocator, got {} bytes; allocate the tensor from this plan",
+                spec.dtype, spec.shape, spec.len, self.len
+            )));
+        }
+        spec.value(HostOrtValueStorage::Device(self))
+    }
 }
 
 impl Drop for DeviceBuffer {
@@ -535,7 +684,7 @@ impl DeviceAllocator {
         spec: &TensorSpec,
         info: *const ort::OrtMemoryInfo,
         live: &mut HashSet<*mut c_void>,
-    ) -> Result<HostOrtValue> {
+    ) -> Result<DeviceBuffer> {
         let alloc = unsafe { (*self.raw).Alloc }.ok_or_else(|| {
             kernel_error("allocator has no Alloc callback; use a complete device plugin")
         })?;
@@ -551,12 +700,12 @@ impl DeviceAllocator {
                 "allocator returned the same live token twice; use an allocator that keeps input and output storage separate",
             ));
         }
-        spec.value(HostOrtValueStorage::Device(DeviceBuffer {
+        Ok(DeviceBuffer {
             token,
             len: spec.len,
             info,
             allocator: Rc::clone(self),
-        }))
+        })
     }
 }
 
@@ -630,6 +779,29 @@ impl Drop for HostStaging {
     fn drop(&mut self) {
         unsafe { std::alloc::dealloc(self.ptr(), self.layout) };
     }
+}
+
+fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
+    *quarantined = true;
+    // Without completion, owners must survive for the process lifetime.
+    std::mem::forget(owners);
+    kernel_error(format!(
+        "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
+    ))
+}
+
+fn compute_and_flush(
+    context: &mut HostKernelContext<'_>,
+    runtime: &PluginRuntime,
+    index: usize,
+    compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
+) -> Result<()> {
+    let status = compute(ptr::from_mut(context).cast());
+    check_compute_status(&runtime.path, index, status)?;
+    if let Some(stream) = &context.stream {
+        stream.flush(index)?;
+    }
+    Ok(())
 }
 
 pub(super) fn execute(
@@ -720,10 +892,18 @@ pub(super) fn execute(
     let device_inputs = contract
         .inputs
         .iter()
-        .map(|spec| allocator.allocate(spec, boundary.info, &mut live).map(Some))
+        .map(|spec| {
+            allocator
+                .allocate(spec, boundary.info, &mut live)?
+                .bind(runtime, spec)
+                .map(Some)
+        })
         .collect::<Result<_>>()?;
-    let device_output = allocator.allocate(&contract.output, boundary.info, &mut live)?;
+    let device_output = allocator
+        .allocate(&contract.output, boundary.info, &mut live)?
+        .bind(runtime, &contract.output)?;
     let mut context = HostKernelContext::device(device_inputs, device_output);
+    context.stream = InvocationStream::create(runtime, boundary)?;
     let state = State::create(shared)?;
     let submitted = (|| {
         for (src, dst) in host_inputs.iter().zip(context.device_inputs_mut()) {
@@ -734,9 +914,9 @@ pub(super) fn execute(
                 dst.as_mut().expect("required input"),
             )?;
         }
-        let status =
-            unsafe { (shared.compute)(shared.info, state.raw, ptr::from_mut(&mut context).cast()) };
-        check_compute_status(&runtime.path, shared.index, status)?;
+        compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
+            (shared.compute)(shared.info, state.raw, context)
+        })?;
         let written = context.acquired_device_output().ok_or_else(|| kernel_error(
             "Compute did not acquire the sole output; fix the plugin to write through KernelContext_GetOutput",
         ))?;
@@ -749,14 +929,11 @@ pub(super) fn execute(
         )
     })();
     if let Err(error) = submitted {
-        *quarantined = true;
-        // Transfer these owners to process-lifetime quarantine: without a
-        // fence they cannot be freed. The disabled plan retains at most one run.
-        let _quarantined_owners =
-            std::mem::ManuallyDrop::new((state, context, transfer, host_inputs, staging));
-        return Err(kernel_error(format!(
-            "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
-        )));
+        return Err(quarantine_submission(
+            &mut quarantined,
+            (state, context, transfer, host_inputs, staging),
+            error,
+        ));
     }
     // The out-of-place, stateless partition exposes only this one dependent
     // output. A synchronous readback proves this result, not a global fence.
@@ -775,12 +952,246 @@ mod tests {
     use super::super::host;
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
+        unsafe extern "C" fn discover_fake(
+            factory: *mut ort::OrtEpFactory,
+            _: *const *const ort::OrtHardwareDevice,
+            num: usize,
+            out: *mut *mut ort::OrtEpDevice,
+            _: usize,
+            count: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            if num != 0 {
+                return status_error("fake factory expected no candidates");
+            }
+            let mut hw = ptr::null_mut();
+            let api = unsafe { &*(*host::ort_api()).GetEpApi.unwrap()() };
+            unsafe {
+                let status = api.CreateHardwareDevice.unwrap()(
+                    ort::OrtHardwareDeviceType_GPU, 4321, 7, c"Fake".as_ptr(), ptr::null(), &mut hw,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
+                api.ReleaseHardwareDevice.unwrap()(hw);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut info = ptr::null_mut();
+                let status = memory_info::create(
+                    c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 4321, 7,
+                    ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.EpDevice_AddAllocatorInfo.unwrap()(*out, info);
+                memory_info::release(info);
+                if !status.is_null() {
+                    return status;
+                }
+                *count = 1;
+                ptr::null_mut()
+            }
+        }
+        let library: libloading::Library = libloading::os::unix::Library::this().into();
+        let mut factory = ort::OrtEpFactory {
+            GetSupportedDevices: Some(discover_fake),
+            ..Default::default()
+        };
+        let runtime = PluginRuntime {
+            initializer_owners: vec![],
+            path: "fake-discovery".into(),
+            lib: super::super::code::NativeCodeImage::new(library),
+            factory: &mut factory,
+            ep: ptr::null_mut(),
+            release_factory: None,
+            compute_infos: vec![],
+            registered_device: None,
+            device: None,
+        };
+        let registered = RegisteredDevice::open(&runtime, true).unwrap();
+        assert_eq!(registered.hardware(), registered.device.hardware);
+        assert_eq!(registered.ordinal(), 7);
+        assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
+        let info = registered.resolve(None).unwrap();
+        let mut wrong = memory_info::identity(info).unwrap().0;
+        wrong.id += 1;
+        assert!(registered.resolve(Some(wrong)).is_none());
+        drop(registered);
+        assert!(memory_info::identity(info).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
+        #[repr(C)]
+        struct FakeStream {
+            table: ort::OrtSyncStreamImpl,
+            seen_by_compute: bool,
+            fail: bool,
+        }
+        unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
+            raw.cast()
+        }
+        unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
+            let stream = unsafe { &*raw.cast::<FakeStream>() };
+            if !stream.seen_by_compute || stream.fail {
+                status_error("fake stream did not complete")
+            } else {
+                ptr::null_mut()
+            }
+        }
+        unsafe extern "C" fn release(raw: *mut ort::OrtSyncStreamImpl) {
+            drop(unsafe { Box::from_raw(raw.cast::<FakeStream>()) });
+        }
+        let image: libloading::Library = libloading::os::unix::Library::this().into();
+        let runtime = Arc::new(PluginRuntime {
+            initializer_owners: vec![],
+            path: "fake-stream".into(),
+            lib: super::super::code::NativeCodeImage::new(image),
+            factory: ptr::null_mut(),
+            ep: ptr::null_mut(),
+            release_factory: None,
+            compute_infos: vec![],
+            registered_device: None,
+            device: None,
+        });
+        for fail in [false, true] {
+            let raw = Box::into_raw(Box::new(FakeStream {
+                table: ort::OrtSyncStreamImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    GetHandle: Some(handle),
+                    Flush: Some(flush),
+                    Release: Some(release),
+                    ..Default::default()
+                },
+                seen_by_compute: false,
+                fail,
+            }));
+            let spec = TensorSpec {
+                dtype: DataType::Float32,
+                shape: vec![1],
+                len: 4,
+            };
+            let output = spec
+                .value(HostOrtValueStorage::Staging(
+                    HostStaging::new(&spec).unwrap(),
+                ))
+                .unwrap();
+            let mut context = HostKernelContext::device(vec![], output);
+            context.stream = Some(InvocationStream {
+                raw: raw.cast(),
+                release,
+                runtime: runtime.clone(),
+            });
+            let result = compute_and_flush(&mut context, &runtime, 0, |context| unsafe {
+                let api = &*host::ort_api();
+                let mut sync = ptr::null_mut();
+                let mut gpu = ptr::null_mut();
+                assert!(api.KernelContext_GetSyncStream.unwrap()(context, &mut sync).is_null());
+                assert!(
+                    api.KernelContext_GetGPUComputeStream.unwrap()(context, &mut gpu).is_null()
+                );
+                assert_eq!(sync, raw.cast());
+                assert_eq!(gpu, raw.cast());
+                assert_eq!(api.SyncStream_GetHandle.unwrap()(sync), gpu);
+                (*raw).seen_by_compute = true;
+                ptr::null_mut()
+            });
+            if fail {
+                let mut quarantined = false;
+                let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
+                assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                assert!(unsafe { (*raw).seen_by_compute });
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opaque_device_binding_keeps_exact_plan_alive_and_checks_extent() {
+        unsafe extern "C" fn free(_: *mut ort::OrtAllocator, _: *mut c_void) {}
+        unsafe extern "C" fn release(_: *mut ort::OrtEpFactory, _: *mut ort::OrtAllocator) {}
+
+        let mut info = ptr::null_mut();
+        assert!(
+            unsafe {
+                memory_info::create(
+                    c"Fake device".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    123,
+                    7,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    64,
+                    ort::OrtDeviceAllocator,
+                    &mut info,
+                )
+            }
+            .is_null()
+        );
+        let image: libloading::Library = libloading::os::unix::Library::this().into();
+        let image = super::super::code::NativeCodeImage::new(image);
+        let runtime = || {
+            Arc::new(PluginRuntime {
+                initializer_owners: vec![],
+                path: "fake-device".into(),
+                lib: image.clone(),
+                factory: ptr::null_mut(),
+                ep: ptr::null_mut(),
+                release_factory: None,
+                compute_infos: vec![],
+                registered_device: None,
+                device: Some(DeviceBoundary {
+                    info,
+                    quarantined: Mutex::new(false),
+                }),
+            })
+        };
+        let owner = runtime();
+        let weak = Arc::downgrade(&owner);
+        let token = ptr::dangling_mut::<u8>().cast();
+        let buffer = |len| DeviceBuffer {
+            token,
+            len,
+            info,
+            allocator: Rc::new(DeviceAllocator {
+                raw: ptr::null_mut(),
+                release,
+                free,
+                runtime: owner.clone(),
+            }),
+        };
+        let spec = TensorSpec {
+            dtype: DataType::Float32,
+            shape: vec![1],
+            len: 4,
+        };
+        assert!(buffer(4).bind(&runtime(), &spec).is_err());
+        assert!(buffer(8).bind(&owner, &spec).is_err());
+        let value = buffer(4).bind(&owner, &spec).unwrap();
+        assert_eq!(value.memory_info(), info);
+        assert!(
+            matches!(&value.storage, HostOrtValueStorage::Device(storage) if storage.token == token)
+        );
+        drop(owner);
+        assert!(weak.upgrade().is_some());
+        drop(value);
+        assert!(weak.upgrade().is_none());
+        unsafe { memory_info::release(info) };
+    }
+
     #[test]
     fn registration_resolves_default_and_rejects_alignment_mismatch() {
-        let hardware = Box::new(Hardware {
+        let hardware = Arc::new(Hardware {
             kind: ort::OrtHardwareDeviceType_GPU,
             vendor: 123,
-            id: 0,
+            id: 7,
         });
         let hardware_ptr = ptr::from_ref(hardware.as_ref()).cast();
         let mut factory = ort::OrtEpFactory::default();
@@ -789,6 +1200,7 @@ mod tests {
             *slot = Some(Discovery {
                 factory,
                 hardware: hardware_ptr,
+                virtual_hardware: None,
                 devices: HashMap::new(),
             });
         });
@@ -805,7 +1217,7 @@ mod tests {
                     c"Test GPU".as_ptr(),
                     ort::OrtMemoryInfoDeviceType_GPU,
                     123,
-                    0,
+                    7,
                     ort::OrtDeviceMemoryType_DEFAULT,
                     64,
                     ort::OrtDeviceAllocator,
@@ -821,11 +1233,54 @@ mod tests {
             device: discovery.adopt(device).unwrap(),
         };
         let mut actual = memory_info::identity(info).unwrap().0;
-        assert_eq!(registration.resolve(None), Some(info.cast_const()));
-        assert_eq!(registration.resolve(Some(actual)), Some(info.cast_const()));
+        assert_eq!(registration.ordinal(), 7);
+        let copied = registration.resolve(None).unwrap();
+        assert_ne!(copied, info.cast_const());
+        assert_eq!(memory_info::identity(copied), memory_info::identity(info));
+        assert_eq!(registration.resolve(Some(actual)), Some(copied));
         actual.alignment = 32;
         assert!(registration.resolve(Some(actual)).is_none());
         drop(registration);
+        assert!(memory_info::identity(copied).is_none());
+        assert!(memory_info::identity(info).is_some());
+        unsafe { memory_info::release(info) };
+    }
+
+    #[test]
+    fn two_registrations_do_not_free_each_other_or_the_caller_descriptor() {
+        let hardware = cpu_hardware_device();
+        let factory = &mut ort::OrtEpFactory::default();
+        let factory = ptr::from_mut(factory);
+        DISCOVERY.with_borrow_mut(|slot| {
+            *slot = Some(Discovery {
+                factory,
+                hardware,
+                virtual_hardware: None,
+                devices: HashMap::new(),
+            });
+        });
+        let mut info = ptr::null_mut();
+        let mut handles = [ptr::null_mut(); 2];
+        unsafe {
+            assert!(memory_info::create(
+                c"Fake".as_ptr(), ort::OrtMemoryInfoDeviceType_GPU, 123, 0,
+                ort::OrtDeviceMemoryType_DEFAULT, 64, ort::OrtDeviceAllocator, &mut info,
+            ).is_null());
+            for handle in &mut handles {
+                assert!(create_ep_device(factory, hardware, ptr::null(), ptr::null(), handle).is_null());
+                assert!(add_allocator_info(*handle, info).is_null());
+            }
+        }
+        let copies = DISCOVERY.with_borrow(|slot| handles.map(|handle| {
+            slot.as_ref().unwrap().devices[&handle].allocators.as_ref().unwrap()[0].as_ptr()
+        }));
+        assert_ne!(copies[0], copies[1]);
+        unsafe { release_ep_device(handles[0]) };
+        assert!(memory_info::identity(copies[0]).is_none());
+        assert_eq!(memory_info::identity(copies[1]), memory_info::identity(info));
+        drop(DISCOVERY.with_borrow_mut(Option::take));
+        assert!(memory_info::identity(copies[1]).is_none());
+        assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }
 
@@ -838,6 +1293,7 @@ mod tests {
             *slot = Some(Discovery {
                 factory,
                 hardware,
+                virtual_hardware: None,
                 devices: HashMap::new(),
             });
         });

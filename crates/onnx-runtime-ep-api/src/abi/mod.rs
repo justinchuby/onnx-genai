@@ -138,6 +138,7 @@ pub struct PluginLibrary {
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
     device_execution: bool,
+    empty_device_enumeration: bool,
 }
 
 impl PluginLibrary {
@@ -161,6 +162,7 @@ impl PluginLibrary {
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
             device_execution: false,
+            empty_device_enumeration: false,
         })
     }
 
@@ -175,6 +177,8 @@ impl PluginLibrary {
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
     ///
     /// # Safety
+    /// A stream-aware plugin must submit invocation work to the supplied stream
+    /// (or order it before that stream's `Flush` completes).
     /// The selected plugin must order its synchronous readback after the sole
     /// output's producer on the calling thread. For an admitted partition it
     /// must not retain or use boundary allocations or Compute state in any
@@ -182,6 +186,14 @@ impl PluginLibrary {
     /// device or stream fence.
     pub unsafe fn with_device_execution(mut self) -> Self {
         self.device_execution = true;
+        self
+    }
+
+    /// In the Device profile, let the plugin register hardware from an empty
+    /// candidate list using ORT's hardware creation callbacks. Host execution
+    /// and the default platform discovery path are unchanged.
+    pub fn with_empty_device_enumeration(mut self) -> Self {
+        self.empty_device_enumeration = true;
         self
     }
 
@@ -224,9 +236,8 @@ impl LegacyOrtEp {
     /// Load and instantiate an ORT plugin EP from `path`.
     ///
     /// `legacy.registration_name`, when present in `config`, is passed to the
-    /// plugin's `CreateEpFactories` entry point. This is the only loader option
-    /// interpreted by the loader. Other entries are copied to session options
-    /// for the plugin to interpret during CreateEp.
+    /// plugin's `CreateEpFactories` entry point. See [`PluginSessionOptions::new`]
+    /// for pre-factory configuration; ordinary entries are exposed during CreateEp.
     pub fn load(path: impl AsRef<Path>, config: &EpConfig) -> Result<Self> {
         let path = path.as_ref();
         let registration_name = config

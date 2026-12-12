@@ -80,6 +80,40 @@ pub(super) fn identity(
     inspect(info, |device, _, allocator| (device, allocator))
 }
 
+/// A registration owns its own descriptor, never the caller's handle.
+pub(super) struct RegisteredMemoryInfo(*mut ort::OrtMemoryInfo);
+
+impl RegisteredMemoryInfo {
+    pub(super) fn copy_from(info: *const ort::OrtMemoryInfo) -> Option<Self> {
+        let copy = inspect(info, |device, name, allocator| OwnedMemoryInfo {
+            device,
+            name: name.to_owned(),
+            allocator,
+        })?;
+        Some(Self(insert_descriptor(copy)))
+    }
+
+    pub(super) fn as_ptr(&self) -> *const ort::OrtMemoryInfo {
+        self.0
+    }
+}
+
+impl Drop for RegisteredMemoryInfo {
+    fn drop(&mut self) {
+        unsafe { release(self.0) };
+    }
+}
+
+fn insert_descriptor(info: OwnedMemoryInfo) -> *mut ort::OrtMemoryInfo {
+    let info = Box::new(info);
+    let handle = ptr::from_ref(info.as_ref()).cast::<ort::OrtMemoryInfo>();
+    descriptors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle as usize, info);
+    handle.cast_mut()
+}
+
 pub(super) unsafe extern "C" fn create(
     name: *const c_char,
     kind: ort::OrtMemoryInfoDeviceType,
@@ -121,7 +155,7 @@ pub(super) unsafe extern "C" fn create(
         );
     }
 
-    let info = Box::new(OwnedMemoryInfo {
+    let info = insert_descriptor(OwnedMemoryInfo {
         device: MemoryDevice {
             kind,
             memory_type,
@@ -132,13 +166,8 @@ pub(super) unsafe extern "C" fn create(
         name: name.to_owned(),
         allocator,
     });
-    let handle = ptr::from_ref(info.as_ref()).cast::<ort::OrtMemoryInfo>();
-    descriptors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle as usize, info);
     // The registry owns the backing until ReleaseMemoryInfo.
-    unsafe { *out = handle.cast_mut() };
+    unsafe { *out = info };
     ptr::null_mut()
 }
 

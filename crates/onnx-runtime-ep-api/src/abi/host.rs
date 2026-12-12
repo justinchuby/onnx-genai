@@ -517,6 +517,7 @@ pub(super) struct HostKernelContext<'a> {
     requested_outputs: Option<Vec<bool>>,
     acquired_bound_outputs: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
+    pub(super) stream: Option<super::device::InvocationStream>,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -584,6 +585,7 @@ impl<'a> HostKernelContext<'a> {
             scratch: None,
             resources: None,
             native_code: None,
+            stream: None,
         }
     }
 
@@ -657,6 +659,7 @@ impl<'a> HostKernelContext<'a> {
             requested_outputs: None,
             acquired_bound_outputs: None,
             scratch: None,
+            stream: None,
             resources: None,
             native_code: None,
         })
@@ -1561,6 +1564,9 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         KernelContext_GetOutput: Some(host_kernel_context_get_output),
         KernelContext_GetInputCount: Some(host_kernel_context_input_count),
         KernelContext_GetOutputCount: Some(host_kernel_context_output_count),
+        KernelContext_GetGPUComputeStream: Some(host_kernel_context_gpu_stream),
+        KernelContext_GetSyncStream: Some(host_kernel_context_sync_stream),
+        SyncStream_GetHandle: Some(host_sync_stream_handle),
         HardwareDevice_Type: Some(super::device::hardware_type),
         HardwareDevice_VendorId: Some(super::device::hardware_vendor),
         HardwareDevice_DeviceId: Some(super::device::hardware_id),
@@ -1573,6 +1579,8 @@ fn ort_ep_api() -> *const ort::OrtEpApi {
     EP_API.get_or_init(|| ort::OrtEpApi {
         CreateEpDevice: Some(super::device::create_ep_device),
         ReleaseEpDevice: Some(super::device::release_ep_device),
+        CreateHardwareDevice: Some(super::device::create_hardware_device),
+        ReleaseHardwareDevice: Some(super::device::release_hardware_device),
         EpDevice_AddAllocatorInfo: Some(super::device::add_allocator_info),
         NodeComputeContext_NodeName: Some(host_node_compute_context_name),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
@@ -3015,6 +3023,50 @@ unsafe extern "C" fn host_kernel_context_get_input(
         });
     }
     ptr::null_mut()
+}
+
+unsafe extern "C" fn host_kernel_context_sync_stream(
+    context: *const ort::OrtKernelContext,
+    out: *mut *mut ort::OrtSyncStream,
+) -> ort::OrtStatusPtr {
+    if context.is_null() || out.is_null() {
+        return status_error(
+            "KernelContext_GetSyncStream: supply a live context and output pointer",
+        );
+    }
+    let context = unsafe { &*context.cast::<HostKernelContext<'_>>() };
+    unsafe {
+        *out = context
+            .stream
+            .as_ref()
+            .map_or(ptr::null_mut(), |stream| stream.raw.cast())
+    };
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn host_sync_stream_handle(stream: *mut ort::OrtSyncStream) -> *mut c_void {
+    let stream = stream.cast::<ort::OrtSyncStreamImpl>();
+    if stream.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        (*stream)
+            .GetHandle
+            .map_or(ptr::null_mut(), |get| get(stream))
+    }
+}
+
+unsafe extern "C" fn host_kernel_context_gpu_stream(
+    context: *const ort::OrtKernelContext,
+    out: *mut *mut c_void,
+) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error("KernelContext_GetGPUComputeStream: supply an output pointer");
+    }
+    let mut stream = ptr::null_mut();
+    let status = unsafe { host_kernel_context_sync_stream(context, &mut stream) };
+    unsafe { *out = host_sync_stream_handle(stream) };
+    status
 }
 
 unsafe extern "C" fn host_kernel_context_input_count(
