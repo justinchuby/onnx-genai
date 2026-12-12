@@ -76,6 +76,15 @@ The native ORT bridge preserves custom-op domain registrations as factory-owned
 metadata. It does not execute ORT custom-op callbacks or register schemas in a
 stock ORT session; the plugin still attaches its schemas normally under ORT.
 
+At the lower-level ABI, trusted plugins that support symbolic compilation can
+opt in through `PluginExecutionPlan::compile_with_explicit_device_extents`.
+`PluginCompiledKernel::execute_with_extents` resolves one symbol map across the
+complete boundary before submission, keeping initializers static. Callers must
+provide output-only extents from a known shape contract; this API does not
+infer graph shape equations. Explicit invocations can pass an empty Host input
+without an upload; outputs must still be nonempty. Ordinary Session and Engine
+Device admission is unchanged.
+
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
 `require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`

@@ -373,7 +373,7 @@ pub(super) struct PluginKernelShared {
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
-    pub(super) device_contract: Option<super::device::Partition>,
+    pub(super) device_contract: Option<super::device::DeviceContract>,
 }
 
 unsafe impl Send for PluginKernelShared {}
@@ -434,7 +434,8 @@ impl PluginCompiledKernel {
             .shared
             .device_contract
             .as_ref()
-            .expect("checked Device plan");
+            .expect("checked Device plan")
+            .static_partition()?;
         super::device::execute_external_to_host(&self.shared, contract, producer)
     }
 
@@ -442,9 +443,14 @@ impl PluginCompiledKernel {
     #[doc(hidden)]
     pub fn require_external_device_invocation(&self) -> Result<()> {
         self.require_stateless_semantic_inventory()?;
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("external producer requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("external producer requires an opted-in Device plan")
+            })?
+            .static_partition()?;
         contract.require_resident()?;
         if contract.input_count() != 1 || contract.output_count() != 1 {
             return Err(super::device::kernel_error(
@@ -470,7 +476,8 @@ impl PluginCompiledKernel {
             .shared
             .device_contract
             .as_ref()
-            .expect("checked Device plan");
+            .expect("checked Device plan")
+            .static_partition()?;
         super::device::execute_external_to_device(&self.shared, contract, producer)
     }
 
@@ -482,11 +489,37 @@ impl PluginCompiledKernel {
         inputs: Vec<super::PluginDeviceInput<'_>>,
         dispositions: &[super::PluginOutputDisposition],
     ) -> Result<Vec<super::PluginDeviceOutput>> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("selective completion requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("selective completion requires an opted-in Device plan")
+            })?
+            .static_partition()?;
         contract.require_resident()?;
         super::device::execute_with_dispositions(&self.shared, contract, inputs, dispositions)
+    }
+
+    /// Resolve and allocate the complete invocation boundary before enqueue.
+    /// The caller must derive output-only extents from the graph's shape
+    /// contract; this method checks bindings, not operator shape equations.
+    /// An empty Host input uses a Device allocation but does not upload bytes.
+    /// Output allocations must remain nonempty.
+    pub fn execute_with_extents(
+        &self,
+        extents: &HashMap<onnx_runtime_ir::SymbolId, usize>,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let Some(super::device::DeviceContract::Explicit(template)) = &self.shared.device_contract
+        else {
+            return Err(super::device::kernel_error(
+                "invocation extents require compile_with_explicit_device_extents",
+            ));
+        };
+        let contract = template.resolve(extents, true)?;
+        super::device::execute_with_dispositions(&self.shared, &contract, inputs, dispositions)
     }
 
     /// Execute an opted-in, stream-aware Device kernel without output readback.
@@ -497,9 +530,14 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<super::PluginDeviceTensor> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
         contract.require_resident()?;
         if contract.output_count() != 1 {
             return Err(super::device::kernel_error(
@@ -517,9 +555,14 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<Vec<super::PluginDeviceTensor>> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
         contract.require_resident()?;
         super::device::execute_to_device(&self.shared, contract, inputs)
     }
@@ -807,6 +850,7 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         if let Some(contract) = &self.shared.device_contract {
+            let contract = contract.static_partition()?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
             {
