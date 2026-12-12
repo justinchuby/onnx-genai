@@ -2252,6 +2252,7 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
     x_hi: *const i8,
     x_lo: *const i8,
     blocks: usize,
+    has_next_tile: bool,
     out_a: &mut [f32; 4],
     out_b: &mut [f32; 4],
 ) {
@@ -2303,35 +2304,62 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
             let sc_b = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_b)), xs);
 
-            macro_rules! dot_row_sdot {
-                ($bp:expr) => {{
-                    let q0 = vld1q_s8($bp.add(2).cast::<i8>());
-                    let q1 = vld1q_s8($bp.add(18).cast::<i8>());
-                    let hi = vdotq_s32(vdotq_s32(zero, q0, xh0), q1, xh1);
-                    let lo = vdotq_s32(vdotq_s32(zero, q0, xl0), q1, xl1);
-                    vaddq_s32(vshlq_n_s32::<8>(hi), lo)
+            macro_rules! dot_4rows_sdot {
+                ($r0:expr, $r1:expr, $r2:expr, $r3:expr) => {{
+                    let q0a = vld1q_s8($r0.add(2).cast::<i8>());
+                    let q0b = vld1q_s8($r0.add(18).cast::<i8>());
+                    let q1a = vld1q_s8($r1.add(2).cast::<i8>());
+                    let q1b = vld1q_s8($r1.add(18).cast::<i8>());
+                    let q2a = vld1q_s8($r2.add(2).cast::<i8>());
+                    let q2b = vld1q_s8($r2.add(18).cast::<i8>());
+                    let q3a = vld1q_s8($r3.add(2).cast::<i8>());
+                    let q3b = vld1q_s8($r3.add(18).cast::<i8>());
+                    let h0 = vdotq_s32(vdotq_s32(zero, q0a, xh0), q0b, xh1);
+                    let h1 = vdotq_s32(vdotq_s32(zero, q1a, xh0), q1b, xh1);
+                    let h2 = vdotq_s32(vdotq_s32(zero, q2a, xh0), q2b, xh1);
+                    let h3 = vdotq_s32(vdotq_s32(zero, q3a, xh0), q3b, xh1);
+                    let hi4 = vpaddq_s32(vpaddq_s32(h0, h1), vpaddq_s32(h2, h3));
+                    let l0 = vdotq_s32(vdotq_s32(zero, q0a, xl0), q0b, xl1);
+                    let l1 = vdotq_s32(vdotq_s32(zero, q1a, xl0), q1b, xl1);
+                    let l2 = vdotq_s32(vdotq_s32(zero, q2a, xl0), q2b, xl1);
+                    let l3 = vdotq_s32(vdotq_s32(zero, q3a, xl0), q3b, xl1);
+                    let lo4 = vpaddq_s32(vpaddq_s32(l0, l1), vpaddq_s32(l2, l3));
+                    vaddq_s32(vshlq_n_s32::<8>(hi4), lo4)
                 }};
             }
-            let r0 = dot_row_sdot!(bp0);
-            let r1 = dot_row_sdot!(bp1);
-            let r2 = dot_row_sdot!(bp2);
-            let r3 = dot_row_sdot!(bp3);
-            let dots_a = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
+            let dots_a = dot_4rows_sdot!(bp0, bp1, bp2, bp3);
             $acc_a = vfmaq_f32($acc_a, sc_a, vcvtq_f32_s32(dots_a));
 
-            let r4 = dot_row_sdot!(bp4);
-            let r5 = dot_row_sdot!(bp5);
-            let r6 = dot_row_sdot!(bp6);
-            let r7 = dot_row_sdot!(bp7);
-            let dots_b = vpaddq_s32(vpaddq_s32(r4, r5), vpaddq_s32(r6, r7));
+            let dots_b = dot_4rows_sdot!(bp4, bp5, bp6, bp7);
             $acc_b = vfmaq_f32($acc_b, sc_b, vcvtq_f32_s32(dots_b));
         }};
     }
     unsafe {
         let mut b = 0usize;
         while b + 2 <= blocks {
-            if b + 6 < blocks {
-                let pf = (b + 6) * Q8_0_BLOCK_BYTES;
+            if b + 8 < blocks {
+                let pf = (b + 8) * Q8_0_BLOCK_BYTES;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    "prfm pldl1strm, [{p4}]",
+                    "prfm pldl1strm, [{p5}]",
+                    "prfm pldl1strm, [{p6}]",
+                    "prfm pldl1strm, [{p7}]",
+                    p0 = in(reg) p0.add(pf),
+                    p1 = in(reg) p1.add(pf),
+                    p2 = in(reg) p2.add(pf),
+                    p3 = in(reg) p3.add(pf),
+                    p4 = in(reg) p4.add(pf),
+                    p5 = in(reg) p5.add(pf),
+                    p6 = in(reg) p6.add(pf),
+                    p7 = in(reg) p7.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
+            } else if has_next_tile && blocks >= 8 {
+                let pf = 8 * row_stride + (b + 8 - blocks) * Q8_0_BLOCK_BYTES;
                 std::arch::asm!(
                     "prfm pldl1strm, [{p0}]",
                     "prfm pldl1strm, [{p1}]",
@@ -2665,6 +2693,7 @@ unsafe fn project_q8_0_f32_neon(
                             xh_slice.as_ptr(),
                             xl_slice.as_ptr(),
                             blocks,
+                            local + 8 < full8,
                             &mut tmp_a,
                             &mut tmp_b,
                         );
