@@ -17,13 +17,16 @@
 //! reports them as skipped instead of pretending a suite that never built is
 //! passing (#636).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cudarc::driver::CudaContext;
 use onnx_runtime_cuda_memory::release::{DriverFaultPlan, DriverOperation};
+use onnx_runtime_cuda_memory::virtual_memory::{
+    DeferredReservationQueue, ReservationEnqueueError, ReservationTeardownTicket,
+};
 use onnx_runtime_cuda_memory::vmm_allocator::{CudaVmmAllocator, DecommitOutcome};
 use onnx_runtime_memory_api::{
-    AllocationReleaseState, DeviceAllocator, DeviceKey, MemoryRole, QuarantineReason,
+    AllocationReleaseState, DeviceAllocator, DeviceKey, MemoryRole, QuarantineReason, Tier,
     VirtualBacking,
 };
 use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
@@ -32,6 +35,59 @@ use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 use onnx_runtime_cuda_memory::test_support::TestStream;
 
 const HOLDER: HolderId = HolderId::new(41);
+
+#[derive(Debug, Default)]
+struct HeldTeardown(Mutex<Option<ReservationTeardownTicket>>);
+
+impl DeferredReservationQueue for HeldTeardown {
+    fn enqueue_reservation(
+        &self,
+        ticket: ReservationTeardownTicket,
+    ) -> Result<(), ReservationEnqueueError> {
+        assert!(self.0.lock().unwrap().replace(ticket).is_none());
+        Ok(())
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn nonpooled_teardown_keeps_funding_until_release_is_confirmed() {
+    for ordered in [true, false] {
+        let context = CudaContext::new(0).expect("CUDA device 0 required");
+        let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+        let queue = Arc::new(HeldTeardown::default());
+        let allocator = CudaVmmAllocator::new_with_reservation_queue(
+            context,
+            DeviceKey::device(0),
+            0,
+            32 << 20,
+            &governor,
+            HOLDER,
+            MemoryRole::Workspace { step_scoped: false },
+            queue.clone(),
+            None,
+        )
+        .expect("reserve device address space");
+        assert!(allocator.physical_pool_stats().is_none());
+        let _pointer = allocator.allocate(4096, 4096).expect("commit one granule");
+        let charged = governor.ledger().used(Tier::Device);
+        assert!(charged > 0);
+        drop(allocator);
+        assert_eq!(governor.ledger().used(Tier::Device), charged);
+
+        let ticket = queue.0.lock().unwrap().take().expect("queued teardown");
+        if ordered {
+            assert!(ticket.execute().address_range_freed);
+            assert_eq!(governor.ledger().used(Tier::Device), 0);
+        } else {
+            assert_eq!(ticket.retain().retained_blocks, 1);
+            assert_eq!(governor.ledger().used(Tier::Device), charged);
+        }
+    }
+}
 
 fn allocator(capacity: usize) -> (CudaVmmAllocator, LedgerGovernor, Arc<CudaContext>) {
     let context = match CudaContext::new(0) {
@@ -193,7 +249,7 @@ fn a_refused_unmap_quarantines_the_span_and_withholds_its_address() {
 )]
 #[test]
 fn a_refused_handle_release_refunds_the_mapping_but_not_the_ownership() {
-    let (mut allocator, _governor, _context) = allocator(32 << 20);
+    let (mut allocator, governor, _context) = allocator(32 << 20);
     let bytes = 4 << 20;
     let pointer = allocator.allocate(bytes, 4096).expect("4 MiB fits");
     let (committed_before, _) = allocator.committed_and_reserved();
@@ -238,6 +294,16 @@ fn a_refused_handle_release_refunds_the_mapping_but_not_the_ownership() {
         assert_eq!(
             snapshot.quarantined_handles, 1,
             "exactly one handle was refused"
+        );
+    } else {
+        assert_eq!(
+            governor.ledger().used(Tier::Device),
+            residual.retained_bytes
+        );
+        drop(allocator);
+        assert_eq!(
+            governor.ledger().used(Tier::Device),
+            residual.retained_bytes
         );
     }
 }
