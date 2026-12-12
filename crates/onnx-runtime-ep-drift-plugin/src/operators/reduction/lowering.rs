@@ -261,8 +261,8 @@ pub(super) fn scan_int64_sources(
     while step < length {
         let body = format!(
             r#"
-    uint low = ucl::Reinterpret<int, uint>(packed[lane]);
-    uint high = ucl::Reinterpret<int, uint>(packed[lane + 1]);
+    uint low = ucl::Reinterpret<int, uint>(packed_word[lane]);
+    uint high = ucl::Reinterpret<int, uint>(packed_word[lane + 1]);
     int previous = coord {direction} {step};
     if (previous >= 0 && previous < {length}) {{
       int word = (element + (previous - coord) * {inner}) * 2;
