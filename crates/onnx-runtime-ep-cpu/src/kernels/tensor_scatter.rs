@@ -208,7 +208,7 @@ fn tensor_scatter_typed<T: NumericElem>(
     }
 
     let batch = past.shape[0];
-    let write_indices = match inputs.get(2) {
+    let write_indices = match inputs.get(2).filter(|view| !view.is_absent()) {
         None => vec![0i64; batch],
         Some(view) => {
             if view.dtype != DataType::Int64 {
@@ -226,6 +226,18 @@ fn tensor_scatter_typed<T: NumericElem>(
             values
         }
     };
+
+    let present = &mut outputs[0];
+    if kernel.mode == WriteMode::Linear
+        && !present.is_absent()
+        && past.device == present.device
+        && present.device.is_host_accessible()
+        && past.is_contiguous()
+        && present.is_contiguous()
+        && past.data_ptr::<u8>() == present.data_ptr_mut::<u8>().cast_const()
+    {
+        return write_aliased_linear_rows::<T>(past, update, present, axis, &write_indices);
+    }
 
     // The output starts as the untouched cache; only the written slice differs.
     let mut present = to_dense::<T>(past)?;
@@ -259,6 +271,57 @@ fn tensor_scatter_typed<T: NumericElem>(
     }
 
     write_dense::<T>(&mut outputs[0], &present)
+}
+
+/// The caller has established exact, contiguous past/present aliasing. Stage
+/// only the update in case it is itself a view into the cache, and check all
+/// batch offsets before touching any of the live backing.
+fn write_aliased_linear_rows<T: NumericElem>(
+    past: &TensorView,
+    update: &TensorView,
+    present: &mut TensorMut,
+    axis: usize,
+    write_indices: &[i64],
+) -> Result<()> {
+    past.validate()?;
+    let elements = present.validate()?;
+    let update_values = to_dense::<T>(update)?;
+    if update_values.is_empty() {
+        return Ok(());
+    }
+    let rows = update.shape[axis];
+    let capacity = past.shape[axis];
+    let starts = write_indices
+        .iter()
+        .map(|&index| {
+            resolve_write_position(index, rows - 1, capacity, WriteMode::Linear)
+                .map(|end| end + 1 - rows)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inner: usize = past.shape[axis + 1..].iter().product();
+    let cache_slab = capacity * inner;
+    let update_slab = rows * inner;
+    let slabs_per_batch = elements / (past.shape[0] * cache_slab);
+    let bytes_per_element = std::mem::size_of::<T>();
+    let destination = present.data_ptr_mut::<u8>();
+    for (batch, start) in starts.into_iter().enumerate() {
+        for slab in 0..slabs_per_batch {
+            let prefix = batch * slabs_per_batch + slab;
+            let source = update_values[prefix * update_slab..].as_ptr().cast::<u8>();
+            let offset = (prefix * cache_slab + start * inner) * bytes_per_element;
+            // SAFETY: validated dense backing and every batch row range lie
+            // inside the exclusive output. Source is an independent owned
+            // buffer and byte copies work at unaligned tensor origins.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    source,
+                    destination.add(offset),
+                    update_slab * bytes_per_element,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve `write_indices[batch] + sequence_idx` into a cache coordinate.
