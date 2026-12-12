@@ -315,6 +315,56 @@ struct SharedCopy {
   uint64_t packed_bytes;
 };
 
+constexpr size_t kMinStagedBytes = 64 * 1024;
+// Borrowed flat inputs can avoid repeated copies below the staging threshold.
+constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
+
+bool CanApplySharedCopyOnHost(const SharedCopy &copy) {
+  return copy.packed_bytes <= kMinBorrowableInputBytes && copy.logical &&
+         copy.logical->buffer &&
+         copy.logical->buffer.storageMode == MTLStorageModeShared &&
+         copy.logical->Data() != nullptr && copy.packed.handle &&
+         copy.packed.handle.storageMode == MTLStorageModeShared &&
+         copy.packed.handle.contents != nullptr;
+}
+
+void ApplySharedCopyOnHost(const SharedCopy &copy) {
+  const auto &p = copy.params;
+  auto *logical = static_cast<uint32_t *>(copy.logical->Data());
+  auto *packed = reinterpret_cast<uint32_t *>(
+      static_cast<uint8_t *>(copy.packed.handle.contents) + copy.packed.offset);
+  if (p.vectorized && p.height == 1 && p.width == 1 &&
+      (p.channels <= 4 || p.slice_stride == 4) &&
+      (p.count <= p.channels || p.batch_stride == p.channels)) {
+    const size_t bytes = size_t(p.count) * sizeof(uint32_t);
+    if (p.pack) {
+      std::memcpy(packed, logical, bytes);
+    } else {
+      std::memcpy(logical, packed, bytes);
+    }
+    return;
+  }
+  const uint32_t row_channels =
+      p.pack ? ((p.channels + 3u) / 4u * 4u) : p.channels;
+  for (uint32_t index = 0; index < p.count; ++index) {
+    const uint32_t channel = index % row_channels;
+    const uint32_t row = index / row_channels;
+    const uint32_t x = row % p.width;
+    const uint32_t y = (row / p.width) % p.height;
+    const uint32_t b = row / p.width / p.height;
+    const uint32_t packed_index = b * p.batch_stride + y * p.height_stride +
+                                  x * p.width_stride +
+                                  (channel / 4u) * p.slice_stride +
+                                  (channel % 4u);
+    if (p.pack) {
+      packed[packed_index] =
+          channel < p.channels ? logical[row * p.channels + channel] : 0u;
+    } else {
+      logical[index] = packed[packed_index];
+    }
+  }
+}
+
 SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
                              const MetalDevice &device,
                              ml_drift::metal::MetalSpatialTensor *tensor,
@@ -733,10 +783,6 @@ struct SharedPortBinding final : HostImportBinding {
   size_t bytes;
 };
 
-constexpr size_t kMinStagedBytes = 64 * 1024;
-// Borrowed flat inputs can avoid repeated copies below the staging threshold.
-constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
-
 class MetalBackend final : public Backend {
 public:
   MetalBackend() : device_(SharedMetalDevice()), environment_(device_->device) {}
@@ -834,8 +880,10 @@ public:
             register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/false);
         }
       }
+      const bool want_concurrent =
+          std::getenv("NXRT_DRIFT_METAL_CONCURRENT_GRAPH") != nullptr;
       std::vector<bool> known_dispatches;
-      if (std::getenv("NXRT_DRIFT_METAL_CONCURRENT_GRAPH") && model.subgraphs.empty()) {
+      if (model.subgraphs.empty()) {
         known_dispatches.reserve(model.nodes.size());
         for (const auto &node : model.nodes) {
           if (!node.gpu_operation) {
@@ -872,7 +920,7 @@ public:
       }
       if (!known_dispatches.empty()) {
         FindStableInputStorage(model, known_dispatches);
-        PlanConcurrentRanges(model, known_dispatches);
+        if (want_concurrent) PlanConcurrentRanges(model, known_dispatches);
       }
     }
   }
@@ -1022,6 +1070,7 @@ public:
       std::vector<std::shared_ptr<MetalSharedTensor>> retained_shared_inputs, retained_shared_outputs;
       size_t filled_inputs = 0;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
+      std::vector<SharedCopy> host_shared_inputs, host_shared_outputs;
       struct PendingStableImport {
         size_t slot;
         CopiedImport mapping;
@@ -1057,9 +1106,14 @@ public:
           EnsureOwnedPort(output_ids[i], idle, port, bytes);
         }
         if (shared) {
-          shared_outputs.push_back(PrepareSharedCopy(
+          auto copy = PrepareSharedCopy(
               std::move(shared), *device_, inference_.GetTensor(output_ids[i]),
-              port, false));
+              port, false);
+          if (CanApplySharedCopyOnHost(copy)) {
+            host_shared_outputs.push_back(std::move(copy));
+          } else {
+            shared_outputs.push_back(std::move(copy));
+          }
           has_shared_output[i] = true;
           continue;
         }
@@ -1198,8 +1252,14 @@ public:
         // An immutable host import may alias a larger registered allocation.
         // If it could not be borrowed directly, upload exactly this port.
         if (auto shared = mapping ? nullptr : std::move(shared_input_lookup[i])) {
-          shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
-                                                    tensor, port, true));
+          auto copy = PrepareSharedCopy(std::move(shared), *device_,
+                                        tensor, port, true);
+          if (CanApplySharedCopyOnHost(copy)) {
+            ApplySharedCopyOnHost(copy);
+            host_shared_inputs.push_back(std::move(copy));
+          } else {
+            shared_inputs.push_back(std::move(copy));
+          }
           continue;
         }
         // Copy a large host input once into reusable shared storage. The
@@ -1218,6 +1278,10 @@ public:
               ++filled_inputs;
             else {
               std::memcpy(storage, inputs[i], bytes);
+              if (stable && mapping && mapping->cache) {
+                stable_imports_.insert_or_assign(
+                    input_id, CopiedImport{*mapping->cache, inputs[i], nullptr});
+              }
               if (trace) {
                 host_input_bytes += bytes;
                 if (mapping) host_mapped_fallback_bytes += bytes;
@@ -1305,6 +1369,10 @@ public:
           std::memcpy(static_cast<uint8_t *>(target.handle.contents) +
                           target.offset,
                       packed.data(), packed.size());
+          if (stable && mapping && mapping->cache) {
+            stable_imports_.insert_or_assign(
+                input_id, CopiedImport{*mapping->cache, inputs[i], nullptr});
+          }
         } else {
           id<MTLBuffer> staging =
               [device_->device newBufferWithBytes:packed.data()
@@ -1494,6 +1562,12 @@ public:
         copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
       for (const auto &copy : shared_outputs)
         copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
+      for (const auto &copy : host_shared_inputs)
+        copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
+      for (const auto &copy : host_shared_outputs) {
+        ApplySharedCopyOnHost(copy);
+        copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
+      }
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (has_shared_output[i])
           continue;
@@ -1719,7 +1793,6 @@ private:
       inputs.emplace_back(input, *bytes);
     }
     for (const auto &[input, bytes] : inputs) {
-      if (bytes.end - bytes.begin < kMinStagedBytes) continue;
       if (std::none_of(writes.begin(), writes.end(),
                        [&](const Span &write) { return bytes.Overlaps(write); }) &&
           std::none_of(inputs.begin(), inputs.end(), [&](const auto &other) {
