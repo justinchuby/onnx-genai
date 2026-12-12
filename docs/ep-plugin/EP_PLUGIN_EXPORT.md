@@ -303,6 +303,8 @@ appending, and returns the reader result only after the paired commit.
 Build `native_checkpoint_probe` with `native-backend,resident-kv-diagnostics`
 and run it with `--plan-only` to report the exact extent proof for K/V
 writer edges of the original compiled Attention bodies without a forward.
+With `--resident-one-row POSITION_INPUT` it also specializes a copy at one
+row of the named position input and rechecks the extracted writer pair.
 This diagnostic does not establish resident decoder or reader admission.
 
 The provider must declare the physical funding source for its pair before

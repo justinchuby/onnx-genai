@@ -310,7 +310,10 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
 /// Observe only the extent proof on exact Attention K/V writer edges. This
 /// neither extracts a decoder nor establishes whole-graph admission.
 #[cfg(feature = "resident-kv-diagnostics")]
-pub fn audit_resident_update_extents(graph: &Graph) -> Vec<String> {
+pub fn audit_resident_update_extents(
+    graph: &Graph,
+    bound_position: Option<ValueId>,
+) -> Vec<String> {
     let describe = |id: ValueId| {
         let value = graph.value(id);
         let shape = value.tensor_shape().map(|dims| {
@@ -359,10 +362,14 @@ pub fn audit_resident_update_extents(graph: &Graph) -> Vec<String> {
             }
             Err(reason) => reason.to_owned(),
         };
-        Some(format!(
-            "ScatterElements {:?}, update {}, {details}",
-            scatter.id,
-            describe(*update)
+        Some((
+            scatter,
+            cast,
+            format!(
+                "ScatterElements {:?}, update {}, {details}",
+                scatter.id,
+                describe(*update)
+            ),
         ))
     };
     graph
@@ -375,14 +382,111 @@ pub fn audit_resident_update_extents(graph: &Graph) -> Vec<String> {
             let [_, Some(k), Some(v), ..] = node.inputs.as_slice() else {
                 return None;
             };
-            Some(format!(
-                "Attention {:?}: K {}; V {}",
-                node.id,
-                site(*k)?,
-                site(*v)?
-            ))
+            let (key, key_cast, key_extent) = site(*k)?;
+            let (value, value_cast, value_extent) = site(*v)?;
+            let mut report = format!("Attention {:?}: K {key_extent}; V {value_extent}", node.id);
+            if let Some(position) = bound_position {
+                let status =
+                    audit_one_row_pair(graph, [(key, key_cast), (value, value_cast)], position);
+                report.push_str(&format!("; append recognizer: {status}"));
+            }
+            Some(report)
         })
         .collect()
+}
+
+#[cfg(feature = "resident-kv-diagnostics")]
+fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: ValueId) -> String {
+    let check = || -> std::result::Result<(), String> {
+        let mut selected = HashSet::new();
+        let mut outputs = Vec::new();
+        let mut update_sources = Vec::new();
+        for (writer, reader_cast) in sites {
+            let [Some(history), Some(indices), Some(updates)] = writer.inputs.as_slice() else {
+                return Err("writer needs history, indices, and updates".into());
+            };
+            let present = writer.outputs[0].expect("canonical single writer output");
+            if graph.value(*history).consumers.uses() != [(writer.id, 0)]
+                || graph.value(present).consumers.uses() != [(reader_cast.id, 0)]
+                || !graph.inputs.contains(history)
+                || !graph.outputs.contains(&present)
+            {
+                return Err(format!(
+                    "writer {:?} has unclosed history/present partition edges",
+                    writer.id
+                ));
+            }
+            let expand =
+                producer(graph, *indices, "Expand").ok_or("indices have no canonical Expand")?;
+            let [Some(view), Some(size)] = expand.inputs.as_slice() else {
+                return Err("Expand needs the position view and size operands".into());
+            };
+            let unsqueeze =
+                producer(graph, *view, "Unsqueeze").ok_or("no canonical position Unsqueeze")?;
+            if unsqueeze.inputs.first() != Some(&Some(position)) {
+                return Err("writer position does not match the explicitly bound input".into());
+            }
+            let shape =
+                producer(graph, *size, "Shape").ok_or("Expand size has no canonical Shape")?;
+            prove_update_extent(graph, shape, *updates)?;
+            let update_node = graph
+                .value(*updates)
+                .producer
+                .ok_or("no original update producer")?;
+            let update_node = graph.node(update_node);
+            selected.extend([writer.id, expand.id, unsqueeze.id, shape.id, update_node.id]);
+            outputs.push(present);
+            update_sources.push((update_node, *updates));
+        }
+        let mut selected: Vec<_> = selected.into_iter().collect();
+        selected.sort_unstable_by_key(|id| id.0);
+        let mut boundary: Vec<_> = selected
+            .iter()
+            .flat_map(|&id| graph.node(id).input_values())
+            .filter(|&input| {
+                !graph
+                    .value(input)
+                    .producer
+                    .is_some_and(|id| selected.contains(&id))
+            })
+            .collect();
+        boundary.sort_unstable_by_key(|id| id.0);
+        boundary.dedup();
+        let mut append = graph
+            .isolate_region(&selected, &boundary, &outputs)
+            .map_err(|e| e.to_string())?;
+        append.set_inputs(
+            boundary
+                .into_iter()
+                .filter(|id| !graph.is_constant_initializer(*id))
+                .collect(),
+        );
+        append
+            .validate()
+            .map_err(|e| format!("invalid extracted append: {e:?}"))?;
+        if recognize(&append, DataType::Float16).is_some() {
+            return Ok(());
+        }
+        for (node, update) in update_sources {
+            if node
+                .input_values()
+                .any(|id| graph.value(id).tensor_dtype() != Some(DataType::Float16))
+            {
+                return Err(format!(
+                    "producer {:?} fails the existing FP16 source contract for update {update:?}; input dtypes {:?}",
+                    node.id,
+                    node.input_values()
+                        .map(|id| graph.value(id).tensor_dtype())
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+        Err("existing closed paired-append recognizer declined the extracted body".into())
+    };
+    match check() {
+        Ok(()) => "proved closed FP16 append for one supplied row (diagnostic only)".into(),
+        Err(reason) => format!("refused: {reason}"),
+    }
 }
 
 #[cfg(test)]
@@ -762,7 +866,7 @@ fn canonical_pair_rejects_unproven_extent_or_additional_history_use() {
 #[cfg(feature = "resident-kv-diagnostics")]
 #[test]
 fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
-    let mut body = graph();
+    let mut body = paired_scatter_graph(DataType::Float16, [2, 3, 2]);
     let [key, value] = [NodeId(4), NodeId(8)].map(|writer| {
         let present = body.node(writer).outputs[0];
         let cast = body.create_value(DataType::Float32, static_shape([1, 2, 3, 2]));
@@ -776,14 +880,19 @@ fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
         vec![None, Some(key), Some(value), None],
         vec![result],
     ));
-    let report = audit_resident_update_extents(&body);
+    let report = audit_resident_update_extents(&body, None);
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].matches("exact extent proved").count(), 2);
+    let position = body.inputs[0];
+    assert!(
+        audit_resident_update_extents(&body, Some(position))[0]
+            .contains("proved closed FP16 append")
+    );
 
     let update = body.node(NodeId(8)).inputs[2].unwrap();
     let unresolved = body.intern_symbol("unresolved_width");
     body.value_mut(update).shape[3] = Dim::Symbolic(unresolved);
-    let report = audit_resident_update_extents(&body);
+    let report = audit_resident_update_extents(&body, None);
     assert_eq!(report[0].matches("exact extent proved").count(), 1);
     assert!(report[0].contains("Shape operand lacks a static BNSH extent"));
     assert!(report[0].contains("unresolved_width"));

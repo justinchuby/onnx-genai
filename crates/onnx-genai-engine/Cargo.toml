@@ -63,7 +63,11 @@ name = "native_cuda_default_off_state_capture_gpu"
 required-features = ["native-cuda"]
 
 [features]
-resident-kv-diagnostics = ["onnx-runtime-ep-api/resident-kv-diagnostics"]
+resident-kv-diagnostics = [
+    "native-backend",
+    "onnx-runtime-ep-api/resident-kv-diagnostics",
+    "onnx-runtime-session/resident-kv-diagnostics",
+]
 # Deterministic observation of actual interpreted/speculative selection; no output substitution.
 workflow-test-support = []
 default = ["cuda-13000", "native-backend"]

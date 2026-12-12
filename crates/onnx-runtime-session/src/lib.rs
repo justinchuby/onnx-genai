@@ -45,6 +45,8 @@ pub use onnx_runtime_ep_api::WorkspaceRequirement;
 pub use onnx_runtime_loader::OnnxLoadLimits;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
 mod shape_specialization;
+#[cfg(feature = "resident-kv-diagnostics")]
+pub use shape_specialization::resident_audit_one_row;
 mod sibling_storage;
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
