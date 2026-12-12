@@ -16,6 +16,10 @@ use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, gguf_index};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "support/fixed_capacity_qualification.rs"]
+mod fixed_capacity_qualification;
+
 fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,
