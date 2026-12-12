@@ -143,13 +143,24 @@ impl SourceCatalog {
         let TensorBacking::ExternalMmap(region) = input.backing else {
             return Ok(None);
         };
-        let Ok(index) = self
-            .entries
-            .binary_search_by_key(&region.mapping_id, |entry| entry.mapping.identity())
-        else {
-            return Ok(None);
+        let entry = if self.entries.len() <= 4 {
+            let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.mapping.identity() == region.mapping_id)
+            else {
+                return Ok(None);
+            };
+            entry
+        } else {
+            let Ok(index) = self
+                .entries
+                .binary_search_by_key(&region.mapping_id, |entry| entry.mapping.identity())
+            else {
+                return Ok(None);
+            };
+            &self.entries[index]
         };
-        let entry = &self.entries[index];
         let invalid = |why: &str| {
             EpError::KernelFailed(format!(
                 "immutable input source mapping {} rejected: {why}; preserve the original bank provenance, apply byte_offset once, and bind only its actual protected Host bytes",
