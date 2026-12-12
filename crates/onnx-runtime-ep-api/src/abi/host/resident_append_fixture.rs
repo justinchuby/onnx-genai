@@ -160,15 +160,12 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
         };
         if !matches!(scatter.attr("axis"), Some(Attribute::Int(2 | -2)))
             || scatter.attributes.len() != 1
-            || graph
-                .nodes
-                .values()
-                .filter(|node| node.inputs.contains(&Some(*history)))
-                .count()
-                != 1
+            || !graph.value(out).consumers.is_empty()
+            || graph.value(*history).consumers.uses() != [(scatter.id, 0)]
         {
             return None;
         }
+        let update_shape = float_shape(*updates_id)?;
         let [
             Dim::Static(1),
             Dim::Static(heads),
@@ -183,7 +180,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             Dim::Static(update_heads),
             Dim::Static(rows),
             Dim::Static(update_width),
-        ] = float_shape(*updates_id)?.as_slice()
+        ] = update_shape.as_slice()
         else {
             return None;
         };
@@ -193,7 +190,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             || heads != update_heads
             || width != update_width
             || float_shape(*history)? != float_shape(out)?
-            || typed_shape(*indices, DataType::Int64)? != float_shape(*updates_id)?
+            || typed_shape(*indices, DataType::Int64)? != update_shape
         {
             return None;
         }
@@ -206,10 +203,15 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             return None;
         };
         let resize = producer(*size, "Shape")?;
+        let [Some(extent_source)] = resize.inputs.as_slice() else {
+            return None;
+        };
+        // Shape contributes extents, not data. The update is fully static above,
+        // so exact equality also rules out unknown or symbolic source axes.
         if !expand.attributes.is_empty()
             || !unsqueeze.attributes.is_empty()
             || !resize.attributes.is_empty()
-            || resize.inputs != [Some(*updates_id)]
+            || graph.value(*extent_source).tensor_shape()? != update_shape
             || typed_shape(*size, DataType::Int64)? != &static_shape([4])
             || typed_shape(*position, DataType::Int64)? != &static_shape([1, *rows])
             || typed_shape(*view, DataType::Int64)? != &static_shape([1, 1, *rows, 1])
@@ -246,8 +248,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
         let [source] = ports.as_slice() else {
             return None;
         };
-        if update_node.has_runtime_artifact() || float_shape(*source)? != float_shape(*updates_id)?
-        {
+        if update_node.has_runtime_artifact() || float_shape(*source)? != update_shape {
             return None;
         }
         selected.extend([
@@ -583,13 +584,9 @@ pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [u
 }
 
 #[test]
-fn canonical_pair_requires_shared_positions_and_the_exact_updates_shape() {
+fn canonical_pair_requires_shared_positions_and_full_width() {
     let model = graph();
     assert!(recognize(&model, DataType::Float32).is_some());
-    let mut wrong_shape = model.clone();
-    let shape_of_key = wrong_shape.node(NodeId(3)).inputs[1];
-    wrong_shape.replace_input(NodeId(7), 1, shape_of_key);
-    assert!(recognize(&wrong_shape, DataType::Float32).is_none());
     let mut partial_axis = model.clone();
     partial_axis
         .node_mut(NodeId(8))
@@ -610,6 +607,56 @@ fn canonical_pair_requires_shared_positions_and_the_exact_updates_shape() {
     ));
     other_pos.replace_input(NodeId(7), 0, Some(view));
     assert!(recognize(&other_pos, DataType::Float32).is_none());
+}
+
+#[test]
+fn canonical_pair_accepts_shared_shape_of_distinct_static_source() {
+    let mut model = paired_scatter_graph(DataType::Float16, [2, 3, 2]);
+    let source = model.node(NodeId(1)).inputs[0];
+    let indices = model.node(NodeId(4)).inputs[1];
+    let expected = [NodeId(4), NodeId(8)].map(|id| model.node(id).inputs[2].unwrap());
+    model.replace_input(NodeId(2), 0, source);
+    model.replace_input(NodeId(8), 1, indices);
+    model.remove_nodes(&[NodeId(6), NodeId(7)]);
+    model.validate().unwrap();
+    let plan = recognize(&model, DataType::Float16).expect("equal static update extents");
+    assert_eq!(
+        plan.updates.map(|graph| graph.outputs[0]),
+        expected,
+        "the extent source must not change the exact executed update ports"
+    );
+}
+
+#[test]
+fn canonical_pair_rejects_unproven_extent_or_additional_history_use() {
+    let mut model = graph();
+    let add_extent = |model: &mut Graph, width| {
+        let dims = [1, 2, 1, width];
+        let extent = model.create_value(DataType::Uint8, static_shape(dims));
+        model.set_initializer(
+            extent,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, dims.to_vec(), vec![0; 2 * width]).into(),
+            ),
+        );
+        extent
+    };
+    let exact = add_extent(&mut model, 2);
+    model.replace_input(NodeId(2), 0, Some(exact));
+    assert!(recognize(&model, DataType::Float32).is_some());
+    let extent = add_extent(&mut model, 3);
+    model.replace_input(NodeId(2), 0, Some(extent));
+    assert!(recognize(&model, DataType::Float32).is_none());
+    let symbol = model.intern_symbol("width");
+    model.value_mut(extent).shape[3] = Dim::Symbolic(symbol);
+    assert!(recognize(&model, DataType::Float32).is_none());
+    model.mark_value_shape_unknown(extent);
+    assert!(recognize(&model, DataType::Float32).is_none());
+
+    let mut extra_reader = paired_scatter_graph(DataType::Float32, [2, 1, 2]);
+    let history = extra_reader.node(NodeId(4)).inputs[0];
+    extra_reader.replace_input(NodeId(2), 0, history);
+    assert!(recognize(&extra_reader, DataType::Float32).is_none());
 }
 
 #[test]

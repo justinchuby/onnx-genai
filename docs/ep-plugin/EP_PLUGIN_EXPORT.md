@@ -274,7 +274,9 @@ the public Device profile.
 dispatch never invokes it. The profile fixes a batch-one FP16 BNSH pair,
 proves shared contiguous ScatterElements positions, and binds the exact two
 compiled update ports and allowed reader ports from the same pinned provider
-image and matching registered device memory descriptors. It executes the
+image and matching registered device memory descriptors. The index `Expand`
+must take the full `Shape` of a tensor whose proven static extent matches each
+exact update, even when that shape source is shared. It executes the
 original update producers without running Scatter or Slice. The provider
 commits both exact interval sets together before Native advances the cursor.
 
