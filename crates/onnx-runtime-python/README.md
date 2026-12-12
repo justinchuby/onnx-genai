@@ -206,6 +206,11 @@ each NVIDIA component under `nvidia/<component>/lib` on Linux and
 `nvidia/<component>/bin` on Windows before ambient loader paths. This supports
 `nxrt[cuda]` without requiring CUDA toolkit paths.
 
+The CUDA wheel workflow also bundles the CUDA EP plugin in `nxrt_plugins`,
+next to the `nxrt` package.
+The Python binding does not load that bundled plugin yet; provider selection
+and DLPack still use the existing CUDA implementation.
+
 ### GPU tracing (CUPTI) in the CUDA wheel
 
 GPU kernel tracing is enabled by default when the wheel is built with

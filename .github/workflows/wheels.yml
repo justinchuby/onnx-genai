@@ -157,6 +157,11 @@ jobs:
         with:
           package-dir: crates/onnx-runtime-python
           output-dir: wheelhouse
+        env:
+          CIBW_BEFORE_BUILD: 'python "{package}/stage_cuda_plugin.py"'
+
+      - name: Verify CUDA plugin in repaired wheels
+        run: python crates/onnx-runtime-python/stage_cuda_plugin.py --verify wheelhouse
 
       # CUDA and CPU currently share the nxrt distribution name and wheel tag.
       # Keep CUDA artifacts separate until release engineering chooses a distinct
