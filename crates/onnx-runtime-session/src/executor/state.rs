@@ -2278,6 +2278,8 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) lifetime: RunBindingLifetime,
     pub(super) inputs: HashMap<ValueId, ExternalValue>,
     pub(super) outputs: HashMap<ValueId, ExternalValue>,
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub(super) staged_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
 }
 
 /// One persistent (device-bound) I/O binding's identity for capture: its value,
@@ -2310,6 +2312,8 @@ impl<'input> ExternalBindings<'input> {
             lifetime: self.lifetime,
             inputs: self.inputs,
             outputs: self.outputs,
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            staged_tail_full_shapes: Default::default(),
             device_bindings: &[],
             host_inputs: &[],
             parent_sources: None,

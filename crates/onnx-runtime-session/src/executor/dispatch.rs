@@ -1151,6 +1151,21 @@ impl Executor {
             }
         }
 
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        for (&output, shape) in outputs.iter().zip(&mut output_shapes) {
+            if let Some(full) = external.staged_tail_full_shapes.get(&output) {
+                if shape.as_slice() != full {
+                    return Err(SessionError::Internal(format!(
+                        "certified KV output value#{} resolves to {shape:?}, incompatible with its full history shape {full:?}; bind ordinary full output",
+                        output.0
+                    )));
+                }
+                // Only the invocation's mutable output view is compact. The
+                // graph value keeps the ordinary shape used for metadata.
+                shape.clone_from(&external.outputs[&output].shape);
+            }
+        }
+
         // --- Zero-copy view fast path ---------------------------------------
         // Ask the kernel whether its outputs are strided views over its inputs
         // (a layout/movement op such as Slice). If so, record view metadata
@@ -2004,13 +2019,20 @@ fn build_output_bindings<'o>(
             "output value#{} {:?} {:?} with strides {:?} cannot borrow its {len}-byte backing: {cause}; bind storage covering the resolved output layout",
             vid.0, output_dtypes[index], output_shapes[index], out_strides[index]
         )))?;
-        outs.push(TensorMut::new(
+        let output = TensorMut::new(
             DevicePtrMut(ptr),
             output_dtypes[index],
             &output_shapes[index],
             &out_strides[index],
             device,
-        ));
+        );
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        let output = if external.staged_tail_full_shapes.contains_key(&vid) {
+            output.mark_staged_kv_tail_for_test()
+        } else {
+            output
+        };
+        outs.push(output);
     }
     Ok(outs)
 }
