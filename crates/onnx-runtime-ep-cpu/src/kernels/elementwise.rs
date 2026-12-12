@@ -1172,6 +1172,10 @@ unary_factory!(ErfFactory, UnOp::Erf);
 unary_factory!(TanhFactory, UnOp::Tanh);
 
 impl Kernel for UnaryKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity(self.op.name(), inputs, outputs, 1, 1, 1)?;
         let op = self.op;

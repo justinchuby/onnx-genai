@@ -146,6 +146,10 @@ comparison_factory!(LessFactory, Less);
 comparison_factory!(LessOrEqualFactory, LessOrEqual);
 
 impl Kernel for LogicalKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = self.op.name();
         check_arity(name, inputs, outputs, 2, 2, 1)?;
@@ -217,6 +221,10 @@ impl Kernel for EqualKernel {
 }
 
 impl Kernel for ComparisonKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = self.comparison.name();
         check_arity(name, inputs, outputs, 2, 2, 1)?;

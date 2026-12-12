@@ -53,6 +53,10 @@ fn strided_offset(flat: usize, shape: &[usize], strides: &[i64]) -> isize {
 }
 
 impl Kernel for ConcatKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.is_empty() {
             return Err(EpError::KernelFailed(

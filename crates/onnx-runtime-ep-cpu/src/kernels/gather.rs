@@ -123,6 +123,10 @@ impl KernelFactory for GatherFactory {
 }
 
 impl Kernel for GatherKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Gather", inputs, outputs, 2, 2, 1)?;
         let data = &inputs[0];

@@ -109,6 +109,10 @@ macro_rules! dispatch_integer {
 }
 
 impl Kernel for BitwiseKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = self.op.name();
         check_arity(name, inputs, outputs, 2, 2, 1)?;

@@ -26,6 +26,10 @@ impl KernelFactory for SliceFactory {
 }
 
 impl Kernel for SliceKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn may_produce_views(&self, _input_dtypes: &[onnx_runtime_ir::DataType]) -> bool {
         true
     }

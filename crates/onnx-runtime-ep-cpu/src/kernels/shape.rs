@@ -33,6 +33,10 @@ impl KernelFactory for ShapeFactory {
 }
 
 impl Kernel for ShapeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Shape", inputs, outputs, 1, 1, 1)?;
         if outputs[0].dtype != DataType::Int64 {
