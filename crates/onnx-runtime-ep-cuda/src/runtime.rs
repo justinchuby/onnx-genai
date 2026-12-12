@@ -676,6 +676,26 @@ fn shared_context(ordinal: u32) -> Result<Arc<CudaContext>> {
     Ok(context)
 }
 
+/// Fence the selected primary context's legacy stream, then optionally inspect
+/// a live foreign allocation. No compute runtime or graph is constructed.
+pub fn fence_legacy_stream(
+    ordinal: u32,
+    range: Option<(usize, usize)>,
+) -> Result<()> {
+    let context = shared_context(ordinal)?;
+    context
+        .bind_to_thread()
+        .map_err(|e| driver_err("bind CUDA primary context for legacy-stream fence", e))?;
+    let _section = capture_gate::synchronizing_section();
+    // CUDA defines a null stream as the bound context's legacy stream here.
+    unsafe { cudarc::driver::result::stream::synchronize(std::ptr::null_mut()) }
+        .map_err(|e| driver_err("fence CUDA legacy stream; retire the producer only after completion is proven", e))?;
+    if let Some((address, bytes)) = range {
+        validate_bound_foreign_device_range(&context, address as CUdeviceptr, bytes)?;
+    }
+    Ok(())
+}
+
 fn positive_attribute(context: &CudaContext, attribute: CUdevice_attribute) -> Option<u32> {
     context
         .attribute(attribute)
@@ -3080,6 +3100,12 @@ impl CudaRuntime {
     /// Check allocation metadata only; this neither retains the producer nor
     /// orders its work, and must not be used as an import by itself.
     pub(crate) fn validate_foreign_device_range(&self, ptr: CUdeviceptr, len: usize) -> Result<()> {
+        self.bind()?;
+        validate_bound_foreign_device_range(&self.context, ptr, len)
+    }
+}
+
+fn validate_bound_foreign_device_range(context: &CudaContext, ptr: CUdeviceptr, len: usize) -> Result<()> {
         use cudarc::driver::sys as cu;
 
         if ptr == 0 || len == 0 {
@@ -3087,7 +3113,6 @@ impl CudaRuntime {
                 "CUDA foreign buffer requires a non-null pointer and nonzero byte extent; handle empty tensors separately".into(),
             ));
         }
-        self.bind()?;
         let mut owner: cu::CUcontext = std::ptr::null_mut();
         let mut memory_type = 0u32;
         // These driver queries inspect metadata without dereferencing the address.
@@ -3113,7 +3138,7 @@ impl CudaRuntime {
             })?;
         }
         check_foreign_device_range(
-            owner == self.context.cu_ctx(),
+            owner == context.cu_ctx(),
             memory_type == cu::CUmemorytype::CU_MEMORYTYPE_DEVICE as u32,
             ptr,
             len,
@@ -3128,6 +3153,7 @@ impl CudaRuntime {
         )
     }
 
+impl CudaRuntime {
     /// Block until all submitted work on the EP's dedicated stream completes.
     ///
     /// Deferred by default (eager decode is made consistent with the captured

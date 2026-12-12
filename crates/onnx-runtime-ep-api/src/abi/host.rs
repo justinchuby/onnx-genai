@@ -1840,7 +1840,7 @@ unsafe extern "C" fn host_get_ep_api() -> *const ort::OrtEpApi {
     ort_ep_api()
 }
 
-unsafe extern "C" fn host_create_status(
+pub(super) unsafe extern "C" fn host_create_status(
     code: ort::OrtErrorCode,
     msg: *const c_char,
 ) -> *mut ort::OrtStatus {

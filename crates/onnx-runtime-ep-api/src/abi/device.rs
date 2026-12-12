@@ -2186,9 +2186,25 @@ mod tests {
                     .unwrap()
                     .success()
             );
-            let library = unsafe { libloading::Library::new(&dylib) }.unwrap();
+            let transport = unsafe { super::super::PluginLibrary::open(&dylib) }.unwrap();
             std::fs::remove_file(&dylib).unwrap();
-            let image = super::super::code::NativeCodeImage::new(library);
+            let retained = transport.clone();
+            drop(transport);
+            let range = |address, bytes| {
+                Some((std::num::NonZeroUsize::new(address).unwrap(),
+                      std::num::NonZeroUsize::new(bytes).unwrap()))
+            };
+            retained.fence_cuda_legacy_stream(3, None).unwrap();
+            retained.fence_cuda_legacy_stream(3, range(42, 4)).unwrap();
+            assert!(retained.fence_cuda_legacy_stream(3, range(42, 5)).unwrap_err().to_string()
+                .contains("outside the selected primary context"));
+            assert!(retained.fence_cuda_legacy_stream(2, None).unwrap_err().to_string()
+                .contains("could not be fenced"));
+            let image = retained.image.clone();
+            let mut missing = retained;
+            missing.image = super::super::code::NativeCodeImage::current_process();
+            assert!(missing.fence_cuda_legacy_stream(3, None).unwrap_err().to_string()
+                .contains("fence v1 unavailable"));
             for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 let mut exact = runtime(&mut factory, &mut ep, boundary());
