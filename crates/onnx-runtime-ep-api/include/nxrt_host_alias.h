@@ -10,8 +10,9 @@ struct OrtNodeComputeInfo;
  * dense Host allocation, actual writes on success AND failure are limited
  * to [slot, slot + rows) on axis, independently in each outer slab.
  * The slot is the verified scalar value of the named slot tensor.
- * Upon return from Compute, including failure, no operation can still
- * write through the allocation. Other results decline.
+ * Upon return from Compute, including failure, all reads and writes
+ * through this loan must be complete. The plugin cannot access the
+ * allocation again without a new loan. Other results decline.
  * The plugin must decline if its strategy or fallback cannot maintain
  * this contract. The query itself may not mutate or execute the plan.
  * Names are borrowed NUL-terminated UTF-8 and valid for the call only.

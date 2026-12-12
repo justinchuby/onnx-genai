@@ -1,6 +1,7 @@
 //! Once-resolved native state facts lowered from the canonical workflow.
 use super::*;
 use onnx_genai_metadata::{LiteralValue, ShapeRecurrence, StateKind, StateUpdate, TensorDimension};
+use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
@@ -18,14 +19,27 @@ enum SeedBytes {
     Scalar(Vec<u8>),
     Elements(Tensor),
 }
+
+fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> {
+    let uses = graph.value(input).consumers.uses();
+    let &[(consumer, slot)] = uses.as_slice() else {
+        return None;
+    };
+    // Positional uses omit both graph returns and reads through lexical capture.
+    if graph.outputs.contains(&input)
+        || graph
+            .captured_inputs_by_node()
+            .values()
+            .any(|captures| captures.contains(&input))
+    {
+        return None;
+    }
+    Some((consumer, slot))
+}
+
 // Admit only an actual compiled partition whose state output is a Scatter
 // of its own input. The only source of indices is the decoder's position port.
-fn fixed_slot_partition(
-    graph: &onnx_runtime_ir::Graph,
-    past: &str,
-    present: &str,
-    positions: &str,
-) -> Option<()> {
+fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
     let past_id = graph
         .inputs
         .iter()
@@ -37,8 +51,7 @@ fn fixed_slot_partition(
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
     let producer = graph.value(present_id).producer?;
-    let consumers = &graph.value(past_id).consumers;
-    if consumers.len() != 1 || !consumers.uses().iter().any(|&(id, _)| id == producer) {
+    if private_incoming_use(graph, past_id)?.0 != producer {
         return None;
     }
     let body = onnx_runtime_session::plugin_shape_graph(graph.node(producer))?;
@@ -64,12 +77,7 @@ fn fixed_slot_partition(
     .then_some(())
 }
 
-fn fixed_slot_body(
-    body: &onnx_runtime_ir::Graph,
-    input: onnx_runtime_ir::ValueId,
-    output: onnx_runtime_ir::ValueId,
-    positions: &str,
-) -> Option<()> {
+fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &str) -> Option<()> {
     use onnx_runtime_ir::Attribute;
 
     let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
@@ -85,8 +93,7 @@ fn fixed_slot_body(
     }
     // All other consumers must read the outgoing state. Aliasing could
     // otherwise expose overwritten rows to a reader of the previous version.
-    let incoming = body.value(input);
-    if incoming.consumers.uses() != [(scatter.id, 0)] || body.outputs.contains(&input) {
+    if private_incoming_use(body, input)? != (scatter.id, 0) {
         return None;
     }
     let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
@@ -644,9 +651,9 @@ impl NativeDecodeSession {
 #[cfg(test)]
 mod fixed_slot_tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId, static_shape};
+    use onnx_runtime_ir::{Attribute, GraphAttribute, Node, static_shape};
 
-    fn scatter_graph() -> (Graph, onnx_runtime_ir::ValueId, onnx_runtime_ir::ValueId) {
+    fn scatter_graph() -> (Graph, ValueId, ValueId) {
         let mut body = Graph::new();
         body.opset_imports.insert(String::new(), 29);
         let past = body.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 1]));
@@ -720,6 +727,54 @@ mod fixed_slot_tests {
             vec![old_reader],
         ));
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+    }
+
+    #[test]
+    fn fixed_slot_scatter_rejects_lexical_reads_of_the_incoming_version() {
+        let (mut body, past, present) = scatter_graph();
+        let condition = body.create_named_value("condition", DataType::Bool, static_shape([]));
+        let observed = body.create_value(DataType::Float32, static_shape([1, 1, 4, 1]));
+        body.add_input(condition);
+        body.add_output(observed);
+        let reader = body.insert_node(Node::new(
+            NodeId(3),
+            "If",
+            vec![Some(condition)],
+            vec![observed],
+        ));
+        let branch = |captured| {
+            let mut graph = Graph::new();
+            let captured =
+                graph.create_named_value(captured, DataType::Float32, static_shape([1, 1, 4, 1]));
+            let out = graph.create_value(DataType::Float32, static_shape([1, 1, 4, 1]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(captured)],
+                vec![out],
+            ));
+            graph.add_output(out);
+            graph
+        };
+        for name in ["then_branch", "else_branch"] {
+            body.subgraphs
+                .insert((reader, GraphAttribute::single(name)), branch("present"));
+        }
+        assert!(fixed_slot_body(&body, past, present, "positions").is_some());
+
+        body.subgraphs.insert(
+            (reader, GraphAttribute::single("then_branch")),
+            branch("past"),
+        );
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+    }
+
+    #[test]
+    fn fixed_slot_incoming_version_cannot_be_returned_by_its_graph() {
+        let (mut graph, past, _) = scatter_graph();
+        assert!(private_incoming_use(&graph, past).is_some());
+        graph.add_output(past);
+        assert!(private_incoming_use(&graph, past).is_none());
     }
 
     #[cfg(unix)]
