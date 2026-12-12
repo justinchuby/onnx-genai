@@ -84,10 +84,70 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
     Ok(())
 }
 
+/// Specialize an audit copy at one externally supplied INT64 position row.
+#[cfg(feature = "resident-kv-diagnostics")]
+pub fn resident_audit_one_row(graph: &Graph, port: onnx_runtime_ir::ValueId) -> Result<Graph> {
+    let invalid = SessionError::InvalidDimensionOverrides;
+    let value = graph.try_value(port).ok_or_else(|| {
+        invalid(format!(
+            "position port {port:?} is not live; supply a partition input"
+        ))
+    })?;
+    let Some(name) = &value.name else {
+        return Err(invalid(format!(
+            "position port {port:?} is unnamed; supply a named partition input"
+        )));
+    };
+    if !graph.inputs.contains(&port)
+        || value.tensor_dtype() != Some(onnx_runtime_ir::DataType::Int64)
+        || !matches!(
+            value.tensor_shape().map(Vec::as_slice),
+            Some([Dim::Static(1), _])
+        )
+    {
+        return Err(invalid(format!(
+            "position port {name:?} must be an INT64 partition input with shape [1, rows]"
+        )));
+    }
+    let mut body = graph.clone();
+    apply(&mut body, &[(name.clone(), 1, 1)])?;
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use onnx_runtime_ir::{DataType, SymbolId};
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[test]
+    fn resident_one_row_uses_only_the_position_binding() {
+        let mut graph = Graph::new();
+        let rows = graph.intern_symbol("rows");
+        let other = graph.intern_symbol("other");
+        let position = graph.create_named_value(
+            "position",
+            DataType::Int64,
+            vec![Dim::Static(1), Dim::Symbolic(rows)],
+        );
+        graph.add_input(position);
+        let update = graph.create_value(
+            DataType::Float16,
+            vec![Dim::Symbolic(rows), Dim::Symbolic(other)],
+        );
+        let copy = resident_audit_one_row(&graph, position).unwrap();
+        assert_eq!(
+            copy.value(update).shape,
+            [Dim::Static(1), Dim::Symbolic(other)]
+        );
+        assert_eq!(
+            graph.value(update).shape,
+            [Dim::Symbolic(rows), Dim::Symbolic(other)]
+        );
+        assert!(resident_audit_one_row(&graph, update).is_err());
+        graph.symbol_constraints.get_mut(&rows).unwrap().min = Some(2);
+        assert!(resident_audit_one_row(&graph, position).is_err());
+    }
 
     #[test]
     fn specialization_is_consistent_and_atomic() {

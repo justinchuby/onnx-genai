@@ -924,11 +924,33 @@ fn compute_and_flush(
 enum SubmissionInput<'a> {
     Staged(HostOrtValue),
     Resident(&'a HostOrtValue),
+    IntervalFixture(IntervalFixtureBind),
 }
 
-enum SubmissionCompletion {
+enum SubmissionCompletion<'a> {
     Readback(Vec<HostOrtValue>),
     Resident,
+    IntervalFixture(Option<IntervalFixtureWrite<'a>>),
+}
+
+type IntervalFixtureWrite<'a> = Box<dyn FnOnce(&HostOrtValue) -> Result<()> + 'a>;
+
+type IntervalFixtureBind = Box<dyn FnOnce(*const c_void) -> Result<IntervalFixtureUnbind>>;
+
+pub(super) struct IntervalFixtureUnbind(
+    pub(super) Box<dyn FnMut()>,
+    pub(super) Option<Box<dyn std::any::Any>>,
+);
+
+impl Drop for IntervalFixtureUnbind {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+pub(super) enum IntervalFixtureInput<'a> {
+    Host(&'a [u8]),
+    Device(IntervalFixtureBind),
 }
 
 fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
@@ -943,10 +965,11 @@ fn submit(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<SubmissionInput<'_>>,
-    mut completion: SubmissionCompletion,
+    mut completion: SubmissionCompletion<'_>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
+    let interval_fixture = matches!(completion, SubmissionCompletion::IntervalFixture(_));
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut quarantined = boundary.quarantined.lock().map_err(|_| {
@@ -960,7 +983,7 @@ fn submit(
         ));
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!readback || contract.output_count() > 1) {
+    if stream.is_none() && ((!readback && !interval_fixture) || contract.output_count() > 1) {
         return Err(kernel_error(
             "resident or multiple-output execution requires a stream-aware plugin with Flush",
         ));
@@ -990,6 +1013,7 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
+    let mut bindings = Vec::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
             SubmissionInput::Resident(value) => {
@@ -1003,6 +1027,11 @@ fn submit(
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
+            }
+            SubmissionInput::IntervalFixture(bind) => {
+                let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
+                bindings.push(bind(buffer.token.cast_const())?);
+                spec.value(HostOrtValueStorage::Resident(Rc::new(buffer)))?
             }
         };
         device_inputs.push(Some(value));
@@ -1071,12 +1100,21 @@ fn submit(
                 )?;
             }
         }
+        if let SubmissionCompletion::IntervalFixture(write) = &mut completion {
+            write.take().expect("one interval fixture callback")(&written[0])?;
+        }
         Ok(())
     })();
     if let Err(error) = submitted {
+        // Clear thread-local bindings, but keep their backing leases alive.
+        let lease_owners = bindings
+            .iter_mut()
+            .filter_map(|binding| binding.1.take())
+            .collect::<Vec<_>>();
+        drop(bindings);
         return Err(quarantine_submission(
             &mut quarantined,
-            (state, context, transfer, uploads, completion),
+            (state, context, transfer, uploads, completion, lease_owners),
             error,
         ));
     }
@@ -1087,8 +1125,276 @@ fn submit(
     drop(transfer);
     Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
+        SubmissionCompletion::IntervalFixture(_) => Vec::new(),
         SubmissionCompletion::Resident => context.take_device_outputs(),
     })
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(super) struct FixtureWriteInterval {
+    pub(super) source: usize,
+    pub(super) start: usize,
+    pub(super) bytes: usize,
+}
+
+#[cfg(test)]
+pub(super) fn execute_interval_fixture(
+    shared: &Arc<PluginKernelShared>,
+    inputs: Vec<IntervalFixtureInput<'_>>,
+    target_shape: &[usize],
+    axis: usize,
+    start: usize,
+    write: impl FnOnce(&HostOrtValue, &[FixtureWriteInterval]) -> Result<()>,
+) -> Result<()> {
+    let contract = shared
+        .device_contract
+        .as_ref()
+        .ok_or_else(|| kernel_error("compile a Device plan before running the interval fixture"))?;
+    let [output] = contract.outputs.as_slice() else {
+        return Err(kernel_error("the interval fixture requires one output"));
+    };
+    if contract.inputs.len() != inputs.len() {
+        return Err(kernel_error("bind every compiled interval fixture input"));
+    }
+    if inputs
+        .iter()
+        .filter(|input| matches!(input, IntervalFixtureInput::Device(_)))
+        .count()
+        > 1
+    {
+        return Err(kernel_error(
+            "bind at most one fixture read lease per invocation",
+        ));
+    }
+    if target_shape.len() != 4 || axis != 2 || output.dtype != DataType::Float32 {
+        return Err(kernel_error(
+            "the interval-set fixture requires a float32 BNSH sequence slice along axis 2",
+        ));
+    }
+    let mut expected = target_shape.to_vec();
+    let extent = checked_expected_bytes(output.dtype, target_shape)
+        .ok_or_else(|| kernel_error("resident target extent overflows; reduce the target shape"))?;
+    let rows = *output
+        .shape
+        .get(axis)
+        .ok_or_else(|| kernel_error("select a write axis present in the compiled output"))?;
+    let target_rows = *expected
+        .get(axis)
+        .ok_or_else(|| kernel_error("select a write axis present in the resident target"))?;
+    expected[axis] = rows;
+    if expected != output.shape
+        || rows == 0
+        || start.checked_add(rows).is_none_or(|end| end > target_rows)
+    {
+        return Err(kernel_error(
+            "bind an in-bounds slice matching the compiled output shape",
+        ));
+    }
+    let heads = target_shape[..axis].iter().product::<usize>();
+    let stride = output.len / heads / rows;
+    let chunk = rows * stride;
+    let intervals = (0..heads)
+        .map(|head| FixtureWriteInterval {
+            source: head * chunk,
+            start: (head * target_rows + start) * stride,
+            bytes: chunk,
+        })
+        .collect::<Vec<_>>();
+    if intervals.is_empty()
+        || stride == 0
+        || intervals.iter().any(|interval| {
+            interval.bytes % 4 != 0
+                || interval.start % 4 != 0
+                || interval.start > extent
+                || interval.bytes > extent - interval.start
+        })
+        || intervals
+            .windows(2)
+            .any(|pair| pair[0].start + pair[0].bytes > pair[1].start)
+    {
+        return Err(kernel_error(
+            "resident interval set must be aligned, disjoint, and in bounds",
+        ));
+    }
+    let inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .map(|(source, input)| match input {
+            IntervalFixtureInput::Host(bytes) if bytes.len() == source.len => {
+                stage_input(source, bytes)
+            }
+            IntervalFixtureInput::Host(_) => Err(kernel_error(
+                "bind Host bytes matching the compiled input extent",
+            )),
+            IntervalFixtureInput::Device(bind) => Ok(SubmissionInput::IntervalFixture(bind)),
+        })
+        .collect::<Result<_>>()?;
+    submit(
+        shared,
+        contract,
+        inputs,
+        SubmissionCompletion::IntervalFixture(Some(Box::new(move |value| {
+            write(value, &intervals)
+        }))),
+        |_| unreachable!("interval fixture cannot perform a readback"),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn read_interval_fixture(
+    shared: &Arc<PluginKernelShared>,
+    bind: IntervalFixtureBind,
+) -> Result<Vec<u8>> {
+    read_interval_fixture_inputs(shared, vec![IntervalFixtureInput::Device(bind)], || Ok(()))
+}
+
+pub(super) fn read_interval_fixture_inputs(
+    shared: &Arc<PluginKernelShared>,
+    inputs: Vec<IntervalFixtureInput<'_>>,
+    before_readback: impl FnOnce() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let contract = shared
+        .device_contract
+        .as_ref()
+        .ok_or_else(|| kernel_error("compile a Device reader for the interval fixture"))?;
+    let [output] = contract.outputs.as_slice() else {
+        return Err(kernel_error("bind a single Device reader output"));
+    };
+    if contract.inputs.len() != inputs.len() {
+        return Err(kernel_error(
+            "bind every input of the compiled fixture reader",
+        ));
+    }
+    let inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .map(|(spec, input)| match input {
+            IntervalFixtureInput::Host(bytes) if bytes.len() == spec.len => {
+                stage_input(spec, bytes)
+            }
+            IntervalFixtureInput::Host(_) => {
+                Err(kernel_error("bind the exact Host reader input extent"))
+            }
+            IntervalFixtureInput::Device(bind) => Ok(SubmissionInput::IntervalFixture(bind)),
+        })
+        .collect::<Result<_>>()?;
+    let staging = output.value(HostOrtValueStorage::Staging(HostStaging::new(output)?))?;
+    let results = submit(
+        shared,
+        contract,
+        inputs,
+        SubmissionCompletion::Readback(vec![staging]),
+        |_| before_readback(),
+    )?;
+    let HostOrtValueStorage::Staging(bytes) = &results[0].storage else {
+        unreachable!("the fixture reader owns private Host staging");
+    };
+    // SAFETY: `results` owns the staging allocation and readback initialized it.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+}
+
+pub(super) fn fp16_prefix_reader_layout(
+    shared: &Arc<PluginKernelShared>,
+    physical: [i32; 3],
+) -> Result<(i32, usize)> {
+    let fail = || {
+        kernel_error(format!(
+            "bind a single-output FP16 Attention reader whose K/V shapes match the registered BNSH geometry {physical:?}"
+        ))
+    };
+    let contract = shared.device_contract.as_ref().ok_or_else(fail)?;
+    let ([key, value, mask, query], [output]) =
+        (contract.inputs.as_slice(), contract.outputs.as_slice())
+    else {
+        return Err(fail());
+    };
+    let [1, heads, rows, width] = key.shape.as_slice() else {
+        return Err(fail());
+    };
+    let [1, query_heads, 1, query_width] = query.shape.as_slice() else {
+        return Err(fail());
+    };
+    if key.dtype != DataType::Float16
+        || value.dtype != DataType::Float16
+        || query.dtype != DataType::Float32
+        || output.dtype != DataType::Float32
+        || output.shape != query.shape
+        || mask.dtype != DataType::Uint8
+        || mask.shape != [1, 1, 1, *rows]
+        || key.shape != value.shape
+        || *query_width != *width
+        || *heads == 0
+        || *rows == 0
+        || *query_heads == 0
+        || *query_heads % *heads != 0
+        || usize::try_from(physical[0]) != Ok(*heads)
+        || usize::try_from(physical[2]) != Ok(*width)
+        || usize::try_from(physical[1]).is_ok_and(|capacity| capacity < *rows)
+        || physical[1] <= 0
+        || *width % 2 != 0
+    {
+        return Err(fail());
+    }
+    Ok((i32::try_from(*rows).map_err(|_| fail())?, query.len))
+}
+
+pub(super) fn fp16_fixture_same_device(
+    a: &Arc<PluginKernelShared>,
+    b: &Arc<PluginKernelShared>,
+) -> bool {
+    Arc::ptr_eq(&a.runtime.lib, &b.runtime.lib)
+        && a.runtime
+            .device
+            .as_ref()
+            .and_then(|d| memory_info::identity(d.info))
+            .is_some_and(|identity| {
+                b.runtime
+                    .device
+                    .as_ref()
+                    .and_then(|d| memory_info::identity(d.info))
+                    == Some(identity)
+            })
+}
+
+pub(super) fn fixture_is_quarantined(shared: &Arc<PluginKernelShared>) -> bool {
+    shared
+        .runtime
+        .device
+        .as_ref()
+        .is_some_and(|device| device.quarantined.lock().map_or(true, |guard| *guard))
+}
+
+pub(super) fn with_fp16_prefix_producer(
+    shared: &Arc<PluginKernelShared>,
+    shape: [usize; 4],
+    input: &[u8],
+    append: impl FnOnce(&HostOrtValue) -> Result<()>,
+) -> Result<()> {
+    let fail = || kernel_error("bind the exact FP16 compiled update producer and packed source");
+    let contract = shared.device_contract.as_ref().ok_or_else(fail)?;
+    let ([source], [update]) = (contract.inputs.as_slice(), contract.outputs.as_slice()) else {
+        return Err(fail());
+    };
+    if [source, update]
+        .iter()
+        .any(|spec| spec.dtype != DataType::Float16 || spec.shape != shape)
+        || input.len() != source.len
+    {
+        return Err(fail());
+    }
+    submit(
+        shared,
+        contract,
+        vec![stage_input(source, input)?],
+        SubmissionCompletion::IntervalFixture(Some(Box::new(append))),
+        |_| Ok(()),
+    )
+    .map(|_| ())
 }
 
 pub(super) fn execute_to_device(

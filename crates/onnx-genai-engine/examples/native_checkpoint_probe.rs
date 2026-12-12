@@ -137,6 +137,8 @@ fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let mut resident_position = None;
     let mut rollback_check = false;
     let mut kv_storage = None;
     let mut benchmark = None;
@@ -170,6 +172,15 @@ fn main() -> anyhow::Result<()> {
             }
             Some("--plan-only") => {
                 plan_only = true;
+                args.remove(0);
+            }
+            #[cfg(feature = "resident-kv-diagnostics")]
+            Some("--resident-one-row") => {
+                ensure!(
+                    args.len() >= 2 && resident_position.is_none(),
+                    "--resident-one-row requires one exact INT64 position input name"
+                );
+                resident_position = Some(args.remove(1));
                 args.remove(0);
             }
             Some("--last-logits") => {
@@ -313,6 +324,11 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         !plan_only || benchmark.is_none(),
         "--plan-only and --benchmark are mutually exclusive"
+    );
+    #[cfg(feature = "resident-kv-diagnostics")]
+    ensure!(
+        resident_position.is_none() || plan_only,
+        "--resident-one-row is a diagnostic; use it with --plan-only"
     );
     if offload_graph {
         ensure!(
@@ -467,8 +483,44 @@ fn main() -> anyhow::Result<()> {
     }
     // Retain actual claim boundaries, not inferred device labels. A consumer
     // can audit packed source/consumer co-location before permitting forward.
+    #[cfg(feature = "resident-kv-diagnostics")]
+    if let Some(name) = resident_position.as_deref() {
+        let mut matched = false;
+        for (id, node) in graph.nodes.iter() {
+            let Some(source) = onnx_runtime_session::plugin_shape_graph(node) else {
+                continue;
+            };
+            let Some(&port) = source
+                .inputs
+                .iter()
+                .find(|&&port| source.value(port).name.as_deref() == Some(name))
+            else {
+                continue;
+            };
+            matched = true;
+            let specialized = onnx_runtime_session::resident_audit_one_row(source, port)
+                .with_context(|| {
+                    format!("specialize position port {name:?} in partition {}", id.0)
+                })?;
+            for report in
+                onnx_runtime_ep_api::abi::audit_resident_update_extents(&specialized, Some(port))
+            {
+                eprintln!("resident one-row audit partition {}: {report}", id.0);
+            }
+        }
+        ensure!(
+            matched,
+            "no plugin partition exposes position input {name:?}; use the original compiled position port name"
+        );
+    }
     let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
         let source = onnx_runtime_session::plugin_shape_graph(node)?;
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if plan_only {
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source, None) {
+                eprintln!("resident extent audit partition {}: {report}", id.0);
+            }
+        }
         let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
             let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
                 Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(

@@ -253,6 +253,70 @@ allocations and its Compute state within the sole output's readback dependency.
 This readback is not a device-wide fence. Governed execution resources and
 borrowed Host scratch are not supported in this profile.
 
+The opt-in `mlx_native_onnx_scatter_admission_roundtrip` test is separate from
+the public profile. It requires matching full-width BNSH `ScatterElements`
+positions for K and V, compiles each Scatter followed by its proven row-interval
+Slice, and submits the exact packed rows through a feature-only Metal writer.
+It does not eliminate full Scatter materialization, establish a production
+K/V owner transaction, or advertise resident cache writes to ordinary plugins.
+
+The separate test-only paired append fixture recognizes a shared position
+`Unsqueeze`, an `Expand` driven by each update's `Shape`, and terminal
+full-width BNSH replacement Scatters. It executes only the two compiled
+update producers, sends their exact intervals to two distinct dedicated
+owners in one Metal command, and publishes both only after matching the
+command receipt. A second append uses the same owners; an uncertain commit
+quarantines both. This does not register a production capability or expand
+the public Device profile.
+
+`PluginResidentKv::compile` is a separate opt-in entry point. It negotiates
+`nxrt_get_resident_kv_api(2)` from `nxrt_resident_kv.h`; ordinary plugin
+dispatch never invokes it. The profile fixes a batch-one FP16 BNSH pair,
+proves shared contiguous ScatterElements positions, and binds the exact two
+compiled update ports and allowed reader ports from the same pinned provider
+image and matching registered device memory descriptors. The index `Expand`
+must take the full `Shape` of a tensor whose proven static extent matches each
+exact update, even when that shape source is shared. It executes the
+original update producers without running Scatter or Slice. The provider
+commits both exact interval sets together before Native advances the cursor.
+
+Only a certified single-output ONNX Attention v25 reader can lease the full
+committed prefix at the physical per-head stride. FP32 Q and accumulation
+use explicit K/V Casts; visibility becomes Bool inside the reader. Past/present
+and diagnostic outputs are excluded. An unsubmitted append preserves the
+cursor and contents; an uncertain append or reader disables both owners.
+Reader quarantine clears invocation bindings but pins both leases. Missing
+capability or a declined binding leaves ordinary plugin dispatch available.
+This opt-in API does not wire a decoder automatically or eliminate the
+full-prefix FP32 Cast materialization.
+
+Pass the **whole run's** maximum logical row count to `compile`. The
+static route admits at most 16 readers and requires one exact reader for
+every reachable committed length, in increasing order. A long run, an
+uncovered length, or a plugin that cannot prove a complete body returns
+`Ok(None)` before the resident pair is opened. Select ordinary execution
+for the entire run in that case; do not switch caches mid-run. Invalid
+metadata and runtime failures are errors, not fallback signals.
+`step` checks the next reader's visibility and query extents before
+appending, and returns the reader result only after the paired commit.
+
+Build `native_checkpoint_probe` with `native-backend,resident-kv-diagnostics`
+and run it with `--plan-only` to report the exact extent proof for K/V
+writer edges of the original compiled Attention bodies without a forward.
+With `--resident-one-row POSITION_INPUT` it also specializes a copy at one
+row of the named position input and rechecks the extracted writer pair.
+This diagnostic does not establish resident decoder or reader admission.
+
+The provider must declare the physical funding source for its pair before
+opening it. Native reserves two dense FP16 buffer lengths in the model's
+registered KV-cache authority. An unavailable authority or insufficient
+capacity declines before allocation. The resident route does not create
+an ordinary mirror; any simultaneously live ordinary backing must already
+be funded in its own authority and counts against the same process policy.
+Normal close destroys the backing before releasing its grant; uncertainty
+retains the native handle, code, and grant even after the decoder drops.
+Providers exposing only the unfunded v1 evidence ABI are not eligible.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:

@@ -9,6 +9,7 @@ keywords = ["onnx", "session", "inference", "runtime"]
 categories = ["science", "api-bindings"]
 
 [features]
+resident-kv-diagnostics = []
 # Standalone calibration enables complete CPU/target fragment trace qualification.
 expert-cost-calibration = ["onnx-runtime-ep-cpu/tracing"]
 staged-kv-tail-test-probe = ["onnx-runtime-ep-api/staged-kv-tail-test-probe"]

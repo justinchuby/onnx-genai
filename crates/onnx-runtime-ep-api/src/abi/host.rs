@@ -19,6 +19,12 @@ use crate::error::{EpError, Result};
 use crate::provider::EpId;
 use crate::tensor::{TensorMut, TensorView};
 
+mod resident_append_fixture;
+mod resident_prefix;
+#[cfg(feature = "resident-kv-diagnostics")]
+pub use resident_append_fixture::audit_resident_update_extents;
+pub use resident_prefix::PluginResidentKv;
+
 #[repr(C)]
 pub(super) struct HostStatus {
     code: ort::OrtErrorCode,
@@ -5063,12 +5069,17 @@ mod tests {
     }
     struct ScratchProvider {
         pool: onnx_runtime_memory_governor::HostWorkspacePool,
+        domain: Option<crate::resources::ResourceDomain>,
         loans: AtomicUsize,
         returns: AtomicUsize,
         reject_return: std::sync::atomic::AtomicBool,
         quarantined: Mutex<Vec<crate::WorkspaceAllocation>>,
     }
     impl crate::ExecutionProvider for ScratchProvider {
+        fn resource_domain(&self) -> Option<&crate::resources::ResourceDomain> {
+            self.domain.as_ref()
+        }
+
         fn name(&self) -> &str {
             "host_scratch_test"
         }
@@ -5180,12 +5191,691 @@ mod tests {
         let manager = ProcessMemoryManager::new().unwrap();
         let provider = Arc::new(ScratchProvider {
             pool: HostWorkspacePool::governed(&manager, books.clone()).unwrap(),
+            domain: None,
             loans: AtomicUsize::new(0),
             returns: AtomicUsize::new(0),
             reject_return: std::sync::atomic::AtomicBool::new(false),
             quarantined: Mutex::new(Vec::new()),
         });
         (provider, books)
+    }
+
+    pub(super) fn interval_fixture_provider() -> Arc<dyn crate::provider::ExecutionProvider> {
+        scratch_provider(1024).0
+    }
+
+    pub(super) fn funded_interval_fixture_provider(
+        budget: u64,
+    ) -> (
+        Arc<dyn crate::provider::ExecutionProvider>,
+        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    ) {
+        let (mut provider, books) = scratch_provider(budget);
+        let inner = Arc::get_mut(&mut provider).unwrap();
+        let (manager, authority) = inner.pool.registered_funding();
+        let domain = crate::resources::ResourceDomain::new(manager);
+        domain
+            .register_funding(authority.clone(), "resident KV fixture")
+            .unwrap();
+        inner.domain = Some(domain);
+        (provider, books)
+    }
+
+    #[test]
+    #[ignore = "requires the new and old MLX dylibs, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
+    fn mlx_native_onnx_scatter_admission_roundtrip() {
+        use std::rc::Rc;
+
+        use super::super::device::{
+            FixtureWriteInterval as Interval, IntervalFixtureInput, IntervalFixtureUnbind,
+            execute_interval_fixture as write,
+        };
+        use crate::{DevicePtr, DevicePtrMut, Kernel};
+        use onnx_runtime_ir::{DeviceId, TensorData, WeightRef, static_shape};
+
+        #[repr(C)]
+        struct Table {
+            create: unsafe extern "C" fn(usize, *mut u64) -> *mut c_void,
+            destroy: unsafe extern "C" fn(*mut c_void),
+            submit: unsafe extern "C" fn(
+                *mut c_void,
+                *const ort::OrtApi,
+                *const ort::OrtValue,
+                *const Interval,
+                usize,
+                *mut *mut c_void,
+            ) -> i32,
+            scope: unsafe extern "C" fn(
+                *mut c_void,
+                *mut u64,
+                *mut u64,
+                *mut Interval,
+                usize,
+            ) -> usize,
+            wait: unsafe extern "C" fn(*mut c_void) -> i32,
+            release: unsafe extern "C" fn(*mut c_void),
+            snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+            gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
+            acquire_read:
+                unsafe extern "C" fn(*mut c_void, u64, u64, *const Interval, usize) -> *mut c_void,
+            release_read: unsafe extern "C" fn(*mut c_void),
+            bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
+            unbind_read: extern "C" fn(),
+        }
+        type Query = unsafe extern "C" fn() -> *const Table;
+        const SYMBOL: &[u8] = b"nxrt_mlx_onnx_interval_set_fixture_v1\0";
+        const WRITE_SET: [Interval; 2] = [
+            Interval {
+                source: 0,
+                start: 8,
+                bytes: 8,
+            },
+            Interval {
+                source: 8,
+                start: 32,
+                bytes: 8,
+            },
+        ];
+
+        struct Owner {
+            handle: *mut c_void,
+            generation: u64,
+            table: *const Table,
+            _image: Arc<super::super::code::NativeCodeImage>,
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                // SAFETY: Owns this handle and retains its image through destruction.
+                unsafe {
+                    ((*self.table).gate)(self.handle, true);
+                    ((*self.table).destroy)(self.handle);
+                }
+            }
+        }
+        struct Receipt<'a>(&'a Owner, *mut c_void);
+        impl Drop for Receipt<'_> {
+            fn drop(&mut self) {
+                // SAFETY: Owns this receipt and borrows the live table image.
+                unsafe { ((*self.0.table).release)(self.1) };
+            }
+        }
+        struct Lease(Rc<Owner>, *mut c_void);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                // SAFETY: The lease is live and the owner keeps the provider loaded.
+                unsafe { ((*self.0.table).release_read)(self.1) };
+            }
+        }
+
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set NXRT_MLX_PLUGIN_PATH");
+        let old_path =
+            std::env::var_os("NXRT_MLX_OLD_PLUGIN_PATH").expect("set NXRT_MLX_OLD_PLUGIN_PATH");
+        // SAFETY: Both opt-in test paths designate trusted pinned MLX dylibs.
+        let old = unsafe { libloading::Library::new(&old_path) }.unwrap();
+        assert!(unsafe { old.get::<Query>(SYMBOL) }.is_err());
+        let library = unsafe {
+            super::super::PluginLibrary::open(Path::new(&path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let shape = [1, 2, 1, 2];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let (host, _) = scratch_provider(1024);
+        let (claim, consumer_kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+            &graph,
+            None,
+            &library,
+            None,
+            "resident interval fixture",
+            host.clone(),
+        )
+        .unwrap();
+        assert_eq!(claim.node_ids, [NodeId(0)]);
+        let input: Vec<u8> = [1.0_f32, -2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        let full = [1, 2, 3, 2];
+        let mut scatter = Graph::new();
+        scatter.opset_imports.insert(String::new(), 18);
+        for (id, label) in [(NodeId(0), "key"), (NodeId(1), "value")] {
+            let data = scatter.create_named_value(
+                format!("{label}_history"),
+                DataType::Float32,
+                static_shape(full),
+            );
+            let indices = scatter.create_named_value(
+                format!("{label}_positions"),
+                DataType::Int64,
+                static_shape(shape),
+            );
+            let updates = scatter.create_named_value(
+                format!("{label}_updates"),
+                DataType::Float32,
+                static_shape(shape),
+            );
+            let output = scatter.create_named_value(
+                format!("{label}_result"),
+                DataType::Float32,
+                static_shape(full),
+            );
+            for port in [data, indices, updates] {
+                scatter.add_input(port);
+            }
+            scatter.add_output(output);
+            let mut node = Node::new(
+                id,
+                "ScatterElements",
+                vec![Some(data), Some(indices), Some(updates)],
+                vec![output],
+            );
+            node.attributes.insert("axis".into(), Attribute::Int(2));
+            scatter.insert_node(node);
+        }
+        // Only direct, immutable-for-this-invocation full-width input bindings
+        // qualify. Slice is projected from the same Scatter node, not its updates.
+        let project = |graph: &Graph,
+                       positions: [&[i64]; 2],
+                       update_bytes: [&[u8]; 2],
+                       next: usize,
+                       available: bool| {
+            if !available
+                || positions[0] != positions[1]
+                || graph.nodes.len() != 2
+                || graph.outputs.len() != 2
+                || graph.inputs.len() != 6
+            {
+                return None;
+            }
+            let specs = |id| {
+                let value = graph.value(id);
+                Some((value.tensor_dtype()?, value.tensor_shape()?))
+            };
+            let mut projected = Vec::new();
+            let mut geometry = None;
+            for (index, &output) in graph.outputs.iter().enumerate() {
+                let id = graph.value(output).producer?;
+                let node = graph.node(id);
+                let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice() else {
+                    return None;
+                };
+                if node.op_type != "ScatterElements"
+                    || !node.is_default_domain()
+                    || !node.overload.is_empty()
+                    || !graph.effective_opset(node).is_some_and(|v| v >= 13)
+                    || node.outputs != [Some(output)]
+                    || !matches!(node.attr("axis"), Some(Attribute::Int(2 | -2)))
+                    || node.attributes.len() != 1
+                    || graph.inputs[index * 3..index * 3 + 3] != [*data, *indices, *updates]
+                {
+                    return None;
+                }
+                let (DataType::Float32, target) = specs(*data)? else {
+                    return None;
+                };
+                let (DataType::Float32, tail) = specs(*updates)? else {
+                    return None;
+                };
+                if specs(output)? != (DataType::Float32, target)
+                    || specs(*indices)? != (DataType::Int64, tail)
+                {
+                    return None;
+                }
+                let [
+                    Dim::Static(b),
+                    Dim::Static(n),
+                    Dim::Static(s),
+                    Dim::Static(h),
+                ] = target.as_slice()
+                else {
+                    return None;
+                };
+                let [tb, tn, Dim::Static(rows), th] = tail.as_slice() else {
+                    return None;
+                };
+                let (b, n, s, h, rows) = (*b, *n, *s, *h, *rows);
+                let end = next.checked_add(rows)?;
+                if tb != &target[0]
+                    || tn != &target[1]
+                    || th != &target[3]
+                    || b == 0
+                    || n == 0
+                    || h == 0
+                    || rows == 0
+                    || end > s
+                    || positions[index].len()
+                        != b.checked_mul(n)?.checked_mul(rows)?.checked_mul(h)?
+                    || update_bytes[index].len()
+                        != positions[index].len().checked_mul(size_of::<f32>())?
+                    || positions[index]
+                        .iter()
+                        .enumerate()
+                        .any(|(lane, &position)| {
+                            usize::try_from(position).ok() != Some(next + lane / h % rows)
+                        })
+                    || geometry
+                        .replace(([b, n, s, h], rows))
+                        .is_some_and(|previous| previous != ([b, n, s, h], rows))
+                {
+                    return None;
+                }
+                projected.push((id, [*data, *indices, *updates], output, tail));
+            }
+            let (target, rows) = geometry?;
+            let projections = projected
+                .into_iter()
+                .map(|(id, ports, output, tail)| {
+                    let mut body = graph.isolate_region(&[id], &ports, &[output]).ok()?;
+                    let slice_args = [next, next.checked_add(rows)?, 2]
+                        .into_iter()
+                        .zip(["starts", "ends", "axes"])
+                        .map(|(number, name)| {
+                            let port =
+                                body.create_named_value(name, DataType::Int64, static_shape([1]));
+                            body.set_initializer(
+                                port,
+                                WeightRef::Inline(
+                                    TensorData::from_raw(
+                                        DataType::Int64,
+                                        vec![1],
+                                        i64::try_from(number).ok()?.to_le_bytes().to_vec(),
+                                    )
+                                    .into(),
+                                ),
+                            );
+                            Some(Some(port))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let slice =
+                        body.create_named_value("resident_tail", DataType::Float32, tail.clone());
+                    let inputs = std::iter::once(Some(output)).chain(slice_args).collect();
+                    body.insert_node(Node::new(NodeId(2), "Slice", inputs, vec![slice]));
+                    body.set_outputs(vec![slice]);
+                    Some(body)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let bindings = positions
+                .into_iter()
+                .zip(update_bytes)
+                .map(|(positions, updates)| {
+                    (
+                        positions
+                            .iter()
+                            .flat_map(|position| position.to_ne_bytes())
+                            .collect::<Vec<_>>(),
+                        updates.to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Some((target, next, projections, bindings))
+        };
+        let positions = [1_i64; 4];
+        let value_updates = [5.0_f32, 6.0, -7.0, 8.0].map(f32::to_ne_bytes).concat();
+        let updates = [input.as_slice(), value_updates.as_slice()];
+        assert!(project(&scatter, [&positions, &positions], updates, 1, false).is_none());
+        assert!(project(&scatter, [&positions, &[2; 4]], updates, 1, true).is_none());
+        assert!(project(&scatter, [&[1, 1, 2, 1]; 2], updates, 1, true).is_none());
+        assert!(project(&graph, [&positions; 2], updates, 1, true).is_none());
+        assert!(project(&scatter, [&positions; 2], [&input, &input[..8]], 1, true).is_none());
+        let mut wrong_geometry = scatter.clone();
+        wrong_geometry.inputs.swap(2, 5);
+        assert!(project(&wrong_geometry, [&positions; 2], updates, 1, true).is_none());
+        let mut wrong_geometry = scatter.clone();
+        for port in [wrong_geometry.inputs[3], wrong_geometry.outputs[1]] {
+            wrong_geometry
+                .value_mut(port)
+                .set_tensor_facts(DataType::Float32, static_shape([1, 2, 4, 2]));
+        }
+        assert!(project(&wrong_geometry, [&positions; 2], updates, 1, true).is_none());
+
+        // Run the unprojected Scatter normally on a plugin without the optional
+        // table, including a valid write with a hole in the proposed append.
+        let old_library = unsafe {
+            super::super::PluginLibrary::open(Path::new(&old_path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let ordinary = scatter
+            .isolate_region(&[NodeId(0)], &scatter.inputs[..3], &scatter.outputs[..1])
+            .unwrap();
+        let (_, old_kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+            &ordinary,
+            None,
+            &old_library,
+            None,
+            "ordinary ScatterElements",
+            host.clone(),
+        )
+        .unwrap();
+        let old_history = [91.0_f32; 12];
+        let old_updates = [1.0_f32, -2.0, 3.0, 4.0];
+        let full_strides = [12, 6, 2, 1];
+        let tail_strides = [4, 2, 2, 1];
+        for (indices, expected) in [
+            (
+                positions,
+                [
+                    91.0, 91.0, 1.0, -2.0, 91.0, 91.0, 91.0, 91.0, 3.0, 4.0, 91.0, 91.0,
+                ],
+            ),
+            (
+                [1, 1, 2, 1],
+                [
+                    91.0, 91.0, 1.0, -2.0, 91.0, 91.0, 91.0, 91.0, 91.0, 4.0, 3.0, 91.0,
+                ],
+            ),
+        ] {
+            let mut result = [0.0_f32; 12];
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(old_history.as_ptr().cast()),
+                    DataType::Float32,
+                    &full,
+                    &full_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(indices.as_ptr().cast()),
+                    DataType::Int64,
+                    &shape,
+                    &tail_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(old_updates.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &tail_strides,
+                    DeviceId::cpu(),
+                ),
+            ];
+            let mut output = [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &full,
+                &full_strides,
+                DeviceId::cpu(),
+            )];
+            old_kernel.execute(&inputs, &mut output).unwrap();
+            assert_eq!(result, expected);
+        }
+        let image = &consumer_kernel.shared.runtime.lib;
+        // SAFETY: Query the optional table from the selected runtime image.
+        let table = unsafe { image.library().get::<Query>(SYMBOL).unwrap()() };
+        assert!(!table.is_null());
+        let (target, start, projected, bindings) =
+            project(&scatter, [&positions; 2], updates, 1, !table.is_null()).unwrap();
+        assert_eq!(target, full);
+        let kernels = projected
+            .iter()
+            .map(|body| {
+                let (claim, kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+                    body,
+                    None,
+                    &library,
+                    None,
+                    "ScatterElements resident admission fixture",
+                    host.clone(),
+                )
+                .unwrap();
+                assert_eq!(claim.node_ids.len(), 2);
+                assert!(Arc::ptr_eq(image, &kernel.shared.runtime.lib));
+                kernel
+            })
+            .collect::<Vec<_>>();
+        let history = [91.0_f32; 12].map(f32::to_ne_bytes).concat();
+        let scatter_inputs = |index: usize| {
+            let (positions, updates) = &bindings[index];
+            [&history, positions, updates]
+                .into_iter()
+                .map(|bytes| IntervalFixtureInput::Host(bytes))
+                .collect()
+        };
+        let error = write(
+            &consumer_kernel.shared,
+            vec![IntervalFixtureInput::Host(&input)],
+            &[1, 2, 3, 2],
+            2,
+            3,
+            |_, _| panic!("out-of-bounds BNSH must be rejected before Compute"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("in-bounds"));
+        assert_eq!(consumer_kernel.shared.calls.load(Ordering::Relaxed), 0);
+
+        let make_owner = || {
+            let mut generation = 0;
+            // SAFETY: Size matches the twelve-f32 snapshot and generation is writable.
+            let handle = unsafe { ((*table).create)(48, &mut generation) };
+            assert!(!handle.is_null() && generation != 0);
+            Rc::new(Owner {
+                handle,
+                generation,
+                table,
+                _image: Arc::clone(image),
+            })
+        };
+        let run = |kernel: &super::super::PluginCompiledKernel,
+                   binding: Rc<Owner>,
+                   inputs,
+                   wrong_receipt| {
+            write(
+                &kernel.shared,
+                inputs,
+                &target,
+                2,
+                start,
+                move |value, intervals| {
+                    assert_eq!(intervals, WRITE_SET);
+                    let fail = super::super::device::kernel_error;
+                    let mut raw = ptr::null_mut();
+                    // SAFETY: value belongs to the device context of this same
+                    // plugin; pointers are borrowed only for this callback.
+                    let status = unsafe {
+                        assert_eq!(((*binding.table).gate)(binding.handle, false), 0);
+                        let submit = |list: &[Interval], raw: &mut *mut c_void| {
+                            ((*binding.table).submit)(
+                                binding.handle,
+                                ort_api(),
+                                ptr::from_ref(value).cast(),
+                                list.as_ptr(),
+                                list.len(),
+                                raw,
+                            )
+                        };
+                        for start in [12, 48] {
+                            let overlapping_or_oob = [
+                                intervals[0],
+                                Interval {
+                                    start,
+                                    ..intervals[1]
+                                },
+                            ];
+                            assert_eq!(submit(&overlapping_or_oob, &mut raw), 0);
+                            assert!(raw.is_null());
+                        }
+                        submit(intervals, &mut raw)
+                    };
+                    let receipt = (!raw.is_null()).then_some(Receipt(&binding, raw));
+                    let Some(receipt) = receipt else {
+                        return Err(fail(format!(
+                            "MLX returned no command receipt (status {status})"
+                        )));
+                    };
+                    let (mut allocation, mut submission) = (0, 0);
+                    let mut actual = [Interval::default(); 2];
+                    // SAFETY: Both the receipt and scope destination are live.
+                    let count = unsafe {
+                        ((*binding.table).scope)(
+                            receipt.1,
+                            &mut allocation,
+                            &mut submission,
+                            actual.as_mut_ptr(),
+                            actual.len(),
+                        )
+                    };
+                    // SAFETY: The receipt scope is live; the command is still gated.
+                    unsafe {
+                        assert!(
+                            ((*binding.table).acquire_read)(
+                                binding.handle,
+                                allocation,
+                                submission,
+                                actual.as_ptr(),
+                                actual.len(),
+                            )
+                            .is_null()
+                        );
+                        assert_eq!(((*binding.table).gate)(binding.handle, true), 0);
+                    }
+                    let mut expected = WRITE_SET;
+                    if wrong_receipt {
+                        expected[1].start += 4;
+                    }
+                    if status != 1
+                        || allocation != binding.generation
+                        || submission != 1
+                        || count != expected.len()
+                        || actual != expected
+                    {
+                        let mut retry = ptr::null_mut();
+                        // SAFETY: Same live device value and owner; this command
+                        // must be rejected while its predecessor is unproven.
+                        let retry_status = unsafe {
+                            ((*binding.table).submit)(
+                                binding.handle,
+                                ort_api(),
+                                ptr::from_ref(value).cast(),
+                                intervals.as_ptr(),
+                                intervals.len(),
+                                &mut retry,
+                            )
+                        };
+                        assert_eq!(retry_status, 0, "an unproven set must deny rollback writes");
+                        assert!(retry.is_null());
+                        return Err(fail(format!(
+                            "MLX resident write set {allocation}/{submission} {actual:?} cannot prove {expected:?} (status {status})"
+                        )));
+                    }
+                    // SAFETY: Wait on this exact receipt on the submitting thread.
+                    if unsafe { ((*binding.table).wait)(receipt.1) } != 0 {
+                        return Err(fail(
+                            "the Metal command did not prove interval completion".to_string(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let producer = make_owner();
+        let value_owner = make_owner();
+        run(&kernels[0], Rc::clone(&producer), scatter_inputs(0), false).unwrap();
+        run(
+            &kernels[1],
+            Rc::clone(&value_owner),
+            scatter_inputs(1),
+            false,
+        )
+        .unwrap();
+        let mut observed_value = [0.0_f32; 12];
+        assert_eq!(
+            unsafe {
+                ((*table).snapshot)(value_owner.handle, observed_value.as_mut_ptr().cast(), 48)
+            },
+            0
+        );
+        assert_eq!(
+            observed_value,
+            [
+                91.0, 91.0, 5.0, 6.0, 91.0, 91.0, 91.0, 91.0, -7.0, 8.0, 91.0, 91.0
+            ]
+        );
+        let superset = [Interval {
+            source: 0,
+            start: 8,
+            bytes: 32,
+        }];
+        // SAFETY: The fixture table borrows this owner and live scopes.
+        let lease = unsafe {
+            let acquire = |intervals: &[Interval]| {
+                ((*table).acquire_read)(
+                    producer.handle,
+                    producer.generation,
+                    1,
+                    intervals.as_ptr(),
+                    intervals.len(),
+                )
+            };
+            assert!(acquire(&superset).is_null());
+            assert!(acquire(&WRITE_SET[..1]).is_null());
+            acquire(&WRITE_SET)
+        };
+        assert!(!lease.is_null());
+        let lease = Lease(producer, lease);
+        let consumer_input = IntervalFixtureInput::Device(Box::new(move |token| {
+            // SAFETY: The binding owns the lease until the guard unbinds the token.
+            if unsafe { ((*lease.0.table).bind_read)(token, lease.1) } != 0 {
+                return Err(super::super::device::kernel_error(
+                    "could not bind the committed Metal read lease",
+                ));
+            }
+            let unbind = unsafe { (*lease.0.table).unbind_read };
+            Ok(IntervalFixtureUnbind(
+                Box::new(move || unbind()),
+                Some(Box::new(lease)),
+            ))
+        }));
+        let consumer = make_owner();
+        run(
+            &consumer_kernel,
+            Rc::clone(&consumer),
+            vec![consumer_input],
+            false,
+        )
+        .unwrap();
+        let mut observed = [73.0_f32; 12];
+        // SAFETY: Only the final consumer result is copied to Host for its oracle.
+        assert_eq!(
+            unsafe { ((*table).snapshot)(consumer.handle, observed.as_mut_ptr().cast(), 48) },
+            0
+        );
+        assert_eq!(
+            observed,
+            [
+                91.0, 91.0, 2.0, -4.0, 91.0, 91.0, 91.0, 91.0, 6.0, 8.0, 91.0, 91.0
+            ]
+        );
+
+        let uncertain = make_owner();
+        let error = run(&kernels[0], Rc::clone(&uncertain), scatter_inputs(0), true).unwrap_err();
+        assert!(error.to_string().contains("quarantined"));
+        // SAFETY: Neither a read nor a new gate may be admitted on this owner.
+        unsafe {
+            assert!(
+                ((*table).acquire_read)(
+                    uncertain.handle,
+                    uncertain.generation,
+                    1,
+                    WRITE_SET.as_ptr(),
+                    WRITE_SET.len(),
+                )
+                .is_null()
+            );
+            assert_ne!(((*table).gate)(uncertain.handle, false), 0);
+            observed.fill(73.0);
+            assert_ne!(
+                ((*table).snapshot)(uncertain.handle, observed.as_mut_ptr().cast(), 48),
+                0
+            );
+            assert_eq!(observed, [73.0; 12]);
+        }
+        assert_eq!(kernels[0].shared.calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
