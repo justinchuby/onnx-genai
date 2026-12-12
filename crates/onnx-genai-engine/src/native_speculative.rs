@@ -21,7 +21,7 @@ use crate::decode_loop::{
 };
 use crate::logits::{ProcessorChain, TokenId};
 use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
-use crate::native_decode::{NativeDecodeSession, NativeReplayBoundary};
+use crate::native_decode::{NativeCpuVerifyTail, NativeDecodeSession, NativeReplayBoundary};
 use crate::sampling::sample_greedy;
 use crate::speculative::{
     MtpEmbedder, MtpLmHead, MtpProposer, NgramProposer, ProposalPrefix, SpeculativeProposal,
@@ -1004,8 +1004,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.session.rewind(base)?;
         }
         if keep == 0 {
-            self.session
-                .restore_conditioning_checkpoint(conditioning)?;
+            self.session.restore_conditioning_checkpoint(conditioning)?;
         }
         Ok(())
     }
@@ -1084,42 +1083,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let stats = &mut *block.stats;
         let callback = block.callback.as_deref_mut();
         let start_selected = state.generated_tokens.len();
-        // Own each event's admitted text/probability payload until verification
-        // cancellation has succeeded. Only the descriptor array is additional
-        // storage; the events retain their actual existing payload grants.
         let stage_events = callback.is_some();
-        let _staged_admission = if stage_events {
-            let bytes = draft
-                .len()
-                .checked_mul(std::mem::size_of::<crate::GenerateToken>())
-                .context(
-                    "Native provisional token-event descriptor size overflow; reduce draft width",
-                )?;
-            let admission = chain.allocation_scope().reserve_external(
-                u64::try_from(bytes)?, crate::ProcessorAllocationRole::Scratch,
-            ).context("admit Native provisional token-event descriptors before sequential verification; release Host headroom or reduce draft width")?;
-            Some(admission)
-        } else {
-            None
-        };
-        let mut staged = Vec::<crate::GenerateToken>::new();
-        if stage_events {
-            staged.try_reserve_exact(draft.len()).context(
-                "reserve admitted Native provisional token-event slots before verification",
-            )?;
-            anyhow::ensure!(
-                staged.capacity() <= draft.len(),
-                "Native provisional token-event backing exceeds its descriptor admission; retry with exact-capacity storage"
-            );
-        }
-        let mut stage = |event: crate::GenerateToken| -> anyhow::Result<()> {
-            anyhow::ensure!(
-                staged.len() < staged.capacity(),
-                "Native sequential selection exceeded its admitted proposal event slots; reduce draft width and report the selection contract"
-            );
-            staged.push(event);
-            Ok(())
-        };
+        let mut staged = NativeStagedTokenEvents::new(chain, stage_events, draft.len())?;
+        let mut stage = |event| staged.push(event);
         // Independent heads can reject a verified branch after real target
         // forwards. Keep the materialized target boundary until both owners
         // have accepted, and do not deliver any staged output before then.
@@ -1261,27 +1227,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         drop(target_undo);
         self.record_acceptance(draft.prefix, matched, stats)?;
         state.clock.record_speculative(*stats);
-        // Include actual accepted-branch compute, then stop the work clock
-        // before invoking caller code. The last event observes this complete
-        // boundary; earlier events retain their own token counts/timing points.
-        state.clock.pause_work();
-        let completed_timings = state.clock.snapshot();
-        let last_event = staged.len().checked_sub(1);
-        if let Some(callback) = callback {
-            for (index, mut event) in staged.into_iter().enumerate() {
-                crate::execution_metrics::predicted(start_selected + index == 0);
-                if Some(index) == last_event {
-                    event.timings = completed_timings;
-                } else if let Some(timings) = event.timings.as_mut() {
-                    timings.speculative = Some(*stats);
-                }
-                callback(event)?;
-            }
-        } else {
-            for index in start_selected..state.generated_tokens.len() {
-                crate::execution_metrics::predicted(index == 0);
-            }
-        }
+        staged.publish(state, start_selected, *stats, callback)?;
         if let Some(reason) = terminal {
             Ok(Some(finish_result(
                 tokenizer,
@@ -1709,30 +1655,32 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         stats.verification_steps += 1;
 
-        // A hybrid decoder's Gated-DeltaNet recurrent (SSM) + conv1d state is
-        // a destructive rolling cache with no per-step history to prefix-slice,
-        // so `rewind` alone cannot roll it back after a rejected draft. Snapshot
-        // it at the committed boundary (`base`) BEFORE the verify window
-        // destructively advances it by K, so the accept path can rebuild the
-        // committed state from exactly the accepted prefix. Inert (returns
-        // `None`) for every pure-attention decoder — those keep the plain
-        // `rewind`.
         let base_conditioning = self.session.capture_conditioning_checkpoint();
-        let recurrent_snapshot = if self.session.has_recurrent_state() {
-            Some(self.session.snapshot_recurrent_state()?)
-        } else {
-            None
-        };
 
-        // Eager M=K verify pass: one target row per draft position (predicts
-        // the token AFTER each draft token). current_len advances to base + K.
+        // Live channel observers keep their existing eager delivery path.
+        let can_defer = callback.is_none()
+            || chain.channel_delivery() == crate::text_publication::ChannelDelivery::CommitOnly;
         let tv = phase_profile.then(std::time::Instant::now);
         let _verification = crate::execution_metrics::verification(
             crate::execution_metrics::ExecutedTokens(draft.len()),
         );
-        let (rows, compact_tail) = match self.session.stage_cpu_verify_tail(&draft, base)? {
-            Some((rows, tail)) => (rows, Some(tail)),
-            None => (self.session.decode_verify(&draft, base)?, None),
+        let compact = if can_defer {
+            self.session.stage_cpu_verify_tail(&draft, base)?
+        } else {
+            None
+        };
+        let (rows, compact_tail, recurrent_snapshot) = match compact {
+            Some((rows, tail)) => (rows, Some(tail), None),
+            None => {
+                // Eager verification overwrites the recurrent state before
+                // acceptance or stop selection is known.
+                let snapshot = if self.session.has_recurrent_state() {
+                    Some(self.session.snapshot_recurrent_state()?)
+                } else {
+                    None
+                };
+                (self.session.decode_verify(&draft, base)?, None, snapshot)
+            }
         };
         drop(_verification);
         anyhow::ensure!(
@@ -1794,6 +1742,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
         self.record_acceptance(draft.prefix, accepted, stats)?;
         state.clock.record_speculative(*stats);
 
+        if let Some(tail) = compact_tail {
+            return self.finish_compact_block(block, tail, &draft[..accepted], bonus);
+        }
+
         // Roll the device KV back to the committed length: accepted draft
         // columns stay resident, unaccepted columns are dropped, and the bonus
         // token trails in `pending` (fed on the next step). For a hybrid
@@ -1815,9 +1767,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // unused on this path. Only a PARTIAL accept (`accepted < draft.len()`)
         // needs the snapshot→restore→re-advance rebuild to a shorter prefix.
         let tc = phase_profile.then(std::time::Instant::now);
-        if let Some(tail) = compact_tail {
-            self.session.finish_cpu_verify_tail(tail, accepted)?;
-        } else if accepted == draft.len() {
+        if accepted == draft.len() {
             debug_assert_eq!(
                 self.session.current_len(),
                 base + accepted,
@@ -1906,6 +1856,172 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         Ok(None)
     }
+
+    fn finish_compact_block(
+        &mut self,
+        block: &mut NativeSpeculativeBlock<'_, '_>,
+        tail: NativeCpuVerifyTail<'_>,
+        accepted: &[TokenId],
+        bonus: TokenId,
+    ) -> anyhow::Result<Option<GenerateResult>> {
+        let NativeSpeculativeBlock {
+            prompt_tokens,
+            options,
+            chain,
+            tokenizer,
+            prompt_len,
+            phase_profile,
+            ..
+        } = *block;
+        let state = &mut block.state;
+        let callback = block.callback.as_deref_mut();
+        let start = state.generated_tokens.len();
+        let slots = accepted
+            .len()
+            .checked_add(1)
+            .context("Native compact selection event count overflow; reduce draft width")?;
+        let stage_events = callback.is_some();
+        let mut staged = NativeStagedTokenEvents::new(chain, stage_events, slots)?;
+        let mut stage = |event| staged.push(event);
+        let mut terminal = None;
+        for (index, token) in accepted
+            .iter()
+            .copied()
+            .chain(std::iter::once(bonus))
+            .enumerate()
+        {
+            let selected = state.generated_tokens.len();
+            if selected >= options.max_new_tokens
+                || (index == accepted.len()
+                    && reached_context_limit(prompt_len + selected, options.max_context))
+            {
+                break;
+            }
+            state.clock.resume_work();
+            terminal = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Deferred,
+                state,
+                prompt_tokens,
+                token,
+                options,
+                chain,
+                tokenizer,
+                if stage_events { Some(&mut stage) } else { None },
+                None,
+            )?;
+            if terminal.is_some() {
+                break;
+            }
+        }
+        // The last selected token stays unmaterialized, even if it matches
+        // and stops selection before the bonus.
+        let selected = state.generated_tokens.len() - start;
+        let keep = accepted.len().min(selected.checked_sub(1).context(
+            "Native compact verification selected no token at an admitted step; retry from the committed boundary",
+        )?);
+        state.clock.resume_work();
+        let tc = phase_profile.then(std::time::Instant::now);
+        self.session.finish_cpu_verify_tail(tail, keep)?;
+        if let Some(tc) = tc {
+            self.execution.t_commit += tc.elapsed().as_secs_f64() * 1e3;
+        }
+        if terminal.is_none() {
+            block.pending.push(
+                *state
+                    .generated_tokens
+                    .last()
+                    .expect("selected token was validated"),
+            );
+        }
+        staged.publish(state, start, *block.stats, callback)?;
+        if let Some(reason) = terminal {
+            return Ok(Some(finish_result(
+                tokenizer,
+                &state.generated_tokens,
+                reason,
+                state.prefix_cache_hit_len,
+                state.logprobs.as_deref(),
+                options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
+            )?));
+        }
+        Ok(None)
+    }
+}
+
+struct NativeStagedTokenEvents {
+    events: Vec<crate::GenerateToken>,
+    _admission: Option<crate::processor_memory::ProcessorExternalAdmission>,
+}
+
+impl NativeStagedTokenEvents {
+    fn new(chain: &ProcessorChain, enabled: bool, max: usize) -> anyhow::Result<Self> {
+        let mut events = Vec::new();
+        let admission = if enabled {
+            let bytes = max
+                .checked_mul(std::mem::size_of::<crate::GenerateToken>())
+                .context(
+                    "Native provisional token-event descriptor size overflow; reduce draft width",
+                )?;
+            let admission = chain
+                .allocation_scope()
+                .reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::Scratch)
+                .context("admit Native provisional token-event descriptors; release Host headroom or reduce draft width")?;
+            events.try_reserve_exact(max).context(
+                "reserve admitted Native provisional token-event slots before verification",
+            )?;
+            anyhow::ensure!(
+                events.capacity() <= max,
+                "Native provisional token-event backing exceeds its descriptor admission; retry with exact-capacity storage"
+            );
+            Some(admission)
+        } else {
+            None
+        };
+        Ok(Self {
+            events,
+            _admission: admission,
+        })
+    }
+
+    fn push(&mut self, event: crate::GenerateToken) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.events.len() < self.events.capacity(),
+            "Native deferred selection exceeded its admitted event slots; reduce draft width and report the selection contract"
+        );
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn publish(
+        self,
+        state: &mut DecodeLoopState,
+        start_selected: usize,
+        stats: SpeculativeStats,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<()> {
+        // The last event observes the complete physical branch; earlier
+        // events retain their own selection timestamps.
+        state.clock.pause_work();
+        let completed_timings = state.clock.snapshot();
+        let last_event = self.events.len().checked_sub(1);
+        if let Some(callback) = callback {
+            for (index, mut event) in self.events.into_iter().enumerate() {
+                crate::execution_metrics::predicted(start_selected + index == 0);
+                if Some(index) == last_event {
+                    event.timings = completed_timings;
+                } else if let Some(timings) = event.timings.as_mut() {
+                    timings.speculative = Some(stats);
+                }
+                callback(event)?;
+            }
+        } else {
+            for index in start_selected..state.generated_tokens.len() {
+                crate::execution_metrics::predicted(index == 0);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Everything one native proposal block needs, carried between iterations.
@@ -1921,6 +2037,80 @@ struct NativeSpeculativeBlock<'a, 'callback> {
     stats: &'a mut SpeculativeStats,
     control: Option<&'a crate::GenerationControl>,
     callback: Option<&'a mut GenerateTokenCallback<'callback>>,
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyhow::Result<()> {
+    let (_directory, mut decoder) = crate::native_decode::compact_hybrid_verify_fixture()?;
+    let tokenizer = Tokenizer::from_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine/tokenizer.json"),
+    )?;
+    let prompt = [4, 5];
+    let draft = [1, 2];
+    let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(1024 * 1024))
+        .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+    for (limit, eos, expected, keep, fail_callback) in [
+        (3, Some(1), &[1][..], 0, false),
+        (2, None, &[1, 2][..], 1, false),
+        (3, None, &[1, 2, 3][..], 2, false),
+        (2, None, &[1][..], 1, true),
+    ] {
+        decoder.reset()?;
+        decoder.decode(&prompt, 0)?;
+        let (_, tail) = decoder
+            .stage_cpu_verify_tail(&draft, prompt.len())?
+            .context("hybrid fixture must admit an actual compact verify")?;
+        let options = GenerateOptions {
+            max_new_tokens: limit,
+            stop_on_eos: eos.is_some(),
+            eos_token_id: eos,
+            ..Default::default()
+        };
+        let mut observed = Vec::new();
+        let mut callback = |event: crate::GenerateToken| {
+            observed.push(event.token_id);
+            if fail_callback {
+                anyhow::bail!("injected observer failure");
+            }
+            Ok(())
+        };
+        let mut stats = SpeculativeStats::default();
+        let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 1, 2, 2)?;
+        let mut block = NativeSpeculativeBlock {
+            prompt_tokens: &prompt,
+            options: &options,
+            chain: &chain,
+            tokenizer: &tokenizer,
+            prompt_len: prompt.len(),
+            phase_profile: false,
+            state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
+            pending: Vec::new(),
+            stats: &mut stats,
+            control: None,
+            callback: Some(&mut callback),
+        };
+        let terminal = driver.finish_compact_block(&mut block, tail, &draft, 3);
+        assert_eq!(driver.session.current_len(), prompt.len() + keep);
+        if fail_callback {
+            assert!(format!("{:#}", terminal.unwrap_err()).contains("injected observer failure"));
+            assert_eq!(block.pending, [2]);
+            assert_eq!(observed, expected);
+            continue;
+        }
+        assert_eq!(terminal?.is_some(), eos.is_some());
+        assert_eq!(
+            block.pending,
+            if eos.is_some() {
+                vec![]
+            } else {
+                vec![*expected.last().unwrap()]
+            }
+        );
+        assert_eq!(observed, expected);
+    }
+    Ok(())
 }
 
 /// The native propose-verify executor, as the interpreter reaches it.

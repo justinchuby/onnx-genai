@@ -2327,6 +2327,12 @@ replay can be staged before a single atomic commit, without creating an
 internal rollback owner. Only a uniquely owned writable history can receive
 in-place interval writes; independently retained snapshots stay immutable and
 multiple replay commits still need an independent rollback version.
+When the observer permits deferred delivery, the compact driver selects
+through the stop or budget boundary before committing. It leaves the last
+selected token unmaterialized and delivers events only after physical commit.
+Eager verification still retains a stop-repair snapshot, and live channel
+callbacks keep that path. An enclosing turn or cache owner can still share
+history; admission alone does not establish a unique writable owner.
 
 Local macOS CPU validation includes real Native/ORT buffered and callback
 generation, Native multi-token acceptance, continuous-row reuse, pure authored

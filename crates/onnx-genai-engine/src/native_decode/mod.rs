@@ -25,6 +25,9 @@ use std::sync::Arc;
 
 mod backend;
 mod cpu;
+pub(crate) use cpu::NativeCpuVerifyTail;
+#[cfg(all(test, unix))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
 mod csa;
 mod cuda;
 #[cfg(all(test, feature = "native-cuda"))]

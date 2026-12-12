@@ -925,7 +925,7 @@ impl NativeDecodeSession {
 }
 
 #[cfg(test)]
-mod fixed_slot_tests {
+pub(super) mod fixed_slot_tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, GraphAttribute, Node, static_shape};
 
@@ -1256,6 +1256,13 @@ mod fixed_slot_tests {
         hybrid: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
         verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn compact_hybrid_verify_fixture()
+    -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+        let (directory, plugin) = fixture_plugin(true)?;
+        Ok((directory, verify_fixture_decoder(plugin, true)?))
     }
 
     #[cfg(unix)]
@@ -1608,14 +1615,18 @@ mod fixed_slot_tests {
             let bytes = decoder.past["past"].as_bytes();
             let address = bytes.as_ptr();
             let before = bytes.to_vec();
-            let retained = shared.then(|| decoder.past.clone());
+            let retained = shared
+                .then(|| decoder.snapshot_recurrent_state())
+                .transpose()?;
             let (_, staged) = decoder.stage_cpu_verify_tail(&[77, 4], 2)?.unwrap();
             decoder.finish_cpu_verify_tail(staged, 1)?;
             assert_eq!(decoder.current_len(), 3);
             assert_eq!(decoder.past["past"].as_bytes().as_ptr() == address, !shared);
             assert_ne!(decoder.past["past"].as_bytes(), before);
             if let Some(retained) = retained {
-                assert_eq!(retained["past"].as_bytes(), before);
+                let host = retained.host.context("fixture needs a Host snapshot")?;
+                assert_eq!(host["past"].as_bytes().as_ptr(), address);
+                assert_eq!(host["past"].as_bytes(), before);
             }
         }
         Ok(())
