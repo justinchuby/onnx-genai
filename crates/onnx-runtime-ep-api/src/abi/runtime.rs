@@ -56,7 +56,10 @@ impl PluginRuntime {
                     "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
                 ));
             }
-            runtime.registered_device = Some(super::device::RegisteredDevice::open(&runtime)?);
+            runtime.registered_device = Some(super::device::RegisteredDevice::open(
+                &runtime,
+                library.empty_device_enumeration,
+            )?);
         }
         let hardware = [runtime.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,
@@ -95,13 +98,6 @@ impl PluginRuntime {
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            if unsafe { (*runtime.factory).IsStreamAware }
-                .is_some_and(|f| unsafe { f(runtime.factory) })
-            {
-                return Err(runtime.load_error(
-                    "Native device execution does not bind streams; use the Host profile for a stream-aware plugin",
-                ));
-            }
             runtime.device = Some(super::device::DeviceBoundary {
                 info,
                 quarantined: Mutex::new(false),
@@ -196,14 +192,19 @@ impl PluginRuntime {
                 path: library_path.to_path_buf(),
                 reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
             })?;
-            let (keys, values): (Vec<_>, Vec<_>) =
-                entries.iter().map(|(key, value)| (key.as_ptr(), value.as_ptr())).unzip();
+            let (keys, values): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+                .unzip();
             // SAFETY: Both arrays and their strings remain live for the call.
             let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
             if code != 0 {
                 return Err(EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
-                    reason: format!("plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features", entries.keys().collect::<Vec<_>>()),
+                    reason: format!(
+                        "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
+                        entries.keys().collect::<Vec<_>>()
+                    ),
                 });
             }
         }

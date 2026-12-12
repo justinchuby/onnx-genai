@@ -40,6 +40,9 @@ pub struct ExportedFactory {
     operator_exclusions: crate::ep::OperatorExclusions,
     /// Device support configuration for generalized enumeration.
     pub device_support: DeviceSupport,
+    /// Hardware vendor name when this bound factory may offer its own device.
+    pub bound_hardware_vendor: Option<&'static std::ffi::CStr>,
+    registered_memory_info: Mutex<Vec<FactoryMemoryInfo>>,
     /// Device allocators remain factory-owned after ORT releases them. The
     /// release callback closes their allocation tables, while retaining the
     /// adapter allocation makes duplicate release and late defensive Free
@@ -193,12 +196,27 @@ fn build_factory(
         kernel_registry_entries: Vec::new(),
         operator_exclusions: &[],
         device_support: DeviceSupport::cpu_only(),
+        bound_hardware_vendor: None,
+        registered_memory_info: Mutex::new(Vec::new()),
         device_allocators: Mutex::new(HashMap::new()),
         shared_ep: None,
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
         custom_op_domains: Vec::new(),
     })
+}
+
+struct FactoryMemoryInfo {
+    raw: *mut ort::OrtMemoryInfo,
+    release: unsafe extern "C" fn(*mut ort::OrtMemoryInfo),
+}
+
+impl Drop for FactoryMemoryInfo {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.release)(self.raw) };
+        }
+    }
 }
 
 impl Drop for ExportedFactory {
@@ -759,8 +777,11 @@ unsafe extern "C" fn factory_get_supported_devices(
         if factory.is_null() || out_devices.is_null() || max_out == 0 {
             return fail_status("GetSupportedDevices: invalid arguments");
         }
-        if in_devices.is_null() || num_in == 0 {
-            // No hardware devices from ORT — nothing to match. Clean return.
+        if in_devices.is_null() && num_in != 0 {
+            return fail_status("GetSupportedDevices: nonempty candidate list has no storage");
+        }
+        let exported = unsafe { &*(factory.cast::<ExportedFactory>()) };
+        if num_in == 0 && exported.bound_hardware_vendor.is_none() {
             return ok_status();
         }
 
@@ -795,14 +816,60 @@ unsafe extern "C" fn factory_get_supported_devices(
 
         // Iterate input hardware devices, filter using DeviceSupport config,
         // create an OrtEpDevice for each matching one (up to max_out).
-        let exported = unsafe { &*(factory.cast::<ExportedFactory>()) };
         let support = &exported.device_support;
+        let bound_ordinal = if num_in == 0 {
+            exported.shared_ep.as_ref().map(|ep| {
+                ep.lock().unwrap_or_else(std::sync::PoisonError::into_inner).device_id().index
+            })
+        } else {
+            None
+        };
+        struct CreatedHardware {
+            raw: *mut ort::OrtHardwareDevice,
+            release: unsafe extern "C" fn(*mut ort::OrtHardwareDevice),
+        }
+        impl Drop for CreatedHardware {
+            fn drop(&mut self) {
+                if !self.raw.is_null() {
+                    unsafe { (self.release)(self.raw) };
+                }
+            }
+        }
+        let created = if num_in == 0 {
+            let (Some(id), Some(vendor_name), Some(create), Some(release)) = (
+                bound_ordinal.filter(|_| support.vendor_id != 0 && support.serves(ort::OrtHardwareDeviceType_GPU)),
+                exported.bound_hardware_vendor,
+                unsafe { (*ep_api).CreateHardwareDevice },
+                unsafe { (*ep_api).ReleaseHardwareDevice },
+            ) else {
+                return ok_status();
+            };
+            let mut owned = CreatedHardware { raw: ptr::null_mut(), release };
+            let status = unsafe {
+                create(ort::OrtHardwareDeviceType_GPU, support.vendor_id, id,
+                    vendor_name.as_ptr(), ptr::null(), &mut owned.raw)
+            };
+            if !status.is_null() {
+                return status;
+            }
+            if owned.raw.is_null() {
+                return fail_status("GetSupportedDevices: CreateHardwareDevice returned no device");
+            }
+            Some(owned)
+        } else {
+            None
+        };
+        let offered = created.as_ref().map(|owned| owned.raw.cast_const());
+        let candidates = if num_in == 0 {
+            offered.as_slice()
+        } else {
+            unsafe { std::slice::from_raw_parts(in_devices, num_in) }
+        };
         let mut count: usize = 0;
-        for i in 0..num_in {
+        for &hw_device in candidates {
             if count >= max_out {
                 break;
             }
-            let hw_device = unsafe { *in_devices.add(i) };
             if hw_device.is_null() {
                 continue;
             }
@@ -819,6 +886,15 @@ unsafe extern "C" fn factory_get_supported_devices(
             {
                 continue;
             }
+            let ordinal = if let Some(bound) = bound_ordinal {
+                let Ok(ordinal) = i32::try_from(bound) else {
+                    return fail_status("GetSupportedDevices: bound device ordinal exceeds the allocator ABI limit");
+                };
+                ordinal
+            } else {
+                // ORT's physical DeviceId can be a hardware model ID, not an ordinal.
+                0
+            };
 
             // Create an OrtEpDevice. ORT takes ownership of the returned pointer.
             // Create empty metadata and options KVPs — ORT may dereference these internally.
@@ -879,41 +955,36 @@ unsafe extern "C" fn factory_get_supported_devices(
             // Create allocator name as a C string from the support config.
             let alloc_name = std::ffi::CString::new(support.allocator_name)
                 .unwrap_or_else(|_| std::ffi::CString::new("Cpu").unwrap());
-            let mut mem_info: *mut ort::OrtMemoryInfo = ptr::null_mut();
+            let Some(release) = (unsafe { (*api).ReleaseMemoryInfo }) else {
+                return fail_status("GetSupportedDevices: ReleaseMemoryInfo not available");
+            };
+            let mut mem_info = FactoryMemoryInfo { raw: ptr::null_mut(), release };
             let status = unsafe {
                 create_mem_info_v2(
                     alloc_name.as_ptr(),
                     support.memory_device_type(), // device_type from support
                     support.vendor_id,            // vendor_id from support
-                    0,                            // device_id
+                    ordinal,                      // device_id
                     ort::OrtDeviceMemoryType_DEFAULT, // mem_type
                     0,                            // alignment (default)
                     ort::OrtDeviceAllocator,      // allocator_type
-                    &mut mem_info,
+                    &mut mem_info.raw,
                 )
             };
             if !status.is_null() {
                 return status;
             }
-            if mem_info.is_null() {
+            if mem_info.raw.is_null() {
                 return fail_status("GetSupportedDevices: CreateMemoryInfo_V2 returned null");
             }
 
-            // EpDevice_AddAllocatorInfo stores the OrtMemoryInfo pointer inside
-            // the OrtEpDevice. ORT accesses it later (e.g. CreateAllocator,
-            // EpDevice_MemoryInfo). We must NOT release the OrtMemoryInfo here —
-            // ORT will release it when the OrtEpDevice is released via
-            // ReleaseEpDevice. Releasing here causes a use-after-free that
-            // manifests as garbage DeviceType/MemoryType after repeated
-            // register/unregister cycles.
-            let status = unsafe { add_alloc_info(ep_device, mem_info) };
+            // ORT borrows the pointer; keep it alive until factory teardown.
+            let status = unsafe { add_alloc_info(ep_device, mem_info.raw) };
             if !status.is_null() {
-                // Release mem_info only on failure since it was not consumed.
-                if let Some(release) = unsafe { (*api).ReleaseMemoryInfo } {
-                    unsafe { release(mem_info) };
-                }
                 return status;
             }
+            exported.registered_memory_info.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner).push(mem_info);
 
             unsafe { *out_devices.add(count) = ep_device };
             count += 1;
