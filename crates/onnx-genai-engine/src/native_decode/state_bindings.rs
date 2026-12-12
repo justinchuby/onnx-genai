@@ -625,18 +625,36 @@ mod fixed_slot_tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, Graph, Node, NodeId, static_shape};
 
-    #[test]
-    fn fixed_slot_scatter_requires_exclusive_use_of_the_incoming_version() {
+    fn scatter_graph() -> (Graph, onnx_runtime_ir::ValueId, onnx_runtime_ir::ValueId) {
         let mut body = Graph::new();
-        let past = body.create_named_value("past", DataType::Float16, static_shape([1, 2, 8, 4]));
+        body.opset_imports.insert(String::new(), 29);
+        let past = body.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 1]));
         let present =
-            body.create_named_value("present", DataType::Float16, static_shape([1, 2, 8, 4]));
+            body.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 1]));
         let positions = body.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
         let axes = body.create_value(DataType::Int64, static_shape([2]));
         let shape = body.create_value(DataType::Int64, static_shape([4]));
         let view = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
-        let indices = body.create_value(DataType::Int64, static_shape([1, 2, 1, 4]));
-        let updates = body.create_value(DataType::Float16, static_shape([1, 2, 1, 4]));
+        let indices = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+        let updates =
+            body.create_named_value("updates", DataType::Float32, static_shape([1, 1, 1, 1]));
+        for (id, values) in [(axes, &[1i64, 3][..]), (shape, &[1i64, 1, 1, 1][..])] {
+            let data = values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            body.set_initializer(
+                id,
+                onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Int64,
+                        vec![values.len()],
+                        data,
+                    ),
+                )),
+            );
+        }
+        body.add_input(updates);
         body.add_input(past);
         body.add_input(positions);
         body.add_output(present);
@@ -660,6 +678,12 @@ mod fixed_slot_tests {
         );
         scatter.attributes.insert("axis".into(), Attribute::Int(2));
         body.insert_node(scatter);
+        (body, past, present)
+    }
+
+    #[test]
+    fn fixed_slot_scatter_requires_exclusive_use_of_the_incoming_version() {
+        let (mut body, past, present) = scatter_graph();
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
 
         let scatter = body.value(present).producer.unwrap();
@@ -675,5 +699,98 @@ mod fixed_slot_tests {
             vec![old_reader],
         ));
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undeclared_compiled_scatter_failure_does_not_expose_the_committed_cache()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let library = directory
+            .path()
+            .join(format!("fixture{}", std::env::consts::DLL_SUFFIX));
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let headers = manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include");
+        let source = manifest.join("src/native_decode/fixtures/host_alias_failure.c");
+        let output = std::process::Command::new("cc")
+            .arg(if cfg!(target_os = "macos") {
+                "-dynamiclib"
+            } else {
+                "-shared"
+            })
+            .arg("-fPIC")
+            .arg("-I")
+            .arg(headers)
+            .arg("-o")
+            .arg(&library)
+            .arg(source)
+            .output()
+            .context("build Native Host alias failure fixture with the system C compiler")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "compile Host alias failure fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()?);
+        let plugin = Arc::new(
+            onnx_runtime_session::PluginExecutionProvider::new(
+                library,
+                None,
+                "HostAliasFailureFixture",
+                "cpu",
+                cpu,
+                Default::default(),
+            )?
+            .without_cpu_fallback(),
+        );
+        let (graph, _, _) = scatter_graph();
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
+            .execution_provider(plugin)
+            .option("optimization", "none")
+            .build()?;
+        let partition = session
+            .graph()
+            .nodes
+            .values()
+            .find_map(onnx_runtime_session::plugin_shape_graph)
+            .context("fixture ScatterElements must be compiled into the mock partition")?;
+        assert!(
+            fixed_slot_body(
+                partition,
+                partition
+                    .inputs
+                    .iter()
+                    .copied()
+                    .find(|id| partition.value(*id).name.as_deref() == Some("past"))
+                    .unwrap(),
+                partition.outputs[0],
+                "positions"
+            )
+            .is_some()
+        );
+        assert!(fixed_slot_partition(session.graph(), "past", "present", "positions").is_none());
+
+        let history = [1f32, 2., 3., 4.];
+        let past = Tensor::from_f32(&[1, 1, 4, 1], &history)?;
+        let positions = Tensor::from_i64(&[1, 1], &[2])?;
+        let updates = Tensor::from_f32(&[1, 1, 1, 1], &[17.])?;
+        let inputs = [
+            ("past", &past),
+            ("positions", &positions),
+            ("updates", &updates),
+        ];
+        let error = session.run(&inputs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fixture wrote historical output then failed"),
+            "{error}"
+        );
+        assert_eq!(past.to_vec_f32(), history);
+        assert_eq!(session.run(&inputs)?[0].to_vec_f32(), [1., 2., 17., 4.]);
+        assert_eq!(past.to_vec_f32(), history);
+        Ok(())
     }
 }
