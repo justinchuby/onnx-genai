@@ -978,7 +978,7 @@ impl Executor {
                 )).into());
             }
             drop(views);
-            let materialized = materialize_strided_inputs(
+            let (materialized, _) = materialize_strided_inputs(
                 kernel,
                 &in_infos,
                 node,
@@ -1236,12 +1236,18 @@ impl Executor {
         // does not accept them on that slot are gathered into private contiguous
         // temps. Temps must outlive the views that borrow them.
         let materialized_scratch = std::mem::take(&mut self.scratch_materialized_inputs);
-        let mat = materialize_strided_inputs(kernel, &in_infos, node, materialized_scratch)?;
+        let (mat, any_materialized) =
+            materialize_strided_inputs(kernel, &in_infos, node, materialized_scratch)?;
 
-        // Rebuild input views, swapping any materialized slot to its contiguous
-        // temp (offset 0, contiguous strides over the fresh buffer).
-        drop(views);
-        let views = kernel_input_views(kernel, &in_infos, &mat, node, external)?;
+        // Only rebuild input views when a strided input was materialized; in
+        // the common contiguous case `views` already carries the exact views
+        // (including `constant_input_override`).
+        let rebuilt_views = if any_materialized {
+            Some(kernel_input_views(kernel, &in_infos, &mat, node, external)?)
+        } else {
+            None
+        };
+        let active_views: &[TensorView<'_>] = rebuilt_views.as_deref().unwrap_or(&views);
 
         // Build non-owning output views while their backing stays in the
         // executor. SSA/in-place validation establishes the aliasing contract;
@@ -1279,10 +1285,11 @@ impl Executor {
             &capabilities,
             has_lazy_inputs,
             self.plan[pi].routed_residency,
-            &views,
+            active_views,
             &mut outs,
         )?;
         drop(outs);
+        drop(rebuilt_views);
         drop(views);
         self.scratch_input_infos = in_infos;
         self.scratch_output_shapes = output_shapes;
@@ -2111,9 +2118,10 @@ fn materialize_strided_inputs(
     in_infos: &[InInfo],
     node: &Node,
     mut mat: MaterializedInputs,
-) -> Result<MaterializedInputs> {
+) -> Result<(MaterializedInputs, bool)> {
     mat.resize_with(in_infos.len(), || None);
     mat.truncate(in_infos.len());
+    let mut any_materialized = false;
     for (i, info) in in_infos.iter().enumerate() {
         if !info.present {
             mat[i] = None;
@@ -2145,8 +2153,9 @@ fn materialize_strided_inputs(
         let gathered = gather_view(src, &info.shape, &info.strides, info.byte_offset, esize);
         let strides = compute_contiguous_strides(&info.shape)?;
         mat[i] = Some((gathered, strides));
+        any_materialized = true;
     }
-    Ok(mat)
+    Ok((mat, any_materialized))
 }
 
 /// Disjoint borrows of the executor fields the per-node compute path mutates,
@@ -2652,8 +2661,6 @@ impl KernelDispatchContext<'_> {
         outs: &mut [TensorMut],
     ) -> Result<()> {
         let kernel = compiled.kernel();
-        let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
-            outs.iter().map(OutputMetadata::from_view).collect();
         let kernel_inputs = has_lazy_inputs.then(|| {
             inputs
                 .iter()
@@ -2723,20 +2730,27 @@ impl KernelDispatchContext<'_> {
 
         let execution = {
             let _s = phase_span!("exec_kernel.compute");
-            let workspace = self.prepare_kernel_workspace(
-                compiled,
-                inputs,
-                views,
-                (&output_metadata, outs),
-                node,
-                workspace_planning,
-            )?;
+            let workspace = if kernel.uses_workspace() {
+                let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
+                    outs.iter().map(OutputMetadata::from_view).collect();
+                Some(self.prepare_kernel_workspace(
+                    compiled,
+                    inputs,
+                    views,
+                    (&output_metadata, outs),
+                    node,
+                    workspace_planning,
+                )?)
+            } else {
+                None
+            };
+            let workspace_view = workspace.as_ref().and_then(|w| w.view());
             match &kernel_inputs {
                 Some(inputs) => kernel.execute_with_inputs(
                     inputs,
                     outs,
                     onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                        workspace.view(),
+                        workspace_view,
                         self.execution_resources.map(Arc::as_ref),
                     ),
                 ),
@@ -2757,7 +2771,7 @@ impl KernelDispatchContext<'_> {
                                 views,
                                 outs,
                                 onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                                    workspace.view(),
+                                    workspace_view,
                                     self.execution_resources.map(Arc::as_ref),
                                 ),
                                 driver,
@@ -2767,7 +2781,7 @@ impl KernelDispatchContext<'_> {
                             views,
                             outs,
                             onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                                workspace.view(),
+                                workspace_view,
                                 self.execution_resources.map(Arc::as_ref),
                             ),
                         ),

@@ -189,13 +189,14 @@ fn materialized_strided_input_does_not_inherit_the_original_backing() {
     };
     let node = Node::new(NodeId(0), "Add", vec![Some(values[0])], vec![ValueId(2)]);
     let infos = [info];
-    let materialized = materialize_strided_inputs(
+    let (materialized, any_materialized) = materialize_strided_inputs(
         &MetadataKernel,
         &infos,
         &node,
         MaterializedInputs::default(),
     )
     .unwrap();
+    assert!(any_materialized);
     assert!(materialized[0].is_some());
     let views =
         kernel_input_views(&MetadataKernel, &infos, &materialized, &node, &external).unwrap();

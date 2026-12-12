@@ -103,6 +103,10 @@ pub static ADD_SCALAR_TEST_HITS: std::sync::atomic::AtomicU64 =
 static ADD_DENSE_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Kernel for AddKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Add", inputs, outputs, 2, 2, 1)?;
         // Validate at the operator boundary before either native fast
