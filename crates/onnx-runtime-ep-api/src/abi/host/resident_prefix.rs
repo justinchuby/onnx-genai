@@ -710,6 +710,123 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires NXRT_MLX_PLUGIN_PATH, device tensors and real Metal"]
+    fn mlx_native_runtime_prefix_reader_requires_semantic_audit() {
+        use onnx_runtime_ir::{Dim, TensorData, WeightRef};
+
+        const WIDTH: usize = 128;
+        const CAPACITY: usize = 4;
+        let path =
+            std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the FP16 prefix MLX fixture path");
+        let library = unsafe {
+            PluginLibrary::open(Path::new(&path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let (mut graph, _) = attention_reader(&library, [1, CAPACITY, WIDTH]);
+        let end = graph.create_named_value("live_rows", DataType::Int64, static_shape([1]));
+        graph.add_input(end);
+        let live = Dim::Symbolic(graph.create_symbol(None));
+        let original_ports = graph.inputs.clone();
+        let initial_value = |g: &mut Graph, number: i64| {
+            let port = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                port,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![1], number.to_le_bytes().to_vec())
+                        .into(),
+                ),
+            );
+            port
+        };
+        let start = initial_value(&mut graph, 0);
+        let kv_axis = initial_value(&mut graph, 2);
+        let mask_axis = initial_value(&mut graph, 3);
+        let mut varying = Vec::new();
+        for (source_index, axis, axis_input) in
+            [(0, 2, kv_axis), (1, 2, kv_axis), (2, 3, mask_axis)]
+        {
+            let input = graph.inputs[source_index];
+            let mut shape = graph.value(input).shape.clone();
+            shape[axis] = live;
+            let slice = graph.create_value(graph.value(input).dtype, shape.clone());
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Slice",
+                [input, start, end, axis_input].map(Some).to_vec(),
+                vec![slice],
+            ));
+            let cast = NodeId(source_index as u32);
+            let output = graph.node(cast).outputs[0].unwrap();
+            let dtype = graph.value(output).dtype;
+            graph.replace_input(cast, 0, Some(slice));
+            graph.value_mut(output).set_tensor_facts(dtype, shape);
+            varying.extend([(slice, axis), (output, axis)]);
+        }
+        graph.validate().unwrap();
+        let describe_claims = |graph: Graph| {
+            let frozen = onnx_runtime_ir::FrozenGraph::build(graph).unwrap();
+            let view = frozen.view();
+            super::super::super::OrtGraphView::new(&view)
+                .query_plugin_capabilities(&library, None, None)
+                .unwrap()
+        };
+        let mut fixed = graph.clone();
+        fixed.set_inputs(
+            fixed
+                .inputs
+                .iter()
+                .copied()
+                .filter(|&id| id != end)
+                .collect(),
+        );
+        fixed.set_initializer(
+            end,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        for (port, axis) in varying {
+            let value = fixed.value_mut(port);
+            let mut shape = value.shape.clone();
+            shape[axis] = Dim::Static(2);
+            value.set_tensor_facts(value.dtype, shape);
+        }
+        fixed.validate().unwrap();
+        let runtime = describe_claims(graph.clone());
+        let [claim] = runtime.as_slice() else {
+            panic!("provider must claim the complete body");
+        };
+        assert_eq!(claim.node_ids.len(), graph.nodes.len());
+        assert_eq!(describe_claims(fixed)[0].node_ids, claim.node_ids);
+        let order: Vec<_> = claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|id| !graph.initializers.contains_key(id))
+            .collect();
+        assert_eq!(order.len(), original_ports.len());
+        assert!(original_ports.iter().all(|id| order.contains(id)));
+        graph.set_inputs(order.clone());
+        let refusal = PluginExecutionPlan::compile_tensor_body(
+            &graph,
+            None,
+            &library,
+            None,
+            "runtime prefix probe",
+            interval_fixture_provider(),
+        )
+        .err()
+        .expect("the pinned provider does not audit a Slice-fed Attention reader");
+        assert!(
+            refusal
+                .to_string()
+                .contains("Attention at opset 25 has no stateless semantic audit"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
     #[ignore = "requires NXRT_MLX_PLUGIN_PATH for an older plugin without the SDK"]
     fn mlx_native_fp16_absent_capability_declines() {
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the older plugin path");
