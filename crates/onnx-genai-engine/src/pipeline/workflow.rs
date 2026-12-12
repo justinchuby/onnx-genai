@@ -1914,6 +1914,13 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 engine.prepare_session_version_advance(session, self.session_turn_version.as_ref().context("named workflow plan lost its pre-admitted incarnation; rebuild the plan before execution")?)
             })
             .transpose()?;
+        let encoder_sources = self
+            .session_id
+            .as_deref()
+            .filter(|_| engine.plan.decode_backend == EngineDecodeBackend::Native)
+            .map(|session| engine.prepare_encoder_sources(session, &values, row_plan.is_some()))
+            .transpose()?
+            .unwrap_or_default();
         // Admission snapshots the complete canonical plan before any state,
         // effect, or output publication can advance. The lease is deliberately
         // separate: a rejected lease has no transaction to abort.
@@ -2221,7 +2228,16 @@ impl<'a> WorkflowExecutionPlan<'a> {
                         })?)?
                     }
                 };
-                transaction.stage_state(resolved.identity.clone(), &value)?;
+                if let Some(&source) = encoder_sources.get(cell) {
+                    engine.seal_encoder_state(cell, source, &value, &self.values)?;
+                    transaction.stage_state_with_source(
+                        resolved.identity.clone(),
+                        &value,
+                        Some(source),
+                    )?;
+                } else {
+                    transaction.stage_state(resolved.identity.clone(), &value)?;
+                }
             }
             let mut advisory_updates = super::session_tables::StagedSessionWrites::new(
                 &engine.worker.session_allocation_scope,
@@ -8159,6 +8175,13 @@ steps:
     }
 
     fn test_runtime(workflow: WorkflowSpec) -> WorkflowRuntime {
+        test_runtime_with_backend(workflow, crate::EngineDecodeBackend::Ort)
+    }
+
+    fn test_runtime_with_backend(
+        workflow: WorkflowSpec,
+        backend: crate::EngineDecodeBackend,
+    ) -> WorkflowRuntime {
         let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: std::path::PathBuf::from("."),
             metadata_path: None,
@@ -8178,7 +8201,7 @@ steps:
         WorkflowRuntime::hosted(
             std::path::PathBuf::from("."),
             workflow,
-            crate::EngineDecodeBackend::Ort,
+            backend,
             crate::MemoryStrategyPlan::unknown(0, None, "batch admission test"),
             onnx_genai_ort::PipelineModels::hosted(
                 directory,
@@ -8189,6 +8212,189 @@ steps:
             crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )
         .expect("test runtime")
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn hosted_encoder_source_survives_decoder_rewind_and_refuses_source_switches()
+    -> anyhow::Result<()> {
+        let workflow: WorkflowSpec = serde_yaml::from_str(
+            r#"
+manifest: {}
+inputs:
+  features:
+    contract: { dtype: int64, shape: [3] }
+    role: { kind: opaque }
+    source: { kind: application, name: features }
+  prompt:
+    contract: { dtype: int64, shape: [sequence] }
+    role: { kind: runtime, version: "1.0", role: prompt_tokens }
+    source: { kind: request }
+  bound:
+    contract: { dtype: int64, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: 16
+  active:
+    contract: { dtype: bool, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: true
+  done:
+    contract: { dtype: bool, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: false
+outputs:
+  tokens:
+    contract: { dtype: int64, shape: [generated] }
+    role: tokens
+    stage: pre_adapter
+components:
+  decoder:
+    implementation: { kind: binding }
+    contract: { id: test.source.decoder, version: "1" }
+    ports:
+      inputs: { memory: { dtype: int64, shape: [3] } }
+      outputs:
+        memory: { dtype: int64, shape: [3] }
+        token: { dtype: int64, shape: [1] }
+state:
+  memory:
+    contract: { dtype: int64, shape: [3] }
+    scope: session
+    initializer: features
+    recurrence: { kind: invariant }
+    management: runtime
+    release_boundary: session
+    service_group: source
+  history:
+    contract: { dtype: int64, shape: [sequence] }
+    scope: session
+    initializer: prompt
+    recurrence: { kind: bounded, axis: 0, max: bound }
+    management: runtime
+    release_boundary: session
+    session:
+      policy: exclusive
+      continuation: { kind: prompt_prefix, prompt_input: prompt, tokens_output: tokens }
+serving:
+  active: active
+  done: done
+  state_service:
+    groups:
+      source:
+        kind: cross_attention
+        layout: source_frames
+        sequence_axis: 0
+        update: { kind: replace }
+        ports:
+          decoder: { memory: { input: memory, output: memory } }
+steps:
+  - kind: invoke
+    component: decoder
+    inputs: { memory: features }
+    outputs: { memory: recorded, token: decoded }
+  - kind: emit
+    value: decoded
+    output: tokens
+    mode: append
+"#,
+        )?;
+        let mut runtime = test_runtime_with_backend(workflow, crate::EngineDecodeBackend::Native);
+        #[derive(Default)]
+        struct SourceHost(usize);
+        impl WorkflowNodeHost for SourceHost {
+            fn hosted_contracts(&self) -> &'static [&'static str] {
+                &["test.source.decoder"]
+            }
+            fn execute_contract_node(
+                &mut self,
+                call: WorkflowNodeRequest<'_>,
+            ) -> anyhow::Result<bool> {
+                self.0 += 1;
+                let source = clone_value(&call.values[&call.inputs["memory"]])?;
+                let token = source.to_vec_i64()?[0];
+                call.values.insert(call.outputs["memory"].clone(), source);
+                call.values.insert(
+                    call.outputs["token"].clone(),
+                    Value::from_slice_i64(&[token], &[1])?,
+                );
+                Ok(true)
+            }
+        }
+        fn run(
+            runtime: &WorkflowRuntime,
+            id: &str,
+            data: &[i64; 3],
+            host: &mut SourceHost,
+        ) -> anyhow::Result<()> {
+            let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
+            generation.options.max_new_tokens = 1;
+            let request = PipelineGenerateRequest::new(generation)
+                .with_session_id(id)
+                .with_input("features", Value::from_slice_i64(data, &[3])?);
+            let mut execution =
+                WorkflowExecutionPlan::new_hosted(runtime, request, host.hosted_contracts())?;
+            execution.execute_retained_with_host(&mut Some(host))?;
+            Ok(())
+        }
+        let mut host = SourceHost::default();
+        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        let checkpoint = runtime.checkpoint_session("a")?;
+        let calls = host.0;
+        let error = run(&runtime, "a", &[4, 5, 7], &mut host).unwrap_err();
+        assert!(format!("{error:#}").contains("source changed"));
+        assert_eq!(host.0, calls);
+        assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        runtime.rewind_encoder_session_decoder("a", 1)?;
+        assert_eq!(runtime.session_conversation_len("a"), Some(1));
+        assert_eq!(
+            runtime
+                .worker
+                .session_state
+                .borrow()
+                .get_cell("a", "memory")
+                .unwrap()
+                .to_vec_i64()?,
+            [3, 5, 7]
+        );
+        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert_eq!(runtime.session_conversation_len("a"), Some(4));
+        runtime.restore_session_checkpoint("a", &checkpoint)?;
+        assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        runtime.reset_session_state("a")?;
+        run(&runtime, "a", &[4, 5, 7], &mut host)?;
+        assert!(
+            runtime
+                .restore_session_checkpoint("a", &checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("source identity")
+        );
+        assert_eq!(
+            runtime
+                .worker
+                .session_state
+                .borrow()
+                .get_cell("a", "memory")
+                .unwrap()
+                .to_vec_i64()?,
+            [4, 5, 7]
+        );
+        runtime.reset_session_state("a")?;
+        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert!(
+            runtime
+                .restore_session_checkpoint("a", &checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("reset epoch")
+        );
+        Ok(())
     }
 
     fn run_test_node(

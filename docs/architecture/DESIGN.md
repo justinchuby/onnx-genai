@@ -50,6 +50,16 @@ share the cut but are checked in their own coordinates. Declared encoder
 and cross-attention inputs must be frozen request bindings: decoder rewind
 does not slice or reconstruct the source.
 
+For hosted Native workflows, a session-scoped encoder or cross-attention
+group can retain precomputed Host tensors bound directly as workflow inputs.
+Their dtype, shape, contents, and declared frame extent identify the source;
+each turn must present matching bindings. Reset the named session to switch
+sources. Decoder rewind truncates only an explicitly replayable prompt history
+and leaves encoder frames unchanged. The hosted path refuses internally
+produced, padded, row-remapped, and device-owned source state until it has
+an explicit provenance participant; portable state files do not yet encode
+this source identity.
+
 ## Types and validation
 
 Tensor contracts declare dtype, rank, and symbolic shape. ONNX shape inference owns

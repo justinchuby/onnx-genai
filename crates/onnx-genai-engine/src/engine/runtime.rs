@@ -4408,6 +4408,16 @@ impl Engine {
         tokens: RewindTokenCount,
     ) -> anyhow::Result<SessionPosition> {
         #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
+            let current = self.session_token_count(session_id)?;
+            let remaining = current.checked_sub(tokens.get()).with_context(|| {
+                format!("cannot rewind hosted session {session_id} by {} tokens from position {current}", tokens.get())
+            })?;
+            let position = SessionPosition::new(remaining);
+            self.rewind_session_to(session_id, position)?;
+            return Ok(position);
+        }
+        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_by(&mut NativeSessions(self), session_id, tokens.get());
         }
@@ -4425,6 +4435,21 @@ impl Engine {
         session_id: SessionId,
         position: SessionPosition,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
+            let current = self.session_token_count(session_id)?;
+            anyhow::ensure!(
+                position.get() <= current,
+                "cannot rewind hosted session {session_id} from {current} to {}: choose an earlier decoder position",
+                position.get()
+            );
+            if position.get() != current {
+                self.workflow
+                    .rewind_encoder_session_decoder(&session_id.to_string(), position.get())?;
+                self.workflow_sessions.insert(session_id, position.get());
+            }
+            return Ok(());
+        }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_to(&mut NativeSessions(self), session_id, position);
@@ -4517,11 +4542,20 @@ impl Engine {
     /// the last turn produce".
     pub fn session_token_count(&self, session_id: SessionId) -> anyhow::Result<usize> {
         if !self.holds_decode_core() {
-            return self
+            let count = self
                 .workflow_sessions
                 .get(&session_id)
                 .copied()
-                .with_context(|| format!("session {session_id} not found"));
+                .with_context(|| format!("session {session_id} not found"))?;
+            if self.decode_backend == EngineDecodeBackend::Native
+                && self.workflow.has_session_encoder_source()
+            {
+                return Ok(self
+                    .workflow
+                    .session_conversation_len(&session_id.to_string())
+                    .unwrap_or(count));
+            }
+            return Ok(count);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
