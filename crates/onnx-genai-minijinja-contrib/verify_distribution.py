@@ -65,7 +65,7 @@ def verify_source(root):
         if sha(data)!=hash: raise ValueError(f'maintained packaging source changed: {name}')
         expected[name]=data
     expected['UPSTREAM.json']=read(base,'UPSTREAM.json');expected[meta['archive']]=archive
-    actual={str(p.relative_to(base)) for p in base.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix!='.pyc'}
+    actual={p.relative_to(base).as_posix() for p in base.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix!='.pyc'}
     if actual-set(expected)-{'Cargo.toml.orig','Cargo.lock','.cargo_vcs_info.json','.cargo-checksum.json'}: raise ValueError('uncatalogued maintained package file')
     validate_package_selection(expected['Cargo.toml'], expected)
     return expected

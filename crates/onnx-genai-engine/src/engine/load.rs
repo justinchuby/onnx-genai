@@ -1859,7 +1859,7 @@ impl Engine {
         let governed_physical_pool = uses_governed_physical_pool(
             cuda_offload_resolution,
             dynamic_lending_enabled(),
-            onnx_runtime_ep_cuda::vmm_allocator::production_physical_pool_enabled(),
+            onnx_runtime_cuda_memory::vmm_allocator::production_physical_pool_enabled(),
         );
         #[cfg(feature = "native-cuda")]
         let weight_reservation_bytes = cuda_weight_startup_reservation(
@@ -2030,14 +2030,14 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
-        #[cfg(target_os = "macos")]
-        native_session.configure_retained_host_kv_allocator(|| {
-            governor.managed_cpu_memory_resources(cache_retention.clone())
-        })?;
         native_session.declare_target_verification(metadata.model.as_ref().map_or(
             onnx_genai_metadata::TargetVerification::Sequential,
             |model| model.target_verification,
         ))?;
+        #[cfg(target_os = "macos")]
+        native_session.configure_retained_host_kv_allocator(|| {
+            governor.managed_cpu_memory_resources(cache_retention.clone())
+        })?;
         if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
             anyhow::ensure!(
                 config.native_state_files != crate::NativeStateFilePolicy::Required

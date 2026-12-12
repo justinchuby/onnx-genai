@@ -414,7 +414,7 @@ pub struct PluginDeviceTensor(HostOrtValue);
 pub enum PluginDeviceInput<'a> {
     /// Contiguous native-endian bytes of the compiled input's shape and dtype.
     Host(&'a [u8]),
-    Resident(PluginDeviceTensor),
+    Resident(&'a PluginDeviceTensor),
 }
 
 struct DeviceAllocator {
@@ -422,6 +422,39 @@ struct DeviceAllocator {
     release: unsafe extern "C" fn(*mut ort::OrtEpFactory, *mut ort::OrtAllocator),
     free: unsafe extern "C" fn(*mut ort::OrtAllocator, *mut c_void),
     runtime: Arc<PluginRuntime>,
+}
+
+pub(super) struct DeviceScratch {
+    allocator: Rc<DeviceAllocator>,
+    info: *const ort::OrtMemoryInfo,
+    live: HashSet<*mut c_void>,
+    buffers: Vec<DeviceBuffer>,
+}
+
+impl DeviceScratch {
+    pub(super) fn allocate(
+        &mut self,
+        info: *const ort::OrtMemoryInfo,
+        bytes: usize,
+    ) -> Result<*mut c_void> {
+        if memory_info::identity(info)
+            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
+        {
+            return Err(kernel_error("scratch memory descriptor differs from the registered device; request scratch on this invocation's device"));
+        }
+        let buffer = self.allocator.allocate(
+            &TensorSpec {
+                dtype: DataType::Uint8,
+                shape: vec![bytes],
+                len: bytes.max(1),
+            },
+            self.info,
+            &mut self.live,
+        )?;
+        let token = buffer.token;
+        self.buffers.push(buffer);
+        Ok(token)
+    }
 }
 
 impl DeviceBuffer {
@@ -898,10 +931,14 @@ impl Drop for HostStaging {
     }
 }
 
+#[allow(
+    clippy::mem_forget,
+    reason = "unfenced device work may retain these owners until process exit"
+)]
 fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
     *quarantined = true;
     // Without completion, owners must survive for the process lifetime.
-    std::mem::forget(owners);
+    let _owners = std::mem::ManuallyDrop::new(owners);
     kernel_error(format!(
         "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
     ))
@@ -921,9 +958,9 @@ fn compute_and_flush(
     Ok(())
 }
 
-enum SubmissionInput {
+enum SubmissionInput<'a> {
     Staged(HostOrtValue),
-    Resident(HostOrtValue),
+    Resident(&'a HostOrtValue),
 }
 
 enum SubmissionCompletion {
@@ -931,7 +968,7 @@ enum SubmissionCompletion {
     Resident,
 }
 
-fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
+fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
     let staging = HostStaging::new(spec)?;
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
@@ -942,7 +979,7 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
 fn submit(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
-    inputs: Vec<SubmissionInput>,
+    inputs: Vec<SubmissionInput<'_>>,
     mut completion: SubmissionCompletion,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
@@ -968,7 +1005,7 @@ fn submit(
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
-            let HostOrtValueStorage::Device(buffer) = &value.storage else {
+            let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                 unreachable!("resident tensor owns a Device allocation");
             };
             let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
@@ -992,7 +1029,12 @@ fn submit(
     let mut device_inputs = Vec::with_capacity(inputs.len());
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
-            SubmissionInput::Resident(value) => value,
+            SubmissionInput::Resident(value) => {
+                let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+                    unreachable!("resident tensor owns a Device allocation");
+                };
+                spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
+            }
             SubmissionInput::Staged(staging) => {
                 uploads.push((index, staging));
                 allocator
@@ -1030,6 +1072,14 @@ fn submit(
         })
         .collect::<Result<_>>()?;
     let mut context = HostKernelContext::device(device_inputs, outputs);
+    if stream.is_some() {
+        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
+            allocator,
+            info: boundary.info,
+            live,
+            buffers: Vec::new(),
+        }));
+    }
     let state = State::create(shared)?;
     let submitted = (|| {
         let uploaded: Result<()> = (|| {
@@ -1124,7 +1174,20 @@ pub(super) fn execute_to_device(
         SubmissionCompletion::Resident,
         |_| Ok(()),
     )
-    .map(|values| values.into_iter().map(PluginDeviceTensor).collect())
+    .map(|values| {
+        values
+            .into_iter()
+            .map(|value| {
+                let HostOrtValueStorage::Device(buffer) = value.storage else {
+                    unreachable!("completed output owns a Device allocation");
+                };
+                PluginDeviceTensor(HostOrtValue {
+                    tensor: value.tensor,
+                    storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+                })
+            })
+            .collect()
+    })
 }
 
 pub(super) fn execute(
@@ -1232,6 +1295,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
         #[repr(C)]
         struct Allocator {
@@ -1242,7 +1306,10 @@ mod tests {
             Box::into_raw(Box::new(0_u32)).cast()
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
-            drop(unsafe { Box::from_raw(data.cast::<u32>()) });
+            let value = unsafe { Box::from_raw(data.cast::<u32>()) };
+            if *value == SCRATCH_MARKER {
+                SCRATCH_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         unsafe extern "C" fn info(a: *const ort::OrtAllocator) -> *const ort::OrtMemoryInfo {
             unsafe { (*a.cast::<Allocator>()).info }
@@ -1277,13 +1344,21 @@ mod tests {
         struct Stream {
             api: ort::OrtSyncStreamImpl,
             pending: [*mut u32; 2],
+            scratch: *mut u32,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
         }
         unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
             FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if FAIL_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
+                return status_error("fake flush could not prove completion");
+            }
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
+            let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
+            if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
+                return status_error("fake compute scratch was not retained through flush");
+            }
             if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
             }
@@ -1311,6 +1386,7 @@ mod tests {
                         ..Default::default()
                     },
                     pending: [ptr::null_mut(); 2],
+                    scratch: ptr::null_mut(),
                 }))
                 .cast();
             }
@@ -1320,7 +1396,12 @@ mod tests {
             true
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const SCRATCH_MARKER: u32 = 0x9fa0_1234;
+        static SCRATCH_FREES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static FAIL_FLUSH: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         static SYNCHRONOUS_COPIES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         unsafe extern "C" fn can_copy(
@@ -1419,8 +1500,39 @@ mod tests {
                         return status;
                     }
                 }
+                if matches!(
+                    super::super::ffi_helpers::ort_value_from_ptr(input).storage,
+                    HostOrtValueStorage::Resident(_)
+                ) {
+                    let mut writable = ptr::null_mut();
+                    let status = api.GetTensorMutableData.unwrap()(input.cast_mut(), &mut writable);
+                    if status.is_null() || !writable.is_null() {
+                        return status_error("fake resident input was writable");
+                    }
+                    api.ReleaseStatus.unwrap()(status);
+                }
                 *dst.cast::<u32>() = *src.cast::<u32>();
                 (*stream.cast::<Stream>()).pending[0] = dst.cast();
+                let mut descriptor = ptr::null();
+                let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut scratch = ptr::null_mut();
+                let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                    ctx,
+                    descriptor,
+                    size_of::<u32>(),
+                    &mut scratch,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                if scratch.is_null() || scratch == dst {
+                    return status_error("fake scratch must have distinct storage");
+                }
+                *scratch.cast::<u32>() = SCRATCH_MARKER;
+                (*stream.cast::<Stream>()).scratch = scratch.cast();
                 let mut count = 0;
                 let status = api.KernelContext_GetOutputCount.unwrap()(ctx, &mut count);
                 if !status.is_null() {
@@ -1555,13 +1667,16 @@ mod tests {
         let first = kernel
             .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
             .unwrap();
-        let second = kernel
-            .execute_to_device(vec![PluginDeviceInput::Resident(first)])
-            .unwrap();
-        let HostOrtValueStorage::Device(buffer) = &second.0.storage else {
-            unreachable!()
-        };
-        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        assert_eq!(SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed), 1);
+        for _ in 0..2 {
+            let second = kernel
+                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+                .unwrap();
+            let HostOrtValueStorage::Resident(buffer) = &second.0.storage else {
+                unreachable!()
+            };
+            assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        }
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
@@ -1602,7 +1717,7 @@ mod tests {
         };
         assert!(
             other
-                .execute_to_device(vec![PluginDeviceInput::Resident(second)])
+                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
                 .err()
                 .unwrap()
                 .to_string()
@@ -1624,7 +1739,7 @@ mod tests {
         let contents: Vec<_> = resident
             .iter()
             .map(|value| {
-                let HostOrtValueStorage::Device(buffer) = &value.0.storage else {
+                let HostOrtValueStorage::Resident(buffer) = &value.0.storage else {
                     unreachable!()
                 };
                 unsafe { *buffer.token.cast::<u32>() }
@@ -1663,12 +1778,38 @@ mod tests {
                 0
             );
         }
+        let HostOrtValueStorage::Resident(buffer) = &first.0.storage else {
+            unreachable!()
+        };
+        let weak = Rc::downgrade(buffer);
+        assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
+        let scratch_frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = kernel
+            .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+            .err()
+            .unwrap()
+            .to_string();
+        FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            scratch_frees,
+            "quarantine must retain unfenced scratch"
+        );
+        assert!(
+            error.contains("fake flush could not prove completion"),
+            "{error}"
+        );
+        assert!(*owner.device.as_ref().unwrap().quarantined.lock().unwrap());
+        drop(first);
+        assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
         unsafe { memory_info::release(memory) };
     }
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
         unsafe extern "C" fn discover_fake(
             factory: *mut ort::OrtEpFactory,
@@ -1754,12 +1895,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         #[repr(C)]
         struct FakeStream {
             table: ort::OrtSyncStreamImpl,
             seen_by_compute: bool,
             fail: bool,
+            released: Arc<AtomicBool>,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1773,7 +1918,8 @@ mod tests {
             }
         }
         unsafe extern "C" fn release(raw: *mut ort::OrtSyncStreamImpl) {
-            drop(unsafe { Box::from_raw(raw.cast::<FakeStream>()) });
+            let stream = unsafe { Box::from_raw(raw.cast::<FakeStream>()) };
+            stream.released.store(true, Ordering::Release);
         }
         let image: libloading::Library = libloading::os::unix::Library::this().into();
         let runtime = Arc::new(PluginRuntime {
@@ -1788,6 +1934,7 @@ mod tests {
             device: None,
         });
         for fail in [false, true] {
+            let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
                 table: ort::OrtSyncStreamImpl {
                     ort_version_supported: ort::ORT_API_VERSION,
@@ -1798,6 +1945,7 @@ mod tests {
                 },
                 seen_by_compute: false,
                 fail,
+                released: released.clone(),
             }));
             let spec = TensorSpec {
                 dtype: DataType::Float32,
@@ -1833,15 +1981,18 @@ mod tests {
                 let mut quarantined = false;
                 let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
                 assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
-                assert!(unsafe { (*raw).seen_by_compute });
+                assert!(!released.load(Ordering::Acquire));
             } else {
                 result.unwrap();
+                drop(context);
+                assert!(released.load(Ordering::Acquire));
             }
         }
     }
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn opaque_device_binding_keeps_exact_plan_alive_and_checks_extent() {
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, _: *mut c_void) {}
         unsafe extern "C" fn release(_: *mut ort::OrtEpFactory, _: *mut ort::OrtAllocator) {}

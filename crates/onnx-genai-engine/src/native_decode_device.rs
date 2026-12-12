@@ -89,6 +89,7 @@ pub struct TrustedDevicePlugin {
     device_label: String,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     empty_enumeration: bool,
+    governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
 }
 
 impl TrustedDevicePlugin {
@@ -116,7 +117,17 @@ impl TrustedDevicePlugin {
             device_label,
             session_options,
             empty_enumeration,
+            governed_device: None,
         }
+    }
+
+    /// Require a Native factory funded by this explicitly bound host authority.
+    pub fn require_governed_factory(
+        mut self,
+        memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
+    ) -> Self {
+        self.governed_device = Some(memory);
+        self
     }
 
     #[cfg(feature = "native-backend")]
@@ -135,7 +146,7 @@ impl TrustedDevicePlugin {
         cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
         // SAFETY: Only the unsafe constructor can mint this immutable configuration.
-        unsafe {
+        let provider = unsafe {
             onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
                 self.library.clone(),
                 self.registration_name.clone(),
@@ -145,6 +156,10 @@ impl TrustedDevicePlugin {
                 self.session_options.clone(),
                 self.empty_enumeration,
             )
+        }?;
+        match &self.governed_device {
+            Some(memory) => provider.require_governed_factory(memory.clone()),
+            None => Ok(provider),
         }
     }
 }

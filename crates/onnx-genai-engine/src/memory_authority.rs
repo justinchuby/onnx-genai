@@ -123,7 +123,7 @@ impl DeviceMemoryAuthority {
     pub fn trim_unmapped_bytes(&self, bytes: u64) -> anyhow::Result<u64> {
         #[cfg(feature = "native-cuda")]
         {
-            onnx_runtime_ep_cuda::virtual_memory::trim_physical_handle_pools(
+            onnx_runtime_cuda_memory::virtual_memory::trim_physical_handle_pools(
                 self.authority_id(),
                 bytes,
             )
@@ -140,7 +140,7 @@ impl DeviceMemoryAuthority {
     pub fn releasable_unmapped_bytes(&self) -> u64 {
         #[cfg(feature = "native-cuda")]
         {
-            onnx_runtime_ep_cuda::virtual_memory::pooled_unmapped_bytes_for_authority(
+            onnx_runtime_cuda_memory::virtual_memory::pooled_unmapped_bytes_for_authority(
                 self.authority_id(),
             )
         }
@@ -153,7 +153,7 @@ impl DeviceMemoryAuthority {
 
     #[cfg(feature = "native-cuda")]
     pub fn physical_pool_operation_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
-        onnx_runtime_ep_cuda::virtual_memory::physical_pool_authority_gate(self.authority_id())
+        onnx_runtime_cuda_memory::virtual_memory::physical_pool_authority_gate(self.authority_id())
     }
 
     /// Lower the device limit after releasing any retained, unmapped CUDA

@@ -12,10 +12,15 @@ use onnx_runtime_memory_governor::{
 };
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+#[path = "mlx_input_backing_tests/staged_kv_tail.rs"]
+mod staged_kv_tail;
+
 struct Books {
     inner: LedgerGovernor,
     requests: AtomicUsize,
 }
+
 impl MemoryGovernor for Books {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
@@ -947,7 +952,7 @@ fn completion_gate(mode: u32, scoped: bool) {
         Some(if mode == 5 { -7. } else { 7. }),
         "GPU must produce the final observation from the actual original input"
     );
-    if mode != 4 {
+    if !matches!(mode, 4 | 6) {
         assert_eq!(
             output_donatable,
             Some(true),
@@ -998,6 +1003,8 @@ fn completion_gate(mode: u32, scoped: bool) {
             "panic"
         } else if mode == 4 {
             "primitive error"
+        } else if mode == 6 {
+            "completion error after explicit Metal commit"
         } else {
             "completion error"
         };
@@ -1016,6 +1023,7 @@ macro_rules! completion_gate_test {
     };
 }
 completion_gate_test!(mlx_error_waits_for_original_gpu_read_scoped, 1, true);
+completion_gate_test!(mlx_explicit_command_joins_original_gpu_read, 6, true);
 completion_gate_test!(mlx_error_waits_for_original_gpu_read_unscoped, 1, false);
 completion_gate_test!(mlx_panic_waits_for_original_gpu_read_scoped, 2, true);
 completion_gate_test!(mlx_panic_waits_for_original_gpu_read_unscoped, 2, false);

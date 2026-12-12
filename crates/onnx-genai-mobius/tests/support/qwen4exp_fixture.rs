@@ -226,6 +226,17 @@ impl SyntheticQwen4Fixture {
     pub fn facts(&self) -> &[Fact] {
         &self.facts
     }
+    pub fn with_indexer_budget(mut self, token_budget: u32, group_size: u32) -> Self {
+        for fact in [
+            integer("attention.indexer.top_k", token_budget),
+            array("attention.compress_ratios", 4, &[0, i64::from(group_size)]),
+            integer("context_length", 4096),
+        ] {
+            let slot = self.facts.iter_mut().find(|old| old.0 == fact.0).unwrap();
+            *slot = fact;
+        }
+        self
+    }
     pub fn tensors(&self) -> &[Tensor] {
         &self.tensors
     }

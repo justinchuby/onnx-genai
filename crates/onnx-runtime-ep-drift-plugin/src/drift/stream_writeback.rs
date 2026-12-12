@@ -606,12 +606,71 @@ impl ProjectionTail {
                 "stream projection layout disagrees with its checked geometry",
             ));
         }
-        let (project, reduction_width) = if self.dtype == DataType::Uint8 {
-            let blocks = self.depth / 32;
-            let dot = crate::packed_matmul::metal_q8_dot(blocks);
-            (
-                format!(
-                    r#"
+        let product = if self.gate_first {
+            "gate * residual"
+        } else {
+            "residual * gate"
+        };
+        let multiplier = (1.0_f32 / streams as f32).to_bits();
+        // When a half-precision projection fits in one 32-lane simdgroup
+        // (4 streams * 4 channels * 2 partials = 32 lanes), reduce channels
+        // and streams entirely with subgroup shuffles — zero threadgroup
+        // memory, zero barrier, and 4-way parallel exp() + residual loads.
+        let source = if self.dtype != DataType::Uint8
+            && threads == 32
+            && partials == 2
+            && streams == 4
+        {
+            let read_weight = crate::packed_matmul::read_half_weight_vector(
+                self.dtype,
+                &format!("column * {vectors} + index"),
+                true,
+            );
+            format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int part = local & 1;
+  int stream = local >> 3;
+  int channel = (local >> 1) & 3;
+  int slice = ucl::GetGlobalId<2>();
+  int column = stream * {width} + slice * 4 + channel;
+  float4 accum = float4(0.0f);
+  for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
+    {read_weight}
+    accum += args.x.Read(0, 0, index) * weight;
+  }}
+  float total = accum.x + accum.y + accum.z + accum.w;
+  total += ucl::SubGroupShuffleDown(total, 1u);
+  float l0 = total;
+  float l1 = ucl::SubGroupShuffleDown(total, 2u);
+  float l2 = ucl::SubGroupShuffleDown(total, 4u);
+  float l3 = ucl::SubGroupShuffleDown(total, 6u);
+  float4 contribution = float4(0.0f);
+  if ((local & 7) == 0) {{
+    float4 logits = float4(l0, l1, l2, l3);
+    float4 gate = 1.0f / (1.0f + exp(-logits));
+    float4 residual = args.residual.Read(0, 0, stream * args.output.Slices() + slice);
+    contribution = {product};
+  }}
+  float4 s1 = simd_shuffle(contribution, 8u);
+  float4 s2 = simd_shuffle(contribution, 16u);
+  float4 s3 = simd_shuffle(contribution, 24u);
+  if (local == 0) {{
+    float4 sum = ((contribution + s1) + s2) + s3;
+    float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
+    args.output.Write(result, 0, 0, slice);
+  }}
+}}
+"#
+            )
+        } else {
+            let (project, reduction_width) = if self.dtype == DataType::Uint8 {
+                let blocks = self.depth / 32;
+                let dot = crate::packed_matmul::metal_q8_dot(blocks);
+                (
+                    format!(
+                        r#"
   int first_block = part;
   const int last_block = {blocks};
   const int step = 8;
@@ -623,18 +682,18 @@ impl ProjectionTail {
   total += ucl::SubGroupShuffleDown(total, 1u);
   if (part == 0) partial[local / 8] = total;
 "#
-                ),
-                1,
-            )
-        } else {
-            let read_weight = crate::packed_matmul::read_half_weight_vector(
-                self.dtype,
-                &format!("column * {vectors} + index"),
-                true,
-            );
-            (
-                format!(
-                    r#"
+                    ),
+                    1,
+                )
+            } else {
+                let read_weight = crate::packed_matmul::read_half_weight_vector(
+                    self.dtype,
+                    &format!("column * {vectors} + index"),
+                    true,
+                );
+                (
+                    format!(
+                        r#"
   float4 accum = float4(0.0f);
   for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
     {read_weight}
@@ -642,19 +701,13 @@ impl ProjectionTail {
   }}
   partial[local] = accum.x + accum.y + accum.z + accum.w;
 "#
-                ),
-                partials,
-            )
-        };
-        let scratch = 4 * streams * reduction_width;
-        let product = if self.gate_first {
-            "gate * residual"
-        } else {
-            "residual * gate"
-        };
-        let multiplier = (1.0_f32 / streams as f32).to_bits();
-        let source = format!(
-            r#"
+                    ),
+                    partials,
+                )
+            };
+            let scratch = 4 * streams * reduction_width;
+            format!(
+                r#"
 MAIN_FUNCTION($0) {{
   threadgroup float partial[{scratch}];
   int local = ucl::GetLocalId<0>();
@@ -684,7 +737,8 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
-        );
+            )
+        };
         // SAFETY: one workgroup covers four channels of the checked stream row.
         let result = unsafe {
             builder.shader(

@@ -64,6 +64,8 @@ crates/onnx-genai-server/vendor/llama-chat/** -text
 crates/onnx-genai-server/vendor/llama-chat/assets/** whitespace=-blank-at-eol,-space-before-tab
 
 # Maintained Symphonia readers verify exact upstream/MPL source bytes.
+THIRD_PARTY_NOTICES.md -text
+crates/onnx-genai-symphonia-isomp4/** -text
 crates/onnx-genai-symphonia-mkv/** -text
 crates/onnx-genai-symphonia-ogg/** -text
 crates/onnx-genai-symphonia-ogg/LICENSE whitespace=-blank-at-eol
@@ -95,6 +97,8 @@ crates/onnx-genai-regex-automata/** -text
 crates/onnx-genai-fancy-regex/** -text
 crates/onnx-genai-tokenizers/** -text
 crates/onnx-genai-toktrie-hf-tokenizers/** -text
+crates/onnx-genai-minijinja/** -text
+crates/onnx-genai-minijinja-contrib/** -text
 
 # Preserve intentional blank dataset endings/original changelog spaces and the
 # exact validated authored manifest; these are provenance data, not code fixes.

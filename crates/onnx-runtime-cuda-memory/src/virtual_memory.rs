@@ -209,6 +209,9 @@ pub struct ReservationTeardownTicket {
     block_pools: HashMap<cu::CUmemGenericAllocationHandle, Arc<PhysicalHandlePool>>,
     blocks: Vec<MappedBlock>,
     quarantined: Vec<MappedBlock>,
+    /// Non-pooled physical ownership only. Pool-backed handles carry their
+    /// charge in the owning pool, including handles from a per-block pool.
+    physical_lease: Option<MemoryLease>,
     #[cfg(any(test, feature = "gpu-tests"))]
     faults: Option<Arc<crate::release::DriverFaultPlan>>,
     /// Cleared by `execute`, so `Drop` only retains a genuinely abandoned
@@ -344,8 +347,11 @@ impl ReservationTeardownTicket {
         // by the deferred-release queue rather than by a caller's commit.
         let _section = crate::capture_gate::synchronizing_section();
         let mut retained_mapped = Vec::new();
+        // Previously unmapped handles in quarantine never enter the refund
+        // path: teardown has no proof that their physical ownership ended.
         let mut retained_unmapped = std::mem::take(&mut self.quarantined);
         let mut unmapped = 0_u64;
+        let mut released = 0_u64;
         for block in std::mem::take(&mut self.blocks) {
             // SAFETY: each block was mapped by `commit` into this reservation
             // and is unmapped exactly once here.
@@ -379,7 +385,11 @@ impl ReservationTeardownTicket {
                 retained_unmapped.push(block);
             } else {
                 self.block_pools.remove(&block.handle);
+                released += block.len as u64;
             }
+        }
+        if let Some(lease) = self.physical_lease.as_mut() {
+            lease.shrink(released);
         }
         let retained = retained_mapped.len() + retained_unmapped.len();
         if retained > 0 {
@@ -405,6 +415,7 @@ impl ReservationTeardownTicket {
                 retained: Some(self),
             };
         }
+        drop(self.physical_lease.take());
         if self.len > 0 {
             // SAFETY: `base` came from `cuMemAddressReserve` with this length
             // and every block in it has been unmapped above.
@@ -466,7 +477,11 @@ impl Drop for ReservationTeardownTicket {
             return;
         }
         self.armed = false;
-        if self.blocks.is_empty() && self.quarantined.is_empty() && self.len == 0 {
+        if self.blocks.is_empty()
+            && self.quarantined.is_empty()
+            && self.len == 0
+            && self.physical_lease.is_none()
+        {
             return;
         }
         eprintln!(
@@ -486,6 +501,7 @@ impl Drop for ReservationTeardownTicket {
             block_pools: std::mem::take(&mut self.block_pools),
             blocks: std::mem::take(&mut self.blocks),
             quarantined: std::mem::take(&mut self.quarantined),
+            physical_lease: self.physical_lease.take(),
             #[cfg(any(test, feature = "gpu-tests"))]
             faults: self.faults.clone(),
             armed: false,
@@ -587,6 +603,8 @@ pub struct CommitFailure {
     /// Granules that are still mapped and owned after a failed unwind. Never
     /// free, never claimable.
     pub residual_mapped: Vec<MappedBlock>,
+    /// Unmapped handles whose disposal was not confirmed.
+    pub residual_unmapped: Vec<MappedBlock>,
 }
 
 impl CommitFailure {
@@ -594,24 +612,25 @@ impl CommitFailure {
         Self {
             error,
             residual_mapped: Vec::new(),
+            residual_unmapped: Vec::new(),
         }
     }
 
     /// Whether the unwind put everything back, so nothing is owed.
     pub fn unwound_cleanly(&self) -> bool {
-        self.residual_mapped.is_empty()
+        self.residual_mapped.is_empty() && self.residual_unmapped.is_empty()
     }
 }
 
 impl std::fmt::Display for CommitFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.error)?;
-        if !self.residual_mapped.is_empty() {
+        if !self.unwound_cleanly() {
             write!(
                 formatter,
-                " ({} granule(s), {} B, remained mapped after the rollback and are retained)",
+                " (rollback retained {} mapped and {} unmapped physical handle(s))",
                 self.residual_mapped.len(),
-                crate::release::block_bytes(&self.residual_mapped),
+                self.residual_unmapped.len(),
             )?;
         }
         Ok(())
@@ -693,6 +712,7 @@ impl CudaVirtualBacking {
                     return Err(CommitFailure {
                         error,
                         residual_mapped,
+                        residual_unmapped: Vec::new(),
                     });
                 }
                 pool.note_mapped();
@@ -715,6 +735,7 @@ impl CudaVirtualBacking {
                     return Err(CommitFailure {
                         error,
                         residual_mapped,
+                        residual_unmapped: Vec::new(),
                     });
                 }
             }
@@ -738,6 +759,8 @@ impl CudaVirtualBacking {
         }
         let mut committed = Vec::new();
         for &offset in offsets {
+            let mapped_before = reservation.blocks.len();
+            let quarantined_before = reservation.quarantined.len();
             if let Err(error) =
                 <Self as ReservationBacking>::commit(self, reservation, offset, granularity)
             {
@@ -745,14 +768,17 @@ impl CudaVirtualBacking {
                 // fails stays recorded as mapped rather than silently vanishing
                 // from both the reservation and the arena's reference counts.
                 let mut residual_mapped = Vec::new();
+                residual_mapped.extend_from_slice(&reservation.blocks[mapped_before..]);
+                let mut residual_unmapped = reservation.quarantined[quarantined_before..].to_vec();
                 for offset in committed.into_iter().rev() {
                     let report = self.release_range_reporting(reservation, offset, granularity);
                     residual_mapped.extend(report.still_mapped);
-                    residual_mapped.extend(report.unmapped_handle_owned);
+                    residual_unmapped.extend(report.unmapped_handle_owned);
                 }
                 return Err(CommitFailure {
                     error,
                     residual_mapped,
+                    residual_unmapped,
                 });
             }
             committed.push(offset);
@@ -859,6 +885,7 @@ impl CudaVirtualBacking {
             return Err(CommitFailure {
                 error,
                 residual_mapped: vec![MappedBlock::new(offset, granularity, checkout.handle)],
+                residual_unmapped: Vec::new(),
             });
         }
 
@@ -2671,6 +2698,7 @@ pub struct CudaReservation {
     len: usize,
     context: Arc<CudaContext>,
     pool: Option<Arc<PhysicalHandlePool>>,
+    physical_lease: Option<MemoryLease>,
     teardown_synchronizer: Option<TeardownSynchronizer>,
     /// Queue that owns this reservation's teardown, when one is installed.
     reservation_queue: Option<Weak<dyn DeferredReservationQueue>>,
@@ -2820,10 +2848,13 @@ impl CudaReservation {
         &self.blocks
     }
 
-    /// Move this reservation's exact teardown state into a ticket.
-    ///
-    /// After this the reservation owns nothing: no address range, no mapped
-    /// blocks, no quarantined blocks. Everything is the ticket's.
+    /// Keep the arena's non-pooled physical charge with its backing.
+    pub(crate) fn attach_teardown_lease(&mut self, lease: MemoryLease) {
+        self.physical_lease = Some(lease);
+    }
+
+    /// Move the address range, mapped and quarantined blocks, and physical
+    /// lease out of the reservation and into the teardown ticket.
     fn take_teardown_ticket(&mut self) -> ReservationTeardownTicket {
         let ticket = ReservationTeardownTicket {
             base: self.base,
@@ -2835,6 +2866,7 @@ impl CudaReservation {
             faults: self.faults.clone(),
             blocks: std::mem::take(&mut self.blocks),
             quarantined: std::mem::take(&mut self.quarantined),
+            physical_lease: self.physical_lease.take(),
             armed: true,
         };
         self.len = 0;
@@ -2899,8 +2931,7 @@ impl Drop for CudaReservation {
             // The mappings and handles may still be in use. Forget the VA range
             // and mapped handles rather than making either reusable or
             // advertising their physical bytes as free.
-            self.blocks.clear();
-            self.len = 0;
+            let _ = self.take_teardown_ticket().retain();
             return;
         }
         // Legacy immediate teardown for a backing with no queue: the caller
@@ -2947,6 +2978,7 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
             len,
             context: Arc::clone(&self.context),
             pool: self.pool.clone(),
+            physical_lease: None,
             block_pools: HashMap::new(),
             teardown_synchronizer: self.teardown_synchronizer.clone(),
             reservation_queue: self.reservation_queue.clone(),
@@ -3009,14 +3041,19 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
         let address = reservation.base + offset as u64;
         // SAFETY: `address..address + len` lies inside the reservation by the
         // trait's contract, and `handle` was just created with exactly `len`.
-        if let Err(error) = Self::check("cuMemMap", unsafe {
-            cu::cuMemMap(address, len, 0, handle, 0)
-        }) {
-            // The handle is ours and nothing references it, so release it
-            // rather than leaking physical device memory on a failed map.
-            // SAFETY: created above, released once, never mapped.
-            unsafe {
-                let _ = cu::cuMemRelease(handle);
+        let map_status = if self.injected_fault(DriverOperation::Map).is_some() {
+            cu::CUresult::CUDA_ERROR_UNKNOWN
+        } else {
+            unsafe { cu::cuMemMap(address, len, 0, handle, 0) }
+        };
+        if let Err(error) = Self::check("cuMemMap", map_status) {
+            // SAFETY: created above, never mapped.
+            if self.injected_fault(DriverOperation::Dispose).is_some()
+                || unsafe { cu::cuMemRelease(handle) } != cu::CUresult::CUDA_SUCCESS
+            {
+                reservation
+                    .quarantined
+                    .push(MappedBlock::new(offset, len, handle));
             }
             return Err(error);
         }
@@ -3029,13 +3066,23 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
         access.location.id = self.device_ordinal;
         access.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         // SAFETY: the range was just mapped and `access` is fully initialised.
-        if let Err(error) = Self::check("cuMemSetAccess", unsafe {
-            cu::cuMemSetAccess(address, len, &access, 1)
-        }) {
-            // SAFETY: just mapped and created; undo both.
-            unsafe {
-                let _ = cu::cuMemUnmap(address, len);
-                let _ = cu::cuMemRelease(handle);
+        let access_status = if self.injected_fault(DriverOperation::SetAccess).is_some() {
+            cu::CUresult::CUDA_ERROR_UNKNOWN
+        } else {
+            unsafe { cu::cuMemSetAccess(address, len, &access, 1) }
+        };
+        if let Err(error) = Self::check("cuMemSetAccess", access_status) {
+            let block = MappedBlock::new(offset, len, handle);
+            // SAFETY: this range was just mapped with this handle. Do not
+            // dispose of it while the mapping may still exist.
+            if self.injected_fault(DriverOperation::Unmap).is_some()
+                || unsafe { cu::cuMemUnmap(address, len) } != cu::CUresult::CUDA_SUCCESS
+            {
+                reservation.blocks.push(block);
+            } else if self.injected_fault(DriverOperation::Dispose).is_some()
+                || unsafe { cu::cuMemRelease(handle) } != cu::CUresult::CUDA_SUCCESS
+            {
+                reservation.quarantined.push(block);
             }
             return Err(error);
         }
