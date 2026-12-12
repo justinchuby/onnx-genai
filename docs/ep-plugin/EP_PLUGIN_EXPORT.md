@@ -331,6 +331,10 @@ The separate owned-reader Metal regression uses an experimental test-only
 callback instead of Device K/V tokens. The provider seals an exact eager
 reader before the first write, obtains both prefix views and their end from
 the same committed pair, and stages the query and canonical Uint8 mask.
+The direct proof binds the exact strided FP16 K/V views to one Metal
+primitive, with register-local widening instead of whole-prefix Casts.
+An independent scaled GQA reference checks finite results at successive
+committed rows, including sparse and all-masked Bool visibility.
 Native lends a resource-only context for the funded Step arena and retains
 the actual arena owner alongside the pair on an unknown receipt. The
 prototype neither changes SDK v2 nor admits this route into a decoder.

@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a resource-enabled MLX resident-kv,completion-test-probe image and real Metal"]
-    fn mlx_owned_prefix_reader_uses_pair_cursor_and_retains_unknown_grants() {
+    fn mlx_direct_prefix_reader_matches_independent_scaled_gqa() {
         assert_eq!(
             std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").as_deref(),
             Ok("1"),
@@ -634,14 +634,17 @@ mod tests {
 
         const WIDTH: usize = 128;
         const CAPACITY: usize = 4;
+        const DIRECT_CAPACITY: usize = 5;
+        const DIRECT_SCALE: f32 = 0.375;
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the proof image path");
         let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 25);
         let heads = if run_owned { 2 } else { 1 };
+        let capacity = if run_owned { DIRECT_CAPACITY } else { CAPACITY };
         let q_shape = [1, 2 * heads, 1, WIDTH];
-        let kv_shape = [1, heads, CAPACITY, WIDTH];
-        let mask_shape = [1, 1, 1, CAPACITY];
+        let kv_shape = [1, heads, capacity, WIDTH];
+        let mask_shape = [1, 1, 1, capacity];
         let q = graph.create_named_value("q", DataType::Float32, static_shape(q_shape));
         let end = graph.create_named_value("live_rows", DataType::Int64, static_shape([1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(q_shape));
@@ -714,9 +717,10 @@ mod tests {
         attention
             .attributes
             .insert("softmax_precision".into(), Attribute::Int(1));
-        attention
-            .attributes
-            .insert("scale".into(), Attribute::Float(1.0));
+        attention.attributes.insert(
+            "scale".into(),
+            Attribute::Float(if run_owned { DIRECT_SCALE } else { 1.0 }),
+        );
         graph.insert_node(attention);
         graph.validate().unwrap();
         let mut uint8 = graph.clone();
@@ -884,7 +888,7 @@ mod tests {
                 unsafe { module.get::<Seal>(b"nxrt_mlx_probe_seal_owned_prefix_v1\0") }.unwrap();
             let read =
                 unsafe { module.get::<Read>(b"nxrt_mlx_probe_read_owned_prefix_v1\0") }.unwrap();
-            let append = mixed_paired_scatter_graph([HEADS, 4, WIDTH]);
+            let append = mixed_paired_scatter_graph([HEADS, DIRECT_CAPACITY, WIDTH]);
             let domain = host.resource_domain().unwrap().clone();
             let funding = domain.funding(DeviceKey::HOST).unwrap();
             let scope = crate::abi::native_arena::NativeArenaFactory::load(Path::new(path))
@@ -905,11 +909,17 @@ mod tests {
                 &pair.readers[0].shared,
                 &reader.shared
             ));
-            let pair_bytes = (2 * HEADS * 4 * WIDTH * 2) as u64;
+            let pair_bytes = (2 * HEADS * DIRECT_CAPACITY * WIDTH * 2) as u64;
             assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
             assert_eq!(unsafe { seal(pair.pair, invalid.shared.info) }, 0);
             assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
-            let query = [0.0f32; OUTPUT];
+            let query: [f32; OUTPUT] = std::array::from_fn(|i| {
+                if matches!(i % WIDTH, 0 | 1 | 33 | 127) {
+                    (i / WIDTH + 1) as f32 * if i % WIDTH == 33 { -0.5 } else { 0.25 }
+                } else {
+                    0.0
+                }
+            });
             let mut output = [91.0f32; OUTPUT];
             let invoke = |pair: &mut Prefix,
                           kernel: &PluginCompiledKernel,
@@ -946,27 +956,57 @@ mod tests {
                 }
                 status
             };
-            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, false), 0);
+            assert_eq!(
+                invoke(
+                    &mut pair,
+                    &reader,
+                    &[1; DIRECT_CAPACITY],
+                    &mut output,
+                    false
+                ),
+                0
+            );
             assert_eq!(output, [91.0; OUTPUT]);
             let position = pair.graph.plan.position;
             let [key, value] = pair.graph.plan.sources;
-            let key_bytes = [0u8; HEADS * WIDTH * 4];
-            let values = |heads: [u16; HEADS]| {
-                heads
-                    .into_iter()
-                    .flat_map(|bits| std::iter::repeat_n(bits.to_ne_bytes(), WIDTH))
-                    .flatten()
-                    .collect::<Vec<_>>()
+            let keys = |row: usize, i: usize| {
+                // Multiples of 1/4 are represented exactly by the FP16 Cast.
+                ((row * 7 + i / WIDTH * 3 + i % WIDTH * 11) % 17) as f32 * 0.25 - 2.0
             };
-            for (start, (bits, expected)) in [
-                ([0x3c00, 0x4500], [2.0, 10.0]),
-                ([0x4200, 0x4700], [4.0, 12.0]),
-                ([0x4500, 0x4900], [0.0, 0.0]),
+            let values = |row: usize, i: usize| -> (u16, f64) {
+                // Exact FP16 encodings and independently decoded result of the
+                // additive producer (each input added to itself).
+                const TABLE: [(u16, f64); 7] = [
+                    (0x3c00, 2.0),
+                    (0x4000, 4.0),
+                    (0x4200, 6.0),
+                    (0xbc00, -2.0),
+                    (0xc000, -4.0),
+                    (0x3800, 1.0),
+                    (0x0000, 0.0),
+                ];
+                TABLE[(row * 3 + i / WIDTH * 2 + i % WIDTH) % TABLE.len()]
+            };
+            let bytes = |row| {
+                (
+                    (0..HEADS * WIDTH)
+                        .flat_map(|i| keys(row, i).to_ne_bytes())
+                        .collect::<Vec<_>>(),
+                    (0..HEADS * WIDTH)
+                        .flat_map(|i| values(row, i).0.to_ne_bytes())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for (start, mask) in [
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+                [1, 0, 1, 1, 1],
+                [0, 0, 0, 0, 1],
             ]
             .into_iter()
             .enumerate()
             {
-                let value_bytes = values(bits);
+                let (key_bytes, value_bytes) = bytes(start);
                 assert!(
                     pair.append(
                         (position, &[start as i64]),
@@ -984,31 +1024,109 @@ mod tests {
                     "the sealed read must be joined before the next write"
                 );
                 let unchanged = output;
-                assert_eq!(invoke(&mut pair, &foreign, &[1; 4], &mut output, false), 0);
-                assert_eq!(invoke(&mut pair, &reader, &[1; 3], &mut output, false), 0);
                 assert_eq!(
-                    invoke(&mut pair, &reader, &[1, 1, 1, 2], &mut output, false),
+                    invoke(
+                        &mut pair,
+                        &foreign,
+                        &[1; DIRECT_CAPACITY],
+                        &mut output,
+                        false
+                    ),
+                    0
+                );
+                assert_eq!(
+                    invoke(
+                        &mut pair,
+                        &reader,
+                        &[1; DIRECT_CAPACITY - 1],
+                        &mut output,
+                        false
+                    ),
+                    0
+                );
+                assert_eq!(
+                    invoke(&mut pair, &reader, &[1, 1, 1, 1, 2], &mut output, false),
                     0
                 );
                 assert_eq!(output, unchanged);
-                let mask = if start == 2 { [0, 0, 0, 1] } else { [1; 4] };
                 assert_eq!(invoke(&mut pair, &reader, &mask, &mut output, false), 1);
-                for (head, want) in output.chunks_exact(2 * WIDTH).zip(expected) {
-                    assert!(head.iter().all(|&lane| lane == want));
+                for (head, observed) in output.chunks_exact(WIDTH).enumerate() {
+                    let group = head / 2;
+                    let scores = (0..=start)
+                        .filter(|&row| mask[row] != 0)
+                        .map(|row| {
+                            let dot = (0..WIDTH)
+                                .map(|i| {
+                                    f64::from(query[head * WIDTH + i])
+                                        * f64::from(keys(row, group * WIDTH + i))
+                                })
+                                .sum::<f64>();
+                            (row, dot * f64::from(DIRECT_SCALE))
+                        })
+                        .collect::<Vec<_>>();
+                    let max = scores
+                        .iter()
+                        .map(|&(_, score)| score)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let weights = scores
+                        .iter()
+                        .map(|&(row, score)| (row, (score - max).exp()))
+                        .collect::<Vec<_>>();
+                    let total = weights.iter().map(|&(_, weight)| weight).sum::<f64>();
+                    for (i, &actual) in observed.iter().enumerate() {
+                        let want = if weights.is_empty() {
+                            0.0
+                        } else {
+                            weights
+                                .iter()
+                                .map(|&(row, weight)| weight * values(row, group * WIDTH + i).1)
+                                .sum::<f64>()
+                                / total
+                        };
+                        assert!(
+                            (f64::from(actual) - want).abs() < 2e-5,
+                            "prefix {}, query head {head} lane {i}: {actual} vs {want}",
+                            start + 1
+                        );
+                    }
                 }
                 assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
             }
-            let value_bytes = values([0x4700, 0x4980]);
+            let (key_bytes, value_bytes) = bytes(DIRECT_CAPACITY - 1);
             assert!(
-                pair.append((position, &[3]), [(key, &key_bytes), (value, &value_bytes)])
-                    .unwrap()
+                pair.append(
+                    (position, &[(DIRECT_CAPACITY - 1) as i64]),
+                    [(key, &key_bytes), (value, &value_bytes)]
+                )
+                .unwrap()
             );
             output.fill(91.0);
-            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, true), 2);
-            assert_eq!(output, [91.0; OUTPUT]);
-            assert_eq!(invoke(&mut pair, &reader, &[1; 4], &mut output, false), 0);
             assert_eq!(
-                unsafe { (pair.api.append)(pair.pair, 3, ort_api(), ptr::null(), ptr::null()) },
+                invoke(&mut pair, &reader, &[1; DIRECT_CAPACITY], &mut output, true),
+                2
+            );
+            assert_eq!(output, [91.0; OUTPUT]);
+            assert_eq!(
+                invoke(
+                    &mut pair,
+                    &reader,
+                    &[1; DIRECT_CAPACITY],
+                    &mut output,
+                    false
+                ),
+                0
+            );
+            assert!(pair.committed_rows().is_err());
+            assert_eq!(
+                unsafe {
+                    (pair.api.append)(
+                        pair.pair,
+                        DIRECT_CAPACITY as i32,
+                        ort_api(),
+                        ptr::null(),
+                        ptr::null(),
+                    )
+                },
                 2,
                 "a lost read join also forbids further producer submissions"
             );
