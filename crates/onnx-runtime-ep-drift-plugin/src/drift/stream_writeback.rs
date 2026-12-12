@@ -833,16 +833,99 @@ impl ProjectionTail {
             "residual * gate"
         };
         let multiplier = (1.0_f32 / streams as f32).to_bits();
-        // When a half-precision projection fits in one 32-lane simdgroup
-        // (4 streams * 4 channels * 2 partials = 32 lanes), reduce channels
-        // and streams entirely with subgroup shuffles — zero barrier when no
-        // input epilogue is fused, or a single simdgroup_barrier to cache the
-        // epilogue-transformed x once in threadgroup SRAM (16x fewer exp()s).
-        let source = if self.dtype != DataType::Uint8
-            && threads == 32
-            && partials == 2
+        // Coalesced 4-simdgroup (128-thread, 1 simdgroup per stream) half-precision
+        // projection: all 32 lanes read contiguous 16-byte (8-element) weight
+        // chunks along K for 4 consecutive columns while reusing x0/x1 4x.
+        let half_coalesced = self.dtype != DataType::Uint8
             && streams == 4
-        {
+            && self.depth.is_multiple_of(8)
+            && vectors <= 64
+            && builder.supports_x_workgroup(128)?;
+        let (launch_threads, source) = if half_coalesced {
+            let vec8 = self.depth / 8;
+            let widen = |v: &str| {
+                if self.dtype == DataType::BFloat16 {
+                    format!("as_type<float4>(uint4({v}) << 16u)")
+                } else {
+                    format!("float4(as_type<half4>({v}))")
+                }
+            };
+            let w_a0 = widen("ushort4(w0[idx2])");
+            let w_b0 = widen("ushort4(w0[idx2 + 1])");
+            let w_a1 = widen("ushort4(w1[idx2])");
+            let w_b1 = widen("ushort4(w1[idx2 + 1])");
+            let w_a2 = widen("ushort4(w2[idx2])");
+            let w_b2 = widen("ushort4(w2[idx2 + 1])");
+            let w_a3 = widen("ushort4(w3[idx2])");
+            let w_b3 = widen("ushort4(w3[idx2 + 1])");
+            let (epilogue_cache, read_x_pair) = if self.input_epilogue.is_some() {
+                let compute_i = read_x_expr("i");
+                (
+                    format!(
+                        r#"
+  threadgroup float4 x_sh[{vectors}];
+  if (local < {vectors}) {{
+    int i = local;
+    {compute_i}
+    x_sh[i] = x_val;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();"#
+                    ),
+                    "float4 x0 = x_sh[idx2]; float4 x1 = x_sh[idx2 + 1];".to_owned(),
+                )
+            } else {
+                (
+                    String::new(),
+                    "float4 x0 = args.x.Read(0, 0, idx2); float4 x1 = args.x.Read(0, 0, idx2 + 1);"
+                        .to_owned(),
+                )
+            };
+            let src = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 stream_sum[4];
+  int local = ucl::GetLocalId<0>();
+  {epilogue_cache}
+  int lane = local & 31;
+  int stream = local >> 5;
+  int slice = ucl::GetGlobalId<2>();
+  int base_col = stream * {width} + slice * 4;
+  device const packed_ushort4* weights =
+      reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle());
+  device const packed_ushort4* w0 = weights + base_col * {vectors};
+  device const packed_ushort4* w1 = weights + (base_col + 1) * {vectors};
+  device const packed_ushort4* w2 = weights + (base_col + 2) * {vectors};
+  device const packed_ushort4* w3 = weights + (base_col + 3) * {vectors};
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  for (int i = lane; i < {vec8}; i += 32) {{
+    int idx2 = i * 2;
+    {read_x_pair}
+    t0 += dot(x0, {w_a0}) + dot(x1, {w_b0});
+    t1 += dot(x0, {w_a1}) + dot(x1, {w_b1});
+    t2 += dot(x0, {w_a2}) + dot(x1, {w_b2});
+    t3 += dot(x0, {w_a3}) + dot(x1, {w_b3});
+  }}
+  float l0 = ucl::SubGroupReduceAdd(t0);
+  float l1 = ucl::SubGroupReduceAdd(t1);
+  float l2 = ucl::SubGroupReduceAdd(t2);
+  float l3 = ucl::SubGroupReduceAdd(t3);
+  if (lane == 0) {{
+    float4 logits = float4(l0, l1, l2, l3);
+    float4 gate = 1.0f / (1.0f + exp(-logits));
+    float4 residual = args.residual.Read(0, 0, stream * args.output.Slices() + slice);
+    stream_sum[stream] = {product};
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 sum = ((stream_sum[0] + stream_sum[1]) + stream_sum[2]) + stream_sum[3];
+    float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
+    args.output.Write(result, 0, 0, slice);
+  }}
+}}
+"#
+            );
+            (128u32, src)
+        } else if self.dtype != DataType::Uint8 && threads == 32 && partials == 2 && streams == 4 {
             let read_weight = crate::packed_matmul::read_half_weight_vector(
                 self.dtype,
                 &format!("column * {vectors} + index"),
@@ -865,8 +948,10 @@ impl ProjectionTail {
             } else {
                 (String::new(), read_x_expr("index"))
             };
-            format!(
-                r#"
+            (
+                threads,
+                format!(
+                    r#"
 MAIN_FUNCTION($0) {{
   int local = ucl::GetLocalId<0>();
   {epilogue_cache}
@@ -904,6 +989,7 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
+                ),
             )
         } else if self.dtype == DataType::Uint8
             && streams == 4
@@ -937,8 +1023,10 @@ MAIN_FUNCTION($0) {{
                     "float4 x_val = args.x.Read(0, 0, block * 8 + word);".to_owned(),
                 )
             };
-            format!(
-                r#"
+            (
+                threads,
+                format!(
+                    r#"
 MAIN_FUNCTION($0) {{
   threadgroup float4 stream_sum[4];
   int local = ucl::GetLocalId<0>();
@@ -982,6 +1070,7 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
+                ),
             )
         } else {
             let (project, reduction_width) = if self.dtype == DataType::Uint8 {
@@ -1047,8 +1136,10 @@ MAIN_FUNCTION($0) {{
                 )
             };
             let scratch = 4 * streams * reduction_width;
-            format!(
-                r#"
+            (
+                threads,
+                format!(
+                    r#"
 MAIN_FUNCTION($0) {{
   threadgroup float partial[{scratch}];
   int local = ucl::GetLocalId<0>();
@@ -1078,6 +1169,7 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
+                ),
             )
         };
         // SAFETY: one workgroup covers four channels of the checked stream row.
@@ -1086,8 +1178,8 @@ MAIN_FUNCTION($0) {{
                 &source,
                 &[(c"x", x), (c"weights", weights), (c"residual", residual)],
                 &[(c"output", output)],
-                Some([threads, 1, width as u32 / 4]),
-                Some([threads, 1, 1]),
+                Some([launch_threads, 1, width as u32 / 4]),
+                Some([launch_threads, 1, 1]),
             )
         }?;
         Ok(result[0].clone())
