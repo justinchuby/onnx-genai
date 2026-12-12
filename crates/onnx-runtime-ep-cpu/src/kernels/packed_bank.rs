@@ -184,7 +184,7 @@ impl Bank<'_> {
             self.depth,
             "packed bank dot depth must match validated activation row"
         );
-        // SAFETY: `Split21Q4kBatch::prepare` verified NEON+FP16+dotprod and
+        // SAFETY: `Split21Q4kBatch::prepare_into` verified NEON+FP16+dotprod and
         // `self.is_q4_k()` guarantees width=256 and block_bytes=144.
         unsafe { neon::project_q4_k_sdot21_fp16(self, first, batch, batch_row, input, output) };
     }

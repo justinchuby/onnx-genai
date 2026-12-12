@@ -3087,9 +3087,9 @@ unsafe fn project_q8_0_f32_neon(
     let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
     let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(4).clamp(16, 256);
     let parallel = n.saturating_mul(k) >= 32 * 1024 && threads > 1;
-    let mut stack_scales = std::mem::MaybeUninit::<[f32; STACK_BLOCKS]>::uninit();
-    let mut stack_hi = std::mem::MaybeUninit::<[i8; STACK_BLOCKS * 32]>::uninit();
-    let mut stack_lo = std::mem::MaybeUninit::<[i8; STACK_BLOCKS * 32]>::uninit();
+    let mut stack_scales = [0.0f32; STACK_BLOCKS];
+    let mut stack_hi = [0i8; STACK_BLOCKS * 32];
+    let mut stack_lo = [0i8; STACK_BLOCKS * 32];
     let mut heap_scales = Vec::new();
     let mut heap_hi = Vec::new();
     let mut heap_lo = Vec::new();
@@ -3103,16 +3103,11 @@ unsafe fn project_q8_0_f32_neon(
         let y = &mut output[r * n..(r + 1) * n];
         let (xs_buf, xh_buf, xl_buf): (&mut [f32], &mut [i8], &mut [i8]) = if blocks <= STACK_BLOCKS
         {
-            // SAFETY: `quantize_activation_split15_into` only writes to these
-            // slices before returning `true`, and `use_sdot` is only read when
-            // `quantize_activation_split15_into` has initialized every element.
-            unsafe {
-                (
-                    std::slice::from_raw_parts_mut(stack_scales.as_mut_ptr().cast::<f32>(), blocks),
-                    std::slice::from_raw_parts_mut(stack_hi.as_mut_ptr().cast::<i8>(), blocks * 32),
-                    std::slice::from_raw_parts_mut(stack_lo.as_mut_ptr().cast::<i8>(), blocks * 32),
-                )
-            }
+            (
+                &mut stack_scales[..blocks],
+                &mut stack_hi[..blocks * 32],
+                &mut stack_lo[..blocks * 32],
+            )
         } else {
             (&mut heap_scales, &mut heap_hi, &mut heap_lo)
         };
