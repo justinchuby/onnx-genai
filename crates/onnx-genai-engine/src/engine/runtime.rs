@@ -1326,6 +1326,19 @@ impl SessionStore for NativeSessions<'_> {
         let engine = &mut *self.0;
         let identity = engine.ensure_native_session_dispatchable(id)?;
         let position = target.get();
+        let state = &engine.native_sessions[&id];
+        let next_revision = (position < state.tokens.len())
+            .then(|| engine.next_native_commit_version(id))
+            .transpose()?;
+        if engine.native_active_session != Some(id)
+            && let Some(boundary) = &state.retained_execution
+        {
+            anyhow::ensure!(
+                position >= boundary.snapshot().len(),
+                "cannot rewind dormant Native session {id} to {position}: its exact materialized boundary is {}; restore a checkpoint at the desired position",
+                boundary.snapshot().len()
+            );
+        }
         let materialized_len = if engine.native_active_session == Some(id) {
             engine
                 .native_session
@@ -1365,6 +1378,13 @@ impl SessionStore for NativeSessions<'_> {
         let last_access = engine.touch_native_session();
         if let Some(state) = engine.native_sessions.get_mut(&id) {
             state.last_access = last_access;
+            if let Some(revision) = next_revision {
+                state.commit_version = revision;
+                state.ngram_checkpoint = None;
+                if materialized_len.is_some_and(|length| position < length) {
+                    state.retained_execution = None;
+                }
+            }
         }
         Ok(())
     }
@@ -4319,12 +4339,12 @@ impl Engine {
         Ok(id)
     }
 
-    /// Checkpoint the current logical token boundary for a persistent session.
+    /// Record the current logical token position for a persistent session.
     ///
     /// The returned checkpoint is intentionally small: restoring a session uses
     /// the same rewind machinery as speculative decoding and keeps prefix-cache
-    /// page ownership intact. Checkpoints are invalid after the session is
-    /// closed or reset.
+    /// page ownership intact. This is a rewind marker, not an executable
+    /// snapshot. Use `checkpoint_native_session` for exact Native restore.
     pub fn checkpoint_session(&self, session_id: SessionId) -> anyhow::Result<SessionCheckpoint> {
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {

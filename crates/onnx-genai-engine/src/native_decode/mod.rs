@@ -1309,15 +1309,25 @@ impl NativeDecodeSession {
         &mut self,
         boundary: &NativeReplayBoundary,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            boundary.loaded_identity == self.state_identity,
+            "Native complete replay boundary belongs to another loaded decoder/provider; restore the original target owner before any CPU or kernel state writes"
+        );
+        self.restore_affine_host_snapshot(boundary.state(), &boundary.physical_origin)
+    }
+
+    pub(crate) fn restore_affine_host_snapshot(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+        origin: &Arc<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(origin, self.physical_output_origin()),
+            "Native state belongs to another decoder/provider; restore on the original physical owner before any CPU or kernel state writes"
+        );
         self.session.ensure_original_host_arena().context(
             "restore complete Native state only after its original Host arena has returned",
         )?;
-        anyhow::ensure!(
-            Arc::ptr_eq(&boundary.physical_origin, self.physical_output_origin())
-                && boundary.loaded_identity == self.state_identity,
-            "Native complete replay boundary belongs to another loaded decoder/provider; restore the original target owner before any CPU or kernel state writes"
-        );
-        let snapshot = boundary.state();
         self.validate_past_snapshot(snapshot)?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;

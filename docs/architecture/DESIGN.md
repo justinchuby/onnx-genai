@@ -32,7 +32,15 @@ does not. Continuation checks the full saved prefix and feeds only the suffix
 starting at the materialized cursor. The exact path does not replay a missing
 boundary. Its graph and conditioning roots retain their existing allocation
 owners and are published together after validation. It is not a portable
-checkpoint or a public session lifecycle API.
+checkpoint.
+
+Named Native sessions can capture an exact `NativeSessionCheckpoint` at their
+committed boundary. Active capture and dormant capsule lookup use the same
+planner as session fork; neither replays token history. A checkpoint stays
+reusable on its original decoder and named session until reset, close,
+eviction, or poison. Restoring advances the commit revision and invalidates
+pending fork plans without changing the reset epoch. Portable state files
+and logical rewind markers are separate from these owner-affine checkpoints.
 
 ## Types and validation
 

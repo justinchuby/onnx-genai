@@ -5,6 +5,48 @@ use super::*;
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 
+/// Reusable exact checkpoint for one named Native session and reset epoch.
+/// The immutable boundary is tied to its original physical decoder.
+#[derive(Clone)]
+pub struct NativeSessionCheckpoint {
+    pub(super) origin: SessionForkOrigin,
+    pub(super) source: SessionId,
+    pub(super) epoch: u64,
+    pub(super) revision: super::model::NativeSessionCommitVersion,
+    pub(super) tokens: TokenIds,
+    pub(super) boundary: super::model::NativeRetainedExecution,
+    pub(super) ngram: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
+}
+
+impl std::fmt::Debug for NativeSessionCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSessionCheckpoint")
+            .field("source", &self.source)
+            .field("epoch", &self.epoch)
+            .field("revision", &self.revision)
+            .field("position", &self.position())
+            .field("materialized_tokens", &self.materialized_token_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeSessionCheckpoint {
+    /// Named session that owns this checkpoint.
+    pub fn session_id(&self) -> SessionId {
+        self.source
+    }
+
+    /// Committed logical position, including a pending sampled token if present.
+    pub fn position(&self) -> SessionPosition {
+        SessionPosition::new(self.tokens.len())
+    }
+
+    /// Number of tokens actually evaluated at this boundary.
+    pub fn materialized_token_count(&self) -> usize {
+        self.boundary.snapshot().len()
+    }
+}
+
 /// An owned committed Native session boundary, including live KV rows,
 /// recurrent/convolution state, compressed-state cursors/carries, hidden
 /// conditioning, and authoritative logical tokens. The physical cursor can lag
@@ -104,6 +146,70 @@ fn installation_phase(phase: &'static str) {
 }
 
 impl Engine {
+    /// Capture the exact committed boundary of an active or retained dormant
+    /// Native conversation. Missing executable state is never replayed.
+    pub fn checkpoint_native_session(
+        &mut self,
+        session: SessionId,
+    ) -> anyhow::Result<NativeSessionCheckpoint> {
+        self.require_native_snapshot_backend()?;
+        anyhow::ensure!(
+            self.native_default_session != Some(session),
+            "cannot checkpoint the private Native default cache; create and use a named conversation"
+        );
+        let position = self.session_token_count(session)?;
+        Ok(self.plan_native_checkpoint(session, SessionPosition::new(position))?)
+    }
+
+    /// Restore on the original decoder and named session, without consuming
+    /// the checkpoint. A successful restore invalidates pending fork plans,
+    /// not other checkpoints from the same reset epoch.
+    pub fn restore_native_session_checkpoint(
+        &mut self,
+        checkpoint: &NativeSessionCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.require_native_snapshot_backend()?;
+        let target = checkpoint.source;
+        anyhow::ensure!(
+            checkpoint.origin == self.session_fork_origin,
+            "cannot restore Native checkpoint for session {target}: it belongs to a different engine; restore on the original engine"
+        );
+        let logical = self.native_sessions.get(&target).with_context(|| {
+            format!("cannot restore Native checkpoint: session {target} was closed or evicted; capture a new checkpoint on a live session")
+        })?;
+        require_healthy(target, logical)?;
+        anyhow::ensure!(
+            logical.generation == checkpoint.epoch,
+            "cannot restore Native checkpoint for session {target}: reset epoch {} no longer matches {}; capture a new checkpoint after reset",
+            checkpoint.epoch,
+            logical.generation
+        );
+        let next_revision = self.next_native_commit_version(target)?;
+        let native = self.native_session.as_mut().context(
+            "cannot restore Native checkpoint: the original decoder is unavailable; reload the model and capture a new checkpoint",
+        )?;
+        checkpoint
+            .boundary
+            .ensure_origin(native.physical_output_origin())?;
+        let saved = checkpoint.boundary.snapshot();
+        native.validate_past_snapshot(saved)?;
+        self.install_native_physical_boundary(target, checkpoint.boundary.proposer(), |native| {
+            checkpoint.boundary.restore_exact(native)
+        })?;
+        let stamp = self.touch_native_session();
+        let logical = self
+            .native_sessions
+            .get_mut(&target)
+            .expect("admitted checkpoint owner");
+        logical.tokens = checkpoint.tokens.clone();
+        logical.retained_execution = None;
+        logical.ngram_checkpoint = checkpoint.ngram.clone();
+        logical.commit_version = next_revision;
+        logical.last_access = stamp;
+        self.native_active_session = Some(target);
+        Ok(())
+    }
+
     /// Copy the committed executable state of the currently materialized
     /// Native conversation. Inactive histories cannot masquerade as KV state:
     /// generate in the conversation before capturing it. Device-owned
@@ -179,8 +285,7 @@ impl Engine {
         let logical = self.native_sessions.get(&target)
             .with_context(|| format!("cannot restore native session {target}: destination session not found; create the destination first"))?;
         require_healthy(target, logical)?;
-        let next_generation = logical.generation.checked_add(1)
-            .with_context(|| format!("cannot restore native session {target}: logical generation exhausted; close it and create a new session"))?;
+        let next_revision = self.next_native_commit_version(target)?;
         self.install_native_physical_state(target, snapshot.state, snapshot.proposer)?;
         let stamp = self.native_access_counter.saturating_add(1);
         let logical = self
@@ -190,8 +295,7 @@ impl Engine {
         logical.tokens = snapshot.tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = None;
-        logical.generation = next_generation;
-        logical.commit_version = super::model::NativeSessionCommitVersion::initial();
+        logical.commit_version = next_revision;
         logical.last_access = stamp;
         self.native_access_counter = stamp;
         self.native_active_session = Some(target);
@@ -205,6 +309,17 @@ impl Engine {
         target: SessionId,
         state: crate::native_decode::NativePastSnapshot,
         proposer: super::native_proposer_state::NativeProposerState,
+    ) -> anyhow::Result<()> {
+        self.install_native_physical_boundary(target, &proposer, move |native| {
+            native.restore_owned_past_snapshot(state)
+        })
+    }
+
+    fn install_native_physical_boundary(
+        &mut self,
+        target: SessionId,
+        proposer: &super::native_proposer_state::NativeProposerState,
+        install: impl FnOnce(&mut crate::native_decode::NativeDecodeSession) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         proposer.validate(self.native_proposer.as_ref())?;
         #[cfg(test)]
@@ -255,9 +370,8 @@ impl Engine {
         };
         #[cfg(test)]
         installation_phase("after-target-undo-capture");
-        if let Err(error) = native
-            .restore_owned_past_snapshot(state)
-            .and_then(|()| proposer.restore(self.native_proposer.as_ref()))
+        if let Err(error) =
+            install(native).and_then(|()| proposer.restore(self.native_proposer.as_ref()))
         {
             #[cfg(test)]
             installation_phase("installation-failed-before-rollback");
@@ -493,6 +607,106 @@ mod tests {
     }
 
     #[test]
+    fn native_session_checkpoint_reuses_active_and_dormant_exact_boundaries() -> anyhow::Result<()>
+    {
+        let mut engine = engine("tiny-native-random-state")?;
+        let source = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(source, request([0], 2))?;
+        let active = engine.checkpoint_native_session(source)?;
+        assert_eq!(active.session_id(), source);
+        assert_eq!(
+            active.materialized_token_count() + 1,
+            active.position().get()
+        );
+        engine.generate_in_session(sibling, request([0], 3))?;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let dormant = engine.checkpoint_native_session(source)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
+        assert_same_physical(&mut engine, &before)?;
+        let mut plan = Some(engine.prepare_session_fork(source, dormant.position())?);
+
+        let continuation = request(active.tokens.clone(), 3);
+        let mut expected = None;
+        for checkpoint in [&dormant, &active, &dormant] {
+            engine.restore_native_session_checkpoint(checkpoint)?;
+            if let Some(plan) = plan.take() {
+                assert!(matches!(
+                    engine.fork_session(plan),
+                    Err(crate::SessionForkError::StalePlan { .. })
+                ));
+            }
+            assert_eq!(engine.native_sessions[&source].generation, active.epoch);
+            assert_same_physical(&mut engine, active.boundary.snapshot())?;
+            let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(
+                actual.semantic_contents(),
+                active.boundary.snapshot().semantic_contents()
+            );
+            let result = engine.generate_in_session(source, continuation.clone())?;
+            assert_eq!(
+                expected.get_or_insert_with(|| result.token_ids.clone()),
+                &result.token_ids
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_session_checkpoint_refuses_foreign_reset_and_closed_owners_before_writes()
+    -> anyhow::Result<()> {
+        let mut source_engine = engine("tiny-native-random-state")?;
+        let source = source_engine.create_session()?;
+        source_engine.generate_in_session(source, request([0], 2))?;
+        let saved = source_engine.checkpoint_native_session(source)?;
+        let mut foreign = engine("tiny-native-random-state")?;
+        let foreign_owner = foreign.create_session()?;
+        foreign.generate_in_session(foreign_owner, request([0], 3))?;
+        let before = foreign.native_session.as_mut().unwrap().snapshot_past()?;
+        assert!(
+            foreign
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("different engine")
+        );
+        assert_same_physical(&mut foreign, &before)?;
+
+        source_engine.reset_session(source)?;
+        let sibling = source_engine.create_session()?;
+        source_engine.generate_in_session(sibling, request([0], 3))?;
+        let before = source_engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?;
+        assert!(
+            source_engine
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("reset epoch")
+        );
+        source_engine.close_session(source)?;
+        assert!(
+            source_engine
+                .restore_native_session_checkpoint(&saved)
+                .unwrap_err()
+                .to_string()
+                .contains("closed or evicted")
+        );
+        assert_eq!(source_engine.native_active_session, Some(sibling));
+        assert_same_physical(&mut source_engine, &before)?;
+        let after = source_engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?;
+        assert_eq!(after.semantic_contents(), before.semantic_contents());
+        Ok(())
+    }
+
+    #[test]
     fn native_session_snapshot_roundtrip_restores_real_state_and_pending_token()
     -> anyhow::Result<()> {
         let mut hidden_verified = false;
@@ -540,7 +754,7 @@ mod tests {
                 &(original)[..]
             );
             assert_eq!(engine.native_active_session, Some(target));
-            assert_eq!(engine.native_sessions[&target].generation, 2);
+            assert_eq!(engine.native_sessions[&target].generation, 1);
             assert_eq!(
                 engine.generate_in_session(target, continuation)?.token_ids,
                 expected.token_ids
@@ -577,12 +791,18 @@ mod tests {
         );
         let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
         let tokens = engine.native_sessions[&source].tokens.clone();
+        let checkpoint = engine.checkpoint_native_session(source)?;
         let capture = engine.capture_native_session(source)?;
-        engine.generate_in_session(source, request(tokens.clone(), 2))?;
+        let expected = engine.generate_in_session(source, request(tokens.clone(), 2))?;
         engine.restore_native_session(source, capture)?;
         assert_same_physical(&mut engine, &baseline)?;
         assert_eq!(&(engine.native_sessions[&source].tokens)[..], &(tokens)[..]);
-        engine.generate_in_session(source, request(tokens, 1))?;
+        let sibling = engine.create_session()?;
+        engine.generate_in_session(sibling, request([1, 2, 3], 1))?;
+        engine.restore_native_session_checkpoint(&checkpoint)?;
+        assert_same_physical(&mut engine, &baseline)?;
+        let actual = engine.generate_in_session(source, request(tokens, 2))?;
+        assert_eq!(actual.token_ids, expected.token_ids);
         Ok(())
     }
 
@@ -816,6 +1036,7 @@ mod tests {
         let mut engine = engine("tiny-native-scalar-gqa")?;
         let source = engine.create_session()?;
         engine.generate_in_session(source, request(vec![0], 2))?;
+        let checkpoint = engine.checkpoint_native_session(source)?;
         let capture = engine.capture_native_session(source)?;
         let target = engine.create_session()?;
         engine.generate_in_session(target, request(vec![1], 4))?;
@@ -827,6 +1048,13 @@ mod tests {
         let error = engine.restore_native_session(source, capture).unwrap_err();
         assert!(format!("{error:#}").contains("rollback failed"));
         assert_eq!(engine.native_active_session, None);
+        assert!(
+            engine
+                .restore_native_session_checkpoint(&checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("previous rollback failed")
+        );
         for session in [source, target] {
             assert!(engine.native_sessions[&session].poison.is_some());
             assert!(

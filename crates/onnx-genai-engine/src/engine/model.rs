@@ -337,6 +337,12 @@ impl NativeRetainedExecution {
     pub(crate) fn proposer(&self) -> &super::native_proposer_state::NativeProposerState {
         &self.0.proposer
     }
+    pub(crate) fn restore_exact(
+        &self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        native.restore_affine_host_snapshot(self.snapshot(), &self.0.physical_origin)
+    }
     pub(crate) fn ensure_origin(&self, origin: &std::sync::Arc<()>) -> anyhow::Result<()> {
         anyhow::ensure!(
             std::sync::Arc::ptr_eq(&self.0.physical_origin, origin),
