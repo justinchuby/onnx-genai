@@ -7875,6 +7875,10 @@ impl SymbolicGraph {
 }
 
 impl Kernel for SymbolicGraph {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn mapped_input_slots(&self) -> &[usize] {
         &self.mapped_slots
     }
@@ -8281,6 +8285,10 @@ fn imported_range(backing: &[u8], data: *const u8, bytes: usize) -> Result<std::
 }
 
 impl Kernel for GraphKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn mapped_input_slots(&self) -> &[usize] {
         &self.mapped_slots
     }

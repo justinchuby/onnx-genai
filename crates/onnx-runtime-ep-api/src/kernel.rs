@@ -1717,6 +1717,14 @@ pub trait Kernel: Send + KernelType {
     }
 
     /// Report a safe owned-scratch bound for the input and output geometry.
+    /// Fast-path hint indicating whether this kernel can ever request
+    /// execution workspace. Kernels that never use workspace (e.g. whole-graph
+    /// device compilers) may return `false` to skip workspace plan lookup and
+    /// per-call metadata marshalling.
+    fn uses_workspace(&self) -> bool {
+        true
+    }
+
     /// Output slots describe the views this kernel receives, after any graph
     /// lowering, and preserve positions marked absent by that caller. Unknown geometry must
     /// remain Unresolved. Return Deferred when values or storage origins are
