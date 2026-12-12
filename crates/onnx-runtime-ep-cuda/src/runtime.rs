@@ -4015,8 +4015,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let runtime = Arc::new(
-            super::CudaRuntime::new(0)
-                .expect("CUDA fence lifetime regression requires a device"),
+            super::CudaRuntime::new(0).expect("CUDA fence lifetime regression requires a device"),
         );
         let weak = Arc::downgrade(&runtime);
         let fences = runtime.deferred_release_fences();

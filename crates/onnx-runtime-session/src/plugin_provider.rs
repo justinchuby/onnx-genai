@@ -269,9 +269,11 @@ impl PluginExecutionProvider {
         mut self,
         memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
     ) -> onnx_runtime_ep_api::Result<Self> {
-        let error = || EpError::EpLoadFailed {
+        let error = || {
+            EpError::EpLoadFailed {
             path: self.identity.path.clone(),
             reason: "governed factory admission requires a fresh trusted Native Device provider; configure it before compiling or loading the image".into(),
+        }
         };
         if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. })
             || self.identity.image.get().is_some()
@@ -1553,7 +1555,10 @@ mod domain_tests {
         drop(session);
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
-        assert!(error.contains("did not claim the complete graph"), "{error}");
+        assert!(
+            error.contains("did not claim the complete graph"),
+            "{error}"
+        );
     }
 
     #[test]

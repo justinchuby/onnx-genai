@@ -201,9 +201,14 @@ impl PluginRuntime {
             configure_before_factory(library)?;
             // Even failed construction can retire backing asynchronously.
             let _pin = lib.retain_for_callback()?;
-            let status = unsafe { create(&memory.abi(), name_ptr, ort_api_base(), &mut factories[0]) };
-            if let Err(error) = check_status(library_path, "nxrt_ep_create_governed_factory_v1", status) {
-                if let Some(release) = release_factory && !factories[0].is_null() {
+            let status =
+                unsafe { create(&memory.abi(), name_ptr, ort_api_base(), &mut factories[0]) };
+            if let Err(error) =
+                check_status(library_path, "nxrt_ep_create_governed_factory_v1", status)
+            {
+                if let Some(release) = release_factory
+                    && !factories[0].is_null()
+                {
                     release_status(unsafe { release(factories[0]) });
                 }
                 return Err(error);
@@ -238,7 +243,9 @@ impl PluginRuntime {
         if num_factories == 0 || factories[0].is_null() {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
-                reason: format!("{action} returned no factories; check that the plugin supports this platform, factory profile and ABI version"),
+                reason: format!(
+                    "{action} returned no factories; check that the plugin supports this platform, factory profile and ABI version"
+                ),
             });
         }
         let factory = factories[0];
@@ -277,8 +284,7 @@ fn configure_before_factory(library: &super::PluginLibrary) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    type Configure =
-        unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
+    type Configure = unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
     // SAFETY: The versioned hook borrows both string arrays synchronously.
     let configure = unsafe { library.image.library().get::<Configure>(b"nxrt_ep_configure_v1") }
         .map_err(|err| EpError::EpLoadFailed {
@@ -760,7 +766,9 @@ mod factory_release_tests {
         use onnx_runtime_memory_api::{DeviceKey, Tier};
         use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dir = root.join("target").join(format!("governed-factory-{}", std::process::id()));
+        let dir = root
+            .join("target")
+            .join(format!("governed-factory-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
@@ -771,18 +779,26 @@ mod factory_release_tests {
         let _cleanup = Cleanup(dir.clone());
         for hook in [false, true] {
             let path = dir.join(if hook { "versioned.so" } else { "legacy.so" });
-            assert!(std::process::Command::new("cc")
-                .args(["-shared", "-fPIC", if hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" }])
-                .arg(root.join("tests/fixtures/governed_factory.c"))
-                .arg("-o")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("cc")
+                    .args([
+                        "-shared",
+                        "-fPIC",
+                        if hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" }
+                    ])
+                    .arg(root.join("tests/fixtures/governed_factory.c"))
+                    .arg("-o")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
             let legacy = unsafe { super::super::PluginLibrary::open(&path) }.unwrap();
             let error = |library: &super::super::PluginLibrary| {
                 PluginRuntime::create_factory(library, Some(c"fixture"))
-                    .err().expect("fixture must reject creation").to_string()
+                    .err()
+                    .expect("fixture must reject creation")
+                    .to_string()
             };
             assert!(error(&legacy).contains("CreateEpFactories returned no factories"));
             let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 11, 0, 0);
@@ -806,9 +822,14 @@ mod factory_release_tests {
             }
             let device = device.with_session_config(options("/wheel-b:/wheel-a"));
             let message = error(&device);
-            assert!(message.contains(if hook { "nxrt_ep_create_governed_factory_v1 returned no factories" } else {
-                "governed factory requires nxrt_ep_create_governed_factory_v1"
-            }), "{message}");
+            assert!(
+                message.contains(if hook {
+                    "nxrt_ep_create_governed_factory_v1 returned no factories"
+                } else {
+                    "governed factory requires nxrt_ep_create_governed_factory_v1"
+                }),
+                "{message}"
+            );
             assert_eq!(ledger.used(Tier::Device), 0);
             if hook {
                 ledger.set_limit(Tier::Device, 12);
@@ -819,8 +840,11 @@ mod factory_release_tests {
                 assert_eq!(ledger.used(Tier::Device), 12);
                 assert!(weak.upgrade().is_some());
                 let settle = unsafe {
-                    image.library().get::<unsafe extern "C" fn() -> i32>(b"settle_deferred_lease")
-                }.unwrap();
+                    image
+                        .library()
+                        .get::<unsafe extern "C" fn() -> i32>(b"settle_deferred_lease")
+                }
+                .unwrap();
                 assert_eq!(unsafe { settle() }, 0);
                 assert_eq!(ledger.used(Tier::Device), 0);
                 assert!(weak.upgrade().is_none());

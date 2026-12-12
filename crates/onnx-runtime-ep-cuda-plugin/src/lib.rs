@@ -492,8 +492,11 @@ unsafe fn create_factories(
         mixed: bool,
         governed: bool,
     }
-    static HOST_BINDING: std::sync::Mutex<HostBinding> =
-        std::sync::Mutex::new(HostBinding { first: None, mixed: false, governed: false });
+    static HOST_BINDING: std::sync::Mutex<HostBinding> = std::sync::Mutex::new(HostBinding {
+        first: None,
+        mixed: false,
+        governed: false,
+    });
 
     let out_num_raw = out_num;
     // Used only with `cuda` feature; suppress warnings for non-cuda builds.
@@ -511,7 +514,9 @@ unsafe fn create_factories(
                     if !api.is_null() {
                         // The shared ORT adapter keeps process-global API callbacks.
                         // A governed owner may still use them after its factory drops.
-                        let mut binding = HOST_BINDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut binding = HOST_BINDING
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let host = api as usize;
                         let different = binding.first.is_some_and(|first| first != host);
                         if (governed.is_some() && (different || binding.mixed))
@@ -537,20 +542,19 @@ unsafe fn create_factories(
         {
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
-            let (ep, stream_handle, entries, preflight) =
-                match cuda_impl::construct_ep(governed) {
-                    Ok(tuple) => tuple,
-                    Err(msg) => {
-                        unsafe {
-                            if !out_num_raw.is_null() {
-                                *out_num_raw = 0;
-                            }
+            let (ep, stream_handle, entries, preflight) = match cuda_impl::construct_ep(governed) {
+                Ok(tuple) => tuple,
+                Err(msg) => {
+                    unsafe {
+                        if !out_num_raw.is_null() {
+                            *out_num_raw = 0;
                         }
-                        return onnx_runtime_ep_plugin::panic_to_fail_status(&format!(
-                            "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
-                        ));
                     }
-                };
+                    return onnx_runtime_ep_plugin::panic_to_fail_status(&format!(
+                        "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
+                    ));
+                }
+            };
 
             let ep_name = ep.name().to_string();
             let support = cuda_impl::device_support();
@@ -722,7 +726,8 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         {
             return 1;
         }
-        let Some(paths) = parse_wheel_search_paths(unsafe { std::ffi::CStr::from_ptr(value) }) else {
+        let Some(paths) = parse_wheel_search_paths(unsafe { std::ffi::CStr::from_ptr(value) })
+        else {
             return 1;
         };
         #[cfg(feature = "cuda")]
@@ -779,10 +784,7 @@ mod wheel_search_tests {
         let paths = [base.join("wheel-b"), base.join("wheel-a")];
         let roots = std::env::join_paths(&paths).unwrap();
         let roots = std::ffi::CString::new(roots.to_str().unwrap()).unwrap();
-        assert_eq!(
-            parse_wheel_search_paths(&roots).unwrap(),
-            paths
-        );
+        assert_eq!(parse_wheel_search_paths(&roots).unwrap(), paths);
         let configure = |key: &std::ffi::CStr, value: &std::ffi::CStr| unsafe {
             nxrt_ep_configure_v1(&key.as_ptr(), &value.as_ptr(), 1)
         };
@@ -856,15 +858,16 @@ pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
         return std::ptr::null_mut();
     }
     unsafe { out.write(std::ptr::null_mut()) };
-    let Some(governor) = (unsafe { onnx_runtime_ep_api::abi::ForeignDeviceGovernor::retain(context) }) else {
+    let Some(governor) =
+        (unsafe { onnx_runtime_ep_api::abi::ForeignDeviceGovernor::retain(context) })
+    else {
         return std::ptr::null_mut();
     };
     let mut count = 0;
     unsafe { create_factories(api, out, 1, &mut count, Some(governor)) }
 }
 
-const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 =
-    nxrt_ep_create_governed_factory_v1;
+const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 = nxrt_ep_create_governed_factory_v1;
 
 /// The diagnostic message emitted when the plugin is built **without** the
 /// `cuda` feature. This is the exact string passed to `panic_to_fail_status`

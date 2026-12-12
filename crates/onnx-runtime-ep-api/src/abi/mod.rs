@@ -27,6 +27,7 @@ use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod device;
 mod ffi_helpers;
+mod governed;
 mod host;
 pub mod input_backing;
 mod memory_info;
@@ -37,7 +38,6 @@ pub mod resources;
 mod runtime;
 mod semantic_state;
 mod session_options;
-mod governed;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
 

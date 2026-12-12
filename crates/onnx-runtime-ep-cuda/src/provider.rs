@@ -64,11 +64,6 @@ use onnx_runtime_memory_governor::{
     ScopedMemoryBinding, ScopedVirtualBacking,
 };
 
-use onnx_runtime_cuda_memory::deferred_release::{
-    CudaDeferredReleaseQueue, DEFAULT_DEFERRED_RELEASE_CAPACITY,
-    DeferredActionOutcome, DeferredReleaseAction, DeferredReleaseStats, ReleaseObserver,
-    StreamOrderedKeepAlive,
-};
 use crate::kernels::build_cuda_registry_for_contract;
 use crate::kernels::conv_transpose::Contract as ConvTransposeContract;
 use crate::kernels::csa_checkpoint::CsaMetrics;
@@ -81,6 +76,10 @@ use crate::runtime::{CudaRuntime, cuptr};
 use crate::weight_paging::{
     CudaWeightResidency, DeviceOffloadPolicy, PrefillRoute, RouteReservationRetirementCleanup,
     RouteReservationRetirementStart, RouteReservationRetirementStats,
+};
+use onnx_runtime_cuda_memory::deferred_release::{
+    CudaDeferredReleaseQueue, DEFAULT_DEFERRED_RELEASE_CAPACITY, DeferredActionOutcome,
+    DeferredReleaseAction, DeferredReleaseStats, ReleaseObserver, StreamOrderedKeepAlive,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2085,13 +2084,15 @@ impl CudaExecutionProvider {
         validate_offload_policy(&offload_policy)?;
         // Only the stateless governed factory combines the plugin contract
         // with an authority. It must not allocate the raw bootstrap latch.
-        let runtime = Arc::new(if matches!(conv_transpose_contract, ConvTransposeContract::OrtPlugin)
-            && governor.is_some()
-        {
-            CudaRuntime::new_without_capture_latch(ordinal)?
-        } else {
-            CudaRuntime::new(ordinal)?
-        });
+        let runtime = Arc::new(
+            if matches!(conv_transpose_contract, ConvTransposeContract::OrtPlugin)
+                && governor.is_some()
+            {
+                CudaRuntime::new_without_capture_latch(ordinal)?
+            } else {
+                CudaRuntime::new(ordinal)?
+            },
+        );
         // CSA telemetry has no allocation authority; its scratch uses the same
         // caller workspace owner/admission/settlement as other kernels.
         let csa_metrics = Arc::new(CsaMetrics::default());
@@ -6789,8 +6790,10 @@ extern "C" __global__ void spin_delay(long long spin) {
     impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for SequencedFenceSource {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
-        {
+        ) -> std::result::Result<
+            Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>,
+            String,
+        > {
             let index = self
                 .recorded
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6854,8 +6857,10 @@ extern "C" __global__ void spin_delay(long long spin) {
     impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for NativeReleaseFences {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
-        {
+        ) -> std::result::Result<
+            Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>,
+            String,
+        > {
             if self.refuse_recording {
                 return Err("test completion event unavailable".into());
             }
