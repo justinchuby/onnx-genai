@@ -379,16 +379,28 @@ fn state_fingerprints(
 #[test]
 #[ignore = "opt-in original 35B checkpoint; set NXRT_REAL_QWEN4_GGUF and NXRT_REAL_QWEN4_HOST_BYTES"]
 fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
-    qualify_real_qwen4(false)
+    qualify_real_qwen4(AttentionProfile::Fixed)
 }
 
 #[test]
 #[ignore = "opt-in original checkpoint arithmetic control; requires the same model and Host allowance"]
 fn real_qwen4_fixed_capacity_import_8_to_16_qk_control() -> anyhow::Result<()> {
-    qualify_real_qwen4(true)
+    qualify_real_qwen4(AttentionProfile::ScalarControl)
 }
 
-fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
+#[test]
+#[ignore = "opt-in original checkpoint logical-prefix qualification; requires the same model and Host allowance"]
+fn real_qwen4_fixed_capacity_import_8_to_16_logical_prefix() -> anyhow::Result<()> {
+    qualify_real_qwen4(AttentionProfile::LogicalPrefix)
+}
+
+enum AttentionProfile {
+    Fixed,
+    ScalarControl,
+    LogicalPrefix,
+}
+
+fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     use crate::{Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice};
     use onnx_genai_mobius::gguf::BuildOptions;
 
@@ -461,12 +473,14 @@ fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
     .map_err(anyhow::Error::msg)
     .context("qualify the emitted fixed all-visible Qwen4 graphs")?;
     drop(prepared);
-    let pair = if observe_qk {
+    let pair = match profile {
+        AttentionProfile::Fixed => pair,
         // CPU Attention's optional QK output selects the scalar reference
         // arithmetic without changing the mask, positions, or prefill shape.
-        pair.with_qk_observers().map_err(anyhow::Error::msg)?
-    } else {
-        pair
+        AttentionProfile::ScalarControl => pair.with_qk_observers().map_err(anyhow::Error::msg)?,
+        AttentionProfile::LogicalPrefix => {
+            pair.with_logical_prefix().map_err(anyhow::Error::msg)?
+        }
     };
 
     eprintln!("prepare the two qualified Native CPU fixed-capacity executors");
@@ -477,6 +491,13 @@ fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
         .decode(&history, 0)
         .context("materialize all eight source positions")?;
     assert_eq!(prefix_rows.len(), history.len());
+    let prefills = prefix_rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.len(), 248_320);
+            row.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     drop(prefix_rows);
     assert_eq!(target.current_len(), 0);
     let source_cut =
@@ -535,6 +556,20 @@ fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
         .context("materialize the clean oracle history")?;
     assert_eq!(prefix_rows.len(), history.len());
     assert_eq!(oracle.current_len(), 8);
+    let mut prefill_mismatches = 0;
+    for (pos, (actual, expected)) in prefills.iter().zip(prefix_rows.iter()).enumerate() {
+        assert_eq!(actual.len(), expected.len());
+        let count = actual
+            .iter()
+            .zip(expected)
+            .filter(|(a, b)| **a != b.to_bits())
+            .count();
+        prefill_mismatches += count;
+        eprintln!(
+            "Qwen4 prefill position {pos}: {count}/{} logits differ bitwise",
+            actual.len()
+        );
+    }
     drop(prefix_rows);
     let oracle_cut =
         state_fingerprints(&plan.transfer, &oracle, history.len(), CapacitySide::Target)?;
@@ -576,8 +611,8 @@ fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
     }
     assert_eq!(oracle.current_len(), 10);
     anyhow::ensure!(
-        state_mismatches == 0 && logit_mismatches == 0,
-        "Qwen4 8->16 is not exact against the larger replay oracle: {state_mismatches} state hashes and {logit_mismatches} logits differ; this pair is not qualified for live migration"
+        state_mismatches == 0 && logit_mismatches == 0 && prefill_mismatches == 0,
+        "Qwen4 8->16 is not exact against the larger replay oracle: {state_mismatches} state hashes, {prefill_mismatches} prefill logits, and {logit_mismatches} continuation logits differ; this pair is not qualified for live migration"
     );
     eprintln!(
         "Qwen4 8->16: {} exact state hashes at cursor 8; 248320 bitwise-equal logits at each of positions 8 and 9; final cursor 10",
@@ -607,9 +642,24 @@ fn qk_control_preserves_the_paired_fixture_prefill() -> anyhow::Result<()> {
 #[test]
 fn fixed_capacity_import_preserves_committed_cut_and_continues_without_replay() -> anyhow::Result<()>
 {
+    exercise_synthetic_import(false)
+}
+
+#[test]
+fn logical_attention_prefix_matches_prefill_and_continuation_across_capacity() -> anyhow::Result<()>
+{
+    exercise_synthetic_import(true)
+}
+
+fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let weights = producer::open_fixture(dir.path());
     let pair = CapacityPair::build(&weights, 8, 16).map_err(anyhow::Error::msg)?;
+    let pair = if logical_prefix {
+        pair.with_logical_prefix().map_err(anyhow::Error::msg)?
+    } else {
+        pair
+    };
     let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
     let mut oracle = pair.oracle(bind).map_err(anyhow::Error::msg)?;
     let scope = target.fixture_state_scope(3)?;
@@ -624,10 +674,12 @@ fn fixed_capacity_import_preserves_committed_cut_and_continues_without_replay() 
             .map(|value| value.to_bits())
             .collect::<Vec<_>>()
     };
-    for (pos, token) in history.iter().enumerate() {
+    let chunk = if logical_prefix { 3 } else { 1 };
+    for (i, tokens) in history.chunks(chunk).enumerate() {
+        let pos = i * chunk;
         assert_eq!(
-            bits(source.decode(&[*token], pos)?),
-            bits(oracle.decode(&[*token], pos)?)
+            bits(source.decode(tokens, pos)?),
+            bits(oracle.decode(tokens, pos)?)
         );
     }
     let tokens = || {
@@ -703,10 +755,14 @@ fn fixed_capacity_import_preserves_committed_cut_and_continues_without_replay() 
         assert_eq!(value.as_bytes(), oracle.past[name].as_bytes(), "{name}");
     }
     assert_eq!(target.last_conditioning, oracle.last_conditioning);
-    for (pos, token) in [(8, 5), (9, 6)] {
+    for (i, tokens) in [5, 6]
+        .chunks(if logical_prefix { 2 } else { 1 })
+        .enumerate()
+    {
+        let pos = 8 + i;
         assert_eq!(
-            bits(target.decode(&[token], pos)?),
-            bits(oracle.decode(&[token], pos)?),
+            bits(target.decode(tokens, pos)?),
+            bits(oracle.decode(tokens, pos)?),
             "position {pos}"
         );
     }

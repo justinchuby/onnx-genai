@@ -5,6 +5,9 @@ mod admitted_source;
 #[allow(dead_code)]
 #[path = "qwen4exp_fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "logical_attention_prefix.rs"]
+mod logical_prefix;
 use onnx_genai_metadata::{
     SequenceInputKind, ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate,
     TensorDimension,
@@ -56,6 +59,12 @@ fn all_visible_fixed(model: &BuiltModel) -> bool {
 }
 
 impl CapacityPair {
+    pub(super) fn with_logical_prefix(mut self) -> Result<Self, String> {
+        logical_prefix::lower(&mut self.old.graph, self.old.max_sequence_length)?;
+        logical_prefix::lower(&mut self.new.graph, self.new.max_sequence_length)?;
+        Ok(self)
+    }
+
     #[allow(dead_code)] // Only the engine consumer runs the arithmetic control.
     pub(super) fn with_qk_observers(mut self) -> Result<Self, String> {
         for model in [&mut self.old, &mut self.new] {
@@ -378,7 +387,9 @@ pub(super) struct Transfer {
 #[allow(dead_code)] // Called by the Mobius producer test.
 pub(super) fn check_profile_and_geometry(dir: &std::path::Path) {
     let source = open_fixture(dir);
-    let Err(profile) = CapacityPair::build(&source, 2051, 2052) else {
+    let Err(profile) =
+        CapacityPair::build(&source, 2051, 2052).and_then(CapacityPair::with_logical_prefix)
+    else {
         panic!("dense-to-sparse switch cannot reconstruct indexer history")
     };
     assert!(profile.contains("pooled history"), "{profile}");

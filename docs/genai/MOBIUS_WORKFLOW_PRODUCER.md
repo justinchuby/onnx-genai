@@ -298,9 +298,27 @@ at `past_state.4.gdn_conv`. At positions 8 and 9 respectively, 247,727 and
 
 The separate `real_qwen4_fixed_capacity_import_8_to_16_qk_control` test uses the
 same protocol but requests the optional QK output from each Attention op so
-both graphs use scalar CPU attention arithmetic. Its result is diagnostic and
-cannot substitute for the uninstrumented qualification. Neither test enables
-fixed attention on the normal CPU load path or adds a runtime import API.
+both graphs use scalar CPU attention arithmetic. It matched all 83 committed
+hashes and all 248,320 logits at each continuation position. This isolates the
+capacity-sensitive attention path from the transfer; it does not qualify the
+ordinary full-capacity graph.
+
+The test-only `real_qwen4_fixed_capacity_import_8_to_16_logical_prefix` variant
+instead retains the ordinary Attention op and its arithmetic dispatch. It
+proves that the fixed K/V writes and causal mask use the same positions and
+that the mask enumerates the physical slots in order. It reads the updated
+K/V only through the greatest live position (before the FP32 casts) and slices
+the mask to the same extent; the state port outputs retain their full
+capacities. Native decode admits contiguous, capacity-checked positions, and
+the causal mask still limits each query row independently even when several
+positions are submitted in one chunk. An empty positions tensor yields a
+zero-length prefix. With the pinned checkpoint on Apple Silicon, the 8→16
+import preserved all 83 committed state hashes and matched the independent
+16-slot replay. Every one of the 248,320 logits matched bitwise at all eight
+prefill and two continuation positions; both final cursors were 10. The
+destination did not replay the prefix. This qualifies the test profile, not
+the default path. The prototype does not replace existing producer defaults
+or fusion patterns and adds no runtime import API.
 
 ## FP8 KV cache
 
