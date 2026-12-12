@@ -277,8 +277,12 @@ compiled update ports and allowed reader ports from the same pinned provider
 image and matching registered device memory descriptors. The index `Expand`
 must take the full `Shape` of a tensor whose proven static extent matches each
 exact update, even when that shape source is shared. It executes the
-original update producers without running Scatter or Slice. The provider
-commits both exact interval sets together before Native advances the cursor.
+original update producers without running Scatter or Slice. Each input
+is staged from its own compiled dtype and extent: a canonical FP32-to-FP16
+Cast is allowed, but both complete input byte lengths must be validated
+before either producer runs, and only exact FP16 outputs reach the owner.
+The provider commits both exact interval sets together before Native
+advances the cursor.
 
 Only a certified single-output ONNX Attention v25 reader can lease the full
 committed prefix at the physical per-head stride. FP32 Q and accumulation

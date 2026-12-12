@@ -389,6 +389,21 @@ pub enum PluginClaimRequirement {
     CompleteTensorBody,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginCompilePolicy {
+    Ordinary(PluginClaimRequirement),
+    ResidentBody,
+}
+
+impl PluginCompilePolicy {
+    fn requires_complete_body(self) -> bool {
+        matches!(
+            self,
+            Self::Ordinary(PluginClaimRequirement::CompleteTensorBody) | Self::ResidentBody
+        )
+    }
+}
+
 impl PluginExecutionPlan {
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
@@ -432,8 +447,7 @@ impl PluginExecutionPlan {
             registration_name,
             device_label.into(),
             host_provider,
-            requirement,
-            false,
+            PluginCompilePolicy::Ordinary(requirement),
         )
     }
 
@@ -455,8 +469,7 @@ impl PluginExecutionPlan {
             registration_name,
             device_label.into(),
             host_provider,
-            PluginClaimRequirement::CompleteTensorBody,
-            false,
+            PluginCompilePolicy::Ordinary(PluginClaimRequirement::CompleteTensorBody),
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -498,8 +511,7 @@ impl PluginExecutionPlan {
             None,
             "resident KV tensor body".into(),
             host_provider,
-            PluginClaimRequirement::CompleteTensorBody,
-            true,
+            PluginCompilePolicy::ResidentBody,
         )?;
         if claims.is_empty() {
             return Ok(None);
@@ -519,9 +531,9 @@ impl PluginExecutionPlan {
         registration_name: Option<&CStr>,
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
-        requirement: PluginClaimRequirement,
-        resident_body: bool,
+        policy: PluginCompilePolicy,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        let resident_body = policy == PluginCompilePolicy::ResidentBody;
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
                 "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
@@ -609,8 +621,8 @@ impl PluginExecutionPlan {
             ));
         }
         if claims.is_empty() {
-            if requirement == PluginClaimRequirement::AllowNoNodes
-                || (requirement != PluginClaimRequirement::CompleteTensorBody
+            if policy == PluginCompilePolicy::Ordinary(PluginClaimRequirement::AllowNoNodes)
+                || (!policy.requires_complete_body()
                     && graph.nodes.values().any(|node| node.has_runtime_artifact()))
             {
                 // Existing opaque nodes remain independently owned. There is
@@ -631,7 +643,7 @@ impl PluginExecutionPlan {
             });
         }
 
-        if requirement == PluginClaimRequirement::CompleteTensorBody {
+        if policy.requires_complete_body() {
             let complete = claims.len() == 1 && {
                 let nodes: HashSet<_> = claims[0].node_ids.iter().copied().collect();
                 nodes.len() == claims[0].node_ids.len()
@@ -677,9 +689,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if device_contract.is_none()
-                && requirement == PluginClaimRequirement::CompleteTensorBody
-            {
+            let bindings = if device_contract.is_none() && policy.requires_complete_body() {
                 let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
                 compile_claim = compiled;
                 bindings

@@ -155,6 +155,33 @@ fn prove_update_extent(
     Ok(())
 }
 
+fn update_source(graph: &Graph, node: &Node, update: ValueId, dtype: DataType) -> Option<ValueId> {
+    let mut ports = node.inputs.iter().copied().collect::<Option<Vec<_>>>()?;
+    ports.dedup();
+    let [source] = ports.as_slice() else {
+        return None;
+    };
+    let source_value = graph.value(*source);
+    if node.has_runtime_artifact()
+        || source_value.tensor_shape()? != graph.value(update).tensor_shape()?
+    {
+        return None;
+    }
+    let source_dtype = source_value.tensor_dtype()?;
+    if source_dtype == dtype
+        || (source_dtype == DataType::Float32
+            && dtype == DataType::Float16
+            && producer(graph, update, "Cast").is_some()
+            && node.inputs == [Some(*source)]
+            && node.attributes.len() == 1
+            && node.attr("to").and_then(Attribute::as_int) == Some(i64::from(dtype.to_onnx())))
+    {
+        Some(*source)
+    } else {
+        None
+    }
+}
+
 pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     // Admit only a closed terminal pair and closed update producers.
     if graph.outputs.len() != 2
@@ -261,18 +288,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
         // The direct producer is isolated from the original graph, not substituted
         // using matching metadata or a different tensor with the same dimensions.
         let update_node = graph.node(graph.value(*updates_id).producer?);
-        let mut ports = update_node
-            .inputs
-            .iter()
-            .copied()
-            .collect::<Option<Vec<_>>>()?;
-        ports.dedup();
-        let [source] = ports.as_slice() else {
-            return None;
-        };
-        if update_node.has_runtime_artifact() || float_shape(*source)? != update_shape {
-            return None;
-        }
+        let source = update_source(graph, update_node, *updates_id, dtype)?;
         selected.extend([
             scatter.id,
             expand.id,
@@ -280,11 +296,11 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             resize.id,
             update_node.id,
         ]);
-        boundary.extend([*history, *source]);
-        sources.push(*source);
+        boundary.extend([*history, source]);
+        sources.push(source);
         updates.push(
             graph
-                .isolate_region(&[update_node.id], &ports, &[*updates_id])
+                .isolate_region(&[update_node.id], &[source], &[*updates_id])
                 .ok()?,
         );
     }
@@ -468,12 +484,9 @@ fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: Value
             return Ok(());
         }
         for (node, update) in update_sources {
-            if node
-                .input_values()
-                .any(|id| graph.value(id).tensor_dtype() != Some(DataType::Float16))
-            {
+            if update_source(graph, node, update, DataType::Float16).is_none() {
                 return Err(format!(
-                    "producer {:?} fails the existing FP16 source contract for update {update:?}; input dtypes {:?}",
+                    "producer {:?} must have an exact FP16 source or an audited equal-shape FP32-to-FP16 Cast for update {update:?}; input dtypes {:?}",
                     node.id,
                     node.input_values()
                         .map(|id| graph.value(id).tensor_dtype())
@@ -481,7 +494,27 @@ fn audit_one_row_pair(graph: &Graph, sites: [(&Node, &Node); 2], position: Value
                 ));
             }
         }
-        Err("existing closed paired-append recognizer declined the extracted body".into())
+        let nodes = selected
+            .iter()
+            .map(|&id| {
+                let node = append.node(id);
+                let facts = |value| {
+                    let value = append.value(value);
+                    (value.id, value.tensor_dtype(), value.tensor_shape())
+                };
+                format!(
+                    "{id:?} {} {:?} inputs {:?} outputs {:?}",
+                    node.op_type,
+                    node.attributes,
+                    node.input_values().map(facts).collect::<Vec<_>>(),
+                    node.output_values().map(facts).collect::<Vec<_>>()
+                )
+            })
+            .collect::<Vec<_>>();
+        Err(format!(
+            "existing closed paired-append recognizer declined the extracted body; inputs {:?}; nodes {nodes:?}",
+            append.inputs
+        ))
     };
     match check() {
         Ok(()) => "proved closed FP16 append for one supplied row (diagnostic only)".into(),
@@ -724,7 +757,21 @@ fn graph() -> Graph {
 }
 
 #[cfg(test)]
-pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [usize; 3]) -> Graph {
+pub(super) fn paired_scatter_graph(dtype: DataType, geometry: [usize; 3]) -> Graph {
+    build_paired_scatter_graph(dtype, geometry, false)
+}
+
+#[cfg(test)]
+pub(super) fn mixed_paired_scatter_graph(geometry: [usize; 3]) -> Graph {
+    build_paired_scatter_graph(DataType::Float16, geometry, true)
+}
+
+#[cfg(test)]
+fn build_paired_scatter_graph(
+    dtype: DataType,
+    [heads, capacity, width]: [usize; 3],
+    cast_key: bool,
+) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
     let pos = graph.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
@@ -750,10 +797,15 @@ pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [u
         vec![view],
     ));
     for (port, label) in [(0, "key"), (1, "value")] {
+        let cast = cast_key && port == 0;
         let mut make =
             |role, dtype, shape| graph.create_named_value(format!("{label}_{role}"), dtype, shape);
         let history = make("history", dtype, static_shape([1, heads, capacity, width]));
-        let input = make("input", dtype, static_shape([1, heads, 1, width]));
+        let input = make(
+            "input",
+            if cast { DataType::Float32 } else { dtype },
+            static_shape([1, heads, 1, width]),
+        );
         let updates = make("updates", dtype, static_shape([1, heads, 1, width]));
         let shape = make("shape", DataType::Int64, static_shape([4]));
         let indices = make(
@@ -767,7 +819,11 @@ pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [u
         graph.add_output(out);
         let id = 1 + 4 * port;
         for (offset, op, inputs, output) in [
-            (0, "Add", vec![Some(input), Some(input)], updates),
+            if cast {
+                (0, "Cast", vec![Some(input)], updates)
+            } else {
+                (0, "Add", vec![Some(input), Some(input)], updates)
+            },
             (1, "Shape", vec![Some(updates)], shape),
             (2, "Expand", vec![Some(view), Some(shape)], indices),
             (
@@ -778,6 +834,10 @@ pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [u
             ),
         ] {
             let mut node = Node::new(NodeId(id + offset), op, inputs, vec![output]);
+            if offset == 0 && cast {
+                node.attributes
+                    .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+            }
             if offset == 3 {
                 node.attributes.insert("axis".into(), Attribute::Int(2));
             }
@@ -785,6 +845,32 @@ pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [u
         }
     }
     graph
+}
+
+#[test]
+fn canonical_pair_keeps_independent_input_dtypes_and_rejects_unproven_casts() {
+    let mut body = mixed_paired_scatter_graph([2, 3, 2]);
+    body.validate().unwrap();
+    let plan = recognize(&body, DataType::Float16).unwrap();
+    assert_eq!(
+        plan.updates
+            .each_ref()
+            .map(|graph| graph.value(graph.inputs[0]).tensor_dtype()),
+        [Some(DataType::Float32), Some(DataType::Float16)]
+    );
+    assert!(
+        plan.updates
+            .iter()
+            .all(|g| g.value(g.outputs[0]).tensor_dtype() == Some(DataType::Float16))
+    );
+    let mut wrong_target = body.clone();
+    wrong_target.node_mut(NodeId(1)).attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    assert!(recognize(&wrong_target, DataType::Float16).is_none());
+    body.value_mut(plan.sources[0]).dtype = DataType::Float64;
+    assert!(recognize(&body, DataType::Float16).is_none());
 }
 
 #[test]

@@ -1369,32 +1369,60 @@ pub(super) fn fixture_is_quarantined(shared: &Arc<PluginKernelShared>) -> bool {
         .is_some_and(|device| device.quarantined.lock().map_or(true, |guard| *guard))
 }
 
-pub(super) fn with_fp16_prefix_producer(
-    shared: &Arc<PluginKernelShared>,
+pub(super) struct PreparedPrefixProducer<'a> {
+    shared: &'a Arc<PluginKernelShared>,
+    contract: &'a Partition,
+    input: SubmissionInput<'static>,
+}
+
+impl PreparedPrefixProducer<'_> {
+    pub(super) fn run(self, append: impl FnOnce(&HostOrtValue) -> Result<()>) -> Result<()> {
+        submit(
+            self.shared,
+            self.contract,
+            vec![self.input],
+            SubmissionCompletion::IntervalFixture(Some(Box::new(append))),
+            |_| Ok(()),
+        )
+        .map(|_| ())
+    }
+}
+
+pub(super) fn prepare_fp16_prefix_producer<'a>(
+    shared: &'a Arc<PluginKernelShared>,
+    source_id: ValueId,
+    source_dtype: DataType,
     shape: [usize; 4],
     input: &[u8],
-    append: impl FnOnce(&HostOrtValue) -> Result<()>,
-) -> Result<()> {
-    let fail = || kernel_error("bind the exact FP16 compiled update producer and packed source");
+) -> Result<PreparedPrefixProducer<'a>> {
+    let fail = || {
+        kernel_error(format!(
+            "producer source {source_id:?} needs a compiled {source_dtype:?} input and FP16 output, both with shape {shape:?}"
+        ))
+    };
     let contract = shared.device_contract.as_ref().ok_or_else(fail)?;
     let ([source], [update]) = (contract.inputs.as_slice(), contract.outputs.as_slice()) else {
         return Err(fail());
     };
-    if [source, update]
-        .iter()
-        .any(|spec| spec.dtype != DataType::Float16 || spec.shape != shape)
-        || input.len() != source.len
+    if source.dtype != source_dtype
+        || source.shape != shape
+        || update.dtype != DataType::Float16
+        || update.shape != shape
     {
         return Err(fail());
     }
-    submit(
+    if input.len() != source.len {
+        return Err(kernel_error(format!(
+            "producer source {source_id:?} expects {} bytes for {source_dtype:?} {shape:?}, received {}; bind the complete input",
+            source.len,
+            input.len()
+        )));
+    }
+    Ok(PreparedPrefixProducer {
         shared,
         contract,
-        vec![stage_input(source, input)?],
-        SubmissionCompletion::IntervalFixture(Some(Box::new(append))),
-        |_| Ok(()),
-    )
-    .map(|_| ())
+        input: stage_input(source, input)?,
+    })
 }
 
 pub(super) fn execute_to_device(
