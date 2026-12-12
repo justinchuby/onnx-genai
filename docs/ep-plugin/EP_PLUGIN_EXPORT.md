@@ -340,9 +340,18 @@ computes the required outer predecessors and feeds the same tensors, bound by
 ValueId, to the specialized stage and to the original symbolic stage extracted
 from the partition. The report compares the FP32 query within tolerance and
 the Bool visibility exactly. This is a comparison between extracted stages,
-not a trace from the full fused partition. Internal cut values are not exposed
-as Session ports; neither mode runs a resident stage or establishes resident
-decoder admission.
+not a trace from the full fused partition.
+
+For the sealed Qwen4 profile only, set `NXRT_RESIDENT_STAGE_CAPTURE` to a
+new directory under a private parent to capture the audited append, the exact
+K/V producer input bytes, Q and Bool visibility. The probe also captures the
+original Scatter/Cast/Attention output using those same stage outputs and
+the original position-zero history seeds. The
+capture may be replayed in a separate Device-mode diagnostic process;
+the MLX provider caches its memory mode within a process. Keep these local
+model-derived tensors out of source control. Internal cut values are not
+Session ports; the Host probe does not run a resident stage or establish
+resident decoder admission.
 
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's

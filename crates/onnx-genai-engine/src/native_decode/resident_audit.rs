@@ -69,6 +69,7 @@ impl NativeDecodeSession {
         &self,
         body: &Graph,
         fused: &Node,
+        position: ValueId,
         compile_ordinary: bool,
         first_stage_token: Option<u32>,
     ) -> (Vec<Value>, Value) {
@@ -287,9 +288,17 @@ impl NativeDecodeSession {
                         schedule["ordinary_compile"] =
                             json!({"compiled": compiled, "refused": refused});
                     }
-                    if let Some((token, body)) = first_stage_token.zip(compile_body) {
-                        schedule["ordinary_forward"] = match body.and_then(|body| {
-                            forward::run_first_stage(self, &body, fused, &regions, token)
+                    if let Some((token, compile_body)) = first_stage_token.zip(compile_body) {
+                        schedule["ordinary_forward"] = match compile_body.and_then(|compile_body| {
+                            forward::run_first_stage(
+                                self,
+                                &compile_body,
+                                body,
+                                fused,
+                                position,
+                                &regions,
+                                token,
+                            )
                         }) {
                             Ok(result) => json!({"status": "executed", "result": result}),
                             Err(error) => {

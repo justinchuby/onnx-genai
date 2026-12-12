@@ -537,6 +537,7 @@ fn main() -> anyhow::Result<()> {
             let (claims, schedule) = native.resident_outer_audit(
                 &specialized,
                 node,
+                port,
                 compile_ordinary,
                 prompt.first().copied().filter(|_| forward_first),
             );

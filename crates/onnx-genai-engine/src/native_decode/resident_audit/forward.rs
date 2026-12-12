@@ -2,7 +2,7 @@ use super::{dependencies, schedule};
 use crate::native_decode::NativeDecodeSession;
 use anyhow::{Context, ensure};
 use onnx_runtime_ep_api::{GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest};
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, ValueId};
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 use onnx_runtime_session::Tensor;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) fn run_first_stage(
     native: &NativeDecodeSession,
     specialized: &Graph,
+    bound_original: &Graph,
     fused: &Node,
+    position: ValueId,
     regions: &[schedule::Region],
     token: u32,
 ) -> anyhow::Result<Value> {
@@ -37,6 +39,37 @@ pub(super) fn run_first_stage(
         .iter()
         .map(|value| &inputs[value])
         .collect::<Vec<_>>();
+    let attention = barrier
+        .nodes
+        .iter()
+        .map(|&id| specialized.node(id))
+        .find(|node| node.is_default_domain() && node.op_type == "Attention")
+        .context("first resident barrier has no proved Attention reader")?;
+    let capture = std::env::var_os("NXRT_RESIDENT_STAGE_CAPTURE")
+        .map(|directory| {
+            onnx_runtime_ep_api::abi::audit_extract_resident_append(
+                bound_original,
+                attention.id,
+                position,
+                (native.compiled_graph(), fused),
+            )
+            .map(|(append, sources)| (directory, append, sources))
+        })
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let mut stage_outputs = first.outputs.clone();
+    for source in capture.iter().flat_map(|(_, _, sources)| *sources) {
+        if !runtime_inputs.contains(&source) && !stage_outputs.contains(&source) {
+            ensure!(
+                specialized
+                    .value(source)
+                    .producer
+                    .is_some_and(|id| first.nodes.contains(&id)),
+                "original append source {source:?} is not owned by stage zero"
+            );
+            stage_outputs.push(source);
+        }
+    }
     let run = |graph| {
         session.audit_run_host_tensor_body(
             fused.id,
@@ -44,7 +77,7 @@ pub(super) fn run_first_stage(
                 graph,
                 nodes: &first.nodes,
                 inputs: &runtime_inputs,
-                outputs: &first.outputs,
+                outputs: &stage_outputs,
                 initializer_resolver: None,
                 execution_resources: None,
                 output_storage: TensorBodyOutputStorage::CallerProvided,
@@ -75,12 +108,6 @@ pub(super) fn run_first_stage(
             );
         }
     };
-    let attention = barrier
-        .nodes
-        .iter()
-        .map(|&id| specialized.node(id))
-        .find(|node| node.is_default_domain() && node.op_type == "Attention")
-        .context("first resident barrier has no proved Attention reader")?;
     let cut = |slot: usize| {
         let value = attention
             .inputs
@@ -111,15 +138,143 @@ pub(super) fn run_first_stage(
     let (mask_id, mask, mask_control) = cut(3)?;
     let (query_exact, max_abs_error) = compare_query(query, query_control)?;
     let visible = compare_mask(mask, mask_control)?;
-    Ok(json!({
+    let mut report = json!({
         "stage": 0, "token": token, "position": 0,
         "runtime_inputs": runtime_inputs.iter().map(|id| id.0).collect::<Vec<_>>(),
-        "private_outputs": first.outputs.iter().map(|id| id.0).collect::<Vec<_>>(),
+        "private_outputs": stage_outputs.iter().map(|id| id.0).collect::<Vec<_>>(),
         "reference": "original_unspecialized_stage_same_inputs_and_host_provider",
         "query": {"value": query_id.0, "shape": query.shape, "bit_exact": query_exact, "max_abs_error": max_abs_error},
         "visibility": {"value": mask_id.0, "shape": mask.shape, "bit_exact": true, "visible": visible},
         "resident_stages_run": 0,
-    }))
+    });
+    let Some((directory, append, sources)) = capture else {
+        return Ok(report);
+    };
+    ensure!(
+        mask.try_as_host_bytes()?
+            .get(1..)
+            .is_some_and(|suffix| suffix.iter().all(|&lane| lane == 0)),
+        "position-zero visibility exposes an uncommitted KV row; do not run the direct prefix"
+    );
+    let stage_values: BTreeMap<_, _> = inputs
+        .iter()
+        .map(|(&id, tensor)| (id, tensor))
+        .chain(stage_outputs.iter().copied().zip(&candidate))
+        .collect();
+    let source_report = sources.map(|id| {
+        let tensor = stage_values[&id];
+        json!({"value": id.0, "dtype": format!("{:?}", tensor.dtype), "shape": tensor.shape})
+    });
+    let eager_ids = barrier.runtime_inputs(&reference);
+    let uncaptured = eager_ids
+        .iter()
+        .copied()
+        .filter(|id| !stage_values.contains_key(id))
+        .collect::<Vec<_>>();
+    let seeded = first_stage_inputs(native, fused.id, &uncaptured, token)?;
+    let eager_inputs = eager_ids
+        .iter()
+        .map(|id| stage_values.get(id).copied().unwrap_or_else(|| &seeded[id]))
+        .collect::<Vec<_>>();
+    let eager = session
+        .audit_run_host_tensor_body(
+            fused.id,
+            TensorBodyRequest {
+                graph: &reference,
+                nodes: &barrier.nodes,
+                inputs: &eager_ids,
+                outputs: &barrier.outputs,
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::CallerProvided,
+                scope: GraphKernelScope::Unscoped,
+            },
+            &eager_inputs,
+        )
+        .context("run the original Scatter/Cast/Attention barrier on exact stage-zero inputs")?;
+    let output_id = attention
+        .output_values()
+        .next()
+        .context("Attention needs one output")?;
+    let output_index = barrier
+        .outputs
+        .iter()
+        .position(|&id| id == output_id)
+        .context("Attention output must be in the original barrier boundary")?;
+    let output = &eager[output_index];
+    ensure!(
+        output.shape == query.shape
+            && output
+                .try_as_slice_f32()
+                .context("original eager Attention output must be contiguous FP32")?
+                .iter()
+                .all(|lane| lane.is_finite()),
+        "original eager Attention output {output_id:?} must have finite FP32 query geometry"
+    );
+    {
+        let directory = std::path::Path::new(&directory);
+        let opset = reference.effective_opset(attention);
+        let scale = attention.attr("scale").and_then(Attribute::as_float);
+        let cast_ok = |slot: usize| {
+            let Some(value) = attention.inputs[slot] else {
+                return false;
+            };
+            let Some(cast) = reference
+                .value(value)
+                .producer
+                .and_then(|id| reference.try_node(id))
+            else {
+                return false;
+            };
+            cast.op_type == "Cast"
+                && cast.is_default_domain()
+                && cast.attributes.len() == 1
+                && cast.attr("to").and_then(Attribute::as_int) == Some(1)
+                && reference.value(value).tensor_dtype() == Some(DataType::Float32)
+                && matches!(cast.inputs.as_slice(), [Some(present)]
+                    if reference.value(*present).tensor_dtype() == Some(DataType::Float16))
+        };
+        ensure!(
+            opset == Some(29)
+                && attention.attributes.len() == 1
+                && scale == Some(0.0625)
+                && cast_ok(1)
+                && cast_ok(2)
+                && query.shape == [1, 16, 1, 256]
+                && mask.shape == [1, 1, 1, 4096]
+                && visible == 1,
+            "capture requires original Attention {:?} opset 29 with only scale 0.0625, FP16→FP32 K/V, FP32 [1,16,1,256] Q and row-zero-only [1,1,1,4096] Bool visibility; got opset {opset:?}, attrs {:?}, Casts [{}, {}], Q {:?}, mask {:?}, visible {visible}",
+            attention.id,
+            attention.attributes.keys(),
+            cast_ok(1),
+            cast_ok(2),
+            query.shape,
+            mask.shape
+        );
+        let append = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&append))
+            .context("encode the exact extracted append for isolated Device replay")?;
+        std::fs::create_dir(directory).with_context(|| {
+            format!(
+                "create a new private resident capture directory at {}",
+                directory.display()
+            )
+        })?;
+        for (name, bytes) in [
+            ("append.onnx", append.as_slice()),
+            ("query.bin", query.try_as_host_bytes()?),
+            ("visibility.bin", mask.try_as_host_bytes()?),
+            ("key.bin", stage_values[&sources[0]].try_as_host_bytes()?),
+            ("value.bin", stage_values[&sources[1]].try_as_host_bytes()?),
+            ("eager.bin", output.try_as_host_bytes()?),
+        ] {
+            std::fs::write(directory.join(name), bytes).with_context(|| {
+                format!("write resident capture {}", directory.join(name).display())
+            })?;
+        }
+    }
+    report["writer_sources"] = json!(source_report);
+    report["eager_barrier"] = json!({"inputs": eager_ids.iter().map(|id| id.0).collect::<Vec<_>>(), "output": output_id.0, "shape": output.shape, "attention_opset": reference.effective_opset(attention)});
+    Ok(report)
 }
 
 fn first_stage_inputs(
