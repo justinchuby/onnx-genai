@@ -34,6 +34,8 @@ pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
+#[cfg(feature = "resident-kv-diagnostics")]
+mod resident_audit;
 mod shared_state_pool;
 #[cfg(test)]
 mod state_binding_tests;
