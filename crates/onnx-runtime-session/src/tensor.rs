@@ -1802,6 +1802,7 @@ impl HostTensorAllocator {
     /// Gather a numeric Host tensor's declared layout into admitted contiguous
     /// backing. Bounds use the actual source span, not its logical byte prefix.
     pub fn copy_tensor(&self, source: &Tensor) -> Result<Tensor> {
+        source.require_host_cache_completion()?;
         Tensor::require_raw_dtype(source.dtype)?;
         if !source.device.is_host_accessible() {
             return Err(SessionError::Internal(format!(
@@ -2014,6 +2015,7 @@ impl Tensor {
     /// borrowed/imported or strided storage is copied through the original
     /// provider's Host allocator. This never performs a device transfer.
     pub fn into_owned_host_contiguous(mut self) -> Result<Self> {
+        self.require_host_cache_completion()?;
         Self::require_raw_dtype(self.dtype)?;
         if !self.device.is_host_accessible() {
             return Err(SessionError::Internal(format!(
@@ -2339,8 +2341,10 @@ impl Tensor {
     /// before handing a `kDLCUDA` buffer to a foreign consumer, so the producer's
     /// device work is guaranteed complete (and thus the data valid) regardless of
     /// which stream the consumer reads on — the conservative, always-correct end
-    /// of the DLPack stream handshake.
+    /// of the DLPack stream handshake. A quarantined Host allocation cannot
+    /// be made usable by synchronizing its allocator.
     pub fn sync(&self) -> Result<()> {
+        self.require_host_cache_completion()?;
         self.allocator.sync()?;
         Ok(())
     }
@@ -2352,6 +2356,8 @@ impl Tensor {
     /// allocator failure must be propagated instead of panicking.
     pub fn try_clone(&self) -> SequenceResult<Tensor> {
         const OP: &str = "Tensor::try_clone";
+        self.require_host_cache_completion()
+            .map_err(|source| SequenceError::TensorCreation { op: OP, source })?;
         let shape = clone_shape(OP, &self.shape)?;
         if let TensorStorage::Strings(values) = &self.storage {
             return Ok(Self {
