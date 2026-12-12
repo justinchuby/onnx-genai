@@ -72,6 +72,7 @@ impl NativeDecodeSession {
         fused: &Node,
         compile_ordinary: bool,
         first_stage_token: Option<u32>,
+        eager_control_token: Option<u32>,
     ) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
@@ -297,6 +298,15 @@ impl NativeDecodeSession {
                                 json!({"status": "refused", "reason": format!("{error:#}")})
                             }
                         };
+                    }
+                    if let Some(token) = eager_control_token {
+                        schedule["eager_host_control"] =
+                            match continuation::run_eager_control(self, fused, &regions, token) {
+                                Ok(result) => json!({"status": "executed", "result": result}),
+                                Err(error) => {
+                                    json!({"status": "refused", "reason": format!("{error:#}")})
+                                }
+                            };
                     }
                     schedule
                 }

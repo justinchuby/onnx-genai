@@ -8,6 +8,12 @@ use onnx_runtime_ir::{Dim, Graph, NodeId, SymbolId, ValueId};
 use onnx_runtime_session::Tensor;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryOwner {
+    Resident,
+    EagerHost,
+}
+
 struct Stage {
     host_inputs: Vec<ValueId>,
     resident_inputs: Vec<ValueId>,
@@ -43,6 +49,7 @@ impl<'a> Plan<'a> {
         regions: &'a [Region],
         resident_taps: &BTreeMap<usize, Vec<ValueId>>,
         terminals: &'a [ValueId],
+        history_owner: HistoryOwner,
     ) -> anyhow::Result<Self> {
         let mut producers = HashMap::new();
         let mut stages = Vec::new();
@@ -115,7 +122,7 @@ impl<'a> Plan<'a> {
                         graph.inputs.contains(&id) && graph.value(id).producer.is_none(),
                         "stage {index} input {id:?} is neither a preceding output nor a partition input"
                     );
-                    if regions[index].resident {
+                    if regions[index].resident && history_owner == HistoryOwner::Resident {
                         resident_external.insert(id);
                     } else {
                         external.insert(id);
@@ -129,10 +136,10 @@ impl<'a> Plan<'a> {
             ensure!(
                 terminal_ids.insert(id)
                     && graph.outputs.contains(&id)
-                    && declared_outputs
-                        .get(&id)
-                        .is_some_and(|&index| !regions[index].resident),
-                "schedule terminal {id:?} must be a unique ordinary partition output; resident-owned state is not a tensor-table terminal"
+                    && declared_outputs.get(&id).is_some_and(|&index| {
+                        history_owner == HistoryOwner::EagerHost || !regions[index].resident
+                    }),
+                "schedule terminal {id:?} must be a unique partition output owned by the tensor table; resident-owned state stays private to its owner"
             );
             last_use.insert(id, regions.len());
         }
@@ -318,21 +325,190 @@ pub(super) fn run_schedule(
     );
     let graph =
         schedule::with_partition_constants(specialized, outer, session.initializer_store())?;
-    let plan = Plan::new(&graph, regions, resident_taps, terminals)?;
+    let plan = Plan::new(
+        &graph,
+        regions,
+        resident_taps,
+        terminals,
+        HistoryOwner::Resident,
+    )?;
     let seeds = forward::prepare_stage_inputs(native, partition, &plan.external, token)?;
     plan.run(
         seeds,
         |_, region, input, outputs| {
-            let (ids, tensors): (Vec<_>, Vec<_>) = input.iter().copied().unzip();
-            let values = session.audit_run_independent_host_tensor_bodies(
-                partition,
-                forward::body_request(&graph, region, &ids, outputs),
-                &tensors,
-            )?;
-            Ok(outputs.iter().copied().zip(values).collect())
+            execute_host_stage(session, &graph, partition, region, input, outputs)
         },
         resident,
     )
+}
+
+fn execute_host_stage(
+    session: &onnx_runtime_session::InferenceSession,
+    graph: &Graph,
+    partition: NodeId,
+    region: &Region,
+    inputs: &[(ValueId, &Tensor)],
+    outputs: &[ValueId],
+) -> anyhow::Result<Vec<(ValueId, Tensor)>> {
+    let (ids, tensors): (Vec<_>, Vec<_>) = inputs.iter().copied().unzip();
+    let body = forward::body_request(graph, region, &ids, outputs);
+    let values = if region.resident {
+        session.audit_run_host_tensor_body(partition, body, &tensors)
+    } else {
+        session.audit_run_independent_host_tensor_bodies(partition, body, &tensors)
+    }?;
+    ensure!(
+        values.len() == outputs.len(),
+        "pinned Host partition {partition:?} returned {} tensors for {} stage output ValueIds",
+        values.len(),
+        outputs.len()
+    );
+    Ok(outputs.iter().copied().zip(values).collect())
+}
+
+pub(super) fn run_eager_control(
+    native: &NativeDecodeSession,
+    fused: &onnx_runtime_ir::Node,
+    regions: &[Region],
+    token: u32,
+) -> anyhow::Result<serde_json::Value> {
+    let session = native.inference_session();
+    let outer = session.graph();
+    let original = onnx_runtime_session::plugin_shape_graph(fused)
+        .context("eager control requires the original installed Host partition")?;
+    ensure!(
+        fused
+            .inputs
+            .iter()
+            .copied()
+            .eq(original.inputs.iter().copied().map(Some))
+            && fused
+                .outputs
+                .iter()
+                .copied()
+                .eq(original.outputs.iter().copied().map(Some)),
+        "eager control cannot match original Host partition {:?} fused ports",
+        fused.id
+    );
+    let graph = schedule::with_partition_constants(original, outer, session.initializer_store())?;
+    let taps = BTreeMap::new();
+    let plan = Plan::new(
+        &graph,
+        regions,
+        &taps,
+        &graph.outputs,
+        HistoryOwner::EagerHost,
+    )?;
+    ensure!(
+        graph.inputs.iter().copied().collect::<BTreeSet<_>>()
+            == plan.external.iter().copied().collect(),
+        "eager schedule and original Host partition {:?} disagree on external ValueIds",
+        fused.id
+    );
+    let seeds = forward::prepare_stage_inputs(native, fused.id, &graph.inputs, token)?;
+    let ordered = graph
+        .inputs
+        .iter()
+        .map(|&id| (id, &seeds[&id]))
+        .collect::<Vec<_>>();
+    let expected = session
+        .audit_run_original_host_partition(fused.id, &ordered)
+        .context(
+            "execute original unspecialized whole Host partition on captured boundary tensors",
+        )?;
+    let observed = plan.run(
+        seeds,
+        |_, region, inputs, outputs| {
+            execute_host_stage(session, &graph, fused.id, region, inputs, outputs)
+        },
+        |stage| {
+            execute_host_stage(
+                session,
+                &graph,
+                fused.id,
+                stage.region,
+                stage.host_inputs,
+                stage.outputs,
+            )
+        },
+    )?;
+    ensure!(
+        observed.len() == expected.len(),
+        "staged and original Host outputs have different arity"
+    );
+    let comparison = observed
+        .iter()
+        .zip(&expected)
+        .map(|((id, candidate), reference)| {
+            let value = graph.value(*id);
+            let name = value.name.as_deref();
+            let (bit_exact, max_abs_error) = compare(candidate, reference).with_context(|| {
+                format!("compare eager Host partition output {id:?} ({name:?})")
+            })?;
+            Ok(serde_json::json!({
+                "id": id.0, "name": name, "dtype": format!("{:?}", candidate.dtype),
+                "shape": candidate.shape, "bit_exact": bit_exact, "max_abs_error": max_abs_error,
+            }))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "token": token, "position": 0, "stage_count": regions.len(),
+        "eager_barriers_run": regions.iter().filter(|region| region.resident).count(),
+        "reference": "original_installed_whole_host_partition_same_captured_inputs",
+        "runtime_inputs": graph.inputs.iter().map(|id| id.0).collect::<Vec<_>>(),
+        "outputs": comparison,
+    }))
+}
+
+fn compare(candidate: &Tensor, reference: &Tensor) -> anyhow::Result<(bool, f64)> {
+    use onnx_runtime_ir::DataType;
+    ensure!(
+        candidate.dtype == reference.dtype && candidate.shape == reference.shape,
+        "candidate {:?} {:?} differs from original {:?} {:?}",
+        candidate.dtype,
+        candidate.shape,
+        reference.dtype,
+        reference.shape
+    );
+    let a = candidate.try_as_host_bytes()?;
+    let b = reference.try_as_host_bytes()?;
+    let bit_exact = a == b;
+    let (width, decode): (usize, fn(&[u8]) -> f64) = match candidate.dtype {
+        DataType::Float32 => (4, |bytes| {
+            f32::from_le_bytes(bytes.try_into().unwrap()) as f64
+        }),
+        DataType::Float16 => (2, |bytes| {
+            half::f16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())).to_f64()
+        }),
+        DataType::BFloat16 => (2, |bytes| {
+            half::bf16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())).to_f64()
+        }),
+        DataType::Float64 => (8, |bytes| f64::from_le_bytes(bytes.try_into().unwrap())),
+        _ => {
+            ensure!(
+                bit_exact,
+                "non-floating payload differs from original Host output"
+            );
+            return Ok((true, 0.));
+        }
+    };
+    ensure!(
+        a.len() == b.len() && a.len().is_multiple_of(width),
+        "floating Host output byte lengths {} and {} must match and align to the {width}-byte dtype",
+        a.len(),
+        b.len()
+    );
+    let mut max_abs: f64 = 0.;
+    for (index, (a, b)) in a.chunks_exact(width).zip(b.chunks_exact(width)).enumerate() {
+        let (a, b) = (decode(a), decode(b));
+        let delta = (a - b).abs();
+        ensure!(
+            a.is_finite() && b.is_finite() && delta <= 1e-5 + 1e-5 * a.abs().max(b.abs()),
+            "element {index}: candidate {a}, reference {b}, absolute delta {delta}"
+        );
+        max_abs = max_abs.max(delta);
+    }
+    Ok((bit_exact, max_abs))
 }
 
 #[cfg(test)]
@@ -409,11 +585,12 @@ mod tests {
         ];
         let terminals = [terminal];
         let taps = BTreeMap::from([(1, vec![tap_k, tap_v])]);
-        let plan = Plan::new(&graph, &regions, &taps, &terminals).unwrap();
+        let plan =
+            || Plan::new(&graph, &regions, &taps, &terminals, HistoryOwner::Resident).unwrap();
         let carry_tensor = seed(7.);
         let carry_ptr = carry_tensor.try_as_host_bytes().unwrap().as_ptr() as usize;
         let mut first_carry = Some(carry_tensor);
-        let result = plan
+        let result = plan()
             .run(
                 BTreeMap::from([(x, seed(1.))]),
                 |index, _, inputs, outputs| match index {
@@ -470,23 +647,30 @@ mod tests {
         assert_eq!(result[0].0, terminal);
         assert_eq!(result[0].1.try_as_slice_f32().unwrap(), [11.]);
 
-        assert_eq!(
-            Plan::new(&graph, &regions, &taps, &terminals)
-                .unwrap()
-                .last_use[&carry],
-            4
-        );
-        assert_eq!(
-            Plan::new(&graph, &regions, &taps, &terminals)
-                .unwrap()
-                .last_use[&tap_k],
-            1
-        );
+        assert_eq!(plan().last_use[&carry], 4);
+        assert_eq!(plan().last_use[&tap_k], 1);
         let bad_taps = BTreeMap::from([(1, vec![b])]);
-        assert!(Plan::new(&graph, &regions, &bad_taps, &terminals).is_err());
-        assert!(Plan::new(&graph, &regions, &taps, &[resident_state]).is_err());
-        let plan = Plan::new(&graph, &regions, &taps, &terminals).unwrap();
-        let error = plan
+        assert!(
+            Plan::new(
+                &graph,
+                &regions,
+                &bad_taps,
+                &terminals,
+                HistoryOwner::Resident
+            )
+            .is_err()
+        );
+        assert!(
+            Plan::new(
+                &graph,
+                &regions,
+                &taps,
+                &[resident_state],
+                HistoryOwner::Resident
+            )
+            .is_err()
+        );
+        let error = plan()
             .run(
                 BTreeMap::from([(x, seed(1.))]),
                 |index, _, _, outputs| {
@@ -500,5 +684,43 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("unexpected or duplicate output"));
+
+        let eager = Plan::new(
+            &graph,
+            &regions,
+            &taps,
+            &graph.outputs,
+            HistoryOwner::EagerHost,
+        )
+        .unwrap();
+        let outputs = eager
+            .run(
+                BTreeMap::from([(x, seed(1.)), (history0, seed(12.)), (history1, seed(13.))]),
+                |_, _, _, outputs| Ok(outputs.iter().map(|&id| (id, seed(0.))).collect()),
+                |stage| {
+                    assert!(stage.resident_inputs.is_empty());
+                    if stage.index == 1 {
+                        assert_eq!(stage.host_inputs[0].0, history0);
+                        assert_eq!(stage.outputs, [a, resident_state]);
+                        Ok(vec![(a, seed(0.)), (resident_state, seed(12.))])
+                    } else {
+                        assert_eq!(stage.host_inputs[1].0, history1);
+                        Ok(vec![(c, seed(0.))])
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(outputs[1].0, resident_state);
+        assert_eq!(outputs[1].1.try_as_slice_f32().unwrap(), [12.]);
+    }
+
+    #[test]
+    fn eager_control_compares_float_and_non_float_payloads() {
+        assert_eq!(compare(&seed(1.), &seed(1.)).unwrap(), (true, 0.));
+        assert!(!compare(&seed(1.), &seed(1.000_001)).unwrap().0);
+        assert!(compare(&seed(1.), &seed(1.01)).is_err());
+        assert!(compare(&seed(f32::NAN), &seed(f32::NAN)).is_err());
+        let int = |x: i64| Tensor::from_raw(DataType::Int64, vec![1], &x.to_le_bytes()).unwrap();
+        assert!(compare(&int(1), &int(2)).is_err());
     }
 }

@@ -353,6 +353,13 @@ that executor, not by the continuation table. The adapter can execute
 independent claims on the same installed Host provider, including a split
 final stage. The first-stage probe does not invoke this resident callback.
 
+Use `--plan-only --resident-one-row POSITION_INPUT --resident-eager-control`
+to compare the original unspecialized whole Host partition against the same
+operators executed in the staged order, with ordinary Host tensors at every
+barrier. Both arms use the same captured one-token boundary values, including
+initial state. The report compares every partition output, including logical
+state, without publishing any state or exercising the resident Device path.
+
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's
 registered KV-cache authority. An unavailable authority or insufficient

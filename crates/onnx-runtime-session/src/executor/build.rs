@@ -1156,8 +1156,80 @@ impl Executor {
         graph: Graph,
         inputs: &[(&str, &Tensor)],
     ) -> Result<Vec<Tensor>> {
+        if graph.try_node(excluded_partition).is_some() {
+            return Err(SessionError::UnsupportedModel {
+                reason: format!(
+                    "ordinary-stage Host prefix may not include partition {excluded_partition:?} under audit"
+                ),
+            });
+        }
+        self.audit_run_preserved_host_graph(graph, inputs)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    pub(crate) fn audit_run_original_host_partition(
+        &self,
+        partition: NodeId,
+        inputs: &[(ValueId, &Tensor)],
+    ) -> Result<Vec<Tensor>> {
+        let refuse = |reason: String| SessionError::UnsupportedModel { reason };
+        let node = self
+            .graph
+            .try_node(partition)
+            .filter(|node| crate::plugin_shape_graph(node).is_some())
+            .ok_or_else(|| {
+                refuse(format!(
+                    "whole Host control requires original plugin partition {partition:?}"
+                ))
+            })?;
+        let boundary: Vec<_> = node.input_values().collect();
+        let outputs: Vec<_> = node.outputs.iter().copied().flatten().collect();
+        let mut graph = self
+            .graph
+            .isolate_region(&[partition], &boundary, &outputs)?;
+        graph.set_inputs(
+            boundary
+                .into_iter()
+                .filter(|&id| !self.graph.is_constant_initializer(id))
+                .collect(),
+        );
+        if !graph
+            .inputs
+            .iter()
+            .copied()
+            .eq(inputs.iter().map(|(id, _)| *id))
+        {
+            return Err(refuse(format!(
+                "whole Host partition {partition:?} needs exact runtime input order {:?}; bind the original ValueIds",
+                graph.inputs
+            )));
+        }
+        let inputs = inputs
+            .iter()
+            .map(|&(id, tensor)| {
+                self.graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .map(|name| (name, tensor))
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "whole Host partition {partition:?} has unnamed runtime input {id:?}"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.audit_run_preserved_host_graph(graph, &inputs)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    fn audit_run_preserved_host_graph(
+        &self,
+        graph: Graph,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<Vec<Tensor>> {
         let refuse = |reason: &str| SessionError::UnsupportedModel {
-            reason: format!("ordinary-stage Host prefix refused: {reason}"),
+            reason: format!("preserved Host graph refused: {reason}"),
         };
         if self.heterogeneous.is_some()
             || self.execution_resources.is_none()
@@ -1167,24 +1239,25 @@ impl Executor {
                 "requires a governed single Host executor; configure Host arenas on the original provider",
             ));
         }
-        if graph.try_node(excluded_partition).is_some() {
-            return Err(refuse(
-                "the prefix may not include the partition under audit",
-            ));
-        }
-        let originals = graph.nodes.values().map(|node| {
-            let original = self.graph.try_node(node.id).ok_or_else(|| {
-                refuse("every prefix node must come from the original executable graph")
-            })?;
-            let artifact = crate::plugin_shape_graph(original);
-            if artifact.is_none() && original.has_runtime_artifact()
-                || artifact.map(std::ptr::from_ref)
-                    != crate::plugin_shape_graph(node).map(std::ptr::from_ref)
-            {
-                return Err(refuse("prefix contains an opaque artifact or replaced an original plugin artifact"));
-            }
-            Ok((node.id, original))
-        }).collect::<Result<Vec<_>>>()?;
+        let originals = graph
+            .nodes
+            .values()
+            .map(|node| {
+                let original = self.graph.try_node(node.id).ok_or_else(|| {
+                    refuse("every node must come from the original executable graph")
+                })?;
+                let artifact = crate::plugin_shape_graph(original);
+                if artifact.is_none() && original.has_runtime_artifact()
+                    || artifact.map(std::ptr::from_ref)
+                        != crate::plugin_shape_graph(node).map(std::ptr::from_ref)
+                {
+                    return Err(refuse(
+                        "graph contains an opaque artifact or replaced an original plugin artifact",
+                    ));
+                }
+                Ok((node.id, original))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut prefix = Self::build_with_mode(
             graph,
             Arc::clone(&self.weights),
@@ -1210,7 +1283,7 @@ impl Executor {
             })
         {
             return Err(refuse(
-                "building the isolated prefix changed its executable nodes or provider placement; reuse the original Host execution plan",
+                "building the isolated graph changed its executable nodes or provider placement; reuse the original Host execution plan",
             ));
         }
         prefix.run(inputs)

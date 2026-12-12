@@ -1710,6 +1710,17 @@ impl InferenceSession {
 
     #[cfg(feature = "resident-kv-diagnostics")]
     #[doc(hidden)]
+    pub fn audit_run_original_host_partition(
+        &self,
+        partition: onnx_runtime_ir::NodeId,
+        inputs: &[(onnx_runtime_ir::ValueId, &Tensor)],
+    ) -> Result<Vec<Tensor>> {
+        self.exec
+            .audit_run_original_host_partition(partition, inputs)
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
     pub fn audit_run_independent_host_tensor_bodies(
         &self,
         partition: onnx_runtime_ir::NodeId,
