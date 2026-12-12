@@ -174,6 +174,7 @@ pub(crate) fn emit_graph(
         subgroup,
         head_view,
         None,
+        None,
     )
 }
 
@@ -189,6 +190,7 @@ pub(crate) fn emit_graph_with_gate(
     subgroup: bool,
     head_view: Option<[i32; 3]>,
     scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
+    input_gate: Option<&crate::drift::builder::Value>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let matrix = Matrix::from_node(node)?;
@@ -234,7 +236,7 @@ pub(crate) fn emit_graph_with_gate(
         super::bhwc(&[rows, columns]).ok_or_else(|| invalid("output exceeds GPU limits"))?;
     let output_shape =
         super::bhwc(output_shape).ok_or_else(|| invalid("output rank exceeds GPU limits"))?;
-    let activation = if let Some([groups, channels, width]) = head_view {
+    let (activation, direct_act_layout) = if let Some([groups, channels, width]) = head_view {
         let heads = groups
             .checked_mul(channels)
             .filter(|&heads| {
@@ -255,9 +257,28 @@ pub(crate) fn emit_graph_with_gate(
                 "head view requires a single Q8_0 activation row in dense head storage",
             ));
         }
-        activation.clone()
+        (activation.clone(), None)
+    } else if input_gate.is_some() && rows == 1 && matrix.weights == DataType::Uint8 {
+        let stored = activation.storage_view()?;
+        match stored.shape() {
+            [1, heads, 1, head_w]
+                if head_w > 0
+                    && head_w % 4 == 0
+                    && heads.checked_mul(head_w) == Some(depth as i32) =>
+            {
+                (stored, Some((true, head_w / 4)))
+            }
+            [1, 1, heads, head_w]
+                if head_w > 0
+                    && head_w % 4 == 0
+                    && heads.checked_mul(head_w) == Some(depth as i32) =>
+            {
+                (stored, Some((false, head_w / 4)))
+            }
+            _ => (builder.reshape(activation, activation_wire)?, None),
+        }
     } else {
-        builder.reshape(activation, activation_wire)?
+        (builder.reshape(activation, activation_wire)?, None)
     };
     if matrix.weights != DataType::Uint8 {
         let result = if rows == 1 && depth.is_multiple_of(8) && subgroup {
@@ -407,6 +428,16 @@ pub(crate) fn emit_graph_with_gate(
                  int source_head = (head % {groups}) * {channels} + head / {groups}; \
                  float4 x = args.x.Read(source_head, 0, activation_slice % {head_slices});"
             )
+        } else if input_gate.is_some() {
+            match direct_act_layout {
+                Some((true, hs)) => format!(
+                    "int s = block * 8 + word; float4 x = args.x.Read(0, s / {hs}, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                ),
+                Some((false, hs)) => format!(
+                    "int s = block * 8 + word; float4 x = args.x.Read(s / {hs}, 0, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                ),
+                None => "int s = block * 8 + word; float4 x = args.x.Read(row, 0, s) * args.in_gate.Read(0, 0, s);".to_owned(),
+            }
         } else {
             "float4 x = args.x.Read(row, 0, block * 8 + word);".to_owned()
         };
@@ -435,9 +466,22 @@ pub(crate) fn emit_graph_with_gate(
         let gate_wire = scalar_sigmoid_gate
             .map(|g| builder.reshape(g, [1, 1, rows as i32, 1]))
             .transpose()?;
+        let in_gate_wire = input_gate
+            .map(|ig| {
+                let stored = ig.storage_view()?;
+                if stored.shape() == [1, 1, 1, depth as i32] {
+                    Ok(stored)
+                } else {
+                    builder.reshape(ig, [1, 1, 1, depth as i32])
+                }
+            })
+            .transpose()?;
         let mut ports = vec![(c"x", &activation), (c"weights", weights)];
         if let Some(ref g) = gate_wire {
             ports.push((c"gate", g));
+        }
+        if let Some(ref ig) = in_gate_wire {
+            ports.push((c"in_gate", ig));
         }
         // SAFETY: the shader is the in-tree Q8_0 4-column projection. Activation,
         // output, and original compressed weight extents were checked above.
@@ -1234,6 +1278,264 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     )
+}
+
+/// Fuse a single-row Q8_0 projection (`n = groups * 2 * half_width`) followed by
+/// `Reshape([1,1,groups,2*half_width]) -> Slice(0..half_width) & Slice(half_width..2*half_width) [+ Sigmoid]`
+/// into one zero-barrier 2-output Metal shader (QSA Q+gate fusion, -40 dispatches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_graph_q8_split_gate(
+    builder: &mut crate::drift::builder::Builder,
+    proj: &Node,
+    activation: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    input_shape: &[usize],
+    groups: usize,
+    half_width: usize,
+    out0_shape: [i32; 4],
+    out1_shape: [i32; 4],
+    out1_flat: bool,
+    apply_sigmoid: bool,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Scalar, Tensor};
+
+    let matrix = Matrix::from_node(proj)?;
+    let depth = *input_shape
+        .last()
+        .ok_or_else(|| invalid("Q8 split-gate requires activation depth"))?;
+    let rows = onnx_runtime_ir::checked_numel(&input_shape[..input_shape.len() - 1])
+        .ok_or_else(|| invalid("Q8 split-gate row count overflows"))?;
+    let columns = groups * 2 * half_width;
+    if matrix.weights != DataType::Uint8
+        || rows != 1
+        || matrix.k != depth
+        || matrix.n != columns
+        || !half_width.is_multiple_of(4)
+        || depth / 32 <= BLOCKS_PER_PARTIAL
+    {
+        return Err(invalid("Q8 split-gate geometry mismatch"));
+    }
+    let blocks = depth / 32;
+    let total_slices = columns / 4;
+    let half_slices = half_width / 4;
+    let group_slices = half_slices * 2;
+    let sg_per_wg = if total_slices >= 4 && builder.supports_x_workgroup(128)? {
+        4usize
+    } else {
+        1usize
+    };
+    let wg_threads = (sg_per_wg * 32) as u32;
+    let groups_z = total_slices.div_ceil(sg_per_wg) as u32;
+    let act_wire = builder.reshape(activation, [1, 1, 1, depth as i32])?;
+    let gate_transform = if apply_sigmoid {
+        r#"
+      float4 ge = exp(-abs(result));
+      result = select(ge / (1.0f + ge), 1.0f / (1.0f + ge), result >= 0.0f);"#
+    } else {
+        ""
+    };
+    let write_out1 = if out1_flat {
+        format!("args.out1.Write(result, 0, 0, head * {half_slices} + (local_s - {half_slices}));")
+    } else {
+        format!("args.out1.Write(result, head, 0, local_s - {half_slices});")
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  int local = ucl::GetLocalId<0>();
+  int part = local % 32;
+  int sg = local / 32;
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
+  if (slice >= {total_slices}) return;
+  int base_col = slice * 4;
+  device const Q8Block* weights =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  device const Q8Block* w0 = weights + base_col * {blocks};
+  device const Q8Block* w1 = weights + (base_col + 1) * {blocks};
+  device const Q8Block* w2 = weights + (base_col + 2) * {blocks};
+  device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  for (int block = part; block < {blocks}; block += 32) {{
+    device const Q8Block& b0 = w0[block];
+    device const Q8Block& b1 = w1[block];
+    device const Q8Block& b2 = w2[block];
+    device const Q8Block& b3 = w3[block];
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int word = 0; word < 8; ++word) {{
+      float4 x = args.x.Read(0, 0, block * 8 + word);
+      d0 += dot(x, float4(b0.values[word]));
+      d1 += dot(x, float4(b1.values[word]));
+      d2 += dot(x, float4(b2.values[word]));
+      d3 += dot(x, float4(b3.values[word]));
+    }}
+    t0 = fma(float(b0.scale), d0, t0);
+    t1 = fma(float(b1.scale), d1, t1);
+    t2 = fma(float(b2.scale), d2, t2);
+    t3 = fma(float(b3.scale), d3, t3);
+  }}
+  float r0 = ucl::SubGroupReduceAdd(t0);
+  float r1 = ucl::SubGroupReduceAdd(t1);
+  float r2 = ucl::SubGroupReduceAdd(t2);
+  float r3 = ucl::SubGroupReduceAdd(t3);
+  if (part == 0) {{
+    float4 result = float4(r0, r1, r2, r3);
+    int head = slice / {group_slices};
+    int local_s = slice % {group_slices};
+    if (local_s < {half_slices}) {{
+      args.out0.Write(result, head, 0, local_s);
+    }} else {{{gate_transform}
+      {write_out1}
+    }}
+  }}
+}}
+"#
+    );
+    let out0_wire = Tensor::new([1, 1, groups as i32, half_width as i32], Scalar::F32)?;
+    let out1_wire = if out1_flat {
+        Tensor::new([1, 1, 1, (groups * half_width) as i32], Scalar::F32)?
+    } else {
+        Tensor::new([1, 1, groups as i32, half_width as i32], Scalar::F32)?
+    };
+    // SAFETY: validated Q8_0 weight extent and disjoint per-slice output writes.
+    let res = unsafe {
+        builder.shader(
+            &source,
+            &[(c"x", &act_wire), (c"weights", weights)],
+            &[(c"out0", out0_wire), (c"out1", out1_wire)],
+            Some([wg_threads, 1, groups_z]),
+            Some([wg_threads, 1, 1]),
+        )
+    }?;
+    let o0 = builder.reshape(&res[0], out0_shape)?;
+    let o1 = builder.reshape(&res[1], out1_shape)?;
+    Ok((o0, o1))
+}
+
+/// Fuse two single-row Q8_0 projections sharing one activation and identical
+/// `[n, k]` geometry (e.g. QSA K and V `[512, 2048]`) into one 2-output shader,
+/// doubling slice occupancy and cutting dispatch count in half.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_graph_q8_kv_pair(
+    builder: &mut crate::drift::builder::Builder,
+    proj_a: &Node,
+    proj_b: &Node,
+    activation: &crate::drift::builder::Value,
+    weights_a: &crate::drift::builder::Value,
+    weights_b: &crate::drift::builder::Value,
+    input_shape: &[usize],
+    out_a_shape: [i32; 4],
+    out_b_shape: [i32; 4],
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Scalar, Tensor};
+
+    let ma = Matrix::from_node(proj_a)?;
+    let mb = Matrix::from_node(proj_b)?;
+    let depth = *input_shape
+        .last()
+        .ok_or_else(|| invalid("Q8 KV pair requires activation depth"))?;
+    let rows = onnx_runtime_ir::checked_numel(&input_shape[..input_shape.len() - 1])
+        .ok_or_else(|| invalid("Q8 KV pair row count overflows"))?;
+    if rows != 1
+        || ma.weights != DataType::Uint8
+        || mb.weights != DataType::Uint8
+        || ma.k != depth
+        || mb.k != depth
+        || ma.n != mb.n
+        || !ma.n.is_multiple_of(4)
+        || depth / 32 <= BLOCKS_PER_PARTIAL
+    {
+        return Err(invalid("Q8 KV pair geometry mismatch"));
+    }
+    let columns = ma.n;
+    let blocks = depth / 32;
+    let half_slices = columns / 4;
+    let total_slices = half_slices * 2;
+    let sg_per_slice =
+        if total_slices <= 256 && blocks >= 128 && builder.supports_x_workgroup(128)? {
+            4usize
+        } else if blocks >= 64 && builder.supports_x_workgroup(64)? {
+            2usize
+        } else {
+            1usize
+        };
+    let stride = sg_per_slice * 32;
+    let wg_threads = stride as u32;
+    let act_wire = builder.reshape(activation, [1, 1, 1, depth as i32])?;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  threadgroup float4 partials[{sg_per_slice}];
+  int local = ucl::GetLocalId<0>();
+  int part = local % 32;
+  int sg = local / 32;
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= {total_slices}) return;
+  bool second = slice >= {half_slices};
+  int local_slice = second ? slice - {half_slices} : slice;
+  int base_col = local_slice * 4;
+  device const Q8Block* weights = reinterpret_cast<device const Q8Block*>(
+      second ? args.weights_b.GetHandle() : args.weights_a.GetHandle());
+  device const Q8Block* w0 = weights + base_col * {blocks};
+  device const Q8Block* w1 = weights + (base_col + 1) * {blocks};
+  device const Q8Block* w2 = weights + (base_col + 2) * {blocks};
+  device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  for (int block = local; block < {blocks}; block += {stride}) {{
+    device const Q8Block& b0 = w0[block];
+    device const Q8Block& b1 = w1[block];
+    device const Q8Block& b2 = w2[block];
+    device const Q8Block& b3 = w3[block];
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int word = 0; word < 8; ++word) {{
+      float4 x = args.x.Read(0, 0, block * 8 + word);
+      d0 += dot(x, float4(b0.values[word]));
+      d1 += dot(x, float4(b1.values[word]));
+      d2 += dot(x, float4(b2.values[word]));
+      d3 += dot(x, float4(b3.values[word]));
+    }}
+    t0 = fma(float(b0.scale), d0, t0);
+    t1 = fma(float(b1.scale), d1, t1);
+    t2 = fma(float(b2.scale), d2, t2);
+    t3 = fma(float(b3.scale), d3, t3);
+  }}
+  float r0 = ucl::SubGroupReduceAdd(t0);
+  float r1 = ucl::SubGroupReduceAdd(t1);
+  float r2 = ucl::SubGroupReduceAdd(t2);
+  float r3 = ucl::SubGroupReduceAdd(t3);
+  if (part == 0) partials[sg] = float4(r0, r1, r2, r3);
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 sum = float4(0.0f);
+    for (int s = 0; s < {sg_per_slice}; ++s) sum += partials[s];
+    if (second) {{
+      args.out_b.Write(sum, 0, 0, local_slice);
+    }} else {{
+      args.out_a.Write(sum, 0, 0, local_slice);
+    }}
+  }}
+}}
+"#
+    );
+    let wire = Tensor::new([1, 1, 1, columns as i32], Scalar::F32)?;
+    // SAFETY: validated Q8_0 weight banks and disjoint per-slice output writes.
+    let res = unsafe {
+        builder.shader(
+            &source,
+            &[
+                (c"x", &act_wire),
+                (c"weights_a", weights_a),
+                (c"weights_b", weights_b),
+            ],
+            &[(c"out_a", wire), (c"out_b", wire)],
+            Some([wg_threads, 1, total_slices as u32]),
+            Some([wg_threads, 1, 1]),
+        )
+    }?;
+    let oa = builder.reshape(&res[0], out_a_shape)?;
+    let ob = builder.reshape(&res[1], out_b_shape)?;
+    Ok((oa, ob))
 }
 
 pub(crate) fn short_subgroup_projection(columns: usize, blocks: usize, dot: &str) -> String {

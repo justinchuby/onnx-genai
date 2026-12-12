@@ -2760,26 +2760,18 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let bp6 = p6.add(boff);
             let bp7 = p7.add(boff);
 
-            let raw_a = [
-                u16::from_le_bytes([*bp0, *bp0.add(1)]),
-                u16::from_le_bytes([*bp1, *bp1.add(1)]),
-                u16::from_le_bytes([*bp2, *bp2.add(1)]),
-                u16::from_le_bytes([*bp3, *bp3.add(1)]),
-            ];
-            let raw_b = [
-                u16::from_le_bytes([*bp4, *bp4.add(1)]),
-                u16::from_le_bytes([*bp5, *bp5.add(1)]),
-                u16::from_le_bytes([*bp6, *bp6.add(1)]),
-                u16::from_le_bytes([*bp7, *bp7.add(1)]),
-            ];
-            let sc_a = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_a.as_ptr()))),
-                xs,
-            );
-            let sc_b = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_b.as_ptr()))),
-                xs,
-            );
+            let pack4_u16 =
+                |p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8| -> uint16x4_t {
+                    let s0 = u64::from(u16::from_le_bytes([*p0, *p0.add(1)]));
+                    let s1 = u64::from(u16::from_le_bytes([*p1, *p1.add(1)]));
+                    let s2 = u64::from(u16::from_le_bytes([*p2, *p2.add(1)]));
+                    let s3 = u64::from(u16::from_le_bytes([*p3, *p3.add(1)]));
+                    vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+                };
+            let u_a = pack4_u16(bp0, bp1, bp2, bp3);
+            let u_b = pack4_u16(bp4, bp5, bp6, bp7);
+            let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
+            let sc_b = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_b)), xs);
 
             macro_rules! dot_row_sdot {
                 ($bp:expr) => {{
@@ -2874,6 +2866,120 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
 /// blocks such that `q15 = 256 * q_hi + q_lo` (`q_hi in [-127, 127]`, `q_lo in [-128, 127]`).
 /// Returns `false` if any element is non-finite so the caller falls back to exact FP32 NEON.
 #[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn quantize_activation_split15_neon(
+    x: &[f32],
+    blocks: usize,
+    x_scales: &mut [f32],
+    x_hi: &mut [i8],
+    x_lo: &mut [i8],
+) -> bool {
+    use std::arch::aarch64::*;
+    const MAX_Q15: f32 = 32512.0; // 127 * 256
+    let v_exp_mask = vdupq_n_u32(0x7f80_0000);
+    let v_clamp_hi = vdupq_n_f32(MAX_Q15);
+    let v_clamp_lo = vdupq_n_f32(-MAX_Q15);
+    let v_128 = vdupq_n_s32(128);
+    let xp = x.as_ptr();
+    let hp = x_hi.as_mut_ptr();
+    let lp = x_lo.as_mut_ptr();
+    unsafe {
+        for b in 0..blocks {
+            let base = xp.add(b * 32);
+            let v0 = vld1q_f32(base);
+            let v1 = vld1q_f32(base.add(4));
+            let v2 = vld1q_f32(base.add(8));
+            let v3 = vld1q_f32(base.add(12));
+            let v4 = vld1q_f32(base.add(16));
+            let v5 = vld1q_f32(base.add(20));
+            let v6 = vld1q_f32(base.add(24));
+            let v7 = vld1q_f32(base.add(28));
+            // Check finiteness: any NaN or Inf has exponent bits == 0x7f80_0000.
+            let nf0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), v_exp_mask), v_exp_mask);
+            let nf1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), v_exp_mask), v_exp_mask);
+            let nf2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), v_exp_mask), v_exp_mask);
+            let nf3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), v_exp_mask), v_exp_mask);
+            let nf4 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v4), v_exp_mask), v_exp_mask);
+            let nf5 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v5), v_exp_mask), v_exp_mask);
+            let nf6 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v6), v_exp_mask), v_exp_mask);
+            let nf7 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v7), v_exp_mask), v_exp_mask);
+            let any_nf = vorrq_u32(
+                vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)),
+                vorrq_u32(vorrq_u32(nf4, nf5), vorrq_u32(nf6, nf7)),
+            );
+            if vmaxvq_u32(any_nf) != 0 {
+                return false;
+            }
+            let m01 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+            let m23 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+            let m45 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
+            let m67 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
+            let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67)));
+            let h_dst = hp.add(b * 32);
+            let l_dst = lp.add(b * 32);
+            if amax == 0.0 {
+                *x_scales.get_unchecked_mut(b) = 0.0;
+                let z = vdupq_n_s8(0);
+                vst1q_s8(h_dst, z);
+                vst1q_s8(h_dst.add(16), z);
+                vst1q_s8(l_dst, z);
+                vst1q_s8(l_dst.add(16), z);
+            } else {
+                *x_scales.get_unchecked_mut(b) = amax / MAX_Q15;
+                let inv_scale = vdupq_n_f32(MAX_Q15 / amax);
+                macro_rules! q4 {
+                    ($v:expr) => {{
+                        let clamped =
+                            vmaxq_f32(vminq_f32(vmulq_f32($v, inv_scale), v_clamp_hi), v_clamp_lo);
+                        let q15 = vcvtnq_s32_f32(clamped);
+                        let qh = vshrq_n_s32::<8>(vaddq_s32(q15, v_128));
+                        let ql = vsubq_s32(q15, vshlq_n_s32::<8>(qh));
+                        (vmovn_s32(qh), vmovn_s32(ql))
+                    }};
+                }
+                let (h0, l0) = q4!(v0);
+                let (h1, l1) = q4!(v1);
+                let (h2, l2) = q4!(v2);
+                let (h3, l3) = q4!(v3);
+                let (h4, l4) = q4!(v4);
+                let (h5, l5) = q4!(v5);
+                let (h6, l6) = q4!(v6);
+                let (h7, l7) = q4!(v7);
+                vst1q_s8(
+                    h_dst,
+                    vcombine_s8(
+                        vmovn_s16(vcombine_s16(h0, h1)),
+                        vmovn_s16(vcombine_s16(h2, h3)),
+                    ),
+                );
+                vst1q_s8(
+                    h_dst.add(16),
+                    vcombine_s8(
+                        vmovn_s16(vcombine_s16(h4, h5)),
+                        vmovn_s16(vcombine_s16(h6, h7)),
+                    ),
+                );
+                vst1q_s8(
+                    l_dst,
+                    vcombine_s8(
+                        vmovn_s16(vcombine_s16(l0, l1)),
+                        vmovn_s16(vcombine_s16(l2, l3)),
+                    ),
+                );
+                vst1q_s8(
+                    l_dst.add(16),
+                    vcombine_s8(
+                        vmovn_s16(vcombine_s16(l4, l5)),
+                        vmovn_s16(vcombine_s16(l6, l7)),
+                    ),
+                );
+            }
+        }
+    }
+    true
+}
+
 fn quantize_activation_split15_into(
     x: &[f32],
     blocks: usize,
@@ -2881,6 +2987,11 @@ fn quantize_activation_split15_into(
     x_hi: &mut [i8],
     x_lo: &mut [i8],
 ) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON feature detected; slices have length >= blocks * 32 / blocks.
+        return unsafe { quantize_activation_split15_neon(x, blocks, x_scales, x_hi, x_lo) };
+    }
     const MAX_Q15: f32 = 32512.0; // 127 * 256
     for b in 0..blocks {
         let slice = &x[b * 32..(b + 1) * 32];

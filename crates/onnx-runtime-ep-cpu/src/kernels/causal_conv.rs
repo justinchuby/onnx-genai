@@ -297,6 +297,101 @@ impl Kernel for CausalConvWithStateKernel {
             None
         };
 
+        // Fast parallel decode path for single-step depthwise conv (`B=1, L=1,
+        // dilation=1`): fuses conv + state shift + optional SiLU per chunk across
+        // SPMD workers.
+        if batch == 1
+            && length == 1
+            && dilation == 1
+            && channels >= 256
+            && (!self.standard || inputs[0].dtype == DataType::Float32)
+            && rayon::current_num_threads() > 1
+            && let Some(spmd) = crate::decode_spmd::pools()
+        {
+            // This path applies SiLU itself, so bypass the generic activation scratch.
+            let out = activation_destination.unwrap_or(out);
+            #[derive(Clone, Copy)]
+            struct MutPtr(*mut f32);
+            impl MutPtr {
+                #[inline]
+                fn ptr(self) -> *mut f32 {
+                    self.0
+                }
+            }
+            // SAFETY: each worker operates on strictly disjoint channel slices
+            // of `out` and `present`, live until `dispatch_output_rows_indexed` returns.
+            unsafe impl Send for MutPtr {}
+            unsafe impl Sync for MutPtr {}
+            let present_ptr = present.as_deref_mut().map(|p| MutPtr(p.as_mut_ptr()));
+            let x_ref: &[f32] = &x;
+            let w_ref: &[f32] = &weight;
+            let b_ref = bias.as_deref();
+            let s_ref = state.as_deref();
+            let apply_silu = self.activation == ConvActivation::Silu;
+            spmd.dispatch_output_rows_indexed(out, 64, &|_worker, start, out_chunk| {
+                let mut stack_pre = [0.0f32; 256];
+                let mut offset = 0usize;
+                while offset < out_chunk.len() {
+                    let take = (out_chunk.len() - offset).min(stack_pre.len());
+                    let dst = if apply_silu {
+                        &mut stack_pre[..take]
+                    } else {
+                        &mut out_chunk[offset..offset + take]
+                    };
+                    for (i, dst_slot) in dst.iter_mut().enumerate() {
+                        let c = start + offset + i;
+                        let w_row = &w_ref[c * kernel_size..c * kernel_size + kernel_size];
+                        let bias_c = b_ref.map_or(0.0, |bv| bv[c]);
+                        let xc = x_ref[c];
+                        let mut acc = bias_c;
+                        if let Some(sv) = s_ref {
+                            let s_row = &sv[c * pad..c * pad + pad];
+                            for (&wk, &sk) in w_row[..pad].iter().zip(s_row) {
+                                acc += wk * sk;
+                            }
+                            if let Some(pp) = present_ptr {
+                                // SAFETY: disjoint `[c * pad .. (c + 1) * pad]` slice.
+                                let p_row = unsafe {
+                                    std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
+                                };
+                                if pad > 1 {
+                                    p_row[..pad - 1].copy_from_slice(&s_row[1..pad]);
+                                }
+                                if pad > 0 {
+                                    p_row[pad - 1] = xc;
+                                }
+                            }
+                        } else if let Some(pp) = present_ptr
+                            && pad > 0
+                        {
+                            let p_row = unsafe {
+                                std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
+                            };
+                            p_row[..pad - 1].fill(0.0);
+                            p_row[pad - 1] = xc;
+                        }
+                        acc += w_row[pad] * xc;
+                        *dst_slot = acc;
+                    }
+                    if apply_silu {
+                        silu_f32_slice(&stack_pre[..take], &mut out_chunk[offset..offset + take]);
+                    }
+                    offset += take;
+                }
+            });
+
+            if !direct_out {
+                write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
+            }
+            if !direct_present
+                && let (Some(output), Some(present)) =
+                    (present_outputs.first_mut(), present.as_deref())
+            {
+                write_dense_f32_narrow("CausalConvWithState", output, present)?;
+            }
+            return Ok(());
+        }
+
         let new_history = pad.min(length);
         let retained_history = pad - new_history;
         // Depthwise: every (batch, channel) is fully independent. The window
