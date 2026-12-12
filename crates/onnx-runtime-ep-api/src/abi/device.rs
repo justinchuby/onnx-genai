@@ -905,7 +905,7 @@ impl Drop for HostStaging {
 fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
     *quarantined = true;
     // Without completion, owners must survive for the process lifetime.
-    std::mem::forget(owners);
+    let _owners = std::mem::ManuallyDrop::new(owners);
     kernel_error(format!(
         "{error}; withheld the output and quarantined the submission because completion is unproven; restart the process before retrying"
     ))
@@ -1817,11 +1817,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn compute_observes_the_flushed_stream_and_failed_flush_quarantines_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         #[repr(C)]
         struct FakeStream {
             table: ort::OrtSyncStreamImpl,
             seen_by_compute: bool,
             fail: bool,
+            released: Arc<AtomicBool>,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1835,7 +1838,8 @@ mod tests {
             }
         }
         unsafe extern "C" fn release(raw: *mut ort::OrtSyncStreamImpl) {
-            drop(unsafe { Box::from_raw(raw.cast::<FakeStream>()) });
+            let stream = unsafe { Box::from_raw(raw.cast::<FakeStream>()) };
+            stream.released.store(true, Ordering::Release);
         }
         let image: libloading::Library = libloading::os::unix::Library::this().into();
         let runtime = Arc::new(PluginRuntime {
@@ -1850,6 +1854,7 @@ mod tests {
             device: None,
         });
         for fail in [false, true] {
+            let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
                 table: ort::OrtSyncStreamImpl {
                     ort_version_supported: ort::ORT_API_VERSION,
@@ -1860,6 +1865,7 @@ mod tests {
                 },
                 seen_by_compute: false,
                 fail,
+                released: released.clone(),
             }));
             let spec = TensorSpec {
                 dtype: DataType::Float32,
@@ -1895,9 +1901,11 @@ mod tests {
                 let mut quarantined = false;
                 let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
                 assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
-                assert!(unsafe { (*raw).seen_by_compute });
+                assert!(!released.load(Ordering::Acquire));
             } else {
                 result.unwrap();
+                drop(context);
+                assert!(released.load(Ordering::Acquire));
             }
         }
     }

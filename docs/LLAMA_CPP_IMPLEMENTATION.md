@@ -2307,6 +2307,39 @@ Injected repair failure publishes no token and permits a clean retry. Generic
 authored workflows stop at declared emission boundaries; candidate-tree and
 DFlash drivers truncate before accepted-state recomputation.
 
+The caller-sized Host KV opt-in `nxrt_query_host_retained_kv_tail_v1`
+verifies against original read-only history and stages separate draft-sized
+K/V outputs. It does not reinterpret kernel-sized `nxrt_query_host_kv_tail_v1`
+or the one-row Host alias capability. It certifies every terminal K/V slot, leaving
+ordinary output metadata unchanged. Unsupported plans or invocations without
+the required original-input certificates take the ordinary path before
+Compute. After exact Compute starts, a failure is an error, not a dense retry.
+Only independently retained, non-donatable original history may reach the
+device; invocation-only inputs needed by device work use provider-owned staging.
+Terminal failure does not publish. Uncertain completion requires invalidating
+and retaining the affected owners and disabling the plan before any reuse.
+
+The separately built MLX `retained-kv-tail` adapter exports this query without
+test hooks and requires `NXRT_MLX_CANONICAL_RETAINED_TAIL=1` at runtime. An
+ordinary or legacy probe-only build does not export it. The audited adapter
+was verified with a token-only decoder at widths two and one. This capability
+does not make Qwen4 or any undeclared model eligible for batch verification.
+
+Verification does not commit history. Rejection writes no K/V; a partial
+acceptance first replays the recurrent outputs. When only one row is accepted,
+replay can be staged before a single atomic commit, without creating an
+internal rollback owner. Only a uniquely owned writable history can receive
+in-place interval writes; independently retained snapshots stay immutable and
+multiple replay commits still need an independent rollback version.
+Compact verification still requires a package declaration of prefix
+equivalence; a tail capability only proves the storage contract. When the
+observer permits deferred delivery, the compact driver selects through the
+stop or budget boundary before committing. It leaves the last selected token
+unmaterialized and delivers events only after physical commit.
+Eager verification still retains a stop-repair snapshot, and live channel
+callbacks keep that path. An enclosing turn or cache owner can still share
+history; admission alone does not establish a unique writable owner.
+
 Local macOS CPU validation includes real Native/ORT buffered and callback
 generation, Native multi-token acceptance, continuous-row reuse, pure authored
 workflow execution, and actual candidate-tree/DFlash prefix commits and retry.

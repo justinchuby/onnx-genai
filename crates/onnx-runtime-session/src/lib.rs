@@ -59,8 +59,12 @@ pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::{
-    PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_shape_graph,
-    plugin_supports_host_alias,
+    PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
+    plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+};
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub use plugin_provider::{
+    plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
 };
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
@@ -2013,6 +2017,35 @@ impl InferenceSession {
     ) -> Result<DeviceBindingOutputs> {
         self.exec
             .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+    }
+
+    /// Run with compact loans for certified terminal KV outputs and original
+    /// retained Host history. All other outputs keep ordinary metadata.
+    pub fn run_host_inputs_with_retained_kv_tails(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+    ) -> Result<DeviceBindingOutputs> {
+        self.exec
+            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, true)
+    }
+
+    /// Evidence-only synchronous run with exact draft-shaped loans for named,
+    /// certified terminal K/V outputs on caller-sized plugin partitions. Other
+    /// outputs retain the ordinary caller-sized shape and allocation contract.
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    #[doc(hidden)]
+    pub fn run_host_inputs_with_caller_sized_kv_tails_for_test(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+    ) -> Result<DeviceBindingOutputs> {
+        self.exec
+            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, false)
     }
 
     /// Arm production BlockQuantizedMoE traffic before capture and hold
