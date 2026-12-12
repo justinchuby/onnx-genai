@@ -188,7 +188,7 @@ impl Spec {
         wire_axes: &[usize],
         subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
-        use crate::drift::builder::{Binary, Scalar, Tensor, Unary};
+        use crate::drift::builder::{Binary, Scalar, Tensor};
         if !matches!(
             self.kind,
             Kind::Rms {
