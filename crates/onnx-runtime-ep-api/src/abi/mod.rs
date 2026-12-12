@@ -162,10 +162,16 @@ pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
-    device_execution: bool,
-    staged_device_partitions: bool,
+    execution: PluginExecution,
     empty_device_enumeration: bool,
     governed_device: Option<GovernedDeviceMemory>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginExecution {
+    Host,
+    StrictDevice,
+    StagedDevice,
 }
 
 impl PluginLibrary {
@@ -215,8 +221,7 @@ impl PluginLibrary {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
-            device_execution: false,
-            staged_device_partitions: false,
+            execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
         })
@@ -245,8 +250,7 @@ impl PluginLibrary {
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
     pub unsafe fn with_device_execution(mut self) -> Self {
-        self.device_execution = true;
-        self.staged_device_partitions = false;
+        self.execution = PluginExecution::StrictDevice;
         self
     }
 
@@ -255,8 +259,7 @@ impl PluginLibrary {
     /// # Safety
     /// The trust and completion requirements of `with_device_execution` apply.
     pub unsafe fn with_staged_device_partitions(mut self) -> Self {
-        self.device_execution = true;
-        self.staged_device_partitions = true;
+        self.execution = PluginExecution::StagedDevice;
         self
     }
 
@@ -559,7 +562,7 @@ impl PluginExecutionPlan {
         let device_contract = runtime
             .device
             .as_ref()
-            .filter(|_| !library.staged_device_partitions)
+            .filter(|_| library.execution == PluginExecution::StrictDevice)
             .map(|_| device::Partition::new(graph))
             .transpose()?;
         let host = HostGraph::new(
@@ -596,7 +599,7 @@ impl PluginExecutionPlan {
             ));
         }
         let mut claims = support.into_claims(graph, EpId(0));
-        let staged_contracts = if library.staged_device_partitions {
+        let staged_contracts = if library.execution == PluginExecution::StagedDevice {
             claims.retain(|claim| {
                 !claim
                     .input_values
@@ -684,7 +687,9 @@ impl PluginExecutionPlan {
             .iter()
             .map(|claim| output_allocation::kernel_sized_dtypes(graph, claim))
             .collect::<Result<Vec<_>>>()?;
-        if library.staged_device_partitions && output_allocations.iter().any(Option::is_some) {
+        if library.execution == PluginExecution::StagedDevice
+            && output_allocations.iter().any(Option::is_some)
+        {
             return Err(device::kernel_error(
                 "staged Device claims require caller-sized outputs; leave kernel-sized outputs to a Host provider",
             ));

@@ -417,22 +417,16 @@ impl PluginExecutionProvider {
         session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         empty_enumeration: bool,
     ) -> onnx_runtime_ep_api::Result<Self> {
-        let mut provider = Self::new(
+        Self::new_trusted_device_with_mode(
             library,
             registration_name,
             provider_name,
             device_label,
             cpu,
             session_options,
-        )?
-        .without_cpu_fallback();
-        Arc::get_mut(&mut provider.identity)
-            .expect("new plugin identity has no shared owners")
-            .profile = PluginProfile::TrustedDevice {
             empty_enumeration,
-            staged_partitions: false,
-        };
-        Ok(provider)
+            false,
+        )
     }
 
     /// Execute supported static, stateless Device regions with Host staging;
@@ -449,6 +443,28 @@ impl PluginExecutionProvider {
         session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         empty_enumeration: bool,
     ) -> onnx_runtime_ep_api::Result<Self> {
+        Self::new_trusted_device_with_mode(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+            empty_enumeration,
+            true,
+        )
+    }
+
+    fn new_trusted_device_with_mode(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+        staged_partitions: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
         let mut provider = Self::new(
             library,
             registration_name,
@@ -461,9 +477,13 @@ impl PluginExecutionProvider {
             .expect("new plugin identity has no shared owners")
             .profile = PluginProfile::TrustedDevice {
             empty_enumeration,
-            staged_partitions: true,
+            staged_partitions,
         };
-        Ok(provider)
+        Ok(if staged_partitions {
+            provider
+        } else {
+            provider.without_cpu_fallback()
+        })
     }
 
     /// Require governed factory admission for a trusted Native Device provider.

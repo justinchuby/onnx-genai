@@ -43,7 +43,7 @@ impl PluginRuntime {
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
-        if library.device_execution {
+        if library.execution != super::PluginExecution::Host {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
                 return Err(runtime.load_error(
                     "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
@@ -183,7 +183,7 @@ impl PluginRuntime {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if !library.device_execution {
+            if library.execution == super::PluginExecution::Host {
                 return Err(error(
                     "governed factory requires the trusted Native Device profile; select that profile".into(),
                 ));
