@@ -4918,13 +4918,7 @@ fn growing_the_cpu_kv_cache_relocates_every_head() {
     let seeded_bytes: Vec<u8> = seeded.iter().flat_map(|v| v.to_le_bytes()).collect();
     binding.write_bytes(0, &seeded_bytes).expect("seed cache");
 
-    let mut state = DecodeCpuKvState::from_parts_for_test(
-        vec![binding],
-        pairs,
-        DataType::Float32,
-        capacity,
-        live,
-    );
+    let mut state = DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, capacity, live);
     state
         .grow_to(&session, capacity + 1, live)
         .expect("grow the cache");
@@ -4987,8 +4981,7 @@ fn growing_within_the_existing_capacity_is_a_no_op() {
             vec![1, 2, 3, 4],
         )
         .expect("allocate KV binding");
-    let mut state =
-        DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, DataType::Float32, 16, 3);
+    let mut state = DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, 16, 3);
     let before = state.binding_for_test(0).device_ptr();
     state.grow_to(&session, 16, 3).expect("no-op grow");
     assert_eq!(state.max_len, 16);
@@ -5085,8 +5078,7 @@ fn cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth() -> anyhow::Re
             seeded_kv_binding(&session, pair, heads, capacity, head_dim, live, salt)
         })
         .collect();
-    let mut state =
-        DecodeCpuKvState::from_parts_for_test(bindings, pairs, DataType::Float32, capacity, live);
+    let mut state = DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, live);
     let bytes = u64::try_from(2 * heads * live * head_dim * std::mem::size_of::<f32>())?;
     assert_eq!(
         state.snapshot_bytes()?,
@@ -5145,17 +5137,11 @@ fn cpu_kv_snapshot_preflights_every_binding_before_writing() -> anyhow::Result<(
             seeded_kv_binding(&session, pair, heads, capacity, head_dim, live, salt)
         })
         .collect();
-    let snapshot = DecodeCpuKvState::from_parts_for_test(
-        source,
-        pairs.clone(),
-        DataType::Float32,
-        capacity,
-        live,
-    )
-    .snapshot(
-        &session.host_tensor_allocator()?,
-        super::NativeSnapshotPurpose::Independent,
-    )?;
+    let snapshot = DecodeCpuKvState::from_parts_for_test(source, pairs.clone(), capacity, live)
+        .snapshot(
+            &session.host_tensor_allocator()?,
+            super::NativeSnapshotPurpose::Independent,
+        )?;
     let mut different = pairs;
     different[1] = ("present.other".to_string(), "past.other".to_string());
     let bindings = different
@@ -5165,13 +5151,8 @@ fn cpu_kv_snapshot_preflights_every_binding_before_writing() -> anyhow::Result<(
             seeded_kv_binding(&session, pair, heads, capacity, head_dim, live, salt + 10)
         })
         .collect();
-    let mut destination = DecodeCpuKvState::from_parts_for_test(
-        bindings,
-        different,
-        DataType::Float32,
-        capacity,
-        live,
-    );
+    let mut destination =
+        DecodeCpuKvState::from_parts_for_test(bindings, different, capacity, live);
     let before = destination.binding_for_test(0).read_bytes()?;
     let error = destination
         .restore_snapshot(&snapshot)
@@ -5198,13 +5179,7 @@ fn growing_a_completely_full_cpu_kv_cache_preserves_every_row() {
         "past_key_values.0.key".to_string(),
     )];
     let binding = seeded_kv_binding(&session, &pairs[0], heads, capacity, head_dim, capacity, 0);
-    let mut state = DecodeCpuKvState::from_parts_for_test(
-        vec![binding],
-        pairs,
-        DataType::Float32,
-        capacity,
-        capacity,
-    );
+    let mut state = DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, capacity, capacity);
     state
         .grow_to(&session, capacity + 1, capacity)
         .expect("grow a full cache");
@@ -5243,8 +5218,7 @@ fn growing_the_cpu_kv_cache_grows_every_pair_independently() {
             seeded_kv_binding(&session, pair, heads, capacity, head_dim, live, salt + 1)
         })
         .collect();
-    let mut state =
-        DecodeCpuKvState::from_parts_for_test(bindings, pairs, DataType::Float32, capacity, live);
+    let mut state = DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, live);
     state.grow_to(&session, capacity + 1, live).expect("grow");
     for index in 0..2 {
         let binding = state.binding_for_test(index);
@@ -5255,6 +5229,55 @@ fn growing_the_cpu_kv_cache_grows_every_pair_independently() {
         );
         assert_kv_prefix_intact(binding, heads, head_dim, live, index + 1, "multi-pair grow");
     }
+}
+
+#[test]
+fn growing_the_cpu_kv_cache_preserves_each_pairs_dtype_and_rows() -> anyhow::Result<()> {
+    let session = tiny_decoder(false);
+    let (capacity, live, heads, head_dim) = (4, 3, 2, 5);
+    let pairs = vec![
+        (
+            "present.0.key".to_owned(),
+            "past_key_values.0.key".to_owned(),
+        ),
+        (
+            "present.0.value".to_owned(),
+            "past_key_values.0.value".to_owned(),
+        ),
+    ];
+    let dtypes = [DataType::Float32, DataType::Float16];
+    let mut bindings = Vec::new();
+    for ((present, past), dtype) in pairs.iter().zip(dtypes) {
+        let mut binding = session.allocate_device_binding(
+            past.clone(),
+            Some(present.clone()),
+            dtype,
+            vec![1, heads, capacity, head_dim],
+            vec![1, heads, live, head_dim],
+        )?;
+        let row_bytes = head_dim * dtype.byte_size();
+        for head in 0..heads {
+            let values = vec![head as u8 + 1; live * row_bytes];
+            binding.write_bytes(head * capacity * row_bytes, &values)?;
+        }
+        bindings.push(binding);
+    }
+
+    let mut state = DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, live);
+    state.grow_to(&session, capacity + 1, live)?;
+    for (index, dtype) in dtypes.into_iter().enumerate() {
+        let binding = state.binding_for_test(index);
+        assert_eq!(binding.dtype, dtype);
+        assert_eq!(binding.logical_shape(), [1, heads, live, head_dim]);
+        assert_eq!(binding.physical_shape(), [1, heads, capacity * 2, head_dim]);
+        let row_bytes = head_dim * dtype.byte_size();
+        for head in 0..heads {
+            let mut values = vec![0; live * row_bytes];
+            binding.read_bytes_range_into(head * capacity * 2 * row_bytes, &mut values)?;
+            assert_eq!(values, vec![head as u8 + 1; live * row_bytes]);
+        }
+    }
+    Ok(())
 }
 
 /// A second grow must read from the capacity the first one established, not
@@ -5269,13 +5292,7 @@ fn growing_the_cpu_kv_cache_twice_reads_the_current_stride() {
         "past_key_values.0.key".to_string(),
     )];
     let binding = seeded_kv_binding(&session, &pairs[0], heads, capacity, head_dim, live, 0);
-    let mut state = DecodeCpuKvState::from_parts_for_test(
-        vec![binding],
-        pairs,
-        DataType::Float32,
-        capacity,
-        live,
-    );
+    let mut state = DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, capacity, live);
     state.grow_to(&session, capacity + 1, live).expect("grow 1");
     assert_eq!(state.max_len, 16);
     state.grow_to(&session, 17, live).expect("grow 2");
@@ -5302,8 +5319,7 @@ fn growing_an_empty_cpu_kv_cache_carries_nothing() {
         "past_key_values.0.key".to_string(),
     )];
     let binding = seeded_kv_binding(&session, &pairs[0], heads, capacity, head_dim, 0, 0);
-    let mut state =
-        DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, DataType::Float32, capacity, 0);
+    let mut state = DecodeCpuKvState::from_parts_for_test(vec![binding], pairs, capacity, 0);
     state.grow_to(&session, 100, 0).expect("grow from empty");
     // 100 exceeds a doubling, so the request wins over the growth factor.
     assert_eq!(state.max_len, 100);
