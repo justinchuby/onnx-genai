@@ -94,6 +94,8 @@ pub struct Engine {
     #[cfg(feature = "native-backend")]
     pub(crate) native_session: Option<crate::native_decode::NativeDecodeSession>,
     #[cfg(feature = "native-backend")]
+    pub(crate) resident_decoder_state: crate::native_decode::resident::ResidentState,
+    #[cfg(feature = "native-backend")]
     pub(crate) native_adapters: Option<crate::pipeline::NativeAdapterRuntime>,
     /// Load-time static device/host placement plan for pageable weight layers.
     #[cfg(feature = "native-backend")]
@@ -222,6 +224,8 @@ impl Engine {
             session: None,
             #[cfg(feature = "native-backend")]
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
             #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]

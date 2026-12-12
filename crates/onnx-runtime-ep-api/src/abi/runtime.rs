@@ -43,7 +43,7 @@ impl PluginRuntime {
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
-        if library.device_execution {
+        if library.execution != super::PluginExecution::Host {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
                 return Err(runtime.load_error(
                     "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
@@ -110,7 +110,7 @@ impl PluginRuntime {
             ))?;
             runtime.device = Some(super::device::DeviceBoundary {
                 info,
-                quarantined: Mutex::new(false),
+                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
             });
         } else {
             runtime.require_host_memory_boundary()?;
@@ -183,7 +183,7 @@ impl PluginRuntime {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if !library.device_execution {
+            if library.execution == super::PluginExecution::Host {
                 return Err(error(
                     "governed factory requires the trusted Native Device profile; select that profile".into(),
                 ));
@@ -198,7 +198,7 @@ impl PluginRuntime {
             if release_factory.is_none() {
                 return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
-            configure_before_factory(library)?;
+            apply_pre_factory_options(library)?;
             // Even failed construction can retire backing asynchronously.
             let _pin = lib.retain_for_callback()?;
             let status =
@@ -225,7 +225,7 @@ impl PluginRuntime {
                     ),
                 }
             })?;
-            configure_before_factory(library)?;
+            apply_pre_factory_options(library)?;
             // SAFETY: Output pointers reference live stack storage and API base is static.
             let status = unsafe {
                 create(
@@ -279,7 +279,7 @@ impl PluginRuntime {
     }
 }
 
-fn configure_before_factory(library: &super::PluginLibrary) -> Result<()> {
+pub(super) fn apply_pre_factory_options(library: &super::PluginLibrary) -> Result<()> {
     let entries = &library.session_options.pre_factory;
     if entries.is_empty() {
         return Ok(());
@@ -373,7 +373,7 @@ pub(super) struct PluginKernelShared {
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
-    pub(super) device_contract: Option<super::device::Partition>,
+    pub(super) device_contract: Option<super::device::DeviceContract>,
 }
 
 unsafe impl Send for PluginKernelShared {}
@@ -420,6 +420,108 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Like `execute_external_to_device`, with explicit synchronous Host readback.
+    ///
+    /// # Safety
+    /// The producer must uphold the contract of `execute_external_to_device`.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_host(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<Vec<u8>> {
+        self.require_external_device_invocation()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan")
+            .static_partition()?;
+        super::device::execute_external_to_host(&self.shared, contract, producer)
+    }
+
+    /// Check that a Session can prepare a single-input external invocation.
+    #[doc(hidden)]
+    pub fn require_external_device_invocation(&self) -> Result<()> {
+        self.require_stateless_semantic_inventory()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("external producer requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
+        if contract.input_count() != 1 || contract.output_count() != 1 {
+            return Err(super::device::kernel_error(
+                "external producer requires exactly one compiled input and output",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Submit one external input on this stateless Device kernel's exact stream.
+    ///
+    /// # Safety
+    /// The producer must keep its allocation and deleter image in the callback
+    /// owner, order its accesses on the supplied stream, and return immutable,
+    /// nonaliasing storage of the compiled input's shape, alignment and dtype.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_device(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.require_external_device_invocation()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan")
+            .static_partition()?;
+        super::device::execute_external_to_device(&self.shared, contract, producer)
+    }
+
+    /// Complete one stream-aware invocation and read back only the selected
+    /// outputs. No output is published until the common fence and every
+    /// selected readback succeed.
+    pub fn execute_with_output_dispositions(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("selective completion requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
+        super::device::execute_with_dispositions(&self.shared, contract, inputs, dispositions)
+    }
+
+    /// Resolve and allocate the complete invocation boundary before enqueue.
+    /// The caller must derive output-only extents from the graph's shape
+    /// contract; this method checks bindings, not operator shape equations.
+    /// An empty Host input uses a Device allocation but does not upload bytes.
+    /// Output allocations must remain nonempty.
+    pub fn execute_with_extents(
+        &self,
+        extents: &HashMap<onnx_runtime_ir::SymbolId, usize>,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let Some(super::device::DeviceContract::Explicit(template)) = &self.shared.device_contract
+        else {
+            return Err(super::device::kernel_error(
+                "invocation extents require compile_with_explicit_device_extents",
+            ));
+        };
+        let contract = template.resolve(extents, true)?;
+        super::device::execute_with_dispositions(&self.shared, &contract, inputs, dispositions)
+    }
+
     /// Execute an opted-in, stream-aware Device kernel without output readback.
     /// Resident inputs are read-only and must come from this exact compiled
     /// runtime. The caller keeps its handles. A successful result is returned
@@ -428,9 +530,15 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<super::PluginDeviceTensor> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
         if contract.output_count() != 1 {
             return Err(super::device::kernel_error(
                 "execute_to_device requires exactly one output; use execute_to_device_outputs",
@@ -447,9 +555,15 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<Vec<super::PluginDeviceTensor>> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
         super::device::execute_to_device(&self.shared, contract, inputs)
     }
 
@@ -736,6 +850,7 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         if let Some(contract) = &self.shared.device_contract {
+            let contract = contract.static_partition()?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
             {

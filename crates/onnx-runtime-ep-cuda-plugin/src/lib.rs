@@ -182,6 +182,11 @@ mod cuda_impl {
                 "ORT host lacks CustomOpDomain_Add",
             );
         };
+        let Some(release) = (unsafe { (*api).ReleaseCustomOpDomain }) else {
+            return onnx_runtime_ep_plugin::status::fail_status(
+                "ORT host lacks ReleaseCustomOpDomain",
+            );
+        };
         let mut domain = ptr::null_mut();
         let status = unsafe { create_domain(c"pkg.nxrt._private".as_ptr(), &mut domain) };
         if !status.is_null() {
@@ -189,9 +194,7 @@ mod cuda_impl {
         }
         let status = unsafe { add(domain, &DSA_CUSTOM_OP) };
         if !status.is_null() {
-            if let Some(release) = unsafe { (*api).ReleaseCustomOpDomain } {
-                unsafe { release(domain) };
-            }
+            unsafe { release(domain) };
             return status;
         }
         unsafe { onnx_runtime_ep_plugin::factory::attach_custom_op_domain(factory, domain) };
@@ -844,6 +847,69 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 
 // Re-export panic_to_fail_status for tests (mirrors the macro pattern).
 pub use onnx_runtime_ep_plugin::panic_to_fail_status;
+
+/// Standalone Native CUDA legacy-stream transport, without a factory or graph.
+///
+/// # Safety
+/// `create_status` must create host-owned statuses and copy the message before returning.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
+    create_status: onnx_runtime_ep_api::abi::CreateTransportStatus,
+    ordinal: u32,
+    address: usize,
+    bytes: usize,
+) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    let error = match std::panic::catch_unwind(|| {
+        WHEEL_SEARCH
+            .lock()
+            .map_err(|_| {
+                onnx_runtime_ep_api::EpError::KernelFailed(
+                    "CUDA wheel configuration lock poisoned; restart with a fresh plugin image"
+                        .into(),
+                )
+            })?
+            .begin_probe();
+        let range = (address != 0 || bytes != 0).then_some((address, bytes));
+        onnx_runtime_ep_cuda::runtime::fence_legacy_stream(ordinal, range)
+    }) {
+        Ok(Ok(())) => return std::ptr::null_mut(),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => {
+            "CUDA legacy-stream fence panicked; keep the producer alive and recreate the process"
+                .into()
+        }
+    };
+    let message = std::ffi::CString::new(error.replace('\0', "\\0")).unwrap_or_default();
+    unsafe {
+        create_status(
+            onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_FAIL,
+            message.as_ptr(),
+        )
+    }
+}
+
+/// Metadata-only validation for a live stream from this plugin image.
+///
+/// # Safety
+/// `stream` must be the live invocation stream returned by this plugin image.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
+    stream: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtSyncStreamImpl,
+    address: usize,
+    bytes: usize,
+) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    match std::panic::catch_unwind(|| unsafe {
+        onnx_runtime_ep_plugin::device::validate_external_device_range(stream, address, bytes)
+    }) {
+        Ok(Ok(())) => std::ptr::null_mut(),
+        Ok(Err(error)) => panic_to_fail_status(&error),
+        Err(_) => panic_to_fail_status(
+            "CUDA external range validation panicked; recreate the plugin runtime",
+        ),
+    }
+}
 
 /// Construct one CUDA factory using the Native host's Device leases.
 ///

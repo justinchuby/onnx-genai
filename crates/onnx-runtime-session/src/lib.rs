@@ -59,7 +59,7 @@ pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::{
-    PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
+    ExternalDeviceInvocation, PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
     plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
 };
 #[cfg(feature = "staged-kv-tail-test-probe")]
@@ -849,7 +849,16 @@ impl SessionBuilder {
         self
     }
 
-    /// Use an explicitly constructed execution provider instead of device auto-selection.
+    /// Use an explicitly constructed execution provider instead of selecting
+    /// a built-in provider from [`Self::device`].
+    ///
+    /// For an explicitly trusted Device plugin (including CUDA), construct a
+    /// [`PluginExecutionProvider::new_trusted_device`] and, if required, attach
+    /// governed allocation with [`PluginExecutionProvider::require_governed_factory`]
+    /// before passing it here. This bypasses built-in CUDA construction; an
+    /// exclusive plugin's load or claim failure does not select another provider.
+    /// The session still exposes host-staged inputs and outputs, not resident
+    /// allocations on the plugin's execution device.
     pub fn execution_provider(
         mut self,
         execution_provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,

@@ -3882,6 +3882,26 @@ impl CudaExecutionProvider {
     }
 
     pub(crate) fn upload_sealed(&self, bytes: &[u8], align: usize) -> Result<CudaSealedAllocation> {
+        self.upload_sealed_parts(bytes.len(), align, &[(0, bytes)])
+    }
+
+    fn upload_sealed_parts(
+        &self,
+        size: usize,
+        align: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<CudaSealedAllocation> {
+        let mut previous_end = 0;
+        for &(offset, bytes) in parts {
+            let end = offset.checked_add(bytes.len()).filter(|&end| end <= size);
+            if offset < previous_end || end.is_none() {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA sealed upload range at {offset} with {} bytes overlaps a prior range or exceeds the {size}-byte allocation; provide ordered, disjoint ranges",
+                    bytes.len()
+                )));
+            }
+            previous_end = end.expect("validated range");
+        }
         if matches!(self.allocation_domain.memory, CudaMemory::Injected(_)) {
             return Err(EpError::KernelFailed(
                 "cuda_ep: sealed planar admission requires the provider-owned CUDA allocator; \
@@ -3892,7 +3912,7 @@ impl CudaExecutionProvider {
         }
         let mut buffer = self.allocation_domain.allocate_governed(
             &self.runtime,
-            bytes.len(),
+            size,
             align,
             MemoryRole::Weights,
         )?;
@@ -3904,8 +3924,12 @@ impl CudaExecutionProvider {
                 )
             })?
             .identity();
-        if let Err(upload_error) =
-            <Self as ExecutionProvider>::copy_from_host(self, bytes, &mut buffer).and_then(|()| {
+        if let Err(upload_error) = parts
+            .iter()
+            .try_for_each(|&(offset, bytes)| {
+                <Self as ExecutionProvider>::copy_from_host_at(self, bytes, &mut buffer, offset)
+            })
+            .and_then(|()| {
                 self.runtime
                     .staged_warm_cache_mutation("sealed CUDA weight upload")
             })
@@ -4104,6 +4128,21 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn validate_external_device_range(
+        &self,
+        stream: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if stream == 0 || stream != self.runtime().stream_ptr() as usize {
+            return Err(EpError::KernelFailed(
+                "foreign CUDA buffer validation requires the selected provider's native invocation stream".into(),
+            ));
+        }
+        self.runtime()
+            .validate_foreign_device_range(address as _, bytes)
+    }
+
     fn name(&self) -> &str {
         "cuda_ep"
     }
@@ -4137,6 +4176,15 @@ impl ExecutionProvider for CudaExecutionProvider {
         alignment: usize,
     ) -> Result<Arc<dyn SealedDeviceAllocation>> {
         Ok(Arc::new(self.upload_sealed(bytes, alignment)?))
+    }
+
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn SealedDeviceAllocation>> {
+        Ok(Arc::new(self.upload_sealed_parts(size, alignment, parts)?))
     }
 
     fn memory_vendor_id(&self) -> u32 {

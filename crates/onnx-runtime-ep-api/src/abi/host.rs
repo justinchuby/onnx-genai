@@ -149,6 +149,11 @@ pub(super) enum HostOrtValueStorage {
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
     Resident(std::rc::Rc<super::device::DeviceBuffer>),
+    ExternalDevice {
+        ptr: *const c_void,
+        len: usize,
+        info: *const ort::OrtMemoryInfo,
+    },
 }
 
 impl HostOrtValue {
@@ -156,6 +161,7 @@ impl HostOrtValue {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
             HostOrtValueStorage::Resident(buffer) => buffer.info,
+            HostOrtValueStorage::ExternalDevice { info, .. } => *info,
             _ => host_cpu_memory_info(),
         }
     }
@@ -169,6 +175,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::ExternalDevice { ptr, .. } => *ptr,
         }
     }
 
@@ -181,7 +188,9 @@ impl HostOrtValue {
             // aliasing one mutably to satisfy a caller would be worse than
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
-            HostOrtValueStorage::Retained(_) | HostOrtValueStorage::Resident(_) => ptr::null_mut(),
+            HostOrtValueStorage::Retained(_)
+            | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
         }
@@ -196,6 +205,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
             HostOrtValueStorage::Resident(buffer) => buffer.len,
+            HostOrtValueStorage::ExternalDevice { len, .. } => *len,
         }
     }
 }
@@ -522,6 +532,7 @@ pub(super) struct HostKernelContext<'a> {
     acquired_bound_outputs: Option<Vec<bool>>,
     caller_sized_tail_slots: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
+    pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
     pub(super) stream: Option<super::device::InvocationStream>,
 }
 
@@ -594,6 +605,7 @@ impl<'a> HostKernelContext<'a> {
             requested_outputs: None,
             caller_sized_tail_slots: None,
             scratch: None,
+            device_scratch: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -693,6 +705,7 @@ impl<'a> HostKernelContext<'a> {
             acquired_bound_outputs,
             caller_sized_tail_slots,
             scratch: None,
+            device_scratch: None,
             stream: None,
             resources: None,
             native_code: None,
@@ -1577,6 +1590,9 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
     static API: OnceLock<ort::OrtApi> = OnceLock::new();
     API.get_or_init(|| ort::OrtApi {
         CreateStatus: Some(host_create_status),
+        CreateCustomOpDomain: Some(host_create_custom_op_domain),
+        CustomOpDomain_Add: Some(host_custom_op_domain_add),
+        ReleaseCustomOpDomain: Some(host_release_custom_op_domain),
         GetErrorCode: Some(host_get_error_code),
         GetErrorMessage: Some(host_get_error_message),
         ReleaseStatus: Some(host_release_status),
@@ -1827,7 +1843,56 @@ unsafe extern "C" fn host_get_ep_api() -> *const ort::OrtEpApi {
     ort_ep_api()
 }
 
-unsafe extern "C" fn host_create_status(
+// The native bridge owns registration metadata, not ORT schema execution.
+// Operators are borrowed from the factory's image until it releases the domain.
+struct HostCustomOpDomain {
+    name: CString,
+    operators: Vec<*const ort::OrtCustomOp>,
+}
+
+unsafe extern "C" fn host_create_custom_op_domain(
+    name: *const std::ffi::c_char,
+    out: *mut *mut ort::OrtCustomOpDomain,
+) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error("CreateCustomOpDomain: supply a writable output pointer");
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if name.is_null() {
+        return status_error("CreateCustomOpDomain: supply a NUL-terminated domain name");
+    }
+    let domain = HostCustomOpDomain {
+        name: unsafe { CStr::from_ptr(name) }.to_owned(),
+        operators: Vec::new(),
+    };
+    unsafe { out.write(Box::into_raw(Box::new(domain)).cast()) };
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn host_custom_op_domain_add(
+    domain: *mut ort::OrtCustomOpDomain,
+    op: *const ort::OrtCustomOp,
+) -> ort::OrtStatusPtr {
+    let Some(domain) = (unsafe { domain.cast::<HostCustomOpDomain>().as_mut() }) else {
+        return status_error("CustomOpDomain_Add: supply a live domain from CreateCustomOpDomain");
+    };
+    if op.is_null() || domain.operators.contains(&op) {
+        return status_error(&format!(
+            "CustomOpDomain_Add: domain {:?} requires a non-null operator that has not already been registered",
+            domain.name
+        ));
+    }
+    domain.operators.push(op);
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn host_release_custom_op_domain(domain: *mut ort::OrtCustomOpDomain) {
+    if !domain.is_null() {
+        drop(unsafe { Box::from_raw(domain.cast::<HostCustomOpDomain>()) });
+    }
+}
+
+pub(super) unsafe extern "C" fn host_create_status(
     code: ort::OrtErrorCode,
     msg: *const c_char,
 ) -> *mut ort::OrtStatus {
@@ -2156,12 +2221,27 @@ unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
                 *out = ptr::null_mut();
             }
         }
-        if context.is_null() || out.is_null() || info != host_cpu_memory_info() {
+        if context.is_null() || out.is_null() || info.is_null() {
+            return status_error("KernelContext_GetScratchBuffer: supply live context, memory descriptor, and output pointers");
+        }
+        let context = unsafe { &*context.cast::<HostKernelContext>() };
+        if let Some(scratch) = &context.device_scratch {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+                return status_error("KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback");
+            };
+            return match scratch.allocate(info, bytes) {
+                Ok(pointer) => {
+                    unsafe { *out = pointer };
+                    ptr::null_mut()
+                }
+                Err(error) => status_error(&format!("KernelContext_GetScratchBuffer: {error}")),
+            };
+        }
+        if info != host_cpu_memory_info() {
             return status_error(
                 "KernelContext_GetScratchBuffer: invalid context/output or foreign memory device; supply this Host bridge's CPU memory-info handle and live callback pointers",
             );
         }
-        let context = unsafe { &*context.cast::<HostKernelContext>() };
         let Some(scratch) = &context.scratch else {
             return status_error(
                 "KernelContext_GetScratchBuffer: no configured Host workspace source; compile the plugin with this session's Host execution provider",
@@ -2403,6 +2483,7 @@ unsafe extern "C" fn host_get_tensor_mutable_data(
         HostOrtValueStorage::Retained(_)
             | HostOrtValueStorage::Strings(_)
             | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::ExternalDevice { .. }
     ) {
         return status_error(
             "GetTensorMutableData failed: read-only tensor storage has no mutable pointer; read it with GetTensorData or GetStringTensorContent",
@@ -5241,7 +5322,13 @@ mod tests {
             if inject_failure {
                 super::super::device::execute(
                     &kernel.shared,
-                    kernel.shared.device_contract.as_ref().unwrap(),
+                    kernel
+                        .shared
+                        .device_contract
+                        .as_ref()
+                        .unwrap()
+                        .static_partition()
+                        .unwrap(),
                     &inputs,
                     &mut outputs,
                     |staging| {

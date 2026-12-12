@@ -7,8 +7,41 @@ static OrtHardwareDevice *advertised;
 static int mode;
 static float compiled_weight;
 static size_t copies;
+static size_t staged_compute_calls;
+
+size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
+static size_t resident_calls;
+static size_t resident_uploads, resident_readbacks;
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
+
+struct ResidentStream {
+    OrtSyncStreamImpl api;
+    float *pending;
+};
+
+static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
+static void stream_release(OrtSyncStreamImpl *stream) { free(stream); }
+static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
+    float *pending = ((struct ResidentStream *)stream)->pending;
+    if (!pending)
+        return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
+    *pending += 1;
+    return NULL;
+}
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7; }
+static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
+                                const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    struct ResidentStream *stream = calloc(1, sizeof(*stream));
+    if (!stream)
+        return api->CreateStatus(ORT_FAIL, "fixture could not allocate stream");
+    stream->api = (OrtSyncStreamImpl){
+        .ort_version_supported = ORT_API_VERSION, .GetHandle = stream_handle,
+        .Flush = stream_flush, .Release = stream_release,
+    };
+    *out = &stream->api;
+    return NULL;
+}
 
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
     const OrtNode *nodes[2];
@@ -21,9 +54,15 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (mode == 6) {
+        const char *op = NULL;
+        CHECK(api->Node_GetOperatorType(nodes[0], &op));
+        if (strcmp(op, "Relu"))
+            return api->CreateStatus(ORT_FAIL, "staged fixture claims only Relu");
+    }
     OrtNodeFusionOptions options = {ORT_API_VERSION, true};
     return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
-        support, nodes, mode == 2 ? 1 : count, mode == 3 ? &options : NULL);
+        support, nodes, (mode == 2 || mode == 6) ? 1 : count, mode == 3 || mode == 7 ? &options : NULL);
 }
 
 static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *context, void **state) {
@@ -32,6 +71,93 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 7) {
+        const OrtValue *input;
+        const void *src;
+        OrtValue *output;
+        void *dst, *stream;
+        size_t bytes, inputs;
+        CHECK(api->KernelContext_GetInputCount(context, &inputs));
+        if (inputs != 1 || resident_uploads != 0)
+            return api->CreateStatus(ORT_FAIL, "expected one runtime input and no uploads");
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        size_t n = bytes / sizeof(float);
+        if (n != resident_calls || !src)
+            return api->CreateStatus(ORT_FAIL, "expected the next invocation geometry");
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream)
+            return api->CreateStatus(ORT_FAIL, "expected a Device invocation stream");
+        const int64_t shape[] = {(int64_t)n + 1};
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        for (size_t i = 0; i < n; ++i)
+            ((float *)dst)[i] = ((const float *)src)[i] + compiled_weight;
+        ((float *)dst)[n] = compiled_weight;
+        ((struct ResidentStream *)stream)->pending = dst;
+        ++resident_calls;
+        return NULL;
+    }
+    if (mode == 1) {
+        const OrtValue *input;
+        const void *src;
+        OrtValue *output;
+        void *dst, *stream;
+        int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream)
+            return api->CreateStatus(ORT_FAIL, "fixture expected the external invocation stream");
+        if (((const float *)src)[0] != 5.0f || ((const float *)src)[1] != 2.0f)
+            return api->CreateStatus(ORT_FAIL, "fixture expected external input payload");
+        memcpy(dst, src, sizeof(float) * 2);
+        ((struct ResidentStream *)stream)->pending = dst;
+        return NULL;
+    }
+    if (mode == 4 || mode == 5) {
+        const OrtValue *input;
+        const void *seed;
+        OrtValue *output;
+        void *value, *stream;
+        const int64_t shape[] = {1};
+        const int64_t decoder_shape[] = {1, 1};
+        size_t input_count = 1;
+        if (mode == 5)
+            CHECK(api->KernelContext_GetInputCount(context, &input_count));
+        const size_t rank = input_count == 2 ? 2 : 1;
+        const int64_t *dims = rank == 2 ? decoder_shape : shape;
+        CHECK(api->KernelContext_GetInput(context, input_count == 2 ? 1 : 0, &input));
+        CHECK(api->GetTensorData(input, &seed));
+        if (input_count == 2) {
+            const void *token;
+            CHECK(api->KernelContext_GetInput(context, 0, &input));
+            CHECK(api->GetTensorData(input, &token));
+            int64_t expected = *(const int64_t *)token;
+            if (expected && *(const float *)seed != (float)expected)
+                return api->CreateStatus(ORT_FAIL, "decoder did not resume from the expected committed owner");
+        }
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream || (mode == 4 && (copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))))
+            return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
+        if (mode == 5 && (!stream || resident_readbacks != resident_calls ||
+                          resident_uploads != 1 + resident_calls * (input_count - 1) + (input_count - 1)))
+            return api->CreateStatus(ORT_FAIL, "expected one seed upload and one logits readback per completed invocation");
+        CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 1 : 0, dims, rank, &output));
+        CHECK(api->GetTensorMutableData(output, &value));
+        *(float *)value = *(const float *)seed;
+        ((struct ResidentStream *)stream)->pending = value;
+        if (mode == 5) {
+            CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 0 : 1, dims, rank, &output));
+            CHECK(api->GetTensorMutableData(output, &value));
+            *(float *)value = *(const float *)seed;
+        }
+        ++resident_calls;
+        return NULL;
+    }
     if (mode == 3) {
         size_t count;
         const OrtValue *a, *b;
@@ -51,6 +177,21 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &out));
         CHECK(api->GetTensorMutableData(out, &z));
         *(float *)z = *(const float *)x + compiled_weight - *(const float *)y;
+        return NULL;
+    }
+    if (mode == 6) {
+        const OrtValue *input;
+        OrtValue *output;
+        const void *src;
+        void *dst;
+        const int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        for (size_t i = 0; i < 2; ++i)
+            ((float *)dst)[i] = ((const float *)src)[i] + 10.f;
+        ++staged_compute_calls;
         return NULL;
     }
     return api->CreateStatus(ORT_FAIL, "compile-only fixture");
@@ -73,13 +214,11 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != 2)
+    if (nodes != (mode == 6 ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture expected both nodes in the compiled region");
     if (mode == 3) {
         size_t n;
-        const OrtValueInfo *inputs[2], *initializer, *output;
-        const OrtValue *value;
-        const void *data;
+        const OrtValueInfo *inputs[2], *output;
         const char *first, *second;
         CHECK(api->Graph_GetNumInputs(graphs[0], &n));
         if (n != 2)
@@ -96,6 +235,12 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->GetValueInfoName(output, &first));
         if (strcmp(first, "out"))
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
+    }
+    if (mode == 3 || mode == 7) {
+        size_t n;
+        const OrtValueInfo *initializer;
+        const OrtValue *value;
+        const void *data;
         CHECK(api->Graph_GetNumInitializers(graphs[0], &n));
         if (n != 1)
             return api->CreateStatus(ORT_FAIL, "expected one compile-time initializer");
@@ -103,7 +248,12 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->ValueInfo_GetInitializerValue(initializer, &value));
         CHECK(api->GetTensorData(value, &data));
         memcpy(&compiled_weight, data, sizeof(compiled_weight));
+    }
+    if (mode == 3 || mode == 4 || mode == 5 || mode == 7) {
         copies = 0;
+        resident_calls = 0;
+        resident_uploads = 0;
+        resident_readbacks = 0;
     }
     infos[0] = &info;
     return NULL;
@@ -204,13 +354,22 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || streams)
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
+    if (mode == 5 || mode == 7) {
+        if (streams && *streams)
+            ++resident_uploads;
+        else
+            ++resident_readbacks;
+    }
     const void *from;
     void *to;
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
-    memcpy(to, from, sizeof(float));
+    size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
+    if (mode == 5 || mode == 6 || mode == 7)
+        CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
+    memcpy(to, from, bytes);
     ++copies;
     return NULL;
 }
@@ -224,6 +383,16 @@ static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **o
     return NULL;
 }
 
+OrtStatus *nxrt_ep_validate_external_device_range_v1(
+    OrtSyncStreamImpl *stream, uintptr_t address, size_t bytes) {
+    if (!stream || stream->GetHandle != stream_handle || !address || bytes != 2 * sizeof(float))
+        return api->CreateStatus(ORT_FAIL, "fixture received the wrong stream or external range");
+    return NULL;
+}
+
+static OrtCustomOpDomain *custom_domain;
+static const OrtCustomOp custom_op = {.version = ORT_API_VERSION};
+
 OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                              const OrtLogger *logger, OrtEpFactory **out,
                              size_t capacity, size_t *count) {
@@ -235,14 +404,44 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         .CreateAllocator = create_allocator,
         .ReleaseAllocator = release_allocator,
         .CreateDataTransfer = create_transfer,
+        .IsStreamAware = stream_aware,
+        .CreateSyncStreamForDevice = create_stream,
     };
     api = base->GetApi(ORT_API_VERSION);
-    mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
-           name && !strcmp(name, "initializer") ? 3 : 0;
+    if (name && (!strcmp(name, "domain-success") || !strcmp(name, "domain-add-failure"))) {
+        *count = 0;
+        if (custom_domain)
+            return api->CreateStatus(ORT_FAIL, "previous factory did not release its custom domain");
+        if (!api->CreateCustomOpDomain || !api->CustomOpDomain_Add || !api->ReleaseCustomOpDomain)
+            return api->CreateStatus(ORT_FAIL, "fixture host lacks custom-domain lifecycle");
+        OrtCustomOpDomain *domain = NULL;
+        CHECK(api->CreateCustomOpDomain("fixture.private", &domain));
+        OrtStatus *status = api->CustomOpDomain_Add(
+            domain, !strcmp(name, "domain-success") ? &custom_op : NULL);
+        if (status || !capacity) {
+            api->ReleaseCustomOpDomain(domain);
+            return status;
+        }
+        custom_domain = domain;
+    }
+    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success")) ? 1 :
+           name && !strcmp(name, "partial") ? 2 :
+           name && !strcmp(name, "initializer") ? 3 :
+           name && !strcmp(name, "resident") ? 4 :
+           name && !strcmp(name, "resident-mixed") ? 5 :
+           name && !strcmp(name, "staged") ? 6 :
+           name && !strcmp(name, "explicit-extents") ? 7 : 0;
+    copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
         *out = &factory;
     return NULL;
 }
 
-OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) { return NULL; }
+OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
+    if (custom_domain) {
+        api->ReleaseCustomOpDomain(custom_domain);
+        custom_domain = NULL;
+    }
+    return NULL;
+}

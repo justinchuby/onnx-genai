@@ -42,9 +42,48 @@ For Native Engine workflows, set `EngineConfig::native_device` to
 `NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
 `unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
 Session path for complete, static, stateless components with synchronous Host
-input and output staging. Decoder state, portable state files and private Host
-arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
-Host profile even when `require_full_graph` is set.
+input and output staging. The same opt-in supports buffered named-session
+decoding for one append-only conversation with authored, fixed replacement
+state. The Engine runs one token per invocation, reads back only logits, and
+publishes recurrent owners on the enclosing turn's commit. Rewind, owner
+switching, resumable streaming, growing KV and speculative decoding are not
+supported. Portable state files and private Host arenas are outside this
+profile. `NativeDecodeDevice::Plugin` remains the Host profile even when
+`require_full_graph` is set.
+
+For mixed graphs, `PluginExecutionProvider::new_trusted_device_partitions`
+allows individually closed, static, stateless Device claims with caller-sized
+outputs and Host-staged boundaries. Put it first in `ExecutionProviderOrder`;
+it delegates unclaimed nodes, including claims needing initializer inputs,
+to the native CPU provider passed to the constructor. It does not expose resident tensors,
+selective output dispositions, or external producer bindings; those remain
+exclusive to the strict whole-session Device constructor.
+
+For an explicit resident dispatch, `PluginExecutionProvider::run_resident_partition`
+accepts a Session lowered to one complete Device partition owned by that
+provider. It returns opaque, thread-local output owners only after the
+invocation fence; those owners can be borrowed as inputs to the same compiled
+runtime without Host readback. The caller retains its previous bindings and
+is responsible for publishing replacements through its state transaction.
+This does not change default Engine dispatch.
+
+For mixed outputs, `run_partition_with_output_dispositions` accepts one
+disposition per Session output. A stream-aware plugin completes the invocation
+once, then only `Host` outputs are copied back. `Resident` outputs retain their
+Device backing, and neither kind is returned if completion or readback fails.
+
+The native ORT bridge preserves custom-op domain registrations as factory-owned
+metadata. It does not execute ORT custom-op callbacks or register schemas in a
+stock ORT session; the plugin still attaches its schemas normally under ORT.
+
+At the lower-level ABI, trusted plugins that support symbolic compilation can
+opt in through `PluginExecutionPlan::compile_with_explicit_device_extents`.
+`PluginCompiledKernel::execute_with_extents` resolves one symbol map across the
+complete boundary before submission, keeping initializers static. Callers must
+provide output-only extents from a known shape contract; this API does not
+infer graph shape equations. Explicit invocations can pass an empty Host input
+without an upload; outputs must still be nonempty. Ordinary Session and Engine
+Device admission is unchanged.
 
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
@@ -62,11 +101,13 @@ unchanged. Use separate plugin images or processes if
 Native governed and ORT hosts need to load CUDA simultaneously; the shared
 adapter cannot switch host API tables while deferred work may still use them.
 
-The governed CUDA initializer path starts with one complete leaf-kernel
-claim. Capability discovery uses declarations, not initializer values. The
-supported immutable host payloads are nonempty fixed-width scalars or FP32
-and INT64 tensors of at most 512 bytes and rank at most 64. Compile copies
-all required initializers into sealed, host-funded CUDA storage; Compute
+The governed CUDA initializer path requires one complete partition without
+nested graphs. Capability discovery uses declarations, not initializer values. The
+supported immutable host payloads are nonempty fixed-width tensors with
+addressable storage and rank at most 64. The 512-byte optimization metadata
+limit does not constrain weights. Compile borrows each required initializer
+from the callback graph for synchronous upload into aligned slots of one
+sealed, host-funded CUDA arena without a host staging copy; Compute
 receives only caller inputs and binds the retained constants by routing slot.
 Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.
@@ -580,6 +621,49 @@ during `Compile` and the `OrtGraph*` reference is never retained.
 
 
 
+
+## Optional external device range validation (Native host)
+
+The in-tree CUDA plugin exports `nxrt_ep_validate_external_device_range_v1`
+when built with CUDA. The extension takes the selected plugin image's live
+`OrtSyncStreamImpl*`, an opaque device address (`uintptr_t`) and a byte extent
+(`size_t`), and returns an `OrtStatus*` (null on success). The Native host
+negotiates the symbol from the stream's retained image and rejects streams from
+another runtime even when the image is shared. Missing support fails closed.
+
+Validation checks the device allocation's CUDA context and bounds. It does not
+order producer work, retain the allocation, or authorize binding or reading it.
+The private Device submission path can acquire a read-only input from a
+producer on that invocation's native stream. The runtime reserves the stream
+before calling the producer, releases its transaction mutex during acquisition,
+and rejects nested submissions that would reuse the reserved stream. The producer is responsible for
+ordering its writes and retains its backing and deleter image until the
+invocation fences. An acquisition error still fences; if completion cannot be
+proved, the submission quarantines the producer and stream.
+Rust callers can opt in through `PluginExecutionProvider::prepare_external_device_invocation`
+for a named input of a trusted, stateless Device partition covering a complete
+one-input, one-output session. The returned plan retains the compiled runtime
+and can run outside the Session lock. The restricted Python Session path uses
+this extension; eager Python DLPack does not.
+
+## Optional standalone CUDA legacy-stream fence (Native host)
+
+CUDA builds export `nxrt_ep_cuda_legacy_stream_fence_v1(create_status, ordinal,
+address, bytes) -> OrtStatus*`. The host supplies its status constructor
+(`OrtErrorCode`, NUL-terminated message), and owns any resulting error status.
+Success returns null. `ordinal` is `uint32_t`, `address` is `uintptr_t`, and
+`bytes` is `size_t`. Pass `(0, 0)` to fence without validating a range.
+
+The host resolves this export from the retained plugin image and applies
+`nxrt_ep_configure_v1` options before calling it, including wheel roots on
+first use. No factory, graph, or compute stream is needed. The call binds the
+selected CUDA primary context on the calling thread and waits for its legacy
+stream (DLPack stream `1`). With a range, it also checks that the address
+belongs to device memory in that exact context and that the entire extent is
+within the allocation. It does not order work the producer failed to place
+before that stream, copy bytes, retain the allocation, or expose Python eager
+transport. Keep the producer alive through the call and on any error until
+completion is independently proven.
 
 ## Present empty tensor storage
 
