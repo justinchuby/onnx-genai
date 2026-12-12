@@ -658,6 +658,10 @@ fn check_rejected_prefix(
     teacher: u32,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "staged-kv-tail-test-probe")]
+    if std::env::var("NXRT_STAGED_KV_TAIL_VERIFY_ROWS").as_deref() == Ok("1") {
+        return check_staged_verifier_rows(native, prompt, teacher);
+    }
+    #[cfg(feature = "staged-kv-tail-test-probe")]
     if std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() == Ok("1") {
         return check_repeated_staged_windows(native, prompt, teacher);
     }
@@ -769,6 +773,71 @@ fn check_rejected_prefix(
             })
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn check_staged_verifier_rows(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prompt: &[u32],
+    teacher: u32,
+) -> anyhow::Result<()> {
+    let draft = [teacher, prompt[0]];
+    let base = prompt.len();
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    let (batch, tails, carries) = native.exercise_caller_sized_verify_for_test(&draft, 0)?;
+    ensure!(
+        batch.len() == draft.len() && native.current_len() == base && tails > 0 && carries > 0,
+        "compact batch did not return every verifier row and preserve the starting cursor"
+    );
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    let mut mismatched = 0;
+    for (index, (actual, token)) in batch.iter().zip(draft).enumerate() {
+        let (one, one_tail, one_carry) =
+            native.exercise_caller_sized_verify_for_test(&[token], 1)?;
+        ensure!(
+            one.len() == 1
+                && (one_tail, one_carry) == (tails, carries)
+                && native.current_len() == base + index + 1,
+            "sequential verifier disagrees with the batch state inventory or cursor at row {index}"
+        );
+        let expected = one.iter().next().context("sequential verifier row")?;
+        ensure!(
+            !actual.is_empty() && actual.len() == expected.len(),
+            "compact verifier returned empty or mismatched logits at row {index}"
+        );
+        let mut max_abs = 0.0f32;
+        let mut different = 0;
+        for (a, b) in actual.iter().zip(expected) {
+            ensure!(
+                a.is_finite() && b.is_finite(),
+                "nonfinite compact verifier logits at row {index}"
+            );
+            different += usize::from(a.to_bits() != b.to_bits());
+            max_abs = max_abs.max((a - b).abs());
+        }
+        let argmax = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .fold(0, |i, (j, &value)| if value > row[i] { j } else { i })
+        };
+        println!(
+            "{}",
+            serde_json::json!({
+                "phase":"compact_verifier_row", "position":base + index, "input_token":token,
+                "vocab_logits":actual.len(), "bitwise_differences":different, "max_abs":max_abs,
+                "batch_argmax":argmax(actual), "sequential_argmax":argmax(expected),
+                "staged_tails_and_carries":[tails, carries]
+            })
+        );
+        mismatched += different;
+    }
+    ensure!(
+        mismatched == 0,
+        "compact verifier logits are not bitwise prefix-equivalent ({mismatched} differing values); retain sequential model admission"
+    );
     Ok(())
 }
 
