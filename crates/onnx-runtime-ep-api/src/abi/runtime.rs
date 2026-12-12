@@ -181,6 +181,29 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
+        let roots = &library.session_options.cuda_wheel_roots;
+        if !roots.is_empty() {
+            type Configure = unsafe extern "C" fn(*const *const c_char, usize) -> u32;
+            // SAFETY: Only explicitly configured trusted images are opened;
+            // this versioned symbol has the CUDA plugin's documented ABI.
+            let configure = unsafe {
+                lib.library()
+                    .get::<Configure>(b"nxrt_cuda_set_wheel_search_paths_v1")
+            }
+            .map_err(|err| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason: format!("nxrt.cuda.wheel_search_paths requires a CUDA plugin exporting nxrt_cuda_set_wheel_search_paths_v1 ({err}); use a compatible CUDA plugin or remove the option"),
+            })?;
+            let pointers: Vec<_> = roots.iter().map(|root| root.as_ptr()).collect();
+            // SAFETY: The strings and pointer array remain live for the call.
+            let code = unsafe { configure(pointers.as_ptr(), pointers.len()) };
+            if code != 0 {
+                return Err(EpError::EpLoadFailed {
+                    path: library_path.to_path_buf(),
+                    reason: format!("CUDA plugin rejected nxrt.cuda.wheel_search_paths (status {code}); verify the absolute UTF-8 roots and use a CUDA-enabled plugin build"),
+                });
+            }
+        }
         // SAFETY: Output pointers reference live stack storage and API base is static.
         let status = unsafe {
             create(

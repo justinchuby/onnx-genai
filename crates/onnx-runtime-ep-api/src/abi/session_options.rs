@@ -17,19 +17,27 @@ use crate::error::{EpError, Result};
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct PluginSessionOptions {
     entries: Arc<BTreeMap<CString, CString>>,
+    pub(super) cuda_wheel_roots: Arc<[CString]>,
 }
+
+const CUDA_WHEEL_ROOTS: &str = "nxrt.cuda.wheel_search_paths";
 
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Generic provider options may contain credentials; never print values.
         f.debug_struct("PluginSessionOptions")
             .field("keys", &self.entries.keys().collect::<Vec<_>>())
+            .field("cuda_wheel_root_count", &self.cuda_wheel_roots.len())
             .finish()
     }
 }
 
 impl PluginSessionOptions {
     /// Validate configuration before loading or invoking native plugin code.
+    ///
+    /// `nxrt.cuda.wheel_search_paths` is consumed by the loader before factory
+    /// creation. Supply an ordered platform path list of absolute UTF-8 wheel
+    /// roots (for example, with `std::env::join_paths`).
     pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
         let mut options = BTreeMap::new();
         for (key, value) in entries {
@@ -49,8 +57,25 @@ impl PluginSessionOptions {
                 )));
             }
         }
+        let cuda_wheel_roots = options
+            .remove(c"nxrt.cuda.wheel_search_paths")
+            .map(|value| {
+                std::env::split_paths(value.to_str().expect("validated UTF-8"))
+                    .map(|path| {
+                        path.to_str()
+                            .filter(|_| path.is_absolute())
+                            .and_then(|text| CString::new(text).ok())
+                            .ok_or_else(|| EpError::KernelFailed(format!(
+                                "{CUDA_WHEEL_ROOTS} contains invalid root {path:?}; provide nonempty absolute UTF-8 paths"
+                            )))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             entries: Arc::new(options),
+            cuda_wheel_roots: cuda_wheel_roots.into(),
         })
     }
 

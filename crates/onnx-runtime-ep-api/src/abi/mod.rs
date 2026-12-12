@@ -224,9 +224,9 @@ impl LegacyOrtEp {
     /// Load and instantiate an ORT plugin EP from `path`.
     ///
     /// `legacy.registration_name`, when present in `config`, is passed to the
-    /// plugin's `CreateEpFactories` entry point. This is the only loader option
-    /// interpreted by the loader. Other entries are copied to session options
-    /// for the plugin to interpret during CreateEp.
+    /// plugin's `CreateEpFactories` entry point. `nxrt.cuda.wheel_search_paths`
+    /// configures CUDA wheel roots before that call. Other entries are copied
+    /// to session options for the plugin to interpret during CreateEp.
     pub fn load(path: impl AsRef<Path>, config: &EpConfig) -> Result<Self> {
         let path = path.as_ref();
         let registration_name = config
