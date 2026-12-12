@@ -25,6 +25,11 @@ use std::sync::Arc;
 
 mod backend;
 mod cpu;
+pub(crate) use cpu::NativeCpuVerifyTail;
+#[cfg(all(test, unix))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
 mod csa;
 mod cuda;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -1502,7 +1507,7 @@ impl NativeDecodeSession {
             binding.single_slot_alias
                 || matches!(
                     binding.verify_state,
-                    state_bindings::VerifyState::CompactKv(_)
+                    state_bindings::VerifyState::CompactKv(..)
                 )
         })
     }
