@@ -673,6 +673,38 @@ fn gemv_half_nk_4row_aarch64(
             let full8 = dst.len() / 8 * 8;
             while local < full8 {
                 let row = j0 + local;
+                if local + 8 < full8 {
+                    let next_base = unsafe { w_bits.as_ptr().add((row + 8) * k) };
+                    unsafe {
+                        std::arch::asm!(
+                            "prfm pldl1strm, [{p0}]",
+                            "prfm pldl1strm, [{p0}, #128]",
+                            "prfm pldl1strm, [{p1}]",
+                            "prfm pldl1strm, [{p1}, #128]",
+                            "prfm pldl1strm, [{p2}]",
+                            "prfm pldl1strm, [{p2}, #128]",
+                            "prfm pldl1strm, [{p3}]",
+                            "prfm pldl1strm, [{p3}, #128]",
+                            "prfm pldl1strm, [{p4}]",
+                            "prfm pldl1strm, [{p4}, #128]",
+                            "prfm pldl1strm, [{p5}]",
+                            "prfm pldl1strm, [{p5}, #128]",
+                            "prfm pldl1strm, [{p6}]",
+                            "prfm pldl1strm, [{p6}, #128]",
+                            "prfm pldl1strm, [{p7}]",
+                            "prfm pldl1strm, [{p7}, #128]",
+                            p0 = in(reg) next_base,
+                            p1 = in(reg) next_base.add(k),
+                            p2 = in(reg) next_base.add(k * 2),
+                            p3 = in(reg) next_base.add(k * 3),
+                            p4 = in(reg) next_base.add(k * 4),
+                            p5 = in(reg) next_base.add(k * 5),
+                            p6 = in(reg) next_base.add(k * 6),
+                            p7 = in(reg) next_base.add(k * 7),
+                            options(nostack, readonly, preserves_flags),
+                        );
+                    }
+                }
                 // SAFETY: row + 7 < n, w_bits.len() == n * k, and NEON detected.
                 unsafe {
                     dot_8rows_bf16_neon(

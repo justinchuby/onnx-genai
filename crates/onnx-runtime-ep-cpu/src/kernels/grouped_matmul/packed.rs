@@ -135,11 +135,12 @@ impl Packed {
                     if let Some(slots) = slots {
                         let work = routes.len().saturating_mul(l.n).saturating_mul(l.k);
                         if work >= 64 * 1024 && rayon::current_num_threads() > 1 {
-                            let mut activations = Vec::with_capacity(routes.len());
-                            for route in 0..routes.len() {
-                                let token = route / l.selections;
-                                let slot = (route % l.selections) % slots;
-                                activations.push(rows.get(token * slots + slot, &mut [])?);
+                            let tokens = routes.len() / l.selections;
+                            let unique_count = tokens * slots;
+                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                                smallvec::SmallVec::with_capacity(unique_count);
+                            for idx in 0..unique_count {
+                                unique_acts.push(rows.get(idx, &mut [])?);
                             }
                             #[cfg(target_arch = "aarch64")]
                             let mut q4k_sdot21_storage =
@@ -147,14 +148,14 @@ impl Packed {
                             #[cfg(target_arch = "aarch64")]
                             let q4k_sdot21 = (bank.is_q4_k()
                                 && l.n >= 16
-                                && q4k_sdot21_storage.prepare_into(&activations))
+                                && q4k_sdot21_storage.prepare_into(&unique_acts))
                             .then_some(&q4k_sdot21_storage);
                             #[cfg(target_arch = "aarch64")]
                             let q4k_factored = if q4k_sdot21.is_none()
                                 && bank.is_q4_k()
                                 && l.n >= 16
                             {
-                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&unique_acts)
                             } else {
                                 None
                             };
@@ -170,13 +171,15 @@ impl Packed {
                                             let take = (l.n - col_off).min(dst.len());
                                             let (head, tail) = dst.split_at_mut(take);
                                             let expert = routes[route];
+                                            let act_idx = (route / l.selections) * slots
+                                                + (route % l.selections) % slots;
                                             #[cfg(target_arch = "aarch64")]
                                             if let Some(batch) = q4k_sdot21.as_ref() {
                                                 bank.project_q4_k_sdot21_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -188,8 +191,8 @@ impl Packed {
                                                 bank.project_q4_k_factored_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -198,7 +201,7 @@ impl Packed {
                                             }
                                             bank.project_serial(
                                                 expert * l.n + col_off,
-                                                activations[route],
+                                                unique_acts[act_idx],
                                                 head,
                                             );
                                             pos += take;
@@ -228,13 +231,15 @@ impl Packed {
                                         let route = task / chunks_per_route;
                                         let col_off = (task % chunks_per_route) * flat_chunk;
                                         let expert = routes[route];
+                                        let act_idx = (route / l.selections) * slots
+                                            + (route % l.selections) % slots;
                                         #[cfg(target_arch = "aarch64")]
                                         if let Some(batch) = q4k_sdot21.as_ref() {
                                             bank.project_q4_k_sdot21_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
@@ -244,15 +249,15 @@ impl Packed {
                                             bank.project_q4_k_factored_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
                                         }
                                         bank.project_serial(
                                             expert * l.n + col_off,
-                                            activations[route],
+                                            unique_acts[act_idx],
                                             dst,
                                         );
                                     },
@@ -341,11 +346,12 @@ impl Packed {
                             && work >= 64 * 1024
                             && rayon::current_num_threads() > 1
                         {
-                            let mut activations = Vec::with_capacity(routes.len());
-                            for route in 0..routes.len() {
-                                let token = route / l.selections;
-                                let slot = (route % l.selections) % slots;
-                                activations.push(rows.get(token * slots + slot, &mut [])?);
+                            let tokens = routes.len() / l.selections;
+                            let unique_count = tokens * slots;
+                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                                smallvec::SmallVec::with_capacity(unique_count);
+                            for idx in 0..unique_count {
+                                unique_acts.push(rows.get(idx, &mut [])?);
                             }
                             #[cfg(target_arch = "aarch64")]
                             let mut q4k_sdot21_storage =
@@ -353,14 +359,14 @@ impl Packed {
                             #[cfg(target_arch = "aarch64")]
                             let q4k_sdot21 = (bank.is_q4_k()
                                 && l.n >= 16
-                                && q4k_sdot21_storage.prepare_into(&activations))
+                                && q4k_sdot21_storage.prepare_into(&unique_acts))
                             .then_some(&q4k_sdot21_storage);
                             #[cfg(target_arch = "aarch64")]
                             let q4k_factored = if q4k_sdot21.is_none()
                                 && bank.is_q4_k()
                                 && l.n >= 16
                             {
-                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&unique_acts)
                             } else {
                                 None
                             };
@@ -376,13 +382,15 @@ impl Packed {
                                             let take = (l.n - col_off).min(dst.len());
                                             let (head, tail) = dst.split_at_mut(take);
                                             let expert = routes[route];
+                                            let act_idx = (route / l.selections) * slots
+                                                + (route % l.selections) % slots;
                                             #[cfg(target_arch = "aarch64")]
                                             if let Some(batch) = q4k_sdot21.as_ref() {
                                                 bank.project_q4_k_sdot21_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -394,8 +402,8 @@ impl Packed {
                                                 bank.project_q4_k_factored_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -404,7 +412,7 @@ impl Packed {
                                             }
                                             bank.project_serial(
                                                 expert * l.n + col_off,
-                                                activations[route],
+                                                unique_acts[act_idx],
                                                 head,
                                             );
                                             pos += take;
@@ -434,13 +442,15 @@ impl Packed {
                                         let route = task / chunks_per_route;
                                         let col_off = (task % chunks_per_route) * flat_chunk;
                                         let expert = routes[route];
+                                        let act_idx = (route / l.selections) * slots
+                                            + (route % l.selections) % slots;
                                         #[cfg(target_arch = "aarch64")]
                                         if let Some(batch) = q4k_sdot21.as_ref() {
                                             bank.project_q4_k_sdot21_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
@@ -450,15 +460,15 @@ impl Packed {
                                             bank.project_q4_k_factored_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
                                         }
                                         bank.project_serial(
                                             expert * l.n + col_off,
-                                            activations[route],
+                                            unique_acts[act_idx],
                                             dst,
                                         );
                                     },
