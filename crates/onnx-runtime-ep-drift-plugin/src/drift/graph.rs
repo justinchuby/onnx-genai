@@ -1354,6 +1354,7 @@ fn compile_graph(
         }
     }
     let mut stream_tails = HashMap::new();
+    let mut fused_writeback_gates = HashMap::new();
     if subgroup {
         for node in graph.nodes.values() {
             if let Some(tail) = super::stream_writeback::projection_tail(graph, node)
@@ -1362,6 +1363,93 @@ fn compile_graph(
                 skipped_views.extend(tail.skipped.iter().copied());
                 stream_tails.insert(node.id, tail);
             }
+        }
+        // Fuse `DriftStreamProjectionSlices` directly into its sole
+        // `ProjectionTail` (`normalized` input) and `DriftStreamWriteback`
+        // (`gate` input) consumers when neither output is observable.
+        let mut tail_by_x: HashMap<ValueId, NodeId> = HashMap::new();
+        for (&tail_id, tail) in &stream_tails {
+            tail_by_x.insert(tail.x, tail_id);
+        }
+        for node in graph.nodes.values() {
+            if skipped_views.contains(&node.id)
+                || node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                || node.op_type != super::stream_writeback::PROJECTION_SLICES_OP
+                || node.version != Some(1)
+            {
+                continue;
+            }
+            let ([Some(src)], [Some(norm), Some(gate)]) =
+                (node.inputs.as_slice(), node.outputs.as_slice())
+            else {
+                continue;
+            };
+            if graph.outputs.contains(norm) || graph.outputs.contains(gate) {
+                continue;
+            }
+            let Some(&tail_id) = tail_by_x.get(norm) else {
+                continue;
+            };
+            if graph.uses(*norm).len() != 1 {
+                continue;
+            }
+            let gate_uses = graph.uses(*gate);
+            let [(wb_id, 2)] = gate_uses.as_slice() else {
+                continue;
+            };
+            let wb = graph.node(*wb_id);
+            if skipped_views.contains(wb_id)
+                || wb.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                || wb.op_type != super::stream_writeback::OP
+                || wb.version != Some(1)
+            {
+                continue;
+            }
+            let Some(wb_out) = wb.outputs.first().copied().flatten() else {
+                continue;
+            };
+            let Ok(wb_tensor) = tensor(graph, wb_out) else {
+                continue;
+            };
+            let [1, 1, 1, _] = wb_tensor.shape() else {
+                continue;
+            };
+            let Ok(norm_tensor) = tensor(graph, *norm) else {
+                continue;
+            };
+            let [1, 1, 1, norm_channels] = norm_tensor.shape() else {
+                continue;
+            };
+            let Some(divisor_bits) = node
+                .attr("divisor_bits")
+                .and_then(|v| v.as_int())
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(multiplier_bits) = node
+                .attr("multiplier_bits")
+                .and_then(|v| v.as_int())
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let swish = node.attr("swish").and_then(|v| v.as_int()) == Some(1);
+            if let Some(tail) = stream_tails.get_mut(&tail_id) {
+                tail.x = *src;
+                tail.input_epilogue = Some((divisor_bits, swish));
+                fused_writeback_gates.insert(
+                    *wb_id,
+                    (*src, norm_channels / 4, divisor_bits, multiplier_bits),
+                );
+                skipped_views.insert(node.id);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!(
+                "drift-fused-stream-slices count={}",
+                fused_writeback_gates.len()
+            );
         }
     }
     let mut rotary_layouts = HashMap::new();
@@ -1525,6 +1613,55 @@ fn compile_graph(
                 super::visibility::emit_mask(&mut builder, &source, tensor(graph, *output)?, true)?;
             values.insert(*output, mask);
             visibility_bounds.insert(*output, limit.expect("visibility emits one limit"));
+            continue;
+        }
+        if let Some((gate_src, gate_slice, divisor_bits, multiplier_bits)) =
+            fused_writeback_gates.remove(&id)
+        {
+            let output = node
+                .outputs
+                .first()
+                .copied()
+                .flatten()
+                .ok_or_else(|| unsupported(node, "stream writeback missing output"))?;
+            let order = node
+                .attr("order")
+                .and_then(|value| value.as_int())
+                .ok_or_else(|| {
+                    unsupported(node, "stream writeback requires the original operand order")
+                })?;
+            let expected = tensor(graph, output)?;
+            let original = bind_value(
+                graph,
+                &mut builder,
+                &mut values,
+                node.inputs[0].expect("stream writeback original"),
+            )?;
+            let block = bind_value(
+                graph,
+                &mut builder,
+                &mut values,
+                node.inputs[1].expect("stream writeback block"),
+            )?;
+            let gates = bind_value(graph, &mut builder, &mut values, gate_src)?;
+            let second_block = node
+                .inputs
+                .get(3)
+                .copied()
+                .flatten()
+                .map(|id| bind_value(graph, &mut builder, &mut values, id))
+                .transpose()?;
+            let result = super::stream_writeback::emit(
+                &mut builder,
+                &original,
+                &block,
+                &gates,
+                second_block.as_ref(),
+                expected,
+                order,
+                Some((gate_slice, divisor_bits, multiplier_bits)),
+            )?;
+            values.insert(output, result);
             continue;
         }
         if let Some(tail) = stream_tails.remove(&id) {
@@ -5093,6 +5230,7 @@ fn emit(
             second_block,
             expected,
             order,
+            None,
         );
     }
     if crate::packed_matmul::accepts_graph(node) {

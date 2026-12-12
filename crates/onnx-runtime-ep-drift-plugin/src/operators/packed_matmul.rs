@@ -268,6 +268,8 @@ pub(crate) fn emit_graph_with_gate(
             let vec8 = depth / 8;
             let sg_per_slice = if slices >= 512 || vec8 < 64 {
                 1usize
+            } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
+                8
             } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
                 4
             } else if builder.supports_x_workgroup(64)? {
@@ -389,7 +391,9 @@ pub(crate) fn emit_graph_with_gate(
         let slices = columns.div_ceil(4);
         let sg_per_slice = if slices >= 512 || blocks < 32 {
             1usize
-        } else if slices < 128 && blocks >= 64 && builder.supports_x_workgroup(128)? {
+        } else if slices < 128 && blocks >= 256 && builder.supports_x_workgroup(256)? {
+            8
+        } else if slices <= 128 && blocks >= 64 && builder.supports_x_workgroup(128)? {
             4
         } else if builder.supports_x_workgroup(64)? {
             2
