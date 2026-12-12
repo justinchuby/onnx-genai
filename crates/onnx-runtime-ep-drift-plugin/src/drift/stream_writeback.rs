@@ -253,6 +253,186 @@ MAIN_FUNCTION($0) {{
     Ok(out.into_iter().next().expect("one stream writeback output"))
 }
 
+/// Fuse `DriftStreamWriteback` with its immediately following `flat_grouped_rms`
+/// on the updated 4-stream residual (`[1, 1, 1, streams * width]`, `width <= 2048`),
+/// writing both `raw_out` and `norm_out` from one 128-thread-per-stream pass so
+/// the updated stream stays in registers instead of round-tripping through DRAM.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_with_grouped_rms(
+    builder: &mut Builder,
+    original: &Value,
+    block: &Value,
+    gates: &Value,
+    second_block: Option<&Value>,
+    scale: &Value,
+    output: Tensor,
+    norm_output: Tensor,
+    order: i64,
+    gate_slice_fusion: Option<(i32, u32, u32)>,
+    streams: i32,
+    width: i32,
+    epsilon: f32,
+) -> Result<(Value, Value)> {
+    let slices = width / 4;
+    if streams != 4 || width % 4 != 0 || slices > 512 {
+        return Err(super::invalid(
+            "fused stream writeback + grouped RMS requires 4 streams with width <= 2048",
+        ));
+    }
+    let multiply = if order & 2 == 0 {
+        "gate * blk"
+    } else {
+        "blk * gate"
+    };
+    let add = if order & 1 == 0 {
+        "product + orig"
+    } else {
+        "orig + product"
+    };
+    let combine = if second_block.is_some() {
+        "blk += args.second_block.Read(0, 0, s);"
+    } else {
+        ""
+    };
+    let read_gate = if let Some((gate_slice, divisor_bits, multiplier_bits)) = gate_slice_fusion {
+        format!(
+            r#"
+  float4 gate_vec;
+  {{
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float4 divided = args.gates.Read(0, 0, {gate_slice}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+    float4 sig = 1.0f / (1.0f + exp(-divided));
+    gate_vec = sig * ucl::Reinterpret<uint, float>({multiplier_bits}u);
+  }}
+  float gate = gate_vec[stream];"#
+        )
+    } else {
+        "float gate = args.gates.Read(0, 0, 0)[stream];".to_owned()
+    };
+    let stored_scale = scale.storage_view()?;
+    let flat_scale = streams
+        .checked_mul(width)
+        .is_some_and(|total| stored_scale.shape() == [1, 1, 1, total]);
+    let scale_port = if flat_scale { &stored_scale } else { scale };
+    let read_scale = |idx: &str| {
+        if flat_scale {
+            format!("args.scale.Read(0, 0, base + {idx})")
+        } else {
+            format!("args.scale.Read(stream, 0, {idx})")
+        }
+    };
+    let rs0 = read_scale("local");
+    let rs1 = read_scale("local + 128");
+    let rs2 = read_scale("local + 256");
+    let rs3 = read_scale("local + 384");
+    let eps_bits = epsilon.to_bits();
+    let compute_elem = |vname: &str, idx: &str| {
+        format!(
+            r#"if ({idx} < {slices}) {{
+    int s = {idx};
+    float4 blk = args.block.Read(0, 0, s);
+    {combine}
+    float4 orig = args.original.Read(0, 0, base + s);
+    float4 product = {multiply};
+    {vname} = {add};
+    args.output.Write({vname}, 0, 0, base + s);
+    sum += {vname} * {vname};
+  }}"#
+        )
+    };
+    let c0 = compute_elem("v0", "local");
+    let c1 = compute_elem("v1", "local + 128");
+    let c2 = compute_elem("v2", "local + 256");
+    let c3 = compute_elem("v3", "local + 384");
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float partials[4];
+  int local = ucl::GetLocalId<0>();
+  int lane = local % 32;
+  int sg = local / 32;
+  int stream = ucl::GetGroupId<2>();
+  int base = stream * {slices};
+  {read_gate}
+  float4 v0 = float4(0.0f), v1 = float4(0.0f), v2 = float4(0.0f), v3 = float4(0.0f);
+  float4 sum = float4(0.0f);
+  {c0}
+  {c1}
+  {c2}
+  {c3}
+  float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
+  if (lane == 0) partials[sg] = sg_sum;
+  ucl::SyncThreads<WorkGroup, Local>();
+  float total = partials[0] + partials[1] + partials[2] + partials[3];
+  float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({eps_bits}u));
+  float4 inv = ucl::Init<float4>(rms);
+  if (local < {slices}) {{
+    float4 sc = {rs0};
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v0 / inv) * sc;
+    }}
+    args.norm_output.Write(result, 0, 0, base + local);
+  }}
+  if (local + 128 < {slices}) {{
+    float4 sc = {rs1};
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v1 / inv) * sc;
+    }}
+    args.norm_output.Write(result, 0, 0, base + local + 128);
+  }}
+  if (local + 256 < {slices}) {{
+    float4 sc = {rs2};
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v2 / inv) * sc;
+    }}
+    args.norm_output.Write(result, 0, 0, base + local + 256);
+  }}
+  if (local + 384 < {slices}) {{
+    float4 sc = {rs3};
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v3 / inv) * sc;
+    }}
+    args.norm_output.Write(result, 0, 0, base + local + 384);
+  }}
+}}
+"#
+    );
+    let mut ports = vec![
+        (c"original", original),
+        (c"block", block),
+        (c"gates", gates),
+        (c"scale", scale_port),
+    ];
+    ports.extend(second_block.map(|value| (c"second_block", value)));
+    // SAFETY: 4 workgroups (1 per stream) x 128 threads cover all 4*slices
+    // disjoint float4 lanes across both raw and normalized outputs.
+    let mut out = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(c"output", output), (c"norm_output", norm_output)],
+            Some([128, 1, streams as u32]),
+            Some([128, 1, 1]),
+        )?
+    };
+    let norm = out.pop().expect("norm output");
+    let raw = out.pop().expect("raw output");
+    Ok((raw, norm))
+}
+
 pub(super) const MIX_OP: &str = "DriftStreamMix";
 
 pub(super) struct FuseMix;
@@ -655,8 +835,9 @@ impl ProjectionTail {
         let multiplier = (1.0_f32 / streams as f32).to_bits();
         // When a half-precision projection fits in one 32-lane simdgroup
         // (4 streams * 4 channels * 2 partials = 32 lanes), reduce channels
-        // and streams entirely with subgroup shuffles — zero threadgroup
-        // memory, zero barrier, and 4-way parallel exp() + residual loads.
+        // and streams entirely with subgroup shuffles — zero barrier when no
+        // input epilogue is fused, or a single simdgroup_barrier to cache the
+        // epilogue-transformed x once in threadgroup SRAM (16x fewer exp()s).
         let source = if self.dtype != DataType::Uint8
             && threads == 32
             && partials == 2
@@ -667,11 +848,28 @@ impl ProjectionTail {
                 &format!("column * {vectors} + index"),
                 true,
             );
-            let read_x = read_x_expr("index");
+            let (epilogue_cache, read_x) = if self.input_epilogue.is_some() && vectors <= 64 {
+                let compute_i = read_x_expr("i");
+                (
+                    format!(
+                        r#"
+  threadgroup float4 x_sh[{vectors}];
+  for (int i = local; i < {vectors}; i += 32) {{
+    {compute_i}
+    x_sh[i] = x_val;
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);"#
+                    ),
+                    "float4 x_val = x_sh[index];".to_owned(),
+                )
+            } else {
+                (String::new(), read_x_expr("index"))
+            };
             format!(
                 r#"
 MAIN_FUNCTION($0) {{
   int local = ucl::GetLocalId<0>();
+  {epilogue_cache}
   int part = local & 1;
   int stream = local >> 3;
   int channel = (local >> 1) & 3;
@@ -701,6 +899,84 @@ MAIN_FUNCTION($0) {{
   float4 s3 = simd_shuffle(contribution, 24u);
   if (local == 0) {{
     float4 sum = ((contribution + s1) + s2) + s3;
+    float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
+    args.output.Write(result, 0, 0, slice);
+  }}
+}}
+"#
+            )
+        } else if self.dtype == DataType::Uint8
+            && streams == 4
+            && partials == 8
+            && threads == 128
+            && vectors <= 64
+        {
+            // 4 simdgroups (1 per stream): each simdgroup covers 4 channels x 8
+            // Q8_0 blocks, caches epilogue-transformed x once in threadgroup SRAM
+            // (16x fewer exp()s), gathers all 4 channel logits via intra-simdgroup
+            // shuffles, and evaluates all 4 stream gates + residual reads in parallel.
+            let blocks = self.depth / 32;
+            let (x_cache, read_x_word) = if self.input_epilogue.is_some() {
+                let compute_i = read_x_expr("i");
+                (
+                    format!(
+                        r#"
+  threadgroup float4 x_sh[{vectors}];
+  if (local < {vectors}) {{
+    int i = local;
+    {compute_i}
+    x_sh[i] = x_val;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();"#
+                    ),
+                    "float4 x_val = x_sh[block * 8 + word];".to_owned(),
+                )
+            } else {
+                (
+                    String::new(),
+                    "float4 x_val = args.x.Read(0, 0, block * 8 + word);".to_owned(),
+                )
+            };
+            format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 stream_sum[4];
+  int local = ucl::GetLocalId<0>();
+  {x_cache}
+  int part = local & 7;
+  int stream = local >> 5;
+  int channel = (local >> 3) & 3;
+  int slice = ucl::GetGlobalId<2>();
+  int column = stream * {width} + slice * 4 + channel;
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  device const Q8Block* blocks =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle()) + column * {blocks};
+  float total = 0.0f;
+  for (int block = part; block < {blocks}; block += 8) {{
+    device const Q8Block& entry = blocks[block];
+    float block_dot = 0.0f;
+    for (int word = 0; word < 8; ++word) {{
+      {read_x_word}
+      block_dot += dot(x_val, float4(entry.values[word]));
+    }}
+    total = fma(float(entry.scale), block_dot, total);
+  }}
+  total += ucl::SubGroupShuffleDown(total, 4u);
+  total += ucl::SubGroupShuffleDown(total, 2u);
+  total += ucl::SubGroupShuffleDown(total, 1u);
+  float l0 = total;
+  float l1 = ucl::SubGroupShuffleDown(total, 8u);
+  float l2 = ucl::SubGroupShuffleDown(total, 16u);
+  float l3 = ucl::SubGroupShuffleDown(total, 24u);
+  if ((local & 31) == 0) {{
+    float4 logits = float4(l0, l1, l2, l3);
+    float4 gate = 1.0f / (1.0f + exp(-logits));
+    float4 residual = args.residual.Read(0, 0, stream * args.output.Slices() + slice);
+    stream_sum[stream] = {product};
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {{
+    float4 sum = ((stream_sum[0] + stream_sum[1]) + stream_sum[2]) + stream_sum[3];
     float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
     args.output.Write(result, 0, 0, slice);
   }}

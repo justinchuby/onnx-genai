@@ -887,6 +887,18 @@ pub(crate) fn score_softmax_value_decode(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
+    let stored_query = query.storage_view()?;
+    let width_major_query = b == 1 && q == 1 && stored_query.shape() == [1, 1, heads, depth];
+    let query_port = if width_major_query {
+        stored_query
+    } else {
+        query
+    };
+    let read_query = if width_major_query {
+        "args.query.Read(y, 0, d, 0)"
+    } else {
+        "args.query.Read(0, y, d, 0)"
+    };
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
@@ -926,7 +938,7 @@ MAIN_FUNCTION($0) {{
     float4 score = float4(0.0f);
     if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
       for (int d = 0; d < args.query.Slices(); ++d) {{
-        float4 q = args.query.Read(0, y, d, 0) * {root_scale};
+        float4 q = {read_query} * {root_scale};
         #pragma unroll
         for (int lane = 0; lane < 4; ++lane) {{
           if (visible[lane] != 0) {{
@@ -1015,7 +1027,7 @@ MAIN_FUNCTION($0) {{
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
     // One workgroup owns one head, and each active lane writes one output slice.
     let mut inputs = vec![
-        (c"query", &query),
+        (c"query", &query_port),
         (c"key", &key),
         (c"mask", &mask),
         (c"values", &value),

@@ -1513,6 +1513,7 @@ fn compile_graph(
     let mut q8_gated_projs = HashMap::new();
     let mut q8_split_gates = HashMap::new();
     let mut q8_kv_pairs = HashMap::new();
+    let mut q8_input_gated_projs: HashMap<NodeId, Q8VectorInputGate> = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if skipped_views.contains(&node.id) || gated_norms.contains_key(&node.id) {
@@ -1614,13 +1615,24 @@ fn compile_graph(
                 );
             }
         }
+        for &nid in &order {
+            let proj = graph.node(nid);
+            if q8_split_gates.contains_key(&nid) || q8_kv_pairs.contains_key(&nid) {
+                continue;
+            }
+            if let Some(ig) = match_q8_vector_input_gate(graph, proj, &skipped_views) {
+                skipped_views.extend(ig.skipped.iter().copied());
+                q8_input_gated_projs.insert(nid, ig);
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} input_gated={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
                 q8_kv_pairs.len(),
+                q8_input_gated_projs.len(),
             );
         }
     }
@@ -1644,6 +1656,7 @@ fn compile_graph(
         }
     }
     let mut flat_norms = HashMap::new();
+    let mut fused_wb_rms: HashMap<NodeId, FlatStreamRms> = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if let Some(fusion) = match_flat_stream_rms(graph, node)
@@ -1657,8 +1670,109 @@ fn compile_graph(
                 flat_norms.insert(node.id, fusion);
             }
         }
+        // Fuse `DriftStreamWriteback` with an immediately following `flat_grouped_rms`
+        // consuming its updated 4-stream residual (`[1, 1, 1, 4 * width]`, `width <= 2048`).
+        if builder.supports_x_workgroup(128)? {
+            let order_pos: HashMap<NodeId, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(idx, &nid)| (nid, idx))
+                .collect();
+            let mut matched_flats = Vec::new();
+            for (&flat_id, fusion) in &flat_norms {
+                if fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048 {
+                    continue;
+                }
+                let Some(wb_id) = graph.value(fusion.input).producer else {
+                    continue;
+                };
+                let Some(&wb_pos) = order_pos.get(&wb_id) else {
+                    continue;
+                };
+                if skipped_views.contains(&wb_id) || fused_wb_rms.contains_key(&wb_id) {
+                    continue;
+                }
+                let wb = graph.node(wb_id);
+                if wb.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                    || wb.op_type != super::stream_writeback::OP
+                    || wb.version != Some(1)
+                    || wb.outputs.as_slice() != [Some(fusion.input)]
+                {
+                    continue;
+                }
+                let Ok(wb_tensor) = tensor(graph, fusion.input) else {
+                    continue;
+                };
+                if wb_tensor.shape() != [1, 1, 1, fusion.streams * fusion.width] {
+                    continue;
+                }
+                let Ok(norm_tensor) = tensor(graph, fusion.output) else {
+                    continue;
+                };
+                if norm_tensor.shape() != wb_tensor.shape() {
+                    continue;
+                }
+                if wb
+                    .input_values()
+                    .any(|vid| graph.value(vid).dtype != DataType::Float32)
+                {
+                    continue;
+                }
+                // Ensure `scale` is available before `wb_id`: either already ready in
+                // topological order, or a constant-shape Reshape of an already-ready
+                // flat/grouped weight (whose storage_view emit_with_grouped_rms reads directly).
+                let scale_ready = |vid: ValueId| -> bool {
+                    match graph.value(vid).producer {
+                        None => true,
+                        Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < wb_pos),
+                    }
+                };
+                let (effective_scale, skip_scale_reshape) = if scale_ready(fusion.scale) {
+                    (fusion.scale, None)
+                } else if let Some(spid) = graph.value(fusion.scale).producer
+                    && !skipped_views.contains(&spid)
+                {
+                    let sn = graph.node(spid);
+                    if sn.is_default_domain()
+                        && sn.op_type == "Reshape"
+                        && sn.overload.is_empty()
+                        && !sn.has_runtime_artifact()
+                        && let [Some(raw_scale), Some(sh)] = sn.inputs.as_slice()
+                        && graph.is_constant_initializer(*sh)
+                        && graph.value(*raw_scale).dtype == DataType::Float32
+                        && scale_ready(*raw_scale)
+                        && let Ok(rt) = tensor(graph, *raw_scale)
+                        && (rt.shape() == [1, 1, 1, fusion.streams * fusion.width]
+                            || rt.shape() == [1, 1, fusion.streams, fusion.width])
+                    {
+                        let private_scale = !graph.outputs.contains(&fusion.scale)
+                            && graph.uses(fusion.scale).as_slice() == [(fusion.norm, 1)];
+                        (*raw_scale, private_scale.then_some(spid))
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                matched_flats.push((flat_id, wb_id, effective_scale, skip_scale_reshape));
+            }
+            for (flat_id, wb_id, effective_scale, skip_scale_reshape) in matched_flats {
+                if let Some(mut fusion) = flat_norms.remove(&flat_id) {
+                    fusion.scale = effective_scale;
+                    skipped_views.insert(flat_id);
+                    if let Some(spid) = skip_scale_reshape {
+                        skipped_views.insert(spid);
+                    }
+                    fused_wb_rms.insert(wb_id, fusion);
+                }
+            }
+        }
         if graph_timer().is_some() {
-            eprintln!("drift-flat-stream-rms count={}", flat_norms.len());
+            eprintln!(
+                "drift-flat-stream-rms standalone={} fused_with_writeback={}",
+                flat_norms.len(),
+                fused_wb_rms.len()
+            );
         }
     }
     let mut visibility_bounds = HashMap::new();
@@ -1698,9 +1812,9 @@ fn compile_graph(
             visibility_bounds.insert(*output, limit.expect("visibility emits one limit"));
             continue;
         }
-        if let Some((gate_src, gate_slice, divisor_bits, multiplier_bits)) =
-            fused_writeback_gates.remove(&id)
-        {
+        let wb_gate_fusion = fused_writeback_gates.remove(&id);
+        let wb_rms_fusion = fused_wb_rms.remove(&id);
+        if wb_gate_fusion.is_some() || wb_rms_fusion.is_some() {
             let output = node
                 .outputs
                 .first()
@@ -1726,7 +1840,21 @@ fn compile_graph(
                 &mut values,
                 node.inputs[1].expect("stream writeback block"),
             )?;
-            let gates = bind_value(graph, &mut builder, &mut values, gate_src)?;
+            let (gates, gate_slice_opt) = match wb_gate_fusion {
+                Some((gate_src, gate_slice, divisor_bits, multiplier_bits)) => (
+                    bind_value(graph, &mut builder, &mut values, gate_src)?,
+                    Some((gate_slice, divisor_bits, multiplier_bits)),
+                ),
+                None => (
+                    bind_value(
+                        graph,
+                        &mut builder,
+                        &mut values,
+                        node.inputs[2].expect("stream writeback gates"),
+                    )?,
+                    None,
+                ),
+            };
             let second_block = node
                 .inputs
                 .get(3)
@@ -1734,17 +1862,47 @@ fn compile_graph(
                 .flatten()
                 .map(|id| bind_value(graph, &mut builder, &mut values, id))
                 .transpose()?;
-            let result = super::stream_writeback::emit(
-                &mut builder,
-                &original,
-                &block,
-                &gates,
-                second_block.as_ref(),
-                expected,
-                order,
-                Some((gate_slice, divisor_bits, multiplier_bits)),
-            )?;
-            values.insert(output, result);
+            if let Some(rms) = wb_rms_fusion {
+                let norm_node = graph.node(rms.norm);
+                let rank = logical_shape(graph, norm_node.inputs[0].unwrap())?.len();
+                let spec = crate::layer_normalization::Spec::rms(
+                    norm_node,
+                    graph.effective_opset(norm_node).unwrap_or(0),
+                    rank,
+                )
+                .expect("matched grouped RMSNormalization");
+                let scale = bind_value(graph, &mut builder, &mut values, rms.scale)?;
+                let norm_expected = tensor(graph, rms.output)?;
+                let (raw_val, rms_val) = super::stream_writeback::emit_with_grouped_rms(
+                    &mut builder,
+                    &original,
+                    &block,
+                    &gates,
+                    second_block.as_ref(),
+                    &scale,
+                    expected,
+                    norm_expected,
+                    order,
+                    gate_slice_opt,
+                    rms.streams,
+                    rms.width,
+                    spec.epsilon_value(),
+                )?;
+                values.insert(output, raw_val);
+                values.insert(rms.output, rms_val);
+            } else {
+                let result = super::stream_writeback::emit(
+                    &mut builder,
+                    &original,
+                    &block,
+                    &gates,
+                    second_block.as_ref(),
+                    expected,
+                    order,
+                    gate_slice_opt,
+                )?;
+                values.insert(output, result);
+            }
             continue;
         }
         if let Some(tail) = stream_tails.remove(&id) {
@@ -2064,8 +2222,32 @@ MAIN_FUNCTION($0) {{
                 subgroup,
                 None,
                 Some(&gate_scalar),
+                None,
             )?;
             values.insert(gated.output, result);
+            continue;
+        }
+        if let Some(ig) = q8_input_gated_projs.remove(&id) {
+            let input_shape = logical_shape(graph, ig.mul_output)?;
+            let weight_shape = logical_shape(graph, ig.weights)?;
+            let output_shape = logical_shape(graph, ig.output)?;
+            let activation = bind_value(graph, &mut builder, &mut values, ig.activation)?;
+            let gate = bind_value(graph, &mut builder, &mut values, ig.gate)?;
+            let weights = bind_value(graph, &mut builder, &mut values, ig.weights)?;
+            let result = crate::packed_matmul::emit_graph_with_gate(
+                &mut builder,
+                node,
+                &activation,
+                &weights,
+                &input_shape,
+                (DataType::Uint8, &weight_shape),
+                &output_shape,
+                subgroup,
+                None,
+                None,
+                Some(&gate),
+            )?;
+            values.insert(ig.output, result);
             continue;
         }
         if let Some(fusion) = gated_norms.remove(&id) {
@@ -5044,6 +5226,156 @@ fn match_q8_split_gate(
         out1,
         out1_flat,
         apply_sigmoid,
+        skipped: to_skip,
+    })
+}
+
+struct Q8VectorInputGate {
+    activation: ValueId,
+    gate: ValueId,
+    mul_output: ValueId,
+    weights: ValueId,
+    output: ValueId,
+    skipped: Vec<NodeId>,
+}
+
+/// Match single-row Q8_0 `PackedMatMul(Mul(x, gate), W)` (e.g. QSA
+/// `o_proj(Reshape(Transpose(attn_out)) * sigmoid(gate))`) so the elementwise
+/// vector gate and optional layout-only reshape/transpose fuse directly into
+/// the Q8_0 GEMV input read.
+fn match_q8_vector_input_gate(
+    graph: &Graph,
+    proj: &Node,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Q8VectorInputGate> {
+    if skipped.contains(&proj.id)
+        || proj.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+        || proj.op_type != onnx_runtime_ir::packed_matmul::OP
+        || proj.version != Some(1)
+    {
+        return None;
+    }
+    let meta = onnx_runtime_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+    let &[n, k] = meta.shape() else {
+        return None;
+    };
+    if meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q8_0
+        || meta.dtype() != DataType::Float32
+        || k / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+        || !n.is_multiple_of(4)
+    {
+        return None;
+    }
+    let ([Some(mul_out), Some(weights)], [Some(output)]) =
+        (proj.inputs.as_slice(), proj.outputs.as_slice())
+    else {
+        return None;
+    };
+    if graph.value(*weights).dtype != DataType::Uint8
+        || graph.value(*mul_out).dtype != DataType::Float32
+        || graph.value(*output).dtype != DataType::Float32
+        || graph.outputs.contains(mul_out)
+        || graph.value(*mul_out).is_graph_input
+        || graph.uses(*mul_out).as_slice() != [(proj.id, 0)]
+    {
+        return None;
+    }
+    let mul_shape = logical_shape(graph, *mul_out).ok()?;
+    let (&depth, prefix) = mul_shape.split_last()?;
+    if depth != k || onnx_runtime_ir::checked_numel(prefix) != Some(1) {
+        return None;
+    }
+    let mul_id = graph.value(*mul_out).producer?;
+    if skipped.contains(&mul_id) {
+        return None;
+    }
+    let mul = graph.node(mul_id);
+    if !mul.is_default_domain()
+        || mul.op_type != "Mul"
+        || !mul.overload.is_empty()
+        || mul.has_runtime_artifact()
+        || !mul.attributes.is_empty()
+    {
+        return None;
+    }
+    let ([Some(a), Some(b)], [Some(mo)]) = (mul.inputs.as_slice(), mul.outputs.as_slice()) else {
+        return None;
+    };
+    if *mo != *mul_out
+        || graph.value(*a).dtype != DataType::Float32
+        || graph.value(*b).dtype != DataType::Float32
+        || logical_shape(graph, *a).ok().as_deref() != Some(mul_shape.as_slice())
+        || logical_shape(graph, *b).ok().as_deref() != Some(mul_shape.as_slice())
+    {
+        return None;
+    }
+    let try_unwrap_view =
+        |val: ValueId, consumer: NodeId, slot: u32| -> Option<(ValueId, Vec<NodeId>)> {
+            if graph.outputs.contains(&val)
+                || graph.value(val).is_graph_input
+                || graph.uses(val).as_slice() != [(consumer, slot)]
+            {
+                return None;
+            }
+            let nid = graph.value(val).producer?;
+            if skipped.contains(&nid) {
+                return None;
+            }
+            let n = graph.node(nid);
+            if !n.is_default_domain()
+                || n.op_type != "Reshape"
+                || !n.overload.is_empty()
+                || n.has_runtime_artifact()
+            {
+                return None;
+            }
+            let [Some(src), Some(shape_init)] = n.inputs.as_slice() else {
+                return None;
+            };
+            if !graph.is_constant_initializer(*shape_init) {
+                return None;
+            }
+            let mut extra = vec![nid];
+            let mut cur = *src;
+            // Also unwrap a private no-op Transpose([0, 2, 1, 3]) on [1, H, 1, D] <-> [1, 1, H, D].
+            if !graph.outputs.contains(&cur)
+                && !graph.value(cur).is_graph_input
+                && graph.uses(cur).as_slice() == [(nid, 0)]
+                && let Some(tid) = graph.value(cur).producer
+                && !skipped.contains(&tid)
+            {
+                let tn = graph.node(tid);
+                if tn.is_default_domain()
+                    && tn.op_type == "Transpose"
+                    && tn.overload.is_empty()
+                    && !tn.has_runtime_artifact()
+                    && tn.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
+                    && let [Some(tsrc)] = tn.inputs.as_slice()
+                    && let Ok(ts) = logical_shape(graph, *tsrc)
+                    && matches!(ts.as_slice(), [1, _, 1, _] | [1, 1, _, _])
+                {
+                    extra.push(tid);
+                    cur = *tsrc;
+                }
+            }
+            Some((cur, extra))
+        };
+    let mut to_skip = vec![mul_id];
+    let (activation, gate) = if let Some((inner, extra)) = try_unwrap_view(*a, mul_id, 0) {
+        to_skip.extend(extra);
+        (inner, *b)
+    } else if let Some((inner, extra)) = try_unwrap_view(*b, mul_id, 1) {
+        to_skip.extend(extra);
+        (inner, *a)
+    } else {
+        (*a, *b)
+    };
+    Some(Q8VectorInputGate {
+        activation,
+        gate,
+        mul_output: *mul_out,
+        weights: *weights,
+        output: *output,
         skipped: to_skip,
     })
 }

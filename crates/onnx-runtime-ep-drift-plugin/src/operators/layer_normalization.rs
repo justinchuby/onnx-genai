@@ -72,6 +72,10 @@ pub(super) struct Spec {
 }
 
 impl Spec {
+    pub(crate) fn epsilon_value(&self) -> f32 {
+        self.epsilon
+    }
+
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
         if opset < 17
             || !matches!(
