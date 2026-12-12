@@ -636,8 +636,8 @@ MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int4 input = args.source.Read(row, 0, slice);
-  float4 result = ucl::Convert<float4>(input);
+  int4 source_lanes = args.source.Read(row, 0, slice);
+  float4 result = ucl::Convert<float4>(source_lanes);
   args.output.Write(result, row, 0, slice);
 }
 "#;
@@ -647,8 +647,8 @@ MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  float4 input = args.source.Read(row, 0, slice);
+  float4 source_lanes = args.source.Read(row, 0, slice);
   float norm = args.norm.Read(row, 0, 0).x;
-  args.output.Write(norm == 0.0f ? input : input / norm, row, 0, slice);
+  args.output.Write(norm == 0.0f ? source_lanes : source_lanes / norm, row, 0, slice);
 }
 "#;

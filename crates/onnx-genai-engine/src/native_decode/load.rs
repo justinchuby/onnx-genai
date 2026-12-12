@@ -1372,6 +1372,8 @@ impl NativeDecodeSession {
             last_conditioning: None,
             uses_decode_pool,
             has_plugin_fused,
+            #[cfg(target_os = "macos")]
+            retained_host_kv_allocator: None,
             position_rank,
             position_dtype,
             decode_inline: DecodeInlineState::Untried,

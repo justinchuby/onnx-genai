@@ -708,8 +708,8 @@ pub(crate) fn unsupported_reason(
                 ));
             }
         }
-        for index in 0..node.inputs.len() {
-            if node.inputs[index].is_none() {
+        for (index, input) in node.inputs.iter().enumerate() {
+            if input.is_none() {
                 continue;
             }
             if let Some(layout) = input_layouts.get(index)

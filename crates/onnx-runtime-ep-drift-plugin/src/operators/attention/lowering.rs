@@ -873,6 +873,7 @@ pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
 }
 
 /// Single-query attention with scores and probabilities in workgroup storage.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn score_softmax_value_decode(
     builder: &mut crate::drift::builder::Builder,
     query: crate::drift::builder::Value,

@@ -607,6 +607,7 @@ fn conv_input_prefix(graph: &Graph, slice: &Node) -> Option<(NodeId, NodeId, Val
 }
 
 // A single-token convolution transposes only unit axes before its channel slices.
+#[allow(clippy::type_complexity)]
 fn conv_channel_parts(
     graph: &Graph,
     output: ValueId,
@@ -906,7 +907,7 @@ fn compile_graph(
         let mut candidate = graph.clone();
         let context = PassContext::new();
         if fuse_packed {
-            PackedMatMulFusion::selecting(|node| crate::packed_matmul::accepts_graph(node))
+            PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut candidate, &context)
                 .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
             QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts)
@@ -3962,8 +3963,7 @@ fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
         || !graph
             .effective_opset(sigmoid)
             .is_some_and(|version| version >= 6)
-        || channels < 4
-        || channels > 2048
+        || !(4..=2048).contains(&channels)
         || channels % 4 != 0
     {
         return None;
@@ -4001,6 +4001,7 @@ fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
 // Recognize a swap of two adjacent head axes followed by a flatten. The
 // packed dot can read each vector from the original head and lane.
 /// Match a private permutation of a sigmoid gate consumed by an elementwise product.
+#[allow(clippy::type_complexity)]
 fn permuted_sigmoid_gate(
     graph: &Graph,
     mul: &Node,

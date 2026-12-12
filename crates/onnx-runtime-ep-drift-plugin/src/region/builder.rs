@@ -930,7 +930,6 @@ pub(crate) enum LayoutPrimitive {
     Softmax,
     ChannelMean,
     Shrink(Threshold),
-    Tile(Shape),
 }
 
 pub(crate) fn layout(
@@ -952,7 +951,6 @@ pub(crate) fn layout(
         LayoutPrimitive::Axis(op, geometry) => {
             super::axis_layout::emit(&mut builder, input, op, geometry)?
         }
-        LayoutPrimitive::Tile(output) => builder.tile(input, output)?,
     };
     builder.finish(&[result])
 }
@@ -1019,28 +1017,6 @@ pub(crate) fn transposed_half_matrix(
         shader,
     )?;
     let result = builder.batched_matmul(x, rhs, output)?;
-    builder.finish(&[result])
-}
-
-/// Compile a shader whose 32-wide subgroup produces four output channels.
-pub(crate) fn subgroup_matrix(
-    api: &Api,
-    activation: Shape,
-    weights: Shape,
-    output: Shape,
-    source: &str,
-) -> Result<crate::drift::HostExecutable> {
-    let mut builder = Builder::new(api)?;
-    // SAFETY: the activation is a runtime input and has no borrowed constant.
-    let activation = unsafe { builder.input(activation, None)? };
-    let weights = builder.word_input(weights)?;
-    let grid = [32, output[2], (output[3] - 1) / 4 + 1];
-    let result = builder.subgroup_shader(
-        [(c"x", activation), (c"weights", weights)],
-        output,
-        grid,
-        source,
-    )?;
     builder.finish(&[result])
 }
 
@@ -1341,6 +1317,7 @@ pub(crate) struct ShaderFanout<'a> {
     pub source: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fixed_shader_graph(
     api: &Api,
     ports: &[ShaderPort<'_>],
@@ -1617,6 +1594,7 @@ pub(crate) fn append_packed_projection_chain(
 }
 
 /// Compile a shader with FP32 activation rows and two word-buffer inputs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn packed_projection(
     api: &Api,
     subgroup: bool,
@@ -2106,7 +2084,6 @@ mod tests {
         Transpose(u32, Shape),
         Tile(u32, Shape),
         Elementwise(u32, u32, u32),
-        Concat(u32, Vec<u32>),
         InputWords(Shape),
         FullyConnected(u32, u32, Vec<f32>),
         BatchedMatMul(u32, u32),

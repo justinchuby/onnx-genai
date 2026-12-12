@@ -382,7 +382,7 @@ impl Kernel for LinearModel {
             let status = unsafe {
                 graph
                     .handle
-                    .run(&[source.as_ptr().cast()], &destinations, &mut error_buffer)
+                    .run(&[source.as_ptr().cast()], destinations, &mut error_buffer)
             };
             if status == 0 {
                 Ok(())
@@ -873,6 +873,7 @@ fn binary_scores(builder: &mut Builder<'_>, data: Value, kind: i32, svm: bool) -
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kernel_scores(
     builder: &mut Builder<'_>,
     input: Value,
