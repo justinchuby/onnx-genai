@@ -1207,6 +1207,7 @@ impl NativeDecodeSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with_shared_state(
         session: &mut InferenceSession,
         bindings: &[(&str, &Tensor)],
@@ -1332,6 +1333,7 @@ impl NativeDecodeSession {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_cpu_step(
         &mut self,
         token_ids: &[TokenId],
