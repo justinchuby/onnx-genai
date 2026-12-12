@@ -256,6 +256,41 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Maximum compact Host verification rows certified by this exact plan.
+    pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
+        type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
+        type Query = unsafe extern "C" fn(
+            *const ort::OrtNodeComputeInfo,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            BoundExtent,
+        ) -> u32;
+        self.shared.dynamic_output_dtypes.as_ref()?;
+        let input = CString::new(input).ok()?;
+        let output = CString::new(output).ok()?;
+        let positions = CString::new(positions).ok()?;
+        // SAFETY: the compute info and optional symbol belong to the same
+        // pinned image. Names are borrowed only for this query.
+        let rows = unsafe {
+            let query = self
+                .shared
+                .runtime
+                .lib
+                .library()
+                .get::<Query>(b"nxrt_query_host_kv_tail_v1\0")
+                .ok()?;
+            query(
+                self.shared.info,
+                input.as_ptr(),
+                output.as_ptr(),
+                positions.as_ptr(),
+                super::host::bound_output_extent,
+            )
+        };
+        (rows != 0).then_some(rows)
+    }
+
     /// Cold cached inventory from this actual compiled compute-info. Missing
     /// or unknown plugin declarations cannot certify portable snapshot/restore.
     pub fn require_stateless_semantic_inventory(&self) -> Result<()> {

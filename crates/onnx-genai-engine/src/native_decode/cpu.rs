@@ -77,6 +77,68 @@ pub(crate) enum NativeCpuDecodeResult {
     Token(TokenId),
 }
 
+pub(crate) struct NativeCpuVerifyTail<'draft> {
+    origin: Arc<()>,
+    history: past_state::NativePastVersion,
+    base: usize,
+    draft: &'draft [TokenId],
+    tails: Vec<VerifyTailBinding>,
+    replacements: Vec<(String, Tensor)>,
+    conditioning: Option<NativeConditioningOutputs>,
+}
+
+struct VerifyTailBinding {
+    past: String,
+    heads: usize,
+    capacity: usize,
+    row_bytes: usize,
+    bytes: Vec<u8>,
+}
+
+impl VerifyTailBinding {
+    fn publish(&self, history: &mut [u8], base: usize, rows: usize, accepted: usize) {
+        for head in 0..self.heads {
+            let dst = (head * self.capacity + base) * self.row_bytes;
+            let src = head * rows * self.row_bytes;
+            let len = accepted * self.row_bytes;
+            history[dst..dst + len].copy_from_slice(&self.bytes[src..src + len]);
+        }
+    }
+}
+
+impl NativeCpuVerifyTail<'_> {
+    fn needs_prefix_replay(&self, accepted: usize) -> bool {
+        accepted > 0
+            && accepted < self.draft.len()
+            && (!self.replacements.is_empty() || self.conditioning.is_some())
+    }
+
+    fn verify_positions(positions: &Tensor, base: usize, rows: usize) -> bool {
+        if positions.shape != [1, rows] {
+            return false;
+        }
+        let Ok(bytes) = positions.try_as_host_bytes() else {
+            return false;
+        };
+        let matches = |(index, position): (usize, i64)| {
+            usize::try_from(position).ok() == base.checked_add(index)
+        };
+        match positions.dtype {
+            DataType::Int32 => bytes
+                .chunks_exact(4)
+                .map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap())))
+                .enumerate()
+                .all(matches),
+            DataType::Int64 => bytes
+                .chunks_exact(8)
+                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                .enumerate()
+                .all(matches),
+            _ => false,
+        }
+    }
+}
+
 /// Default persistent CPU KV cache capacity (sequence positions) when the
 /// `ONNX_GENAI_CPU_KV_MAX_LEN` override is unset. Matches the CUDA default.
 pub(crate) const DEFAULT_CPU_KV_MAX_LEN: usize = 4096;
@@ -803,6 +865,355 @@ impl CpuKvBindingGeometry {
 }
 
 impl NativeDecodeSession {
+    /// No committed state changes until the caller accepts a prefix.
+    pub(crate) fn stage_cpu_verify_tail<'draft>(
+        &mut self,
+        draft: &'draft [TokenId],
+        base: usize,
+    ) -> anyhow::Result<Option<(LogitsBatch, NativeCpuVerifyTail<'draft>)>> {
+        let rows = draft.len();
+        if rows == 0
+            || base != self.current_len
+            || self.cuda.is_some()
+            || self.cpu_kv.is_some()
+            || !self.compressed_state.is_empty()
+            || self.has_request_static_inputs()
+            || self.has_eager_step_inputs()
+            || !self.session.device_id().is_host_accessible()
+        {
+            return Ok(None);
+        }
+        let Some(history) = self.past.version() else {
+            return Ok(None);
+        };
+        let Some(position_name) = self.step_input_name(NativeStepInputSource::PositionIds) else {
+            return Ok(None);
+        };
+        let total = base.checked_add(rows).context(
+            "Native verification exceeds the Host position range; reduce the draft width",
+        )?;
+        let mut plans = Vec::new();
+        for (present, past) in &self.present_to_past {
+            let Some(state) = self.state_bindings.get(past) else {
+                return Ok(None);
+            };
+            let Some(tensor) = self.past.get(past) else {
+                return Ok(None);
+            };
+            let limit = match state.verify_state {
+                state_bindings::VerifyState::CompactKv(limit) => limit as usize,
+                state_bindings::VerifyState::WholeReplacement => continue,
+                state_bindings::VerifyState::Unsupported => {
+                    tracing::debug!(
+                        past,
+                        present,
+                        "compact Native KV verification declined: state has neither a proven compact contract nor a declared whole-replacement carry"
+                    );
+                    return Ok(None);
+                }
+            };
+            let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
+                return Ok(None);
+            };
+            if rows > limit
+                || total > capacity
+                || rows >= capacity
+                || heads == 0
+                || width == 0
+                || tensor.dtype != DataType::Float16
+                || tensor.device() != self.session.device_id()
+            {
+                tracing::debug!(
+                    past,
+                    present,
+                    rows,
+                    base,
+                    capacity,
+                    limit,
+                    "compact Native KV verification declined: compiled contract or physical bounds do not cover this append"
+                );
+                return Ok(None);
+            }
+            let Ok(bytes) = tensor.try_as_host_bytes() else {
+                return Ok(None);
+            };
+            if !(bytes.as_ptr() as usize).is_multiple_of(2)
+                || onnx_runtime_ir::checked_expected_bytes(tensor.dtype, &tensor.shape)
+                    != Some(bytes.len())
+            {
+                return Ok(None);
+            }
+            plans.push((past.clone(), present.clone(), heads, capacity, width));
+        }
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        let owned = self.prepare_cpu_step_inputs(draft, base, total, &[], false)?;
+        let positions = owned
+            .iter()
+            .find(|(name, _)| name == position_name)
+            .map(|(_, tensor)| tensor);
+        if !positions
+            .is_some_and(|positions| NativeCpuVerifyTail::verify_positions(positions, base, rows))
+        {
+            tracing::debug!(
+                "compact Native KV verification declined: position input '{position_name}' does not name a contiguous append at {base}"
+            );
+            return Ok(None);
+        }
+        let inputs = owned
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+            .chain(
+                self.past
+                    .iter()
+                    .map(|(name, owner)| (name.as_str(), &***owner)),
+            )
+            .collect::<Vec<_>>();
+        let inputs = scoped_native_host_inputs(&inputs)?;
+        let mut outputs = Vec::with_capacity(plans.len());
+        for (_, present, heads, _, width) in &plans {
+            let shape = vec![1, *heads, rows, *width];
+            let output = self
+                .session
+                .allocate_device_output_binding(
+                    present.clone(),
+                    DataType::Float16,
+                    shape.clone(),
+                    shape,
+                )
+                .context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?;
+            outputs.push(output);
+        }
+        let forward = crate::execution_metrics::ForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(rows),
+            crate::execution_metrics::SequenceLength(total),
+            crate::execution_metrics::ForwardRows(1),
+        );
+        let result = self.session.run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+            .context("run Native compact KV verification; committed history was not lent for writing, recreate the provider if completion failed")?;
+        forward.completed();
+        let mut tails = Vec::with_capacity(plans.len());
+        let mut replacements = Vec::new();
+        let mut logits = None;
+        let mut hidden = std::collections::BTreeMap::new();
+        for (meta, tensor) in self.session.outputs().iter().zip(result) {
+            if let Some(index) = plans
+                .iter()
+                .position(|(_, present, ..)| present == &meta.name)
+            {
+                anyhow::ensure!(
+                    tensor.is_none(),
+                    "compact Native KV output '{}' returned a separate tensor; fix the provider's v1 bound output implementation",
+                    meta.name
+                );
+                let (past, _, heads, capacity, width) = &plans[index];
+                let bytes = outputs[index].read_bytes().with_context(|| {
+                    format!(
+                        "read completed compact Native KV output '{}'; discard this verification",
+                        meta.name
+                    )
+                })?;
+                anyhow::ensure!(
+                    onnx_runtime_ir::checked_expected_bytes(
+                        DataType::Float16,
+                        &[1, *heads, rows, *width]
+                    ) == Some(bytes.len()),
+                    "compact Native KV output '{}' does not cover exactly {rows} draft rows; fix the provider's v1 output geometry",
+                    meta.name
+                );
+                tails.push(VerifyTailBinding {
+                    past: past.clone(),
+                    heads: *heads,
+                    capacity: *capacity,
+                    row_bytes: *width * 2,
+                    bytes,
+                });
+                continue;
+            }
+            let Some(tensor) = tensor else {
+                bail!(
+                    "compact Native verification omitted output '{}'; return every unbound graph output",
+                    meta.name
+                );
+            };
+            if meta.name == self.logits {
+                logits = Some(tensor);
+            } else if self.conditioning_outputs.contains(&meta.name) {
+                hidden.insert(meta.name.clone(), tensor);
+            } else if let Some(past) = self.present_to_past.get(&meta.name) {
+                let state = self
+                    .state_bindings
+                    .get(past)
+                    .expect("all pairs preflighted");
+                state.validate_shape(past, tensor.dtype, &tensor.shape, total)?;
+                state.validate_transition(past, &self.past[past].shape, &tensor.shape)?;
+                replacements.push((past.clone(), tensor));
+            }
+        }
+        anyhow::ensure!(
+            tails.len() == plans.len(),
+            "compact Native verification omitted a KV binding; return all compiled outputs"
+        );
+        let old_conditioning = self.last_conditioning.take();
+        let result = self.finalize_cpu_logits_and_hidden(
+            logits,
+            hidden,
+            false,
+            NativeCpuForwardPurpose::Generation,
+        );
+        let conditioning = std::mem::replace(&mut self.last_conditioning, old_conditioning);
+        let NativeCpuDecodeResult::Logits(logits) = result? else {
+            unreachable!("compact verification requests all logits");
+        };
+        Ok(Some((
+            logits,
+            NativeCpuVerifyTail {
+                origin: self.physical_output_origin.clone(),
+                history,
+                base,
+                draft,
+                tails,
+                replacements,
+                conditioning,
+            },
+        )))
+    }
+
+    pub(crate) fn finish_cpu_verify_tail(
+        &mut self,
+        stage: NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        self.validate_cpu_verify_tail(&stage, accepted)?;
+        if !stage.needs_prefix_replay(accepted) {
+            return self.commit_cpu_verify_tail(stage, accepted);
+        }
+        // Whole replacement state (or a retained feature row) cannot be sliced
+        // out of the batched forward. Replay only accepted tokens using the
+        // same compact contract, and publish nothing if any replay step fails.
+        let base = stage.base;
+        let accepted = &stage.draft[..accepted];
+        drop(stage);
+        let history = self.past.clone();
+        let conditioning = self.last_conditioning.clone();
+        let result = (|| {
+            for &token in accepted {
+                let (_, tail) = self.stage_cpu_verify_tail(std::slice::from_ref(&token), self.current_len)?
+                    .context("compact Native KV verification could not replay one accepted row; preserve the original boundary and check the provider's v1 row capability")?;
+                self.commit_cpu_verify_tail(tail, 1)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.past = history;
+            self.current_len = base;
+            self.last_conditioning = conditioning;
+        }
+        result
+    }
+
+    fn validate_cpu_verify_tail(
+        &self,
+        stage: &NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            stage.history.matches(&self.past)
+                && Arc::ptr_eq(&stage.origin, &self.physical_output_origin)
+                && stage.base == self.current_len
+                && accepted <= stage.draft.len(),
+            "compact Native KV commit no longer matches its verified boundary or accepted width {accepted}; replay from the original committed boundary"
+        );
+        Ok(())
+    }
+
+    fn commit_cpu_verify_tail(
+        &mut self,
+        stage: NativeCpuVerifyTail<'_>,
+        accepted: usize,
+    ) -> anyhow::Result<()> {
+        self.validate_cpu_verify_tail(&stage, accepted)?;
+        anyhow::ensure!(
+            !stage.needs_prefix_replay(accepted),
+            "compact Native KV prefix {accepted} requires replay of non-sliceable output state; finish through the accepted-token path"
+        );
+        let NativeCpuVerifyTail {
+            history,
+            base,
+            draft,
+            tails,
+            replacements,
+            conditioning,
+            ..
+        } = stage;
+        let rows = draft.len();
+        drop(history);
+        if accepted == 0 {
+            return Ok(());
+        }
+        let mut inplace = HashSet::new();
+        if let Some(entries) = self.past.exclusive_entries() {
+            for tail in &tails {
+                if entries
+                    .get_mut(&tail.past)
+                    .and_then(Arc::get_mut)
+                    .and_then(past_state::NativePastTensor::ready_mut)
+                    .is_some_and(|tensor| tensor.unique_host_bytes_mut().is_ok())
+                {
+                    inplace.insert(tail.past.as_str());
+                }
+            }
+        }
+        let mut next = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.past.iter().map(|(name, state)| {
+                Ok((
+                    name.as_str(),
+                    state.shape.len(),
+                    !inplace.contains(name.as_str()),
+                ))
+            }),
+        )?;
+        for tail in &tails {
+            let old = &self.past[&tail.past];
+            if inplace.contains(tail.past.as_str()) {
+                next.insert_shared(&tail.past, Arc::clone(old));
+            } else {
+                // An independently retained state version must remain immutable.
+                let mut copy = old.host_tensor_allocator()?.copy_tensor(old)?;
+                tail.publish(copy.unique_host_bytes_mut()?, base, rows, accepted);
+                next.insert_owned(&tail.past, copy, old.shape.len())?;
+            }
+        }
+        for (name, tensor) in replacements {
+            let rank = self.past[&name].shape.len();
+            next.insert_owned(&name, tensor, rank)?;
+        }
+        let mut next = next.finish()?;
+        // No fallible operation or other observer between retiring the previous
+        // map and writing verified intervals into its unshared tensor owners.
+        self.past = NativePastMap::empty();
+        let entries = next.exclusive_entries().expect("private committed map");
+        for tail in tails
+            .iter()
+            .filter(|tail| inplace.contains(tail.past.as_str()))
+        {
+            let bytes = entries
+                .get_mut(&tail.past)
+                .and_then(Arc::get_mut)
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("preflighted exclusive KV owner")
+                .unique_host_bytes_mut()
+                .expect("preflighted writable KV backing");
+            tail.publish(bytes, base, rows, accepted);
+        }
+        self.past = next;
+        self.current_len = base + accepted;
+        self.last_conditioning = conditioning;
+        Ok(())
+    }
+
     /// Build the non-KV step input tensors (token ids, attention mask, position
     /// ids, and routed / inputs_embeds ports) shared by both CPU decode paths,
     /// validating that every supplied routed tensor maps to a declared graph

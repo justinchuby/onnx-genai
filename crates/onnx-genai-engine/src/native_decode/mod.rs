@@ -1397,9 +1397,13 @@ impl NativeDecodeSession {
     /// decode. Verification can replace the live tensor, but cannot mutate the
     /// saved version. Other recurrent records keep their snapshot contract.
     fn share_fixed_kv_snapshot(&self, name: &str) -> bool {
-        self.state_bindings
-            .get(name)
-            .is_some_and(|binding| binding.single_slot_alias)
+        self.state_bindings.get(name).is_some_and(|binding| {
+            binding.single_slot_alias
+                || matches!(
+                    binding.verify_state,
+                    state_bindings::VerifyState::CompactKv(_)
+                )
+        })
     }
 
     /// Snapshot native state that cannot be token-prefix-sliced as of the last
