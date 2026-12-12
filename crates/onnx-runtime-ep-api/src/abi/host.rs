@@ -522,6 +522,7 @@ pub(super) struct HostKernelContext<'a> {
     acquired_bound_outputs: Option<Vec<bool>>,
     caller_sized_tail_slots: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
+    pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
     pub(super) stream: Option<super::device::InvocationStream>,
 }
 
@@ -594,6 +595,7 @@ impl<'a> HostKernelContext<'a> {
             requested_outputs: None,
             caller_sized_tail_slots: None,
             scratch: None,
+            device_scratch: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -693,6 +695,7 @@ impl<'a> HostKernelContext<'a> {
             acquired_bound_outputs,
             caller_sized_tail_slots,
             scratch: None,
+            device_scratch: None,
             stream: None,
             resources: None,
             native_code: None,
@@ -2156,12 +2159,27 @@ unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
                 *out = ptr::null_mut();
             }
         }
-        if context.is_null() || out.is_null() || info != host_cpu_memory_info() {
+        if context.is_null() || out.is_null() || info.is_null() {
+            return status_error("KernelContext_GetScratchBuffer: supply live context, memory descriptor, and output pointers");
+        }
+        let context = unsafe { &*context.cast::<HostKernelContext>() };
+        if let Some(scratch) = &context.device_scratch {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+                return status_error("KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback");
+            };
+            return match scratch.allocate(info, bytes) {
+                Ok(pointer) => {
+                    unsafe { *out = pointer };
+                    ptr::null_mut()
+                }
+                Err(error) => status_error(&format!("KernelContext_GetScratchBuffer: {error}")),
+            };
+        }
+        if info != host_cpu_memory_info() {
             return status_error(
                 "KernelContext_GetScratchBuffer: invalid context/output or foreign memory device; supply this Host bridge's CPU memory-info handle and live callback pointers",
             );
         }
-        let context = unsafe { &*context.cast::<HostKernelContext>() };
         let Some(scratch) = &context.scratch else {
             return status_error(
                 "KernelContext_GetScratchBuffer: no configured Host workspace source; compile the plugin with this session's Host execution provider",

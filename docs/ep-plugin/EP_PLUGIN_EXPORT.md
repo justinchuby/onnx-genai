@@ -62,8 +62,8 @@ unchanged. Use separate plugin images or processes if
 Native governed and ORT hosts need to load CUDA simultaneously; the shared
 adapter cannot switch host API tables while deferred work may still use them.
 
-The governed CUDA initializer path starts with one complete leaf-kernel
-claim. Capability discovery uses declarations, not initializer values. The
+The governed CUDA initializer path requires one complete partition without
+nested graphs. Capability discovery uses declarations, not initializer values. The
 supported immutable host payloads are nonempty fixed-width scalars or FP32
 and INT64 tensors of at most 512 bytes and rank at most 64. Compile copies
 all required initializers into sealed, host-funded CUDA storage; Compute
