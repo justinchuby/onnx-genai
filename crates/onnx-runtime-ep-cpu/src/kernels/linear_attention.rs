@@ -371,8 +371,13 @@ impl Kernel for LinearAttentionKernel {
         // full-state copy on Qwen3.5. If it would alias an input (e.g. an
         // in-place present==past_state binding), fall back to an owned buffer so
         // the copy and the in-place updates stay sound.
+        let parallel_single_step = batch * state_heads > 1
+            && seq == 1
+            && trajectory.is_none()
+            && rayon::current_num_threads() > 1;
+
         let mut owned_state;
-        let (state, state_is_direct): (&mut [f32], bool) =
+        let (state, state_is_direct, deferred_init): (&mut [f32], bool, bool) =
             if present_outputs.first_mut().is_some_and(|present| {
                 total_state != 0
                     && output_direct_write_eligible(present, total_state, &input_ranges)
@@ -385,17 +390,24 @@ impl Kernel for LinearAttentionKernel {
                 let state = unsafe {
                     std::slice::from_raw_parts_mut(present.data_ptr_mut::<f32>(), total_state)
                 };
-                if let Some(initial) = state_init.as_deref() {
-                    state.copy_from_slice(initial);
+                if parallel_single_step {
+                    // Defer initial state copy/zeroing into each parallel head worker
+                    // so it fuses with decay+retrieval without a single-threaded 63 MB memcpy.
+                    (state, true, true)
                 } else {
-                    state.fill(0.0);
+                    if let Some(initial) = state_init.as_deref() {
+                        state.copy_from_slice(initial);
+                    } else {
+                        state.fill(0.0);
+                    }
+                    (state, true, false)
                 }
-                (state, true)
             } else {
                 owned_state = state_init
-                    .map(|initial| initial.into_owned())
+                    .as_deref()
+                    .map(<[f32]>::to_vec)
                     .unwrap_or_else(|| vec![0.0f32; total_state]);
-                (&mut owned_state, false)
+                (&mut owned_state, false, false)
             };
 
         // The primary output must additionally not alias the working state,
@@ -434,16 +446,13 @@ impl Kernel for LinearAttentionKernel {
             beta_per_head,
         };
 
-        if batch * state_heads > 1
-            && seq == 1
-            && trajectory.is_none()
-            && rayon::current_num_threads() > 1
-        {
+        if parallel_single_step {
             let out_per_kv_head = if heads_per_group > 0 {
                 heads_per_group * d_v
             } else {
                 d_v
             };
+            let init_ref = deferred_init.then_some(state_init.as_deref());
             if let Some(spmd) = crate::decode_spmd::pools() {
                 #[derive(Clone, Copy)]
                 struct MutPtr(*mut f32);
@@ -469,7 +478,17 @@ impl Kernel for LinearAttentionKernel {
                     let b = idx / state_heads;
                     let h_kv = idx % state_heads;
                     let h_k = h_kv / kv_per_k_head;
-                    let mut retrieved = vec![0.0f32; d_v];
+                    let mut stack_ret = [0.0f32; 256];
+                    let mut heap_ret;
+                    let retrieved: &mut [f32] = if d_v <= stack_ret.len() {
+                        &mut stack_ret[..d_v]
+                    } else {
+                        heap_ret = vec![0.0f32; d_v];
+                        &mut heap_ret
+                    };
+                    let head_init = init_ref.map(|opt| {
+                        opt.map(|s| &s[idx * state_per_head..(idx + 1) * state_per_head])
+                    });
                     // SAFETY: disjoint slices per `idx < batch * state_heads`.
                     let (head_state, head_out) = unsafe {
                         (
@@ -484,18 +503,8 @@ impl Kernel for LinearAttentionKernel {
                         )
                     };
                     process_head_single_step(
-                        head_state,
-                        q_ref,
-                        k_ref,
-                        v_ref,
-                        decay_ref,
-                        beta_ref,
-                        head_out,
-                        &mut retrieved,
-                        b,
-                        h_kv,
-                        h_k,
-                        &params,
+                        head_state, head_init, q_ref, k_ref, v_ref, decay_ref, beta_ref, head_out,
+                        retrieved, b, h_kv, h_k, &params,
                     );
                 });
             } else {
@@ -508,16 +517,27 @@ impl Kernel for LinearAttentionKernel {
                         let b = idx / state_heads;
                         let h_kv = idx % state_heads;
                         let h_k = h_kv / kv_per_k_head;
-                        let mut retrieved = vec![0.0f32; d_v];
+                        let mut stack_ret = [0.0f32; 256];
+                        let mut heap_ret;
+                        let retrieved: &mut [f32] = if d_v <= stack_ret.len() {
+                            &mut stack_ret[..d_v]
+                        } else {
+                            heap_ret = vec![0.0f32; d_v];
+                            &mut heap_ret
+                        };
+                        let head_init = init_ref.map(|opt| {
+                            opt.map(|s| &s[idx * state_per_head..(idx + 1) * state_per_head])
+                        });
                         process_head_single_step(
                             head_state,
+                            head_init,
                             &q,
                             &k,
                             &v,
                             decay_data.as_deref(),
                             beta_data.as_deref(),
                             head_out,
-                            &mut retrieved,
+                            retrieved,
                             b,
                             h_kv,
                             h_k,
@@ -585,6 +605,7 @@ struct HeadParams {
 #[allow(clippy::too_many_arguments)]
 fn process_head_single_step(
     state: &mut [f32],
+    deferred_init: Option<Option<&[f32]>>,
     q: &[f32],
     k: &[f32],
     v: &[f32],
@@ -603,23 +624,89 @@ fn process_head_single_step(
     let kt = &k[row * (p.n_k_heads * d_k) + h_k * d_k..][..d_k];
     let vt = &v[row * (p.state_heads * d_v) + h_kv * d_v..][..d_v];
 
-    if p.needs_decay {
-        let decay = decay.expect("decay presence validated");
-        if p.decay_per_key_dim {
-            let gt = &decay[row * (p.state_heads * d_k) + h_kv * d_k..][..d_k];
-            for (i, &g) in gt.iter().enumerate() {
-                scale_slice(&mut state[i * d_v..(i + 1) * d_v], g.exp());
+    // Pass 1: Fuse deferred copy (or zeroing), decay scaling, and delta
+    // retrieval into a single sequential sweep over the [d_k, d_v] head state.
+    if p.needs_delta {
+        retrieved.fill(0.0);
+    }
+    let decay_slice = p
+        .needs_decay
+        .then(|| decay.expect("decay presence validated"));
+    let scalar_decay = decay_slice
+        .filter(|_| !p.decay_per_key_dim)
+        .map(|d| d[row * p.state_heads + h_kv].exp());
+    let per_key_decay = decay_slice
+        .filter(|_| p.decay_per_key_dim)
+        .map(|d| &d[row * (p.state_heads * d_k) + h_kv * d_k..][..d_k]);
+
+    match deferred_init {
+        Some(None) => {
+            // Initial state is all zeros: decay and retrieval both stay zero.
+            state.fill(0.0);
+        }
+        Some(Some(init)) => {
+            for i in 0..d_k {
+                let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                let i_row = &init[i * d_v..(i + 1) * d_v];
+                let g = if let Some(sd) = scalar_decay {
+                    sd
+                } else if let Some(pk) = per_key_decay {
+                    pk[i].exp()
+                } else {
+                    1.0
+                };
+                if p.needs_delta {
+                    let ki = kt[i];
+                    if p.needs_decay {
+                        for ((s, &src), r) in s_row.iter_mut().zip(i_row).zip(retrieved.iter_mut())
+                        {
+                            let val = src * g;
+                            *s = val;
+                            *r += val * ki;
+                        }
+                    } else {
+                        for ((s, &src), r) in s_row.iter_mut().zip(i_row).zip(retrieved.iter_mut())
+                        {
+                            *s = src;
+                            *r += src * ki;
+                        }
+                    }
+                } else if p.needs_decay {
+                    for (s, &src) in s_row.iter_mut().zip(i_row) {
+                        *s = src * g;
+                    }
+                } else {
+                    s_row.copy_from_slice(i_row);
+                }
             }
-        } else {
-            scale_slice(state, decay[row * p.state_heads + h_kv].exp());
+        }
+        None => {
+            for i in 0..d_k {
+                let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                if p.needs_decay {
+                    let g = if let Some(sd) = scalar_decay {
+                        sd
+                    } else {
+                        per_key_decay.unwrap()[i].exp()
+                    };
+                    if p.needs_delta {
+                        let ki = kt[i];
+                        for (s, r) in s_row.iter_mut().zip(retrieved.iter_mut()) {
+                            let val = *s * g;
+                            *s = val;
+                            *r += val * ki;
+                        }
+                    } else {
+                        scale_slice(s_row, g);
+                    }
+                } else if p.needs_delta {
+                    axpy_slice(retrieved, s_row, kt[i]);
+                }
+            }
         }
     }
 
-    if p.needs_delta {
-        retrieved.fill(0.0);
-        for (i, &ki) in kt.iter().enumerate() {
-            axpy_slice(retrieved, &state[i * d_v..(i + 1) * d_v], ki);
-        }
+    let update_vec: &[f32] = if p.needs_delta {
         let bt = if p.beta_per_head {
             beta.expect("beta presence validated")[row * p.state_heads + h_kv]
         } else {
@@ -628,26 +715,49 @@ fn process_head_single_step(
         for (r, &vv) in retrieved.iter_mut().zip(vt.iter()) {
             *r = bt * (vv - *r);
         }
-        for (i, &ki) in kt.iter().enumerate() {
-            axpy_slice(&mut state[i * d_v..(i + 1) * d_v], retrieved, ki);
-        }
+        retrieved
     } else {
-        for (i, &ki) in kt.iter().enumerate() {
-            axpy_slice(&mut state[i * d_v..(i + 1) * d_v], vt, ki);
-        }
-    }
+        vt
+    };
 
-    if p.heads_per_group > 0 {
-        for g in 0..p.heads_per_group {
-            let h_q = h_kv * p.heads_per_group + g;
-            let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
-            let ot = &mut head_out[g * d_v..(g + 1) * d_v];
-            readout_into(qt, state, ot, d_v, p.scale);
+    // Pass 2: Fuse rank-1 state update with readout when there is 1 query head
+    // per KV head (common decode path), keeping the [d_k, d_v] state in L1D.
+    if p.heads_per_group == 1 {
+        let h_q = h_kv;
+        let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+        let ot = &mut head_out[..d_v];
+        ot.fill(0.0);
+        for i in 0..d_k {
+            let ki = kt[i];
+            let qi = qt[i];
+            let s_row = &mut state[i * d_v..(i + 1) * d_v];
+            for ((s, &u), o) in s_row.iter_mut().zip(update_vec).zip(ot.iter_mut()) {
+                let val = *s + ki * u;
+                *s = val;
+                *o += qi * val;
+            }
+        }
+        if p.scale != 1.0 {
+            for o in ot.iter_mut() {
+                *o *= p.scale;
+            }
         }
     } else {
-        let h_q = h_kv / (p.state_heads / p.q_num_heads);
-        let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
-        readout_into(qt, state, &mut head_out[..d_v], d_v, p.scale);
+        for (i, &ki) in kt.iter().enumerate() {
+            axpy_slice(&mut state[i * d_v..(i + 1) * d_v], update_vec, ki);
+        }
+        if p.heads_per_group > 0 {
+            for g in 0..p.heads_per_group {
+                let h_q = h_kv * p.heads_per_group + g;
+                let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+                let ot = &mut head_out[g * d_v..(g + 1) * d_v];
+                readout_into(qt, state, ot, d_v, p.scale);
+            }
+        } else {
+            let h_q = h_kv / (p.state_heads / p.q_num_heads);
+            let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+            readout_into(qt, state, &mut head_out[..d_v], d_v, p.scale);
+        }
     }
 }
 

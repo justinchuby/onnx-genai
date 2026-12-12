@@ -174,6 +174,7 @@ pub(crate) fn emit_graph(
         subgroup,
         head_view,
         None,
+        None,
     )
 }
 
@@ -189,6 +190,7 @@ pub(crate) fn emit_graph_with_gate(
     subgroup: bool,
     head_view: Option<[i32; 3]>,
     scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
+    input_gate: Option<&crate::drift::builder::Value>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let matrix = Matrix::from_node(node)?;
@@ -234,7 +236,7 @@ pub(crate) fn emit_graph_with_gate(
         super::bhwc(&[rows, columns]).ok_or_else(|| invalid("output exceeds GPU limits"))?;
     let output_shape =
         super::bhwc(output_shape).ok_or_else(|| invalid("output rank exceeds GPU limits"))?;
-    let activation = if let Some([groups, channels, width]) = head_view {
+    let (activation, direct_act_layout) = if let Some([groups, channels, width]) = head_view {
         let heads = groups
             .checked_mul(channels)
             .filter(|&heads| {
@@ -255,9 +257,28 @@ pub(crate) fn emit_graph_with_gate(
                 "head view requires a single Q8_0 activation row in dense head storage",
             ));
         }
-        activation.clone()
+        (activation.clone(), None)
+    } else if input_gate.is_some() && rows == 1 && matrix.weights == DataType::Uint8 {
+        let stored = activation.storage_view()?;
+        match stored.shape() {
+            [1, heads, 1, head_w]
+                if head_w > 0
+                    && head_w % 4 == 0
+                    && heads.checked_mul(head_w) == Some(depth as i32) =>
+            {
+                (stored, Some((true, head_w / 4)))
+            }
+            [1, 1, heads, head_w]
+                if head_w > 0
+                    && head_w % 4 == 0
+                    && heads.checked_mul(head_w) == Some(depth as i32) =>
+            {
+                (stored, Some((false, head_w / 4)))
+            }
+            _ => (builder.reshape(activation, activation_wire)?, None),
+        }
     } else {
-        builder.reshape(activation, activation_wire)?
+        (builder.reshape(activation, activation_wire)?, None)
     };
     if matrix.weights != DataType::Uint8 {
         let result = if rows == 1 && depth.is_multiple_of(8) && subgroup {
@@ -407,6 +428,16 @@ pub(crate) fn emit_graph_with_gate(
                  int source_head = (head % {groups}) * {channels} + head / {groups}; \
                  float4 x = args.x.Read(source_head, 0, activation_slice % {head_slices});"
             )
+        } else if input_gate.is_some() {
+            match direct_act_layout {
+                Some((true, hs)) => format!(
+                    "int s = block * 8 + word; float4 x = args.x.Read(0, s / {hs}, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                ),
+                Some((false, hs)) => format!(
+                    "int s = block * 8 + word; float4 x = args.x.Read(s / {hs}, 0, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                ),
+                None => "int s = block * 8 + word; float4 x = args.x.Read(row, 0, s) * args.in_gate.Read(0, 0, s);".to_owned(),
+            }
         } else {
             "float4 x = args.x.Read(row, 0, block * 8 + word);".to_owned()
         };
@@ -435,9 +466,22 @@ pub(crate) fn emit_graph_with_gate(
         let gate_wire = scalar_sigmoid_gate
             .map(|g| builder.reshape(g, [1, 1, rows as i32, 1]))
             .transpose()?;
+        let in_gate_wire = input_gate
+            .map(|ig| {
+                let stored = ig.storage_view()?;
+                if stored.shape() == [1, 1, 1, depth as i32] {
+                    Ok(stored)
+                } else {
+                    builder.reshape(ig, [1, 1, 1, depth as i32])
+                }
+            })
+            .transpose()?;
         let mut ports = vec![(c"x", &activation), (c"weights", weights)];
         if let Some(ref g) = gate_wire {
             ports.push((c"gate", g));
+        }
+        if let Some(ref ig) = in_gate_wire {
+            ports.push((c"in_gate", ig));
         }
         // SAFETY: the shader is the in-tree Q8_0 4-column projection. Activation,
         // output, and original compressed weight extents were checked above.
