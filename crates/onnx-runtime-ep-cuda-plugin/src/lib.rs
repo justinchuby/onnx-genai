@@ -591,7 +591,7 @@ unsafe fn create_factories(
                     let exported =
                         &mut *factory.cast::<onnx_runtime_ep_plugin::factory::ExportedFactory>();
                     exported.bound_hardware_vendor = Some(c"NVIDIA");
-                    exported.capability_without_initializer_payloads = is_governed;
+                    exported.governed_initializer_ownership = is_governed;
                 }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {

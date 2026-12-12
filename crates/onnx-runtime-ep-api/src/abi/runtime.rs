@@ -76,6 +76,10 @@ impl PluginRuntime {
             super::device::RegisteredDevice::hardware,
         )];
         let metadata = [ptr::null()];
+        let session_options = library
+            .session_options
+            .clone()
+            .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let status = unsafe {
@@ -91,7 +95,7 @@ impl PluginRuntime {
                 hardware.as_ptr(),
                 metadata.as_ptr(),
                 hardware.len(),
-                library.session_options.as_ort(),
+                session_options.as_ort(),
                 ptr::null(),
                 &mut runtime.ep,
             )
