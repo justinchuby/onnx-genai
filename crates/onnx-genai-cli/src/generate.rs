@@ -1,6 +1,9 @@
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
+use onnx_genai_engine::execution_metrics::CudaOffloadSnapshot;
+#[cfg(feature = "native-cuda")]
+use onnx_genai_engine::execution_metrics::cuda_offload_stats;
 use onnx_genai_model_io::ChatMessage;
 
 use super::execution::{
@@ -150,57 +153,9 @@ fn generate_text(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct CudaOffloadSnapshot {
-    page_ins: u64,
-    hits: u64,
-    evictions: u64,
-    materialize_ns: u64,
-    htod_ns: u64,
-    admit_sync_ns: u64,
-    staging_fill_bytes: u64,
-    staging_fill_regions: u64,
-    staging_fill_calls: u64,
-    materialize_fallback_calls: u64,
-    htod_bytes: u64,
-    vram_alloc_ns: u64,
-    vram_free_ns: u64,
-    budget_bytes: u64,
-    peak_resident_bytes: u64,
-    content_resident_bytes: u64,
-    mapped_physical_bytes: u64,
-    physical_owned_bytes: u64,
-}
-
+#[cfg(not(feature = "native-cuda"))]
 fn cuda_offload_stats() -> CudaOffloadSnapshot {
-    #[cfg(feature = "native-cuda")]
-    {
-        let stats = onnx_runtime_ep_cuda::global_offload_stats();
-        CudaOffloadSnapshot {
-            page_ins: stats.page_ins,
-            hits: stats.hits,
-            evictions: stats.evictions,
-            materialize_ns: stats.materialize_ns,
-            htod_ns: stats.htod_ns,
-            admit_sync_ns: stats.admit_sync_ns,
-            staging_fill_bytes: stats.staging_fill_bytes,
-            staging_fill_regions: stats.staging_fill_regions,
-            staging_fill_calls: stats.staging_fill_calls,
-            materialize_fallback_calls: stats.materialize_fallback_calls,
-            htod_bytes: stats.htod_bytes,
-            vram_alloc_ns: stats.vram_alloc_ns,
-            vram_free_ns: stats.vram_free_ns,
-            budget_bytes: stats.budget_bytes,
-            peak_resident_bytes: stats.peak_resident_bytes,
-            content_resident_bytes: stats.content_resident_bytes,
-            mapped_physical_bytes: stats.mapped_physical_bytes,
-            physical_owned_bytes: stats.physical_owned_bytes,
-        }
-    }
-    #[cfg(not(feature = "native-cuda"))]
-    {
-        CudaOffloadSnapshot::default()
-    }
+    CudaOffloadSnapshot::default()
 }
 
 fn record_cuda_offload_counters(profile: &mut RunProfile, before: CudaOffloadSnapshot) {

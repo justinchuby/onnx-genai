@@ -1,0 +1,248 @@
+#include "onnxruntime_c_api.h"
+#include <string.h>
+#include <stdlib.h>
+
+static const OrtApi *api;
+static OrtHardwareDevice *advertised;
+static int mode;
+static float compiled_weight;
+static size_t copies;
+
+#define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
+
+static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    const OrtNode *nodes[2];
+    size_t count;
+    OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
+    if (status)
+        return status;
+    if (count != 2)
+        return api->CreateStatus(ORT_FAIL, "fixture expected two graph nodes");
+    status = api->Graph_GetNodes(graph, nodes, count);
+    if (status)
+        return status;
+    OrtNodeFusionOptions options = {ORT_API_VERSION, true};
+    return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
+        support, nodes, mode == 2 ? 1 : count, mode == 3 ? &options : NULL);
+}
+
+static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *context, void **state) {
+    *state = NULL;
+    return NULL;
+}
+
+static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 3) {
+        size_t count;
+        const OrtValue *a, *b;
+        OrtValue *out;
+        const void *x, *y;
+        void *z;
+        int64_t shape[] = {1};
+        if (copies % 3 != 2)
+            return api->CreateStatus(ORT_FAIL, "expected only explicit inputs to upload");
+        CHECK(api->KernelContext_GetInputCount(context, &count));
+        if (count != 2)
+            return api->CreateStatus(ORT_FAIL, "initializer leaked into runtime inputs");
+        CHECK(api->KernelContext_GetInput(context, 0, &a));
+        CHECK(api->KernelContext_GetInput(context, 1, &b));
+        CHECK(api->GetTensorData(a, &x));
+        CHECK(api->GetTensorData(b, &y));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &out));
+        CHECK(api->GetTensorMutableData(out, &z));
+        *(float *)z = *(const float *)x + compiled_weight - *(const float *)y;
+        return NULL;
+    }
+    return api->CreateStatus(ORT_FAIL, "compile-only fixture");
+}
+
+static void release_state(OrtNodeComputeInfo *info, void *state) {}
+
+static OrtNodeComputeInfo info = {
+    .ort_version_supported = ORT_API_VERSION,
+    .CreateState = create_state,
+    .Compute = compute,
+    .ReleaseState = release_state,
+};
+
+static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
+                          size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    size_t nodes;
+    if (count != 1)
+        return api->CreateStatus(ORT_FAIL, "fixture expected one compiled region");
+    OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
+    if (status)
+        return status;
+    if (nodes != 2)
+        return api->CreateStatus(ORT_FAIL, "fixture expected both nodes in the compiled region");
+    if (mode == 3) {
+        size_t n;
+        const OrtValueInfo *inputs[2], *initializer, *output;
+        const OrtValue *value;
+        const void *data;
+        const char *first, *second;
+        CHECK(api->Graph_GetNumInputs(graphs[0], &n));
+        if (n != 2)
+            return api->CreateStatus(ORT_FAIL, "expected exactly two explicit graph inputs");
+        CHECK(api->Graph_GetInputs(graphs[0], inputs, 2));
+        CHECK(api->GetValueInfoName(inputs[0], &first));
+        CHECK(api->GetValueInfoName(inputs[1], &second));
+        if (strcmp(first, "x") || strcmp(second, "y"))
+            return api->CreateStatus(ORT_FAIL, "explicit input order changed");
+        CHECK(api->Graph_GetNumOutputs(graphs[0], &n));
+        if (n != 1)
+            return api->CreateStatus(ORT_FAIL, "expected one explicit output");
+        CHECK(api->Graph_GetOutputs(graphs[0], &output, 1));
+        CHECK(api->GetValueInfoName(output, &first));
+        if (strcmp(first, "out"))
+            return api->CreateStatus(ORT_FAIL, "explicit output changed");
+        CHECK(api->Graph_GetNumInitializers(graphs[0], &n));
+        if (n != 1)
+            return api->CreateStatus(ORT_FAIL, "expected one compile-time initializer");
+        CHECK(api->Graph_GetInitializers(graphs[0], &initializer, 1));
+        CHECK(api->ValueInfo_GetInitializerValue(initializer, &value));
+        CHECK(api->GetTensorData(value, &data));
+        memcpy(&compiled_weight, data, sizeof(compiled_weight));
+        copies = 0;
+    }
+    infos[0] = &info;
+    return NULL;
+}
+
+static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {}
+
+static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
+    if (actual != &info)
+        return 1;
+    *kind = 1;
+    return 0;
+}
+
+struct SemanticApi {
+    uint32_t size, version;
+    int32_t (*query)(const OrtNodeComputeInfo *, uint32_t *, char *, size_t);
+};
+
+int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi **out,
+                                    char *error, size_t len) {
+    static const struct SemanticApi table = {sizeof(table), 1, semantic};
+    if (version != 1)
+        return 1;
+    *out = &table;
+    return 0;
+}
+
+static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
+                           size_t count, OrtEpDevice **out, size_t capacity, size_t *written) {
+    if (count || !capacity)
+        return api->CreateStatus(ORT_FAIL, "fixture expected empty enumeration");
+    const OrtEpApi *ep_api = api->GetEpApi();
+    OrtStatus *status = ep_api->CreateHardwareDevice(
+        OrtHardwareDeviceType_GPU, 42, 7, "Fixture", NULL, &advertised);
+    if (status)
+        return status;
+    status = ep_api->CreateEpDevice(factory, advertised, NULL, NULL, out);
+    ep_api->ReleaseHardwareDevice(advertised);
+    if (!status && mode) {
+        OrtMemoryInfo *memory = NULL;
+        status = api->CreateMemoryInfo_V2("Fixture", OrtMemoryInfoDeviceType_GPU, 42, 7,
+                                         OrtDeviceMemoryType_DEFAULT, 4, OrtDeviceAllocator, &memory);
+        if (!status) {
+            status = ep_api->EpDevice_AddAllocatorInfo(*out, memory);
+            api->ReleaseMemoryInfo(memory);
+        }
+    }
+    *written = status ? 0 : 1;
+    return status;
+}
+
+static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
+                            const OrtKeyValuePairs *const *metadata, size_t count,
+                            const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
+        return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
+    if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {
+        if (mode) {
+            static OrtEp compiled = {
+                .ort_version_supported = ORT_API_VERSION,
+                .GetCapability = capability,
+                .Compile = compile,
+                .ReleaseNodeComputeInfos = release_infos,
+            };
+            *ep = &compiled;
+            return NULL;
+        }
+        return api->CreateStatus(ORT_FAIL, "fixture reached Device CreateEp with its exact hardware");
+    }
+    return api->CreateStatus(ORT_FAIL, "fixture received unexpected hardware");
+}
+
+static void release_ep(OrtEpFactory *factory, OrtEp *ep) {}
+
+struct Allocator {
+    OrtAllocator api;
+    const OrtMemoryInfo *memory;
+};
+static void *alloc(OrtAllocator *allocator, size_t size) { return malloc(size); }
+static void dealloc(OrtAllocator *allocator, void *data) { free(data); }
+static const OrtMemoryInfo *memory(const OrtAllocator *allocator) {
+    return ((const struct Allocator *)allocator)->memory;
+}
+static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *info,
+                                   const OrtKeyValuePairs *options, OrtAllocator **out) {
+    struct Allocator *allocator = malloc(sizeof(*allocator));
+    if (!allocator)
+        return api->CreateStatus(ORT_FAIL, "fixture allocator allocation failed");
+    *allocator = (struct Allocator){{.version = ORT_API_VERSION, .Alloc = alloc,
+                                     .Free = dealloc, .Info = memory}, info};
+    *out = &allocator->api;
+    return NULL;
+}
+static void release_allocator(OrtEpFactory *factory, OrtAllocator *allocator) { free(allocator); }
+
+static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice *src,
+                     const OrtMemoryDevice *dst) { return true; }
+static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
+                       OrtSyncStream **streams, size_t count) {
+    if (count != 1 || streams)
+        return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
+    const void *from;
+    void *to;
+    CHECK(api->GetTensorData(src[0], &from));
+    CHECK(api->GetTensorMutableData(dst[0], &to));
+    memcpy(to, from, sizeof(float));
+    ++copies;
+    return NULL;
+}
+static void release_transfer(OrtDataTransferImpl *transfer) {}
+static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **out) {
+    static OrtDataTransferImpl transfer = {
+        .ort_version_supported = ORT_API_VERSION, .CanCopy = can_copy,
+        .CopyTensors = copy, .Release = release_transfer,
+    };
+    *out = &transfer;
+    return NULL;
+}
+
+OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
+                             const OrtLogger *logger, OrtEpFactory **out,
+                             size_t capacity, size_t *count) {
+    static OrtEpFactory factory = {
+        .ort_version_supported = ORT_API_VERSION,
+        .GetSupportedDevices = discover,
+        .CreateEp = create_ep,
+        .ReleaseEp = release_ep,
+        .CreateAllocator = create_allocator,
+        .ReleaseAllocator = release_allocator,
+        .CreateDataTransfer = create_transfer,
+    };
+    api = base->GetApi(ORT_API_VERSION);
+    mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
+           name && !strcmp(name, "initializer") ? 3 : 0;
+    *count = capacity ? 1 : 0;
+    if (capacity)
+        *out = &factory;
+    return NULL;
+}
+
+OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) { return NULL; }
