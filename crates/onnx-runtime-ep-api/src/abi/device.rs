@@ -898,6 +898,10 @@ impl Drop for HostStaging {
     }
 }
 
+#[allow(
+    clippy::mem_forget,
+    reason = "unfenced device work may retain these owners until process exit"
+)]
 fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
     *quarantined = true;
     // Without completion, owners must survive for the process lifetime.
