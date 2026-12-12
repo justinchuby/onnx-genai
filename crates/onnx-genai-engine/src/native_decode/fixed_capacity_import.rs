@@ -1,11 +1,98 @@
 use super::*;
-use crate::generation_payload::TokenIds;
 use onnx_genai_metadata::StateUpdate;
-use onnx_runtime_session::PendingHostArray;
+use onnx_runtime_session::{KeyedWeightFile, PendingHostArray};
 
-#[path = "../../../onnx-genai-mobius/tests/support/fixed_capacity_pair.rs"]
 mod producer;
 use producer::{CapacityPair, Transfer, TransferPlan};
+
+/// An exclusive, token-only Native CPU owner with an explicitly paired
+/// all-visible logical-prefix graph. This never changes the shared Engine.
+pub struct FixedCapacityHostDecoder {
+    active: NativeDecodeSession,
+    pending: Option<(PairedImport, NativeDecodeSession)>,
+}
+
+impl FixedCapacityHostDecoder {
+    pub(crate) fn open(
+        sources: &[onnx_runtime_loader::AdmittedWeightSource],
+        options: onnx_genai_mobius::gguf::BuildOptions,
+        (initial, larger): (usize, usize),
+        resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        scope: crate::ProcessorAllocationScope,
+        mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+        load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    ) -> anyhow::Result<Self> {
+        let pair = CapacityPair::build_sources(sources, options, initial, larger)
+            .and_then(CapacityPair::with_logical_prefix)
+            .map_err(anyhow::Error::msg)?;
+        let provider = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
+                .context("initialize the paired Host execution provider on the prepared source's memory authority")?,
+        );
+        let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = provider;
+        let domain = provider.resource_domain().context(
+            "fixed-capacity Host execution requires the CPU provider to retain the prepared resource domain",
+        )?;
+        let execution_resources = Arc::new(
+            onnx_runtime_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
+        );
+        let sibling_storage = onnx_runtime_session::SiblingStoragePolicy::HostFunding(
+            onnx_runtime_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
+        );
+        let (plan, active, target) = PairedImport::prepare(&pair, |model, weights| {
+            let builder = InferenceSession::builder()
+                .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
+                .load_limits(load_limits)
+                .option("optimization", "none")
+                .external_weight_mapping_admission(mapping.clone())
+                .execution_provider(provider.clone())
+                .fallback_execution_provider(provider.clone())
+                .execution_resources(execution_resources.clone())
+                .sibling_executor_storage(sibling_storage.clone());
+            let mut decoder = bind(model, builder.build()?)?;
+            decoder.bind_semantic_payload_scope(scope.clone())?;
+            Ok(decoder)
+        })?;
+        Ok(Self {
+            active,
+            pending: Some((plan, target)),
+        })
+    }
+
+    /// Currently active slot count.
+    pub fn capacity(&self) -> usize {
+        self.active
+            .fixed_attention_context
+            .expect("paired Host decoder is validated as a fixed capacity")
+    }
+
+    /// Materialized token count, excluding any unsubmitted token.
+    pub fn current_len(&self) -> usize {
+        self.active.current_len()
+    }
+
+    /// Append tokens and return all of their logits on the active executor.
+    pub fn decode(&mut self, tokens: &[TokenId]) -> anyhow::Result<LogitsBatch> {
+        self.active.decode(tokens, self.current_len())
+    }
+
+    /// Atomically activate the admitted larger executor without token replay.
+    /// A failed stage leaves the current executor and its cursor unchanged.
+    pub fn grow(&mut self) -> anyhow::Result<()> {
+        let cut = FixedCut::capture(&self.active)?;
+        let (plan, mut target) = self.pending.take().context(
+            "fixed-capacity Host decoder has no unused growth transition; open a new pair for a different ceiling",
+        )?;
+        if let Err(error) = plan.stage(&self.active, &cut, &mut target) {
+            self.pending = Some((plan, target));
+            return Err(error.context(
+                "stage the admitted larger Host executor; the original owner is unchanged",
+            ));
+        }
+        self.active = target;
+        Ok(())
+    }
+}
 
 struct PairedImport {
     source: Arc<()>,
@@ -15,19 +102,13 @@ struct PairedImport {
 }
 
 struct FixedCut {
-    history: TokenIds,
     graph: NativeHostPastCheckpoint,
     conditioning: NativeConditioningCheckpoint,
 }
 
 impl FixedCut {
-    fn capture(decoder: &NativeDecodeSession, history: TokenIds) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            history.len() == decoder.current_len,
-            "fixed state capture needs exactly the materialized token history; omit any pending sampled token"
-        );
+    fn capture(decoder: &NativeDecodeSession) -> anyhow::Result<Self> {
         Ok(Self {
-            history,
             graph: decoder
                 .capture_host_past_checkpoint()
                 .context("fixed state capture needs an original Host graph owner")?,
@@ -113,8 +194,14 @@ impl PrefixCopy {
 impl PairedImport {
     fn prepare(
         pair: &CapacityPair,
+        mut bind: impl FnMut(
+            &onnx_genai_mobius::models::decoder::BuiltModel,
+            &[KeyedWeightFile],
+        ) -> anyhow::Result<NativeDecodeSession>,
     ) -> anyhow::Result<(Self, NativeDecodeSession, NativeDecodeSession)> {
-        let (transfer, source, target) = pair.prepare(bind).map_err(anyhow::Error::msg)?;
+        let (transfer, source, target) = pair
+            .prepare(|model, files| bind(model, files).map_err(|error| format!("{error:#}")))
+            .map_err(anyhow::Error::msg)?;
         let plan = Self {
             source: source.physical_output_origin.clone(),
             target: target.physical_output_origin.clone(),
@@ -128,10 +215,9 @@ impl PairedImport {
 
     fn stage(
         &self,
-        source: &mut NativeDecodeSession,
+        source: &NativeDecodeSession,
         cut: &FixedCut,
         target: &mut NativeDecodeSession,
-        history: &[TokenId],
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             Arc::ptr_eq(&self.source, &source.physical_output_origin)
@@ -145,13 +231,11 @@ impl PairedImport {
         let len = cut.graph.len;
         let past = &cut.graph.past;
         anyhow::ensure!(
-            cut.history.as_slice() == history
-                && len == history.len()
-                && source.current_len == len
+            source.current_len == len
                 && past
                     .version()
                     .is_some_and(|version| version.matches(&source.past)),
-            "fixed state transfer requires the current materialized token history without a pending token; recapture the committed source prefix"
+            "fixed state transfer requires the current committed cut; recapture the source before growth"
         );
         let caps = source
             .fixed_attention_context
@@ -163,7 +247,7 @@ impl PairedImport {
                 && target.last_conditioning.is_none(),
             "fixed state transfer requires a materialized prefix and a fresh larger fixed-capacity destination; prepare a new destination"
         );
-        for decoder in [&mut *source, &mut *target] {
+        for decoder in [source, &*target] {
             anyhow::ensure!(
                 decoder.session.device_id().device_type == DeviceType::Cpu
                     && decoder.cuda.is_none()
@@ -174,8 +258,7 @@ impl PairedImport {
                     && decoder.exact_source_ports.is_empty()
                     && decoder.request_bindings.is_none()
                     && !decoder.has_eager_step_inputs()
-                    && decoder.conditioning_identity.is_none()
-                    && !decoder.has_semantic_node_state()?,
+                    && decoder.conditioning_identity.is_none(),
                 "fixed state transfer only qualifies unconditioned token inputs and explicit Host replacement buffers; retain the original decoder for other state"
             );
             decoder.session.ensure_original_host_arena()
@@ -290,8 +373,8 @@ impl PairedImport {
 fn bind(
     model: &onnx_genai_mobius::models::decoder::BuiltModel,
     session: InferenceSession,
-) -> Result<NativeDecodeSession, String> {
-    NativeDecodeSession::from_session_with_cuda_options_and_io(
+) -> anyhow::Result<NativeDecodeSession> {
+    let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
         session,
         NativeDecodeCudaOptions {
             metadata_max_len: Some(model.max_sequence_length),
@@ -299,16 +382,42 @@ fn bind(
         },
         Some(&model.decoder),
         None,
-    )
-    .map_err(|error| format!("{error:#}"))
+    )?;
+    anyhow::ensure!(
+        decoder.fixed_attention_context == Some(model.max_sequence_length),
+        "paired Host model did not bind its declared fixed capacity {}; rebuild it from the admitted all-visible recipe",
+        model.max_sequence_length
+    );
+    anyhow::ensure!(
+        !decoder.has_semantic_node_state()?,
+        "fixed-capacity Host growth does not admit semantic node state; retain the ordinary decoder for this graph"
+    );
+    Ok(decoder)
 }
 
+#[cfg(test)]
+fn fixture_bind(
+    model: &onnx_genai_mobius::models::decoder::BuiltModel,
+    weights: &[KeyedWeightFile],
+) -> anyhow::Result<NativeDecodeSession> {
+    bind(
+        model,
+        InferenceSession::builder()
+            .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
+            .device(onnx_runtime_session::DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()?,
+    )
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum CapacitySide {
     Source,
     Target,
 }
 
+#[cfg(test)]
 fn state_fingerprints(
     transfer: &TransferPlan,
     decoder: &NativeDecodeSession,
@@ -394,12 +503,14 @@ fn real_qwen4_fixed_capacity_import_8_to_16_logical_prefix() -> anyhow::Result<(
     qualify_real_qwen4(AttentionProfile::LogicalPrefix)
 }
 
+#[cfg(test)]
 enum AttentionProfile {
     Fixed,
     ScalarControl,
     LogicalPrefix,
 }
 
+#[cfg(test)]
 fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     use crate::{Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice};
     use onnx_genai_mobius::gguf::BuildOptions;
@@ -472,7 +583,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("qualify the emitted fixed all-visible Qwen4 graphs")?;
-    drop(prepared);
+    let production = matches!(profile, AttentionProfile::LogicalPrefix);
     let pair = match profile {
         AttentionProfile::Fixed => pair,
         // CPU Attention's optional QK output selects the scalar reference
@@ -484,11 +595,24 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     };
 
     eprintln!("prepare the two qualified Native CPU fixed-capacity executors");
-    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
+    let mut owner = if production {
+        prepared.open_fixed_capacity_host_decoder(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(16).unwrap(),
+        )?
+    } else {
+        let (plan, active, target) = PairedImport::prepare(&pair, fixture_bind)?;
+        FixedCapacityHostDecoder {
+            active,
+            pending: Some((plan, target)),
+        }
+    };
+    drop(prepared);
+    let transfer = owner.pending.as_ref().unwrap().0.transfer.clone();
     let history = [100, 200, 300, 400, 248044, 500, 600, 700];
     let suffix = [800, 900];
-    let prefix_rows = source
-        .decode(&history, 0)
+    let prefix_rows = owner
+        .decode(&history)
         .context("materialize all eight source positions")?;
     assert_eq!(prefix_rows.len(), history.len());
     let prefills = prefix_rows
@@ -499,25 +623,47 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>();
     drop(prefix_rows);
-    assert_eq!(target.current_len(), 0);
-    let source_cut =
-        state_fingerprints(&plan.transfer, &source, history.len(), CapacitySide::Source)?;
-    let cut = FixedCut::capture(
-        &source,
-        TokenIds::copy_from(
-            crate::ProcessorAllocationScope::standalone(64),
-            &history,
-            crate::ProcessorAllocationRole::History,
-        )?,
+    assert_eq!(owner.pending.as_ref().unwrap().1.current_len(), 0);
+    let source_cut = state_fingerprints(
+        &transfer,
+        &owner.active,
+        history.len(),
+        CapacitySide::Source,
     )?;
-    plan.stage(&mut source, &cut, &mut target, &history)
+    let old = owner.active.capture_host_past_checkpoint().unwrap();
+    if production {
+        let _fail = fail_host_fixed_restore_at(1);
+        assert!(format!("{:#}", owner.grow().unwrap_err()).contains("failure at slot 1"));
+        assert_eq!(owner.capacity(), 8);
+        assert_eq!(owner.current_len(), 8);
+        assert_eq!(
+            source_cut,
+            state_fingerprints(&transfer, &owner.active, 8, CapacitySide::Source)?
+        );
+        eprintln!(
+            "Qwen4 failed activation preserved the original executor, cursor and all source hashes"
+        );
+    }
+    owner
+        .grow()
         .context("import committed Qwen4 Host buffers without a destination forward")?;
-    assert_eq!(source.current_len(), 8);
-    assert_eq!(target.current_len(), 8);
-    drop(cut);
-    drop(source);
-    let imported_cut =
-        state_fingerprints(&plan.transfer, &target, history.len(), CapacitySide::Target)?;
+    assert_eq!(owner.capacity(), 16);
+    assert_eq!(owner.current_len(), 8);
+    assert!(
+        owner
+            .active
+            .restore_host_past_checkpoint(old)
+            .unwrap_err()
+            .to_string()
+            .contains("another executor")
+    );
+    eprintln!("Qwen4 replacement refused the original owner's checkpoint");
+    let imported_cut = state_fingerprints(
+        &transfer,
+        &owner.active,
+        history.len(),
+        CapacitySide::Target,
+    )?;
     assert_eq!(
         source_cut, imported_cut,
         "staging changed the source's committed semantic state"
@@ -544,12 +690,14 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             .collect()
     };
     eprintln!("run positions 8 and 9 on the migrated destination");
-    let actual = continuation(&mut target)?;
-    assert_eq!(target.current_len(), 10);
-    drop(target);
+    let actual = continuation(&mut owner.active)?;
+    assert_eq!(owner.current_len(), 10);
+    drop(owner);
 
     eprintln!("build fresh 16-slot oracle, replay its prefix, and compare every logit");
-    let mut oracle = pair.oracle(bind).map_err(anyhow::Error::msg)?;
+    let mut oracle = pair
+        .oracle(|model, session| bind(model, session).map_err(|error| format!("{error:#}")))
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(oracle.current_len(), 0);
     let prefix_rows = oracle
         .decode(&history, 0)
@@ -571,8 +719,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
         );
     }
     drop(prefix_rows);
-    let oracle_cut =
-        state_fingerprints(&plan.transfer, &oracle, history.len(), CapacitySide::Target)?;
+    let oracle_cut = state_fingerprints(&transfer, &oracle, history.len(), CapacitySide::Target)?;
     assert_eq!(imported_cut.len(), oracle_cut.len());
     let mut state_mismatches = 0;
     for ((name, got), (want_name, want)) in imported_cut.iter().zip(&oracle_cut) {
@@ -628,7 +775,7 @@ fn qk_control_preserves_the_paired_fixture_prefill() -> anyhow::Result<()> {
     let pair = CapacityPair::build(&weights, 8, 16)
         .and_then(CapacityPair::with_qk_observers)
         .map_err(anyhow::Error::msg)?;
-    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
+    let (plan, mut source, mut target) = PairedImport::prepare(&pair, fixture_bind)?;
     let history = [0, 1, 3, 2, 4, 5, 6, 1];
     assert_eq!(source.decode(&history, 0)?.len(), history.len());
     assert_eq!(target.decode(&history, 0)?.len(), history.len());
@@ -651,6 +798,7 @@ fn logical_attention_prefix_matches_prefill_and_continuation_across_capacity() -
     exercise_synthetic_import(true)
 }
 
+#[cfg(test)]
 fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let weights = producer::open_fixture(dir.path());
@@ -660,8 +808,10 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     } else {
         pair
     };
-    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
-    let mut oracle = pair.oracle(bind).map_err(anyhow::Error::msg)?;
+    let (plan, mut source, mut target) = PairedImport::prepare(&pair, fixture_bind)?;
+    let mut oracle = pair
+        .oracle(|model, session| bind(model, session).map_err(|error| format!("{error:#}")))
+        .map_err(anyhow::Error::msg)?;
     let scope = target.fixture_state_scope(3)?;
     let memory = scope.memory_governor();
     target.bind_semantic_payload_scope(scope.clone())?;
@@ -682,15 +832,8 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
             bits(oracle.decode(tokens, pos)?)
         );
     }
-    let tokens = || {
-        TokenIds::copy_from(
-            crate::ProcessorAllocationScope::standalone(64),
-            &history,
-            crate::ProcessorAllocationRole::History,
-        )
-    };
-    let cut = FixedCut::capture(&source, tokens()?)?;
-    let other_cut = FixedCut::capture(&oracle, tokens()?)?;
+    let cut = FixedCut::capture(&source)?;
+    let other_cut = FixedCut::capture(&oracle)?;
     let state_bytes = |decoder: &NativeDecodeSession| {
         decoder
             .past
@@ -704,34 +847,32 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
         .past
         .version()
         .context("missing materialized source state")?;
-    let mut wrong = history;
-    wrong[7] = 0;
+    let mut stale_cut = FixedCut::capture(&source)?;
+    stale_cut.graph.len -= 1;
     {
         let _fail = fail_host_fixed_restore_at(0);
         assert!(
-            plan.stage(&mut source, &cut, &mut oracle, &history)
+            plan.stage(&source, &cut, &mut oracle)
                 .unwrap_err()
                 .to_string()
                 .contains("different source or destination")
         );
         assert!(
-            plan.stage(&mut source, &other_cut, &mut target, &history)
+            plan.stage(&source, &other_cut, &mut target)
                 .unwrap_err()
                 .to_string()
                 .contains("different source owner")
         );
         assert!(
-            plan.stage(&mut source, &cut, &mut target, &wrong)
+            plan.stage(&source, &stale_cut, &mut target)
                 .unwrap_err()
                 .to_string()
-                .contains("current materialized token history")
+                .contains("current committed cut")
         );
     }
     {
         let _fail = fail_host_fixed_restore_at(1);
-        let error = plan
-            .stage(&mut source, &cut, &mut target, &history)
-            .unwrap_err();
+        let error = plan.stage(&source, &cut, &mut target).unwrap_err();
         assert!(error.to_string().contains("failure at slot 1"), "{error:#}");
     }
     assert!(version.matches(&source.past));
@@ -746,7 +887,7 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
         before
     );
 
-    plan.stage(&mut source, &cut, &mut target, &history)?;
+    plan.stage(&source, &cut, &mut target)?;
     assert!(version.matches(&source.past));
     assert_eq!(source.current_len(), 8);
     assert_eq!(target.current_len(), 8);
@@ -767,5 +908,71 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
         );
     }
     assert_eq!(state_bytes(&source), source_bytes);
+    Ok(())
+}
+
+#[test]
+fn fixed_capacity_producer_qualification() {
+    let dir = tempfile::tempdir().unwrap();
+    producer::check_profile_and_geometry(dir.path());
+}
+
+#[test]
+fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = producer::write_fixture(dir.path());
+    let config = crate::EngineConfig {
+        decode_backend: crate::EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        context_limit: NonZeroUsize::new(8),
+        ..Default::default()
+    };
+    let prepared = crate::Engine::prepare_model_source(
+        &path,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )?;
+    let open = || {
+        prepared.open_fixed_capacity_host_decoder(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(16).unwrap(),
+        )
+    };
+    let mut active = open()?;
+    let mut other = open()?;
+    let history = [0, 1, 3, 2, 4, 5, 6, 1];
+    active.decode(&history)?;
+    other.decode(&history[..6])?;
+    let previous = active.active.capture_host_past_checkpoint().unwrap();
+    let other_cut = other.active.capture_host_past_checkpoint().unwrap();
+    {
+        let _fail = fail_host_fixed_restore_at(1);
+        assert!(format!("{:#}", active.grow().unwrap_err()).contains("failure at slot 1"));
+    }
+    assert_eq!((active.capacity(), active.current_len()), (8, 8));
+    let unchanged = active.active.capture_host_past_checkpoint().unwrap();
+    active.active.restore_host_past_checkpoint(unchanged)?;
+    active.grow()?;
+    assert_eq!((active.capacity(), active.current_len()), (16, 8));
+    assert!(
+        active
+            .active
+            .restore_host_past_checkpoint(previous)
+            .unwrap_err()
+            .to_string()
+            .contains("another executor")
+    );
+    assert!(
+        active
+            .grow()
+            .unwrap_err()
+            .to_string()
+            .contains("no unused growth transition")
+    );
+    assert_eq!((other.capacity(), other.current_len()), (8, 6));
+    other.active.restore_host_past_checkpoint(other_cut)?;
+    assert_eq!(other.decode(&history[6..])?.len(), 2);
+    assert_eq!(active.decode(&[2])?.len(), 1);
     Ok(())
 }

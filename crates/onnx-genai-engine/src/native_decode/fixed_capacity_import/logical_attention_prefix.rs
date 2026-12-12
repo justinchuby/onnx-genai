@@ -1,4 +1,4 @@
-//! Qualification-only lowering for the fixed, all-visible producer graph.
+//! Opt-in lowering for the fixed, all-visible Host producer graph.
 
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef,

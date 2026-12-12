@@ -1,29 +1,34 @@
 //! Producer-only proof: both graphs are built from one admitted source and one
 //! set of build inputs except for the context ceiling.
-#[path = "admitted_gguf_source.rs"]
+#[cfg(test)]
+#[path = "../../../../onnx-genai-mobius/tests/support/admitted_gguf_source.rs"]
 mod admitted_source;
+#[cfg(test)]
 #[allow(dead_code)]
-#[path = "qwen4exp_fixture.rs"]
+#[path = "../../../../onnx-genai-mobius/tests/support/qwen4exp_fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
+#[cfg(test)]
+use onnx_genai_metadata::SequenceInputKind;
 use onnx_genai_metadata::{
-    SequenceInputKind, ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate,
-    TensorDimension,
+    ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
 };
 use onnx_genai_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
     models::decoder::BuiltModel,
 };
+#[cfg(test)]
 use onnx_runtime_ir::DataType;
 use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
+#[cfg(test)]
 use onnx_runtime_session::{DevicePreference, InferenceSession};
 use std::num::NonZeroUsize;
 
-pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
+#[cfg(test)]
+pub(super) fn write_fixture(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("fixed-capacities.gguf");
     std::fs::write(
         &path,
@@ -32,13 +37,20 @@ pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
             .single_file(),
     )
     .unwrap();
-    admitted_source::open(&path)
+    path
+}
+
+#[cfg(test)]
+pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
+    admitted_source::open(&write_fixture(dir))
 }
 
 pub(super) struct CapacityPair {
     keyed_files: Vec<KeyedWeightFile>,
     old: BuiltModel,
     new: BuiltModel,
+    max_nodes: usize,
+    max_inline_bytes: usize,
 }
 
 fn all_visible_fixed(model: &BuiltModel) -> bool {
@@ -60,12 +72,29 @@ fn all_visible_fixed(model: &BuiltModel) -> bool {
 
 impl CapacityPair {
     pub(super) fn with_logical_prefix(mut self) -> Result<Self, String> {
-        logical_prefix::lower(&mut self.old.graph, self.old.max_sequence_length)?;
-        logical_prefix::lower(&mut self.new.graph, self.new.max_sequence_length)?;
+        for model in [&mut self.old, &mut self.new] {
+            logical_prefix::lower(&mut model.graph, model.max_sequence_length)?;
+            let inline_bytes =
+                model
+                    .graph
+                    .initializers
+                    .values()
+                    .try_fold(0usize, |total, weight| match weight {
+                        onnx_runtime_ir::WeightRef::Inline(value) => {
+                            total.checked_add(value.data.len())
+                        }
+                        _ => Some(total),
+                    });
+            if model.graph.nodes.len() > self.max_nodes
+                || inline_bytes.is_none_or(|bytes| bytes > self.max_inline_bytes)
+            {
+                return Err("logical-prefix graph exceeds the prepared node or inline byte limit; increase the original graph limits or request a smaller ceiling".into());
+            }
+        }
         Ok(self)
     }
 
-    #[allow(dead_code)] // Only the engine consumer runs the arithmetic control.
+    #[cfg(test)]
     pub(super) fn with_qk_observers(mut self) -> Result<Self, String> {
         for model in [&mut self.old, &mut self.new] {
             let graph = &mut model.graph;
@@ -112,6 +141,7 @@ impl CapacityPair {
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(super) fn build(
         source: &AdmittedWeightSource,
         old: usize,
@@ -159,6 +189,12 @@ impl CapacityPair {
             };
             gguf::resolve(&group, options, None)
                 .and_then(|resolved| {
+                    if capacity > resolved.source_context() {
+                        return Err(onnx_genai_mobius::MobiusError::InvalidArgument(format!(
+                            "requested fixed capacity {capacity} exceeds source context {}; choose buckets within the original model context",
+                            resolved.source_context(),
+                        )));
+                    }
                     resolved.build_with_qsa_profiles(
                         options.sequence_source,
                         Limits {
@@ -176,6 +212,8 @@ impl CapacityPair {
             keyed_files: group.keyed_files(),
             old: build(old)?,
             new: build(new)?,
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
         };
         if pair.old.max_sequence_length != old || pair.new.max_sequence_length != new {
             return Err(
@@ -196,18 +234,17 @@ impl CapacityPair {
         Ok(pair)
     }
 
-    #[allow(dead_code)] // Only the engine consumer test binds executable sessions.
     pub(super) fn prepare<T>(
         &self,
-        mut bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
+        mut bind: impl FnMut(&BuiltModel, &[KeyedWeightFile]) -> Result<T, String>,
     ) -> Result<(TransferPlan, T, T), String> {
         let plan = TransferPlan(self.plan()?);
-        let source = self.compile(&self.old, &mut bind)?;
-        let target = self.compile(&self.new, &mut bind)?;
+        let source = bind(&self.old, &self.keyed_files)?;
+        let target = bind(&self.new, &self.keyed_files)?;
         Ok((plan, source, target))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn oracle<T>(
         &self,
         bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
@@ -215,7 +252,7 @@ impl CapacityPair {
         self.compile(&self.new, bind)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn compile<T>(
         &self,
         model: &BuiltModel,
@@ -365,17 +402,16 @@ impl CapacityPair {
     }
 }
 
-#[allow(dead_code)] // Only the engine consumer test uses the sealed plan.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct TransferPlan(Vec<Transfer>);
 
-#[allow(dead_code)]
 impl TransferPlan {
     pub(super) fn slots(&self) -> &[Transfer] {
         &self.0
     }
 }
 
-#[allow(dead_code)] // The producer test validates the plan without executing the copies.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Transfer {
     pub(super) input: String,
     pub(super) output: String,
@@ -384,7 +420,7 @@ pub(super) struct Transfer {
     pub(super) new_shape: Vec<usize>,
 }
 
-#[allow(dead_code)] // Called by the Mobius producer test.
+#[cfg(test)]
 pub(super) fn check_profile_and_geometry(dir: &std::path::Path) {
     let source = open_fixture(dir);
     let Err(profile) =

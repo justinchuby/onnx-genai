@@ -17,15 +17,6 @@ use onnx_runtime_loader::{KeyedWeightFile, gguf_index};
 use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "support/fixed_capacity_pair.rs"]
-mod fixed_capacity_pair;
-
-#[test]
-fn fixed_capacity_producer_qualification() {
-    let dir = tempfile::tempdir().unwrap();
-    fixed_capacity_pair::check_profile_and_geometry(dir.path());
-}
-
 fn options() -> BuildOptions {
     BuildOptions {
         sequence_source: SequenceInputKind::TokenIds,

@@ -48,7 +48,49 @@ impl PreparedModel {
     pub(crate) fn admitted_gguf_sources_for_test(
         &self,
     ) -> anyhow::Result<&[onnx_runtime_loader::AdmittedWeightSource]> {
-        Ok(&self.import().context("test requires a prepared bare GGUF source")?.sources)
+        Ok(&self
+            .import()
+            .context("test requires a prepared bare GGUF source")?
+            .sources)
+    }
+
+    /// Opt in to a standalone all-visible, fixed-capacity Host decoder with one
+    /// admitted growth transition. This owner is independent of every Engine
+    /// conversation. The default prepared graph is not changed.
+    #[cfg(feature = "native-backend")]
+    pub fn open_fixed_capacity_host_decoder(
+        &self,
+        initial: std::num::NonZeroUsize,
+        larger: std::num::NonZeroUsize,
+    ) -> anyhow::Result<crate::native_decode::FixedCapacityHostDecoder> {
+        self.checkpoint(ModelLoadPhase::BuildGraph)?;
+        let imported = self.import().context(
+            "fixed-capacity Host growth requires an original bare GGUF source; prepare the complete GGUF group",
+        )?;
+        ensure!(
+            imported.device == crate::NativeDecodeDevice::Cpu
+                && imported.adapter_product.is_none()
+                && imported.paired_workflow.is_none()
+                && imported.companion_sources.is_empty()
+                && imported.model_config_source.is_none()
+                && imported.image_geometry.is_none(),
+            "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
+        );
+        let mut options = imported.build_options;
+        options.cache_dtype = onnx_runtime_ir::DataType::Float16;
+        let (cpu, scope) = imported.planning.exclusive_cpu_resources()
+            .context("admit exclusive fixed-capacity Host execution on the prepared source's memory authority")?;
+        let decoder = crate::native_decode::FixedCapacityHostDecoder::open(
+            &imported.sources,
+            options,
+            (initial.get(), larger.get()),
+            cpu,
+            scope,
+            imported.mapping.clone(),
+            imported.onnx_load_limits,
+        )?;
+        self.checkpoint(ModelLoadPhase::PublishModel)?;
+        Ok(decoder)
     }
 
     #[cfg(feature = "native-backend")]
@@ -499,6 +541,8 @@ pub(crate) struct PreparedImport {
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
+    build_options: onnx_genai_mobius::gguf::BuildOptions,
+    onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
@@ -852,6 +896,8 @@ impl PreparedImport {
             tokenizer,
             chat_template,
             sources: ordered_sources,
+            build_options: options,
+            onnx_load_limits: config.onnx_load_limits,
             keyed_files,
             planning,
             mapping,
