@@ -209,23 +209,28 @@ fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     }) {
         return Ok(false);
     }
+    let n = output.numel();
+    let out_ptr = output.data_ptr_mut::<f32>();
+    if !out_ptr.is_aligned() {
+        return Ok(false);
+    }
+    let lhs_ptr = inputs[0].data_ptr::<f32>();
+    let rhs_ptr = inputs[1].data_ptr::<f32>();
+    if lhs_ptr.is_aligned() && rhs_ptr.is_aligned() {
+        // SAFETY: AddKernel::execute validated host-accessible contiguous f32
+        // storage for both inputs and output with equal shapes, alignment, and
+        // non-aliasing above.
+        unsafe {
+            vDSP_vadd(lhs_ptr, 1, rhs_ptr, 1, out_ptr, 1, n as u64);
+        }
+        return Ok(true);
+    }
     let left = to_dense_f32_widen("Add", &inputs[0])?;
     let right = to_dense_f32_widen("Add", &inputs[1])?;
-    let n = output.numel();
-    // SAFETY: validated contiguous Float32 output with numel matching both inputs.
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), n) };
     // SAFETY: vDSP_vadd reads `n` floats from each source (stride 1) and writes
     // `n` floats to the output. All three pointers are valid for `n` f32s.
     unsafe {
-        vDSP_vadd(
-            left.as_ptr(),
-            1,
-            right.as_ptr(),
-            1,
-            out_slice.as_mut_ptr(),
-            1,
-            n as u64,
-        );
+        vDSP_vadd(left.as_ptr(), 1, right.as_ptr(), 1, out_ptr, 1, n as u64);
     }
     Ok(true)
 }

@@ -1,12 +1,14 @@
 use super::*;
 
 /// Recompute the output shape of standard elementwise broadcasting ops from
-/// their concrete runtime inputs. Loader inference is only a prior: a
-/// data-dependent upstream value may acquire a different live shape.
-pub(super) fn runtime_elementwise_output_shape(
+/// their concrete runtime inputs into `out` without heap allocation for ranks
+/// up to 6. Loader inference is only a prior: a data-dependent upstream value
+/// may acquire a different live shape.
+pub(super) fn resolve_runtime_elementwise_into(
     node: &Node,
     input_shapes: &[Vec<usize>],
-) -> Option<std::result::Result<Vec<usize>, onnx_runtime_ir::IrError>> {
+    out: &mut SmallVec<[usize; 6]>,
+) -> Option<std::result::Result<(), onnx_runtime_ir::IrError>> {
     if !node.is_default_domain() {
         return None;
     }
@@ -22,14 +24,43 @@ pub(super) fn runtime_elementwise_output_shape(
         return None;
     }
 
-    let mut shape = input_shapes[0].clone();
+    out.clear();
+    out.extend_from_slice(&input_shapes[0]);
     for input in &input_shapes[1..input_count] {
-        shape = match broadcast_shapes(&shape, input) {
-            Ok(shape) => shape,
-            Err(error) => return Some(Err(error)),
-        };
+        if out.as_slice() == input.as_slice() {
+            continue;
+        }
+        let a_len = out.len();
+        let b_len = input.len();
+        let rank = a_len.max(b_len);
+        let mut next: SmallVec<[usize; 6]> = SmallVec::with_capacity(rank);
+        for axis in 0..rank {
+            let da = if axis + a_len >= rank {
+                out[axis + a_len - rank]
+            } else {
+                1
+            };
+            let db = if axis + b_len >= rank {
+                input[axis + b_len - rank]
+            } else {
+                1
+            };
+            if da == db {
+                next.push(da);
+            } else if da == 1 {
+                next.push(db);
+            } else if db == 1 {
+                next.push(da);
+            } else {
+                return Some(Err(onnx_runtime_ir::IrError::BroadcastIncompatible {
+                    a: out.to_vec(),
+                    b: input.to_vec(),
+                }));
+            }
+        }
+        *out = next;
     }
-    Some(Ok(shape))
+    Some(Ok(()))
 }
 
 /// Compute concrete output shapes from already-resolved input shapes and the

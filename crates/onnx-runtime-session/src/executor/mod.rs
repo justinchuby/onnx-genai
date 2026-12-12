@@ -117,7 +117,7 @@ use onnx_runtime_ir::Attribute;
 use onnx_runtime_ir::graph_rewrite::InitializerResolver;
 use onnx_runtime_ir::{
     DataType, DeviceType, Dim, Graph, Node, NodeId, Shape, SymbolId, TensorLayout, ValueId,
-    WeightRef, as_static_shape, broadcast_shapes, compute_contiguous_strides, read_scalar_le,
+    WeightRef, as_static_shape, compute_contiguous_strides, read_scalar_le,
 };
 use onnx_runtime_loader::WeightStore;
 use onnx_runtime_memory::{PlanOptions, PlanStatus, ViewMap, plan_activations};

@@ -664,7 +664,7 @@ pub(crate) struct Executor {
     /// Bounded per-executor dispatch metadata reused by fixed-shape runs.
     pub(super) scratch_input_infos: Vec<InInfo>,
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
-    pub(super) scratch_output_strides: Vec<Vec<i64>>,
+    pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     /// Persistent run metadata reused by device-bound eager execution.
     pub(super) scratch_external_bindings: ExternalBindings<'static>,
