@@ -2501,7 +2501,7 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(settled.quarantined_allocations, 0);
     }
 
-    for failure in [0usize, 1, 2] {
+    for failure in [Some(0usize), Some(1), Some(2), None] {
         let expected = {
             let mut oracle = build_cuda_recurrent_logits_decoder(16)?;
             advance(&mut oracle, &PROMPT)?;
@@ -2537,22 +2537,27 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         let before = identity(&mut session)?;
 
         let error = {
-            let _failure = cuda::fail_cuda_fixed_restore_at(failure);
+            let _failure = match failure {
+                Some(slot) => cuda::fail_cuda_fixed_restore_at(slot),
+                None => cuda::fail_cuda_fixed_completion(false),
+            };
             session
                 .restore_state_snapshot_at(&snapshot, PROMPT.len())
                 .expect_err("injected CUDA restore copy must abort")
         };
+        let expected_error = match failure {
+            Some(slot) => format!("injected CUDA fixed-state restore failure at slot {slot}"),
+            None => "commit CUDA state restore: injected CUDA completion failure".into(),
+        };
         assert!(
-            error.to_string().contains(&format!(
-                "injected CUDA fixed-state restore failure at slot {failure}"
-            )),
+            error.to_string().contains(&expected_error),
             "initiating CUDA copy error must stay primary: {error:#}"
         );
         assert_eq!(session.current_len(), before_len);
         assert_eq!(
             identity(&mut session)?,
             before,
-            "failure at CUDA fixed-state slot {failure} published a partial dense/fixed rollback"
+            "CUDA restore failure {failure:?} published a partial dense/fixed rollback"
         );
         let after_undo = scratch.stats();
         assert_eq!(after_undo.snapshot_allocations, 3);
@@ -2563,6 +2568,11 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(after_undo.quarantined_allocations, 0);
 
         session.restore_state_snapshot_at(&snapshot, PROMPT.len())?;
+        assert_eq!(
+            identity(&mut session)?.addresses,
+            before.addresses,
+            "committing CUDA restore must preserve captured binding addresses"
+        );
         let after_retry = scratch.stats();
         assert_eq!(after_retry.restore_undo_allocations, 6);
         assert_eq!(after_retry.mask_undo_allocations, 2);
@@ -2571,7 +2581,7 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(
             advance(&mut session, &[17])?,
             expected,
-            "retry after CUDA fixed-state slot {failure} must match a clean session"
+            "retry after CUDA restore failure {failure:?} must match a clean session"
         );
         drop(snapshot);
         let retired = scratch.stats();
@@ -2686,6 +2696,29 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         poisoned.decode(&[17], 0)?,
         clean.decode(&[17], 0)?,
         "physical recovery must start a byte-clean generation"
+    );
+
+    let mut incomplete = build_cuda_recurrent_logits_decoder(16)?;
+    advance(&mut incomplete, &PROMPT)?;
+    let snapshot = incomplete.snapshot_recurrent_state()?;
+    advance(&mut incomplete, &[11])?;
+    let before_len = incomplete.current_len();
+    let error = {
+        let _failure = cuda::fail_cuda_fixed_completion(true);
+        incomplete
+            .restore_state_snapshot_at(&snapshot, PROMPT.len())
+            .expect_err("unproven undo completion must poison the generation")
+    };
+    let message = error.to_string();
+    assert!(message.contains("commit CUDA state restore: injected CUDA completion failure"));
+    assert!(message.contains("undo CUDA state restore: injected CUDA completion failure"));
+    assert_eq!(incomplete.current_len(), before_len);
+    assert!(
+        incomplete
+            .decode(&[17], before_len)
+            .expect_err("unfenced generation must not be reused")
+            .to_string()
+            .contains("state restore transaction is poisoned")
     );
 
     let mut repeated = build_cuda_recurrent_logits_decoder(16)?;

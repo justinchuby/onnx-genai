@@ -10,6 +10,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static CUDA_FIXED_UNDO_FAILURE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static CUDA_FIXED_COMPLETION_FAILURE: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
     static CUDA_SCRATCH_ALLOCATION_FAILURE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static CUDA_SCRATCH_ALLOCATION_ATTEMPT: std::cell::Cell<usize> =
@@ -24,9 +26,16 @@ impl Drop for CudaFixedRestoreFailureGuard {
     fn drop(&mut self) {
         CUDA_FIXED_RESTORE_FAILURE.set(None);
         CUDA_FIXED_UNDO_FAILURE.set(None);
+        CUDA_FIXED_COMPLETION_FAILURE.set((false, false));
         CUDA_SCRATCH_ALLOCATION_FAILURE.set(None);
         CUDA_SCRATCH_ALLOCATION_ATTEMPT.set(0);
     }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) fn fail_cuda_fixed_completion(undo: bool) -> CudaFixedRestoreFailureGuard {
+    CUDA_FIXED_COMPLETION_FAILURE.set((true, undo));
+    CudaFixedRestoreFailureGuard
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
@@ -6675,6 +6684,29 @@ impl DecodeCudaState {
         });
     }
 
+    fn sync_state_bindings(&self, operation: &str) -> anyhow::Result<()> {
+        self.bindings[0]
+            .allocator()
+            .sync()
+            .with_context(|| format!("{operation}: wait for CUDA state binding work to complete"))
+    }
+
+    fn finish_fixed_state_transfer(&self, undo: bool) -> anyhow::Result<()> {
+        let operation = if undo {
+            "undo CUDA state restore"
+        } else {
+            "commit CUDA state restore"
+        };
+        #[cfg(all(test, feature = "native-cuda"))]
+        if CUDA_FIXED_COMPLETION_FAILURE.with(|fault| {
+            let (commit, rollback) = fault.get();
+            if undo { rollback } else { commit }
+        }) {
+            bail!("{operation}: injected CUDA completion failure");
+        }
+        self.sync_state_bindings(operation)
+    }
+
     pub(crate) fn reset_generation(
         &mut self,
         session: &mut InferenceSession,
@@ -6692,6 +6724,7 @@ impl DecodeCudaState {
             return Ok(());
         }
         let reset = (|| {
+            self.sync_state_bindings("reset CUDA decoder generation")?;
             self.invalidate_graph(session)
                 .context("invalidate CUDA graph before resetting decoder generation")?;
             if self.verify_width.is_some() {
@@ -6701,7 +6734,8 @@ impl DecodeCudaState {
             }
             self.reset_verify_graph_phase();
             self.rewind(0)
-                .context("zero CUDA state for the next decoder generation")
+                .context("zero CUDA state for the next decoder generation")?;
+            self.sync_state_bindings("complete CUDA decoder generation reset")
         })();
         if let Err(error) = reset {
             self.poison_current_generation(format!("{error:#}"));
@@ -6854,6 +6888,7 @@ impl DecodeCudaState {
                     format!("snapshot live recurrent/conv state for binding {index}")
                 })?;
         }
+        self.sync_state_bindings("prepare CUDA state restore journal")?;
         if invalidate_graph {
             self.invalidate_graph(
                 session.context("CUDA state rollback graph invalidation requires its session")?,
@@ -6887,7 +6922,7 @@ impl DecodeCudaState {
                         format!("device restore of recurrent/conv state for binding {index}")
                     })?;
             }
-            Ok(())
+            self.finish_fixed_state_transfer(false)
         })();
         let Err(primary) = attempt else {
             return Ok(());
@@ -6964,11 +6999,14 @@ impl DecodeCudaState {
                 undo_errors.push(error);
             }
         }
+        if let Err(error) = self.finish_fixed_state_transfer(true) {
+            undo_errors.push(error);
+        }
         if !undo_errors.is_empty() {
             self.poison_current_generation(
                 undo_errors
                     .iter()
-                    .map(|error| error.to_string())
+                    .map(|error| format!("{error:#}"))
                     .collect::<Vec<_>>()
                     .join("; "),
             );
