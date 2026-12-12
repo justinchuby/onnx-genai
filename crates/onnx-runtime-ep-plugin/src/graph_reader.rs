@@ -488,9 +488,9 @@ impl OutboundGraphReader {
                     let body_reader = unsafe {
                         Self::from_ort_graph_at_depth(body, depth + 1, read_initializer_payloads)
                     }
-                        .map_err(|reason| {
-                            format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
-                        })?;
+                    .map_err(|reason| {
+                        format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
+                    })?;
                     // Graph-backed EP matching receives complete owned bodies,
                     // including bounded constant facts from each lexical scope.
                     let body = body_reader.into_owned_body();
@@ -631,25 +631,26 @@ impl OutboundGraphReader {
         &self.graph
     }
 
-    /// Initial owned-storage profile: one leaf kernel with bounded numeric
+    /// Owned-storage profile: a flat partition with bounded numeric
     /// constants that the Compile reader can materialize from host storage.
     /// This profile intentionally shares the metadata reader's limits so
     /// declarations alone suffice to admit the layout.
-    pub(crate) fn ownable_leaf_initializers(&self) -> Option<Vec<ValueId>> {
+    pub(crate) fn ownable_partition_initializers(&self) -> Option<Vec<ValueId>> {
         let graph = &self.graph;
-        if graph.nodes.len() != 1 || !graph.subgraphs.is_empty() {
+        if graph.nodes.is_empty() || !graph.subgraphs.is_empty() {
             return None;
         }
-        let node = graph.nodes.values().next()?;
-        if !graph
-            .outputs
-            .iter()
-            .all(|id| graph.value(*id).producer == Some(node.id))
-        {
+        if !graph.outputs.iter().all(|id| {
+            graph
+                .value(*id)
+                .producer
+                .is_some_and(|id| graph.nodes.get(id).is_some())
+        }) {
             return None;
         }
         let mut constants = Vec::new();
-        for id in node.input_values() {
+        let mut seen = HashSet::new();
+        for id in graph.nodes.values().flat_map(|node| node.input_values()) {
             let value = graph.value(id);
             if value
                 .name
@@ -663,8 +664,14 @@ impl OutboundGraphReader {
                 if bounded_metadata_layout(value.dtype, dims)?.bytes == 0 {
                     return None;
                 }
-                constants.push(id);
-            } else if !graph.inputs.contains(&id) {
+                if seen.insert(id) {
+                    constants.push(id);
+                }
+            } else if !graph.inputs.contains(&id)
+                && !value
+                    .producer
+                    .is_some_and(|id| graph.nodes.get(id).is_some())
+            {
                 return None;
             }
         }
@@ -1769,15 +1776,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn governed_leaf_routes_every_constant_through_its_compile_owned_slot() {
+    fn governed_partition_routes_shared_constant_and_internal_edge() {
         use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
 
         let mut graph = Graph::new();
         let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
         let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
         graph.add_input(x);
-        graph.add_output(y);
+        graph.add_output(output);
         graph.set_initializer(
             bias,
             WeightRef::Unresolved {
@@ -1791,6 +1799,12 @@ mod tests {
             vec![Some(bias), Some(x)],
             vec![y],
         ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(y), Some(bias)],
+            vec![output],
+        ));
         let mut reader = OutboundGraphReader {
             graph,
             ort_index_to_node_id: vec![],
@@ -1799,7 +1813,7 @@ mod tests {
             constant_initializer_names: HashSet::from(["bias".into()]),
             absent_output_dtypes: HashMap::new(),
         };
-        assert_eq!(reader.ownable_leaf_initializers(), Some(vec![bias]));
+        assert_eq!(reader.ownable_partition_initializers(), Some(vec![bias]));
         let original = reader.to_ir_graph();
         let plan = crate::weights::WeightPlan::new(original, original).unwrap();
         let cache = onnx_runtime_ir::GraphViewCache::build(original).unwrap();
@@ -1826,10 +1840,17 @@ mod tests {
                 crate::compute::NodeInputSource::Ort(0)
             ]
         ));
+        assert!(matches!(
+            routing.input_sources[1].as_slice(),
+            [
+                crate::compute::NodeInputSource::Buffer(0),
+                crate::compute::NodeInputSource::Weight(0)
+            ]
+        ));
         assert!(routing.single_kernel_input_slots().is_none());
 
         reader.graph.add_input(bias);
-        assert!(reader.ownable_leaf_initializers().is_none());
+        assert!(reader.ownable_partition_initializers().is_none());
     }
 
     #[test]

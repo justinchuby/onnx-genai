@@ -548,7 +548,7 @@ fn ep_get_capability_inner(
     let view = onnx_runtime_ir::GraphView::new(ir_graph, &cache);
     let owns_initializers = exported.capability_without_initializer_payloads
         && !reader.constant_initializer_names().is_empty();
-    if owns_initializers && reader.ownable_leaf_initializers().is_none() {
+    if owns_initializers && reader.ownable_partition_initializers().is_none() {
         return ok_status();
     }
 
@@ -1244,10 +1244,14 @@ fn ep_compile_inner(
         let owned_initializers = if exported.capability_without_initializer_payloads
             && !reader.constant_initializer_names().is_empty()
         {
-            let Some(initializers) = reader.ownable_leaf_initializers().filter(|_| count == 1)
+            let Some(initializers) = reader
+                .ownable_partition_initializers()
+                .filter(|_| count == 1)
             else {
                 cleanup_partial_infos(out_infos, i);
-                return fail_status("Compile: governed initializer ownership requires one complete leaf partition with immutable numeric host initializers");
+                return fail_status(
+                    "Compile: governed initializer ownership requires one complete partition without nested graphs and with immutable numeric host initializers",
+                );
             };
             initializers
         } else {
