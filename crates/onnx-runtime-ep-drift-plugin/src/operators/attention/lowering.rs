@@ -915,83 +915,22 @@ pub(crate) fn score_softmax_value_decode(
         },
     );
     let head_group = heads / kh;
-    let group = ((width / 4 + 31) / 32) * 32;
-    let blocks = keys / 4;
+    let d_slices = (depth / 4) as usize;
+    let v_slices = (width / 4) as usize;
+    let base_group = ((v_slices + 31) / 32) * 32;
+    let wg_threads = if base_group < 128 && builder.supports_x_workgroup(128)? {
+        128usize
+    } else {
+        base_group
+    };
+    let num_sg = wg_threads / 32;
+    let blocks = (keys / 4) as usize;
+    let use_q_sh = d_slices <= 128 && (keys as usize) <= 2048;
     let active = if mask_limit.is_some() {
         "args.limit.Read(0, 0, 0, 0).x".to_owned()
     } else {
         blocks.to_string()
     };
-    let max_pass = SOFTMAX_MAX.replace("args.scores.Slices()", "active_blocks");
-    let start = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  threadgroup float4 probabilities[{blocks}];
-  threadgroup int used_blocks;
-  int x = 0;
-  int y = ucl::GetGlobalId<1>();
-  int slice = ucl::GetLocalId<0>();
-  int value_head = y / {head_group};
-  int active_blocks = {active};
-  for (int block = slice; block < active_blocks; block += {group}) {{
-    int4 visible = args.mask.Read(0, 0, block, 0);
-    float4 score = float4(0.0f);
-    if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
-      for (int d = 0; d < args.query.Slices(); ++d) {{
-        float4 q = {read_query} * {root_scale};
-        #pragma unroll
-        for (int lane = 0; lane < 4; ++lane) {{
-          if (visible[lane] != 0) {{
-            int token = block * 4 + lane;
-            float4 k = {read_key} * {root_scale};
-            score[lane] += dot(q, k);
-          }}
-        }}
-      }}
-    }}
-    for (int lane = 0; lane < 4; ++lane) {{
-      if (visible[lane] == 0) score[lane] = {negative_infinity};
-    }}
-    probabilities[block] = score;
-  }}
-  ucl::SyncThreads<WorkGroup, Local>();
-  if (slice == 0) {{
-    used_blocks = 0;
-    float maximum = 0.0f;
-    bool any = false;
-    bool nonfinite = false;
-    float nan_value = 0.0f;
-"#
-    );
-    // Keep each exponential in the shared row for the normalization pass.
-    let softmax_end = format!(
-        r#"
-    for (int block = 0; block < active_blocks; ++block) {{
-      float4 scores = probabilities[block];
-      float4 factors = float4(0.0f);
-      for (int lane = 0; lane < 4; ++lane) {{
-        factors[lane] = maximum_infinite ? (scores[lane] == maximum ? 1.0f : 0.0f)
-                                        : exp(scores[lane] - maximum);
-        total += factors[lane];
-      }}
-      probabilities[block] = factors;
-    }}
-  }}
-  int output_blocks = nonfinite ? {blocks} : active_blocks;
-  for (int block = 0; block < output_blocks; ++block) {{
-    float4 result = float4(0.0f);
-    if (nonfinite) {{
-      result = float4(nan_value);
-    }} else if (total > 0.0f) {{
-      float4 factors = probabilities[block];
-      for (int lane = 0; lane < 4; ++lane) result[lane] = factors[lane] / total;
-    }}
-    probabilities[block] = result;
-    if (result.x != 0.0f || result.y != 0.0f || result.z != 0.0f || result.w != 0.0f) used_blocks = block + 1;
-  }}
-}}
-"#
-    );
     let read_value = flat_value.map_or_else(
         || "args.values.Read(token, value_head, slice, 0)".to_owned(),
         |(_, storage)| {
@@ -1004,26 +943,190 @@ MAIN_FUNCTION($0) {{
             )
         },
     );
-    let end = format!(
+    let q_sh_decl = if use_q_sh {
+        format!("  threadgroup float4 q_sh[{d_slices}];\n")
+    } else {
+        String::new()
+    };
+    let q_sh_load = if use_q_sh {
+        format!(
+            "  for (int d = slice; d < {d_slices}; d += {wg_threads}) {{\n    q_sh[d] = {read_query} * {root_scale};\n  }}\n"
+        )
+    } else {
+        String::new()
+    };
+    let load_q = if use_q_sh {
+        "q_sh[d]".to_owned()
+    } else {
+        format!("({read_query} * {root_scale})")
+    };
+    let source = format!(
         r#"
-  ucl::SyncThreads<WorkGroup, Local>();
-  if (slice >= {width} / 4) return;
-  float4 sum = ucl::Init<float4>(0.0f);
-  for (int block = 0; block < used_blocks; ++block) {{
-    float4 prob = probabilities[block];
-    for (int lane = 0; lane < 4; ++lane) {{
-      int token = block * 4 + lane;
-      if (prob[lane] != 0.0f) sum += prob[lane] * {read_value};
+MAIN_FUNCTION($0) {{
+  threadgroup float prob_scalars[{keys}];
+{q_sh_decl}  threadgroup float sg_fbuf[{num_sg}];
+  threadgroup int sg_ibuf[{num_sg}];
+  threadgroup int sg_abuf[{num_sg}];
+  threadgroup int sg_nbuf[{num_sg}];
+  threadgroup float tg_max;
+  threadgroup float tg_total;
+  threadgroup float tg_nan;
+  threadgroup int eff_blocks;
+  threadgroup int used_keys;
+  threadgroup int tg_any;
+  threadgroup int tg_nf;
+
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetLocalId<0>();
+  int sg = slice / 32;
+  int lane = slice % 32;
+  int value_head = y / {head_group};
+  int active_blocks = {active};
+
+{q_sh_load}  // Phase 0: find the tight upper bound of visible blocks in parallel.
+  int local_last = 0;
+  for (int block = slice; block < active_blocks; block += {wg_threads}) {{
+    int4 visible = args.mask.Read(0, 0, block, 0);
+    if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
+      local_last = block + 1;
     }}
   }}
-  args.output.Write(sum, x, y, slice, 0);
+  int sg_last = simd_max(local_last);
+  if (lane == 0) sg_ibuf[sg] = sg_last;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice == 0) {{
+    int eb = 0;
+    for (int s = 0; s < {num_sg}; ++s) eb = max(eb, sg_ibuf[s]);
+    eff_blocks = eb;
+    used_keys = 0;
+    tg_any = 0;
+    tg_nf = 0;
+    tg_max = 0.0f;
+    tg_total = 0.0f;
+    tg_nan = 0.0f;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int effective_keys = eff_blocks * 4;
+  // Phase 1: one 32-lane simdgroup per active token reduces Q.K along d.
+  for (int token = sg; token < effective_keys; token += {num_sg}) {{
+    int4 visible = args.mask.Read(0, 0, token >> 2, 0);
+    if (visible[token & 3] != 0) {{
+      float partial = 0.0f;
+      for (int d = lane; d < {d_slices}; d += 32) {{
+        float4 q = {load_q};
+        float4 k = {read_key} * {root_scale};
+        partial += dot(q, k);
+      }}
+      float score = ucl::SubGroupReduceAdd(partial);
+      if (lane == 0) prob_scalars[token] = score;
+    }} else {{
+      if (lane == 0) prob_scalars[token] = {negative_infinity};
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  // Phase 2: parallel softmax across all {wg_threads} threads.
+  if (effective_keys > 0) {{
+    float l_max = {negative_infinity};
+    int l_any = 0;
+    int l_nf = 0;
+    for (int token = slice; token < effective_keys; token += {wg_threads}) {{
+      float score = prob_scalars[token];
+      uint bits = ucl::Reinterpret<float, uint>(score);
+      if ((bits & 0x7fffffffu) > 0x7f800000u) {{
+        l_nf = 1;
+        tg_nan = score;
+      }} else if (bits != 0xff800000u) {{
+        if (!l_any || score > l_max) l_max = score;
+        l_any = 1;
+      }}
+    }}
+    float sg_m = simd_max(l_max);
+    int sg_a = simd_max(l_any);
+    int sg_n = simd_max(l_nf);
+    if (lane == 0) {{
+      sg_fbuf[sg] = sg_m;
+      sg_abuf[sg] = sg_a;
+      sg_nbuf[sg] = sg_n;
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (slice == 0) {{
+      float m = {negative_infinity};
+      int any = 0;
+      int nf = 0;
+      for (int s = 0; s < {num_sg}; ++s) {{
+        if (sg_nbuf[s] != 0) nf = 1;
+        if (sg_abuf[s] != 0) {{
+          if (!any || sg_fbuf[s] > m) m = sg_fbuf[s];
+          any = 1;
+        }}
+      }}
+      tg_max = m;
+      tg_any = any;
+      tg_nf = nf;
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+
+    if (tg_nf != 0) {{
+      float nan_v = tg_nan;
+      for (int token = slice; token < {keys}; token += {wg_threads}) {{
+        prob_scalars[token] = nan_v;
+      }}
+      if (slice == 0) used_keys = {keys};
+    }} else if (tg_any != 0) {{
+      float m = tg_max;
+      bool maximum_infinite = ucl::Reinterpret<float, uint>(m) == 0x7f800000u;
+      float l_total = 0.0f;
+      for (int token = slice; token < effective_keys; token += {wg_threads}) {{
+        float s = prob_scalars[token];
+        float f = maximum_infinite ? (s == m ? 1.0f : 0.0f) : exp(s - m);
+        prob_scalars[token] = f;
+        l_total += f;
+      }}
+      float sg_t = ucl::SubGroupReduceAdd(l_total);
+      if (lane == 0) sg_fbuf[sg] = sg_t;
+      ucl::SyncThreads<WorkGroup, Local>();
+      if (slice == 0) {{
+        float tot = 0.0f;
+        for (int s = 0; s < {num_sg}; ++s) tot += sg_fbuf[s];
+        tg_total = tot;
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+
+      float tot = tg_total;
+      if (tot > 0.0f) {{
+        int l_used = 0;
+        for (int token = slice; token < effective_keys; token += {wg_threads}) {{
+          float p = prob_scalars[token] / tot;
+          prob_scalars[token] = p;
+          if (p != 0.0f) l_used = token + 1;
+        }}
+        int sg_u = simd_max(l_used);
+        if (lane == 0) sg_ibuf[sg] = sg_u;
+        ucl::SyncThreads<WorkGroup, Local>();
+        if (slice == 0) {{
+          int u = 0;
+          for (int s = 0; s < {num_sg}; ++s) u = max(u, sg_ibuf[s]);
+          used_keys = u;
+        }}
+      }}
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  // Phase 3: weighted value sum across v_slices lanes.
+  if (slice >= {v_slices}) return;
+  float4 sum = ucl::Init<float4>(0.0f);
+  int limit = used_keys;
+  for (int token = 0; token < limit; ++token) {{
+    float p = prob_scalars[token];
+    if (p != 0.0f) sum += p * {read_value};
+  }}
+  args.output.Write(sum, 0, y, slice, 0);
 }}
 "#
     );
-    let source = [start.as_str(), &max_pass, SOFTMAX_TOTAL, &softmax_end, &end]
-        .concat()
-        .replace("args.scores.Channels()", &keys.to_string())
-        .replace("args.scores.Read(x, y, slice, 0)", "probabilities[slice]");
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
     // One workgroup owns one head, and each active lane writes one output slice.
     let mut inputs = vec![
@@ -1040,8 +1143,8 @@ MAIN_FUNCTION($0) {{
             &source,
             &inputs,
             &[(c"output", output)],
-            Some([group as u32, heads as u32, 1]),
-            Some([group as u32, 1, 1]),
+            Some([wg_threads as u32, heads as u32, 1]),
+            Some([wg_threads as u32, 1, 1]),
         )?
     };
     Ok(outputs[0].clone())
