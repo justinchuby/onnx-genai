@@ -434,26 +434,119 @@ impl Kernel for LinearAttentionKernel {
             beta_per_head,
         };
 
-        let mut retrieved = vec![0.0f32; d_v];
-        for b in 0..batch {
-            for h_kv in 0..state_heads {
-                let h_k = h_kv / kv_per_k_head;
-                let s_off = (b * state_heads + h_kv) * state_per_head;
-                process_head(
-                    &mut state[s_off..s_off + state_per_head],
-                    &q,
-                    &k,
-                    &v,
-                    decay_data.as_deref(),
-                    beta_data.as_deref(),
-                    output,
-                    trajectory.as_deref_mut(),
-                    &mut retrieved,
-                    b,
-                    h_kv,
-                    h_k,
-                    &params,
-                );
+        if batch * state_heads > 1
+            && seq == 1
+            && trajectory.is_none()
+            && rayon::current_num_threads() > 1
+        {
+            let out_per_kv_head = if heads_per_group > 0 {
+                heads_per_group * d_v
+            } else {
+                d_v
+            };
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                #[derive(Clone, Copy)]
+                struct MutPtr(*mut f32);
+                impl MutPtr {
+                    #[inline]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                // SAFETY: each task index `idx` accesses strictly disjoint
+                // `[idx * stride .. (idx + 1) * stride]` ranges inside `state`
+                // and `output`, which remain live until `dispatch_index_tasks` returns.
+                unsafe impl Send for MutPtr {}
+                unsafe impl Sync for MutPtr {}
+                let state_ptr = MutPtr(state.as_mut_ptr());
+                let out_ptr = MutPtr(output.as_mut_ptr());
+                let q_ref = &q;
+                let k_ref = &k;
+                let v_ref = &v;
+                let decay_ref = decay_data.as_deref();
+                let beta_ref = beta_data.as_deref();
+                spmd.dispatch_index_tasks(batch * state_heads, &|idx| {
+                    let b = idx / state_heads;
+                    let h_kv = idx % state_heads;
+                    let h_k = h_kv / kv_per_k_head;
+                    let mut retrieved = vec![0.0f32; d_v];
+                    // SAFETY: disjoint slices per `idx < batch * state_heads`.
+                    let (head_state, head_out) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(
+                                state_ptr.ptr().add(idx * state_per_head),
+                                state_per_head,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                out_ptr.ptr().add(idx * out_per_kv_head),
+                                out_per_kv_head,
+                            ),
+                        )
+                    };
+                    process_head_single_step(
+                        head_state,
+                        q_ref,
+                        k_ref,
+                        v_ref,
+                        decay_ref,
+                        beta_ref,
+                        head_out,
+                        &mut retrieved,
+                        b,
+                        h_kv,
+                        h_k,
+                        &params,
+                    );
+                });
+            } else {
+                use rayon::prelude::*;
+                state
+                    .par_chunks_mut(state_per_head)
+                    .zip(output.par_chunks_mut(out_per_kv_head))
+                    .enumerate()
+                    .for_each(|(idx, (head_state, head_out))| {
+                        let b = idx / state_heads;
+                        let h_kv = idx % state_heads;
+                        let h_k = h_kv / kv_per_k_head;
+                        let mut retrieved = vec![0.0f32; d_v];
+                        process_head_single_step(
+                            head_state,
+                            &q,
+                            &k,
+                            &v,
+                            decay_data.as_deref(),
+                            beta_data.as_deref(),
+                            head_out,
+                            &mut retrieved,
+                            b,
+                            h_kv,
+                            h_k,
+                            &params,
+                        );
+                    });
+            }
+        } else {
+            let mut retrieved = vec![0.0f32; d_v];
+            for b in 0..batch {
+                for h_kv in 0..state_heads {
+                    let h_k = h_kv / kv_per_k_head;
+                    let s_off = (b * state_heads + h_kv) * state_per_head;
+                    process_head(
+                        &mut state[s_off..s_off + state_per_head],
+                        &q,
+                        &k,
+                        &v,
+                        decay_data.as_deref(),
+                        beta_data.as_deref(),
+                        output,
+                        trajectory.as_deref_mut(),
+                        &mut retrieved,
+                        b,
+                        h_kv,
+                        h_k,
+                        &params,
+                    );
+                }
             }
         }
 
@@ -485,6 +578,195 @@ struct HeadParams {
     decay_per_key_dim: bool,
     needs_delta: bool,
     beta_per_head: bool,
+}
+
+/// Single-step (`seq == 1`) head update writing directly to this head's
+/// disjoint output slice, enabling safe parallel dispatch across all heads.
+#[allow(clippy::too_many_arguments)]
+fn process_head_single_step(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: Option<&[f32]>,
+    beta: Option<&[f32]>,
+    head_out: &mut [f32],
+    retrieved: &mut [f32],
+    batch_idx: usize,
+    h_kv: usize,
+    h_k: usize,
+    p: &HeadParams,
+) {
+    let d_k = p.d_k;
+    let d_v = p.d_v;
+    let row = batch_idx;
+    let kt = &k[row * (p.n_k_heads * d_k) + h_k * d_k..][..d_k];
+    let vt = &v[row * (p.state_heads * d_v) + h_kv * d_v..][..d_v];
+
+    if p.needs_decay {
+        let decay = decay.expect("decay presence validated");
+        if p.decay_per_key_dim {
+            let gt = &decay[row * (p.state_heads * d_k) + h_kv * d_k..][..d_k];
+            for (i, &g) in gt.iter().enumerate() {
+                scale_slice(&mut state[i * d_v..(i + 1) * d_v], g.exp());
+            }
+        } else {
+            scale_slice(state, decay[row * p.state_heads + h_kv].exp());
+        }
+    }
+
+    if p.needs_delta {
+        retrieved.fill(0.0);
+        for (i, &ki) in kt.iter().enumerate() {
+            axpy_slice(retrieved, &state[i * d_v..(i + 1) * d_v], ki);
+        }
+        let bt = if p.beta_per_head {
+            beta.expect("beta presence validated")[row * p.state_heads + h_kv]
+        } else {
+            beta.expect("beta presence validated")[row]
+        };
+        for (r, &vv) in retrieved.iter_mut().zip(vt.iter()) {
+            *r = bt * (vv - *r);
+        }
+        for (i, &ki) in kt.iter().enumerate() {
+            axpy_slice(&mut state[i * d_v..(i + 1) * d_v], retrieved, ki);
+        }
+    } else {
+        for (i, &ki) in kt.iter().enumerate() {
+            axpy_slice(&mut state[i * d_v..(i + 1) * d_v], vt, ki);
+        }
+    }
+
+    if p.heads_per_group > 0 {
+        for g in 0..p.heads_per_group {
+            let h_q = h_kv * p.heads_per_group + g;
+            let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+            let ot = &mut head_out[g * d_v..(g + 1) * d_v];
+            readout_into(qt, state, ot, d_v, p.scale);
+        }
+    } else {
+        let h_q = h_kv / (p.state_heads / p.q_num_heads);
+        let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+        readout_into(qt, state, &mut head_out[..d_v], d_v, p.scale);
+    }
+}
+
+#[inline]
+fn readout_into(qt: &[f32], state: &[f32], ot: &mut [f32], d_v: usize, scale: f32) {
+    ot.fill(0.0);
+    for (i, &qi) in qt.iter().enumerate() {
+        axpy_slice(ot, &state[i * d_v..(i + 1) * d_v], qi);
+    }
+    scale_slice(ot, scale);
+}
+
+#[inline]
+fn scale_slice(dst: &mut [f32], factor: f32) {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON detected; chunked bounds match slice length.
+        unsafe {
+            scale_slice_neon(dst, factor);
+        }
+        return;
+    }
+    for s in dst.iter_mut() {
+        *s *= factor;
+    }
+}
+
+#[inline]
+fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32) {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON detected; equal-length bounds checked by min len.
+        unsafe {
+            axpy_slice_neon(dst, src, alpha);
+        }
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += alpha * s;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scale_slice_neon(dst: &mut [f32], factor: f32) {
+    use std::arch::aarch64::*;
+    let vf = vdupq_n_f32(factor);
+    let n = dst.len();
+    let ptr = dst.as_mut_ptr();
+    let mut i = 0;
+    unsafe {
+        while i + 16 <= n {
+            vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), vf));
+            vst1q_f32(ptr.add(i + 4), vmulq_f32(vld1q_f32(ptr.add(i + 4)), vf));
+            vst1q_f32(ptr.add(i + 8), vmulq_f32(vld1q_f32(ptr.add(i + 8)), vf));
+            vst1q_f32(ptr.add(i + 12), vmulq_f32(vld1q_f32(ptr.add(i + 12)), vf));
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(ptr.add(i), vmulq_f32(vld1q_f32(ptr.add(i)), vf));
+            i += 4;
+        }
+        while i < n {
+            *ptr.add(i) *= factor;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_slice_neon(dst: &mut [f32], src: &[f32], alpha: f32) {
+    use std::arch::aarch64::*;
+    let va = vdupq_n_f32(alpha);
+    let n = dst.len().min(src.len());
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut i = 0;
+    unsafe {
+        while i + 16 <= n {
+            vst1q_f32(
+                dp.add(i),
+                vaddq_f32(vld1q_f32(dp.add(i)), vmulq_f32(vld1q_f32(sp.add(i)), va)),
+            );
+            vst1q_f32(
+                dp.add(i + 4),
+                vaddq_f32(
+                    vld1q_f32(dp.add(i + 4)),
+                    vmulq_f32(vld1q_f32(sp.add(i + 4)), va),
+                ),
+            );
+            vst1q_f32(
+                dp.add(i + 8),
+                vaddq_f32(
+                    vld1q_f32(dp.add(i + 8)),
+                    vmulq_f32(vld1q_f32(sp.add(i + 8)), va),
+                ),
+            );
+            vst1q_f32(
+                dp.add(i + 12),
+                vaddq_f32(
+                    vld1q_f32(dp.add(i + 12)),
+                    vmulq_f32(vld1q_f32(sp.add(i + 12)), va),
+                ),
+            );
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(
+                dp.add(i),
+                vaddq_f32(vld1q_f32(dp.add(i)), vmulq_f32(vld1q_f32(sp.add(i)), va)),
+            );
+            i += 4;
+        }
+        while i < n {
+            *dp.add(i) += alpha * *sp.add(i);
+            i += 1;
+        }
+    }
 }
 
 /// Process one `(batch, kv_head)` pair across all timesteps, updating `state`

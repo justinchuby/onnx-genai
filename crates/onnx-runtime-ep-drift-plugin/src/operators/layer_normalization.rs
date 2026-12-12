@@ -316,11 +316,132 @@ MAIN_FUNCTION($0) {{
         scale: &crate::drift::builder::Value,
         streams: i32,
         width: i32,
+        subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Scalar, Tensor};
+        let slices = width / 4;
+        if subgroup && width % 4 == 0 && builder.supports_x_workgroup(128)? {
+            // 128 threads (4 simdgroups) per stream: for width <= 2048 (<=512
+            // float4 slices), keep all <=4 input vectors in registers so input
+            // is loaded once from global memory instead of twice.
+            let reg_cached = slices <= 512;
+            let body = if reg_cached {
+                format!(
+                    r#"
+  float4 v0 = float4(0.0f), v1 = float4(0.0f), v2 = float4(0.0f), v3 = float4(0.0f);
+  float4 sum = float4(0.0f);
+  if (local < {slices}) {{ v0 = args.input.Read(0, 0, base + local); sum += v0 * v0; }}
+  if (local + 128 < {slices}) {{ v1 = args.input.Read(0, 0, base + local + 128); sum += v1 * v1; }}
+  if (local + 256 < {slices}) {{ v2 = args.input.Read(0, 0, base + local + 256); sum += v2 * v2; }}
+  if (local + 384 < {slices}) {{ v3 = args.input.Read(0, 0, base + local + 384); sum += v3 * v3; }}
+  float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
+  if (lane == 0) partials[sg] = sg_sum;
+  ucl::SyncThreads<WorkGroup, Local>();
+  float total = partials[0] + partials[1] + partials[2] + partials[3];
+  float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({epsilon}u));
+  float4 inv = ucl::Init<float4>(rms);
+  if (local < {slices}) {{
+    float4 sc = args.scale.Read(stream, 0, local);
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v0 / inv) * sc;
+    }}
+    args.output.Write(result, 0, 0, base + local);
+  }}
+  if (local + 128 < {slices}) {{
+    float4 sc = args.scale.Read(stream, 0, local + 128);
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v1 / inv) * sc;
+    }}
+    args.output.Write(result, 0, 0, base + local + 128);
+  }}
+  if (local + 256 < {slices}) {{
+    float4 sc = args.scale.Read(stream, 0, local + 256);
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v2 / inv) * sc;
+    }}
+    args.output.Write(result, 0, 0, base + local + 256);
+  }}
+  if (local + 384 < {slices}) {{
+    float4 sc = args.scale.Read(stream, 0, local + 384);
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (v3 / inv) * sc;
+    }}
+    args.output.Write(result, 0, 0, base + local + 384);
+  }}
+"#,
+                    epsilon = self.epsilon.to_bits()
+                )
+            } else {
+                format!(
+                    r#"
+  float4 sum = float4(0.0f);
+  for (int s = local; s < {slices}; s += 128) {{
+    float4 value = args.input.Read(0, 0, base + s);
+    sum += value * value;
+  }}
+  float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
+  if (lane == 0) partials[sg] = sg_sum;
+  ucl::SyncThreads<WorkGroup, Local>();
+  float total = partials[0] + partials[1] + partials[2] + partials[3];
+  float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({epsilon}u));
+  float4 inv = ucl::Init<float4>(rms);
+  for (int s = local; s < {slices}; s += 128) {{
+    float4 value = args.input.Read(0, 0, base + s);
+    float4 sc = args.scale.Read(stream, 0, s);
+    float4 result;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      result = (value / inv) * sc;
+    }}
+    args.output.Write(result, 0, 0, base + s);
+  }}
+"#,
+                    epsilon = self.epsilon.to_bits()
+                )
+            };
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float partials[4];
+  int local = ucl::GetLocalId<0>();
+  int lane = local % 32;
+  int sg = local / 32;
+  int stream = ucl::GetGlobalId<1>();
+  if (stream >= {streams}) return;
+  int base = stream * {slices};
+  {body}
+}}
+"#
+            );
+            // SAFETY: each 128-thread workgroup owns one disjoint stream of
+            // `slices` float4 vectors, matching x=[1,1,1,streams*width] and
+            // scale=[1,1,streams,width].
+            return Ok(unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"input", x), (c"scale", scale)],
+                    &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                    Some([128, streams as u32, 1]),
+                    Some([128, 1, 1]),
+                )
+            }?[0]
+                .clone());
+        }
         let grouped = builder.reshape(x, [1, 1, streams, width])?;
         let deviation = self.rms_deviation(builder, &grouped, 1 << 3)?;
-        let slices = width / 4;
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{

@@ -419,20 +419,15 @@ pub(crate) fn emit_graph(
         shader::RouteRow::Encoded
     };
     let bytes = expert_bytes(&metadata);
-    const SPLIT_GROUPS: usize = 2;
-    const SPLIT_THREADS: u32 = 64;
-    // Split long single-token Q4_K dot products across two SIMD groups.
-    // Keep the gate and up partial sums inside the workgroup until SwiGLU.
-    let split = tokens == 1
-        && subgroup
-        && layout.k / Format::Q4K.block().0 >= 8
+    let fast_q4k = subgroup
         && metadata.format() == Format::Q4K
+        && bytes.is_multiple_of(4)
         && up
             .as_ref()
-            .is_some_and(|(up, _)| up.format() == Format::Q4K)
-        && graph.supports_x_workgroup(SPLIT_THREADS)?;
-    let source = if split {
-        shader::split_swiglu(metadata.format(), bytes, layout.n, layout.k, SPLIT_GROUPS)
+            .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
+        && layout.k.is_multiple_of(Format::Q4K.block().0);
+    let source = if fast_q4k {
+        shader::fast_q4k_swiglu(bytes, layout.n, layout.k, route_row)
     } else if let Some((up, _)) = &up {
         shader::separate_swiglu(
             (metadata.format(), bytes),
@@ -464,12 +459,7 @@ pub(crate) fn emit_graph(
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
     let slices = (columns as u32).div_ceil(4);
-    let (grid, group) = if split {
-        (
-            [SPLIT_THREADS, rows as u32, slices],
-            Some([SPLIT_THREADS, 1, 1]),
-        )
-    } else if subgroup {
+    let (grid, group) = if subgroup {
         ([32, rows as u32, slices], Some([32, 1, 1]))
     } else {
         ([rows as u32, 1, slices], None)
@@ -489,16 +479,33 @@ pub(crate) fn emit_graph(
     if let Some((down, weights)) = down {
         let width = extent(down.shape()[1])?;
         let bytes = expert_bytes(&down);
-        // Distribute the selected experts over up to four subgroups and
-        // write the weighted mixture directly, one workgroup per token and slice.
+        // Distribute the selected experts over subgroups and write the
+        // weighted mixture directly, one workgroup per token and slice.
         if subgroup
             && layout.selections <= 8
             && let Some(coefficients) = &coefficients
         {
-            let groups = layout.selections.min(4);
+            let fast_down = down.format() == Format::Q4K
+                && bytes.is_multiple_of(4)
+                && layout.n.is_multiple_of(Format::Q4K.block().0);
+            let groups = if fast_down {
+                layout.selections.div_ceil(4).max(1)
+            } else {
+                layout.selections.min(4)
+            };
             let workgroup = groups as u32 * 32;
             let parallel = groups > 1 && graph.supports_x_workgroup(workgroup)?;
-            let (source, threads) = if parallel {
+            let (source, threads) = if fast_down && (groups == 1 || parallel) {
+                (
+                    shader::fast_q4k_down_mixture(
+                        width as usize,
+                        layout.n,
+                        bytes,
+                        layout.selections,
+                    ),
+                    workgroup,
+                )
+            } else if parallel {
                 (
                     shader::parallel_down_mixture(
                         down.format(),

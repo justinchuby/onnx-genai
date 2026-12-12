@@ -632,7 +632,7 @@ fn try_half_binary_x86<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mu
 }
 
 /// How a dense operand maps onto the output in [`binary_broadcast_contiguous`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DenseOperand {
     /// One element per output element, in the same order.
     Full,
@@ -640,11 +640,17 @@ enum DenseOperand {
     /// operand's shape is a right-aligned suffix of the output shape. Covers a
     /// scalar (`n == 1`) and the row-bias case `[B, S, C] op [C]`.
     Repeat(usize),
+    /// Each element repeats across a contiguous inner block of `inner` output
+    /// elements, i.e. `[..., R, 1, ..., 1]` against `[..., R, C1, ..., Ck]`
+    /// with `rows * inner == output.numel()`. Covers per-stream and per-head
+    /// scalar gates such as `[1, 1, 4, 2048] * [1, 1, 4, 1]`.
+    RowBroadcast { rows: usize, inner: usize },
 }
 
 /// Classify `view` against a **row-major contiguous** output shape, or `None`
-/// when the broadcast is not a simple suffix repeat (e.g. an interior size-1
-/// axis such as `[B, 1, C]`, which needs the general strided walk).
+/// when the broadcast is not a simple suffix repeat or trailing-unit row
+/// broadcast (e.g. an interior size-1 axis such as `[B, 1, C]`, which needs
+/// the general strided walk).
 fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand> {
     if !view.is_contiguous() {
         return None;
@@ -659,15 +665,40 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
         .position(|&d| d != 1)
         .unwrap_or(view.shape.len());
     let tail = &view.shape[first..];
-    if tail.len() > out_shape.len() || tail != &out_shape[out_shape.len() - tail.len()..] {
+    if tail.len() <= out_shape.len() && tail == &out_shape[out_shape.len() - tail.len()..] {
+        return Some(DenseOperand::Repeat(tail.iter().product()));
+    }
+    // Trailing unit axes with an exact outer prefix: right-align `view.shape`
+    // against `out_shape`, locate the last non-unit axis, and check that every
+    // axis up to and including it matches `out_shape`.
+    if view.shape.len() > out_shape.len() {
         return None;
     }
-    Some(DenseOperand::Repeat(tail.iter().product()))
+    let pad = out_shape.len() - view.shape.len();
+    let last_non_one = view.shape.iter().rposition(|&d| d != 1)?;
+    let split = pad + last_non_one + 1;
+    if split == out_shape.len() {
+        return None;
+    }
+    for (axis, &out_dim) in out_shape[..split].iter().enumerate() {
+        let view_dim = if axis < pad {
+            1
+        } else {
+            view.shape[axis - pad]
+        };
+        if view_dim != out_dim {
+            return None;
+        }
+    }
+    let rows = out_shape[..split].iter().product();
+    let inner = out_shape[split..].iter().product();
+    Some(DenseOperand::RowBroadcast { rows, inner })
 }
 
 /// Fast path for strictly-binary `Sub`/`Mul`/`Div` where the operands broadcast
-/// onto the output as a **suffix repeat** — most importantly a scalar operand,
-/// which is what every inlined ONNX activation function multiplies and adds by.
+/// onto the output as a **suffix repeat** or **trailing-unit row broadcast** —
+/// covering scalar ops (`x * 0.5`), row-bias ops (`[..., C] op [C]`), and
+/// per-stream/per-head gates (`[..., R, C] op [..., R, 1]`).
 ///
 /// [`binary_contiguous`] only fires when all three shapes are identical, so
 /// `x * 0.5` fell all the way to [`broadcast_apply`], which per element does a
@@ -709,6 +740,33 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
         return false;
     }
 
+    match (lhs_kind, rhs_kind) {
+        (DenseOperand::Full, DenseOperand::RowBroadcast { rows, inner })
+        | (DenseOperand::RowBroadcast { rows, inner }, DenseOperand::Full) => {
+            let lhs_is_row = matches!(lhs_kind, DenseOperand::RowBroadcast { .. });
+            match output.dtype {
+                DataType::Float32 => binary_row_broadcast_typed::<f32>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::Float64 => binary_row_broadcast_typed::<f64>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::Float16 => binary_row_broadcast_typed::<half::f16>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::BFloat16 => binary_row_broadcast_typed::<half::bf16>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
+        (DenseOperand::RowBroadcast { .. }, _) | (_, DenseOperand::RowBroadcast { .. }) => {
+            return false;
+        }
+        _ => {}
+    }
+
     let lens = (kind_len(lhs_kind, n), kind_len(rhs_kind, n));
     match output.dtype {
         DataType::Float32 => binary_broadcast_typed::<f32>(op, inputs, output, n, lens),
@@ -724,7 +782,59 @@ fn kind_len(kind: DenseOperand, n: usize) -> usize {
     match kind {
         DenseOperand::Full => n,
         DenseOperand::Repeat(m) => m,
+        DenseOperand::RowBroadcast { rows, .. } => rows,
     }
+}
+
+fn binary_row_broadcast_typed<T: NumericElem>(
+    op: BinOp,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    n: usize,
+    rows: usize,
+    inner: usize,
+    lhs_is_row: bool,
+) {
+    if n == 0 || inner == 0 {
+        return;
+    }
+    let (row_len, full_len) = (rows, n);
+    let (lhs_len, rhs_len) = if lhs_is_row {
+        (row_len, full_len)
+    } else {
+        (full_len, row_len)
+    };
+    // SAFETY: the caller proved both inputs are contiguous with shapes matching
+    // `lhs_len`/`rhs_len`, the output is contiguous over `n` `T`s, dtypes match,
+    // and no input aliases the output.
+    let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
+    let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    dispatch_binop!(op, fold => {
+        if lhs_is_row {
+            for (r, (out_chunk, rhs_chunk)) in out
+                .chunks_exact_mut(inner)
+                .zip(rhs.chunks_exact(inner))
+                .enumerate()
+            {
+                let a = lhs[r].to_acc();
+                for (dst, &b) in out_chunk.iter_mut().zip(rhs_chunk) {
+                    *dst = T::from_acc(fold(a, b.to_acc()));
+                }
+            }
+        } else {
+            for (r, (out_chunk, lhs_chunk)) in out
+                .chunks_exact_mut(inner)
+                .zip(lhs.chunks_exact(inner))
+                .enumerate()
+            {
+                let b = rhs[r].to_acc();
+                for (dst, &a) in out_chunk.iter_mut().zip(lhs_chunk) {
+                    *dst = T::from_acc(fold(a.to_acc(), b));
+                }
+            }
+        }
+    });
 }
 
 fn binary_broadcast_typed<T: NumericElem>(
@@ -2064,22 +2174,43 @@ mod dense_broadcast_equivalence_tests {
         }
     }
 
-    /// An interior size-1 axis is not a suffix repeat, so it must decline to the
-    /// general walk -- otherwise the fast path would silently produce the wrong
-    /// broadcast.
+    /// A true interior size-1 axis (such as `[2, 1, 3]` against `[2, 4, 3]`) is
+    /// neither a suffix repeat nor a trailing-unit row broadcast, so it must
+    /// decline to the general walk. Trailing-unit row broadcasts (`[2, 1]`
+    /// against `[2, 3]` and `[1, 1, 4, 1]` against `[1, 1, 4, 8]`) take the
+    /// `RowBroadcast` fast path and remain bitwise identical to the strided walk.
     #[test]
     fn interior_unit_axis_is_declined_and_still_broadcasts_correctly() {
+        let interior = Owned::f32(&[2, 1, 3], &[1., 2., 3., 4., 5., 6.]);
+        assert!(dense_operand(&interior.view(), &[2, 4, 3]).is_none());
+
         let l = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
         let r = Owned::f32(&[2, 1], &[10., 20.]);
-        assert!(dense_operand(&r.view(), &[2, 3]).is_none());
-        let mut out = Owned::zeros_f32(&[2, 3]);
-        BinaryKernel {
-            op: BinOp::Mul,
-            flops: None,
+        assert_eq!(
+            dense_operand(&r.view(), &[2, 3]),
+            Some(DenseOperand::RowBroadcast { rows: 2, inner: 3 })
+        );
+        for op in [BinOp::Sub, BinOp::Mul, BinOp::Div] {
+            let fast = run(op, &l, &r, &[2, 3], DataType::Float32);
+            let slow = run(
+                op,
+                &l,
+                &strided_f32(&[2, 1], &[10., 20.]),
+                &[2, 3],
+                DataType::Float32,
+            );
+            assert_eq!(fast, slow, "rhs RowBroadcast {:?}", op.name());
+
+            let fast_rev = run(op, &r, &l, &[2, 3], DataType::Float32);
+            let slow_rev = run(
+                op,
+                &strided_f32(&[2, 1], &[10., 20.]),
+                &l,
+                &[2, 3],
+                DataType::Float32,
+            );
+            assert_eq!(fast_rev, slow_rev, "lhs RowBroadcast {:?}", op.name());
         }
-        .execute(&[l.view(), r.view()], &mut [out.view_mut()])
-        .unwrap();
-        assert_eq!(out.to_f32(), vec![10., 20., 30., 80., 100., 120.]);
     }
 
     /// A mismatched trailing extent must not be mistaken for a repeat.

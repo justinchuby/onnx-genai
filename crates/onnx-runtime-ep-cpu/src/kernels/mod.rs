@@ -313,6 +313,9 @@ pub fn input_dtype_constraints_for_op(
         (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
             packed_matmul::INPUT_DTYPES
         }
+        (onnx_runtime_ir::packed_matmul::HALF_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            packed_matmul::HALF_INPUT_DTYPES
+        }
         ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
         ("BlockQuantizedMoE", onnx_runtime_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
@@ -363,9 +366,10 @@ pub fn output_dtype_constraints_for_op(
     match (op_type, domain) {
         ("DFT", "") => DFT_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
-        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
-            packed_matmul::OUTPUT_DTYPES
-        }
+        (
+            onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+        ) => packed_matmul::OUTPUT_DTYPES,
         ("DsaIndexSelect", onnx_runtime_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_OUTPUTS,
         (
             onnx_runtime_ir::routed_moe::OP | onnx_runtime_ir::routed_moe::softmax_first::OP,
@@ -567,6 +571,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
             &[DataType::Float32, DataType::Uint8]
         }
+        (onnx_runtime_ir::packed_matmul::HALF_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            &[DataType::Float32, DataType::Float16, DataType::BFloat16]
+        }
         ("DequantizeLinear", "") => &[
             DataType::Float32,
             DataType::Float16,
@@ -733,7 +740,7 @@ mod ggml_unary;
 mod ggml_upscale;
 pub mod governed_weight_cache;
 mod grouped_matmul;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod half_gemv;
 pub mod hardmax;
 mod host_rows;
@@ -1278,6 +1285,15 @@ pub(crate) fn build_cpu_registry_with_resources(
         ),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(packed_matmul::Factory),
+    );
+    rec.register(
+        OpKey::new(
+            onnx_runtime_ir::packed_matmul::HALF_OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ),
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+        Box::new(packed_matmul::HalfFactory),
     );
     rec.register(
         OpKey::new(

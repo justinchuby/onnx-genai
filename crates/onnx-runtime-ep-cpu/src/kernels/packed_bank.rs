@@ -12,10 +12,11 @@ pub(super) struct Prepared<'a> {
     metadata: &'a Metadata,
 }
 pub(super) struct Bank<'a> {
-    data: &'a [u8],
-    depth: usize,
-    width: usize,
-    block_bytes: usize,
+    pub(super) data: &'a [u8],
+    pub(super) depth: usize,
+    pub(super) width: usize,
+    pub(super) block_bytes: usize,
+    pub(super) format: Option<onnx_runtime_ir::dequantize_packed::Format>,
     decode: fn(&[u8], &mut [f32]),
 }
 impl<'a> Prepared<'a> {
@@ -58,6 +59,7 @@ impl<'a> Prepared<'a> {
                 .expect("validated nonempty shape"),
             width,
             block_bytes,
+            format: Some(self.metadata.format()),
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
     }
@@ -107,7 +109,7 @@ impl Bank<'_> {
         }
     }
 
-    fn project_serial(&self, first: usize, input: &[f32], output: &mut [f32]) {
+    pub(super) fn project_serial(&self, first: usize, input: &[f32], output: &mut [f32]) {
         #[cfg(target_arch = "aarch64")]
         if output.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
             assert_eq!(
@@ -175,6 +177,7 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let input: Vec<_> = (0..depth).map(|i| (i as f32 - 257.) / 512.).collect();
@@ -234,6 +237,7 @@ mod tests {
                 depth: 8,
                 width: 4,
                 block_bytes: 16,
+                format: None,
                 decode: decode_test_f32_block,
             };
             for threads in [1, 4] {
@@ -276,6 +280,7 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let values = [0., -0., f32::from_bits(1), -f32::from_bits(1), 1., -1.];
