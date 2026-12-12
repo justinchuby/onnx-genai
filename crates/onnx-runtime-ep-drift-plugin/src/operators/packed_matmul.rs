@@ -410,11 +410,11 @@ pub(crate) fn emit_graph_with_gate(
         // in lockstep, reusing x across all four columns and loading Q8_0 weights
         // with packed_char4. Split K across 2 or 4 simdgroups when slices are few.
         let slices = columns.div_ceil(4);
-        let sg_per_slice = if slices >= 512 || blocks < 32 {
+        let sg_per_slice = if slices > 512 || blocks < 32 || (slices == 512 && blocks < 128) {
             1usize
         } else if slices < 128 && blocks >= 256 && builder.supports_x_workgroup(256)? {
             8
-        } else if slices <= 128 && blocks >= 64 && builder.supports_x_workgroup(128)? {
+        } else if slices <= 128 && blocks >= 128 && builder.supports_x_workgroup(128)? {
             4
         } else if builder.supports_x_workgroup(64)? {
             2
@@ -1816,7 +1816,7 @@ pub(crate) fn emit_graph_q8_swiglu(
     let slices = columns.div_ceil(4);
     let sg_per_slice = if slices >= 512 || blocks < 32 {
         1usize
-    } else if slices < 256 && blocks >= 64 && builder.supports_x_workgroup(128)? {
+    } else if slices < 256 && blocks >= 128 && builder.supports_x_workgroup(128)? {
         4
     } else if builder.supports_x_workgroup(64)? {
         2
