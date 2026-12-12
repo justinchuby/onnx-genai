@@ -7130,12 +7130,75 @@ mod tests {
 
     #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
     fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
-        use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
-
         let mut engine = tiny_native_cold_engine()?;
         let (_directory, decoder) =
             crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
         engine.native_session = Some(decoder);
+        exercise_resident_named_turn(&mut engine, growing)
+    }
+
+    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+    fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
+        let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").context(
+            "set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib",
+        )?;
+        let library = std::path::PathBuf::from(path)
+            .canonicalize()
+            .context("resolve NXRT_CUDA_PLUGIN_PATH to an existing trusted CUDA plugin image")?;
+        let authority =
+            crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
+        let memory =
+            onnx_runtime_ep_api::abi::GovernedDeviceMemory::new(0, Arc::new(authority.clone()))?;
+        // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
+        // path checks concrete output geometry and fences work before readback.
+        let trusted = unsafe {
+            crate::TrustedDevicePlugin::new(
+                library,
+                None,
+                "cuda_ep".into(),
+                "cuda:0".into(),
+                Default::default(),
+                true,
+            )
+            .with_explicit_device_extents()
+        }
+        .require_governed_factory(memory);
+        let directory = tempfile::tempdir()?;
+        let mut engine = tiny_native_cold_engine()?;
+        engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
+            engine.governor(),
+            directory.path(),
+            true,
+            trusted,
+        )?);
+        exercise_resident_named_turn(&mut engine, true)?;
+        assert!(
+            authority.used_bytes() >= 5 * size_of::<f32>() as u64,
+            "the five-element committed CUDA owner must remain charged to the supplied Device authority"
+        );
+        drop(engine);
+        // The CUDA release worker may retire allocations after the Engine drops.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = authority.used_bytes();
+            if remaining == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{remaining} Device bytes remain funded after waiting for CUDA retirement"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::Result<()> {
+        use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
+
         let owner = engine.create_session()?;
         let other = engine.create_session()?;
         let request = |token| {
