@@ -1180,6 +1180,16 @@ impl CudaRuntime {
     /// stream, and a cuBLASLt handle. Returns an error (never panics) when no
     /// such device exists or the CUDA driver / cuBLASLt cannot be loaded.
     pub fn new(ordinal: u32) -> Result<Self> {
+        Self::new_with_capture_latch(ordinal, true)
+    }
+
+    /// The governed plugin rejects capture, so it does not need its unmanaged
+    /// bootstrap allocation for the capture-validation latch.
+    pub(crate) fn new_without_capture_latch(ordinal: u32) -> Result<Self> {
+        Self::new_with_capture_latch(ordinal, false)
+    }
+
+    fn new_with_capture_latch(ordinal: u32, capture_latch: bool) -> Result<Self> {
         // Preload the wheel-provided dependency chain by its absolute discovered
         // paths. CUDA component wheels live in sibling directories, so relying on
         // cuBLASLt's ambient dependency lookup would make `nxrt[cuda]` depend on
@@ -1306,7 +1316,7 @@ impl CudaRuntime {
             DeviceGraphOwner::new(),
             DeviceGraphSlot::Verify,
         );
-        Self {
+        let runtime = Self {
             native_allocation_domain: OnceLock::new(),
             context,
             stream,
@@ -1374,8 +1384,12 @@ impl CudaRuntime {
                     .is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no")),
             ),
             teardown_section: None,
+        };
+        if capture_latch {
+            runtime.with_capture_error_word()
+        } else {
+            Ok(runtime)
         }
-        .with_capture_error_word()
     }
 
     /// Allocate and zero the persistent capture-error latch word. Split out of
@@ -1527,6 +1541,7 @@ impl CudaRuntime {
     /// until [`CudaRuntime::reset_capture_error`]. Callers invoke this only after
     /// a request-level host synchronization boundary.
     pub fn check_capture_error(&self) -> Result<u32> {
+        self.require_capture_latch()?;
         let mut bytes = [0_u8; std::mem::size_of::<u32>()];
         // SAFETY: `capture_error` is a live four-byte device allocation owned by
         // this runtime for its whole lifetime.
@@ -2053,6 +2068,7 @@ impl CudaRuntime {
     /// Invoked only when opening or consuming a validation generation. Graph
     /// reset must never clear an unconsumed result.
     fn reset_capture_error(&self) -> Result<()> {
+        self.require_capture_latch()?;
         self.bind()?;
         // SAFETY: `capture_error` is a live four-byte device allocation owned by
         // this runtime for its whole lifetime. The stream-ordered clear executes
@@ -2214,6 +2230,7 @@ impl CudaRuntime {
         slot: DeviceGraphSlot,
         mut resources: Vec<DeviceGraphResource>,
     ) -> Result<()> {
+        self.require_capture_latch()?;
         resources.sort_unstable_by_key(DeviceGraphResource::identity);
         resources.dedup_by_key(|resource| resource.identity());
         let capture_resources = Arc::new(resources.clone());
@@ -2231,7 +2248,17 @@ impl CudaRuntime {
                 .store(false, Ordering::Release);
             return Err(error);
         }
+
         self.active_capture_resources.store(Some(capture_resources));
+        Ok(())
+    }
+
+    pub(crate) fn require_capture_latch(&self) -> Result<()> {
+        if self.capture_error == 0 {
+            return Err(EpError::KernelFailed(
+                "CUDA capture validation is unavailable for this runtime; use synchronous Native Device execution or select a capture-capable provider".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2327,6 +2354,7 @@ impl CudaRuntime {
         resources: Vec<DeviceGraphResource>,
         context: onnx_runtime_memory_api::ProviderContextIdentity,
     ) -> Result<DeviceGraphToken> {
+        self.require_capture_latch()?;
         crate::capture::require_subgraph_graph_capturable(kernels)?;
         let resources = collect_owned_capture_resources(kernels, resources, context)?;
         let capture_resources = Arc::new(resources.clone());
@@ -3987,8 +4015,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let runtime = Arc::new(
-            super::CudaRuntime::new(0)
-                .expect("CUDA fence lifetime regression requires a device"),
+            super::CudaRuntime::new(0).expect("CUDA fence lifetime regression requires a device"),
         );
         let weak = Arc::downgrade(&runtime);
         let fences = runtime.deferred_release_fences();

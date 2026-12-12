@@ -320,6 +320,7 @@ pub(crate) fn launch(
     let partial_values_ptr = cuptr(scratch_ptr);
     let partial_indices_ptr =
         cuptr(unsafe { scratch_ptr.add(batch * partial_count * std::mem::size_of::<f32>()) });
+    runtime.require_capture_latch()?;
     let capture_error_ptr = runtime.capture_error_ptr();
     let result_ptr = cuptr(result.as_mut_ptr());
     let select_last_flag: u32 = u32::from(select_last);

@@ -27,6 +27,7 @@ use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod device;
 mod ffi_helpers;
+mod governed;
 mod host;
 pub mod input_backing;
 mod memory_info;
@@ -37,7 +38,20 @@ pub mod resources;
 mod runtime;
 mod semantic_state;
 mod session_options;
+pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
+
+/// Native-only factory export. On failure return a host status and leave the
+/// output null; on success return one factory with a `ReleaseEpFactory` export.
+pub const GOVERNED_FACTORY_V1: &[u8] = b"nxrt_ep_create_governed_factory_v1";
+
+/// V1 factory construction with a borrowed, device-bound host lease context.
+pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
+    *const GovernedDeviceV1,
+    *const std::ffi::c_char,
+    *const onnx_genai_ort_sys::OrtApiBase,
+    *mut *mut onnx_genai_ort_sys::OrtEpFactory,
+) -> *mut onnx_genai_ort_sys::OrtStatus;
 pub mod shared_tensor;
 mod weights;
 
@@ -140,6 +154,7 @@ pub struct PluginLibrary {
     session_options: PluginSessionOptions,
     device_execution: bool,
     empty_device_enumeration: bool,
+    governed_device: Option<GovernedDeviceMemory>,
 }
 
 impl PluginLibrary {
@@ -164,6 +179,7 @@ impl PluginLibrary {
             session_options: PluginSessionOptions::default(),
             device_execution: false,
             empty_device_enumeration: false,
+            governed_device: None,
         })
     }
 
@@ -202,6 +218,13 @@ impl PluginLibrary {
         self
     }
 
+    /// Require the Native-only governed factory for this plugin-local ordinal.
+    /// This never falls back to the ORT factory and requires the Device profile.
+    pub fn require_governed_factory(mut self, memory: GovernedDeviceMemory) -> Self {
+        self.governed_device = Some(memory);
+        self
+    }
+
     /// Read the optional function-candidacy callback from the pinned image.
     ///
     /// # Safety
@@ -222,6 +245,12 @@ impl PluginLibrary {
         &self,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
+        if self.governed_device.is_some() {
+            return Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: "legacy shared allocation cannot honor Native governed Device memory; use the governed factory's Device allocator".into(),
+            });
+        }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
     }
 }

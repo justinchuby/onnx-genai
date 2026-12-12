@@ -46,6 +46,27 @@ input and output staging. Decoder state, portable state files and private Host
 arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
 Host profile even when `require_full_graph` is set.
 
+For explicit Native Device configurations, bind a host governor to the selected
+ordinal with `GovernedDeviceMemory::new`, then pass it to
+`require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`
+export receives an opaque Device context and host-owned lease callbacks.
+The plugin enumerates its bound hardware without platform candidates. CUDA
+requires authority-managed VMM in this profile and disables weight offload
+and graph capture, including the unmanaged capture latch allocation.
+Driver and CUDA library state is outside EP backing accounting. Lease
+accounting retains the context independently of the factory,
+including while a deferred release still owns backing. This profile never
+calls `CreateEpFactories`; both Native paths apply explicit pre-factory
+options, including CUDA wheel roots. Defaults and ORT factory selection are
+unchanged. Use separate plugin images or processes if
+Native governed and ORT hosts need to load CUDA simultaneously; the shared
+adapter cannot switch host API tables while deferred work may still use them.
+
+On a CUDA runner, build the producer separately with
+`cargo build -p onnx-runtime-ep-cuda-plugin --features cuda`. Set
+`NXRT_CUDA_PLUGIN_PATH` to the resulting library and run
+`cargo test -p onnx-runtime-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
