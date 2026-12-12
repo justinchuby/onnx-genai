@@ -303,6 +303,50 @@ impl Kernel for HalfWeightMatMul {
         // SAFETY: validate_host_storage and alignment checks prove W is a live
         // contiguous [N, K] u16 slice for the duration of this synchronous call.
         let w_bits = unsafe { std::slice::from_raw_parts(w.data_ptr::<u16>(), weight_elems) };
+        // Direct-write fast path when X and Y are contiguous non-aliasing Host
+        // f32 buffers: avoids staging zero-fill and the final `write_dense` copy.
+        let out_elems = rows_count * self.width;
+        let x_start = x.data_ptr::<u8>() as usize;
+        let x_range = x_start..x_start.saturating_add(x.byte_size());
+        let w_start = w.data_ptr::<u8>() as usize;
+        let w_range = w_start..w_start.saturating_add(w.byte_size());
+        if x_rows.scratch_len() == 0
+            && crate::dtype::output_direct_write_eligible(y, out_elems, &[x_range, w_range])
+        {
+            // SAFETY: `output_direct_write_eligible` proved `y` is a live
+            // contiguous Host f32 buffer of `out_elems` disjoint from `x` and `w`.
+            let direct_out =
+                unsafe { std::slice::from_raw_parts_mut(y.data_ptr_mut::<f32>(), out_elems) };
+            for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
+                let activation = x_rows.get(row, &mut [])?;
+                #[cfg(target_arch = "aarch64")]
+                gemv_half_nk_4row_aarch64(format, activation, w_bits, out, self.depth, self.width);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                super::half_gemv::gemv_half_nk(
+                    format, activation, w_bits, out, self.depth, self.width,
+                );
+                #[cfg(not(any(
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "aarch64"
+                )))]
+                {
+                    for (col, slot) in out.iter_mut().enumerate() {
+                        let w_row = &w_bits[col * self.depth..(col + 1) * self.depth];
+                        let mut sum = 0.0f32;
+                        for (&a, &bits) in activation.iter().zip(w_row) {
+                            let wv = match format {
+                                HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                                HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
+                            };
+                            sum = wv.mul_add(a, sum);
+                        }
+                        *slot = sum;
+                    }
+                }
+            }
+            return Ok(());
+        }
         // SAFETY: execution workspace is exclusively loaned and disjoint from
         // every tensor. Publish Y only after all input reads have finished.
         unsafe {

@@ -806,11 +806,11 @@ const Q4K_SDOT21_STACK_SUBBLOCKS: usize = 128;
 /// Qwen4 decode batches (`<= 128` subblocks) stack-allocated with zero heap
 /// traffic.
 pub(crate) struct Split21Q4kBatch {
-    stack_scales: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
-    stack_neg_sums: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
-    stack_q2: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
-    stack_q1: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
-    stack_q0: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
+    stack_scales: std::mem::MaybeUninit<[f32; Q4K_SDOT21_STACK_SUBBLOCKS]>,
+    stack_neg_sums: std::mem::MaybeUninit<[f32; Q4K_SDOT21_STACK_SUBBLOCKS]>,
+    stack_q2: std::mem::MaybeUninit<[i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32]>,
+    stack_q1: std::mem::MaybeUninit<[i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32]>,
+    stack_q0: std::mem::MaybeUninit<[i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32]>,
     heap_scales: Vec<f32>,
     heap_neg_sums: Vec<f32>,
     heap_q2: Vec<i8>,
@@ -821,49 +821,83 @@ pub(crate) struct Split21Q4kBatch {
 }
 
 impl Split21Q4kBatch {
-    pub(crate) fn prepare(activations: &[&[f32]]) -> Option<Self> {
-        let first = activations.first()?;
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            stack_scales: std::mem::MaybeUninit::uninit(),
+            stack_neg_sums: std::mem::MaybeUninit::uninit(),
+            stack_q2: std::mem::MaybeUninit::uninit(),
+            stack_q1: std::mem::MaybeUninit::uninit(),
+            stack_q0: std::mem::MaybeUninit::uninit(),
+            heap_scales: Vec::new(),
+            heap_neg_sums: Vec::new(),
+            heap_q2: Vec::new(),
+            heap_q1: Vec::new(),
+            heap_q0: Vec::new(),
+            subblocks: 0,
+            use_stack: true,
+        }
+    }
+
+    pub(crate) fn prepare_into(&mut self, activations: &[&[f32]]) -> bool {
+        let Some(first) = activations.first() else {
+            return false;
+        };
         if !first.len().is_multiple_of(256)
             || !std::arch::is_aarch64_feature_detected!("neon")
             || !std::arch::is_aarch64_feature_detected!("fp16")
             || !std::arch::is_aarch64_feature_detected!("dotprod")
         {
-            return None;
+            return false;
         }
         let subblocks = first.len() / 32;
-        let total = activations.len().checked_mul(subblocks)?;
-        let total_elems = total.checked_mul(32)?;
-        let mut stack_scales = [0.0f32; Q4K_SDOT21_STACK_SUBBLOCKS];
-        let mut stack_neg_sums = [0.0f32; Q4K_SDOT21_STACK_SUBBLOCKS];
-        let mut stack_q2 = [0i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32];
-        let mut stack_q1 = [0i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32];
-        let mut stack_q0 = [0i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32];
-        let mut heap_scales = Vec::new();
-        let mut heap_neg_sums = Vec::new();
-        let mut heap_q2 = Vec::new();
-        let mut heap_q1 = Vec::new();
-        let mut heap_q0 = Vec::new();
+        let Some(total) = activations.len().checked_mul(subblocks) else {
+            return false;
+        };
+        let Some(total_elems) = total.checked_mul(32) else {
+            return false;
+        };
         let use_stack = total <= Q4K_SDOT21_STACK_SUBBLOCKS;
         let (scales_dst, neg_dst, q2_dst, q1_dst, q0_dst) = if use_stack {
-            (
-                &mut stack_scales[..total],
-                &mut stack_neg_sums[..total],
-                &mut stack_q2[..total_elems],
-                &mut stack_q1[..total_elems],
-                &mut stack_q0[..total_elems],
-            )
+            // SAFETY: `quantize_activation_split21_q4k_neon` only writes to
+            // these slices before returning `true`, initializing all `total`
+            // subblocks / `total_elems` elements prior to any read.
+            unsafe {
+                (
+                    std::slice::from_raw_parts_mut(
+                        self.stack_scales.as_mut_ptr().cast::<f32>(),
+                        total,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        self.stack_neg_sums.as_mut_ptr().cast::<f32>(),
+                        total,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        self.stack_q2.as_mut_ptr().cast::<i8>(),
+                        total_elems,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        self.stack_q1.as_mut_ptr().cast::<i8>(),
+                        total_elems,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        self.stack_q0.as_mut_ptr().cast::<i8>(),
+                        total_elems,
+                    ),
+                )
+            }
         } else {
-            heap_scales.resize(total, 0.0f32);
-            heap_neg_sums.resize(total, 0.0f32);
-            heap_q2.resize(total_elems, 0i8);
-            heap_q1.resize(total_elems, 0i8);
-            heap_q0.resize(total_elems, 0i8);
+            self.heap_scales.resize(total, 0.0f32);
+            self.heap_neg_sums.resize(total, 0.0f32);
+            self.heap_q2.resize(total_elems, 0i8);
+            self.heap_q1.resize(total_elems, 0i8);
+            self.heap_q0.resize(total_elems, 0i8);
             (
-                &mut heap_scales[..],
-                &mut heap_neg_sums[..],
-                &mut heap_q2[..],
-                &mut heap_q1[..],
-                &mut heap_q0[..],
+                &mut self.heap_scales[..],
+                &mut self.heap_neg_sums[..],
+                &mut self.heap_q2[..],
+                &mut self.heap_q1[..],
+                &mut self.heap_q0[..],
             )
         };
         for (idx, act) in activations.iter().enumerate() {
@@ -882,23 +916,12 @@ impl Split21Q4kBatch {
                     &mut q0_dst[e0..e0 + subblocks * 32],
                 )
             } {
-                return None;
+                return false;
             }
         }
-        Some(Self {
-            stack_scales,
-            stack_neg_sums,
-            stack_q2,
-            stack_q1,
-            stack_q0,
-            heap_scales,
-            heap_neg_sums,
-            heap_q2,
-            heap_q1,
-            heap_q0,
-            subblocks,
-            use_stack,
-        })
+        self.subblocks = subblocks;
+        self.use_stack = use_stack;
+        true
     }
 
     #[inline(always)]
@@ -908,11 +931,11 @@ impl Split21Q4kBatch {
         if self.use_stack {
             unsafe {
                 (
-                    self.stack_scales.as_ptr().add(sb_off),
-                    self.stack_neg_sums.as_ptr().add(sb_off),
-                    self.stack_q2.as_ptr().add(el_off),
-                    self.stack_q1.as_ptr().add(el_off),
-                    self.stack_q0.as_ptr().add(el_off),
+                    self.stack_scales.as_ptr().cast::<f32>().add(sb_off),
+                    self.stack_neg_sums.as_ptr().cast::<f32>().add(sb_off),
+                    self.stack_q2.as_ptr().cast::<i8>().add(el_off),
+                    self.stack_q1.as_ptr().cast::<i8>().add(el_off),
+                    self.stack_q0.as_ptr().cast::<i8>().add(el_off),
                 )
             }
         } else {
@@ -1158,6 +1181,35 @@ pub(super) unsafe fn project_q4_k_sdot21_fp16(
             for block in 0..blocks {
                 if block + 2 < blocks {
                     let pf = (block + 2) * 144;
+                    std::arch::asm!(
+                        "prfm pldl1strm, [{p0}]",
+                        "prfm pldl1strm, [{p0}, #64]",
+                        "prfm pldl1strm, [{p1}]",
+                        "prfm pldl1strm, [{p1}, #64]",
+                        "prfm pldl1strm, [{p2}]",
+                        "prfm pldl1strm, [{p2}, #64]",
+                        "prfm pldl1strm, [{p3}]",
+                        "prfm pldl1strm, [{p3}, #64]",
+                        "prfm pldl1strm, [{p4}]",
+                        "prfm pldl1strm, [{p4}, #64]",
+                        "prfm pldl1strm, [{p5}]",
+                        "prfm pldl1strm, [{p5}, #64]",
+                        "prfm pldl1strm, [{p6}]",
+                        "prfm pldl1strm, [{p6}, #64]",
+                        "prfm pldl1strm, [{p7}]",
+                        "prfm pldl1strm, [{p7}, #64]",
+                        p0 = in(reg) r0.add(pf),
+                        p1 = in(reg) r1.add(pf),
+                        p2 = in(reg) r2.add(pf),
+                        p3 = in(reg) r3.add(pf),
+                        p4 = in(reg) r4.add(pf),
+                        p5 = in(reg) r5.add(pf),
+                        p6 = in(reg) r6.add(pf),
+                        p7 = in(reg) r7.add(pf),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                } else if blocks > 2 && row + 8 < full8 {
+                    let pf = 8 * row_stride + (block + 2 - blocks) * 144;
                     std::arch::asm!(
                         "prfm pldl1strm, [{p0}]",
                         "prfm pldl1strm, [{p0}, #64]",
