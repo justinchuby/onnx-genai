@@ -881,6 +881,22 @@ pub(crate) fn validate_decode_state_rewind_to_len(
         && kv_token_count != len
         && (decode_state.has_runner() || decode_state.is_windowed() || kv_model.is_some())
     {
+        if !decode_state.has_runner()
+            && let Some(window) = decode_state.sliding_window()
+        {
+            kv_cache
+                .validate_attention_cut(
+                    seq,
+                    len,
+                    decode_state.sink_tokens().min(len),
+                    len.saturating_sub(window),
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Cannot rewind paged KV sequence {seq} to {len}: required attention rows are unavailable ({e}); restore a saved boundary or rebuild the prefix"
+                    )
+                })?;
+        }
         kv_cache.validate_rewind_to(seq, len).map_err(|e| {
             anyhow::anyhow!("Failed to validate KV sequence {seq} rewind to {len}: {e}")
         })?;

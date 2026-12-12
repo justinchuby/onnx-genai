@@ -409,9 +409,19 @@ impl DecodeState {
         absolute_current_len: usize,
         target_len: usize,
     ) -> anyhow::Result<()> {
-        let _window_size = self
+        let window_size = self
             .sliding_window
             .context("windowed rewind requires sliding-window state")?;
+        if self.retained_kv_len >= absolute_current_len {
+            return Ok(());
+        }
+        let required_window_start = target_len.saturating_sub(window_size);
+        let sink = self.sink_tokens.min(self.retained_kv_len);
+        let window_abs_start = absolute_current_len.saturating_sub(self.retained_kv_len - sink);
+        anyhow::ensure!(
+            required_window_start.max(sink) >= target_len.min(window_abs_start),
+            "cannot rewind sliding-window decoder tensors to token {target_len}: required rows were evicted from [{sink}, {window_abs_start}); restore a saved boundary or rebuild the prefix"
+        );
         if self.sink_tokens == 0 {
             let retained_start = absolute_current_len.saturating_sub(self.retained_kv_len);
             if target_len < retained_start {

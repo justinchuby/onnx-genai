@@ -850,6 +850,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_rewind_with_retained_cursor_but_evicted_paged_rows() -> anyhow::Result<()> {
+        let mut kv_cache = PagedKvCache::new(2, 8);
+        let session_id = kv_cache.create_sequence();
+        kv_cache.append(session_id, 10)?;
+        kv_cache.apply_sliding_window(session_id, 2)?;
+        let state = EngineSession {
+            tokens: vec![10; 10],
+            kv_token_count: 10,
+            decode_state: DecodeState::for_test_windowed(2, 10),
+            draft: None,
+            sampled_fastpath_failed: false,
+        };
+        let mut engine =
+            model_free_rewind_test_engine(kv_cache, HashMap::from([(session_id, state)]))?;
+        let error = engine
+            .rewind_session_to(session_id, SessionPosition::new(9))
+            .expect_err("position 9 survives but row 7 does not");
+        assert!(
+            error.to_string().contains("required attention rows"),
+            "{error:#}"
+        );
+        assert_eq!(engine.kv_cache.len(session_id)?, 10);
+        assert_eq!(engine.sessions[&session_id].tokens.len(), 10);
+        Ok(())
+    }
+
+    #[test]
     fn failed_rewind_of_ort_owned_kv_leaves_session_unchanged() -> anyhow::Result<()> {
         let mut kv_cache = PagedKvCache::new(4, 8);
         let session_id = kv_cache.create_sequence();
