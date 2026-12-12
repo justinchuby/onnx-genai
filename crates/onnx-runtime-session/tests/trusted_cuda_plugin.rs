@@ -235,7 +235,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         panic!("an unfunded initializer must fail during Compile, before any Run");
     };
     assert!(
-        format!("{error:#}").contains("governed initializer arena"),
+        format!("{error:#}").contains("governed initializer"),
         "{error:#}"
     );
 
@@ -246,7 +246,12 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         "Compile must fund the initializer before Run"
     );
     assert_eq!(
-        funded.graph().nodes.values().map(|n| n.op_type.as_str()).collect::<Vec<_>>(),
+        funded
+            .graph()
+            .nodes
+            .values()
+            .map(|n| n.op_type.as_str())
+            .collect::<Vec<_>>(),
         ["NativePluginFused"]
     );
     for _ in 0..2 {

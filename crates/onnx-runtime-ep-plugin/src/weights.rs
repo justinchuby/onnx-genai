@@ -164,45 +164,53 @@ impl WeightPlan {
             });
         }
         Ok(BoundWeights {
-            backing: Some(WeightBacking::Arena(arena)),
+            arena: Some(arena),
             descriptors,
+            sealed: Vec::new(),
         })
     }
+}
 
-    pub(crate) fn bind_sealed(self, provider: &EpHandle) -> Result<BoundWeights, String> {
-        if self.tensors.is_empty() {
-            return Ok(BoundWeights::default());
-        }
-        let mut payload = vec![0; self.bytes];
-        let mut descriptors = Vec::with_capacity(self.tensors.len());
-        for (tensor, offset, strides) in self.tensors {
-            payload[offset..offset + tensor.data.len()].copy_from_slice(&tensor.data);
-            descriptors.push(WeightDescriptor {
-                dtype: tensor.dtype,
-                dims: tensor.dims.clone(),
-                strides,
-                offset,
-            });
-        }
+impl BoundWeights {
+    pub(crate) fn push_sealed(
+        &mut self,
+        provider: &EpHandle,
+        dtype: DataType,
+        dims: Vec<usize>,
+        payload: &[u8],
+    ) -> Result<usize, String> {
+        let strides = onnx_runtime_ir::compute_contiguous_strides(&dims)
+            .map_err(|error| format!("governed initializer strides: {error}"))?;
         let (owner, device) = provider
             .with(|ep| {
-                ep.upload_sealed_constant(&payload, ALIGNMENT)
+                ep.upload_sealed_constant(payload, ALIGNMENT)
                     .map(|owner| (owner, ep.device_id()))
             })
             .map_err(|error| {
-                format!("upload {}-byte governed initializer arena: {error}", payload.len())
+                format!(
+                    "upload {}-byte governed initializer: {error}",
+                    payload.len()
+                )
             })?;
         if owner.device() != device
             || owner.len() != payload.len()
             || owner.ptr().0.is_null()
             || !(owner.ptr().0 as usize).is_multiple_of(ALIGNMENT)
         {
-            return Err(format!("provider returned invalid sealed initializer arena: expected {} bytes aligned to {ALIGNMENT} on {device:?}; inspect the governed upload contract", payload.len()));
+            return Err(format!(
+                "provider returned invalid sealed initializer storage: expected {} bytes aligned to {ALIGNMENT} on {device:?}; inspect the governed upload contract",
+                payload.len()
+            ));
         }
-        Ok(BoundWeights {
-            backing: Some(WeightBacking::Sealed(owner)),
-            descriptors,
-        })
+        let slot = self.descriptors.len();
+        self.descriptors.push(WeightDescriptor {
+            dtype,
+            dims,
+            strides,
+            offset: 0,
+        });
+        self.sealed.push(owner);
+        Ok(slot)
     }
 }
 
@@ -239,25 +247,26 @@ impl Drop for WeightArena {
 
 #[derive(Default)]
 pub(crate) struct BoundWeights {
-    backing: Option<WeightBacking>,
+    arena: Option<WeightArena>,
     descriptors: Vec<WeightDescriptor>,
-}
-
-enum WeightBacking {
-    Arena(WeightArena),
-    Sealed(Arc<dyn SealedDeviceAllocation>),
+    sealed: Vec<Arc<dyn SealedDeviceAllocation>>,
 }
 
 impl BoundWeights {
     pub(crate) fn view(&self, index: usize) -> Result<TensorView<'_>, String> {
         let descriptor = self.descriptors.get(index).ok_or_else(|| format!("fusion weight slot {index} was not bound at Compile; recreate the session with valid weight routing"))?;
-        let (ptr, device) = match self.backing.as_ref() {
-            Some(WeightBacking::Arena(arena)) => {
+        let (ptr, device) = match self.arena.as_ref() {
+            Some(arena) => {
                 let buffer = arena.buffer.as_ref().expect("live arena has backing");
                 (DevicePtr(buffer.as_ptr()), buffer.device())
             }
-            Some(WeightBacking::Sealed(owner)) => (owner.ptr(), owner.device()),
-            None => return Err("fusion weights have no retained arena; recreate the session".into()),
+            None => {
+                let owner = self
+                    .sealed
+                    .get(index)
+                    .ok_or("fusion weights have no retained backing; recreate the session")?;
+                (owner.ptr(), owner.device())
+            }
         };
         let address = (ptr.0 as usize)
             .checked_add(descriptor.offset)
