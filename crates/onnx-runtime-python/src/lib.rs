@@ -377,10 +377,7 @@ struct InferenceSession {
     inputs: Vec<IoMeta>,
     outputs: Vec<IoMeta>,
     providers: Vec<String>,
-    trusted_cuda_plugin: Option<(
-        std::sync::Arc<onnx_runtime_session::PluginExecutionProvider>,
-        u32,
-    )>,
+    trusted_cuda_plugin: Option<TrustedCudaProvider>,
 }
 
 type KeyedWeightSpec = (
@@ -388,6 +385,204 @@ type KeyedWeightSpec = (
     std::path::PathBuf,
     Option<std::collections::BTreeMap<String, String>>,
 );
+
+type TrustedCudaProvider = (
+    std::sync::Arc<onnx_runtime_session::PluginExecutionProvider>,
+    u32,
+);
+
+fn package_file_roots(file: &std::path::Path) -> impl Iterator<Item = &std::path::Path> {
+    file.parent()
+        .filter(|dir| dir.is_absolute())
+        .into_iter()
+        .flat_map(|dir| [Some(dir), dir.parent()].into_iter().flatten())
+}
+
+fn installed_cuda_plugin(
+    package_file: &std::path::Path,
+    binary: &str,
+) -> PyResult<(std::path::PathBuf, std::path::PathBuf)> {
+    let error = |detail: String| {
+        PyRuntimeError::new_err(format!(
+            "cannot use the CUDA plugin adjacent to {}: {detail}; install the nxrt CUDA wheel or specify trusted_cuda_plugin explicitly",
+            package_file.display()
+        ))
+    };
+    let mut roots = package_file_roots(package_file);
+    let package = roots.next().filter(|dir| dir.ends_with("nxrt"));
+    if package.is_none() || package_file.file_name() != Some(std::ffi::OsStr::new("__init__.py")) {
+        return Err(error(
+            "expected the absolute installed nxrt/__init__.py path".into(),
+        ));
+    }
+    let root = roots
+        .next()
+        .ok_or_else(|| error("the nxrt package has no installation root".into()))?
+        .canonicalize()
+        .map_err(|e| error(format!("cannot resolve installation root: {e}")))?;
+    if package_file.canonicalize().ok().as_ref() != Some(&root.join("nxrt/__init__.py")) {
+        return Err(error(
+            "the nxrt package origin is missing or redirected".into(),
+        ));
+    }
+    let candidate = root.join("nxrt_plugins").join(binary);
+    let actual = candidate
+        .canonicalize()
+        .map_err(|e| error(format!("cannot resolve {}: {e}", candidate.display())))?;
+    let metadata = actual
+        .metadata()
+        .map_err(|e| error(format!("cannot inspect {}: {e}", actual.display())))?;
+    if actual != candidate || !metadata.is_file() || metadata.len() == 0 {
+        return Err(error(format!(
+            "{} must be a nonempty library at the installed wheel path, not a redirected path",
+            candidate.display()
+        )));
+    }
+    Ok((actual, root))
+}
+
+fn trusted_cuda_provider(
+    py: Python<'_>,
+    explicit: Option<(std::path::PathBuf, u32)>,
+    wheel_ordinal: Option<u32>,
+) -> PyResult<Option<TrustedCudaProvider>> {
+    let Some(ordinal) = explicit
+        .as_ref()
+        .map(|(_, ordinal)| *ordinal)
+        .or(wheel_ordinal)
+    else {
+        return Ok(None);
+    };
+    let binary = if cfg!(target_os = "linux") {
+        Some("libonnx_runtime_ep_cuda_plugin.so")
+    } else if cfg!(windows) {
+        Some("onnx_runtime_ep_cuda_plugin.dll")
+    } else {
+        None
+    };
+    let wheel = || {
+        let binary = binary.ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "bundled CUDA plugins are supported on Linux and Windows; use a supported CUDA wheel",
+            )
+        })?;
+        let file = py
+            .import("nxrt")
+            .and_then(|package| package.getattr("__file__"))
+            .and_then(|file| file.extract::<std::path::PathBuf>())
+            .map_err(|error| PyRuntimeError::new_err(format!(
+                "cannot locate the installed nxrt package for wheel_cuda_plugin: {error}; install the nxrt CUDA wheel or specify trusted_cuda_plugin explicitly"
+            )))?;
+        installed_cuda_plugin(&file, binary)
+    };
+    let (library, root) = match explicit {
+        Some((path, _)) => {
+            // Existing explicitly trusted plugins need not export the wheel
+            // configuration hook. Use it only for the authenticated bundled image.
+            match wheel() {
+                Ok((installed, root))
+                    if path.canonicalize().is_ok_and(|path| path == installed) =>
+                {
+                    (installed, Some(root))
+                }
+                _ => (path, None),
+            }
+        }
+        None => {
+            let (library, root) = wheel()?;
+            (library, Some(root))
+        }
+    };
+    let options = if let Some(root) = root {
+        let paths = std::env::join_paths([&root]).map_err(|error| {
+            PyValueError::new_err(format!("cannot encode CUDA wheel root {}: {error}; install nxrt in a path without the platform path-list separator", root.display()))
+        })?;
+        let paths = paths.into_string().map_err(|_| {
+            PyValueError::new_err(format!(
+                "CUDA wheel root {} is not UTF-8; install nxrt under a UTF-8 path",
+                root.display()
+            ))
+        })?;
+        onnx_runtime_ep_api::abi::PluginSessionOptions::new([(
+            "nxrt.pre_factory.cuda.wheel_search_paths".into(),
+            paths,
+        )])
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+    } else {
+        Default::default()
+    };
+    // The user explicitly opted in to the supplied native image or the
+    // fixed, package-owned image resolved above.
+    let provider = unsafe {
+        onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
+            library,
+            None,
+            "cuda_ep",
+            format!("cuda:{ordinal}"),
+            onnx_runtime_session::cpu_allocator(),
+            options,
+            true,
+        )
+    }
+    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(Some((std::sync::Arc::new(provider), ordinal)))
+}
+
+#[test]
+fn installed_cuda_plugin_requires_the_exact_adjacent_wheel_layout() {
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let fixture = Fixture(
+        std::env::temp_dir().join(format!("nxrt-wheel-plugin-layout-{}", std::process::id())),
+    );
+    let site = fixture.0.join("site-packages");
+    let package = site.join("nxrt");
+    let plugins = site.join("nxrt_plugins");
+    fs::create_dir_all(&package).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+    let package_file = package.join("__init__.py");
+    fs::write(&package_file, "").unwrap();
+    Python::initialize();
+    Python::attach(|_| {
+        for binary in [
+            "libonnx_runtime_ep_cuda_plugin.so",
+            "onnx_runtime_ep_cuda_plugin.dll",
+        ] {
+            // A similarly named image inside the package must never be selected.
+            fs::write(package.join(binary), "decoy").unwrap();
+            let error = installed_cuda_plugin(&package_file, binary)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("nxrt_plugins") && error.contains("install the nxrt CUDA wheel")
+            );
+            let candidate = plugins.join(binary);
+            fs::write(&candidate, "fixture").unwrap();
+            let (selected, root) = installed_cuda_plugin(&package_file, binary).unwrap();
+            assert_eq!(root, site.canonicalize().unwrap());
+            assert_eq!(selected, root.join("nxrt_plugins").join(binary));
+        }
+        #[cfg(unix)]
+        {
+            let binary = "libonnx_runtime_ep_cuda_plugin.so";
+            let candidate = plugins.join(binary);
+            fs::remove_file(&candidate).unwrap();
+            std::os::unix::fs::symlink(package.join(binary), candidate).unwrap();
+            assert!(
+                installed_cuda_plugin(&package_file, binary)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a redirected path")
+            );
+        }
+    });
+}
 
 #[pymethods]
 impl InferenceSession {
@@ -403,37 +598,27 @@ impl InferenceSession {
     ///   `format` is `"gguf"` or `"safetensors"`; `mapping` is a dictionary
     ///   from file keys to ONNX initializer names, or `None`.
     #[new]
-    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None, trusted_cuda_plugin=None))]
+    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None, trusted_cuda_plugin=None, wheel_cuda_plugin=None))]
     fn new(
         py: Python<'_>,
         path_or_bytes: &Bound<'_, PyAny>,
         providers: Option<Vec<String>>,
         keyed_weights: Option<Vec<KeyedWeightSpec>>,
         trusted_cuda_plugin: Option<(std::path::PathBuf, u32)>,
+        wheel_cuda_plugin: Option<u32>,
     ) -> PyResult<Self> {
-        if trusted_cuda_plugin.is_some() && providers.is_some() {
+        if trusted_cuda_plugin.is_some() && wheel_cuda_plugin.is_some() {
             return Err(PyValueError::new_err(
-                "trusted_cuda_plugin selects the only provider; omit providers",
+                "choose only one of trusted_cuda_plugin and wheel_cuda_plugin",
             ));
         }
-        let trusted_cuda_plugin = trusted_cuda_plugin
-            .map(|(path, ordinal)| {
-                // Opt-in to executing caller-trusted native code.
-                unsafe {
-                    onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
-                        path,
-                        None,
-                        "cuda_ep",
-                        format!("cuda:{ordinal}"),
-                        onnx_runtime_session::cpu_allocator(),
-                        Default::default(),
-                        true,
-                    )
-                }
-                .map(|provider| (std::sync::Arc::new(provider), ordinal))
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
-            })
-            .transpose()?;
+        if (trusted_cuda_plugin.is_some() || wheel_cuda_plugin.is_some()) && providers.is_some() {
+            return Err(PyValueError::new_err(
+                "trusted_cuda_plugin or wheel_cuda_plugin selects the only provider; omit providers",
+            ));
+        }
+        let trusted_cuda_plugin =
+            trusted_cuda_provider(py, trusted_cuda_plugin, wheel_cuda_plugin)?;
         let mut builder = RtSession::builder();
         let active_providers = if let Some((provider, ordinal)) = &trusted_cuda_plugin {
             builder = builder
@@ -444,7 +629,9 @@ impl InferenceSession {
             vec!["CUDAExecutionProvider".into()]
         } else {
             let providers = providers.unwrap_or_else(|| vec!["CPUExecutionProvider".to_string()]);
-            match select_provider(&providers, cuda_runtime_available()).map_err(PyValueError::new_err)? {
+            match select_provider(&providers, cuda_runtime_available())
+                .map_err(PyValueError::new_err)?
+            {
                 SelectedProvider::Cpu => vec!["CPUExecutionProvider".into()],
                 SelectedProvider::Cuda => {
                     builder = builder.execution_provider(cuda_execution_provider()?);
@@ -525,7 +712,7 @@ impl InferenceSession {
     ) -> PyResult<Py<PyAny>> {
         let (provider, ordinal) = self.trusted_cuda_plugin.as_ref().ok_or_else(|| {
             PyValueError::new_err(
-                "run_trusted_cuda_dlpack requires an explicit trusted_cuda_plugin",
+                "run_trusted_cuda_dlpack requires trusted_cuda_plugin or wheel_cuda_plugin",
             )
         })?;
         let [input] = &self.inputs[..] else {
@@ -1278,7 +1465,7 @@ fn load(
         Some(p) => p,
         None => device_to_providers(device.as_deref())?,
     };
-    InferenceSession::new(py, path, Some(providers), None, None)
+    InferenceSession::new(py, path, Some(providers), None, None, None)
 }
 
 /// The numpy dtype *name* for a [`DataType`] (e.g. `"float32"`), falling back to
@@ -1657,11 +1844,9 @@ fn python_package_search_paths(m: &Bound<'_, PyModule>) -> Vec<std::path::PathBu
     // its parent (the site-packages root where `nvidia/` is a sibling).
     if let Ok(file) = m.getattr("__file__")
         && let Ok(file) = file.extract::<PathBuf>()
-        && let Some(dir) = file.parent()
     {
-        push_absolute(dir.to_path_buf());
-        if let Some(parent) = dir.parent() {
-            push_absolute(parent.to_path_buf());
+        for root in package_file_roots(&file) {
+            push_absolute(root.to_path_buf());
         }
     }
 
