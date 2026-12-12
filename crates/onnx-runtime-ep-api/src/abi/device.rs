@@ -533,14 +533,31 @@ impl Partition {
             || outputs.is_empty()
             || outputs.len() != graph.outputs.len()
             || !inputs.is_disjoint(&outputs)
-            || !graph.initializers.is_empty()
             || !graph.sparse_initializers.is_empty()
             || !graph.subgraphs.is_empty()
             || !graph.model_functions.is_empty()
         {
             return Err(kernel_error(
-                "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for initializers, control flow, or aliases",
+                "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for sparse initializers, control flow, or aliases",
             ));
+        }
+        let constants: HashSet<_> = graph.initializers.keys().copied().collect();
+        for (&id, weight) in &graph.initializers {
+            if !graph.values.contains(id)
+                || inputs.contains(&id)
+                || outputs.contains(&id)
+                || matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. })
+            {
+                return Err(kernel_error(format!(
+                    "initializer {id:?} must have immutable dense backing and cannot alias external I/O; use the Host profile"
+                )));
+            }
+            let spec = TensorSpec::new(graph, id)?;
+            if spec.dtype != weight.dtype() || spec.shape != weight.dims() {
+                return Err(kernel_error(format!(
+                    "initializer {id:?} dtype or dimensions disagree with its static graph type; repair the initializer"
+                )));
+            }
         }
         let order = graph.topological_order().map_err(|error| {
             kernel_error(format!(
@@ -553,7 +570,9 @@ impl Partition {
             if node.has_runtime_artifact()
                 || node.inputs.iter().any(|input| {
                     input.is_none_or(|value| {
-                        !inputs.contains(&value) && !producers.contains_key(&value)
+                        !inputs.contains(&value)
+                            && !constants.contains(&value)
+                            && !producers.contains_key(&value)
                     })
                 })
             {
@@ -563,9 +582,11 @@ impl Partition {
                 )));
             }
             for value in &node.outputs {
-                let Some(value) =
-                    value.filter(|value| graph.values.contains(*value) && !inputs.contains(value))
-                else {
+                let Some(value) = value.filter(|value| {
+                    graph.values.contains(*value)
+                        && !inputs.contains(value)
+                        && !constants.contains(value)
+                }) else {
                     return Err(kernel_error(format!(
                         "node {:?} has an absent, unknown, or aliased output; use distinct explicit Device bindings",
                         node.name
@@ -592,11 +613,11 @@ impl Partition {
             }
         }
         if reached.len() != graph.nodes.len()
-            || used_inputs != inputs
+            || used_inputs != inputs.union(&constants).copied().collect()
             || inputs.iter().any(|&id| !graph.values.contains(id))
         {
             return Err(kernel_error(
-                "the Device outputs must depend on every node and every explicit input; use one closed region or the Host profile",
+                "the Device outputs must depend on every node, explicit input and initializer; use one closed region or the Host profile",
             ));
         }
         Ok(Self {

@@ -888,9 +888,13 @@ pub(super) struct HostGraph {
 #[repr(C)]
 pub(super) struct HostSupportInfo {
     pub(super) fused_groups: Vec<Vec<NodeId>>,
+    initializer_owned_groups: Vec<Vec<NodeId>>,
 }
 
 impl HostSupportInfo {
+    pub(super) fn owns_initializers_for_complete_claim(&self) -> bool {
+        self.fused_groups.len() == 1 && self.initializer_owned_groups == self.fused_groups
+    }
     /// A native claim is atomic. Never compile an existing opaque runtime
     /// artifact into a new plugin plan; independent source claims stay eligible.
     pub(super) fn exclude_runtime_artifacts(&mut self, graph: &Graph) -> Result<()> {
@@ -3203,7 +3207,7 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
     support: *mut ort::OrtEpGraphSupportInfo,
     nodes: *const *const ort::OrtNode,
     num_nodes: usize,
-    _options: *const ort::OrtNodeFusionOptions,
+    options: *const ort::OrtNodeFusionOptions,
 ) -> ort::OrtStatusPtr {
     if support.is_null() {
         return status_error(
@@ -3226,7 +3230,13 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
         }
         group.push(node_from_ptr(node).id);
     }
-    support_from_ptr(support).fused_groups.push(group);
+    let support = support_from_ptr(support);
+    if unsafe { options.as_ref() }.is_some_and(|options| {
+        options.ort_version_supported >= 23 && options.drop_constant_initializers
+    }) {
+        support.initializer_owned_groups.push(group.clone());
+    }
+    support.fused_groups.push(group);
     ptr::null_mut()
 }
 
@@ -5435,11 +5445,13 @@ mod tests {
         let fresh = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
         let mut independent = HostSupportInfo {
             fused_groups: vec![vec![existing], vec![fresh]],
+            ..Default::default()
         };
         independent.exclude_runtime_artifacts(&graph).unwrap();
         assert_eq!(independent.fused_groups, vec![vec![fresh]]);
         let mut mixed = HostSupportInfo {
             fused_groups: vec![vec![existing, fresh]],
+            ..Default::default()
         };
         let error = mixed
             .exclude_runtime_artifacts(&graph)
