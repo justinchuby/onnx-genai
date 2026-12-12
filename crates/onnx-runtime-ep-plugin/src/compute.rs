@@ -4606,45 +4606,50 @@ unsafe extern "C" fn compute_execute(
                         }
                     }
                 }
-                let plans = match exported.workspace_plan_cache(0) {
-                    Some(plans) => plans,
-                    None => {
-                        return fail_status(
-                            "Compute: node 0: no workspace plan cache for this node (entries and \
+                let workspace = if entry.kernel.uses_workspace() {
+                    let plans = match exported.workspace_plan_cache(0) {
+                        Some(plans) => plans,
+                        None => {
+                            return fail_status(
+                                "Compute: node 0: no workspace plan cache for this node (entries and \
                          workspace_plans have drifted)",
-                        );
-                    }
-                };
-                // The single-node subgraph's operands are this node's operands, but
-                // only the present ones are ORT-bound. Placement is resolved lazily
-                // inside `prepare_workspace`, past the zero-byte and lifetime gates.
-                let subgraph_fallback_memo = std::cell::Cell::new(None);
-                let lookup2_probe = crate::dispatch_probe::Phase::DispatchLookup.enter();
-                let workspace = match unsafe {
-                    prepare_workspace(
-                        api_ref,
-                        kernel_context,
-                        PlacementSources {
-                            ort_inputs: OrtOperands::Slots(&entry.input_slots),
-                            subgraph_fallback: SubgraphFallback {
-                                staging: exported.device_staging.as_ref(),
-                                memo: &subgraph_fallback_memo,
+                            );
+                        }
+                    };
+                    // The single-node subgraph's operands are this node's operands, but
+                    // only the present ones are ORT-bound. Placement is resolved lazily
+                    // inside `prepare_workspace`, past the zero-byte and lifetime gates.
+                    let subgraph_fallback_memo = std::cell::Cell::new(None);
+                    let lookup2_probe = crate::dispatch_probe::Phase::DispatchLookup.enter();
+                    let resolved = match unsafe {
+                        prepare_workspace(
+                            api_ref,
+                            kernel_context,
+                            PlacementSources {
+                                ort_inputs: OrtOperands::Slots(&entry.input_slots),
+                                subgraph_fallback: SubgraphFallback {
+                                    staging: exported.device_staging.as_ref(),
+                                    memo: &subgraph_fallback_memo,
+                                },
                             },
-                        },
-                        &*entry.kernel,
-                        (plans, &mut workspace_lane, workspace_context),
-                        (
-                            kernel_inputs,
-                            &workspace_outputs(output_views),
-                            output_views,
-                        ),
-                        "Compute: node 0",
-                    )
-                } {
-                    Ok(w) => w,
-                    Err(e) => return fail_status(&e),
+                            &*entry.kernel,
+                            (plans, &mut workspace_lane, workspace_context),
+                            (
+                                kernel_inputs,
+                                &workspace_outputs(output_views),
+                                output_views,
+                            ),
+                            "Compute: node 0",
+                        )
+                    } {
+                        Ok(w) => w,
+                        Err(e) => return fail_status(&e),
+                    };
+                    lookup2_probe.end();
+                    Some(resolved)
+                } else {
+                    None
                 };
-                lookup2_probe.end();
                 let mapped_slots = entry.kernel.mapped_input_slots();
                 if !mapped_slots.is_empty()
                     && let Some(sources) = unsafe {
@@ -4668,7 +4673,7 @@ unsafe extern "C" fn compute_execute(
                     kernel_inputs,
                     output_views,
                     onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                        workspace.view(),
+                        workspace.as_ref().and_then(|w| w.view()),
                         None,
                     ),
                 ) {

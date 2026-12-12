@@ -716,10 +716,10 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
     {
         return false;
     }
-    let out_shape = output.shape.to_vec();
+    let out_shape = output.shape;
     let (Some(lhs_kind), Some(rhs_kind)) = (
-        dense_operand(&inputs[0], &out_shape),
-        dense_operand(&inputs[1], &out_shape),
+        dense_operand(&inputs[0], out_shape),
+        dense_operand(&inputs[1], out_shape),
     ) else {
         return false;
     };

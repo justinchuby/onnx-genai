@@ -202,7 +202,16 @@ impl Packed {
                                 activations.push(rows.get(token * slots + slot, &mut [])?);
                             }
                             #[cfg(target_arch = "aarch64")]
-                            let q4k_factored = if bank.is_q4_k() && l.n >= 16 {
+                            let q4k_sdot21 = if bank.is_q4_k() && l.n >= 16 {
+                                crate::kernels::packed_bank::Split21Q4kBatch::prepare(&activations)
+                            } else {
+                                None
+                            };
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_factored = if q4k_sdot21.is_none()
+                                && bank.is_q4_k()
+                                && l.n >= 16
+                            {
                                 crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
                             } else {
                                 None
@@ -219,6 +228,19 @@ impl Packed {
                                             let take = (l.n - col_off).min(dst.len());
                                             let (head, tail) = dst.split_at_mut(take);
                                             let expert = routes[route];
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_sdot21.as_ref() {
+                                                bank.project_q4_k_sdot21_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    route,
+                                                    activations[route],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
                                             #[cfg(target_arch = "aarch64")]
                                             if let Some(batch) = q4k_factored.as_ref() {
                                                 bank.project_q4_k_factored_serial(
@@ -264,6 +286,17 @@ impl Packed {
                                         let route = task / chunks_per_route;
                                         let col_off = (task % chunks_per_route) * flat_chunk;
                                         let expert = routes[route];
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_sdot21.as_ref() {
+                                            bank.project_q4_k_sdot21_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                route,
+                                                activations[route],
+                                                dst,
+                                            );
+                                            return;
+                                        }
                                         #[cfg(target_arch = "aarch64")]
                                         if let Some(batch) = q4k_factored.as_ref() {
                                             bank.project_q4_k_factored_serial(
@@ -494,7 +527,13 @@ impl Packed {
                     &heap_rows
                 };
                 #[cfg(target_arch = "aarch64")]
-                let q4k_factored = if bank.is_q4_k() && l.n >= 16 {
+                let q4k_sdot21 = if bank.is_q4_k() && l.n >= 16 {
+                    crate::kernels::packed_bank::Split21Q4kBatch::prepare(token_rows)
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "aarch64")]
+                let q4k_factored = if q4k_sdot21.is_none() && bank.is_q4_k() && l.n >= 16 {
                     crate::kernels::packed_bank::FactoredQ4kBatch::prepare(token_rows)
                 } else {
                     None
@@ -521,6 +560,19 @@ impl Packed {
                                 pos,
                                 take,
                             );
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(batch) = q4k_sdot21.as_ref() {
+                                bank.project_q4_k_sdot21_serial(
+                                    expert * l.n + col_off,
+                                    batch,
+                                    token,
+                                    token_rows[token],
+                                    head,
+                                );
+                                pos += take;
+                                dst = tail;
+                                continue;
+                            }
                             #[cfg(target_arch = "aarch64")]
                             if let Some(batch) = q4k_factored.as_ref() {
                                 bank.project_q4_k_factored_serial(
@@ -581,6 +633,17 @@ impl Packed {
                         col_len,
                     );
                     #[cfg(target_arch = "aarch64")]
+                    if let Some(batch) = q4k_sdot21.as_ref() {
+                        bank.project_q4_k_sdot21_serial(
+                            expert * l.n + col_start,
+                            batch,
+                            slot / l.selections,
+                            activation,
+                            out_slice,
+                        );
+                        return;
+                    }
+                    #[cfg(target_arch = "aarch64")]
                     if let Some(batch) = q4k_factored.as_ref() {
                         bank.project_q4_k_factored_serial(
                             expert * l.n + col_start,
@@ -625,6 +688,17 @@ impl Packed {
                                 route * l.n + col_off,
                                 dst.len(),
                             );
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(batch) = q4k_sdot21.as_ref() {
+                                bank.project_q4_k_sdot21_serial(
+                                    expert * l.n + col_off,
+                                    batch,
+                                    token,
+                                    token_rows[token],
+                                    dst,
+                                );
+                                return;
+                            }
                             #[cfg(target_arch = "aarch64")]
                             if let Some(batch) = q4k_factored.as_ref() {
                                 bank.project_q4_k_factored_serial(

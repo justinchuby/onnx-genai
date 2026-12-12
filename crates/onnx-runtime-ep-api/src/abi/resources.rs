@@ -606,33 +606,64 @@ unsafe extern "C" fn context_input_source_info(
     out: *mut NxrtSourceInfo,
 ) -> ort::OrtStatusPtr {
     boundary("context_input_source_info", || {
-        let size = unsafe { prepare_source_output(out)? };
+        if out.is_null() {
+            return Err(
+                "source info output pointer is null; supply an initialized NxrtSourceInfo".into(),
+            );
+        }
+        let capacity = unsafe { out.cast::<u32>().read_unaligned() } as usize;
+        let minimum = std::mem::offset_of!(NxrtSourceInfo, import_backing_bytes);
+        if capacity < minimum {
+            return Err(
+                "source info struct_size is too small; initialize it to sizeof(NxrtSourceInfo)"
+                    .into(),
+            );
+        }
+        let size = if capacity < size_of::<NxrtSourceInfo>() {
+            minimum
+        } else {
+            size_of::<NxrtSourceInfo>()
+        };
         if context.is_null() {
+            unsafe { write_source_info(out, size, empty_source_info()) };
             return Err("context is null; query a source during its live Compute".into());
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
-        let input = context.input_views.get(index).ok_or_else(|| format!("input index {index} is outside {} original positional inputs; preserve the compiled boundary", context.input_views.len()))?;
-        if let Some(resources) = context.resources
-            && let Some(source) = resources
-                .input_source(&input)
-                .map_err(|error| error.to_string())?
-        {
-            unsafe {
-                write_source_info(
-                    out,
-                    size,
-                    source_info_values(
-                        source.identity(),
-                        source.backing_bytes(),
-                        source.offset(),
-                        source.len(),
-                        source.funded_bytes(),
-                        source.import_backing_len(),
-                        source.funding_device(),
-                    ),
-                );
+        let Some(input) = context.input_views.get(index) else {
+            unsafe { write_source_info(out, size, empty_source_info()) };
+            return Err(format!(
+                "input index {index} is outside {} original positional inputs; preserve the compiled boundary",
+                context.input_views.len()
+            ));
+        };
+        if let Some(resources) = context.resources {
+            match resources.input_source(&input) {
+                Ok(Some(source)) => {
+                    unsafe {
+                        write_source_info(
+                            out,
+                            size,
+                            source_info_values(
+                                source.identity(),
+                                source.backing_bytes(),
+                                source.offset(),
+                                source.len(),
+                                source.funded_bytes(),
+                                source.import_backing_len(),
+                                source.funding_device(),
+                            ),
+                        );
+                    }
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    unsafe { write_source_info(out, size, empty_source_info()) };
+                    return Err(error.to_string());
+                }
             }
         }
+        unsafe { write_source_info(out, size, empty_source_info()) };
         Ok(())
     })
 }
