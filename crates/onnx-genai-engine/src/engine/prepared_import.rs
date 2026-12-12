@@ -73,7 +73,7 @@ impl PreparedModel {
                 && imported.adapter_product.is_none()
                 && imported.paired_workflow.is_none()
                 && imported.companion_sources.is_empty()
-                && imported.model_config_source.is_none()
+                && imported.config_sources.is_empty()
                 && imported.image_geometry.is_none(),
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
         );

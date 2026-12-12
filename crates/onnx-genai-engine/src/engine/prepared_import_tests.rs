@@ -2815,6 +2815,14 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
         imported.config_sources[HF_CONFIG].source.bytes(),
         raw.as_slice()
     );
+    let error = original
+        .open_fixed_capacity_host_decoder(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .err()
+        .expect("fixed-capacity Host growth must reject admitted custom configuration");
+    assert!(error.to_string().contains("custom model configuration"));
     let original_identity = imported.identity;
     let original_cache_key = crate::keyed_weights::GraphWeightFiles::from_prepared(imported)
         .unwrap()

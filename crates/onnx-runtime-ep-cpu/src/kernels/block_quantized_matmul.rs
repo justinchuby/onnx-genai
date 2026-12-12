@@ -3019,6 +3019,7 @@ unsafe fn quantize_activation_split15_neon(
     true
 }
 
+#[cfg(target_arch = "aarch64")]
 fn quantize_activation_split15_into(
     x: &[f32],
     blocks: usize,

@@ -3273,12 +3273,8 @@ mod tests {
             ("Identity", "nxrt.internal", Some(1), false),
             ("GroupQueryAttention", "com.microsoft", Some(1), false),
         ] {
-            let (mut graph, selected) = graph_with_node(
-                op_type,
-                domain,
-                &[DataType::Float32],
-                &[DataType::Float32],
-            );
+            let (mut graph, selected) =
+                graph_with_node(op_type, domain, &[DataType::Float32], &[DataType::Float32]);
             graph.node_mut(selected).version = version;
             let selected_input = graph.node(selected).inputs[0].unwrap();
             let selected_output = graph.node(selected).outputs[0];
