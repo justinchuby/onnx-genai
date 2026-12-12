@@ -221,6 +221,20 @@ impl SessionRegistry {
         binding: ModelSessionPlacement,
         client_id: &str,
     ) -> Result<SessionLeaseGuard, PackageExecutionError> {
+        let inner = self
+            .lock()
+            .map_err(|_| PackageExecutionError::ExclusiveLeaseConflict {
+                session: client_id.into(),
+            })?;
+        if inner
+            .sessions
+            .get(client_id)
+            .is_none_or(|entry| entry.binding != binding)
+        {
+            return Err(PackageExecutionError::SessionPlacementChanged {
+                session: client_id.into(),
+            });
+        }
         self.leases.acquire(binding, client_id)
     }
 
@@ -266,6 +280,20 @@ impl SessionRegistry {
             });
         }
         inner.bind(client_id, binding, &self.gauge);
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn publish_migration(
+        &self,
+        client_id: &str,
+        source: &SessionLeaseGuard,
+        destination: ModelSessionPlacement,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.lock()?;
+        let entry = inner.sessions.get_mut(client_id).filter(|entry| &entry.binding == source.binding())
+            .ok_or_else(|| anyhow::anyhow!("session binding changed before migration publication; leave the source in place and refresh its placement"))?;
+        entry.binding = destination;
         Ok(())
     }
 

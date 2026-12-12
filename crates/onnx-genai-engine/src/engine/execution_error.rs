@@ -80,6 +80,8 @@ pub enum PackageExecutionError {
         /// The session whose exclusive lease is already held.
         session: String,
     },
+    #[error("session {session} no longer has this placement; look up its current binding before retrying")]
+    SessionPlacementChanged { session: String },
     /// The package declares a canonical candidate tree this runtime can
     /// validate but cannot execute transactionally.
     #[error(
@@ -143,7 +145,10 @@ impl PackageExecutionError {
     /// Whether this is a transient conflict the same request can succeed at
     /// later, as opposed to a package that will never serve it.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::ExclusiveLeaseConflict { .. })
+        matches!(
+            self,
+            Self::ExclusiveLeaseConflict { .. } | Self::SessionPlacementChanged { .. }
+        )
     }
 }
 

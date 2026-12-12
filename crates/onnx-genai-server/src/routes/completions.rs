@@ -2424,6 +2424,7 @@ async fn get_or_create_session(
     // this cannot conflict — and taking it here means the session is leased
     // from the moment it exists, whichever way the claim below resolves.
     let lease = sessions
+        .leases()
         .acquire(binding.clone(), client_id)
         .map_err(package_execution_failure)?;
     // Claim decides; a caller that lost the race, and a caller the registry

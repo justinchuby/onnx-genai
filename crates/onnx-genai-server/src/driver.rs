@@ -305,6 +305,23 @@ pub(crate) enum DriverCommand {
         accounting: SessionCloseAccounting,
         response: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    #[cfg(feature = "native-backend")]
+    ExportWorkflowSession {
+        source: SessionLeaseGuard,
+        limits: onnx_genai_engine::WorkflowStateFileLimits,
+        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, std::fs::File)>>,
+    },
+    #[cfg(feature = "native-backend")]
+    ImportWorkflowSession {
+        source: SessionLeaseGuard,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        reservation: SessionPlacementReservation,
+        model_instance: ModelInstanceId,
+        file: std::fs::File,
+        limits: onnx_genai_engine::WorkflowStateFileLimits,
+        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
+    },
     SessionTokenCount {
         session_id: SessionId,
         response: tokio::sync::oneshot::Sender<anyhow::Result<usize>>,
@@ -1815,6 +1832,43 @@ impl EngineDriver {
             .await?
             .await
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
+    }
+
+    /// Relocate an idle portable workflow through the existing worker queues.
+    /// Once queued, the relocation owns its lease even if the caller disconnects.
+    #[cfg(feature = "native-backend")]
+    pub(crate) async fn migrate_workflow_session(
+        &self,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        target: WorkerId,
+        limits: onnx_genai_engine::WorkflowStateFileLimits,
+    ) -> anyhow::Result<SessionPlacement> {
+        let driver = self.clone();
+        tokio::spawn(async move {
+            let binding = registry.get(&client_id)?.context("migration source is not bound; create the serving session first")?;
+            driver.validate_session_binding(&binding)?;
+            let source = registry.acquire(binding.clone(), &client_id)?;
+            let from = source.placement();
+            anyhow::ensure!(from.worker != target, "migration must target a different serving worker");
+            let reservation = driver.workers.reserve_session_on(target)?;
+            let destination = driver.workers.sender_for(target)?;
+            let (response, exported) = oneshot::channel();
+            driver.session_commands(from)?.send(DriverCommand::ExportWorkflowSession {
+                source, limits, response,
+            }).await.map_err(|_| anyhow::anyhow!("source worker stopped before exporting the migration capsule"))?;
+            let (source, file) = exported.await.context("source worker did not acknowledge workflow export")??;
+            let (response, imported) = oneshot::channel();
+            destination.send(DriverCommand::ImportWorkflowSession {
+                source, registry, client_id, reservation,
+                model_instance: driver.workers.model_instance(), file, limits, response,
+            }).await.map_err(|_| anyhow::anyhow!("destination worker stopped before receiving the capsule; source was not retired"))?;
+            let (source, placement) = imported.await.context("destination worker did not acknowledge publication; inspect placement before retrying; source was not retired")??;
+            driver.close_session(source).await.with_context(|| format!(
+                "destination placement {placement:?} is committed, but source {from:?} could not be retired; do not retry migration"
+            ))?;
+            Ok(placement)
+        }).await.context("serving workflow migration task stopped; inspect placement before retrying")?
     }
 
     async fn enqueue_session_close(
@@ -3485,6 +3539,62 @@ fn handle_driver_command(
             drop(held_lease);
             complete_driver_reply(engine, completion, response, result, ());
         }
+        #[cfg(feature = "native-backend")]
+        DriverCommand::ExportWorkflowSession {
+            source,
+            limits,
+            response,
+        } => {
+            let result = (|| {
+                use std::io::Seek;
+                let mut file =
+                    tempfile::tempfile().context("open private workflow migration scratch file")?;
+                engine.write_workflow_session_state(
+                    source.placement().engine_session_id,
+                    &mut file,
+                    limits,
+                )?;
+                file.rewind()
+                    .context("rewind workflow migration capsule before transfer")?;
+                Ok((source, file))
+            })();
+            complete_driver_reply(engine, completion, response, result, ());
+        }
+        #[cfg(feature = "native-backend")]
+        DriverCommand::ImportWorkflowSession {
+            source,
+            registry,
+            client_id,
+            reservation,
+            model_instance,
+            mut file,
+            limits,
+            response,
+        } => {
+            let result = (|| {
+                let worker = reservation.worker();
+                let committed = reservation.commit()?;
+                let session = engine
+                    .create_session()
+                    .context("create destination workflow session")?;
+                let placement = SessionPlacement::new(worker, session, model_instance);
+                let binding = ModelSessionPlacement::new(source.model().clone(), placement);
+                let publication = (|| {
+                    engine.restore_workflow_session_state(session, &mut file, limits)?;
+                    registry.publish_migration(&client_id, &source, binding)
+                })();
+                if let Err(error) = publication {
+                    if let Err(close) = engine.close_session(session) {
+                        committed.persist();
+                        return Err(close.context(format!("migration publication refused ({error:#}); could not discard unpublished destination session {session}; reload the destination worker")));
+                    }
+                    return Err(error);
+                }
+                committed.persist();
+                Ok((source, placement))
+            })();
+            complete_driver_reply(engine, completion, response, result, ());
+        }
         DriverCommand::SessionTokenCount {
             session_id,
             response,
@@ -4579,9 +4689,10 @@ mod admission_tests {
 
     #[cfg(feature = "native-backend")]
     #[tokio::test]
-    async fn portable_native_workflow_admits_two_real_serving_workers() -> anyhow::Result<()> {
+    async fn portable_native_workflow_migrates_between_two_real_serving_workers()
+    -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+            .join("../../tests/fixtures/onnx_genai_workflows/decoder");
         let config = onnx_genai_engine::EngineConfig {
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
             native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
@@ -4615,6 +4726,108 @@ mod admission_tests {
         assert_ne!(first.worker, second.worker);
         assert_eq!(driver.session_token_count(first).await?, 0);
         assert_eq!(driver.session_token_count(second).await?, 0);
+        let registry = crate::session::SessionRegistry::new(2);
+        let binding = driver.binding(first);
+        registry.insert("moving".into(), binding.clone())?;
+        registry.insert("control".into(), driver.binding(second))?;
+        async fn turn(
+            driver: &EngineDriver,
+            registry: &crate::session::SessionRegistry,
+            id: &str,
+            prompt: Vec<u32>,
+        ) -> anyhow::Result<Vec<u32>> {
+            let lease = registry.acquire(registry.get(id)?.context("missing test session")?, id)?;
+            let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(prompt));
+            request.options.max_new_tokens = 2;
+            request.options.stop_on_eos = false;
+            let mut generation = driver
+                .generate_on(
+                    Some(lease),
+                    request,
+                    ToolCallPolicy::Disabled,
+                    None,
+                    GenerationDelivery::Buffered,
+                    None,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("submit workflow turn: {error:?}"))?;
+            generation.admission.await??;
+            while let Some(event) = generation.events.recv().await {
+                match event {
+                    DriverEvent::Finished(result) => {
+                        return Ok(result.token_ids.into_iter().collect());
+                    }
+                    DriverEvent::Error(error) => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("worker did not report completion")
+        }
+        let mut prompt = vec![1];
+        let prefix = turn(&driver, &registry, "moving", prompt.clone()).await?;
+        assert_eq!(
+            prefix,
+            turn(&driver, &registry, "control", prompt.clone()).await?
+        );
+        prompt.extend(prefix);
+        prompt.push(1);
+        assert!(
+            driver
+                .migrate_workflow_session(
+                    registry.clone(),
+                    "moving".into(),
+                    second.worker,
+                    onnx_genai_engine::WorkflowStateFileLimits {
+                        max_bytes: 1,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(registry.get("moving")?, Some(binding.clone()));
+        let count = driver.session_token_count(first).await?;
+        assert!(count > 0);
+        let (response, imported) = oneshot::channel();
+        driver
+            .workers
+            .sender_for(second.worker)?
+            .send(DriverCommand::ImportWorkflowSession {
+                source: registry.acquire(binding.clone(), "moving")?,
+                registry: registry.clone(),
+                client_id: "moving".into(),
+                reservation: driver.workers.reserve_session_on(second.worker)?,
+                model_instance: driver.workers.model_instance(),
+                file: tempfile::tempfile()?,
+                limits: Default::default(),
+                response,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("destination worker stopped before refusal test"))?;
+        assert!(imported.await?.is_err());
+        assert_eq!(registry.get("moving")?, Some(binding.clone()));
+        assert_eq!(driver.session_token_count(first).await?, count);
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
+        let moved = driver
+            .migrate_workflow_session(
+                registry.clone(),
+                "moving".into(),
+                second.worker,
+                Default::default(),
+            )
+            .await?;
+        assert_eq!(registry.get("moving")?, Some(driver.binding(moved)));
+        assert!(matches!(
+            registry.acquire(binding, "moving"),
+            Err(onnx_genai_engine::PackageExecutionError::SessionPlacementChanged { .. })
+        ));
+        assert_eq!(driver.session_token_count(moved).await?, count);
+        assert_eq!(
+            turn(&driver, &registry, "moving", prompt.clone()).await?,
+            turn(&driver, &registry, "control", prompt).await?
+        );
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 2);
         driver.shutdown();
         Ok(())
     }
