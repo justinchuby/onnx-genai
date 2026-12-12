@@ -1055,15 +1055,13 @@ impl NativeDecodeSession {
             tails.len() == plans.len(),
             "compact Native verification omitted a KV binding; return all compiled outputs"
         );
-        let old_conditioning = self.last_conditioning.take();
-        let result = self.finalize_cpu_logits_and_hidden(
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden(
             logits,
             hidden,
             false,
             NativeCpuForwardPurpose::Generation,
-        );
-        let conditioning = std::mem::replace(&mut self.last_conditioning, old_conditioning);
-        let NativeCpuDecodeResult::Logits(logits) = result? else {
+        )?;
+        let NativeCpuDecodeResult::Logits(logits) = result else {
             unreachable!("compact verification requests all logits");
         };
         Ok(Some((
@@ -1353,16 +1351,16 @@ impl NativeDecodeSession {
     }
 
     /// Turn the raw logits / hidden outputs of a CPU forward pass into a decode
-    /// result: greedy argmax or full-logits extraction plus recording the
+    /// candidate: greedy argmax or full logits plus the owned
     /// declared hidden state. Shared by both CPU decode paths; per-mode KV
     /// output handling stays in each caller.
-    fn finalize_cpu_logits_and_hidden(
-        &mut self,
+    fn prepare_cpu_logits_and_hidden(
+        &self,
         logits: Option<Tensor>,
         mut hidden: std::collections::BTreeMap<String, Tensor>,
         greedy: bool,
         purpose: NativeCpuForwardPurpose<'_>,
-    ) -> anyhow::Result<NativeCpuDecodeResult> {
+    ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         let result = if greedy {
@@ -1378,7 +1376,7 @@ impl NativeDecodeSession {
             }
             NativeCpuDecodeResult::Logits(logits)
         };
-        self.last_conditioning = if self.conditioning_outputs.is_empty() {
+        let conditioning = if self.conditioning_outputs.is_empty() {
             None
         } else {
             let tensors = self.conditioning_outputs.iter().map(|name| {
@@ -1402,7 +1400,7 @@ impl NativeDecodeSession {
                 }
             })
         };
-        Ok(result)
+        Ok((result, conditioning))
     }
 
     pub(crate) fn embedding_hidden_sequence(
@@ -1628,12 +1626,14 @@ impl NativeDecodeSession {
             "external KV decoder returned an unbound auxiliary output; bind only a logits and KV decoder"
         );
         let logits = tensors.into_iter().nth(logit_index).flatten();
-        match self.finalize_cpu_logits_and_hidden(
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden(
             logits,
             Default::default(),
             false,
             NativeCpuForwardPurpose::Generation,
-        )? {
+        )?;
+        self.last_conditioning = conditioning;
+        match result {
             NativeCpuDecodeResult::Logits(logits) => Ok((logits, stats)),
             NativeCpuDecodeResult::Token(_) => unreachable!("full logits were requested"),
         }
@@ -2193,11 +2193,13 @@ impl NativeDecodeSession {
                 bail!("native decoder omitted present output '{present}'");
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+        let (result, conditioning) =
+            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
         self.past = next_past.finish()?;
+        self.last_conditioning = conditioning;
         self.current_len = total_len;
         Ok(result)
     }
@@ -2391,9 +2393,11 @@ impl NativeDecodeSession {
                 );
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+        let (result, conditioning) =
+            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
+        self.last_conditioning = conditioning;
         self.current_len = total_len;
         Ok(result)
     }
@@ -2402,6 +2406,31 @@ impl NativeDecodeSession {
 #[cfg(test)]
 mod fixed_kv_append_tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn host_step_preparation_does_not_publish_conditioning() -> anyhow::Result<()> {
+        let session = super::super::tests::tiny_decoder(false);
+        let io = super::super::tests::tiny_decoder_io();
+        let mut decoder = NativeDecodeSession::from_session_with_io(session, &io)?;
+        decoder.conditioning_outputs = Arc::from(["features".to_owned()]);
+        let prepare = |decoder: &NativeDecodeSession, value| {
+            decoder.prepare_cpu_logits_and_hidden(
+                Some(Tensor::from_f32(&[1, 1, 2], &[0., 1.])?),
+                BTreeMap::from([("features".into(), Tensor::from_f32(&[1, 1, 1], &[value])?)]),
+                true,
+                NativeCpuForwardPurpose::Generation,
+            )
+        };
+        let (_, prior) = prepare(&decoder, 3.)?;
+        decoder.last_conditioning = prior;
+        let (_, discarded) = prepare(&decoder, 7.)?;
+        assert_eq!(discarded.as_ref().unwrap().get("features"), Some(&[7.][..]));
+        drop(discarded);
+        assert_eq!(decoder.conditioning_output("features"), Some(&[3.][..]));
+        assert_eq!(decoder.current_len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn fixed_kv_append_uses_the_actual_position_and_checks_capacity() -> anyhow::Result<()> {
