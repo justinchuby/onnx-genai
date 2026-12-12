@@ -962,18 +962,17 @@ pub(super) struct HostGraph<'resolver> {
 #[derive(Default)]
 #[repr(C)]
 pub(super) struct HostSupportInfo {
-    pub(super) fused_groups: Vec<Vec<NodeId>>,
-    initializer_owned_groups: Vec<Vec<NodeId>>,
+    fused_groups: Vec<(Vec<NodeId>, bool)>,
 }
 
 impl HostSupportInfo {
     pub(super) fn owns_initializers_for_complete_claim(&self) -> bool {
-        self.fused_groups.len() == 1 && self.initializer_owned_groups == self.fused_groups
+        matches!(self.fused_groups.as_slice(), [(_, true)])
     }
     /// A native claim is atomic. Never compile an existing opaque runtime
     /// artifact into a new plugin plan; independent source claims stay eligible.
     pub(super) fn exclude_runtime_artifacts(&mut self, graph: &Graph) -> Result<()> {
-        for (index, nodes) in self.fused_groups.iter().enumerate() {
+        for (index, (nodes, _)) in self.fused_groups.iter().enumerate() {
             if let Some(&compiled) = nodes
                 .iter()
                 .find(|&&id| graph.node(id).has_runtime_artifact())
@@ -988,7 +987,7 @@ impl HostSupportInfo {
                 )));
             }
         }
-        self.fused_groups.retain(|nodes| {
+        self.fused_groups.retain(|(nodes, _)| {
             nodes
                 .iter()
                 .all(|&id| !graph.node(id).has_runtime_artifact())
@@ -996,6 +995,17 @@ impl HostSupportInfo {
         Ok(())
     }
     pub(super) fn into_claims(self, graph: &Graph, ep_id: EpId) -> Vec<SubgraphClaim> {
+        self.into_claims_with_ownership(graph, ep_id)
+            .into_iter()
+            .map(|(claim, _)| claim)
+            .collect()
+    }
+
+    pub(super) fn into_claims_with_ownership(
+        self,
+        graph: &Graph,
+        ep_id: EpId,
+    ) -> Vec<(SubgraphClaim, bool)> {
         let captures = graph.captured_inputs_by_node();
         let mut capture_users: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
         for (&owner, values) in &captures {
@@ -1005,7 +1015,7 @@ impl HostSupportInfo {
         }
         self.fused_groups
             .into_iter()
-            .map(|node_ids| {
+            .map(|(node_ids, owns_initializers)| {
                 let node_set: HashSet<_> = node_ids.iter().copied().collect();
                 let mut input_values = Vec::new();
                 let mut output_values = Vec::new();
@@ -1039,13 +1049,16 @@ impl HostSupportInfo {
                         }
                     }
                 }
-                SubgraphClaim {
-                    ep_id,
-                    node_ids,
-                    input_values,
-                    output_values,
-                    meta_def: None,
-                }
+                (
+                    SubgraphClaim {
+                        ep_id,
+                        node_ids,
+                        input_values,
+                        output_values,
+                        meta_def: None,
+                    },
+                    owns_initializers,
+                )
             })
             .collect()
     }
@@ -2222,12 +2235,16 @@ unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
             }
         }
         if context.is_null() || out.is_null() || info.is_null() {
-            return status_error("KernelContext_GetScratchBuffer: supply live context, memory descriptor, and output pointers");
+            return status_error(
+                "KernelContext_GetScratchBuffer: supply live context, memory descriptor, and output pointers",
+            );
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
         if let Some(scratch) = &context.device_scratch {
             let Ok(mut scratch) = scratch.try_borrow_mut() else {
-                return status_error("KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback");
+                return status_error(
+                    "KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback",
+                );
             };
             return match scratch.allocate(info, bytes) {
                 Ok(pointer) => {
@@ -3396,12 +3413,10 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
         group.push(node_from_ptr(node).id);
     }
     let support = support_from_ptr(support);
-    if unsafe { options.as_ref() }.is_some_and(|options| {
+    let owns_initializers = unsafe { options.as_ref() }.is_some_and(|options| {
         options.ort_version_supported >= 23 && options.drop_constant_initializers
-    }) {
-        support.initializer_owned_groups.push(group.clone());
-    }
-    support.fused_groups.push(group);
+    });
+    support.fused_groups.push((group, owns_initializers));
     ptr::null_mut()
 }
 
@@ -5684,14 +5699,12 @@ mod tests {
         let existing = graph.insert_node(compiled);
         let fresh = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
         let mut independent = HostSupportInfo {
-            fused_groups: vec![vec![existing], vec![fresh]],
-            ..Default::default()
+            fused_groups: vec![(vec![existing], true), (vec![fresh], false)],
         };
         independent.exclude_runtime_artifacts(&graph).unwrap();
-        assert_eq!(independent.fused_groups, vec![vec![fresh]]);
+        assert_eq!(independent.fused_groups, vec![(vec![fresh], false)]);
         let mut mixed = HostSupportInfo {
-            fused_groups: vec![vec![existing, fresh]],
-            ..Default::default()
+            fused_groups: vec![(vec![existing, fresh], true)],
         };
         let error = mixed
             .exclude_runtime_artifacts(&graph)
@@ -5705,7 +5718,7 @@ mod tests {
         );
         assert_eq!(
             mixed.fused_groups,
-            vec![vec![existing, fresh]],
+            vec![(vec![existing, fresh], true)],
             "a refused capability result is not partially changed"
         );
     }

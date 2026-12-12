@@ -54,8 +54,11 @@ profile. `NativeDecodeDevice::Plugin` remains the Host profile even when
 For mixed graphs, `PluginExecutionProvider::new_trusted_device_partitions`
 allows individually closed, static, stateless Device claims with caller-sized
 outputs and Host-staged boundaries. Put it first in `ExecutionProviderOrder`;
-it delegates unclaimed nodes, including claims needing initializer inputs,
-to the native CPU provider passed to the constructor. It does not expose resident tensors,
+it delegates unclaimed nodes to the native CPU provider passed to the
+constructor. A claim can omit an immutable dense initializer from runtime I/O
+only when that claim requests `drop_constant_initializers` and owns the weight
+after Compile. Claims with overridable initializer inputs remain ineligible.
+The profile does not expose resident tensors,
 selective output dispositions, or external producer bindings; those remain
 exclusive to the strict whole-session Device constructor.
 
