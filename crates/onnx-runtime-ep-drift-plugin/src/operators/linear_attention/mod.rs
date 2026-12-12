@@ -419,6 +419,17 @@ pub(crate) struct FusedGatedRms {
     pub epsilon: f32,
 }
 
+/// Fused pre-recurrence single-step `CausalConvWithState` + SiLU + Q/K L2 norm
+/// executed as a 3-simdgroup threadgroup prelude inside tiled `LinearAttention + GatedRms`.
+pub(crate) struct FusedConv {
+    pub x: crate::drift::builder::Value,
+    pub w: crate::drift::builder::Value,
+    pub past: crate::drift::builder::Value,
+    pub channel_weights: bool,
+    pub q_eps_bits: u32,
+    pub k_eps_bits: u32,
+}
+
 pub(crate) struct FusedRecurrentGates {
     pub(crate) decay_softplus: Option<(crate::drift::builder::Value, crate::drift::builder::Value)>,
     pub(crate) beta_sigmoid: bool,
@@ -1051,6 +1062,7 @@ impl Spec {
         value_view: Option<([i32; 3], bool)>,
         fused_gates: Option<FusedRecurrentGates>,
         fused_gated_rms: Option<FusedGatedRms>,
+        fused_conv: Option<FusedConv>,
         subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -1192,6 +1204,14 @@ impl Spec {
                 gate_read: gr.gate_read.clone(),
                 epsilon: gr.epsilon,
             });
+        let conv_shader = fused_conv.as_ref().map(|fc| shader::FusedConvShader {
+            x_shape: fc.x.shape(),
+            w_shape: fc.w.shape(),
+            past_shape: fc.past.shape(),
+            channel_weights: fc.channel_weights,
+            q_eps_bits: fc.q_eps_bits,
+            k_eps_bits: fc.k_eps_bits,
+        });
         let wg_needed = if rms_shader.is_some() {
             512
         } else {
@@ -1205,6 +1225,7 @@ impl Spec {
             flat_value,
             subgroup && builder.supports_x_workgroup(wg_needed)?,
             rms_shader,
+            conv_shader,
         )?;
         let enabled = [true, true, true, self.past, self.decay, self.beta];
         let mut input_values: Vec<Result<&crate::drift::builder::Value>> = enabled
@@ -1212,6 +1233,14 @@ impl Spec {
             .enumerate()
             .filter(|&(_, enabled)| enabled)
             .map(|(slot, _)| {
+                if let Some(ref fc) = fused_conv {
+                    match slot {
+                        0 => return Ok(&fc.x),
+                        1 => return Ok(&fc.w),
+                        2 => return Ok(&fc.past),
+                        _ => {}
+                    }
+                }
                 let storage = match slot {
                     4 => decay_storage.as_ref().map(|(value, _)| value),
                     5 => beta_storage.as_ref().map(|(value, _)| value),
@@ -1255,11 +1284,15 @@ impl Spec {
                 program.workgroup,
             )
         }?;
-        values
+        let mut out: Vec<_> = values
             .iter()
             .zip(outputs)
             .map(|(value, (_, target))| builder.reshape(value, target.shape()))
-            .collect()
+            .collect::<Result<_>>()?;
+        if fused_conv.is_some() {
+            out.push(values.last().expect("fused conv present output").clone());
+        }
+        Ok(out)
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {

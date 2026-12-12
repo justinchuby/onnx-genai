@@ -220,12 +220,21 @@ pub(super) struct FusedGatedRmsShader {
     pub epsilon: f32,
 }
 
+pub(super) struct FusedConvShader {
+    pub x_shape: [i32; 4],
+    pub w_shape: [i32; 4],
+    pub past_shape: [i32; 4],
+    pub channel_weights: bool,
+    pub q_eps_bits: u32,
+    pub k_eps_bits: u32,
+}
+
 pub(super) fn recurrent_program(
     geometry: [i32; 15],
     scale: f32,
     gates: GateInputs,
 ) -> Result<RecurrentProgram> {
-    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false, None)
+    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false, None, None)
 }
 
 #[derive(Clone, Copy)]
@@ -236,6 +245,7 @@ pub(super) struct GateStorage {
     pub channel_offset: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recurrent_program_with_gate_storage(
     geometry: [i32; 15],
     scale: f32,
@@ -244,6 +254,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     flat_value: bool,
     tiled_state: bool,
     fused_gated_rms: Option<FusedGatedRmsShader>,
+    fused_conv: Option<FusedConvShader>,
 ) -> Result<RecurrentProgram> {
     let [
         batch_count,
@@ -544,11 +555,110 @@ MAIN_FUNCTION($0) {{
             let readout_reduce = reduce("readout");
             inputs.push(port(c"rms_scale", [1, 1, 1, value_width], None));
             inputs.push(port(c"rms_gate", gr.gate_shape, None));
+            let (conv_decls, conv_prelude, k_read, q_read, v_read) = if let Some(fc) = fused_conv {
+                let q_channels = query_heads * key_width;
+                let k_channels = key_heads * key_width;
+                let v_channels = state_heads * value_width;
+                let total_channels = q_channels + k_channels + v_channels;
+                if batch_count != 1
+                    || sequence != 1
+                    || key_width != 128
+                    || value_width != 128
+                    || tiles < 3
+                    || fc.past_shape != [1, 1, 1, total_channels * 3]
+                    || fc.x_shape[0] != 1
+                    || fc.x_shape[1] != 1
+                    || fc.x_shape[2] != 1
+                    || fc.x_shape[3] < total_channels
+                {
+                    return Err(error(
+                        "fused CausalConv+L2 requires single-step tiled GatedRms with head_dim=128",
+                    ));
+                }
+                inputs[0] = port(c"conv_x", fc.x_shape, None);
+                inputs[1] = port(c"conv_w", fc.w_shape, None);
+                inputs[2] = port(c"conv_past", fc.past_shape, None);
+                outputs.push(port(c"conv_present", [1, 1, 1, total_channels * 3], None));
+                let q_slices_total = q_channels / 4;
+                let qk_slices_total = (q_channels + k_channels) / 4;
+                let q_eps = fc.q_eps_bits;
+                let k_eps = fc.k_eps_bits;
+                let read_w = |off: i32| {
+                    if fc.channel_weights {
+                        format!("args.conv_w.Read(cbase + {off}, 0, 0)")
+                    } else {
+                        format!("args.conv_w.Read(0, 0, cbase + {off})")
+                    }
+                };
+                let w0 = read_w(0);
+                let w1 = read_w(1);
+                let w2 = read_w(2);
+                let w3 = read_w(3);
+                let prelude = format!(
+                    r#"
+  if (sg < 3) {{
+    int v_conv_head = {value_head};
+    int group_idx = (sg == 0) ? (query_head * 32 + lane)
+                  : (sg == 1) ? ({q_slices_total} + key_head * 32 + lane)
+                              : ({qk_slices_total} + v_conv_head * 32 + lane);
+    float4 cur = args.conv_x.Read(0, 0, group_idx);
+    int hist_base = group_idx * 3;
+    float4 h0 = args.conv_past.Read(0, 0, hist_base);
+    float4 h1 = args.conv_past.Read(0, 0, hist_base + 1);
+    float4 h2 = args.conv_past.Read(0, 0, hist_base + 2);
+    bool write_hist = (sg == 2)
+        || ((sg == 0) && (head % {query_repeat} == 0))
+        || ((sg == 1) && (head % {k_repeat} == 0));
+    if (write_hist) {{
+      args.conv_present.Write(float4(h0.y, h0.z, cur.x, h1.x), 0, 0, hist_base);
+      args.conv_present.Write(float4(h1.y, cur.y, h1.w, h2.x), 0, 0, hist_base + 1);
+      args.conv_present.Write(float4(cur.z, h2.z, h2.w, cur.w), 0, 0, hist_base + 2);
+    }}
+    int cbase = group_idx * 4;
+    float4 cw0 = {w0};
+    float4 cw1 = {w1};
+    float4 cw2 = {w2};
+    float4 cw3 = {w3};
+    float4 cv = float4(
+      ((cw0.x * h0.x + cw0.y * h0.y) + cw0.z * h0.z) + cw0.w * cur.x,
+      ((cw1.x * h0.w + cw1.y * h1.x) + cw1.z * h1.y) + cw1.w * cur.y,
+      ((cw2.x * h1.z + cw2.y * h1.w) + cw2.z * h2.x) + cw2.w * cur.z,
+      ((cw3.x * h2.y + cw3.y * h2.z) + cw3.z * h2.w) + cw3.w * cur.w
+    );
+    cv = cv / (1.0f + exp(-cv));
+    if (sg == 0) {{
+      float sq = simd_sum(dot(cv, cv));
+      q_sh[lane] = cv / sqrt(sq + ucl::Reinterpret<uint, float>({q_eps}u));
+    }} else if (sg == 1) {{
+      float sq = simd_sum(dot(cv, cv));
+      k_sh[lane] = cv / sqrt(sq + ucl::Reinterpret<uint, float>({k_eps}u));
+    }} else {{
+      v_sh[lane] = cv;
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();"#
+                );
+                (
+                    "  threadgroup float4 q_sh[32];\n  threadgroup float4 k_sh[32];\n  threadgroup float4 v_sh[32];\n",
+                    prelude,
+                    "k_sh[dim / 4][dim % 4]".to_owned(),
+                    "q_sh[dim / 4][dim % 4]".to_owned(),
+                    "v_sh[slice]".to_owned(),
+                )
+            } else {
+                (
+                    "",
+                    String::new(),
+                    "args.k.Read(key_head, token_row, dim / 4)[dim % 4]".to_owned(),
+                    "args.q.Read(query_head, token_row, dim / 4)[dim % 4]".to_owned(),
+                    value_read.clone(),
+                )
+            };
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
   threadgroup float rms_partials[{tiles}];
-  int local_id = ucl::GetLocalId<0>();
+{conv_decls}  int local_id = ucl::GetLocalId<0>();
   int sg = local_id / 32;
   int lane = local_id % 32;
   int part = lane / {value_slices};
@@ -559,6 +669,7 @@ MAIN_FUNCTION($0) {{
   int head = row % {state_heads};
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
+{conv_prelude}
   float4 state[{key_tiles}];
   {factor_stmt}
   float4 retrieved = float4(0.0f);
@@ -571,7 +682,7 @@ MAIN_FUNCTION($0) {{
       prior = args.past.Read(0, 0, offset) * factor;
     }}
     state[tile] = prior;
-    float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+    float key = {k_read};
     retrieved = fma(prior, float4(key), retrieved);
   }}
   {retrieved_reduce}
@@ -579,13 +690,13 @@ MAIN_FUNCTION($0) {{
   float4 readout = float4(0.0f);
   if (slice < {slices}) {{
     {beta_stmt}
-    float4 update = ({value_read} - retrieved) * beta_rate;
+    float4 update = ({v_read} - retrieved) * beta_rate;
     #pragma unroll
     for (int tile = 0; tile < {key_tiles}; ++tile) {{
       int dim = part + tile * {parts};
       int offset = (row * {key_width} + dim) * {slices} + slice;
-      float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
-      float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+      float key = {k_read};
+      float query = {q_read};
       float4 next = fma(update, float4(key), state[tile]);
       readout = fma(next, float4(query), readout);
       args.present.Write(next, 0, 0, offset);
@@ -763,9 +874,9 @@ MAIN_FUNCTION($0) {{
             source,
         });
     }
-    if fused_gated_rms.is_some() {
+    if fused_gated_rms.is_some() || fused_conv.is_some() {
         return Err(error(
-            "fused GatedRms requires the tiled single-step LinearAttention path",
+            "fused GatedRms/CausalConv requires the tiled single-step LinearAttention path",
         ));
     }
     source.push_str(&format!("    float4 delta = {value_read};\n"));
