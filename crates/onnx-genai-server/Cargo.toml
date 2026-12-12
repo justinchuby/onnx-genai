@@ -22,8 +22,7 @@ native-cuda = [
     "native-backend",
     "ort-cuda",
     "onnx-genai-engine/native-cuda",
-    "dep:onnx-runtime-ep-cuda",
-    "onnx-runtime-ep-cuda/cuda",
+    "onnx-runtime-cuda-memory/cuda",
     "dep:cudarc",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
@@ -38,28 +37,28 @@ cuda-12060 = [
     "onnx-genai/cuda-12060",
     "onnx-genai-ort/cuda-12060",
     "onnx-genai-engine/cuda-12060",
-    "onnx-runtime-ep-cuda?/cuda-12060",
+    "onnx-runtime-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "cudarc?/cuda-12080",
     "onnx-genai/cuda-12080",
     "onnx-genai-ort/cuda-12080",
     "onnx-genai-engine/cuda-12080",
-    "onnx-runtime-ep-cuda?/cuda-12080",
+    "onnx-runtime-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "cudarc?/cuda-12090",
     "onnx-genai/cuda-12090",
     "onnx-genai-ort/cuda-12090",
     "onnx-genai-engine/cuda-12090",
-    "onnx-runtime-ep-cuda?/cuda-12090",
+    "onnx-runtime-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "cudarc?/cuda-13000",
     "onnx-genai/cuda-13000",
     "onnx-genai-ort/cuda-13000",
     "onnx-genai-engine/cuda-13000",
-    "onnx-runtime-ep-cuda?/cuda-13000",
+    "onnx-runtime-cuda-memory?/cuda-13000",
 ]
 # Enables native decoder execution for models containing native-only operators.
 native-backend = ["onnx-genai-engine/native-backend"]
@@ -78,7 +77,7 @@ onnx-model-package = { workspace = true }
 # with `--no-default-features` do not accidentally unify in a second cudarc CUDA
 # binding version from this inter-crate dependency.
 onnx-genai-ort = { path = "../onnx-genai-ort", version = "=0.1.0-dev.6", default-features = false }
-onnx-runtime-ep-cuda = { path = "../onnx-runtime-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
 onnx-runtime-memory-governor = { workspace = true }
 onnx-genai-preprocess = { workspace = true }
 tokio = { workspace = true }
