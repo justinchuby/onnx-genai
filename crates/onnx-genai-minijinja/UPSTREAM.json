@@ -97,7 +97,7 @@
     "Cargo.toml": "9c58365ef1ca71bf9881c747ac37d698b998a3313396d29a911d46ac7a80dd6e",
     "NXRT-PATCHES.md": "79e09481452929f1e451a21ba5a0b66107fd3e6dc6ac5fdeb66b13221cbbbaf0",
     "build.rs": "7e6c67cba2af614f74dbef9c2996ae37de7543ca6240ee6f40bd95f12c24c03c",
-    "verify_distribution.py": "118b3190d4b28dec1c13ee7c18efa9d1aeb6a04ab61380f85a4c4ab77885777e",
+    "verify_distribution.py": "31c7e718a4ff8697670cde4d83c275c1f1dbd5bb0a6f269b787df1077304fdf1",
     "upstream/minijinja-3.1.0.crate": "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
   },
   "nonsemantic_source_changes": {

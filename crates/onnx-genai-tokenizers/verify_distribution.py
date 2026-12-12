@@ -74,7 +74,8 @@ def verify_source(root):
   for p in sorted((crate/directory).rglob("*")):
    if"__pycache__"in p.parts or p.suffix==".pyc":continue
    if p.is_symlink():raise ValueError("corresponding source contains a symlink")
-   if p.is_file():expected[str(p.relative_to(crate))]=read(crate,str(p.relative_to(crate)))
+   if p.is_file():
+    name=p.relative_to(crate).as_posix();expected[name]=read(crate,name)
  maintained={name:sha(data)for name,data in expected.items()if name.startswith(tuple(x+"/"for x in DIRECTORIES if x!="upstream"))}
  if maintained!=meta["maintained_files"]:raise ValueError("maintained source ledger differs; review edits and refresh it explicitly")
  return expected
