@@ -39,6 +39,7 @@ mod shared_state_pool;
 mod state_binding_tests;
 mod state_bindings;
 use hidden::NativeConditioningOutputs;
+mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
@@ -46,6 +47,7 @@ mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
 pub(crate) mod sequence_state;
+pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
@@ -3430,11 +3432,11 @@ impl NativeDecodeSession {
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
         use sequence_state::StateGroup as _;
-        let past = checkpoint.past.prepare_restore(self)?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
         );
+        let past = checkpoint.past.prepare_restore(self)?;
         #[cfg(test)]
         self.check_rewind_failure_for_test()?;
         anyhow::ensure!(

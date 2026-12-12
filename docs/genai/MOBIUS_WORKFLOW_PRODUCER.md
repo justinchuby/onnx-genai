@@ -245,9 +245,25 @@ leave this graph's binding contract intact.
 
 Native Host forwards (including embedding extraction and fused-batch probes)
 refuse work beyond the declared prepared context for these groups before
-executing any chunk. The last slot remains usable. To use
-a larger supported context, prepare a new decoder at that context and replay
-the history; this is not live migration.
+executing any chunk. The last slot remains usable. Ordinary Engine
+conversations keep this behavior; preparing a new decoder and replaying
+history is not live migration.
+
+To opt in before decoding, open `PreparedModel::open_fixed_capacity_host_decoder`
+with the initial and larger capacities on an admitted, token-only Native CPU
+GGUF source. Both capacities must fit within the prepared context ceiling:
+prepare for at least 16 to request 8→16. A destination beyond this ceiling
+is refused before reserving decoder resources. The returned
+`FixedCapacityHostDecoder` is an exclusive owner,
+separate from the reusable Engine decoder and all of its conversations. It
+binds both all-visible logical-prefix executors to the same admitted weights,
+Host memory authority and arithmetic profile, with FP16 K/V storage
+independently of the default prepared graph's cache choice. After at least one
+token is committed, call `grow()` once to activate the already prepared larger
+capacity without replay. Both executors and the temporary copied state must
+fit on that authority; failure leaves the current executor intact, and
+unused transitions can be retried. Other physical owners retain their
+original checkpoints. The replacement will reject old-owner checkpoints.
 
 A live migration needs an explicit capacity family with a shared semantic
 identity and a transfer contract for every carried state port. Prefix ports
@@ -261,6 +277,68 @@ commit after all copies complete; failures leave the original owner intact.
 Snapshots and captured bindings must remain associated with the capacity
 family member that created them. Qualification requires bitwise continuation
 against a fresh larger run and fault injection before publication.
+
+The producer qualifies all-visible pairs from one admitted weight source.
+In particular, it rejects Qwen4 2051→2052 because the smaller graph never
+produced the sparse indexer's pooled history or raw tail. The only issuer is
+the exclusive owner constructor; callers cannot attach a transfer plan to
+arbitrary graphs or import a checkpoint from another owner. Adapters,
+conditioned inputs, semantic node state and proposers are outside this
+contract.
+
+For the opt-in original-checkpoint qualification, set `NXRT_REAL_QWEN4_GGUF`
+to the directory of the three pinned Q4_K_M shards in
+[`validation.json`](../validation/2026-12-05-qwen4-full-native/validation.json)
+and `NXRT_REAL_QWEN4_HOST_BYTES` to an explicit Host admission budget in bytes.
+Run the exact ignored test under the shared host lock and the local task
+queue, holding both across model load and execution:
+
+```sh
+cargo test --offline -p onnx-genai-engine --no-default-features \
+  --features native-backend --lib \
+  native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16_logical_prefix \
+  -- --exact --ignored --nocapture
+```
+
+At cursor 8 the test compares exact hashes of the source, imported, and
+independently replayed K/V prefixes, whole carries, and last hidden row,
+excluding unused capacity. It compares all logits and the final cursor
+against the fresh 16-slot executor. A failed gate leaves live migration
+unqualified even when the import preserved the source bytes.
+
+As a negative control, `real_qwen4_fixed_capacity_import_8_to_16` binds the
+unmodified full-capacity graphs. On Apple Silicon with the pinned Q4_K_M
+checkpoint, staging preserved all 83 source hashes. Independent 16-slot
+replay differed on 73 hashes, first at `past_state.4.gdn_conv`. At positions
+8 and 9 respectively, 247,727 and 247,730 of 248,320 logits differed bitwise,
+despite both cursors reaching 10. The full-capacity graph does not qualify
+this pair.
+
+The separate `real_qwen4_fixed_capacity_import_8_to_16_qk_control` test uses the
+same protocol but requests the optional QK output from each Attention op so
+both graphs use scalar CPU attention arithmetic. It matched all 83 committed
+hashes and all 248,320 logits at each continuation position. This isolates the
+capacity-sensitive attention path from the transfer; it does not qualify the
+ordinary full-capacity graph.
+
+The `real_qwen4_fixed_capacity_import_8_to_16_logical_prefix` gate exercises the
+exclusive owner with the ordinary Attention op and its arithmetic dispatch. It
+proves that the fixed K/V writes and causal mask use the same positions and
+that the mask enumerates the physical slots in order. It reads the updated
+K/V only through the greatest live position (before the FP32 casts) and slices
+the mask to the same extent; the state port outputs retain their full
+capacities. Native decode admits contiguous, capacity-checked positions, and
+the causal mask still limits each query row independently even when several
+positions are submitted in one chunk. An empty positions tensor yields a
+zero-length prefix. With the pinned checkpoint on Apple Silicon, the 8→16
+import preserved all 83 committed state hashes and matched the independent
+16-slot replay. Every one of the 248,320 logits matched bitwise at all eight
+prefill and two continuation positions; both final cursors were 10. The
+destination did not replay the prefix. The gate injects a staging failure,
+checks the original committed state, and exercises refusal of the old owner's
+checkpoint after activation. Opt-in growth does not replace existing producer
+defaults or fusion patterns, expose generic checkpoint import, or replace a
+shared Engine conversation executor.
 
 ## FP8 KV cache
 
