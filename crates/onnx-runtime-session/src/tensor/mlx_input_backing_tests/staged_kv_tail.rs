@@ -375,33 +375,112 @@ fn mlx_staged_kv_tail_through_native() {
     ];
     let host_allocator = crate::HostTensorAllocator::new(cpu.clone()).unwrap();
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-    let retained_history = history.each_ref().map(|bytes| {
-        let source =
-            Tensor::from_raw(DataType::Float16, vec![1, HEADS, CAPACITY, WIDTH], bytes).unwrap();
-        host_allocator
-            .prepare_retained_host_cache(source, page)
-            .unwrap()
-    });
-    if std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").as_deref() == Ok("fail") {
+    let make_retained = || {
+        history.each_ref().map(|bytes| {
+            let source =
+                Tensor::from_raw(DataType::Float16, vec![1, HEADS, CAPACITY, WIDTH], bytes)
+                    .unwrap();
+            host_allocator
+                .prepare_retained_host_cache(source, page)
+                .unwrap()
+        })
+    };
+    let retained_history = make_retained();
+    let exact = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE");
+    if matches!(exact.as_deref(), Ok("1" | "fail" | "lost")) {
         let mut session = build(true, false);
-        let mut buffers = bind_outputs(&session, 2);
+        let mut buffers = Vec::from(bind_outputs(&session, 2));
+        let shape = vec![1, HEADS, 2, WIDTH];
+        let mut logits = session
+            .allocate_device_output_binding("logits", DataType::Float32, shape.clone(), shape)
+            .unwrap();
+        logits
+            .write_bytes(0, &vec![0xa5; HEADS * 2 * WIDTH * 4])
+            .unwrap();
+        buffers.push(logits);
+        let assert_sentinels = |outputs: &mut [DeviceIoBinding]| {
+            for (out, element_bytes) in outputs.iter_mut().zip([2, 2, 4]) {
+                assert_eq!(
+                    out.read_bytes().unwrap(),
+                    vec![0xa5; HEADS * 2 * WIDTH * element_bytes]
+                );
+            }
+        };
+        let err = run_with_pairs(
+            &mut session,
+            &history,
+            2,
+            &[3., 5.],
+            &mut buffers,
+            Some(PAIRS),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("requires original retained input"),
+            "{err}"
+        );
+        assert_sentinels(&mut buffers);
         let loans = retained_history
             .each_ref()
             .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
-        let error = run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("injected exact retained-tail failure after Metal commit"),
-            "{error}"
+        let result = run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS));
+        if exact.as_deref() == Ok("1") {
+            let result = result.unwrap();
+            assert!(result.iter().all(Option::is_none));
+            assert_eq!(
+                buffers[0].read_bytes().unwrap(),
+                half_rows(2, |h, r| h as f32 + [3., 5.][r])
+            );
+            assert_eq!(
+                buffers[1].read_bytes().unwrap(),
+                half_rows(2, |h, r| (h * 8) as f32 + [3., 5.][r])
+            );
+        } else {
+            let error = result.unwrap_err();
+            let lost = exact.as_deref() == Ok("lost");
+            let expected = if lost {
+                "injected lost exact retained-tail receipt after Metal commit"
+            } else {
+                "injected exact retained-tail failure after Metal commit"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_sentinels(&mut buffers);
+            if lost {
+                for (tensor, loan) in retained_history.iter().zip(loans) {
+                    let error = tensor.try_as_host_bytes().unwrap_err().to_string();
+                    assert!(error.contains("quarantined"), "{error}");
+                    assert!(!loan.has_live_retained_backing());
+                    assert!(loan.try_as_bytes().is_err());
+                }
+                let fresh = make_retained();
+                let loans = fresh
+                    .each_ref()
+                    .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
+                let error =
+                    run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
+                        .unwrap_err();
+                assert!(
+                    error.to_string().contains("compiled state is quarantined"),
+                    "{error}"
+                );
+                assert!(loans.iter().all(HostTensorRef::has_live_retained_backing));
+                assert_sentinels(&mut buffers);
+            } else {
+                for (tensor, expected) in retained_history.iter().zip(&history) {
+                    assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
+                }
+            }
+        }
+        drop(session);
+        let events: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        let count = |name| events.iter().filter(|e| e["name"] == name).count();
+        assert_eq!(count("mlx.test_staged_kv_tail_exact_submit"), 1);
+        assert_eq!(count("mlx.test_staged_kv_tail_attention"), 1);
+        assert_eq!(
+            count("mlx.test_staged_kv_tail_publication"),
+            usize::from(exact.as_deref() == Ok("1"))
         );
-        for out in &mut buffers {
-            assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
-        }
-        for (tensor, expected) in retained_history.iter().zip(&history) {
-            assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
-        }
         return;
     }
     for kernel_sized in [true, false] {
