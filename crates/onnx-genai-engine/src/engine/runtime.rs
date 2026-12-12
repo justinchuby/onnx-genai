@@ -5108,7 +5108,7 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
-    fn require_nonresident_decoder(&self, operation: &str) -> anyhow::Result<()> {
+    pub(super) fn require_nonresident_decoder(&self, operation: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self
                 .native_session
@@ -7172,6 +7172,12 @@ mod tests {
         assert!(format!("{error:#}").contains("does not support teacher-forced generation"));
         let error = engine.external_kv_model_path().unwrap_err();
         assert!(format!("{error:#}").contains("does not support external KV"));
+        let error = engine
+            .generate_with_pipeline_request(crate::pipeline::PipelineGenerateRequest::new(request(
+                1,
+            )))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support pipeline generation"));
         assert!(engine.native_decode_session_mut().is_none());
         assert!(engine.reset_session(owner).is_err());
         assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);

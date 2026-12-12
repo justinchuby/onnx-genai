@@ -95,6 +95,7 @@ impl Engine {
         callback: Option<&mut GenerateTokenCallback<'_>>,
         sink: &mut dyn crate::TokenBatchSink,
     ) -> anyhow::Result<GenerateResult> {
+        self.require_nonresident_decoder("pipeline streaming")?;
         let values = self.take_native_pipeline_request_inputs(&mut request)?;
         let native = self.has_native_decode_session()
             && request.inputs.is_empty()
@@ -362,6 +363,8 @@ impl Engine {
         mut on_admitted: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        #[cfg(feature = "native-backend")]
+        self.require_nonresident_decoder("pipeline generation")?;
         #[cfg(feature = "native-backend")]
         let mut request = request;
         #[cfg(feature = "native-backend")]
