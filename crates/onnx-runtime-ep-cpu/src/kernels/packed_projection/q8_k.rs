@@ -1547,10 +1547,10 @@ mod tests {
                 let packed_group = &repacked[group * group_stride..][..group_stride];
                 for gemm in [rows8_gemm_dot(), q4_k_rows8_gemm_scalar as Rows8GemmDot] {
                     for (activation, dots) in tile.iter().zip(gemm(packed_group, tile)) {
-                        for lane in 0..ROWS8 {
+                        for (lane, dot) in dots.iter().enumerate() {
                             let row = group * ROWS8 + lane;
                             assert_eq!(
-                                dots[lane].to_bits(),
+                                dot.to_bits(),
                                 q4_k_row_scalar(&weights[row * stride..][..stride], activation)
                                     .to_bits(),
                                 "gemm blocks={blocks} row={row}"
@@ -1560,10 +1560,10 @@ mod tests {
                 }
                 for dot in [rows8_dot(), q4_k_rows8_scalar as Rows8Dot] {
                     let dots = dot(packed_group, &activations);
-                    for lane in 0..ROWS8 {
+                    for (lane, dot) in dots.iter().enumerate() {
                         let row = group * ROWS8 + lane;
                         assert_eq!(
-                            dots[lane].to_bits(),
+                            dot.to_bits(),
                             q4_k_row_scalar(&weights[row * stride..][..stride], &activations)
                                 .to_bits(),
                             "blocks={blocks} row={row}"

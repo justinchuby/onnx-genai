@@ -1123,7 +1123,7 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
                 .num_threads(threads)
                 .build()
                 .unwrap()
-                .install(&run);
+                .install(run);
         }
         if format == Format::Q8_0 {
             let feature = groups * n - 1;

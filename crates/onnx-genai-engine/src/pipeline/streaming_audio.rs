@@ -851,6 +851,18 @@ mod tests {
         parameters: &[(&str, ScalarValue)],
         inputs: BTreeMap<&str, Value>,
     ) -> anyhow::Result<BTreeMap<&'static str, Value>> {
+        let values = inputs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        run_bound(action, parameters, &values)
+    }
+
+    fn run_bound(
+        action: &str,
+        parameters: &[(&str, ScalarValue)],
+        values: &PipelineTensors,
+    ) -> anyhow::Result<BTreeMap<&'static str, Value>> {
         let mut parameters = parameters
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
@@ -863,20 +875,13 @@ mod tests {
             bindings: Default::default(),
             parameters,
         };
-        let bindings = inputs
-            .keys()
-            .map(|k| (k.to_string(), k.to_string()))
-            .collect();
-        let values = inputs
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let bindings = values.keys().map(|k| (k.clone(), k.clone())).collect();
         let outputs = BTreeMap::new();
         let args = Arguments {
             component: "test",
             contract: &contract,
             inputs: &bindings,
-            values: &values,
+            values,
             outputs: &outputs,
         };
         match action {
@@ -1096,38 +1101,29 @@ mod tests {
             [1., f32::NAN, 2., 3.],
             [1., f32::INFINITY, 2., 3.],
         ] {
-            let codes = std::sync::Arc::new(integers(vec![-1; 3]).unwrap());
-            let seed = std::sync::Arc::new(integer(42).unwrap());
             let mut source = vec![4., 3., 2., 1.];
             source.extend(scores);
             source.extend([1., 2., 3., 4.]);
-            let logits = std::sync::Arc::new(Value::from_slice_f32(&source, &[1, 3, 4]).unwrap());
-            let error = run(
-                "mask_sample",
-                &params,
-                BTreeMap::from([
-                    (
-                        "codes",
-                        Value::alias_with_shape(codes.clone(), &[3]).unwrap(),
-                    ),
-                    ("order", integers(vec![0, 1, 2]).unwrap()),
-                    ("schedule", integers(vec![2, 1]).unwrap()),
-                    ("round", integer(0).unwrap()),
-                    ("history", integers(vec![0, 1, 2]).unwrap()),
-                    (
-                        "logits",
-                        Value::alias_with_shape(logits.clone(), &[1, 3, 4]).unwrap(),
-                    ),
-                    ("rng", Value::alias_with_shape(seed.clone(), &[]).unwrap()),
-                ]),
-            )
-            .err()
-            .expect("second revealed row must reject invalid sampling logits");
+            let values = PipelineTensors::from([
+                ("codes".into(), integers(vec![-1; 3]).unwrap()),
+                ("order".into(), integers(vec![0, 1, 2]).unwrap()),
+                ("schedule".into(), integers(vec![2, 1]).unwrap()),
+                ("round".into(), integer(0).unwrap()),
+                ("history".into(), integers(vec![0, 1, 2]).unwrap()),
+                (
+                    "logits".into(),
+                    Value::from_slice_f32(&source, &[1, 3, 4]).unwrap(),
+                ),
+                ("rng".into(), integer(42).unwrap()),
+            ]);
+            let error = run_bound("mask_sample", &params, &values)
+                .err()
+                .expect("second revealed row must reject invalid sampling logits");
             assert!(error.to_string().contains("nonfinite or entirely masked"));
-            assert_eq!(codes.to_vec_i64().unwrap(), [-1; 3]);
-            assert_eq!(seed.to_vec_i64().unwrap(), [42]);
+            assert_eq!(values["codes"].to_vec_i64().unwrap(), [-1; 3]);
+            assert_eq!(values["rng"].to_vec_i64().unwrap(), [42]);
             assert!(
-                logits
+                values["logits"]
                     .to_vec_f32()
                     .unwrap()
                     .iter()

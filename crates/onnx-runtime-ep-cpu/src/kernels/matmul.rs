@@ -11123,6 +11123,10 @@ mod weight_cache_accounting {
                 )
             }
 
+            onnx_runtime_ir::storage_attention::OP => NoWeightCache(
+                "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
+            ),
+
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
             // constant weight ever reaches a transpose cache.

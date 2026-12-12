@@ -3189,7 +3189,7 @@ mod tests {
                 mut_f32(&mut out3, &y3_s, &st_y3),
             ];
             use crate::kernels::testutil::PreparedTestKernel;
-            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
+            (*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for (exp, got) in [
                 (&exp0, &out0),
@@ -3434,7 +3434,7 @@ mod tests {
             let st_y = [n as i64, 1];
             let mut outputs = [mut_f32(&mut actual, &y_shape, &st_y)];
             use crate::kernels::testutil::PreparedTestKernel;
-            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
+            (*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for (idx, (&e, &g)) in expected.iter().zip(&actual).enumerate() {
                 assert!(
@@ -3894,7 +3894,7 @@ mod tests {
         for (idx, &(format, fmt, n, arithmetic)) in banks.iter().chain([&refused]).enumerate() {
             let packed = rand_packed_finite(fmt, k, n, 4100 + idx as u64);
             let weight = graph.create_named_value(
-                &format!("w{idx}"),
+                format!("w{idx}"),
                 DataType::Uint8,
                 static_shape([packed.len()]),
             );
@@ -3908,7 +3908,7 @@ mod tests {
             let decoded = graph.create_value(DataType::Float32, static_shape([n, k]));
             let rhs = graph.create_value(DataType::Float32, static_shape([k, n]));
             let y = graph.create_named_value(
-                &format!("y{idx}"),
+                format!("y{idx}"),
                 DataType::Float32,
                 static_shape([rows, n]),
             );
@@ -4545,7 +4545,7 @@ mod tests {
                 mut_f32(&mut state_chunk, &p_s, &st_pc),
             ];
             use crate::kernels::testutil::PreparedTestKernel;
-            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
+            (*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
         }
 
         // Run step-by-step (`S = 1`) WITH in-place aliased `past_state` == `present_state` buffer!
@@ -4592,7 +4592,7 @@ mod tests {
             ];
             let mut outputs = [mut_f32(&mut y_one, &y_s, &st_y), present_mut];
             use crate::kernels::testutil::PreparedTestKernel;
-            (&*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
+            (*kernel).execute_prepared(&inputs, &mut outputs).unwrap();
 
             for bi in 0..b {
                 y_steps[(bi * seq_total + step) * n_out..(bi * seq_total + step + 1) * n_out]
@@ -4716,19 +4716,19 @@ mod tests {
                 let mut want0 = Owned::zeros(dtype, &[rows, ns[0]]);
                 let mut want1 = Owned::zeros(dtype, &[rows, ns[1]]);
                 let mut want2 = Owned::zeros(dtype, &[rows, ns[2]]);
-                (&*standalone_kernels[0])
+                (*standalone_kernels[0])
                     .execute_prepared(
                         &[x.view(), view_u8(&w0, &s_w0, &sw0), b0.view()],
                         &mut [want0.view_mut()],
                     )
                     .unwrap();
-                (&*standalone_kernels[1])
+                (*standalone_kernels[1])
                     .execute_prepared(
                         &[x.view(), view_u8(&w1, &s_w1, &sw1)],
                         &mut [want1.view_mut()],
                     )
                     .unwrap();
-                (&*standalone_kernels[2])
+                (*standalone_kernels[2])
                     .execute_prepared(
                         &[x.view(), view_u8(&w2, &s_w2, &sw2), b2.view()],
                         &mut [want2.view_mut()],
@@ -4748,7 +4748,7 @@ mod tests {
                     b2.view(),
                 ];
                 let mut outputs = [got0.view_mut(), got1.view_mut(), got2.view_mut()];
-                (&*multi_kernel)
+                (*multi_kernel)
                     .execute_prepared(&inputs, &mut outputs)
                     .unwrap();
 

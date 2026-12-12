@@ -212,7 +212,7 @@ fn compare_case(
     if capture.is_some() {
         actual.push(output_qk());
     }
-    let mut expected = vec![
+    let mut expected = [
         output_y(),
         Owned::zeros_f32(&k_expected.shape),
         Owned::zeros_f32(&v_expected.shape),
@@ -516,7 +516,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
                 }
             })
             .collect();
-        let mut expected = vec![
+        let mut expected = [
             Owned::zeros_f32(&[1, 4, 2, 5]),
             Owned::zeros_f32(&[1, 1, past + 2, 7]),
             Owned::zeros_f32(&[1, 1, past + 2, 5]),

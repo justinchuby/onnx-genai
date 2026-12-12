@@ -493,15 +493,13 @@ fn per_model_gguf_source_configs_reject_with_repeatable_cli_alternative() {
     for key in ["gguf-source-config", "gguf-source-config.processor"] {
         let ini = format!("[selected]\n{key}=processor.json\n");
         let error = ModelPresets::parse(Path::new("source.ini"), ini.as_bytes())
-            .err()
-            .expect("the INI entry must not be silently ignored");
+            .expect_err("the INI entry must not be silently ignored");
         assert!(format!("{error:#}").contains("--gguf-source-config ROLE=PATH"));
     }
     for key in ["gguf-kv-storage", "ONNX_GENAI_GGUF_KV_STORAGE"] {
         let ini = format!("[selected]\n{key}=f16\n");
         let error = ModelPresets::parse(Path::new("source.ini"), ini.as_bytes())
-            .err()
-            .expect("per-model graph KV storage must not be silently ignored");
+            .expect_err("per-model graph KV storage must not be silently ignored");
         assert!(format!("{error:#}").contains("--gguf-kv-storage f32|f16|bf16"));
     }
 }
