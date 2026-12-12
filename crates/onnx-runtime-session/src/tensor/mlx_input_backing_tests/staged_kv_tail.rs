@@ -123,6 +123,27 @@ fn run_with_pairs(
     bindings: &mut [DeviceIoBinding],
     pairs: Option<&[(&str, &str)]>,
 ) -> crate::Result<DeviceBindingOutputs> {
+    let hs = [1, HEADS, CAPACITY, WIDTH];
+    run_with_loans(
+        session,
+        history
+            .each_ref()
+            .map(|bytes| input(DataType::Float16, &hs, bytes)),
+        base,
+        values,
+        bindings,
+        pairs,
+    )
+}
+
+fn run_with_loans(
+    session: &mut crate::InferenceSession,
+    history: [HostTensorRef<'_>; 2],
+    base: usize,
+    values: &[f32],
+    bindings: &mut [DeviceIoBinding],
+    pairs: Option<&[(&str, &str)]>,
+) -> crate::Result<DeviceBindingOutputs> {
     let rows = values.len();
     let keys = half_rows(rows, |h, r| h as f32 + values[r]);
     let vals = half_rows(rows, |h, r| (h * 8) as f32 + values[r]);
@@ -140,13 +161,12 @@ fn run_with_pairs(
         })
         .collect::<Vec<_>>();
     let query = vec![0; HEADS * rows * WIDTH * 4];
-    let hs = [1, HEADS, CAPACITY, WIDTH];
     let ts = [1, HEADS, rows, WIDTH];
     let ps = [1, rows];
     let ms = [1, HEADS, rows, CAPACITY];
     let inputs = [
-        ("past_k", input(DataType::Float16, &hs, &history[0])),
-        ("past_v", input(DataType::Float16, &hs, &history[1])),
+        ("past_k", history[0]),
+        ("past_v", history[1]),
         ("new_k", input(DataType::Float16, &ts, &keys)),
         ("new_v", input(DataType::Float16, &ts, &vals)),
         ("positions", input(DataType::Int64, &ps, &positions)),
@@ -287,6 +307,15 @@ fn mlx_staged_kv_tail_through_native() {
         half_rows(CAPACITY, |h, r| (h * 8 + r) as f32),
         half_rows(CAPACITY, |h, r| (h * 16 + r) as f32),
     ];
+    let host_allocator = crate::HostTensorAllocator::new(cpu.clone()).unwrap();
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    let retained_history = history.each_ref().map(|bytes| {
+        let source =
+            Tensor::from_raw(DataType::Float16, vec![1, HEADS, CAPACITY, WIDTH], bytes).unwrap();
+        host_allocator
+            .prepare_retained_host_cache(source, page)
+            .unwrap()
+    });
     for kernel_sized in [true, false] {
         let pairs = (!kernel_sized).then_some(PAIRS);
         let mut session = build(true, kernel_sized);
@@ -353,8 +382,21 @@ fn mlx_staged_kv_tail_through_native() {
                 assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
             }
         }
-        let staged =
-            run_with_pairs(&mut session, &history, 2, &[3., 5.], &mut buffers, pairs).unwrap();
+        let staged = if kernel_sized {
+            run(&mut session, &history, 2, &[3., 5.], &mut buffers)
+        } else {
+            let loans = retained_history.each_ref().map(|tensor| {
+                let loan = HostTensorRef::from_tensor(tensor).unwrap();
+                assert_eq!(loan.as_bytes().as_ptr(), tensor.as_bytes().as_ptr());
+                assert!(loan.retained_backing().is_some());
+                loan
+            });
+            run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, pairs)
+        }
+        .unwrap();
+        for (tensor, expected) in retained_history.iter().zip(&history) {
+            assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
+        }
         assert!(staged[0].is_none() && staged[1].is_none());
         let tail = buffers.each_mut().map(|b| b.read_bytes().unwrap());
         assert_eq!(tail[0], half_rows(2, |h, r| h as f32 + [3., 5.][r]));
