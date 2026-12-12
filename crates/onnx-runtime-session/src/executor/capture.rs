@@ -555,7 +555,7 @@ impl Executor {
     /// resolved shape stays authoritative, matching [`ExternalBindings::seed_capture_shapes`].
     pub(super) fn seed_control_flow_capture_shapes(
         &self,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
     ) {
         for &vid in &self.control_flow_output_values {
             if resolved.contains_key(&vid) {
@@ -590,7 +590,7 @@ impl Executor {
     /// Persistent bindings and initializers are excluded (seeded/owned elsewhere).
     pub(super) fn seed_warm_decode_capture_shapes(
         &mut self,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) {
         self.cap_mut().capture_warm_seeded.clear();
@@ -634,7 +634,7 @@ impl Executor {
     pub(super) fn control_flow_seam_invalidated(
         &self,
         pi: usize,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> bool {
         let node = self.graph.node(self.plan[pi].node_id);
         if !is_control_flow_op(&node.op_type, &node.domain) {
@@ -652,7 +652,7 @@ impl Executor {
     pub(super) fn node_capture_reason(
         &self,
         pi: usize,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Option<CaptureDecline> {
         let plan = &self.plan[pi];
         let node = self.graph.node(plan.node_id);
@@ -766,7 +766,7 @@ impl Executor {
     /// (still on the CUDA EP, so placement is unchanged).
     pub(super) fn plan_capture_segments(
         &self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> std::result::Result<CaptureSchedule, CaptureDeclineReport> {
         if self
@@ -832,7 +832,7 @@ impl Executor {
     pub(super) fn collect_segment_kernels(
         &self,
         seg: &ScheduledSegment,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<Vec<&dyn onnx_runtime_ep_api::Kernel>> {
         let mut kernels = Vec::with_capacity(seg.end - seg.start);
         for pi in seg.start..seg.end {

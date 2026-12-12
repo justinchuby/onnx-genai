@@ -426,7 +426,7 @@ impl Executor {
         nested: bool,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         decode_memo_eligible: bool,
         stage2: Stage2RunState,
         measure_activation_plan: bool,
@@ -455,7 +455,7 @@ impl Executor {
     fn finish_activation_memory_plan_measurement(
         &mut self,
         measure: bool,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) {
         if measure {
             self.update_activation_memory_plan_stats(resolved);
@@ -464,7 +464,7 @@ impl Executor {
 
     pub(super) fn update_activation_memory_plan_stats(
         &mut self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) {
         let mut span = trace_span("session.activation_memory_plan", "session");
         let _phase = phase_span!("run_scoped.activation_memory_plan");
@@ -599,7 +599,7 @@ impl Executor {
         mode: RunMode,
         nested: bool,
         decode_memo_eligible: bool,
-    ) -> HashMap<ValueId, Vec<usize>> {
+    ) -> FastMap<ValueId, Vec<usize>> {
         // F5 Stage 1 replays the invariant shape partition only for top-level
         // eager CPU decode. Capture and replay retain their shape-seeding path.
         let _s = phase_span!("run_scoped.resolve_soft");
@@ -640,7 +640,7 @@ impl Executor {
 
     fn restore_stage2_plan(
         &mut self,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         decode_memo_eligible: bool,
     ) -> Stage2RunState {
         // --- F5 Stage 2: reinstate the cached invariant view/buffer plan --------
@@ -714,7 +714,7 @@ impl Executor {
     pub(super) fn prepare_run_storage(
         &mut self,
         external: &ExternalBindings<'_>,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         stage2_excluded: Option<&HashSet<ValueId>>,
     ) -> Result<()> {
         let mut external_values: SmallVec<[ValueId; 16]> = SmallVec::new();
@@ -928,7 +928,7 @@ impl Executor {
         nested: bool,
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         decode_memo_eligible: bool,
         mut stage2: Stage2RunState,
     ) -> Result<Option<ScopedRunResult>> {
@@ -1182,7 +1182,7 @@ impl Executor {
     fn collect_run_outputs(
         &mut self,
         external: &ExternalBindings<'_>,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         nested: bool,
         decode_memo_eligible: bool,
     ) -> Result<ScopedRunResult> {

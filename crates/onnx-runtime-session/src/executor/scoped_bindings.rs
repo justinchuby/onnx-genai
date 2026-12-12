@@ -149,7 +149,7 @@ impl Executor {
     pub(super) fn scoped_capture_binding(
         &self,
         value: ValueId,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<Option<ExternalValue>> {
         if external.lifetime != RunBindingLifetime::Scoped {

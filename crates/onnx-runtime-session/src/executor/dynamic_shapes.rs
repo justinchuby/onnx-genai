@@ -384,7 +384,7 @@ pub(super) fn plugin_fused_output_shapes(
         return None;
     }
 
-    let mut resolved: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut resolved: FastMap<ValueId, Vec<usize>> = FastMap::default();
     let mut shape_data: HashMap<ValueId, ShapeData> = HashMap::new();
     let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
     // Construct diagnostic payloads only on the existing failure branches.
@@ -395,7 +395,7 @@ pub(super) fn plugin_fused_output_shapes(
                           value: Option<ValueId>,
                           concrete: Option<&[usize]>,
                           bindings: &HashMap<SymbolId, usize>,
-                          resolved: &HashMap<ValueId, Vec<usize>>,
+                          resolved: &FastMap<ValueId, Vec<usize>>,
                           shape_data: &HashMap<ValueId, ShapeData>| {
         if !profile_ops_enabled() {
             return;

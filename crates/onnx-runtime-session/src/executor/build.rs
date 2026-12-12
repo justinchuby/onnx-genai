@@ -1963,14 +1963,14 @@ impl Executor {
             scratch_output_strides: Vec::new(),
             scratch_materialized_inputs: Vec::new(),
             scratch_external_bindings: ExternalBindings::default(),
-            scratch_resolved_shapes: HashMap::new(),
+            scratch_resolved_shapes: FastMap::default(),
             all_value_ids,
             decode_memo_enabled: decode_memo_env_enabled(),
             decode_memo_verify: cfg!(debug_assertions) || decode_memo_verify_env_enabled(),
             decode_memo: None,
             decode_memo_prev_bindings: None,
             decode_memo_last_action: DecodeMemoAction::Disabled,
-            decode_memo_resolved: HashMap::new(),
+            decode_memo_resolved: FastMap::default(),
             decode_memo_primed_count: 0,
             decode_memo_rebuilt_count: 0,
             decode_memo_replayed_count: 0,
@@ -2863,8 +2863,9 @@ impl Executor {
     pub(super) fn resolve_all(
         &self,
         bindings: &HashMap<SymbolId, usize>,
-    ) -> Result<HashMap<ValueId, Vec<usize>>> {
-        let mut resolved = HashMap::with_capacity(self.value_shapes.len());
+    ) -> Result<FastMap<ValueId, Vec<usize>>> {
+        let mut resolved =
+            FastMap::with_capacity_and_hasher(self.value_shapes.len(), FxBuildHasher);
         for (&vid, shape) in &self.value_shapes {
             // Sequence-typed values have no meaningful tensor shape and are
             // never buffer-sized; skip them so a static graph does not trip the
@@ -2900,8 +2901,9 @@ impl Executor {
     pub(super) fn resolve_soft(
         &self,
         bindings: &HashMap<SymbolId, usize>,
-    ) -> HashMap<ValueId, Vec<usize>> {
-        let mut resolved = HashMap::with_capacity(self.value_shapes.len());
+    ) -> FastMap<ValueId, Vec<usize>> {
+        let mut resolved =
+            FastMap::with_capacity_and_hasher(self.value_shapes.len(), FxBuildHasher);
         for (&vid, shape) in &self.value_shapes {
             if let Some(dims) = shape.as_ref().and_then(|shape| substitute(shape, bindings)) {
                 resolved.insert(vid, dims);
@@ -2915,8 +2917,8 @@ impl Executor {
     pub(super) fn resolve_soft_reuse(
         &self,
         bindings: &HashMap<SymbolId, usize>,
-        mut resolved: HashMap<ValueId, Vec<usize>>,
-    ) -> HashMap<ValueId, Vec<usize>> {
+        mut resolved: FastMap<ValueId, Vec<usize>>,
+    ) -> FastMap<ValueId, Vec<usize>> {
         resolved.retain(|vid, _| self.value_shapes.contains_key(vid));
         for (&vid, shape) in &self.value_shapes {
             let Some(shape) = shape else {
@@ -2955,7 +2957,7 @@ impl Executor {
         &mut self,
         bindings: &HashMap<SymbolId, usize>,
         external: &ExternalBindings<'_>,
-    ) -> HashMap<ValueId, Vec<usize>> {
+    ) -> FastMap<ValueId, Vec<usize>> {
         // L-abstracted fingerprint of the persistent binding set (KV cache). Pure
         // length growth leaves it unchanged; a structural change forces a rebuild.
         let external_sig = self.decode_external_signature(external);
@@ -3045,7 +3047,8 @@ impl Executor {
                     .filter(|(sym, val)| prev.get(*sym) != Some(*val))
                     .map(|(&sym, _)| sym)
                     .collect();
-                let mut invariant_shapes = HashMap::with_capacity(resolved.len());
+                let mut invariant_shapes =
+                    FastMap::with_capacity_and_hasher(resolved.len(), FxBuildHasher);
                 let mut variant_values = Vec::new();
                 let mut canonical = HashSet::with_capacity(resolved.len());
                 for (&vid, dims) in &resolved {
@@ -3308,13 +3311,13 @@ impl Executor {
     /// data-dependent ones filled in during execution — are skipped here and
     /// sized just-in-time in the run loop.
     #[cfg(test)]
-    pub(super) fn size_buffers(&mut self, resolved: &HashMap<ValueId, Vec<usize>>) -> Result<()> {
+    pub(super) fn size_buffers(&mut self, resolved: &FastMap<ValueId, Vec<usize>>) -> Result<()> {
         self.size_buffers_excluding(resolved, &HashSet::new())
     }
 
     pub(super) fn size_buffers_excluding(
         &mut self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         excluded: &HashSet<ValueId>,
     ) -> Result<()> {
         self.size_buffers_filtered(resolved, |vid| excluded.contains(&vid))
@@ -3322,7 +3325,7 @@ impl Executor {
 
     pub(super) fn size_buffers_excluding_slice(
         &mut self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         excluded: &[ValueId],
     ) -> Result<()> {
         self.size_buffers_filtered(resolved, |vid| excluded.contains(&vid))
@@ -3330,7 +3333,7 @@ impl Executor {
 
     fn size_buffers_filtered(
         &mut self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         excluded: impl Fn(ValueId) -> bool,
     ) -> Result<()> {
         for index in 0..self.all_value_ids.len() {
@@ -3363,7 +3366,7 @@ impl Executor {
     /// which the run loop only ever pairs with an absent placeholder view.
     pub(super) fn node_input_shapes(
         plan: &NodePlan,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Vec<Vec<usize>> {
         plan.inputs
             .iter()
@@ -3382,7 +3385,7 @@ impl Executor {
     /// capture until this method succeeds.
     pub(super) fn ensure_provider_artifacts_ready(
         &mut self,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<()> {
         self.compile_ready_kernels(resolved)?;
         self.provider_artifact_readiness.finalize_if_needed(
@@ -3400,7 +3403,7 @@ impl Executor {
     /// returns typed `Pending`, which blocks the plan until a later input
     /// specialization creates a concrete kernel and advances the readiness
     /// epoch.
-    fn compile_ready_kernels(&mut self, resolved: &HashMap<ValueId, Vec<usize>>) -> Result<()> {
+    fn compile_ready_kernels(&mut self, resolved: &FastMap<ValueId, Vec<usize>>) -> Result<()> {
         let mut span = trace_span("session.kernel_compile_plan", "session");
         let cache_entries_before = self.cache.stats().entries;
         let mut compiled_nodes = 0_u64;

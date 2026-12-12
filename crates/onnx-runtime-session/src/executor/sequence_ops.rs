@@ -32,7 +32,7 @@ impl Executor {
     pub(super) fn exec_sequence_node(
         &mut self,
         pi: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let node_id = self.plan[pi].node_id;
@@ -155,7 +155,7 @@ impl Executor {
         op: &str,
         inputs: &[Option<ValueId>],
         outputs: &[ValueId],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let (axis_attr, keepdims) = {
@@ -223,7 +223,7 @@ impl Executor {
         op: &str,
         inputs: &[Option<ValueId>],
         outputs: &[ValueId],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let node = self.graph.node(node_id);
@@ -277,7 +277,7 @@ impl Executor {
     pub(super) fn read_seq_element(
         &mut self,
         vid: ValueId,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<SeqTensor> {
         if self.sequence_values.contains(&vid) {
@@ -463,7 +463,7 @@ impl Executor {
     pub(super) fn read_scalar_i64(
         &self,
         vid: ValueId,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         op: &str,
         external: &ExternalBindings<'_>,
     ) -> Result<i64> {
@@ -506,7 +506,7 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         op: &str,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<i64>> {
         let dtype = self.value_dtypes[&vid];
@@ -525,7 +525,7 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         dtype: DataType,
-        resolved: &HashMap<ValueId, Vec<usize>>,
+        resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<Option<Vec<i64>>> {
         if !matches!(dtype, DataType::Int32 | DataType::Int64) {
@@ -545,7 +545,7 @@ impl Executor {
         &mut self,
         vid: ValueId,
         elem: SeqTensor,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         if elem.device() != self.ep.device_id() {
@@ -585,7 +585,7 @@ impl Executor {
         dtype: DataType,
         dims: Vec<usize>,
         bytes: &[u8],
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.prepare_tensor_output(vid, dtype, dims, bytes.len(), resolved, external)?;
@@ -607,7 +607,7 @@ impl Executor {
         dtype: DataType,
         dims: Vec<usize>,
         bytes: usize,
-        resolved: &mut HashMap<ValueId, Vec<usize>>,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.seq_elem_values.remove(&vid);

@@ -20,7 +20,7 @@ fn error(graph: &Graph, node: &Node, shapes: Vec<Vec<usize>>) -> String {
         node,
         &node.inputs,
         shapes,
-        &HashMap::new(),
+        &FastMap::default(),
         "shape_target",
     )
     .unwrap_err()
@@ -30,7 +30,7 @@ fn error(graph: &Graph, node: &Node, shapes: Vec<Vec<usize>>) -> String {
 #[test]
 fn graph_metadata_shapes_preserve_optional_slots_and_zero_extents() {
     let (graph, node, _) = matrix(DataType::Float32);
-    let known = HashMap::new();
+    let known = FastMap::default();
     let actual = validate_graph_metadata_output_shapes(
         &graph,
         &node,
@@ -64,7 +64,7 @@ fn graph_metadata_shapes_reject_arity_rank_and_static_conflicts() {
 #[test]
 fn graph_metadata_shapes_reject_conflicting_current_facts() {
     let (graph, node, value) = matrix(DataType::Float32);
-    let known = HashMap::from([(value, vec![2, 4])]);
+    let known: FastMap<_, _> = [(value, vec![2, 4])].into_iter().collect();
     let message = validate_graph_metadata_output_shapes(
         &graph,
         &node,
@@ -116,7 +116,7 @@ fn graph_metadata_shapes_keep_scalar_and_missing_response_distinct() {
         &node,
         &node.inputs,
         vec![vec![], vec![]],
-        &HashMap::new(),
+        &FastMap::default(),
         "shape_target",
     )
     .unwrap();
@@ -135,7 +135,7 @@ fn graph_metadata_shapes_preserve_local_symbol_equalities() {
     );
     let input = graph.create_named_value("input", DataType::Float32, vec![symbol, symbol]);
     node.inputs.push(Some(input));
-    let known = HashMap::from([(input, vec![2, 2])]);
+    let known: FastMap<_, _> = [(input, vec![2, 2])].into_iter().collect();
     let message = validate_graph_metadata_output_shapes(
         &graph,
         &node,

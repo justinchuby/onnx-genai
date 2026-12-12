@@ -86,7 +86,7 @@ pub(crate) struct SlotCaptureState {
     /// different shape (a branch flip, e.g. LongRoPE short↔long at the context
     /// threshold) the installed graph's baked device pointers are stale, so the
     /// step falls back to eager and the graph is retired for re-capture.
-    pub(super) capture_cf_shapes: HashMap<ValueId, Vec<usize>>,
+    pub(super) capture_cf_shapes: FastMap<ValueId, Vec<usize>>,
     /// Persistent-binding signature the most recent eager warmup ran under (see
     /// [`ExternalBindings::capture_signature`]). Capture-mode shape seeding only
     /// trusts the warm just-in-time shapes recorded in [`Executor::buffer_shapes`]
@@ -99,12 +99,12 @@ pub(crate) struct SlotCaptureState {
     /// [`Executor::buffer_shapes`]), so the authoritative warm geometry is
     /// snapshotted from the eager run's fully-resolved shape map, not the buffer
     /// bookkeeping.
-    pub(super) capture_warm_shapes: HashMap<ValueId, Vec<usize>>,
+    pub(super) capture_warm_shapes: FastMap<ValueId, Vec<usize>>,
     /// The warm decode shapes actually seeded into the most recent capture. After
     /// the capture pass re-resolves each node's true shape, a divergence here
     /// means the warm seed was stale for this step, so the graph is retired and
     /// the caller re-warms/re-captures rather than replaying a stale shape.
-    pub(super) capture_warm_seeded: HashMap<ValueId, Vec<usize>>,
+    pub(super) capture_warm_seeded: FastMap<ValueId, Vec<usize>>,
     /// `(domain, op_type)` pairs whose kernel aborted device-graph *recording*
     /// during a capture pass (e.g. it declared `CaptureSupport::Supported` but
     /// issued a stream synchronize, which CUDA rejects mid-capture). Warm-decode
@@ -668,7 +668,7 @@ pub(crate) struct Executor {
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     /// Persistent run metadata reused by device-bound eager execution.
     pub(super) scratch_external_bindings: ExternalBindings<'static>,
-    pub(super) scratch_resolved_shapes: HashMap<ValueId, Vec<usize>>,
+    pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     /// Stable value traversal order prepared once with the executor.
     pub(super) all_value_ids: Vec<ValueId>,
     /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Default
@@ -696,7 +696,7 @@ pub(crate) struct Executor {
     /// small data-dependent tail. This is what makes replay genuinely
     /// allocation-amortized (Stage 1's whole purpose) rather than a per-token
     /// `HashMap`/`Vec` rebuild.
-    pub(super) decode_memo_resolved: HashMap<ValueId, Vec<usize>>,
+    pub(super) decode_memo_resolved: FastMap<ValueId, Vec<usize>>,
     /// Diagnostic counters (proof the memo actually fires on the real path, so a
     /// gate that silently excludes it is never shipped again). Incremented per
     /// memo-eligible eager step; a summary is emitted on drop when
@@ -1916,7 +1916,7 @@ pub(super) struct DecodePlanMemo {
     pub(super) decode_varying: HashSet<SymbolId>,
     /// Resolved shape of every value whose [`Shape`] references no varying
     /// symbol — replayed verbatim.
-    pub(super) invariant_shapes: HashMap<ValueId, Vec<usize>>,
+    pub(super) invariant_shapes: FastMap<ValueId, Vec<usize>>,
     /// Values whose [`Shape`] references ≥1 varying symbol — re-substituted from
     /// the fresh bindings on every replay step.
     pub(super) variant_values: Vec<ValueId>,
@@ -2339,7 +2339,7 @@ impl<'input> ExternalBindings<'input> {
         value.fixed_stride_shape.as_deref().unwrap_or(&value.shape)
     }
 
-    pub(super) fn seed_capture_shapes(&self, resolved: &mut HashMap<ValueId, Vec<usize>>) {
+    pub(super) fn seed_capture_shapes(&self, resolved: &mut FastMap<ValueId, Vec<usize>>) {
         for (&vid, value) in &self.inputs {
             resolved.entry(vid).or_insert_with(|| value.shape.clone());
         }
