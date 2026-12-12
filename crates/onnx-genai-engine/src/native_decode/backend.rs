@@ -57,6 +57,7 @@ impl DecodeBackend for NativeDecodeSession {
                 self.current_len
             );
         }
+        self.check_fixed_attention_context(past_len, token_ids.len())?;
         let Some(chunk) = self
             .prefill_chunk_size
             .map(NonZeroUsize::get)
