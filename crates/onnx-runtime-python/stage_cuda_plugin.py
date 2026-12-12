@@ -20,7 +20,7 @@ def stage(binary: str) -> None:
     target = root / "target"
     subprocess.run(
         [
-            "cargo", "build", "--release", "--target-dir", str(target),
+            "cargo", "build", "--locked", "--release", "--target-dir", str(target),
             "-p", "onnx-runtime-ep-cuda-plugin", "--features", "cuda",
         ],
         cwd=root,
