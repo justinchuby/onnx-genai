@@ -1758,7 +1758,159 @@ mod domain_tests {
             assert_eq!(result, expected);
         }
 
-        use onnx_runtime_ep_api::abi::PluginDeviceInput;
+        use onnx_runtime_ep_api::abi::{
+            PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        };
+        {
+            use onnx_runtime_ir::Dim;
+            use std::collections::HashMap;
+            let mut graph = Graph::new();
+            let past = graph.intern_symbol("past");
+            let present = graph.intern_symbol("present");
+            let input =
+                graph.create_named_value("past", DataType::Float32, vec![Dim::Symbolic(past)]);
+            let weight = graph.create_named_value("weight", DataType::Float32, static_shape([1]));
+            let sum = graph.create_named_value("sum", DataType::Float32, vec![Dim::Symbolic(past)]);
+            let output = graph.create_named_value(
+                "present",
+                DataType::Float32,
+                vec![Dim::Symbolic(present)],
+            );
+            graph.add_input(input);
+            graph.add_output(output);
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1],
+                    6_f32.to_ne_bytes().to_vec(),
+                ))),
+            );
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(input), Some(weight)],
+                vec![sum],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Concat",
+                vec![Some(sum), Some(weight)],
+                vec![output],
+            ));
+            assert!(
+                compile(&graph, c"explicit-extents")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("concrete shape")
+            );
+            // SAFETY: the fixture supports the staged Device profile above.
+            let staged_image = unsafe { image.clone().with_staged_device_partitions() };
+            // SAFETY: the fixture sizes writes from the concrete input and GetOutput.
+            let result = unsafe {
+                PluginExecutionPlan::compile_with_explicit_device_extents(
+                    &graph,
+                    None,
+                    &staged_image,
+                    Some(c"explicit-extents"),
+                    "custom:42",
+                    cpu.clone(),
+                )
+            };
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("require strict Device")
+            );
+            // SAFETY: same fixture, now with the required strict Device profile.
+            let (_, kernel) = unsafe {
+                PluginExecutionPlan::compile_with_explicit_device_extents(
+                    &graph,
+                    None,
+                    &image,
+                    Some(c"explicit-extents"),
+                    "custom:42",
+                    cpu.clone(),
+                )
+            }
+            .unwrap();
+            let seed = 7_f32.to_ne_bytes();
+            let first = HashMap::from([(past, 1), (present, 2)]);
+            assert!(
+                kernel
+                    .execute_with_output_dispositions(
+                        vec![PluginDeviceInput::Host(&seed)],
+                        &[PluginOutputDisposition::Resident],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("requires explicit invocation extents")
+            );
+            let mut initial = kernel
+                .execute_with_extents(
+                    &HashMap::from([(past, 0), (present, 1)]),
+                    vec![PluginDeviceInput::Host(&[])],
+                    &[PluginOutputDisposition::Resident],
+                )
+                .unwrap();
+            let PluginDeviceOutput::Resident(initial) = initial.remove(0) else {
+                panic!("expected resident output")
+            };
+            let mut outputs = kernel
+                .execute_with_extents(
+                    &first,
+                    vec![PluginDeviceInput::Resident(&initial)],
+                    &[PluginOutputDisposition::Resident],
+                )
+                .unwrap();
+            let PluginDeviceOutput::Resident(owner) = outputs.remove(0) else {
+                panic!("expected resident output")
+            };
+            let next = HashMap::from([(past, 2), (present, 3)]);
+            assert!(
+                kernel
+                    .execute_with_extents(
+                        &first,
+                        vec![PluginDeviceInput::Resident(&owner)],
+                        &[PluginOutputDisposition::Host],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("distinct completed")
+            );
+            assert!(
+                kernel
+                    .execute_with_extents(
+                        &next,
+                        vec![PluginDeviceInput::Host(&seed)],
+                        &[PluginOutputDisposition::Host],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Host input 0 needs 8 bytes")
+            );
+            let outputs = kernel
+                .execute_with_extents(
+                    &next,
+                    vec![PluginDeviceInput::Resident(&owner)],
+                    &[PluginOutputDisposition::Host],
+                )
+                .unwrap();
+            let expected: Vec<_> = [21_f32, 12., 6.]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            assert!(
+                matches!(&outputs[..], [PluginDeviceOutput::Host(bytes)] if *bytes == expected)
+            );
+        }
+
         let resident_provider = || {
             // SAFETY: the fixture completes all work in Flush and retains no
             // invocation pointers after the stream is released.

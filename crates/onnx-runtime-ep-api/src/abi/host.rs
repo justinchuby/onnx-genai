@@ -5322,7 +5322,13 @@ mod tests {
             if inject_failure {
                 super::super::device::execute(
                     &kernel.shared,
-                    kernel.shared.device_contract.as_ref().unwrap(),
+                    kernel
+                        .shared
+                        .device_contract
+                        .as_ref()
+                        .unwrap()
+                        .static_partition()
+                        .unwrap(),
                     &inputs,
                     &mut outputs,
                     |staging| {

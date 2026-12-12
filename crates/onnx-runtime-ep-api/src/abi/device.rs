@@ -565,10 +565,19 @@ struct TensorSpec {
 
 impl TensorSpec {
     fn new(graph: &Graph, id: ValueId) -> Result<Self> {
-        Self::resolve(graph, id, &HashMap::new())
+        TensorShape::new(graph, id)?.resolve(&HashMap::new(), false)
     }
+}
 
-    fn resolve(graph: &Graph, id: ValueId, extents: &HashMap<SymbolId, usize>) -> Result<Self> {
+#[derive(Clone)]
+struct TensorShape {
+    name: Option<String>,
+    dtype: DataType,
+    dims: Vec<Dim>,
+}
+
+impl TensorShape {
+    fn new(graph: &Graph, id: ValueId) -> Result<Self> {
         let value = graph.value(id);
         let dtype = value.tensor_dtype().filter(|dtype| {
             (dtype.is_float() || dtype.is_int() || dtype.is_complex())
@@ -582,7 +591,16 @@ impl TensorSpec {
                 value.name
             ))
         })?;
-        let shape = dims
+        Ok(Self {
+            name: value.name.clone(),
+            dtype,
+            dims: dims.clone(),
+        })
+    }
+
+    fn resolve(&self, extents: &HashMap<SymbolId, usize>, allow_empty: bool) -> Result<TensorSpec> {
+        let dtype = self.dtype;
+        let shape = self.dims
             .iter()
             .enumerate()
             .map(|(axis, dim)| match *dim {
@@ -590,16 +608,18 @@ impl TensorSpec {
                 Dim::Symbolic(symbol) => extents.get(&symbol).copied().ok_or_else(|| {
                     kernel_error(format!(
                         "value {:?} needs a concrete shape: axis {axis} has unresolved symbol {symbol:?}; use a static model or the Host profile",
-                        value.name
+                        self.name
                     ))
                 }),
             })
             .collect::<Result<Vec<_>>>()?;
-        let len = checked_expected_bytes(dtype, &shape).filter(|&len| len > 0 && len <= isize::MAX as usize)
-            .ok_or_else(|| kernel_error(format!("value {:?} has an empty or oversized {dtype:?} shape {shape:?}; bind a nonempty addressable tensor", value.name)))?;
-        Ok(Self { dtype, shape, len })
+        let len = checked_expected_bytes(dtype, &shape).filter(|&len| (allow_empty || len > 0) && len <= isize::MAX as usize)
+            .ok_or_else(|| kernel_error(format!("value {:?} has an empty or oversized {dtype:?} shape {shape:?}; bind a nonempty addressable tensor", self.name)))?;
+        Ok(TensorSpec { dtype, shape, len })
     }
+}
 
+impl TensorSpec {
     fn validate(
         &self,
         label: &str,
@@ -632,6 +652,29 @@ pub(super) struct Partition {
     staged_only: bool,
 }
 
+#[derive(Clone)]
+pub(super) enum DeviceContract {
+    Static(Partition),
+    Explicit(PartitionTemplate),
+}
+
+impl DeviceContract {
+    pub(super) fn static_partition(&self) -> Result<&Partition> {
+        match self {
+            Self::Static(partition) => Ok(partition),
+            Self::Explicit(_) => Err(kernel_error(
+                "this Device plan requires explicit invocation extents; use execute_with_extents",
+            )),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PartitionTemplate {
+    inputs: Vec<TensorShape>,
+    outputs: Vec<TensorShape>,
+}
+
 impl Partition {
     pub(super) fn staged_only(mut self) -> Self {
         self.staged_only = true;
@@ -655,12 +698,12 @@ impl Partition {
     }
 
     pub(super) fn new(graph: &Graph) -> Result<Self> {
-        Self::resolve_boundary(graph, &HashMap::new())
+        PartitionTemplate::new(graph)?.resolve(&HashMap::new(), false)
     }
+}
 
-    // The invocation must use one binding per graph symbol across both sides
-    // of the boundary. Initializers still require a static, immutable type.
-    fn resolve_boundary(graph: &Graph, extents: &HashMap<SymbolId, usize>) -> Result<Self> {
+impl PartitionTemplate {
+    pub(super) fn new(graph: &Graph) -> Result<Self> {
         let inputs: HashSet<_> = graph.inputs.iter().copied().collect();
         let outputs: HashSet<_> = graph.outputs.iter().copied().collect();
         if graph.nodes.is_empty()
@@ -757,16 +800,36 @@ impl Partition {
             ));
         }
         Ok(Self {
-            staged_only: false,
+
             inputs: graph
                 .inputs
                 .iter()
-                .map(|&id| TensorSpec::resolve(graph, id, extents))
+                .map(|&id| TensorShape::new(graph, id))
                 .collect::<Result<_>>()?,
             outputs: graph
                 .outputs
                 .iter()
-                .map(|&id| TensorSpec::resolve(graph, id, extents))
+                .map(|&id| TensorShape::new(graph, id))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        extents: &HashMap<SymbolId, usize>,
+        allow_empty_inputs: bool,
+    ) -> Result<Partition> {
+        Ok(Partition {
+            staged_only: false,
+            inputs: self
+                .inputs
+                .iter()
+                .map(|shape| shape.resolve(extents, allow_empty_inputs))
+                .collect::<Result<_>>()?,
+            outputs: self
+                .outputs
+                .iter()
+                .map(|shape| shape.resolve(extents, false))
                 .collect::<Result<_>>()?,
         })
     }
@@ -942,11 +1005,13 @@ impl DeviceAllocator {
         let alloc = unsafe { (*self.raw).Alloc }.ok_or_else(|| {
             kernel_error("allocator has no Alloc callback; use a complete device plugin")
         })?;
-        let token = unsafe { alloc(self.raw, spec.len) };
+        // Empty inputs still carry a real Device pointer, but no payload.
+        let allocation_len = spec.len.max(spec.dtype.byte_size());
+        let token = unsafe { alloc(self.raw, allocation_len) };
         if token.is_null() {
             return Err(kernel_error(format!(
                 "allocator rejected {} bytes for {:?} {:?}; reduce tensor size or check device memory",
-                spec.len, spec.dtype, spec.shape
+                allocation_len, spec.dtype, spec.shape
             )));
         }
         if !live.insert(token) {
@@ -1064,6 +1129,7 @@ fn compute_and_flush(
 
 enum SubmissionInput<'a> {
     Staged(Option<HostOrtValue>),
+    Empty,
     Resident(&'a HostOrtValue),
     // The closure owns the producer and its code image before acquisition.
     // It must order producer work on the given stream and return the address
@@ -1116,12 +1182,6 @@ fn submit(
             ));
         }
     }
-    let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
-        return Err(kernel_error(
-            "resident or multiple-output execution requires a stream-aware plugin with Flush",
-        ));
-    }
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
@@ -1143,6 +1203,12 @@ fn submit(
                 )));
             }
         }
+    }
+    let stream = InvocationStream::create(runtime, boundary)?;
+    if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
+        return Err(kernel_error(
+            "resident or multiple-output execution requires a stream-aware plugin with Flush",
+        ));
     }
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
@@ -1166,6 +1232,9 @@ fn submit(
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
             }
+            SubmissionInput::Empty => allocator
+                .allocate(spec, boundary.info, &mut live)?
+                .bind(runtime, spec)?,
         };
         device_inputs.push(Some(value));
     }
@@ -1442,6 +1511,7 @@ fn submit_device_inputs(
             PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
                 Ok(SubmissionInput::Resident(value))
             }
+            PluginDeviceInput::Host([]) if spec.len == 0 => Ok(SubmissionInput::Empty),
             PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
             PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
                 "Host input {index} needs {} bytes for {:?} {:?}, got {}",
@@ -1946,7 +2016,7 @@ mod tests {
                 resource_domain: None,
                 scratch_peak: Default::default(),
                 input_bindings: vec![],
-                device_contract: Some(Partition {
+                device_contract: Some(DeviceContract::Static(Partition {
                     staged_only: false,
                     inputs: vec![TensorSpec {
                         dtype: DataType::Uint32,
@@ -1954,7 +2024,7 @@ mod tests {
                         len: 4,
                     }],
                     outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
-                }),
+                })),
             })
         };
         fn runtime_without_device(
@@ -2018,7 +2088,13 @@ mod tests {
         );
         execute(
             &kernel.shared,
-            kernel.shared.device_contract.as_ref().unwrap(),
+            kernel
+                .shared
+                .device_contract
+                .as_ref()
+                .unwrap()
+                .static_partition()
+                .unwrap(),
             &[input],
             &mut [out],
             |_| Ok(()),
@@ -2275,7 +2351,12 @@ mod tests {
                     );
                     let nested_error = submit(
                         &nested,
-                        nested.device_contract.as_ref().unwrap(),
+                        nested
+                            .device_contract
+                            .as_ref()
+                            .unwrap()
+                            .static_partition()
+                            .unwrap(),
                         vec![],
                         SubmissionCompletion::Resident,
                         |_| Ok(()),
@@ -2292,7 +2373,12 @@ mod tests {
                 FAIL_FLUSH.store(fail_fence, std::sync::atomic::Ordering::Relaxed);
                 let result = submit(
                     &shared,
-                    shared.device_contract.as_ref().unwrap(),
+                    shared
+                        .device_contract
+                        .as_ref()
+                        .unwrap()
+                        .static_partition()
+                        .unwrap(),
                     vec![producer],
                     SubmissionCompletion::Resident,
                     |_| Ok(()),
@@ -2831,19 +2917,26 @@ mod tests {
         ));
 
         assert!(Partition::new(&graph).is_err());
+        let template = PartitionTemplate::new(&graph).unwrap();
         assert!(matches!(
-            Partition::resolve_boundary(&graph, &HashMap::from([(past, 3)])),
+            template.resolve(&HashMap::from([(past, 3)]), true),
             Err(error) if error.to_string().contains("\"present\"") && error.to_string().contains("axis 1")
         ));
-        let resolved =
-            Partition::resolve_boundary(&graph, &HashMap::from([(past, 3), (present, 4)])).unwrap();
+        let resolved = template
+            .resolve(&HashMap::from([(past, 3), (present, 4)]), true)
+            .unwrap();
         assert_eq!(resolved.inputs[0].shape, [1, 3, 2]);
         assert_eq!(resolved.inputs[1].shape, [1, 1, 2]);
         assert_eq!(resolved.outputs[0].shape, [1, 4, 2]);
         assert_eq!((resolved.inputs[0].len, resolved.outputs[0].len), (24, 32));
-        for invalid in [0, usize::MAX] {
+        for (past_extent, present_extent, allow_empty_inputs) in
+            [(0, 4, false), (usize::MAX, 4, true), (3, 0, true)]
+        {
             assert!(matches!(
-                Partition::resolve_boundary(&graph, &HashMap::from([(past, invalid), (present, 4)])),
+                template.resolve(
+                    &HashMap::from([(past, past_extent), (present, present_extent)]),
+                    allow_empty_inputs,
+                ),
                 Err(error) if error.to_string().contains("empty or oversized")
             ));
         }

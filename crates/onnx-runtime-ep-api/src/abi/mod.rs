@@ -234,7 +234,8 @@ impl PluginLibrary {
         self
     }
 
-    /// Opt in to opaque device I/O for a complete, static, stateless partition.
+    /// Opt in to opaque device I/O for a complete, stateless partition.
+    /// Ordinary compilation requires static shapes.
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
     /// Immutable dense initializers are available in Compile, not Compute.
     ///
@@ -511,7 +512,43 @@ impl PluginExecutionPlan {
             device_label.into(),
             host_provider,
             requirement,
+            false,
         )
+    }
+
+    /// Compile one complete trusted Device partition whose ranked boundary
+    /// shapes will be resolved before each invocation. Initializers remain static.
+    ///
+    /// # Safety
+    /// The plugin must support the symbolic graph at Compile. At Compute it
+    /// must derive its write geometry from the invocation, check the resulting
+    /// output shape with GetOutput, and return errors without writing past the
+    /// allocation, even for inconsistent extents. The requirements of
+    /// [`PluginLibrary::with_device_execution`] also apply.
+    pub unsafe fn compile_with_explicit_device_extents(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
+        let (mut claims, plan) = Self::compile_checked(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label.into(),
+            host_provider,
+            PluginClaimRequirement::AtLeastOneNode,
+            true,
+        )?;
+        let kernel = plan.kernel(0).ok_or_else(|| {
+            device::kernel_error(
+                "complete Device plan has no compiled kernel; check plugin Compile",
+            )
+        })?;
+        Ok((claims.remove(0), kernel))
     }
 
     /// Compile one complete tensor body without CPU fallback or splitting the
@@ -533,6 +570,7 @@ impl PluginExecutionPlan {
             device_label.into(),
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
+            false,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -540,6 +578,7 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
@@ -548,6 +587,7 @@ impl PluginExecutionPlan {
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
+        explicit_extents: bool,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -558,13 +598,21 @@ impl PluginExecutionPlan {
         let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
         let library_path = &library.path;
+        if explicit_extents && library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
+            ));
+        }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let device_contract = runtime
-            .device
-            .as_ref()
-            .filter(|_| library.execution == PluginExecution::StrictDevice)
-            .map(|_| device::Partition::new(graph))
-            .transpose()?;
+        let device_contract = match (library.execution, explicit_extents) {
+            (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
+                device::PartitionTemplate::new(graph)?,
+            )),
+            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(device::Partition::new(
+                graph,
+            )?)),
+            _ => None,
+        };
         let host = HostGraph::new(
             graph,
             host_provider.resource_domain().cloned(),
@@ -616,7 +664,7 @@ impl PluginExecutionPlan {
                                 "cannot isolate staged Device claim: {error}"
                             ))
                         })?;
-                    device::Partition::new(&region).map(device::Partition::staged_only)
+                    device::Partition::new(&region).map(|partition| device::DeviceContract::Static(partition.staged_only()))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -685,7 +733,13 @@ impl PluginExecutionPlan {
         // supports concrete dimensions supplied by Compute.
         let output_allocations = claims
             .iter()
-            .map(|claim| output_allocation::kernel_sized_dtypes(graph, claim))
+            .map(|claim| {
+                if explicit_extents {
+                    Ok(None)
+                } else {
+                    output_allocation::kernel_sized_dtypes(graph, claim)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         if library.execution == PluginExecution::StagedDevice
             && output_allocations.iter().any(Option::is_some)

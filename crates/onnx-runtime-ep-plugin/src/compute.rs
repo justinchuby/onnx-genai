@@ -8810,6 +8810,34 @@ fn after() {}
     // ── Concat ────────────────────────────────────────────────────────────────
 
     #[test]
+    fn ranked_symbolic_append_strategy_resolves_empty_and_growing_past() {
+        use onnx_runtime_ir::Dim;
+
+        let mut graph = onnx_runtime_ir::Graph::new();
+        let past = graph.intern_symbol("past");
+        let present = graph.intern_symbol("present");
+        let input = graph.create_named_value("past", DataType::Float32, vec![Dim::Symbolic(past)]);
+        let append = graph.create_named_value(
+            "append",
+            DataType::Float32,
+            onnx_runtime_ir::static_shape([1]),
+        );
+        let output =
+            graph.create_named_value("present", DataType::Float32, vec![Dim::Symbolic(present)]);
+        let mut node = bare_node("Concat");
+        node.inputs = vec![Some(input), Some(append)];
+        node.outputs = vec![Some(output)];
+        let strategy =
+            ShapeInference::for_graph_node(&node, &graph, None, &[vec![None], vec![Some(1)]], 1);
+        for extent in [0, 1, 2] {
+            let past_shape = [extent];
+            let inputs = [view(&past_shape, &[1]), view(&[1], &[1])];
+            assert_paths_agree(&strategy, &inputs);
+            assert_eq!(infer(&strategy, &inputs).unwrap(), vec![vec![extent + 1]]);
+        }
+    }
+
+    #[test]
     fn concat_axis0() {
         let s1 = [2usize, 3];
         let st1 = [3i64, 1];
