@@ -634,7 +634,20 @@ python scripts/validate_ep_workspace_h200.py \
     --nsys --cuda-profiler-range
 ```
 
-It exits `0` VALIDATED, `1` FAILED, `2` UNVALIDATED (preconditions absent —
+For a separate Native Session smoke test on Linux with an NVIDIA GPU, build
+the release cdylib as above, then run:
+
+```sh
+NXRT_CUDA_PLUGIN_PATH="$PWD/target/release/libonnx_runtime_ep_cuda_plugin.so" \
+    cargo test --locked -p onnx-runtime-session --test trusted_cuda_plugin -- --ignored
+```
+
+Run the build and test as separate Cargo invocations without enabling the
+Session crate's `cuda` or `gpu-tests` features. The test host loads CUDA only
+through the trusted Device plugin, checks exact staged output, and requires
+an invalid Device boundary to fail even with a CPU fallback configured.
+
+The H200 workspace harness exits `0` VALIDATED, `1` FAILED, `2` UNVALIDATED (preconditions absent —
 never a pass), and covers, in order: a served `StepScoped` consumer at prefill
 geometry; the compiled-node and workspace-placement counters read out of the
 very cdylib ORT loaded; numerics against a float64 NumPy reference *and* ORT's
