@@ -1,11 +1,13 @@
 //! Once-resolved native state facts lowered from the canonical workflow.
 use super::*;
 use onnx_genai_metadata::{LiteralValue, ShapeRecurrence, StateKind, StateUpdate, TensorDimension};
+use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
+    pub(super) single_slot_alias: bool,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
     dtype: DataType,
@@ -17,6 +19,97 @@ enum SeedBytes {
     Scalar(Vec<u8>),
     Elements(Tensor),
 }
+
+fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> {
+    let uses = graph.value(input).consumers.uses();
+    let &[(consumer, slot)] = uses.as_slice() else {
+        return None;
+    };
+    // Positional uses omit both graph returns and reads through lexical capture.
+    if graph.outputs.contains(&input)
+        || graph
+            .captured_inputs_by_node()
+            .values()
+            .any(|captures| captures.contains(&input))
+    {
+        return None;
+    }
+    Some((consumer, slot))
+}
+
+// Admit only an actual compiled partition whose state output is a Scatter
+// of its own input. The only source of indices is the decoder's position port.
+fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
+    let past_id = graph
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some(past))?;
+    let present_id = graph
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
+    let producer = graph.value(present_id).producer?;
+    if private_incoming_use(graph, past_id)?.0 != producer {
+        return None;
+    }
+    let body = onnx_runtime_session::plugin_shape_graph(graph.node(producer))?;
+    let input = body
+        .inputs
+        .iter()
+        .copied()
+        .find(|&id| body.value(id).name.as_deref() == Some(past))?;
+    let output = body
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| body.value(id).name.as_deref() == Some(present))?;
+    fixed_slot_body(body, input, output, positions)?;
+    onnx_runtime_session::plugin_supports_host_alias(
+        graph.node(producer),
+        past,
+        present,
+        positions,
+        2,
+        1,
+    )
+    .then_some(())
+}
+
+fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &str) -> Option<()> {
+    use onnx_runtime_ir::Attribute;
+
+    let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
+    let scatter = producer_of(output)?;
+    if !scatter.domain.is_empty()
+        || scatter.op_type != "ScatterElements"
+        || !scatter.overload.is_empty()
+        || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
+        || scatter.attributes.get("reduction").is_some()
+        || scatter.inputs.first().copied().flatten() != Some(input)
+    {
+        return None;
+    }
+    // All other consumers must read the outgoing state. Aliasing could
+    // otherwise expose overwritten rows to a reader of the previous version.
+    if private_incoming_use(body, input)? != (scatter.id, 0) {
+        return None;
+    }
+    let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
+    let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
+    let slot = unsqueeze.inputs.first().copied().flatten()?;
+    (expand.domain.is_empty()
+        && expand.op_type == "Expand"
+        && expand.overload.is_empty()
+        && unsqueeze.domain.is_empty()
+        && unsqueeze.op_type == "Unsqueeze"
+        && unsqueeze.overload.is_empty()
+        && body.inputs.contains(&slot)
+        && body.value(slot).name.as_deref() == Some(positions))
+    .then_some(())
+}
+
 impl NativeStateBindings {
     pub fn resolve(
         session: &InferenceSession,
@@ -264,9 +357,29 @@ impl NativeStateBindings {
                     "state '{input}' append sequence axis is outside its actual rank"
                 );
             }
+            let single_slot_alias = declared.is_some_and(|(group, port)| {
+                group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
+                    && group.kind == StateKind::FullAttention
+                    && matches!(
+                        port.role,
+                        Some(
+                            onnx_genai_metadata::StatePortRole::Key
+                                | onnx_genai_metadata::StatePortRole::Value
+                        )
+                    )
+                    && group.layout == "head_major_bnsh"
+                    && matches!(update, StateUpdate::Replace)
+                    && io
+                        .and_then(|io| io.position_ids_input.as_deref())
+                        .is_some_and(|positions| {
+                            fixed_slot_partition(session.graph(), input, output, positions)
+                                .is_some()
+                        })
+            });
             let binding = NativeStateBinding {
                 update,
                 sequence_axis,
+                single_slot_alias,
                 batch_axis,
                 shape: effective_shape,
                 dtype: meta.dtype,
@@ -511,5 +624,228 @@ impl NativeDecodeSession {
             next.insert_owned(name, tensor, rank)?;
         }
         next.finish()
+    }
+}
+
+#[cfg(test)]
+mod fixed_slot_tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, GraphAttribute, Node, static_shape};
+
+    fn scatter_graph() -> (Graph, ValueId, ValueId) {
+        let mut body = Graph::new();
+        body.opset_imports.insert(String::new(), 29);
+        let past = body.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 1]));
+        let present =
+            body.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 1]));
+        let positions = body.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
+        let axes = body.create_value(DataType::Int64, static_shape([2]));
+        let shape = body.create_value(DataType::Int64, static_shape([4]));
+        let view = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+        let indices = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+        let updates =
+            body.create_named_value("updates", DataType::Float32, static_shape([1, 1, 1, 1]));
+        for (id, values) in [(axes, &[1i64, 3][..]), (shape, &[1i64, 1, 1, 1][..])] {
+            let data = values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            body.set_initializer(
+                id,
+                onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                    onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Int64,
+                        vec![values.len()],
+                        data,
+                    ),
+                )),
+            );
+        }
+        body.add_input(updates);
+        body.add_input(past);
+        body.add_input(positions);
+        body.add_output(present);
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(positions), Some(axes)],
+            vec![view],
+        ));
+        body.insert_node(Node::new(
+            NodeId(1),
+            "Expand",
+            vec![Some(view), Some(shape)],
+            vec![indices],
+        ));
+        let mut scatter = Node::new(
+            NodeId(2),
+            "ScatterElements",
+            vec![Some(past), Some(indices), Some(updates)],
+            vec![present],
+        );
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        body.insert_node(scatter);
+        (body, past, present)
+    }
+
+    #[test]
+    fn fixed_slot_scatter_requires_exclusive_use_of_the_incoming_version() {
+        let (mut body, past, present) = scatter_graph();
+        assert!(fixed_slot_body(&body, past, present, "positions").is_some());
+
+        let scatter = body.value(present).producer.unwrap();
+        body.node_mut(scatter).overload = "alternate".into();
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+        body.node_mut(scatter).overload.clear();
+
+        let old_reader = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
+        body.insert_node(Node::new(
+            NodeId(3),
+            "Identity",
+            vec![Some(past)],
+            vec![old_reader],
+        ));
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+    }
+
+    #[test]
+    fn fixed_slot_scatter_rejects_lexical_reads_of_the_incoming_version() {
+        let (mut body, past, present) = scatter_graph();
+        let condition = body.create_named_value("condition", DataType::Bool, static_shape([]));
+        let observed = body.create_value(DataType::Float32, static_shape([1, 1, 4, 1]));
+        body.add_input(condition);
+        body.add_output(observed);
+        let reader = body.insert_node(Node::new(
+            NodeId(3),
+            "If",
+            vec![Some(condition)],
+            vec![observed],
+        ));
+        let branch = |captured| {
+            let mut graph = Graph::new();
+            let captured =
+                graph.create_named_value(captured, DataType::Float32, static_shape([1, 1, 4, 1]));
+            let out = graph.create_value(DataType::Float32, static_shape([1, 1, 4, 1]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(captured)],
+                vec![out],
+            ));
+            graph.add_output(out);
+            graph
+        };
+        for name in ["then_branch", "else_branch"] {
+            body.subgraphs
+                .insert((reader, GraphAttribute::single(name)), branch("present"));
+        }
+        assert!(fixed_slot_body(&body, past, present, "positions").is_some());
+
+        body.subgraphs.insert(
+            (reader, GraphAttribute::single("then_branch")),
+            branch("past"),
+        );
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+    }
+
+    #[test]
+    fn fixed_slot_incoming_version_cannot_be_returned_by_its_graph() {
+        let (mut graph, past, _) = scatter_graph();
+        assert!(private_incoming_use(&graph, past).is_some());
+        graph.add_output(past);
+        assert!(private_incoming_use(&graph, past).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undeclared_compiled_scatter_failure_does_not_expose_the_committed_cache()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let library = directory
+            .path()
+            .join(format!("fixture{}", std::env::consts::DLL_SUFFIX));
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let headers = manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include");
+        let source = manifest.join("src/native_decode/fixtures/host_alias_failure.c");
+        let output = std::process::Command::new("cc")
+            .arg(if cfg!(target_os = "macos") {
+                "-dynamiclib"
+            } else {
+                "-shared"
+            })
+            .arg("-fPIC")
+            .arg("-I")
+            .arg(headers)
+            .arg("-o")
+            .arg(&library)
+            .arg(source)
+            .output()
+            .context("build Native Host alias failure fixture with the system C compiler")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "compile Host alias failure fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()?);
+        let plugin = Arc::new(
+            onnx_runtime_session::PluginExecutionProvider::new(
+                library,
+                None,
+                "HostAliasFailureFixture",
+                "cpu",
+                cpu,
+                Default::default(),
+            )?
+            .without_cpu_fallback(),
+        );
+        let (graph, _, _) = scatter_graph();
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
+            .execution_provider(plugin)
+            .option("optimization", "none")
+            .build()?;
+        let partition = session
+            .graph()
+            .nodes
+            .values()
+            .find_map(onnx_runtime_session::plugin_shape_graph)
+            .context("fixture ScatterElements must be compiled into the mock partition")?;
+        assert!(
+            fixed_slot_body(
+                partition,
+                partition
+                    .inputs
+                    .iter()
+                    .copied()
+                    .find(|id| partition.value(*id).name.as_deref() == Some("past"))
+                    .unwrap(),
+                partition.outputs[0],
+                "positions"
+            )
+            .is_some()
+        );
+        assert!(fixed_slot_partition(session.graph(), "past", "present", "positions").is_none());
+
+        let history = [1f32, 2., 3., 4.];
+        let past = Tensor::from_f32(&[1, 1, 4, 1], &history)?;
+        let positions = Tensor::from_i64(&[1, 1], &[2])?;
+        let updates = Tensor::from_f32(&[1, 1, 1, 1], &[17.])?;
+        let inputs = [
+            ("past", &past),
+            ("positions", &positions),
+            ("updates", &updates),
+        ];
+        let error = session.run(&inputs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fixture wrote historical output then failed"),
+            "{error}"
+        );
+        assert_eq!(past.to_vec_f32(), history);
+        assert_eq!(session.run(&inputs)?[0].to_vec_f32(), [1., 2., 17., 4.]);
+        assert_eq!(past.to_vec_f32(), history);
+        Ok(())
     }
 }
