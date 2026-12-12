@@ -97,10 +97,10 @@ impl Executor {
             )
             .into());
         }
-        self.refill_input_shapes(pi, resolved);
+        let n_inputs = self.refill_input_shapes(pi, resolved);
         let plan = &self.plan[pi];
         let node = self.graph.node(plan.node_id);
-        let input_shapes = &self.scratch_input_shapes;
+        let input_shapes = &self.scratch_input_shapes[..n_inputs];
         let string_values = &self.string_values;
         let string_initializers = &self.string_initializers;
         let graph = &self.graph;

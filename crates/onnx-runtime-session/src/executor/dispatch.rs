@@ -187,6 +187,16 @@ pub(super) fn refill_contiguous_strides(strides: &mut Vec<i64>, shape: &[usize])
     Ok(())
 }
 
+fn refill_contiguous_strides_inline(
+    strides: &mut SmallVec<[i64; 6]>,
+    shape: &[usize],
+) -> Result<()> {
+    let plan = onnx_runtime_ir::ContiguousStridePlan::new(shape)?;
+    strides.resize(shape.len(), 0);
+    plan.write(strides)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refill_in_info(
     info: &mut InInfo,
@@ -691,20 +701,19 @@ impl Executor {
         &mut self,
         pi: usize,
         resolved: &FastMap<ValueId, Vec<usize>>,
-    ) {
+    ) -> usize {
         let inputs = &self.plan[pi].inputs;
         let scratch = &mut self.scratch_input_shapes;
-        scratch.truncate(inputs.len());
-        for (i, slot) in inputs.iter().enumerate() {
-            if i < scratch.len() {
-                scratch[i].clear();
-            } else {
-                scratch.push(Vec::new());
-            }
+        if scratch.len() < inputs.len() {
+            scratch.resize_with(inputs.len(), Vec::new);
+        }
+        for (dst, slot) in scratch.iter_mut().zip(inputs.iter()) {
+            dst.clear();
             if let Some(vid) = slot {
-                scratch[i].extend_from_slice(&resolved[vid]);
+                dst.extend_from_slice(&resolved[vid]);
             }
         }
+        inputs.len()
     }
 
     /// Execute one ordinary (leaf-kernel) plan node: resolve any data-dependent
@@ -735,13 +744,13 @@ impl Executor {
         // Refill the reusable per-executor input-shape scratch first (before the
         // shared borrows below), so a steady-state decode step allocates no
         // fresh `Vec<Vec<usize>>` for shape lookup -- see `refill_input_shapes`.
-        self.refill_input_shapes(pi, resolved);
+        let n_inputs = self.refill_input_shapes(pi, resolved);
         let inputs = &self.plan[pi].inputs;
         let outputs = &self.plan[pi].outputs;
         let inplace_dead_inputs = &self.plan[pi].inplace_dead_inputs;
         let input_dtypes = &self.plan[pi].input_dtypes;
         let output_dtypes = &self.plan[pi].output_dtypes;
-        let input_shapes = &self.scratch_input_shapes;
+        let input_shapes = &self.scratch_input_shapes[..n_inputs];
 
         let node = self.graph.node(node_id);
 
@@ -777,7 +786,7 @@ impl Executor {
         // bind provider-owned device views, and declined pages stay unresolved.
         let input_info_scratch = std::mem::take(&mut self.scratch_input_infos);
         let mapping_source = WeightStoreRegionSource(self.weights.as_ref());
-        let (in_infos, _weight_bindings) = self.build_input_bindings(
+        let (in_infos_all, _weight_bindings) = self.build_input_bindings(
             input_info_scratch,
             pi,
             inputs,
@@ -788,6 +797,7 @@ impl Executor {
             &capabilities,
             &mapping_source,
         )?;
+        let in_infos = &in_infos_all[..inputs.len()];
 
         // Only inputs the EP could NOT page remain "lazy" for kernel dispatch;
         // paged weights now have concrete views and take the normal compute path.
@@ -845,7 +855,7 @@ impl Executor {
         // Build the (possibly strided) input views once; they feed both the
         // view-output probe and, on the compute path, the kernel itself.
         let mut views: SmallVec<[TensorView; 16]> = SmallVec::new();
-        for info in &in_infos {
+        for info in in_infos {
             if !info.present {
                 views.push(TensorView::absent(info.dtype));
                 continue;
@@ -946,7 +956,7 @@ impl Executor {
             ctx.graph,
             finalized_expert_banks,
         )?;
-        for (index, (view, info)) in views.iter_mut().zip(&in_infos).enumerate() {
+        for (index, (view, info)) in views.iter_mut().zip(in_infos).enumerate() {
             if let Some(sealed) = kernel.constant_input_override(index) {
                 *view = sealed;
             } else if info.prepared_unresolved {
@@ -1092,7 +1102,7 @@ impl Executor {
             drop(workspace);
             drop(views);
             drop(_weight_bindings);
-            self.scratch_input_infos = in_infos;
+            self.scratch_input_infos = in_infos_all;
             self.scratch_materialized_inputs = materialized;
             self.scratch_output_shapes = output_shapes;
             for (value, binding) in output_ids.iter().zip(&bound_outputs) {
@@ -1186,7 +1196,7 @@ impl Executor {
             }
             drop(views);
             ctx.install_view_outputs(node, inputs, outputs, output_dtypes, resolved, specs)?;
-            self.scratch_input_infos = in_infos;
+            self.scratch_input_infos = in_infos_all;
             self.scratch_output_shapes = output_shapes;
             return Ok(());
         }
@@ -1200,27 +1210,31 @@ impl Executor {
                     .iter()
                     .enumerate()
                     .find_map(|(index, dead)| {
+                        if !*dead {
+                            return None;
+                        }
                         let vid = inputs[index]?;
                         let info = &in_infos[index];
-                        (*dead
+                        (info.byte_offset == 0
+                            && info.dtype == output_dtypes[0]
+                            && info.shape.as_slice() == output_shapes[0].as_slice()
                             && kernel.can_run_in_place(index)
-                            && !external.inputs.contains_key(&vid)
-                            && !external.outputs.contains_key(&vid)
+                            && onnx_runtime_ir::is_contiguous(&info.shape, &info.strides)
+                            && (external.inputs.is_empty() || !external.inputs.contains_key(&vid))
+                            && (external.outputs.is_empty() || !external.outputs.contains_key(&vid))
+                            && (ctx.views_meta.is_empty() || !ctx.views_meta.contains_key(&vid))
+                            && (ctx.pinned.is_empty() || !ctx.pinned.contains(&vid))
+                            && (ctx.shared_buffers.is_empty()
+                                || !ctx.shared_buffers.contains_key(&vid))
+                            && (self.seq_elem_values.is_empty()
+                                || !self.seq_elem_values.contains_key(&vid))
                             && !ctx.graph.outputs.contains(&vid)
-                            && !ctx.views_meta.contains_key(&vid)
-                            && !ctx.pinned.contains(&vid)
-                            && !ctx.shared_buffers.contains_key(&vid)
                             // A borrowed buffer aliases the caller's own input
                             // tensor for this run (`prepare_run_buffers`). Running
                             // in place would write through it, mutating memory
                             // this session does not own.
-                            && ctx.buffers.get(&vid).is_some_and(|b| !b.is_borrowed())
-                            && !self.seq_elem_values.contains_key(&vid)
-                            && info.dtype == output_dtypes[0]
-                            && info.shape == output_shapes[0]
-                            && onnx_runtime_ir::is_contiguous(&info.shape, &info.strides)
-                            && info.byte_offset == 0)
-                            .then_some(vid)
+                            && ctx.buffers.get(&vid).is_some_and(|b| !b.is_borrowed()))
+                        .then_some(vid)
                     })
             } else {
                 None
@@ -1253,18 +1267,20 @@ impl Executor {
         // executor. SSA/in-place validation establishes the aliasing contract;
         // planning failures and unwinding must never orphan a DeviceBuffer.
         let mut out_strides = std::mem::take(&mut self.scratch_output_strides);
-        out_strides.resize_with(output_shapes.len(), Vec::new);
+        out_strides.resize_with(output_shapes.len(), SmallVec::new);
         out_strides.truncate(output_shapes.len());
+        let has_ext_outputs = !external.outputs.is_empty();
         for ((strides, shape), output) in out_strides.iter_mut().zip(&output_shapes).zip(outputs) {
-            if let Some(fixed) = external
-                .outputs
-                .get(output)
-                .and_then(|value| value.strides.as_deref())
+            if has_ext_outputs
+                && let Some(fixed) = external
+                    .outputs
+                    .get(output)
+                    .and_then(|value| value.strides.as_deref())
             {
                 strides.clear();
                 strides.extend_from_slice(fixed);
             } else {
-                refill_contiguous_strides(strides, shape)?;
+                refill_contiguous_strides_inline(strides, shape)?;
             }
         }
         let mut outs = build_output_bindings(
@@ -1291,7 +1307,7 @@ impl Executor {
         drop(outs);
         drop(rebuilt_views);
         drop(views);
-        self.scratch_input_infos = in_infos;
+        self.scratch_input_infos = in_infos_all;
         self.scratch_output_shapes = output_shapes;
         self.scratch_output_strides = out_strides;
         self.scratch_materialized_inputs = mat;
@@ -1318,8 +1334,9 @@ impl Executor {
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<Vec<usize>>> {
         let node = self.graph.node(node_id);
-        if let Some(output_shape) = runtime_elementwise_output_shape(node, input_shapes) {
-            let output_shape = output_shape.map_err(|_| {
+        let mut elem_shape: SmallVec<[usize; 6]> = SmallVec::new();
+        if let Some(res) = resolve_runtime_elementwise_into(node, input_shapes, &mut elem_shape) {
+            res.map_err(|_| {
                 let node_name = if node.name.is_empty() {
                     format!("<unnamed node #{}>", node_id.0)
                 } else {
@@ -1339,7 +1356,14 @@ impl Executor {
                     got: 1,
                 });
             }
-            resolved.insert(outputs[0], output_shape);
+            if let Some(existing) = resolved.get_mut(&outputs[0]) {
+                if existing.as_slice() != elem_shape.as_slice() {
+                    existing.clear();
+                    existing.extend_from_slice(&elem_shape);
+                }
+            } else {
+                resolved.insert(outputs[0], elem_shape.to_vec());
+            }
         }
 
         // The live control is authoritative even when model annotations or
@@ -1582,21 +1606,22 @@ impl Executor {
         mapping_source: &'source dyn MmapRegionSource,
     ) -> Result<(Vec<InInfo>, SmallVec<[LazyInputBinding<'source>; 16]>)> {
         let mut weight_bindings = SmallVec::new();
-        in_infos.resize_with(inputs.len(), || InInfo {
-            backing_source_value: None,
-            present: false,
-            dtype: DataType::Float32,
-            shape: Vec::new(),
-            strides: Vec::new(),
-            byte_offset: 0,
-            base_ptr: 0,
-            device: self.ep.device_id(),
-            backing: TensorBacking::Opaque,
-            root_len: 0,
-            lazy_unresolved: false,
-            prepared_unresolved: false,
-        });
-        in_infos.truncate(inputs.len());
+        if in_infos.len() < inputs.len() {
+            in_infos.resize_with(inputs.len(), || InInfo {
+                backing_source_value: None,
+                present: false,
+                dtype: DataType::Float32,
+                shape: Vec::new(),
+                strides: Vec::new(),
+                byte_offset: 0,
+                base_ptr: 0,
+                device: self.ep.device_id(),
+                backing: TensorBacking::Opaque,
+                root_len: 0,
+                lazy_unresolved: false,
+                prepared_unresolved: false,
+            });
+        }
         let _build_inputs_span = phase_span!("exec_kernel.build_inputs");
         for (i, slot) in inputs.iter().enumerate() {
             let info = &mut in_infos[i];
@@ -1785,33 +1810,30 @@ impl Executor {
                 }
                 continue;
             }
-            if self.graph.initializers.contains_key(&vid)
-                && self
-                    .ep
-                    .prepares_immutable_constant(self.graph.node(self.plan[pi].node_id), i)
-                && !self.buffers.contains_key(&vid)
-            {
-                refill_in_info(
-                    info,
-                    true,
-                    input_dtypes[i],
-                    &input_shapes[i],
-                    None,
-                    0,
-                    std::ptr::null(),
-                    self.ep.device_id(),
-                    TensorBacking::Opaque,
-                    0,
-                    false,
-                    true,
-                )?;
-                continue;
-            }
-            let root = self.root_of(vid);
-            let external_root = external
-                .inputs
-                .get(&root)
-                .or_else(|| external.outputs.get(&root));
+            let view = if self.views.is_empty() {
+                None
+            } else {
+                self.views.get(&vid)
+            };
+            let (root, external_root) = match view {
+                None => (vid, None),
+                Some(v) => {
+                    let root = self.root_of(v.source);
+                    let ext = if !external.inputs.is_empty() {
+                        external.inputs.get(&root)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if !external.outputs.is_empty() {
+                            external.outputs.get(&root)
+                        } else {
+                            None
+                        }
+                    });
+                    (root, ext)
+                }
+            };
             let (root_len, base_ptr, device, backing, root_strides) =
                 if let Some(value) = external_root {
                     (
@@ -1821,37 +1843,61 @@ impl Executor {
                         TensorBacking::Opaque,
                         value.strides.as_deref(),
                     )
-                } else {
-                    let buf = self.buffers.get(&root).ok_or_else(|| {
-                        SessionError::Internal(format!("missing buffer for input value#{}", vid.0))
-                    })?;
-                    let backing = self
-                        .graph
-                        .initializers
-                        .get(&root)
-                        // Mutable inputs and private-arena aliases of owned copies
-                        // may also be borrowed. Only the exact original storage
-                        // alias carries this initializer's mapped provenance.
-                        .filter(|weight| {
-                            buf.is_borrowed()
-                                && is_immutable_initializer(&self.graph, root)
-                                && self.weights.bytes(weight).is_some_and(|original| {
-                                    std::ptr::eq(original.as_ptr().cast(), buf.as_ptr())
-                                        && original.len() == buf.len()
-                                })
-                        })
-                        .and_then(|weight| self.weights.external_mmap_provenance(weight))
-                        .map(|(mapping_id, offset, len)| {
-                            TensorBacking::ExternalMmap(ExternalMmapRegion {
-                                mapping_id,
-                                offset,
-                                len,
+                } else if let Some(buf) = self.buffers.get(&root) {
+                    let backing = if buf.is_borrowed() {
+                        self.graph
+                            .initializers
+                            .get(&root)
+                            // Mutable inputs and private-arena aliases of owned copies
+                            // may also be borrowed. Only the exact original storage
+                            // alias carries this initializer's mapped provenance.
+                            .filter(|weight| {
+                                is_immutable_initializer(&self.graph, root)
+                                    && self.weights.bytes(weight).is_some_and(|original| {
+                                        std::ptr::eq(original.as_ptr().cast(), buf.as_ptr())
+                                            && original.len() == buf.len()
+                                    })
                             })
-                        })
-                        .unwrap_or(TensorBacking::Opaque);
+                            .and_then(|weight| self.weights.external_mmap_provenance(weight))
+                            .map(|(mapping_id, offset, len)| {
+                                TensorBacking::ExternalMmap(ExternalMmapRegion {
+                                    mapping_id,
+                                    offset,
+                                    len,
+                                })
+                            })
+                            .unwrap_or(TensorBacking::Opaque)
+                    } else {
+                        TensorBacking::Opaque
+                    };
                     (buf.len(), buf.as_ptr(), buf.device(), backing, None)
+                } else if view.is_none()
+                    && self.graph.initializers.contains_key(&vid)
+                    && self
+                        .ep
+                        .prepares_immutable_constant(self.graph.node(self.plan[pi].node_id), i)
+                {
+                    refill_in_info(
+                        info,
+                        true,
+                        input_dtypes[i],
+                        &input_shapes[i],
+                        None,
+                        0,
+                        std::ptr::null(),
+                        self.ep.device_id(),
+                        TensorBacking::Opaque,
+                        0,
+                        false,
+                        true,
+                    )?;
+                    continue;
+                } else {
+                    return Err(SessionError::Internal(format!(
+                        "missing buffer for input value#{}",
+                        vid.0
+                    )));
                 };
-            let view = self.views.get(&vid);
             let shape = view.map_or(input_shapes[i].as_slice(), |view| view.shape.as_slice());
             let strides = view.map(|view| view.strides.as_slice()).or(root_strides);
             let byte_offset = view.map_or(0, |view| view.byte_offset);
@@ -2013,14 +2059,15 @@ fn build_output_bindings<'o>(
     buffers: &mut FastMap<ValueId, DeviceBuffer>,
     outputs: &[ValueId],
     output_shapes: &'o [Vec<usize>],
-    out_strides: &'o [Vec<i64>],
+    out_strides: &'o [SmallVec<[i64; 6]>],
     output_dtypes: &[DataType],
     external: &ExternalBindings<'_>,
 ) -> Result<SmallVec<[TensorMut<'o>; 8]>> {
     let mut outs = SmallVec::new();
+    let has_ext_outputs = !external.outputs.is_empty();
+    let has_compact_tail = !external.compact_tail_full_shapes.is_empty();
     for (index, &vid) in outputs.iter().enumerate() {
-        let (ptr, len, device) = if !external.outputs.is_empty()
-            && let Some(value) = external.outputs.get(&vid)
+        let (ptr, len, device) = if has_ext_outputs && let Some(value) = external.outputs.get(&vid)
         {
             (value.ptr as *mut std::ffi::c_void, value.len, value.device)
         } else {
@@ -2046,7 +2093,7 @@ fn build_output_bindings<'o>(
             &out_strides[index],
             device,
         );
-        let output = if external.compact_tail_full_shapes.contains_key(&vid) {
+        let output = if has_compact_tail && external.compact_tail_full_shapes.contains_key(&vid) {
             output.mark_compact_kv_tail()
         } else {
             output
@@ -2343,6 +2390,7 @@ impl KernelDispatchContext<'_> {
         output_dtypes: &[DataType],
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
+        let has_ext_outputs = !external.outputs.is_empty();
         for (oi, &ovid) in outputs.iter().enumerate() {
             let dims = &output_shapes[oi];
             let numel = checked_numel(dims, || format!("value#{}", ovid.0))?;
@@ -2353,7 +2401,7 @@ impl KernelDispatchContext<'_> {
                 dims,
             )?
             .max(1);
-            if let Some(value) = external.outputs.get(&ovid) {
+            if has_ext_outputs && let Some(value) = external.outputs.get(&ovid) {
                 if !value.accepts_output(output_dtypes[oi], dims, need) {
                     let name = self
                         .graph
@@ -2899,7 +2947,7 @@ mod output_binding_tests {
             },
         );
         let shapes = [vec![2]];
-        let strides = [vec![2]];
+        let strides = [smallvec::smallvec![2]];
         let mut buffers = FastMap::default();
         let mut views = build_output_bindings(
             &mut buffers,
@@ -2937,7 +2985,7 @@ mod output_binding_tests {
                 .map(|(value, buffer)| (*value, buffer.as_ptr() as usize))
                 .collect::<HashMap<_, _>>();
             let shapes = [vec![4], vec![8]];
-            let strides = [vec![1], vec![1]];
+            let strides = [smallvec::smallvec![1], smallvec::smallvec![1]];
             let error = build_output_bindings(
                 &mut buffers,
                 &outputs,
@@ -3031,8 +3079,8 @@ mod stride_refill_tests {
         );
         assert!(info.present);
         assert_eq!(info.dtype, DataType::Float32);
-        assert_eq!(info.shape, [2, 3]);
-        assert_eq!(info.strides, [3, 1]);
+        assert_eq!(info.shape.as_slice(), &[2, 3]);
+        assert_eq!(info.strides.as_slice(), &[3, 1]);
         assert_eq!(
             (info.byte_offset, info.base_ptr, info.root_len),
             (4, 16, 64)

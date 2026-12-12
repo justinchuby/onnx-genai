@@ -10988,7 +10988,6 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 // Retiring every compiled kernel must retain both distinct
                 // owner roles, not overwrite the provider's opaque preparation.
                 executor.cache.entries.clear();
-                executor.cache.last_used.clear();
                 executor.kernel_bindings.fill(None);
                 assert!(
                     probe
