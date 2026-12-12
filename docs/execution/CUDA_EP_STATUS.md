@@ -646,6 +646,9 @@ Run the build and test as separate Cargo invocations without enabling the
 Session crate's `cuda` or `gpu-tests` features. The test host loads CUDA only
 through the trusted Device plugin, checks exact staged output, and requires
 an invalid Device boundary to fail even with a CPU fallback configured.
+The companion ABI test seeds one resident tensor from Host and borrows that
+same allocation in two completed invocations of one compiled runtime.
+Resident outputs remain opaque; the Session test checks numerics separately.
 
 Native Device plugin support is not yet a replacement for the built-in CUDA
 provider. Session can explicitly select a trusted Device plugin, and Engine
