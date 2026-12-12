@@ -83,7 +83,7 @@ struct PluginIdentity {
     image: OnceLock<PluginLibrary>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     profile: PluginProfile,
-    governed_device_ordinal: Option<u32>,
+    governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
 }
 
 enum PluginProfile {
@@ -105,8 +105,8 @@ impl PluginIdentity {
             if empty_enumeration {
                 library = library.with_empty_device_enumeration();
             }
-            if let Some(ordinal) = self.governed_device_ordinal {
-                library = library.require_governed_factory(ordinal);
+            if let Some(memory) = &self.governed_device {
+                library = library.require_governed_factory(memory.clone());
             }
         }
         // Concurrent callers use whichever loaded image this provider pins
@@ -221,7 +221,7 @@ impl PluginExecutionProvider {
                 image: OnceLock::new(),
                 session_options,
                 profile: PluginProfile::Host,
-                governed_device_ordinal: None,
+                governed_device: None,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
@@ -265,7 +265,10 @@ impl PluginExecutionProvider {
 
     /// Require governed factory admission for a trusted Native Device provider.
     /// Configure this immediately after construction, before loading the image.
-    pub fn require_governed_factory(mut self, ordinal: u32) -> onnx_runtime_ep_api::Result<Self> {
+    pub fn require_governed_factory(
+        mut self,
+        memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
+    ) -> onnx_runtime_ep_api::Result<Self> {
         let error = || EpError::EpLoadFailed {
             path: self.identity.path.clone(),
             reason: "governed factory admission requires a fresh trusted Native Device provider; configure it before compiling or loading the image".into(),
@@ -278,7 +281,7 @@ impl PluginExecutionProvider {
         let error = error();
         Arc::get_mut(&mut self.identity)
             .ok_or(error)?
-            .governed_device_ordinal = Some(ordinal);
+            .governed_device = Some(memory);
         Ok(self)
     }
 
@@ -1294,7 +1297,7 @@ mod domain_tests {
                 image: OnceLock::new(),
                 session_options: Default::default(),
                 profile: PluginProfile::Host,
-                governed_device_ordinal: None,
+                governed_device: None,
             })
         };
         let provider = create_identity();

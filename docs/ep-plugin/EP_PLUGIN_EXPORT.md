@@ -46,12 +46,18 @@ input and output staging. Decoder state, portable state files and private Host
 arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
 Host profile even when `require_full_graph` is set.
 
-For explicit Native Device configurations, `require_governed_factory(ordinal)`
-selects the separate `nxrt_ep_create_governed_factory_v1` admission handshake.
-This admission-only slice rejects rather than creating an ungoverned factory;
-the host lease ABI and producer accounting are not implemented. It never calls
-`CreateEpFactories` or the legacy pre-factory configuration hook in this mode.
-The default and ORT factory paths are unchanged.
+For explicit Native Device configurations, bind a host governor to the selected
+ordinal with `GovernedDeviceMemory::new`, then pass it to
+`require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`
+export receives an opaque Device context and host-owned lease callbacks.
+The plugin enumerates its bound hardware without platform candidates. CUDA
+requires authority-managed VMM in this profile and disables weight
+offload. Lease accounting retains the context independently of the factory,
+including while a deferred release still owns backing. This profile never
+calls `CreateEpFactories` or the legacy pre-factory hook; defaults and ORT
+factory selection are unchanged. Use separate plugin images or processes if
+Native governed and ORT hosts need to load CUDA simultaneously; the shared
+adapter cannot switch host API tables while deferred work may still use them.
 
 ## TRUE NOW (verified 2026-08-10)
 

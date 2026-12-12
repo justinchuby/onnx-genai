@@ -56,10 +56,20 @@ impl PluginRuntime {
                     "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
                 ));
             }
-            runtime.registered_device = Some(super::device::RegisteredDevice::open(
+            let registration = super::device::RegisteredDevice::open(
                 &runtime,
-                library.empty_device_enumeration,
-            )?);
+                library.empty_device_enumeration || library.governed_device.is_some(),
+            )?;
+            if let Some(memory) = &library.governed_device
+                && registration.ordinal() != memory.ordinal()
+            {
+                return Err(runtime.load_error(&format!(
+                    "governed device {} registered device {}; bind the factory to the selected device allocator",
+                    memory.ordinal(),
+                    registration.ordinal()
+                )));
+            }
+            runtime.registered_device = Some(registration);
         }
         let hardware = [runtime.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,
@@ -169,7 +179,7 @@ impl PluginRuntime {
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
         let entries = &library.session_options.pre_factory;
-        if let Some(ordinal) = library.governed_device_ordinal {
+        let action = if let Some(memory) = &library.governed_device {
             let error = |reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason,
@@ -184,75 +194,74 @@ impl PluginRuntime {
                 lib.library().get::<super::CreateGovernedFactoryV1>(super::GOVERNED_FACTORY_V1)
             }
             .map_err(|err| error(format!(
-                "governed factory for device {ordinal} requires nxrt_ep_create_governed_factory_v1 ({err}); use a plugin with Native governed allocation support"
+                "governed factory requires nxrt_ep_create_governed_factory_v1 ({err}); use a plugin with Native governed allocation support"
             )))?;
-            // V1 only supports capability rejection until the lease ABI exists.
-            // No producer can create an admissible factory with this handshake.
-            let code = unsafe { create(ordinal, name_ptr, ort_api_base(), &mut factories[0]) };
-            if let Some(release) = release_factory
-                && !factories[0].is_null()
-            {
-                release_status(unsafe { release(factories[0]) });
+            if release_factory.is_none() {
+                return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
-            return Err(error(format!(
-                "Native governed factory for device {ordinal} unavailable (status {code}); use a host-lease-capable plugin and runtime, or explicitly select the ungoverned profile"
-            )));
-        }
-        // SAFETY: Symbol type matches ONNX Runtime's plugin EP C ABI.
-        let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
-                ),
+            // Even failed construction can retire backing asynchronously.
+            let _pin = lib.retain_for_callback()?;
+            let status = unsafe { create(&memory.abi(), name_ptr, ort_api_base(), &mut factories[0]) };
+            if let Err(error) = check_status(library_path, "nxrt_ep_create_governed_factory_v1", status) {
+                if let Some(release) = release_factory && !factories[0].is_null() {
+                    release_status(unsafe { release(factories[0]) });
+                }
+                return Err(error);
             }
-        })?;
-        if !entries.is_empty() {
-            type Configure =
-                unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
-            // SAFETY: Only explicitly configured trusted images are opened;
-            // this versioned hook borrows parallel NUL-terminated UTF-8 key
-            // and value arrays synchronously, returning zero on success.
-            let configure = unsafe {
-                lib.library()
-                    .get::<Configure>(b"nxrt_ep_configure_v1")
-            }
-            .map_err(|err| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
-            })?;
-            let (keys, values): (Vec<_>, Vec<_>) = entries
-                .iter()
-                .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
-                .unzip();
-            // SAFETY: Both arrays and their strings remain live for the call.
-            let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
-            if code != 0 {
-                return Err(EpError::EpLoadFailed {
+            num_factories = usize::from(!factories[0].is_null());
+            "nxrt_ep_create_governed_factory_v1"
+        } else {
+            // SAFETY: Symbol type matches ONNX Runtime's plugin EP C ABI.
+            let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
+                EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
                     reason: format!(
-                        "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
-                        entries.keys().collect::<Vec<_>>()
+                        "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
                     ),
-                });
+                }
+            })?;
+            if !entries.is_empty() {
+                type Configure =
+                    unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
+                // SAFETY: The versioned hook borrows both string arrays synchronously.
+                let configure = unsafe { lib.library().get::<Configure>(b"nxrt_ep_configure_v1") }
+                    .map_err(|err| EpError::EpLoadFailed {
+                        path: library_path.to_path_buf(),
+                        reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
+                    })?;
+                let (keys, values): (Vec<_>, Vec<_>) = entries
+                    .iter()
+                    .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+                    .unzip();
+                let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
+                if code != 0 {
+                    return Err(EpError::EpLoadFailed {
+                        path: library_path.to_path_buf(),
+                        reason: format!(
+                            "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
+                            entries.keys().collect::<Vec<_>>()
+                        ),
+                    });
+                }
             }
-        }
-        // SAFETY: Output pointers reference live stack storage and API base is static.
-        let status = unsafe {
-            create(
-                name_ptr,
-                ort_api_base(),
-                ptr::null(),
-                factories.as_mut_ptr(),
-                factories.len(),
-                &mut num_factories,
-            )
+            // SAFETY: Output pointers reference live stack storage and API base is static.
+            let status = unsafe {
+                create(
+                    name_ptr,
+                    ort_api_base(),
+                    ptr::null(),
+                    factories.as_mut_ptr(),
+                    factories.len(),
+                    &mut num_factories,
+                )
+            };
+            check_status(library_path, "CreateEpFactories", status)?;
+            "CreateEpFactories"
         };
-        check_status(library_path, "CreateEpFactories", status)?;
         if num_factories == 0 || factories[0].is_null() {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
-                reason: "CreateEpFactories returned no factories; fix by checking that the plugin supports this platform and ORT API version".into(),
+                reason: format!("{action} returned no factories; check that the plugin supports this platform, factory profile and ABI version"),
             });
         }
         let factory = factories[0];
@@ -741,6 +750,8 @@ mod factory_release_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader and a C compiler")]
     fn governed_factory_is_explicit_and_never_uses_the_legacy_export() {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = root.join("target").join(format!("governed-factory-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -755,7 +766,7 @@ mod factory_release_tests {
             let path = dir.join(if hook { "versioned.so" } else { "legacy.so" });
             assert!(std::process::Command::new("cc")
                 .args(["-shared", "-fPIC", if hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" }])
-                .arg(root.join("tests/fixtures/wheel_roots.c"))
+                .arg(root.join("tests/fixtures/governed_factory.c"))
                 .arg("-o")
                 .arg(&path)
                 .status()
@@ -767,18 +778,33 @@ mod factory_release_tests {
                     .err().expect("fixture must reject creation").to_string()
             };
             assert!(error(&legacy).contains("CreateEpFactories returned no factories"));
-            let requested = legacy.require_governed_factory(7);
+            let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 11, 0, 0);
+            let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+            let weak = Arc::downgrade(&governor);
+            assert!(super::super::GovernedDeviceMemory::new(8, governor.clone()).is_err());
+            let memory = super::super::GovernedDeviceMemory::new(7, governor).unwrap();
+            let requested = legacy.require_governed_factory(memory);
             assert!(error(&requested).contains("requires the trusted Native Device profile"));
             let device = unsafe { requested.with_device_execution() };
             let message = error(&device);
-            assert!(message.contains(if hook { "device 7 unavailable (status 73)" } else {
-                "device 7 requires nxrt_ep_create_governed_factory_v1"
+            assert!(message.contains(if hook { "nxrt_ep_create_governed_factory_v1 returned no factories" } else {
+                "governed factory requires nxrt_ep_create_governed_factory_v1"
             }), "{message}");
+            assert_eq!(ledger.used(Tier::Device), 0);
             if hook {
-                let malformed = device.require_governed_factory(8);
-                for _ in 0..2 {
-                    assert!(error(&malformed).contains("device 8 unavailable (status 0)"));
-                }
+                ledger.set_limit(Tier::Device, 12);
+                let runtime = PluginRuntime::create_factory(&device, Some(c"fixture")).unwrap();
+                let image = Arc::clone(&device.image);
+                drop(device);
+                drop(runtime);
+                assert_eq!(ledger.used(Tier::Device), 12);
+                assert!(weak.upgrade().is_some());
+                let settle = unsafe {
+                    image.library().get::<unsafe extern "C" fn() -> i32>(b"settle_deferred_lease")
+                }.unwrap();
+                assert_eq!(unsafe { settle() }, 0);
+                assert_eq!(ledger.used(Tier::Device), 0);
+                assert!(weak.upgrade().is_none());
             }
         }
     }

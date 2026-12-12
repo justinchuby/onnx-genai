@@ -37,20 +37,21 @@ pub mod resources;
 mod runtime;
 mod semantic_state;
 mod session_options;
+mod governed;
+pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
 
-/// Native-only factory export. Nonzero return rejects creation and must leave
-/// the output null. The device ordinal is local to the selected plugin.
+/// Native-only factory export. On failure return a host status and leave the
+/// output null; on success return one factory with a `ReleaseEpFactory` export.
 pub const GOVERNED_FACTORY_V1: &[u8] = b"nxrt_ep_create_governed_factory_v1";
 
-/// V1 admission handshake. A producer must reject until it can honor the
-/// host-governed allocation contract; it must not delegate to its ORT export.
+/// V1 factory construction with a borrowed, device-bound host lease context.
 pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
-    u32,
+    *const GovernedDeviceV1,
     *const std::ffi::c_char,
     *const onnx_genai_ort_sys::OrtApiBase,
     *mut *mut onnx_genai_ort_sys::OrtEpFactory,
-) -> u32;
+) -> *mut onnx_genai_ort_sys::OrtStatus;
 pub mod shared_tensor;
 mod weights;
 
@@ -153,7 +154,7 @@ pub struct PluginLibrary {
     session_options: PluginSessionOptions,
     device_execution: bool,
     empty_device_enumeration: bool,
-    governed_device_ordinal: Option<u32>,
+    governed_device: Option<GovernedDeviceMemory>,
 }
 
 impl PluginLibrary {
@@ -178,7 +179,7 @@ impl PluginLibrary {
             session_options: PluginSessionOptions::default(),
             device_execution: false,
             empty_device_enumeration: false,
-            governed_device_ordinal: None,
+            governed_device: None,
         })
     }
 
@@ -219,8 +220,8 @@ impl PluginLibrary {
 
     /// Require the Native-only governed factory for this plugin-local ordinal.
     /// This never falls back to the ORT factory and requires the Device profile.
-    pub fn require_governed_factory(mut self, ordinal: u32) -> Self {
-        self.governed_device_ordinal = Some(ordinal);
+    pub fn require_governed_factory(mut self, memory: GovernedDeviceMemory) -> Self {
+        self.governed_device = Some(memory);
         self
     }
 
@@ -244,10 +245,10 @@ impl PluginLibrary {
         &self,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
-        if let Some(ordinal) = self.governed_device_ordinal {
+        if self.governed_device.is_some() {
             return Err(EpError::EpLoadFailed {
                 path: self.path.clone(),
-                reason: format!("legacy shared allocation cannot honor Native governed device {ordinal}; use a host-lease-capable plugin and runtime"),
+                reason: "legacy shared allocation cannot honor Native governed Device memory; use the governed factory's Device allocator".into(),
             });
         }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
