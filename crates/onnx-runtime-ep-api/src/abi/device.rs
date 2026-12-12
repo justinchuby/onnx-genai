@@ -8,9 +8,7 @@ use std::{
 };
 
 use onnx_genai_ort_sys as ort;
-use onnx_runtime_ir::{
-    DataType, DeviceId, Graph, ValueId, as_static_shape, checked_expected_bytes,
-};
+use onnx_runtime_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expected_bytes};
 
 use super::{
     host::{
@@ -567,6 +565,10 @@ struct TensorSpec {
 
 impl TensorSpec {
     fn new(graph: &Graph, id: ValueId) -> Result<Self> {
+        Self::resolve(graph, id, &HashMap::new())
+    }
+
+    fn resolve(graph: &Graph, id: ValueId, extents: &HashMap<SymbolId, usize>) -> Result<Self> {
         let value = graph.value(id);
         let dtype = value.tensor_dtype().filter(|dtype| {
             (dtype.is_float() || dtype.is_int() || dtype.is_complex())
@@ -574,15 +576,25 @@ impl TensorSpec {
         }).ok_or_else(|| kernel_error(format!(
             "value {:?} needs a byte-aligned numeric dtype; use the Host profile for this boundary", value.name,
         )))?;
-        let shape = value
-            .tensor_shape()
-            .and_then(|dims| as_static_shape(dims))
-            .ok_or_else(|| {
-                kernel_error(format!(
-                    "value {:?} needs a concrete shape; use a static model or the Host profile",
-                    value.name
-                ))
-            })?;
+        let dims = value.tensor_shape().ok_or_else(|| {
+            kernel_error(format!(
+                "value {:?} needs a ranked tensor shape; supply a ranked Device boundary",
+                value.name
+            ))
+        })?;
+        let shape = dims
+            .iter()
+            .enumerate()
+            .map(|(axis, dim)| match *dim {
+                Dim::Static(extent) => Ok(extent),
+                Dim::Symbolic(symbol) => extents.get(&symbol).copied().ok_or_else(|| {
+                    kernel_error(format!(
+                        "value {:?} needs a concrete shape: axis {axis} has unresolved symbol {symbol:?}; use a static model or the Host profile",
+                        value.name
+                    ))
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let len = checked_expected_bytes(dtype, &shape).filter(|&len| len > 0 && len <= isize::MAX as usize)
             .ok_or_else(|| kernel_error(format!("value {:?} has an empty or oversized {dtype:?} shape {shape:?}; bind a nonempty addressable tensor", value.name)))?;
         Ok(Self { dtype, shape, len })
@@ -643,6 +655,12 @@ impl Partition {
     }
 
     pub(super) fn new(graph: &Graph) -> Result<Self> {
+        Self::resolve_boundary(graph, &HashMap::new())
+    }
+
+    // The invocation must use one binding per graph symbol across both sides
+    // of the boundary. Initializers still require a static, immutable type.
+    fn resolve_boundary(graph: &Graph, extents: &HashMap<SymbolId, usize>) -> Result<Self> {
         let inputs: HashSet<_> = graph.inputs.iter().copied().collect();
         let outputs: HashSet<_> = graph.outputs.iter().copied().collect();
         if graph.nodes.is_empty()
@@ -743,12 +761,12 @@ impl Partition {
             inputs: graph
                 .inputs
                 .iter()
-                .map(|&id| TensorSpec::new(graph, id))
+                .map(|&id| TensorSpec::resolve(graph, id, extents))
                 .collect::<Result<_>>()?,
             outputs: graph
                 .outputs
                 .iter()
-                .map(|&id| TensorSpec::new(graph, id))
+                .map(|&id| TensorSpec::resolve(graph, id, extents))
                 .collect::<Result<_>>()?,
         })
     }
@@ -2790,6 +2808,44 @@ mod tests {
             assert!(api.GetTensorMutableData.unwrap()(value_ptr, &mut write).is_null());
             assert_eq!(write.cast_const(), data);
             assert_eq!(write.cast::<f32>().read(), 91.0);
+        }
+    }
+
+    #[test]
+    fn device_partition_resolves_independent_past_and_successor_extents() {
+        use onnx_runtime_ir::{Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        let past = graph.intern_symbol("past");
+        let present = graph.intern_symbol("present");
+        let state_shape = |length| vec![Dim::Static(1), Dim::Symbolic(length), Dim::Static(2)];
+        let input = graph.create_named_value("past", DataType::Float32, state_shape(past));
+        let token = graph.create_named_value("token", DataType::Float32, static_shape([1, 1, 2]));
+        let output = graph.create_named_value("present", DataType::Float32, state_shape(present));
+        graph.inputs = vec![input, token];
+        graph.outputs = vec![output];
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(input), Some(token)],
+            vec![output],
+        ));
+
+        assert!(Partition::new(&graph).is_err());
+        assert!(matches!(
+            Partition::resolve_boundary(&graph, &HashMap::from([(past, 3)])),
+            Err(error) if error.to_string().contains("\"present\"") && error.to_string().contains("axis 1")
+        ));
+        let resolved =
+            Partition::resolve_boundary(&graph, &HashMap::from([(past, 3), (present, 4)])).unwrap();
+        assert_eq!(resolved.inputs[0].shape, [1, 3, 2]);
+        assert_eq!(resolved.inputs[1].shape, [1, 1, 2]);
+        assert_eq!(resolved.outputs[0].shape, [1, 4, 2]);
+        assert_eq!((resolved.inputs[0].len, resolved.outputs[0].len), (24, 32));
+        for invalid in [0, usize::MAX] {
+            assert!(matches!(
+                Partition::resolve_boundary(&graph, &HashMap::from([(past, invalid), (present, 4)])),
+                Err(error) if error.to_string().contains("empty or oversized")
+            ));
         }
     }
 
