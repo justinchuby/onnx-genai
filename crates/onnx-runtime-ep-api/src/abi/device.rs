@@ -332,6 +332,9 @@ pub(super) struct DeviceBoundary {
     pub(super) quarantined: Mutex<bool>,
 }
 
+type ValidateExternalRangeV1 =
+    unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl, usize, usize) -> *mut ort::OrtStatus;
+
 pub(super) struct InvocationStream {
     pub(super) raw: *mut ort::OrtSyncStreamImpl,
     release: unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl),
@@ -339,6 +342,49 @@ pub(super) struct InvocationStream {
 }
 
 impl InvocationStream {
+    #[allow(dead_code)] // No producer acquisition API yet.
+    pub(super) fn validate_external_device_range(
+        &self,
+        runtime: &Arc<PluginRuntime>,
+        address: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        self.validate_external_range_with(runtime, address, bytes, || {
+            unsafe {
+                self.runtime
+                    .lib
+                    .library()
+                    .get::<ValidateExternalRangeV1>(b"nxrt_ep_validate_external_device_range_v1\0")
+            }
+            .ok()
+            .map(|symbol| *symbol)
+        })
+    }
+
+    fn validate_external_range_with(
+        &self,
+        runtime: &Arc<PluginRuntime>,
+        address: usize,
+        bytes: usize,
+        negotiate: impl FnOnce() -> Option<ValidateExternalRangeV1>,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.runtime, runtime) {
+            return Err(kernel_error(
+                "external range requires the exact invocation runtime; use its retained stream",
+            ));
+        }
+        let validate = negotiate().ok_or_else(|| {
+            kernel_error(
+                "plugin lacks external device range validation v1; use plugin-owned storage",
+            )
+        })?;
+        super::host::check_status(
+            &runtime.path,
+            "nxrt_ep_validate_external_device_range_v1",
+            unsafe { validate(self.raw, address, bytes) },
+        )
+    }
+
     fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
         let factory = unsafe { &*runtime.factory };
         if !factory
@@ -347,6 +393,7 @@ impl InvocationStream {
         {
             return Ok(None);
         }
+
         let mut raw = ptr::null_mut();
         let ep = unsafe { &*runtime.ep };
         let status = if ep.ort_version_supported >= 23
@@ -1922,17 +1969,22 @@ mod tests {
             stream.released.store(true, Ordering::Release);
         }
         let image: libloading::Library = libloading::os::unix::Library::this().into();
-        let runtime = Arc::new(PluginRuntime {
-            initializer_owners: vec![],
-            path: "fake-stream".into(),
-            lib: super::super::code::NativeCodeImage::new(image),
-            factory: ptr::null_mut(),
-            ep: ptr::null_mut(),
-            release_factory: None,
-            compute_infos: vec![],
-            registered_device: None,
-            device: None,
-        });
+        let image = super::super::code::NativeCodeImage::new(image);
+        let make_runtime = || {
+            Arc::new(PluginRuntime {
+                initializer_owners: vec![],
+                path: "fake-stream".into(),
+                lib: image.clone(),
+                factory: ptr::null_mut(),
+                ep: ptr::null_mut(),
+                release_factory: None,
+                compute_infos: vec![],
+                registered_device: None,
+                device: None,
+            })
+        };
+        let runtime = make_runtime();
+        let other_runtime = make_runtime();
         for fail in [false, true] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
@@ -1963,6 +2015,47 @@ mod tests {
                 release,
                 runtime: runtime.clone(),
             });
+            let stream = context.stream.as_ref().unwrap();
+            assert!(
+                stream
+                    .validate_external_range_with(&other_runtime, 42, 4, || {
+                        panic!("must not negotiate across runtimes")
+                    })
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact invocation runtime")
+            );
+            assert!(
+                stream
+                    .validate_external_device_range(&runtime, 42, 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lacks external device range validation v1")
+            );
+            unsafe extern "C" fn validate(
+                raw: *mut ort::OrtSyncStreamImpl,
+                address: usize,
+                bytes: usize,
+            ) -> *mut ort::OrtStatus {
+                let stream = unsafe { &*raw.cast::<FakeStream>() };
+                if stream.table.GetHandle.is_some() && address == 42 && bytes == 4 {
+                    ptr::null_mut()
+                } else {
+                    status_error("unexpected invocation range")
+                }
+            }
+            assert!(
+                stream
+                    .validate_external_range_with(&runtime, 42, 4, || Some(validate))
+                    .is_ok()
+            );
+            assert!(
+                stream
+                    .validate_external_range_with(&runtime, 42, 3, || Some(validate))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unexpected invocation range")
+            );
             let result = compute_and_flush(&mut context, &runtime, 0, |context| unsafe {
                 let api = &*host::ort_api();
                 let mut sync = ptr::null_mut();

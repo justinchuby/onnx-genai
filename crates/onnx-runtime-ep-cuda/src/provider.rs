@@ -4104,6 +4104,21 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn validate_external_device_range(
+        &self,
+        stream: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if stream == 0 || stream != self.runtime().stream_ptr() as usize {
+            return Err(EpError::KernelFailed(
+                "foreign CUDA buffer validation requires the selected provider's native invocation stream".into(),
+            ));
+        }
+        self.runtime()
+            .validate_foreign_device_range(address as _, bytes)
+    }
+
     fn name(&self) -> &str {
         "cuda_ep"
     }

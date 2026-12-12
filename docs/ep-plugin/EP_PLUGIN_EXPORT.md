@@ -581,6 +581,19 @@ during `Compile` and the `OrtGraph*` reference is never retained.
 
 
 
+## Optional external device range validation (Native host)
+
+The in-tree CUDA plugin exports `nxrt_ep_validate_external_device_range_v1`
+when built with CUDA. The extension takes the selected plugin image's live
+`OrtSyncStreamImpl*`, an opaque device address (`uintptr_t`) and a byte extent
+(`size_t`), and returns an `OrtStatus*` (null on success). The Native host
+negotiates the symbol from the stream's retained image and rejects streams from
+another runtime even when the image is shared. Missing support fails closed.
+
+Validation checks the device allocation's CUDA context and bounds. It does not
+order producer work, retain the allocation, or authorize binding or reading it.
+No Python import path uses this extension.
+
 ## Present empty tensor storage
 
 The outbound adapter distinguishes a missing `OrtValue` from a present tensor

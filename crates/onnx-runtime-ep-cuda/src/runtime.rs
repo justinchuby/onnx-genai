@@ -3079,7 +3079,6 @@ impl CudaRuntime {
 
     /// Check allocation metadata only; this neither retains the producer nor
     /// orders its work, and must not be used as an import by itself.
-    #[allow(dead_code)] // No foreign producer handshake exists yet.
     pub(crate) fn validate_foreign_device_range(&self, ptr: CUdeviceptr, len: usize) -> Result<()> {
         use cudarc::driver::sys as cu;
 
