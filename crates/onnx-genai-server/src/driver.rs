@@ -1895,6 +1895,28 @@ impl EngineDriver {
         target: WorkerId,
         limits: onnx_genai_engine::WorkflowStateFileLimits,
     ) -> Result<SessionPlacement, WorkflowMigrationError> {
+        self.migrate_workflow_session_with_retirement(
+            registry,
+            client_id,
+            target,
+            limits,
+            async |driver, lease| driver.close_session(lease).await,
+        )
+        .await
+    }
+
+    #[cfg(feature = "native-backend")]
+    async fn migrate_workflow_session_with_retirement<F>(
+        &self,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        target: WorkerId,
+        limits: onnx_genai_engine::WorkflowStateFileLimits,
+        retire: impl FnOnce(Self, SessionLeaseGuard) -> F + Send + 'static,
+    ) -> Result<SessionPlacement, WorkflowMigrationError>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>> + Send,
+    {
         let driver = self.clone();
         tokio::spawn(async move {
             let (from, imported) = async {
@@ -1918,7 +1940,7 @@ impl EngineDriver {
             Ok((from, imported))
             }.await.map_err(WorkflowMigrationError::Refused)?;
             let (source, placement) = migration_ack(imported.await)?;
-            driver.close_session(source).await.map_err(|error| WorkflowMigrationError::RetirementFailed {
+            retire(driver, source).await.map_err(|error| WorkflowMigrationError::RetirementFailed {
                 destination: placement,
                 source_placement: from,
                 error,
@@ -4758,6 +4780,17 @@ mod admission_tests {
     #[tokio::test]
     async fn portable_native_workflow_migrates_between_two_real_serving_workers()
     -> anyhow::Result<()> {
+        verify_portable_workflow_migration(false).await
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn portable_native_workflow_retirement_failure_keeps_destination() -> anyhow::Result<()> {
+        verify_portable_workflow_migration(true).await
+    }
+
+    #[cfg(feature = "native-backend")]
+    async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/decoder");
         let config = onnx_genai_engine::EngineConfig {
@@ -4878,14 +4911,44 @@ mod admission_tests {
         assert_eq!(registry.get("moving")?, Some(binding.clone()));
         assert_eq!(driver.session_token_count(first).await?, count);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
-        let moved = driver
-            .migrate_workflow_session(
-                registry.clone(),
-                "moving".into(),
-                second.worker,
-                Default::default(),
-            )
-            .await?;
+        let moved = if fail_retirement {
+            let error = driver
+                .migrate_workflow_session_with_retirement(
+                    registry.clone(),
+                    "moving".into(),
+                    second.worker,
+                    Default::default(),
+                    move |_, lease| async move {
+                        assert_eq!(lease.placement(), first);
+                        anyhow::bail!("injected source retirement failure")
+                    },
+                )
+                .await
+                .expect_err("source retirement was refused");
+            assert!(error.to_string().contains("do not retry migration"));
+            let WorkflowMigrationError::RetirementFailed {
+                destination,
+                source_placement,
+                error,
+            } = error
+            else {
+                anyhow::bail!("expected a committed destination, got {error:#}");
+            };
+            assert_eq!(source_placement, first);
+            assert_eq!(destination.worker, second.worker);
+            assert_eq!(error.to_string(), "injected source retirement failure");
+            assert_eq!(driver.session_token_count(first).await?, count);
+            destination
+        } else {
+            driver
+                .migrate_workflow_session(
+                    registry.clone(),
+                    "moving".into(),
+                    second.worker,
+                    Default::default(),
+                )
+                .await?
+        };
         assert_eq!(registry.get("moving")?, Some(driver.binding(moved)));
         assert!(matches!(
             registry.acquire(binding, "moving"),
@@ -4896,7 +4959,10 @@ mod admission_tests {
             turn(&driver, &registry, "moving", prompt.clone()).await?,
             turn(&driver, &registry, "control", prompt).await?
         );
-        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        assert_eq!(
+            driver.worker_statuses()[0].worker.live_sessions,
+            usize::from(fail_retirement)
+        );
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 2);
         driver.shutdown();
         Ok(())
