@@ -23,6 +23,7 @@ static void ORT_API_CALL release_state(OrtNodeComputeInfo *info, void *state) {
 
 #ifdef NXRT_VERIFY_TAIL_FIXTURE
 #include "nxrt_host_kv_tail.h"
+#include "nxrt_semantic_state.h"
 
 static NxrtHostBoundOutputExtentV1 bound_extent;
 static size_t past_index, ids_index, positions_index, present_index, logits_index;
@@ -168,6 +169,33 @@ static OrtNodeComputeInfo compute_info = {
     .Compute = compute,
     .ReleaseState = release_state,
 };
+
+#ifdef NXRT_VERIFY_TAIL_FIXTURE
+static int32_t query_semantic_state(const OrtNodeComputeInfo *info,
+                                   uint32_t *kind, char *error, size_t capacity) {
+  if (capacity && error) error[0] = '\0';
+  if (!kind || info != &compute_info) return 1;
+  /* The fixture reads the counter and K/V exclusively from carried ports. */
+  *kind = NXRT_SEMANTIC_STATELESS;
+  return 0;
+}
+
+int32_t nxrt_get_semantic_state_api(uint32_t version,
+                                  const NxrtSemanticStateApi **out,
+                                  char *error, size_t capacity) {
+  static const NxrtSemanticStateApi inventory = {
+      .struct_size = sizeof(NxrtSemanticStateApi),
+      .version = NXRT_SEMANTIC_STATE_API_VERSION,
+      .query = query_semantic_state,
+  };
+  if (capacity && error) error[0] = '\0';
+  if (!out) return 1;
+  *out = NULL;
+  if (version != NXRT_SEMANTIC_STATE_API_VERSION) return 1;
+  *out = &inventory;
+  return 0;
+}
+#endif
 
 static OrtStatus *ORT_API_CALL claim(OrtEp *ep, const OrtGraph *graph,
                                     OrtEpGraphSupportInfo *support) {

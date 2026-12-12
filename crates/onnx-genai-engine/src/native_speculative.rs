@@ -2041,6 +2041,105 @@ struct NativeSpeculativeBlock<'a, 'callback> {
 
 #[cfg(all(test, unix))]
 #[test]
+fn compact_driver_requires_declared_prefix_equivalence() -> anyhow::Result<()> {
+    use onnx_genai_metadata::TargetVerification;
+
+    let (_directory, mut decoder) = crate::native_decode::compact_hybrid_verify_fixture()?;
+    let tokenizer = Tokenizer::from_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine/tokenizer.json"),
+    )?;
+    let prompt = [2, 77, 77, 2];
+    let draft = [77, 77];
+
+    // Qualify the exact proposal rows before exercising the package-declared
+    // route. The fixture refuses this two-row proposal with full KV outputs.
+    decoder.decode(&prompt, 0)?;
+    let (batched, tail) = decoder
+        .stage_cpu_verify_tail(&draft, prompt.len())?
+        .context("prefix-equivalence fixture must admit compact output bindings")?;
+    drop(tail);
+    decoder.reset()?;
+    decoder.decode(&prompt, 0)?;
+    assert_eq!(batched.len(), draft.len());
+    for (index, (&token, row)) in draft.iter().zip(&batched).enumerate() {
+        let sequential = decoder.decode(&[token], prompt.len() + index)?;
+        assert_eq!(sequential.len(), 1);
+        assert_eq!(row.len(), sequential[0].len());
+        assert!(
+            row.iter()
+                .zip(&sequential[0])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+
+    let options = GenerateOptions {
+        max_new_tokens: 3,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    for (declaration, delivery) in [
+        (None, crate::text_publication::ChannelDelivery::CommitOnly),
+        (
+            Some(TargetVerification::PrefixEquivalent),
+            crate::text_publication::ChannelDelivery::CommitOnly,
+        ),
+        (
+            Some(TargetVerification::PrefixEquivalent),
+            crate::text_publication::ChannelDelivery::Live,
+        ),
+    ] {
+        decoder.reset()?;
+        if let Some(declaration) = declaration {
+            decoder.declare_target_verification(declaration)?;
+        }
+        decoder.decode(&prompt[..3], 0)?;
+        let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(1024 * 1024))
+            .with_channel_delivery(delivery);
+        let mut observed = Vec::new();
+        let mut callback = |event: crate::GenerateToken| {
+            observed.push(event.token_id);
+            Ok(())
+        };
+        let mut stats = SpeculativeStats::default();
+        let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 1, 2, 2)?;
+        let mut block = NativeSpeculativeBlock {
+            prompt_tokens: &prompt,
+            options: &options,
+            chain: &chain,
+            tokenizer: &tokenizer,
+            prompt_len: prompt.len(),
+            phase_profile: true,
+            state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
+            pending: vec![prompt[3]],
+            stats: &mut stats,
+            control: None,
+            callback: Some(&mut callback),
+        };
+        let result = driver.advance_block(&mut block);
+        assert_eq!(block.stats.proposed_tokens, 2);
+        assert_eq!(driver.session.current_len(), prompt.len());
+        if delivery == crate::text_publication::ChannelDelivery::Live {
+            assert!(
+                format!("{:#}", result.unwrap_err())
+                    .contains("fixture forbids full-KV materialization for this draft")
+            );
+            assert!(observed.is_empty());
+        } else {
+            assert!(result?.is_none());
+            assert_eq!(
+                driver.execution.n_verify,
+                usize::from(declaration.is_some())
+            );
+            assert_eq!(block.pending, [1]);
+            assert_eq!(observed, [1]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyhow::Result<()> {
     let (_directory, mut decoder) = crate::native_decode::compact_hybrid_verify_fixture()?;
     let tokenizer = Tokenizer::from_file(
