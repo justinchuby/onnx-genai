@@ -5654,6 +5654,29 @@ fn static_scalar(value: f32) -> NativeRequestInputValues {
 }
 
 #[test]
+fn host_append_rollback_restores_prepared_past_on_original_owner() -> anyhow::Result<()> {
+    let mut decoder = request_static_decoder();
+    let bindings = decoder.bind_request_inputs(&static_scalar(10.0))?;
+    let mut decoder = decoder.enter_request_bindings(bindings)?;
+    decoder.decode(&[2], 0)?;
+    let checkpoint = decoder.capture_host_past_checkpoint().unwrap();
+    let expected = decoder.snapshot_past()?.host_contents();
+    decoder.decode(&[3], 1)?;
+    let current = decoder.snapshot_past()?.host_contents();
+    let foreign = request_static_decoder();
+    let error = decoder
+        .restore_host_past_checkpoint(foreign.capture_host_past_checkpoint().unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("another executor"));
+    assert_eq!(decoder.current_len(), 2);
+    assert_eq!(decoder.snapshot_past()?.host_contents(), current);
+    decoder.restore_host_past_checkpoint(checkpoint)?;
+    assert_eq!(decoder.current_len(), 1);
+    assert_eq!(decoder.snapshot_past()?.host_contents(), expected);
+    Ok(())
+}
+
+#[test]
 fn conditioning_rollback_prepares_on_original_owner_before_publication() -> anyhow::Result<()> {
     let mut io = tiny_decoder_io();
     io.encoder_hidden_states_input = Some("explicit.conditioning".into());

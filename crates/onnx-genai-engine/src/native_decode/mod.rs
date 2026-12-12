@@ -3404,7 +3404,8 @@ impl NativeDecodeSession {
         &mut self,
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
-        checkpoint.past.require_host_completion()?;
+        use sequence_state::StateGroup as _;
+        let past = checkpoint.past.prepare_restore(self)?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
@@ -3420,7 +3421,7 @@ impl NativeDecodeSession {
         if let Some(cpu) = &mut self.cpu_kv {
             cpu.set_logical_len(checkpoint.len)?;
         }
-        self.past = checkpoint.past;
+        self.past = past;
         self.current_len = checkpoint.len;
         Ok(())
     }

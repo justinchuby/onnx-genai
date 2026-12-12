@@ -13,6 +13,7 @@ impl StateGroup for NativePastMap {
     type Candidate = Self;
 
     fn prepare_restore(&self, _: &NativeDecodeSession) -> anyhow::Result<Self> {
+        self.require_host_completion()?;
         Ok(self.clone())
     }
 }
