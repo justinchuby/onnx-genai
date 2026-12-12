@@ -622,7 +622,27 @@ proved, the submission quarantines the producer and stream.
 Rust callers can opt in through `PluginExecutionProvider::prepare_external_device_invocation`
 for a named input of a trusted, stateless Device partition covering a complete
 one-input, one-output session. The returned plan retains the compiled runtime
-and can run outside the Session lock. No Python import path uses this extension.
+and can run outside the Session lock. The restricted Python Session path uses
+this extension; eager Python DLPack does not.
+
+## Optional standalone CUDA legacy-stream fence (Native host)
+
+CUDA builds export `nxrt_ep_cuda_legacy_stream_fence_v1(create_status, ordinal,
+address, bytes) -> OrtStatus*`. The host supplies its status constructor
+(`OrtErrorCode`, NUL-terminated message), and owns any resulting error status.
+Success returns null. `ordinal` is `uint32_t`, `address` is `uintptr_t`, and
+`bytes` is `size_t`. Pass `(0, 0)` to fence without validating a range.
+
+The host resolves this export from the retained plugin image and applies
+`nxrt_ep_configure_v1` options before calling it, including wheel roots on
+first use. No factory, graph, or compute stream is needed. The call binds the
+selected CUDA primary context on the calling thread and waits for its legacy
+stream (DLPack stream `1`). With a range, it also checks that the address
+belongs to device memory in that exact context and that the entire extent is
+within the allocation. It does not order work the producer failed to place
+before that stream, copy bytes, retain the allocation, or expose Python eager
+transport. Keep the producer alive through the call and on any error until
+completion is independently proven.
 
 ## Present empty tensor storage
 

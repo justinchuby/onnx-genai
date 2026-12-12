@@ -184,9 +184,15 @@ impl PluginLibrary {
             path: self.path.clone(),
             reason: format!("CUDA legacy-stream fence v1 unavailable: {error}; install a CUDA plugin exporting the v1 transport"),
         })?;
-        let (address, bytes) = range.map_or((0, 0), |(address, bytes)| (address.get(), bytes.get()));
+        let (address, bytes) =
+            range.map_or((0, 0), |(address, bytes)| (address.get(), bytes.get()));
+        runtime::apply_pre_factory_options(self)?;
         let status = unsafe { fence(host::host_create_status, ordinal, address, bytes) };
-        check_status(&self.path, &format!("CUDA legacy-stream fence on ordinal {ordinal}"), status)
+        check_status(
+            &self.path,
+            &format!("CUDA legacy-stream fence on ordinal {ordinal}"),
+            status,
+        )
     }
 
     /// Open an explicitly configured plugin library and retain its original image.

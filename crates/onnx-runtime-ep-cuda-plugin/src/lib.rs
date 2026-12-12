@@ -858,12 +858,24 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
     bytes: usize,
 ) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
     let error = match std::panic::catch_unwind(|| {
+        WHEEL_SEARCH
+            .lock()
+            .map_err(|_| {
+                onnx_runtime_ep_api::EpError::KernelFailed(
+                    "CUDA wheel configuration lock poisoned; restart with a fresh plugin image"
+                        .into(),
+                )
+            })?
+            .begin_probe();
         let range = (address != 0 || bytes != 0).then_some((address, bytes));
         onnx_runtime_ep_cuda::runtime::fence_legacy_stream(ordinal, range)
     }) {
         Ok(Ok(())) => return std::ptr::null_mut(),
         Ok(Err(error)) => error.to_string(),
-        Err(_) => "CUDA legacy-stream fence panicked; keep the producer alive and recreate the process".into(),
+        Err(_) => {
+            "CUDA legacy-stream fence panicked; keep the producer alive and recreate the process"
+                .into()
+        }
     };
     let message = std::ffi::CString::new(error.replace('\0', "\\0")).unwrap_or_default();
     unsafe {

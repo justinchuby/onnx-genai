@@ -2188,18 +2188,36 @@ mod tests {
             );
             let transport = unsafe { super::super::PluginLibrary::open(&dylib) }.unwrap();
             std::fs::remove_file(&dylib).unwrap();
-            let retained = transport.clone();
+            let retained = transport.clone().with_session_config(
+                super::super::PluginSessionOptions::new([(
+                    "nxrt.pre_factory.cuda.wheel_search_paths".into(),
+                    "/fixture/site-packages".into(),
+                )])
+                .unwrap(),
+            );
             drop(transport);
             let range = |address, bytes| {
-                Some((std::num::NonZeroUsize::new(address).unwrap(),
-                      std::num::NonZeroUsize::new(bytes).unwrap()))
+                Some((
+                    std::num::NonZeroUsize::new(address).unwrap(),
+                    std::num::NonZeroUsize::new(bytes).unwrap(),
+                ))
             };
             retained.fence_cuda_legacy_stream(3, None).unwrap();
             retained.fence_cuda_legacy_stream(3, range(42, 4)).unwrap();
-            assert!(retained.fence_cuda_legacy_stream(3, range(42, 5)).unwrap_err().to_string()
-                .contains("outside the selected primary context"));
-            assert!(retained.fence_cuda_legacy_stream(2, None).unwrap_err().to_string()
-                .contains("could not be fenced"));
+            assert!(
+                retained
+                    .fence_cuda_legacy_stream(3, range(42, 5))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside the selected primary context")
+            );
+            assert!(
+                retained
+                    .fence_cuda_legacy_stream(2, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("could not be fenced")
+            );
             let image = retained.image.clone();
             let mut missing = retained;
             missing.image = super::super::code::NativeCodeImage::current_process();
