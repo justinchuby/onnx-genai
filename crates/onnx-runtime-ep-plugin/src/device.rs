@@ -570,6 +570,33 @@ unsafe extern "C" fn stream_get_handle(
     stream.stream_handle
 }
 
+/// Validate an external range through the provider retained by this adapter stream.
+///
+/// # Safety
+/// `raw` must point to a live stream created by this adapter while this
+/// function runs; callback identity is a diagnostic check, not type proof.
+#[doc(hidden)]
+pub unsafe fn validate_external_device_range(
+    raw: *mut ort::OrtSyncStreamImpl,
+    address: usize,
+    bytes: usize,
+) -> Result<(), String> {
+    let table = unsafe { raw.as_ref() }.ok_or("missing live invocation stream")?;
+    if !table.GetHandle.is_some_and(|get| {
+        std::ptr::fn_addr_eq(get, stream_get_handle as unsafe extern "C" fn(_) -> _)
+    }) {
+        return Err("foreign range requires a stream from this plugin adapter".into());
+    }
+    // The adapter's private GetHandle callback identifies its stream layout.
+    let stream = unsafe { &*raw.cast::<DeviceSyncStream>() };
+    stream
+        .ep_ref
+        .with_ep(|ep| {
+            ep.validate_external_device_range(stream.stream_handle as usize, address, bytes)
+        })
+        .map_err(str::to_owned)?
+        .map_err(|error| error.to_string())
+}
 unsafe extern "C" fn stream_flush(this: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if this.is_null() {

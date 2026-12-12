@@ -43,7 +43,7 @@ impl PluginRuntime {
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
-        if library.device_execution {
+        if library.execution != super::PluginExecution::Host {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
                 return Err(runtime.load_error(
                     "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
@@ -56,16 +56,30 @@ impl PluginRuntime {
                     "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
                 ));
             }
-            runtime.registered_device = Some(super::device::RegisteredDevice::open(
+            let registration = super::device::RegisteredDevice::open(
                 &runtime,
-                library.empty_device_enumeration,
-            )?);
+                library.empty_device_enumeration || library.governed_device.is_some(),
+            )?;
+            if let Some(memory) = &library.governed_device
+                && registration.ordinal() != memory.ordinal()
+            {
+                return Err(runtime.load_error(&format!(
+                    "governed device {} registered device {}; bind the factory to the selected device allocator",
+                    memory.ordinal(),
+                    registration.ordinal()
+                )));
+            }
+            runtime.registered_device = Some(registration);
         }
         let hardware = [runtime.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,
             super::device::RegisteredDevice::hardware,
         )];
         let metadata = [ptr::null()];
+        let session_options = library
+            .session_options
+            .clone()
+            .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let status = unsafe {
@@ -81,7 +95,7 @@ impl PluginRuntime {
                 hardware.as_ptr(),
                 metadata.as_ptr(),
                 hardware.len(),
-                library.session_options.as_ort(),
+                session_options.as_ort(),
                 ptr::null(),
                 &mut runtime.ep,
             )
@@ -100,7 +114,7 @@ impl PluginRuntime {
             ))?;
             runtime.device = Some(super::device::DeviceBoundary {
                 info,
-                quarantined: Mutex::new(false),
+                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
             });
         } else {
             runtime.require_host_memory_boundary()?;
@@ -158,15 +172,6 @@ impl PluginRuntime {
             *mut usize,
         ) -> *mut ort::OrtStatus;
         type ReleaseEpFactory = unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus;
-        // SAFETY: Symbol types match ONNX Runtime's plugin EP C ABI.
-        let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
-                ),
-            }
-        })?;
         // SAFETY: Optional release symbol from the same plugin ABI.
         let release_factory = unsafe {
             lib.library()
@@ -177,53 +182,74 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
-        let entries = &library.session_options.pre_factory;
-        if !entries.is_empty() {
-            type Configure =
-                unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
-            // SAFETY: Only explicitly configured trusted images are opened;
-            // this versioned hook borrows parallel NUL-terminated UTF-8 key
-            // and value arrays synchronously, returning zero on success.
-            let configure = unsafe {
-                lib.library()
-                    .get::<Configure>(b"nxrt_ep_configure_v1")
-            }
-            .map_err(|err| EpError::EpLoadFailed {
+        let action = if let Some(memory) = &library.governed_device {
+            let error = |reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
-                reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
-            })?;
-            let (keys, values): (Vec<_>, Vec<_>) = entries
-                .iter()
-                .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
-                .unzip();
-            // SAFETY: Both arrays and their strings remain live for the call.
-            let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
-            if code != 0 {
-                return Err(EpError::EpLoadFailed {
+                reason,
+            };
+            if library.execution == super::PluginExecution::Host {
+                return Err(error(
+                    "governed factory requires the trusted Native Device profile; select that profile".into(),
+                ));
+            }
+            // SAFETY: the explicitly trusted image exports this versioned signature.
+            let create = unsafe {
+                lib.library().get::<super::CreateGovernedFactoryV1>(super::GOVERNED_FACTORY_V1)
+            }
+            .map_err(|err| error(format!(
+                "governed factory requires nxrt_ep_create_governed_factory_v1 ({err}); use a plugin with Native governed allocation support"
+            )))?;
+            if release_factory.is_none() {
+                return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
+            }
+            apply_pre_factory_options(library)?;
+            // Even failed construction can retire backing asynchronously.
+            let _pin = lib.retain_for_callback()?;
+            let status =
+                unsafe { create(&memory.abi(), name_ptr, ort_api_base(), &mut factories[0]) };
+            if let Err(error) =
+                check_status(library_path, "nxrt_ep_create_governed_factory_v1", status)
+            {
+                if let Some(release) = release_factory
+                    && !factories[0].is_null()
+                {
+                    release_status(unsafe { release(factories[0]) });
+                }
+                return Err(error);
+            }
+            num_factories = usize::from(!factories[0].is_null());
+            "nxrt_ep_create_governed_factory_v1"
+        } else {
+            // SAFETY: Symbol type matches ONNX Runtime's plugin EP C ABI.
+            let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
+                EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
                     reason: format!(
-                        "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
-                        entries.keys().collect::<Vec<_>>()
+                        "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
                     ),
-                });
-            }
-        }
-        // SAFETY: Output pointers reference live stack storage and API base is static.
-        let status = unsafe {
-            create(
-                name_ptr,
-                ort_api_base(),
-                ptr::null(),
-                factories.as_mut_ptr(),
-                factories.len(),
-                &mut num_factories,
-            )
+                }
+            })?;
+            apply_pre_factory_options(library)?;
+            // SAFETY: Output pointers reference live stack storage and API base is static.
+            let status = unsafe {
+                create(
+                    name_ptr,
+                    ort_api_base(),
+                    ptr::null(),
+                    factories.as_mut_ptr(),
+                    factories.len(),
+                    &mut num_factories,
+                )
+            };
+            check_status(library_path, "CreateEpFactories", status)?;
+            "CreateEpFactories"
         };
-        check_status(library_path, "CreateEpFactories", status)?;
         if num_factories == 0 || factories[0].is_null() {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
-                reason: "CreateEpFactories returned no factories; fix by checking that the plugin supports this platform and ORT API version".into(),
+                reason: format!(
+                    "{action} returned no factories; check that the plugin supports this platform, factory profile and ABI version"
+                ),
             });
         }
         let factory = factories[0];
@@ -255,6 +281,35 @@ impl PluginRuntime {
             device: None,
         })
     }
+}
+
+pub(super) fn apply_pre_factory_options(library: &super::PluginLibrary) -> Result<()> {
+    let entries = &library.session_options.pre_factory;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    type Configure = unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
+    // SAFETY: The versioned hook borrows both string arrays synchronously.
+    let configure = unsafe { library.image.library().get::<Configure>(b"nxrt_ep_configure_v1") }
+        .map_err(|err| EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
+        })?;
+    let (keys, values): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+        .unzip();
+    let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
+    if code != 0 {
+        return Err(EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason: format!(
+                "plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features",
+                entries.keys().collect::<Vec<_>>()
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl Drop for PluginRuntime {
@@ -322,7 +377,7 @@ pub(super) struct PluginKernelShared {
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
-    pub(super) device_contract: Option<super::device::Partition>,
+    pub(super) device_contract: Option<super::device::DeviceContract>,
 }
 
 unsafe impl Send for PluginKernelShared {}
@@ -369,6 +424,108 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Like `execute_external_to_device`, with explicit synchronous Host readback.
+    ///
+    /// # Safety
+    /// The producer must uphold the contract of `execute_external_to_device`.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_host(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<Vec<u8>> {
+        self.require_external_device_invocation()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan")
+            .static_partition()?;
+        super::device::execute_external_to_host(&self.shared, contract, producer)
+    }
+
+    /// Check that a Session can prepare a single-input external invocation.
+    #[doc(hidden)]
+    pub fn require_external_device_invocation(&self) -> Result<()> {
+        self.require_stateless_semantic_inventory()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("external producer requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
+        if contract.input_count() != 1 || contract.output_count() != 1 {
+            return Err(super::device::kernel_error(
+                "external producer requires exactly one compiled input and output",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Submit one external input on this stateless Device kernel's exact stream.
+    ///
+    /// # Safety
+    /// The producer must keep its allocation and deleter image in the callback
+    /// owner, order its accesses on the supplied stream, and return immutable,
+    /// nonaliasing storage of the compiled input's shape, alignment and dtype.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_device(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.require_external_device_invocation()?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .expect("checked Device plan")
+            .static_partition()?;
+        super::device::execute_external_to_device(&self.shared, contract, producer)
+    }
+
+    /// Complete one stream-aware invocation and read back only the selected
+    /// outputs. No output is published until the common fence and every
+    /// selected readback succeed.
+    pub fn execute_with_output_dispositions(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("selective completion requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
+        super::device::execute_with_dispositions(&self.shared, contract, inputs, dispositions)
+    }
+
+    /// Resolve and allocate the complete invocation boundary before enqueue.
+    /// The caller must derive output-only extents from the graph's shape
+    /// contract; this method checks bindings, not operator shape equations.
+    /// An empty Host input uses a Device allocation but does not upload bytes.
+    /// Output allocations must remain nonempty.
+    pub fn execute_with_extents(
+        &self,
+        extents: &HashMap<onnx_runtime_ir::SymbolId, usize>,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let Some(super::device::DeviceContract::Explicit(template)) = &self.shared.device_contract
+        else {
+            return Err(super::device::kernel_error(
+                "invocation extents require compile_with_explicit_device_extents",
+            ));
+        };
+        let contract = template.resolve(extents, true)?;
+        super::device::execute_with_dispositions(&self.shared, &contract, inputs, dispositions)
+    }
+
     /// Execute an opted-in, stream-aware Device kernel without output readback.
     /// Resident inputs are read-only and must come from this exact compiled
     /// runtime. The caller keeps its handles. A successful result is returned
@@ -377,9 +534,15 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<super::PluginDeviceTensor> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
         if contract.output_count() != 1 {
             return Err(super::device::kernel_error(
                 "execute_to_device requires exactly one output; use execute_to_device_outputs",
@@ -396,9 +559,15 @@ impl PluginCompiledKernel {
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,
     ) -> Result<Vec<super::PluginDeviceTensor>> {
-        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
-            super::device::kernel_error("resident execution requires an opted-in Device plan")
-        })?;
+        let contract = self
+            .shared
+            .device_contract
+            .as_ref()
+            .ok_or_else(|| {
+                super::device::kernel_error("resident execution requires an opted-in Device plan")
+            })?
+            .static_partition()?;
+        contract.require_resident()?;
         super::device::execute_to_device(&self.shared, contract, inputs)
     }
 
@@ -412,8 +581,71 @@ impl PluginCompiledKernel {
             .map(super::device::RegisteredDevice::ordinal)
     }
 
+    /// Inspect the allocation protocol selected for this compiled plan.
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub fn uses_kernel_sized_outputs_for_test(&self) -> bool {
+        self.shared.dynamic_output_dtypes.is_some()
+    }
+
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
+        self.shared.dynamic_output_dtypes.as_ref()?;
+        let symbol: &[u8] = b"nxrt_query_host_kv_tail_v1\0";
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        let symbol = if staged_tail_opted_in() {
+            b"nxrt_test_query_staged_kv_tail_v1\0"
+        } else {
+            symbol
+        };
+        self.query_host_kv_tail_rows(symbol, input, output, positions)
+    }
+
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub fn staged_caller_sized_kv_tail_rows_for_test(
+        &self,
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
+        if self.shared.dynamic_output_dtypes.is_some()
+            || self.shared.device_contract.is_some()
+            || !staged_tail_opted_in()
+        {
+            return None;
+        }
+        self.query_host_kv_tail_rows(
+            b"nxrt_test_query_staged_kv_tail_v1\0",
+            input,
+            output,
+            positions,
+        )
+    }
+
+    /// Maximum compact rows for caller-sized outputs with original retained Host history.
+    pub fn host_retained_kv_tail_rows(
+        &self,
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
+        if self.shared.dynamic_output_dtypes.is_some() || self.shared.device_contract.is_some() {
+            return None;
+        }
+        self.query_host_kv_tail_rows(
+            b"nxrt_query_host_retained_kv_tail_v1\0",
+            input,
+            output,
+            positions,
+        )
+    }
+
+    fn query_host_kv_tail_rows(
+        &self,
+        symbol: &[u8],
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
         type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
         type Query = unsafe extern "C" fn(
             *const ort::OrtNodeComputeInfo,
@@ -422,20 +654,14 @@ impl PluginCompiledKernel {
             *const c_char,
             BoundExtent,
         ) -> u32;
-        self.shared.dynamic_output_dtypes.as_ref()?;
         let input = CString::new(input).ok()?;
         let output = CString::new(output).ok()?;
         let positions = CString::new(positions).ok()?;
         // SAFETY: the compute info and optional symbol belong to the same
         // pinned image. Names are borrowed only for this query.
         let rows = unsafe {
-            let query = self
-                .shared
-                .runtime
-                .lib
-                .library()
-                .get::<Query>(b"nxrt_query_host_kv_tail_v1\0")
-                .ok()?;
+            let lib = self.shared.runtime.lib.library();
+            let query = lib.get::<Query>(symbol).ok()?;
             query(
                 self.shared.info,
                 input.as_ptr(),
@@ -607,6 +833,11 @@ impl PluginCompiledKernel {
     }
 }
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn staged_tail_opted_in() -> bool {
+    std::env::var("NXRT_STAGED_KV_TAIL_TEST_PROBE").as_deref() == Ok("1")
+}
+
 impl Kernel for PluginCompiledKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
@@ -623,6 +854,7 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         if let Some(contract) = &self.shared.device_contract {
+            let contract = contract.static_partition()?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
             {
@@ -632,15 +864,16 @@ impl Kernel for PluginCompiledKernel {
             }
             return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
         }
-        self.compute(
+        let context = self.compute(
             if self.shared.input_bindings.is_empty() {
                 HostKernelContext::new(inputs, outputs)?
             } else {
                 HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
             },
             kernel_execution_context,
-        )
-        .map(|_| ())
+        )?;
+        context.require_compact_kv_outputs_acquired()?;
+        Ok(())
     }
 
     fn has_kernel_sized_outputs(&self) -> bool {
@@ -707,6 +940,99 @@ impl Kernel for PluginCompiledKernel {
 mod factory_release_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader and a C compiler")]
+    fn governed_factory_is_explicit_and_never_uses_the_legacy_export() {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root
+            .join("target")
+            .join(format!("governed-factory-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        for hook in [false, true] {
+            let path = dir.join(if hook { "versioned.so" } else { "legacy.so" });
+            assert!(
+                std::process::Command::new("cc")
+                    .args([
+                        "-shared",
+                        "-fPIC",
+                        if hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" }
+                    ])
+                    .arg(root.join("tests/fixtures/governed_factory.c"))
+                    .arg("-o")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let legacy = unsafe { super::super::PluginLibrary::open(&path) }.unwrap();
+            let error = |library: &super::super::PluginLibrary| {
+                PluginRuntime::create_factory(library, Some(c"fixture"))
+                    .err()
+                    .expect("fixture must reject creation")
+                    .to_string()
+            };
+            assert!(error(&legacy).contains("CreateEpFactories returned no factories"));
+            let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 11, 0, 0);
+            let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+            let weak = Arc::downgrade(&governor);
+            assert!(super::super::GovernedDeviceMemory::new(8, governor.clone()).is_err());
+            let memory = super::super::GovernedDeviceMemory::new(7, governor).unwrap();
+            let requested = legacy.require_governed_factory(memory);
+            assert!(error(&requested).contains("requires the trusted Native Device profile"));
+            let device = unsafe { requested.with_device_execution() };
+            let options = |roots: &str| {
+                super::super::PluginSessionOptions::new([(
+                    "nxrt.pre_factory.fixture.roots".into(),
+                    roots.into(),
+                )])
+                .unwrap()
+            };
+            if hook {
+                let invalid = device.clone().with_session_config(options("/wrong"));
+                assert!(error(&invalid).contains("plugin rejected pre-factory options"));
+            }
+            let device = device.with_session_config(options("/wheel-b:/wheel-a"));
+            let message = error(&device);
+            assert!(
+                message.contains(if hook {
+                    "nxrt_ep_create_governed_factory_v1 returned no factories"
+                } else {
+                    "governed factory requires nxrt_ep_create_governed_factory_v1"
+                }),
+                "{message}"
+            );
+            assert_eq!(ledger.used(Tier::Device), 0);
+            if hook {
+                ledger.set_limit(Tier::Device, 12);
+                let runtime = PluginRuntime::create_factory(&device, Some(c"fixture")).unwrap();
+                let image = Arc::clone(&device.image);
+                drop(device);
+                drop(runtime);
+                assert_eq!(ledger.used(Tier::Device), 12);
+                assert!(weak.upgrade().is_some());
+                let settle = unsafe {
+                    image
+                        .library()
+                        .get::<unsafe extern "C" fn() -> i32>(b"settle_deferred_lease")
+                }
+                .unwrap();
+                assert_eq!(unsafe { settle() }, 0);
+                assert_eq!(ledger.used(Tier::Device), 0);
+                assert!(weak.upgrade().is_none());
+            }
+        }
+    }
 
     #[repr(C)]
     struct Factory {

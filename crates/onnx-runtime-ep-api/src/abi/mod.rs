@@ -27,6 +27,7 @@ use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod device;
 mod ffi_helpers;
+mod governed;
 mod host;
 pub mod input_backing;
 mod memory_info;
@@ -37,11 +38,35 @@ pub mod resources;
 mod runtime;
 mod semantic_state;
 mod session_options;
+pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
+pub use session_options::STAGED_DEVICE_PARTITIONS;
+
+/// Native-only factory export. On failure return a host status and leave the
+/// output null; on success return one factory with a `ReleaseEpFactory` export.
+pub const GOVERNED_FACTORY_V1: &[u8] = b"nxrt_ep_create_governed_factory_v1";
+
+/// Optional graph-independent CUDA legacy-stream fence and range validation.
+/// `(0, 0)` requests a fence without validation. Errors use the supplied host API.
+pub const CUDA_LEGACY_STREAM_FENCE_V1: &[u8] = b"nxrt_ep_cuda_legacy_stream_fence_v1\0";
+pub type CreateTransportStatus =
+    unsafe extern "C" fn(ort::OrtErrorCode, *const std::ffi::c_char) -> *mut ort::OrtStatus;
+pub type CudaLegacyStreamFenceV1 =
+    unsafe extern "C" fn(CreateTransportStatus, u32, usize, usize) -> *mut ort::OrtStatus;
+
+/// V1 factory construction with a borrowed, device-bound host lease context.
+pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
+    *const GovernedDeviceV1,
+    *const std::ffi::c_char,
+    *const onnx_genai_ort_sys::OrtApiBase,
+    *mut *mut onnx_genai_ort_sys::OrtEpFactory,
+) -> *mut onnx_genai_ort_sys::OrtStatus;
 pub mod shared_tensor;
 mod weights;
 
-pub use device::{PluginDeviceInput, PluginDeviceTensor};
+pub use device::{
+    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
+};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
@@ -138,11 +163,46 @@ pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
-    device_execution: bool,
+    execution: PluginExecution,
     empty_device_enumeration: bool,
+    governed_device: Option<GovernedDeviceMemory>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginExecution {
+    Host,
+    StrictDevice,
+    StagedDevice,
 }
 
 impl PluginLibrary {
+    /// Fence CUDA legacy stream `1` on `ordinal`, optionally validating a live
+    /// device range in that exact primary context. Does not take ownership.
+    /// Keep the producer alive on failure: completion may not have been proven.
+    /// This does not fence other streams except as ordered by the producer.
+    pub fn fence_cuda_legacy_stream(
+        &self,
+        ordinal: u32,
+        range: Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)>,
+    ) -> Result<()> {
+        let fence = unsafe {
+            self.image.library().get::<CudaLegacyStreamFenceV1>(CUDA_LEGACY_STREAM_FENCE_V1)
+        }
+        .map_err(|error| EpError::EpLoadFailed {
+            path: self.path.clone(),
+            reason: format!("CUDA legacy-stream fence v1 unavailable: {error}; install a CUDA plugin exporting the v1 transport"),
+        })?;
+        let (address, bytes) =
+            range.map_or((0, 0), |(address, bytes)| (address.get(), bytes.get()));
+        runtime::apply_pre_factory_options(self)?;
+        let status = unsafe { fence(host::host_create_status, ordinal, address, bytes) };
+        check_status(
+            &self.path,
+            &format!("CUDA legacy-stream fence on ordinal {ordinal}"),
+            status,
+        )
+    }
+
     /// Open an explicitly configured plugin library and retain its original image.
     ///
     /// # Safety
@@ -162,8 +222,9 @@ impl PluginLibrary {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
-            device_execution: false,
+            execution: PluginExecution::Host,
             empty_device_enumeration: false,
+            governed_device: None,
         })
     }
 
@@ -174,7 +235,8 @@ impl PluginLibrary {
         self
     }
 
-    /// Opt in to opaque device I/O for a complete, static, stateless partition.
+    /// Opt in to opaque device I/O for a complete, stateless partition.
+    /// Ordinary compilation requires static shapes.
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
     /// Immutable dense initializers are available in Compile, not Compute.
     ///
@@ -190,7 +252,16 @@ impl PluginLibrary {
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
     pub unsafe fn with_device_execution(mut self) -> Self {
-        self.device_execution = true;
+        self.execution = PluginExecution::StrictDevice;
+        self
+    }
+
+    /// Enable independently compiled Device partitions with Host-staged I/O only.
+    ///
+    /// # Safety
+    /// The trust and completion requirements of `with_device_execution` apply.
+    pub unsafe fn with_staged_device_partitions(mut self) -> Self {
+        self.execution = PluginExecution::StagedDevice;
         self
     }
 
@@ -199,6 +270,13 @@ impl PluginLibrary {
     /// and the default platform discovery path are unchanged.
     pub fn with_empty_device_enumeration(mut self) -> Self {
         self.empty_device_enumeration = true;
+        self
+    }
+
+    /// Require the Native-only governed factory for this plugin-local ordinal.
+    /// This never falls back to the ORT factory and requires the Device profile.
+    pub fn require_governed_factory(mut self, memory: GovernedDeviceMemory) -> Self {
+        self.governed_device = Some(memory);
         self
     }
 
@@ -222,6 +300,12 @@ impl PluginLibrary {
         &self,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
+        if self.governed_device.is_some() {
+            return Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: "legacy shared allocation cannot honor Native governed Device memory; use the governed factory's Device allocator".into(),
+            });
+        }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
     }
 }
@@ -429,6 +513,67 @@ impl PluginExecutionPlan {
             device_label.into(),
             host_provider,
             requirement,
+            false,
+        )
+    }
+
+    /// Compile one complete trusted Device partition whose ranked boundary
+    /// shapes will be resolved before each invocation. Initializers remain static.
+    ///
+    /// # Safety
+    /// The plugin must support the symbolic graph at Compile. At Compute it
+    /// must derive its write geometry from the invocation, check the resulting
+    /// output shape with GetOutput, and return errors without writing past the
+    /// allocation, even for inconsistent extents. The requirements of
+    /// [`PluginLibrary::with_device_execution`] also apply.
+    pub unsafe fn compile_with_explicit_device_extents(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
+        let (mut claims, plan) = unsafe {
+            Self::compile_plan_with_explicit_device_extents(
+                graph,
+                initializer_resolver,
+                library,
+                registration_name,
+                device_label,
+                host_provider,
+            )
+        }?;
+        let kernel = plan.kernel(0).ok_or_else(|| {
+            device::kernel_error(
+                "complete Device plan has no compiled kernel; check plugin Compile",
+            )
+        })?;
+        Ok((claims.remove(0), kernel))
+    }
+
+    /// Compile the explicit Device partition for attachment to a lowered graph.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::compile_with_explicit_device_extents`].
+    #[doc(hidden)]
+    pub unsafe fn compile_plan_with_explicit_device_extents(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        Self::compile_checked(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label.into(),
+            host_provider,
+            PluginClaimRequirement::AtLeastOneNode,
+            true,
         )
     }
 
@@ -451,6 +596,7 @@ impl PluginExecutionPlan {
             device_label.into(),
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
+            false,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -458,6 +604,7 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
@@ -466,6 +613,7 @@ impl PluginExecutionPlan {
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
+        explicit_extents: bool,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -476,12 +624,21 @@ impl PluginExecutionPlan {
         let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
         let library_path = &library.path;
+        if explicit_extents && library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
+            ));
+        }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let device_contract = runtime
-            .device
-            .as_ref()
-            .map(|_| device::Partition::new(graph))
-            .transpose()?;
+        let device_contract = match (library.execution, explicit_extents) {
+            (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
+                device::PartitionTemplate::new(graph)?,
+            )),
+            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(
+                device::Partition::new(graph)?,
+            )),
+            _ => None,
+        };
         let host = HostGraph::new(
             graph,
             host_provider.resource_domain().cloned(),
@@ -515,7 +672,38 @@ impl PluginExecutionPlan {
                 "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
             ));
         }
-        let mut claims = support.into_claims(graph, EpId(0));
+        let reported = support.into_claims_with_ownership(graph, EpId(0));
+        let mut claims = Vec::with_capacity(reported.len());
+        let staged_contracts = if library.execution == PluginExecution::StagedDevice {
+            let mut contracts = Vec::with_capacity(reported.len());
+            for (mut claim, owns_initializers) in reported {
+                if claim.input_values.iter().any(|id| {
+                    graph.is_initializer(*id)
+                        && (!owns_initializers
+                            || graph.inputs.contains(id)
+                            || graph.sparse_initializers.contains_key(id))
+                }) {
+                    continue;
+                }
+                let mut region = graph
+                    .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
+                    .map_err(|error| {
+                        device::kernel_error(format!("cannot isolate staged Device claim: {error}"))
+                    })?;
+                claim
+                    .input_values
+                    .retain(|id| !graph.initializers.contains_key(id));
+                region.set_inputs(claim.input_values.clone());
+                contracts.push(device::DeviceContract::Static(
+                    device::Partition::new(&region)?.staged_only(),
+                ));
+                claims.push(claim);
+            }
+            contracts
+        } else {
+            claims.extend(reported.into_iter().map(|(claim, _)| claim));
+            Vec::new()
+        };
         if device_contract.is_some() {
             for claim in &mut claims {
                 claim
@@ -579,8 +767,21 @@ impl PluginExecutionPlan {
         // supports concrete dimensions supplied by Compute.
         let output_allocations = claims
             .iter()
-            .map(|claim| output_allocation::kernel_sized_dtypes(graph, claim))
+            .map(|claim| {
+                if explicit_extents {
+                    Ok(None)
+                } else {
+                    output_allocation::kernel_sized_dtypes(graph, claim)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
+        if library.execution == PluginExecution::StagedDevice
+            && output_allocations.iter().any(Option::is_some)
+        {
+            return Err(device::kernel_error(
+                "staged Device claims require caller-sized outputs; leave kernel-sized outputs to a Host provider",
+            ));
+        }
 
         let compile = unsafe { (*runtime.ep).Compile }.ok_or_else(|| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
@@ -604,7 +805,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if device_contract.is_none()
+            let bindings = if library.execution == PluginExecution::Host
                 && requirement == PluginClaimRequirement::CompleteTensorBody
             {
                 let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
@@ -671,7 +872,8 @@ impl PluginExecutionPlan {
         for (index, info) in infos.into_iter().enumerate() {
             // SAFETY: info is this pinned image's live, non-null Compile result.
             let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
-            if device_contract.is_some() {
+            let contract = staged_contracts.get(index).or(device_contract.as_ref());
+            if contract.is_some() {
                 semantic_state.require_stateless()?;
             }
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {
@@ -703,7 +905,7 @@ impl PluginExecutionPlan {
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
                 dynamic_output_dtypes: output_allocations[index].clone(),
-                device_contract: device_contract.clone(),
+                device_contract: contract.cloned(),
             }));
         }
         Ok((claims, Self { inner, kernels }))

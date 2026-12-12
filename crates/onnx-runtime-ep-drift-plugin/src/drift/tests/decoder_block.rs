@@ -4602,6 +4602,321 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let depth = 512usize;
+    let hidden = 12usize;
+    let out_cols = 10usize;
+    let make_packed = |cols: usize, k: usize, seed: usize| {
+        let mut packed = vec![0_u8; cols * (k / 32) * 34];
+        for (i, block) in packed.chunks_exact_mut(34).enumerate() {
+            let scale = 0.0625 * (1.0 + ((i + seed) % 3) as f32 * 0.5);
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() {
+                *q = ((((i * 5 + j * 3 + seed) % 15) as i8) - 7) as u8;
+            }
+        }
+        packed
+    };
+    let p_gate = make_packed(hidden, depth, 1);
+    let p_up = make_packed(hidden, depth, 2);
+    let p_down = make_packed(out_cols, depth, 3);
+
+    // 1) Fused Q8 SwiGLU pair: Swish(Q8(x, gate)) * Q8(x, up)
+    let mut g_swiglu = ir();
+    g_swiglu.opset_imports.insert(String::new(), 29);
+    let x = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wg = g_swiglu.create_value(DataType::Uint8, static_shape([p_gate.len()]));
+    let wu = g_swiglu.create_value(DataType::Uint8, static_shape([p_up.len()]));
+    let dg = g_swiglu.create_value(DataType::Float32, static_shape([hidden, depth]));
+    let du = g_swiglu.create_value(DataType::Float32, static_shape([hidden, depth]));
+    let tg = g_swiglu.create_value(DataType::Float32, static_shape([depth, hidden]));
+    let tu = g_swiglu.create_value(DataType::Float32, static_shape([depth, hidden]));
+    let mg = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, hidden]));
+    let mu = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, hidden]));
+    let sw = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, hidden]));
+    let y = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, hidden]));
+    for id in [x, wg, wu] {
+        g_swiglu.add_input(id);
+    }
+    g_swiglu.add_output(y);
+    let add_deq = |g: &mut onnx_runtime_ir::Graph, id: u32, inp, out, cols, k| {
+        let mut n = Node::new(NodeId(id), "DequantizePacked", vec![Some(inp)], vec![out]);
+        n.attributes.insert(
+            "format".into(),
+            Attribute::String(
+                onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                    .name()
+                    .into(),
+            ),
+        );
+        n.attributes
+            .insert("shape".into(), Attribute::Ints(vec![cols as i64, k as i64]));
+        g.insert_node(n);
+    };
+    add_deq(&mut g_swiglu, 0, wg, dg, hidden, depth);
+    add_deq(&mut g_swiglu, 1, wu, du, hidden, depth);
+    g_swiglu.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(dg)], vec![tg]));
+    g_swiglu.insert_node(Node::new(NodeId(3), "Transpose", vec![Some(du)], vec![tu]));
+    g_swiglu.insert_node(Node::new(
+        NodeId(4),
+        "MatMul",
+        vec![Some(x), Some(tg)],
+        vec![mg],
+    ));
+    g_swiglu.insert_node(Node::new(
+        NodeId(5),
+        "MatMul",
+        vec![Some(x), Some(tu)],
+        vec![mu],
+    ));
+    g_swiglu.insert_node(Node::new(NodeId(6), "Swish", vec![Some(mg)], vec![sw]));
+    g_swiglu.insert_node(Node::new(
+        NodeId(7),
+        "Mul",
+        vec![Some(sw), Some(mu)],
+        vec![y],
+    ));
+    let exec_swiglu = crate::drift::graph::compile(&device, &g_swiglu)?;
+    let input: Vec<f32> = (0..depth)
+        .map(|i| ((i * 11 % 23) as f32 - 11.0) / 64.0)
+        .collect();
+    let act = shared(&device, &input)?;
+    let mut wg_buf = device.allocate(p_gate.len(), true)?;
+    wg_buf.host_bytes()?.copy_from_slice(&p_gate);
+    let mut wu_buf = device.allocate(p_up.len(), true)?;
+    wu_buf.host_bytes()?.copy_from_slice(&p_up);
+    let mut out_swiglu = device.allocate(hidden * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec_swiglu,
+        inputs: &[
+            act.span(0..input.len() * 4)?,
+            wg_buf.span(0..p_gate.len())?,
+            wu_buf.span(0..p_up.len())?,
+        ],
+        outputs: &[out_swiglu.span(0..hidden * 4)?],
+    }])?;
+    let ref_g = q8_reference(&p_gate, &input);
+    let ref_u = q8_reference(&p_up, &input);
+    let exp_swiglu: Vec<f32> = ref_g
+        .iter()
+        .zip(&ref_u)
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    assert!(
+        max_abs_difference(out_swiglu.host_bytes()?, &exp_swiglu) < 1e-4,
+        "Q8 SwiGLU pair mismatch"
+    );
+
+    // 2) Fused Q8 scalar gate epilogue: Q8(x, down) * scalar
+    let mut g_gate = ir();
+    g_gate.opset_imports.insert(String::new(), 29);
+    let x2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wd = g_gate.create_value(DataType::Uint8, static_shape([p_down.len()]));
+    let sc = g_gate.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let dd = g_gate.create_value(DataType::Float32, static_shape([out_cols, depth]));
+    let td = g_gate.create_value(DataType::Float32, static_shape([depth, out_cols]));
+    let md = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
+    let y2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
+    for id in [x2, wd, sc] {
+        g_gate.add_input(id);
+    }
+    g_gate.add_output(y2);
+    add_deq(&mut g_gate, 0, wd, dd, out_cols, depth);
+    g_gate.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(dd)], vec![td]));
+    g_gate.insert_node(Node::new(
+        NodeId(2),
+        "MatMul",
+        vec![Some(x2), Some(td)],
+        vec![md],
+    ));
+    g_gate.insert_node(Node::new(
+        NodeId(3),
+        "Mul",
+        vec![Some(md), Some(sc)],
+        vec![y2],
+    ));
+    let exec_gate = crate::drift::graph::compile(&device, &g_gate)?;
+    let mut wd_buf = device.allocate(p_down.len(), true)?;
+    wd_buf.host_bytes()?.copy_from_slice(&p_down);
+    let scalar_val = 0.625f32;
+    let sc_buf = shared(&device, &[scalar_val])?;
+    let mut out_gate = device.allocate(out_cols * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec_gate,
+        inputs: &[
+            act.span(0..input.len() * 4)?,
+            wd_buf.span(0..p_down.len())?,
+            sc_buf.span(0..4)?,
+        ],
+        outputs: &[out_gate.span(0..out_cols * 4)?],
+    }])?;
+    let exp_gate: Vec<f32> = q8_reference(&p_down, &input)
+        .into_iter()
+        .map(|v| v * scalar_val)
+        .collect();
+    assert!(
+        max_abs_difference(out_gate.host_bytes()?, &exp_gate) < 1e-4,
+        "Q8 scalar gate mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let groups = 2usize;
+    let channels = 2usize;
+    let heads = groups * channels;
+    let width = 8usize;
+    let total = heads * width;
+    let prefix = 16usize;
+    let full = prefix + total;
+    let eps = 1e-5_f32;
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let scale = graph.create_value(DataType::Float32, static_shape([width]));
+    let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
+    for id in [x, scale, packed] {
+        graph.add_input(id);
+    }
+    let c_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+    let s_start = c_i64(&mut graph, &[prefix as i64]);
+    let s_end = c_i64(&mut graph, &[full as i64]);
+    let s_axis = c_i64(&mut graph, &[-1]);
+    let sh_5d = c_i64(
+        &mut graph,
+        &[1, 1, groups as i64, channels as i64, width as i64],
+    );
+    let sh_flat = c_i64(&mut graph, &[1, 1, total as i64]);
+    let sh_4d = c_i64(&mut graph, &[1, 1, heads as i64, width as i64]);
+
+    let sliced = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
+    let v5d = graph.create_value(
+        DataType::Float32,
+        static_shape([1, 1, groups, channels, width]),
+    );
+    let tr = graph.create_value(
+        DataType::Float32,
+        static_shape([1, 1, channels, groups, width]),
+    );
+    let flat = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
+    let v4d = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let sig = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let rms = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let out = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    graph.add_output(out);
+
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
+        vec![sliced],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(sliced), Some(sh_5d)],
+        vec![v5d],
+    ));
+    let mut tnode = Node::new(NodeId(2), "Transpose", vec![Some(v5d)], vec![tr]);
+    tnode
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+    graph.insert_node(tnode);
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Reshape",
+        vec![Some(tr), Some(sh_flat)],
+        vec![flat],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(4),
+        "Reshape",
+        vec![Some(flat), Some(sh_4d)],
+        vec![v4d],
+    ));
+    graph.insert_node(Node::new(NodeId(5), "Sigmoid", vec![Some(v4d)], vec![sig]));
+    let mut rnode = Node::new(
+        NodeId(6),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![rms],
+    );
+    rnode.attributes.insert("axis".into(), Attribute::Int(-1));
+    rnode
+        .attributes
+        .insert("epsilon".into(), Attribute::Float(eps));
+    graph.insert_node(rnode);
+    graph.insert_node(Node::new(
+        NodeId(7),
+        "Mul",
+        vec![Some(rms), Some(sig)],
+        vec![out],
+    ));
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let x_vals: Vec<f32> = (0..total)
+        .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let sc_vals: Vec<f32> = (0..width).map(|i| 0.5 + i as f32 * 0.1).collect();
+    let packed_vals: Vec<f32> = (0..full)
+        .map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.15)
+        .collect();
+    let x_buf = shared(&device, &x_vals)?;
+    let sc_buf = shared(&device, &sc_vals)?;
+    let pk_buf = shared(&device, &packed_vals)?;
+    let mut out_buf = device.allocate(total * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            x_buf.span(0..total * 4)?,
+            sc_buf.span(0..width * 4)?,
+            pk_buf.span(0..full * 4)?,
+        ],
+        outputs: &[out_buf.span(0..total * 4)?],
+    }])?;
+
+    let mut expected = vec![0.0f32; total];
+    for h in 0..heads {
+        let row = &x_vals[h * width..(h + 1) * width];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / width as f32;
+        let denom = (mean_sq + eps).sqrt();
+        let src_h = (h % groups) * channels + (h / groups);
+        for c in 0..width {
+            let g = packed_vals[prefix + src_h * width + c];
+            let s = 1.0 / (1.0 + (-g).exp());
+            expected[h * width + c] = (row[c] / denom) * sc_vals[c] * s;
+        }
+    }
+    assert!(
+        max_abs_difference(out_buf.host_bytes()?, &expected) < 1e-5,
+        "sliced permuted GatedRms mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
     use crate::drift::builder::Unary;
 

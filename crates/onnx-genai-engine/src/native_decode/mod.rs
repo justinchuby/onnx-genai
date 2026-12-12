@@ -25,6 +25,11 @@ use std::sync::Arc;
 
 mod backend;
 mod cpu;
+pub(crate) use cpu::NativeCpuVerifyTail;
+#[cfg(all(test, unix))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
 mod csa;
 mod cuda;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -39,13 +44,16 @@ mod shared_state_pool;
 mod state_binding_tests;
 mod state_bindings;
 use hidden::NativeConditioningOutputs;
+mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
 mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
+pub(crate) mod resident;
 pub(crate) mod sequence_state;
+pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
@@ -161,6 +169,7 @@ pub struct NativeDecodeSession {
         Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
     session: InferenceSession,
+    resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
     request_bindings: Option<NativeRequestBindings>,
@@ -1066,7 +1075,7 @@ impl NativeDecodeSession {
         // A complete host capture contains the declared record cursors and
         // partial carries too. It restores a saved boundary, not an arbitrary
         // prefix inferred from a token count.
-        self.cuda.is_none()
+        self.cuda.is_none() && !self.has_resident_plan()
     }
 
     pub(crate) fn capture_cuda_turn_checkpoint(
@@ -1500,7 +1509,7 @@ impl NativeDecodeSession {
             binding.single_slot_alias
                 || matches!(
                     binding.verify_state,
-                    state_bindings::VerifyState::CompactKv(_)
+                    state_bindings::VerifyState::CompactKv(..)
                 )
         })
     }
@@ -1931,6 +1940,15 @@ impl NativeDecodeSession {
         self.past
             .get(past_name)
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
+        Ok(self
+            .past
+            .get(name)
+            .with_context(|| format!("test fixture has not materialized state '{name}'"))?
+            .try_as_host_bytes()?)
     }
 
     /// Seed the growable host KV cache from a materialized paged prefix so a
@@ -2840,6 +2858,10 @@ impl NativeDecodeSession {
         step_inputs: &[(String, Tensor)],
         purpose: cpu::NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<LogitsBatch> {
+        anyhow::ensure!(
+            !self.has_resident_plan(),
+            "trusted Device decoder requires the named Engine resident turn; use append-only conversation generation"
+        );
         self.maybe_enable_decode_inline(token_ids);
         if self.cuda.is_some() {
             return self
@@ -2942,6 +2964,10 @@ impl NativeDecodeSession {
     /// teardown via [`Self::reset`]) always clears it. Snapshot and rollback
     /// likewise refuse unless the declared group capabilities can support them.
     pub fn rewind(&mut self, target_len: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.has_resident_plan() || target_len == self.current_len,
+            "trusted Device decoder cannot rewind resident state; reload the model"
+        );
         self.session.ensure_original_host_arena().context("reset/rewind cannot reuse an active or poisoned historical storage owner; complete its original cleanup or reload the decoder")?;
         if target_len > 0
             && let Some(error) =
@@ -2961,6 +2987,10 @@ impl NativeDecodeSession {
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.has_resident_plan() || self.current_len == 0,
+            "trusted Device decoder cannot reset a committed conversation; reload the model"
+        );
         self.session.ensure_original_host_arena().context("reset/rewind cannot reuse an active or poisoned historical storage owner; complete its original cleanup or reload the decoder")?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_reset) {
@@ -3048,6 +3078,7 @@ impl NativeDecodeSession {
         let mut backend = NativeLoopAdapter {
             session: self,
             state: &mut continuation,
+            resident: None,
         };
         let mut state = DecodeLoopState::new(
             0,
@@ -3162,11 +3193,19 @@ impl NativeDecodeSession {
         control: Option<&crate::pipeline::GenerationControl>,
         staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
+        resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
         if prompt_tokens.is_empty() {
             bail!("native generation requires at least one prompt token");
         }
-        let resume_from = if let PreparedPrompt::Exact { tokens } = prefix {
+        let resume_from = if resident.is_some() {
+            anyhow::ensure!(
+                prefix.tokens() == self.current_len && self.current_len < prompt_tokens.len(),
+                "trusted Device decoder requires a nonempty append at position {}; extend the committed prefix",
+                self.current_len
+            );
+            self.current_len
+        } else if let PreparedPrompt::Exact { tokens } = prefix {
             anyhow::ensure!(
                 tokens == self.current_len && tokens < prompt_tokens.len(),
                 "exact CPU continuation requires a nonempty suffix at materialized position {tokens}, but the decoder is at {} and the prompt has {} tokens; restore the original boundary and extend its logical prefix",
@@ -3212,6 +3251,7 @@ impl NativeDecodeSession {
         let mut backend = NativeLoopAdapter {
             session: self,
             state: &mut continuation,
+            resident,
         };
         let mut state = DecodeLoopState::new(
             prefix.cached_tokens(),
@@ -3430,11 +3470,11 @@ impl NativeDecodeSession {
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
         use sequence_state::StateGroup as _;
-        let past = checkpoint.past.prepare_restore(self)?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
         );
+        let past = checkpoint.past.prepare_restore(self)?;
         #[cfg(test)]
         self.check_rewind_failure_for_test()?;
         anyhow::ensure!(

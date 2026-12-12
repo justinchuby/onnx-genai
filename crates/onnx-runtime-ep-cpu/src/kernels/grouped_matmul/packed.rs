@@ -190,13 +190,78 @@ impl Packed {
                             bank.project(expert * l.n, activation, out);
                         }
                     } else if let Some(slots) = slots {
-                        for (route, (&expert, out)) in
-                            routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                        let work = routes.len().saturating_mul(l.n).saturating_mul(l.k);
+                        if rows.scratch_len() == 0
+                            && work >= 64 * 1024
+                            && rayon::current_num_threads() > 1
                         {
-                            let token = route / l.selections;
-                            let slot = (route % l.selections) % slots;
-                            let activation = rows.get(token * slots + slot, row_scratch)?;
-                            bank.project(expert * l.n, activation, out);
+                            let mut activations = Vec::with_capacity(routes.len());
+                            for route in 0..routes.len() {
+                                let token = route / l.selections;
+                                let slot = (route % l.selections) % slots;
+                                activations.push(rows.get(token * slots + slot, &mut [])?);
+                            }
+                            if let Some(spmd) = crate::decode_spmd::pools() {
+                                spmd.dispatch_output_rows_indexed(
+                                    output,
+                                    4,
+                                    &|_worker, start, mut dst| {
+                                        let mut pos = start;
+                                        while !dst.is_empty() {
+                                            let route = pos / l.n;
+                                            let col_off = pos % l.n;
+                                            let take = (l.n - col_off).min(dst.len());
+                                            let (head, tail) = dst.split_at_mut(take);
+                                            let expert = routes[route];
+                                            bank.project_serial(
+                                                expert * l.n + col_off,
+                                                activations[route],
+                                                head,
+                                            );
+                                            pos += take;
+                                            dst = tail;
+                                        }
+                                    },
+                                );
+                            } else {
+                                use rayon::prelude::*;
+                                let threads = rayon::current_num_threads().max(1);
+                                let target_chunk = (routes.len() * l.n)
+                                    .div_ceil(threads * 4)
+                                    .next_multiple_of(4)
+                                    .clamp(16, 256);
+                                let flat_chunk = if l.n.is_multiple_of(target_chunk) {
+                                    target_chunk
+                                } else if l.n.is_multiple_of(64) {
+                                    64
+                                } else if l.n.is_multiple_of(32) {
+                                    32
+                                } else {
+                                    l.n
+                                };
+                                let chunks_per_route = l.n / flat_chunk;
+                                output.par_chunks_mut(flat_chunk).enumerate().for_each(
+                                    |(task, dst)| {
+                                        let route = task / chunks_per_route;
+                                        let col_off = (task % chunks_per_route) * flat_chunk;
+                                        let expert = routes[route];
+                                        bank.project_serial(
+                                            expert * l.n + col_off,
+                                            activations[route],
+                                            dst,
+                                        );
+                                    },
+                                );
+                            }
+                        } else {
+                            for (route, (&expert, out)) in
+                                routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                            {
+                                let token = route / l.selections;
+                                let slot = (route % l.selections) % slots;
+                                let activation = rows.get(token * slots + slot, row_scratch)?;
+                                bank.project(expert * l.n, activation, out);
+                            }
                         }
                     } else if let Some(tile) = &tiled {
                         for start in (0..l.routes / l.selections).step_by(tile.rows) {
@@ -396,6 +461,23 @@ impl Packed {
                     }
                     &heap_rows
                 };
+                if let Some(spmd) = crate::decode_spmd::pools() {
+                    spmd.dispatch_output_rows_indexed(output, 4, &|_worker, start, mut dst| {
+                        let mut pos = start;
+                        while !dst.is_empty() {
+                            let route = pos / l.n;
+                            let col_off = pos % l.n;
+                            let take = (l.n - col_off).min(dst.len());
+                            let (head, tail) = dst.split_at_mut(take);
+                            let token = route / l.selections;
+                            let expert = routes[route];
+                            bank.project_serial(expert * l.n + col_off, token_rows[token], head);
+                            pos += take;
+                            dst = tail;
+                        }
+                    });
+                    return Ok(());
+                }
                 let chunks_per_slot = l.n.div_ceil(64);
                 let total_chunks = total_slots * chunks_per_slot;
 
@@ -433,7 +515,30 @@ impl Packed {
 
                 if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                     use rayon::prelude::*;
-                    (0..total_chunks).into_par_iter().for_each(run_chunk);
+                    let target_chunk = (routes.len() * l.n)
+                        .div_ceil(pool_width * 4)
+                        .next_multiple_of(4)
+                        .clamp(16, 256);
+                    let flat_chunk = if l.n.is_multiple_of(target_chunk) {
+                        target_chunk
+                    } else if l.n.is_multiple_of(64) {
+                        64
+                    } else if l.n.is_multiple_of(32) {
+                        32
+                    } else {
+                        l.n
+                    };
+                    let chunks_per_route = l.n / flat_chunk;
+                    output
+                        .par_chunks_mut(flat_chunk)
+                        .enumerate()
+                        .for_each(|(task, dst)| {
+                            let route = task / chunks_per_route;
+                            let col_off = (task % chunks_per_route) * flat_chunk;
+                            let token = route / l.selections;
+                            let expert = routes[route];
+                            bank.project_serial(expert * l.n + col_off, token_rows[token], dst);
+                        });
                 } else {
                     crate::task_runtime::for_each_range(total_chunks, 1, |start, end| {
                         for flat_chunk in start..end {

@@ -40,6 +40,7 @@ pub struct PluginExecutionProvider {
     device_label: String,
     cpu: Arc<dyn ExecutionProvider>,
     allow_cpu_fallback: bool,
+    explicit_device_extents: bool,
     identity: Arc<PluginIdentity>,
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
 }
@@ -83,14 +84,28 @@ struct PluginIdentity {
     image: OnceLock<PluginLibrary>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     profile: PluginProfile,
+    governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
 }
 
 enum PluginProfile {
     Host,
-    TrustedDevice { empty_enumeration: bool },
+    TrustedDevice {
+        empty_enumeration: bool,
+        staged_partitions: bool,
+    },
 }
 
 impl PluginIdentity {
+    fn staged_partitions(&self) -> bool {
+        matches!(
+            self.profile,
+            PluginProfile::TrustedDevice {
+                staged_partitions: true,
+                ..
+            }
+        )
+    }
+
     fn library(&self) -> onnx_runtime_ep_api::Result<&PluginLibrary> {
         if let Some(library) = self.image.get() {
             return Ok(library);
@@ -98,11 +113,24 @@ impl PluginIdentity {
         // SAFETY: only explicitly configured trusted plugin images reach a provider.
         let mut library = unsafe { PluginLibrary::open(&self.path) }?
             .with_session_config(self.session_options.clone());
-        if let PluginProfile::TrustedDevice { empty_enumeration } = self.profile {
+        if let PluginProfile::TrustedDevice {
+            empty_enumeration,
+            staged_partitions,
+        } = self.profile
+        {
             // SAFETY: only the unsafe trusted-device constructor selects this profile.
-            library = unsafe { library.with_device_execution() };
+            library = unsafe {
+                if staged_partitions {
+                    library.with_staged_device_partitions()
+                } else {
+                    library.with_device_execution()
+                }
+            };
             if empty_enumeration {
                 library = library.with_empty_device_enumeration();
+            }
+            if let Some(memory) = &self.governed_device {
+                library = library.require_governed_factory(memory.clone());
             }
         }
         // Concurrent callers use whichever loaded image this provider pins
@@ -121,6 +149,40 @@ struct PluginArtifact {
     provider: Arc<PluginIdentity>,
     shape_graph: Arc<Graph>,
 }
+
+/// Immutable execution authority for a one-input, one-output trusted Device session.
+pub struct ExternalDeviceInvocation {
+    kernel: PluginCompiledKernel,
+}
+
+impl ExternalDeviceInvocation {
+    /// Acquire the input and synchronously read the completed output to Host.
+    ///
+    /// # Safety
+    /// The producer and caller must uphold the contract of [`Self::run`].
+    pub unsafe fn run_to_host(
+        &self,
+        producer: impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> + 'static,
+    ) -> crate::Result<Vec<u8>> {
+        Ok(unsafe { self.kernel.execute_external_to_host(Box::new(producer)) }?)
+    }
+
+    /// Acquire the input on the invocation stream and return its completed resident output.
+    /// Call without holding a Session mutex or another lock the producer may reenter.
+    ///
+    /// # Safety
+    /// The producer must order all writes on the supplied native stream and return
+    /// a correctly typed and aligned, immutable, nonaliasing view matching the
+    /// named input. The callback must own the backing and deleter code image
+    /// through retirement, including when acquisition returns an error.
+    pub unsafe fn run(
+        &self,
+        producer: impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> + 'static,
+    ) -> crate::Result<onnx_runtime_ep_api::abi::PluginDeviceTensor> {
+        Ok(unsafe { self.kernel.execute_external_to_device(Box::new(producer)) }?)
+    }
+}
+
 /// Read-only source graph retained by an actual compiled plugin partition.
 ///
 /// Used for metadata replay and partition diagnostics. This is bound to the
@@ -163,6 +225,40 @@ pub fn plugin_host_kv_tail_rows(
         .host_kv_tail_rows(input, output, positions)
 }
 
+/// Query the original-retained-history contract on an actual caller-sized plan.
+pub fn plugin_host_retained_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_retained_kv_tail_rows(input, output, positions)
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .uses_kernel_sized_outputs_for_test(),
+    )
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+#[doc(hidden)]
+pub fn plugin_staged_caller_sized_kv_tail_rows_for_test(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .staged_caller_sized_kv_tail_rows_for_test(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
@@ -182,6 +278,96 @@ fn artifact_kernel(
 }
 
 impl PluginExecutionProvider {
+    /// Prepare an independent invocation for the named input of this provider's
+    /// trusted Device session. Release the Session lock before running the plan.
+    pub fn prepare_external_device_invocation(
+        &self,
+        session: &crate::InferenceSession,
+        input: &str,
+    ) -> crate::Result<ExternalDeviceInvocation> {
+        if !session.inputs().iter().any(|meta| meta.name == input) {
+            return Err(crate::SessionError::InputNotFound { name: input.into() });
+        }
+        let kernel = self.resident_partition_kernel(session)?;
+        kernel.require_external_device_invocation()?;
+        Ok(ExternalDeviceInvocation { kernel })
+    }
+
+    /// Submit the complete session partition with Host seeds or previously
+    /// completed resident bindings, in session input order. Outputs are returned
+    /// in session output order only after the plugin's completion fence.
+    ///
+    /// This does not publish logical state or mutate caller-owned bindings. A
+    /// state owner can keep its previous bindings until it commits the outputs.
+    pub fn run_resident_partition(
+        &self,
+        session: &crate::InferenceSession,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceTensor>> {
+        self.resident_partition_kernel(session)?
+            .execute_to_device_outputs(inputs)
+    }
+
+    /// Execute a trusted complete partition with an explicit disposition for
+    /// each Session output. This does not publish logical state.
+    pub fn run_partition_with_output_dispositions(
+        &self,
+        session: &crate::InferenceSession,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
+        self.resident_partition_kernel(session)?
+            .execute_with_output_dispositions(inputs, dispositions)
+    }
+
+    /// Execute an explicitly shaped complete Device partition without publishing state.
+    pub fn run_partition_with_extents(
+        &self,
+        session: &crate::InferenceSession,
+        extents: &std::collections::HashMap<onnx_runtime_ir::SymbolId, usize>,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
+        self.resident_partition_kernel(session)?
+            .execute_with_extents(extents, inputs, dispositions)
+    }
+
+    fn resident_partition_kernel(
+        &self,
+        session: &crate::InferenceSession,
+    ) -> onnx_runtime_ep_api::Result<PluginCompiledKernel> {
+        let error = |message: &str| EpError::KernelFailed(message.into());
+        if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. }) {
+            return Err(error(
+                "resident partition execution requires an explicitly trusted Device plugin",
+            ));
+        }
+        let graph = session.graph();
+        let mut nodes = graph.nodes.values();
+        let node = nodes.next().filter(|node| is_plugin_fused(node)).ok_or_else(|| {
+            error("resident partition execution requires a session lowered to one complete plugin partition")
+        })?;
+        if nodes.next().is_some()
+            || !node
+                .inputs
+                .iter()
+                .copied()
+                .eq(graph.inputs.iter().copied().map(Some))
+            || !node
+                .outputs
+                .iter()
+                .copied()
+                .eq(graph.outputs.iter().copied().map(Some))
+        {
+            return Err(error(
+                "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
+            ));
+        }
+        let kernel = artifact_kernel(node, &self.identity)?;
+        kernel.require_stateless_semantic_inventory()?;
+        Ok(kernel)
+    }
+
     /// Create a plugin bridge. Names come from `ep_compat` metadata; the bridge
     /// itself does not special-case vendor/provider spellings.
     pub fn new(
@@ -211,15 +397,37 @@ impl PluginExecutionProvider {
             device_label: device_label.into(),
             cpu,
             allow_cpu_fallback: true,
+            explicit_device_extents: false,
             identity: Arc::new(PluginIdentity {
                 path: library,
                 registration,
                 image: OnceLock::new(),
                 session_options,
                 profile: PluginProfile::Host,
+                governed_device: None,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Enable caller-supplied symbolic geometry for a strict Device provider.
+    ///
+    /// # Safety
+    /// The plugin must satisfy `PluginExecutionPlan::compile_with_explicit_device_extents`.
+    pub unsafe fn with_explicit_device_extents(mut self) -> onnx_runtime_ep_api::Result<Self> {
+        if !matches!(
+            self.identity.profile,
+            PluginProfile::TrustedDevice {
+                staged_partitions: false,
+                ..
+            }
+        ) {
+            return Err(EpError::KernelFailed(
+                "explicit extents require a strict trusted Device provider; select it instead of Host or staged Device".into(),
+            ));
+        }
+        self.explicit_device_extents = true;
+        Ok(self)
     }
 
     /// Create a strict Native plugin provider for one complete, static,
@@ -243,6 +451,54 @@ impl PluginExecutionProvider {
         session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         empty_enumeration: bool,
     ) -> onnx_runtime_ep_api::Result<Self> {
+        Self::new_trusted_device_with_mode(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+            empty_enumeration,
+            false,
+        )
+    }
+
+    /// Execute supported static, stateless Device regions with Host staging;
+    /// leave unclaimed nodes to the configured native CPU fallback.
+    ///
+    /// # Safety
+    /// The trust and completion requirements of `new_trusted_device` apply.
+    pub unsafe fn new_trusted_device_partitions(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        Self::new_trusted_device_with_mode(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+            empty_enumeration,
+            true,
+        )
+    }
+
+    fn new_trusted_device_with_mode(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+        staged_partitions: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
         let mut provider = Self::new(
             library,
             registration_name,
@@ -250,12 +506,42 @@ impl PluginExecutionProvider {
             device_label,
             cpu,
             session_options,
-        )?
-        .without_cpu_fallback();
+        )?;
         Arc::get_mut(&mut provider.identity)
             .expect("new plugin identity has no shared owners")
-            .profile = PluginProfile::TrustedDevice { empty_enumeration };
-        Ok(provider)
+            .profile = PluginProfile::TrustedDevice {
+            empty_enumeration,
+            staged_partitions,
+        };
+        Ok(if staged_partitions {
+            provider
+        } else {
+            provider.without_cpu_fallback()
+        })
+    }
+
+    /// Require governed factory admission for a trusted Native Device provider.
+    /// Configure this immediately after construction, before loading the image.
+    pub fn require_governed_factory(
+        mut self,
+        memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let error = || {
+            EpError::EpLoadFailed {
+            path: self.identity.path.clone(),
+            reason: "governed factory admission requires a fresh trusted Native Device provider; configure it before compiling or loading the image".into(),
+        }
+        };
+        if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. })
+            || self.identity.image.get().is_some()
+        {
+            return Err(error());
+        }
+        let error = error();
+        Arc::get_mut(&mut self.identity)
+            .ok_or(error)?
+            .governed_device = Some(memory);
+        Ok(self)
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -715,6 +1001,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
             allow_cpu_fallback: self.allow_cpu_fallback,
+            explicit_device_extents: self.explicit_device_extents,
             function_matcher: self.identity.function_matcher(),
         }));
         if self.allow_cpu_fallback {
@@ -726,6 +1013,7 @@ impl ExecutionProvider for PluginExecutionProvider {
 
 struct PluginFusionPass {
     allow_cpu_fallback: bool,
+    explicit_device_extents: bool,
     cpu: Arc<dyn ExecutionProvider>,
     device_label: String,
     identity: Arc<PluginIdentity>,
@@ -963,12 +1251,14 @@ impl OptimizationPass for PluginFusionPass {
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
-        let requirement =
-            if self.allow_cpu_fallback && crate::hetero::contains_model_function_calls(graph) {
-                PluginClaimRequirement::AllowNoNodes
-            } else {
-                PluginClaimRequirement::AtLeastOneNode
-            };
+        let staged_partitions = self.identity.staged_partitions();
+        let requirement = if self.allow_cpu_fallback
+            && (staged_partitions || crate::hetero::contains_model_function_calls(graph))
+        {
+            PluginClaimRequirement::AllowNoNodes
+        } else {
+            PluginClaimRequirement::AtLeastOneNode
+        };
         let projected;
         let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
             && has_model_function_catalog(graph)
@@ -982,17 +1272,33 @@ impl OptimizationPass for PluginFusionPass {
         } else {
             &*graph
         };
-        let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
-            plugin_graph,
-            ctx.initializer_resolver(),
-            self.identity
-                .library()
-                .map_err(|error| OptimizerError::Fusion(error.to_string()))?,
-            self.identity.registration.as_deref(),
-            self.device_label.clone(),
-            self.cpu.clone(),
-            requirement,
-        )
+        let library = self
+            .identity
+            .library()
+            .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        let (claims, plan) = if self.explicit_device_extents {
+            // SAFETY: only the explicit unsafe provider opt-in sets this flag.
+            unsafe {
+                PluginExecutionPlan::compile_plan_with_explicit_device_extents(
+                    plugin_graph,
+                    ctx.initializer_resolver(),
+                    library,
+                    self.identity.registration.as_deref(),
+                    self.device_label.clone(),
+                    self.cpu.clone(),
+                )
+            }
+        } else {
+            PluginExecutionPlan::compile_with_device_label(
+                plugin_graph,
+                ctx.initializer_resolver(),
+                library,
+                self.identity.registration.as_deref(),
+                self.device_label.clone(),
+                self.cpu.clone(),
+                requirement,
+            )
+        }
         .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
 
         let cost_model = PluginFusionCostModel::for_device_label(&self.device_label);
@@ -1014,7 +1320,7 @@ impl OptimizationPass for PluginFusionPass {
                 continue;
             }
             let estimate = cost_model.estimate(graph, claim);
-            if self.allow_cpu_fallback && estimate.net_score < min_net_score {
+            if self.allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
                 declined.push(ClaimDecisionAudit {
                     estimate: estimate.clone(),
                     reason: format!(
@@ -1064,7 +1370,9 @@ impl OptimizationPass for PluginFusionPass {
             groups.push((claim.node_ids.clone(), node));
             accepted.push(ClaimDecisionAudit {
                 estimate,
-                reason: if self.allow_cpu_fallback {
+                reason: if staged_partitions {
+                    "explicit staged Device partition"
+                } else if self.allow_cpu_fallback {
                     "estimated net benefit meets threshold"
                 } else {
                     "exclusive plugin execution requested"
@@ -1270,6 +1578,7 @@ mod domain_tests {
                 image: OnceLock::new(),
                 session_options: Default::default(),
                 profile: PluginProfile::Host,
+                governed_device: None,
             })
         };
         let provider = create_identity();
@@ -1367,9 +1676,8 @@ mod domain_tests {
             let x = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
             let y = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
             let z = graph.create_named_value("z", DataType::Float32, static_shape([extent]));
-            graph.inputs = vec![x];
-            graph.outputs = vec![z];
-            graph.value_mut(z).is_graph_output = true;
+            graph.add_input(x);
+            graph.add_output(z);
             graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
             graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
             graph
@@ -1392,6 +1700,14 @@ mod domain_tests {
             )
         };
         let valid = graph(2);
+        let error = compile(&valid, c"domain-add-failure")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("CustomOpDomain_Add"), "{error}");
+        for _ in 0..2 {
+            drop(compile(&valid, c"domain-success").unwrap());
+        }
         let (claims, plan) = compile(&valid, c"whole").unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].node_ids.len(), 2);
@@ -1493,6 +1809,207 @@ mod domain_tests {
                 .unwrap();
             assert_eq!(result, expected);
         }
+
+        use onnx_runtime_ep_api::abi::{
+            PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        };
+        {
+            use onnx_runtime_ir::Dim;
+            use std::collections::HashMap;
+            let mut graph = Graph::new();
+            let past = graph.intern_symbol("past");
+            let present = graph.intern_symbol("present");
+            let input =
+                graph.create_named_value("past", DataType::Float32, vec![Dim::Symbolic(past)]);
+            let weight = graph.create_named_value("weight", DataType::Float32, static_shape([1]));
+            let sum = graph.create_named_value("sum", DataType::Float32, vec![Dim::Symbolic(past)]);
+            let output = graph.create_named_value(
+                "present",
+                DataType::Float32,
+                vec![Dim::Symbolic(present)],
+            );
+            graph.add_input(input);
+            graph.add_output(output);
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1],
+                    6_f32.to_ne_bytes().to_vec(),
+                ))),
+            );
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(input), Some(weight)],
+                vec![sum],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Concat",
+                vec![Some(sum), Some(weight)],
+                vec![output],
+            ));
+            assert!(
+                compile(&graph, c"explicit-extents")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("concrete shape")
+            );
+            // SAFETY: the fixture supports the staged Device profile above.
+            let staged_image = unsafe { image.clone().with_staged_device_partitions() };
+            // SAFETY: the fixture sizes writes from the concrete input and GetOutput.
+            let result = unsafe {
+                PluginExecutionPlan::compile_with_explicit_device_extents(
+                    &graph,
+                    None,
+                    &staged_image,
+                    Some(c"explicit-extents"),
+                    "custom:42",
+                    cpu.clone(),
+                )
+            };
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("require strict Device")
+            );
+            // SAFETY: same fixture, now with the required strict Device profile.
+            let (_, kernel) = unsafe {
+                PluginExecutionPlan::compile_with_explicit_device_extents(
+                    &graph,
+                    None,
+                    &image,
+                    Some(c"explicit-extents"),
+                    "custom:42",
+                    cpu.clone(),
+                )
+            }
+            .unwrap();
+            let seed = 7_f32.to_ne_bytes();
+            let first = HashMap::from([(past, 1), (present, 2)]);
+            assert!(
+                kernel
+                    .execute_with_output_dispositions(
+                        vec![PluginDeviceInput::Host(&seed)],
+                        &[PluginOutputDisposition::Resident],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("requires explicit invocation extents")
+            );
+            let mut initial = kernel
+                .execute_with_extents(
+                    &HashMap::from([(past, 0), (present, 1)]),
+                    vec![PluginDeviceInput::Host(&[])],
+                    &[PluginOutputDisposition::Resident],
+                )
+                .unwrap();
+            let PluginDeviceOutput::Resident(initial) = initial.remove(0) else {
+                panic!("expected resident output")
+            };
+            let mut outputs = kernel
+                .execute_with_extents(
+                    &first,
+                    vec![PluginDeviceInput::Resident(&initial)],
+                    &[PluginOutputDisposition::Resident],
+                )
+                .unwrap();
+            let PluginDeviceOutput::Resident(owner) = outputs.remove(0) else {
+                panic!("expected resident output")
+            };
+            let next = HashMap::from([(past, 2), (present, 3)]);
+            assert!(
+                kernel
+                    .execute_with_extents(
+                        &first,
+                        vec![PluginDeviceInput::Resident(&owner)],
+                        &[PluginOutputDisposition::Host],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("distinct completed")
+            );
+            assert!(
+                kernel
+                    .execute_with_extents(
+                        &next,
+                        vec![PluginDeviceInput::Host(&seed)],
+                        &[PluginOutputDisposition::Host],
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Host input 0 needs 8 bytes")
+            );
+            let outputs = kernel
+                .execute_with_extents(
+                    &next,
+                    vec![PluginDeviceInput::Resident(&owner)],
+                    &[PluginOutputDisposition::Host],
+                )
+                .unwrap();
+            let expected: Vec<_> = [21_f32, 12., 6.]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            assert!(
+                matches!(&outputs[..], [PluginDeviceOutput::Host(bytes)] if *bytes == expected)
+            );
+        }
+
+        let resident_provider = || {
+            // SAFETY: the fixture completes all work in Flush and retains no
+            // invocation pointers after the stream is released.
+            unsafe {
+                PluginExecutionProvider::new_trusted_device(
+                    library.clone(),
+                    Some("resident".into()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .map(Arc::new)
+            .unwrap()
+        };
+        let provider = resident_provider();
+        let mut resident_graph = graph(1);
+        resident_graph.opset_imports.insert(String::new(), 13);
+        let session = crate::InferenceSession::builder()
+            .model_graph(
+                resident_graph,
+                Arc::new(onnx_runtime_loader::WeightStore::new()),
+            )
+            .device(crate::DevicePreference::Cpu)
+            .execution_provider(provider.clone())
+            .build()
+            .unwrap();
+        let seed = 7_f32.to_ne_bytes();
+        assert!(
+            resident_provider()
+                .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("different provider instance")
+        );
+        let outputs = provider
+            .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+            .unwrap();
+        for _ in 0..2 {
+            let next = provider
+                .run_resident_partition(&session, vec![PluginDeviceInput::Resident(&outputs[0])])
+                .unwrap();
+            assert_eq!(next.len(), 1);
+        }
         drop(kernel);
 
         let build_session = |mut graph: Graph, registration: &str| {
@@ -1510,13 +2027,112 @@ mod domain_tests {
                 )
             }
             .unwrap();
-            crate::InferenceSession::builder()
+            let provider = Arc::new(provider);
+            let session = crate::InferenceSession::builder()
                 .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
-                .execution_provider(Arc::new(provider))
-                .build()
+                .device(crate::DevicePreference::Gpu { index: Some(42) })
+                .execution_provider(provider.clone())
+                .build()?;
+            Ok::<_, crate::SessionError>((session, provider))
         };
-        let mut session = build_session(weighted, "initializer").unwrap();
+        let mut mixed = graph(2);
+        mixed.opset_imports.insert(String::new(), 13);
+        let weight =
+            mixed.create_named_value("staged_weight", DataType::Float32, static_shape([1]));
+        mixed.set_initializer(
+            weight,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                10_f32.to_ne_bytes().to_vec(),
+            ))),
+        );
+        mixed.node_mut(NodeId(0)).op_type = "Add".into();
+        mixed.node_mut(NodeId(0)).inputs.push(None);
+        mixed.replace_input(NodeId(0), 1, Some(weight));
+        mixed.node_mut(NodeId(1)).op_type = "Neg".into();
+        let staged = Arc::new(
+            unsafe {
+                PluginExecutionProvider::new_trusted_device_partitions(
+                    library.clone(),
+                    Some("staged".into()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .unwrap(),
+        );
+        let mut mixed_session = crate::InferenceSession::builder()
+            .model_graph(mixed, Arc::new(onnx_runtime_loader::WeightStore::new()))
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
+            )
+            .fallback_execution_provider(cpu.clone())
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        assert_eq!(mixed_session.graph().nodes.len(), 2);
+        assert!(
+            mixed_session
+                .graph()
+                .nodes
+                .values()
+                .any(is_plugin_fused_node)
+        );
+        assert!(
+            mixed_session
+                .graph()
+                .nodes
+                .values()
+                .any(|node| node.op_type == "Neg")
+        );
+        let input = crate::Tensor::from_f32(&[2], &[-3., 2.]).unwrap();
+        // SAFETY: this test built the fixture above and owns its synchronous
+        // session; the counter is read only before and after the invocation.
+        let fixture = unsafe { libloading::Library::new(&library) }.unwrap();
+        let calls = unsafe {
+            fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_staged_compute_calls\0")
+        }
+        .unwrap();
+        assert_eq!(unsafe { calls() }, 0);
+        let output = mixed_session.run(&[("x", &input)]).unwrap();
+        assert_eq!(unsafe { calls() }, 1);
+        // The fixture uses the weight it read in Compile; native Neg negates both values.
+        assert_eq!(output[0].to_vec_f32(), [-7., -12.]);
+        let fused = mixed_session
+            .graph()
+            .nodes
+            .values()
+            .find(|node| is_plugin_fused_node(node))
+            .unwrap();
+        let kernel = artifact_kernel(fused, &staged.identity).unwrap();
+        assert!(
+            kernel
+                .require_external_device_invocation()
+                .unwrap_err()
+                .to_string()
+                .contains("staged Device partitions")
+        );
+        assert!(
+            kernel
+                .execute_to_device_outputs(Vec::new())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("staged Device partitions")
+        );
+        drop(mixed_session);
+
+        let (mut session, provider) = build_session(weighted, "initializer").unwrap();
         assert_eq!(session.device_id(), DeviceId::cpu());
+        assert!(
+            provider
+                .prepare_external_device_invocation(&session, "x")
+                .is_err()
+        );
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
@@ -1524,8 +2140,52 @@ mod domain_tests {
         assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
         drop(session);
 
+        let (session, provider) = build_session(valid.clone(), "whole").unwrap();
+        let session = Arc::new(std::sync::Mutex::new(session));
+        let plan = {
+            let locked = session.lock().unwrap();
+            assert!(
+                provider
+                    .prepare_external_device_invocation(&locked, "missing")
+                    .is_err()
+            );
+            assert!(
+                resident_provider()
+                    .prepare_external_device_invocation(&locked, "x")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("different provider instance")
+            );
+            provider
+                .prepare_external_device_invocation(&locked, "x")
+                .unwrap()
+        };
+        let payload = Box::new([5.0_f32, 2.0]);
+        unsafe {
+            plan.run(move |stream| {
+                assert_ne!(stream, 0);
+                assert!(
+                    session.try_lock().is_ok(),
+                    "producer must run outside the Session lock"
+                );
+                Ok(payload.as_ptr() as usize)
+            })
+        }
+        .unwrap();
+
+        let payload = Box::new([5.0_f32, 2.0]);
+        let bytes = unsafe { plan.run_to_host(move |_| Ok(payload.as_ptr() as usize)) }.unwrap();
+        assert_eq!(
+            bytes,
+            [6.0_f32.to_ne_bytes(), 2.0_f32.to_ne_bytes()].concat()
+        );
+
         let error = build_session(valid, "partial").err().unwrap().to_string();
-        assert!(error.contains("did not claim the complete graph"), "{error}");
+        assert!(
+            error.contains("did not claim the complete graph"),
+            "{error}"
+        );
     }
 
     #[test]

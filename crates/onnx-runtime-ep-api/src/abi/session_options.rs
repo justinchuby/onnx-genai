@@ -22,6 +22,9 @@ pub struct PluginSessionOptions {
 
 const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 
+/// Host-owned CreateEp marker for the staged Device partition profile.
+pub const STAGED_DEVICE_PARTITIONS: &CStr = c"nxrt.internal.staged_device_partitions";
+
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Generic provider options may contain credentials; never print values.
@@ -75,6 +78,18 @@ impl PluginSessionOptions {
 
     pub(super) fn as_ort(&self) -> *const ort::OrtSessionOptions {
         (self as *const Self).cast()
+    }
+
+    pub(super) fn with_staged_marker(mut self, enabled: bool) -> Self {
+        if !enabled && !self.entries.contains_key(STAGED_DEVICE_PARTITIONS) {
+            return self;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.remove(STAGED_DEVICE_PARTITIONS);
+        if enabled {
+            entries.insert(STAGED_DEVICE_PARTITIONS.to_owned(), c"1".to_owned());
+        }
+        self
     }
 }
 
@@ -164,6 +179,22 @@ pub(super) unsafe extern "C" fn get_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_native_profile_controls_the_staged_marker() {
+        let supplied = PluginSessionOptions::new([(
+            STAGED_DEVICE_PARTITIONS.to_str().unwrap().into(),
+            "malformed".into(),
+        )])
+        .unwrap();
+        let strict = supplied.clone().with_staged_marker(false);
+        assert!(!strict.entries.contains_key(STAGED_DEVICE_PARTITIONS));
+        let staged = supplied.with_staged_marker(true);
+        assert_eq!(
+            staged.entries.get(STAGED_DEVICE_PARTITIONS).map(CString::as_c_str),
+            Some(c"1")
+        );
+    }
 
     fn options() -> PluginSessionOptions {
         PluginSessionOptions::new([

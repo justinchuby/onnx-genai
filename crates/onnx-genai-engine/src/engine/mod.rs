@@ -293,6 +293,8 @@ mod tests {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
+            #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]
             weight_placement: None,

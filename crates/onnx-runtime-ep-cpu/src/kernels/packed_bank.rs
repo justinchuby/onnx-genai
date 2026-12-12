@@ -14,10 +14,12 @@ pub(super) struct Prepared<'a> {
     metadata: &'a Metadata,
 }
 pub(super) struct Bank<'a> {
-    data: &'a [u8],
-    depth: usize,
-    width: usize,
-    block_bytes: usize,
+    pub(super) data: &'a [u8],
+    pub(super) depth: usize,
+    pub(super) width: usize,
+    pub(super) block_bytes: usize,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) format: Option<onnx_runtime_ir::dequantize_packed::Format>,
     decode: fn(&[u8], &mut [f32]),
 }
 impl<'a> Prepared<'a> {
@@ -60,6 +62,8 @@ impl<'a> Prepared<'a> {
                 .expect("validated nonempty shape"),
             width,
             block_bytes,
+            #[cfg(target_arch = "aarch64")]
+            format: Some(self.metadata.format()),
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
     }
@@ -205,6 +209,8 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                #[cfg(target_arch = "aarch64")]
+                format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let input: Vec<_> = (0..depth).map(|i| (i as f32 - 257.) / 512.).collect();
@@ -265,6 +271,8 @@ mod tests {
                     depth: 8,
                     width: 4,
                     block_bytes: 16,
+                    #[cfg(target_arch = "aarch64")]
+                    format: None,
                     decode: decode_test_f32_block,
                 };
                 for threads in [1, 4] {
@@ -315,6 +323,8 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
+                #[cfg(target_arch = "aarch64")]
+                format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let values = [0., -0., f32::from_bits(1), -f32::from_bits(1), 1., -1.];

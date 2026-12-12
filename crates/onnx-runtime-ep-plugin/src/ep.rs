@@ -308,6 +308,8 @@ pub struct ExportedEp {
     /// built by a path that does not set it keeps the full memory-info scan.
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
+    pub(crate) governed_initializer_ownership: bool,
+    pub(crate) staged_device_partitions: bool,
 }
 
 /// Owns an `OrtKernelRegistry*` allocated via ORT's EP API.
@@ -449,6 +451,8 @@ impl ExportedEp {
             operator_exclusions: &[],
             host_accessible: false,
             workspace_execution: None,
+            governed_initializer_ownership: false,
+            staged_device_partitions: false,
         }
     }
 }
@@ -521,7 +525,13 @@ fn ep_get_capability_inner(
     }
 
     // Read ORT's graph into our IR-compatible structures.
-    let reader = match unsafe { OutboundGraphReader::from_ort_graph(graph) } {
+    let reader = match unsafe {
+        if exported.governed_initializer_ownership {
+            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
+        } else {
+            OutboundGraphReader::from_ort_graph(graph)
+        }
+    } {
         Ok(reader) => reader,
         Err(msg) => {
             return fail_status(&format!("GetCapability: failed to read ORT graph: {msg}"));
@@ -538,6 +548,14 @@ fn ep_get_capability_inner(
         }
     };
     let view = onnx_runtime_ir::GraphView::new(ir_graph, &cache);
+    let owns_initializers = exported.governed_initializer_ownership
+        && !reader.constant_initializer_names().is_empty();
+    if owns_initializers
+        && !exported.staged_device_partitions
+        && reader.ownable_partition_initializers().is_none()
+    {
+        return ok_status();
+    }
 
     // Is this a non-CPU (GPU) EP? Two capability-time gates below are specific to
     // the GPU plugin and must not disturb the CPU plugin, whose paths already
@@ -653,15 +671,16 @@ fn ep_get_capability_inner(
                         return false;
                     }
                     if graph_kernel {
-                        if ep.executor_kernel_scope(ir_node)
-                            == onnx_runtime_ep_api::ExecutorKernelScope::Required
+                        if owns_initializers
+                            || ep.executor_kernel_scope(ir_node)
+                                == onnx_runtime_ep_api::ExecutorKernelScope::Required
                         {
                             return false;
                         }
                         graph_kernel_nodes.insert(ir_node.id);
                         return true;
                     }
-                    if is_gpu_ep && !node_inputs_all_routable(&view, node) {
+                    if is_gpu_ep && !owns_initializers && !node_inputs_all_routable(&view, node) {
                         return false;
                     }
                     if is_gpu_ep {
@@ -811,8 +830,19 @@ fn ep_get_capability_inner(
     } else {
         claims
     };
+    if owns_initializers
+        && !exported.staged_device_partitions
+        && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len())
+    {
+        return ok_status();
+    }
+    let initializer_fusion = ort::OrtNodeFusionOptions {
+        ort_version_supported: ort::ORT_API_VERSION,
+        drop_constant_initializers: true,
+    };
 
-    // Partial-GPU-claim gate (default OFF) — see #982.
+    // Stock ORT partial-GPU-claim gate (default OFF) — see #982.
+    // The governed Native staged profile supplies already-staged Device inputs.
     //
     // Executing an interspersed CPU/GPU partition (some claimed nodes on this
     // GPU EP, the rest on CPU, with tensors crossing the boundary) currently
@@ -833,7 +863,7 @@ fn ep_get_capability_inner(
     // partition, not specifically by `com.microsoft` nodes — which is why the
     // gate is expressed as "whole-graph-or-nothing for GPU EPs" rather than
     // "don't advertise com.microsoft".
-    if is_gpu_ep && !partial_gpu_claim_enabled() {
+    if is_gpu_ep && !exported.staged_device_partitions && !partial_gpu_claim_enabled() {
         let total_nodes = view.nodes().count();
         // Convex claims are disjoint, so summing lengths counts each claimed
         // node once.
@@ -872,6 +902,14 @@ fn ep_get_capability_inner(
 
     // Map our NodeId claims back to ORT node pointers.
     for claim in &claims {
+        let owns_claim_initializers = if exported.staged_device_partitions && owns_initializers {
+            match reader.staged_claim_initializer_ownership(claim) {
+                Some(owned) => owned,
+                None => continue,
+            }
+        } else {
+            owns_initializers
+        };
         let ort_node_ptrs: Vec<*const ort::OrtNode> = claim
             .node_ids
             .iter()
@@ -889,7 +927,11 @@ fn ep_get_capability_inner(
                 support,
                 ort_node_ptrs.as_ptr(),
                 ort_node_ptrs.len(),
-                ptr::null(), // fusion options (optional)
+                if owns_claim_initializers {
+                    &initializer_fusion
+                } else {
+                    ptr::null()
+                },
             )
         };
 
@@ -1202,7 +1244,13 @@ fn ep_compile_inner(
             continue;
         }
 
-        let reader = match unsafe { OutboundGraphReader::from_ort_graph(graph_ptr) } {
+        let reader = match unsafe {
+            if exported.governed_initializer_ownership {
+                OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
+            } else {
+                OutboundGraphReader::from_ort_graph(graph_ptr)
+            }
+        } {
             Ok(r) => r,
             Err(msg) => {
                 // NEW-2 fix: free already-written out_infos[0..i] and null them
@@ -1217,13 +1265,30 @@ fn ep_compile_inner(
         };
 
         let source = reader.to_ir_graph();
+        let owned_initializers = if exported.governed_initializer_ownership
+            && !reader.constant_initializer_names().is_empty()
+        {
+            let Some(initializers) = reader
+                .ownable_partition_initializers()
+                .filter(|_| count == 1 || exported.staged_device_partitions)
+            else {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(
+                    "Compile: governed initializer ownership requires a closed partition without nested graphs and with immutable numeric host initializers; select the staged Device profile for mixed graphs",
+                );
+            };
+            initializers
+        } else {
+            Vec::new()
+        };
+        let owns_initializers = !owned_initializers.is_empty();
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes.values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
                 && exceeded_ort_schema_max(node, source.effective_opset(node).unwrap_or(0))
                     .is_none()
         });
-        if partition_allowed {
+        if partition_allowed && !owns_initializers {
             let prepared = exported.ep.with(|ep| {
                 let graph = crate::initializer_metadata::seed_metadata(
                     source,
@@ -1287,15 +1352,20 @@ fn ep_compile_inner(
             }
         }
 
-        let optimized = match exported.ep.with(|ep| {
-            crate::compile_optimizer::optimize(
-                reader.to_ir_graph(),
-                reader.initializer_metadata(),
-                ep,
-                &exported.registry_entries,
-                exported.operator_exclusions,
-            )
-        }) {
+        let optimized = if owns_initializers {
+            Ok(std::borrow::Cow::Borrowed(source))
+        } else {
+            exported.ep.with(|ep| {
+                crate::compile_optimizer::optimize(
+                    source,
+                    reader.initializer_metadata(),
+                    ep,
+                    &exported.registry_entries,
+                    exported.operator_exclusions,
+                )
+            })
+        };
+        let optimized = match optimized {
             Ok(graph) => graph,
             Err(reason) => {
                 cleanup_partial_infos(out_infos, i);
@@ -1305,7 +1375,11 @@ fn ep_compile_inner(
             }
         };
         let ir_graph = optimized.as_ref();
-        let weight_plan = match crate::weights::WeightPlan::new(reader.to_ir_graph(), ir_graph) {
+        let weight_plan = match if owns_initializers {
+            Ok(None)
+        } else {
+            crate::weights::WeightPlan::new(source, ir_graph).map(Some)
+        } {
             Ok(plan) => plan,
             Err(reason) => {
                 cleanup_partial_infos(out_infos, i);
@@ -1340,16 +1414,20 @@ fn ep_compile_inner(
             ));
         }
 
-        let graph_claims = match exported
-            .ep
-            .with(|ep| onnx_runtime_ep_api::GraphKernelClaims::query(ep, ir_graph))
-        {
-            Ok(claims) => claims,
-            Err(error) => {
-                cleanup_partial_infos(out_infos, i);
-                return fail_status(&format!(
-                    "Compile: graph claim validation failed for subgraph {i}: {error}"
-                ));
+        let graph_claims = if owns_initializers {
+            None
+        } else {
+            match exported
+                .ep
+                .with(|ep| onnx_runtime_ep_api::GraphKernelClaims::query(ep, ir_graph))
+            {
+                Ok(claims) => Some(claims),
+                Err(error) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!(
+                        "Compile: graph claim validation failed for subgraph {i}: {error}"
+                    ));
+                }
             }
         };
         let captures = ir_graph.captured_inputs_by_node();
@@ -1364,7 +1442,9 @@ fn ep_compile_inner(
                     node.name
                 ));
             }
-            let graph_kernel = graph_claims.contains(node.id);
+            let graph_kernel = graph_claims
+                .as_ref()
+                .is_some_and(|claims| claims.contains(node.id));
             let kernel_inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node.id).into_iter().flatten().copied())
             } else {
@@ -1447,7 +1527,11 @@ fn ep_compile_inner(
                         .zip(&kernel_inputs)
                         .map(|(constant, input)| {
                             constant
-                                || input.is_some_and(|value| weight_plan.slots.contains_key(&value))
+                                || input.is_some_and(|value| {
+                                    weight_plan
+                                        .as_ref()
+                                        .is_some_and(|plan| plan.slots.contains_key(&value))
+                                })
                         })
                         .collect::<Vec<_>>();
                     CONSTANT_WEIGHT_INPUTS.fetch_add(
@@ -1599,7 +1683,30 @@ fn ep_compile_inner(
         // Resolve every partition from the same authoritative ORT boundary.
         // A single kernel can keep its fast path when only its inputs are
         // permuted/repeated; reordered outputs require the routed path too.
-        let Some(routing) = build_subgraph_routing(&view, ir_graph, &weight_plan.slots) else {
+        let mut sealed = crate::weights::BoundWeights::default();
+        let mut sealed_slots = std::collections::HashMap::new();
+        if owns_initializers {
+            let result = unsafe {
+                reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
+                    sealed = crate::weights::BoundWeights::bind_sealed(
+                        &exported.ep,
+                        weights,
+                        &mut sealed_slots,
+                    )?;
+                    Ok(())
+                })
+            };
+            if let Err(reason) = result {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: subgraph {i} governed weight binding: {reason}"
+                ));
+            }
+        }
+        let slots = weight_plan
+            .as_ref()
+            .map_or(&sealed_slots, |plan| &plan.slots);
+        let Some(routing) = build_subgraph_routing(&view, ir_graph, slots) else {
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!(
                 "Compile: subgraph {i} has an input not reachable from its ORT boundary \
@@ -1613,7 +1720,11 @@ fn ep_compile_inner(
             info.set_routing(routing);
         }
 
-        info.weights = match weight_plan.bind(&exported.ep) {
+        let weights = match weight_plan {
+            Some(plan) => plan.bind(&exported.ep),
+            None => Ok(sealed),
+        };
+        info.weights = match weights {
             Ok(weights) => weights,
             Err(reason) => {
                 cleanup_partial_infos(out_infos, i);

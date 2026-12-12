@@ -105,11 +105,22 @@ const PARALLEL_MIN_WORK: usize = 1 << 16;
 /// shift, so requiring the `f16` conversion unit would disable the kernel on
 /// hosts that can run it perfectly well.
 pub(crate) fn simd_available(format: HalfFormat) -> bool {
-    let base =
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-    match format {
-        HalfFormat::F16 => base && std::arch::is_x86_feature_detected!("f16c"),
-        HalfFormat::Bf16 => base,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let base = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        match format {
+            HalfFormat::F16 => base && std::arch::is_x86_feature_detected!("f16c"),
+            HalfFormat::Bf16 => base,
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let base = std::arch::is_aarch64_feature_detected!("neon");
+        match format {
+            HalfFormat::F16 => base && std::arch::is_aarch64_feature_detected!("fp16"),
+            HalfFormat::Bf16 => base,
+        }
     }
 }
 
@@ -170,6 +181,13 @@ pub(crate) fn gemv_half_kn(
         for (tile, acc) in out.chunks_mut(STRIPE).enumerate() {
             stripe(tile * STRIPE, acc);
         }
+        return;
+    }
+
+    if let Some(spmd) = crate::decode_spmd::pools() {
+        spmd.dispatch_output_rows_indexed(out, TILE, &|_worker, j0, acc| {
+            stripe(j0, acc);
+        });
         return;
     }
 
@@ -291,6 +309,31 @@ pub(crate) fn gemv_half_nk(
 
     let simd = simd_available(format);
     let rows = |j0: usize, acc: &mut [f32]| {
+        #[cfg(target_arch = "aarch64")]
+        if simd {
+            let mut offset = 0;
+            while offset + 2 <= acc.len() {
+                let r0 = &b[(j0 + offset) * k..(j0 + offset + 1) * k];
+                let r1 = &b[(j0 + offset + 1) * k..(j0 + offset + 2) * k];
+                // SAFETY: `simd_available(format)` confirmed NEON (+ FP16 for f16)
+                // and both row slices have exact length `k`.
+                let (v0, v1) = match format {
+                    HalfFormat::F16 => unsafe { dot_2rows_simd_f16(a, r0, r1, k) },
+                    HalfFormat::Bf16 => unsafe { dot_2rows_simd_bf16(a, r0, r1, k) },
+                };
+                acc[offset] = v0;
+                acc[offset + 1] = v1;
+                offset += 2;
+            }
+            if offset < acc.len() {
+                let row = &b[(j0 + offset) * k..(j0 + offset + 1) * k];
+                acc[offset] = match format {
+                    HalfFormat::F16 => unsafe { dot_row_simd_f16(a, row, k) },
+                    HalfFormat::Bf16 => unsafe { dot_row_simd_bf16(a, row, k) },
+                };
+            }
+            return;
+        }
         for (offset, slot) in acc.iter_mut().enumerate() {
             let row = &b[(j0 + offset) * k..(j0 + offset) * k + k];
             *slot = if simd {
@@ -315,11 +358,21 @@ pub(crate) fn gemv_half_nk(
         return;
     }
 
+    if let Some(spmd) = crate::decode_spmd::pools() {
+        spmd.dispatch_output_rows_indexed(out, 4, &|_worker, j0, acc| {
+            rows(j0, acc);
+        });
+        return;
+    }
+
     use rayon::prelude::*;
-    out.par_chunks_mut(ROW_STRIPE)
+    let stripe = n
+        .div_ceil(rayon::current_num_threads().max(1) * 4)
+        .clamp(ROW_STRIPE, 128);
+    out.par_chunks_mut(stripe)
         .enumerate()
         .for_each(|(tile, acc)| {
-            rows(tile * ROW_STRIPE, acc);
+            rows(tile * stripe, acc);
         });
 }
 
@@ -364,6 +417,7 @@ fn dot_row_scalar(format: HalfFormat, a: &[f32], row: &[u16], k: usize) -> f32 {
 /// order is the five-step one [`gemv_half_nk`] documents, and the scalar tail
 /// uses `widen_scalar($format, ..)` with the same fused multiply-add, so
 /// [`dot_row_scalar`] reproduces it bit for bit in either format.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! dot_row_simd_fn {
     ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
         /// # Safety
@@ -448,6 +502,7 @@ fn widen_scalar(format: HalfFormat, bits: u16) -> f32 {
 /// changes which registers hold a partial sum, never the order it is built in.
 /// Every element of `acc` is written exactly once, so unlike [`stripe_scalar`]
 /// there is no zeroing pass.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! stripe_simd_fn {
     ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
         /// # Safety
@@ -518,6 +573,7 @@ macro_rules! stripe_simd_fn {
 
 /// # Safety
 /// `f16c` + `avx2`; `p .. p + 8` must be a readable run of 8 `u16`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "f16c,avx2")]
 unsafe fn widen8_f16(p: *const u16) -> __m256 {
     #[cfg(target_arch = "x86")]
@@ -532,6 +588,7 @@ unsafe fn widen8_f16(p: *const u16) -> __m256 {
 ///
 /// # Safety
 /// `avx2`; `p .. p + 8` must be a readable run of 8 `u16`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn widen8_bf16(p: *const u16) -> __m256 {
     #[cfg(target_arch = "x86")]
@@ -544,21 +601,274 @@ unsafe fn widen8_bf16(p: *const u16) -> __m256 {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 stripe_simd_fn!(
     stripe_simd_f16,
     "f16c,avx2,fma",
     HalfFormat::F16,
     widen8_f16
 );
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 stripe_simd_fn!(stripe_simd_bf16, "avx2,fma", HalfFormat::Bf16, widen8_bf16);
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 dot_row_simd_fn!(
     dot_row_simd_f16,
     "f16c,avx2,fma",
     HalfFormat::F16,
     widen8_f16
 );
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 dot_row_simd_fn!(dot_row_simd_bf16, "avx2,fma", HalfFormat::Bf16, widen8_bf16);
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! dot_row_neon_fn {
+    ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
+        #[target_feature(enable = $features)]
+        unsafe fn $name(a: &[f32], row: &[u16], k: usize) -> f32 {
+            use std::arch::aarch64::*;
+            let ap = a.as_ptr();
+            let bp = row.as_ptr();
+            unsafe {
+                let mut lo = [vdupq_n_f32(0.0); 4];
+                let mut hi = [vdupq_n_f32(0.0); 4];
+                let mut p = 0;
+                while p + 32 <= k {
+                    for c in 0..4 {
+                        let (w0, w1) = $widen8(bp.add(p + c * 8));
+                        let a0 = vld1q_f32(ap.add(p + c * 8));
+                        let a1 = vld1q_f32(ap.add(p + c * 8 + 4));
+                        lo[c] = vfmaq_f32(lo[c], w0, a0);
+                        hi[c] = vfmaq_f32(hi[c], w1, a1);
+                    }
+                    p += 32;
+                }
+                while p + 8 <= k {
+                    let (w0, w1) = $widen8(bp.add(p));
+                    let a0 = vld1q_f32(ap.add(p));
+                    let a1 = vld1q_f32(ap.add(p + 4));
+                    lo[0] = vfmaq_f32(lo[0], w0, a0);
+                    hi[0] = vfmaq_f32(hi[0], w1, a1);
+                    p += 8;
+                }
+                let clo = vaddq_f32(vaddq_f32(lo[0], lo[1]), vaddq_f32(lo[2], lo[3]));
+                let chi = vaddq_f32(vaddq_f32(hi[0], hi[1]), vaddq_f32(hi[2], hi[3]));
+                let mut lanes = [0.0f32; 8];
+                vst1q_f32(lanes.as_mut_ptr(), clo);
+                vst1q_f32(lanes.as_mut_ptr().add(4), chi);
+                let mut total = 0.0f32;
+                for lane in lanes {
+                    total += lane;
+                }
+                while p < k {
+                    let bv = widen_scalar($format, *bp.add(p));
+                    total = bv.mul_add(*ap.add(p), total);
+                    p += 1;
+                }
+                total
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! stripe_neon_fn {
+    ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
+        #[target_feature(enable = $features)]
+        unsafe fn $name(a: &[f32], b: &[u16], acc: &mut [f32], j0: usize, k: usize, n: usize) {
+            use std::arch::aarch64::*;
+            let w = acc.len();
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            let cp = acc.as_mut_ptr();
+            unsafe {
+                let mut j = 0;
+                while j + TILE <= w {
+                    let mut sums = [vdupq_n_f32(0.0); TILE / 4];
+                    let base = bp.add(j0 + j);
+                    for p in 0..k {
+                        let av = vdupq_n_f32(*ap.add(p));
+                        let row = base.add(p * n);
+                        for g in 0..(TILE / 8) {
+                            let (w0, w1) = $widen8(row.add(g * 8));
+                            sums[g * 2] = vfmaq_f32(sums[g * 2], w0, av);
+                            sums[g * 2 + 1] = vfmaq_f32(sums[g * 2 + 1], w1, av);
+                        }
+                    }
+                    for (idx, sum) in sums.iter().enumerate() {
+                        vst1q_f32(cp.add(j + idx * 4), *sum);
+                    }
+                    j += TILE;
+                }
+                while j + 8 <= w {
+                    let mut s0 = vdupq_n_f32(0.0);
+                    let mut s1 = vdupq_n_f32(0.0);
+                    let base = bp.add(j0 + j);
+                    for p in 0..k {
+                        let av = vdupq_n_f32(*ap.add(p));
+                        let (w0, w1) = $widen8(base.add(p * n));
+                        s0 = vfmaq_f32(s0, w0, av);
+                        s1 = vfmaq_f32(s1, w1, av);
+                    }
+                    vst1q_f32(cp.add(j), s0);
+                    vst1q_f32(cp.add(j + 4), s1);
+                    j += 8;
+                }
+                while j < w {
+                    let mut sum = 0.0f32;
+                    let base = bp.add(j0 + j);
+                    for p in 0..k {
+                        sum = widen_scalar($format, *base.add(p * n)).mul_add(*ap.add(p), sum);
+                    }
+                    *cp.add(j) = sum;
+                    j += 1;
+                }
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+#[inline]
+unsafe fn widen8_f16_neon(
+    p: *const u16,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let raw = vld1q_u16(p);
+        (
+            vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(raw))),
+            vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(raw))),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn widen8_bf16_neon(
+    p: *const u16,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let raw = vld1q_u16(p);
+        (
+            vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(raw)))),
+            vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(raw))),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+stripe_neon_fn!(
+    stripe_simd_f16,
+    "neon,fp16",
+    HalfFormat::F16,
+    widen8_f16_neon
+);
+#[cfg(target_arch = "aarch64")]
+stripe_neon_fn!(stripe_simd_bf16, "neon", HalfFormat::Bf16, widen8_bf16_neon);
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! dot_2rows_neon_fn {
+    ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
+        #[target_feature(enable = $features)]
+        unsafe fn $name(a: &[f32], r0: &[u16], r1: &[u16], k: usize) -> (f32, f32) {
+            use std::arch::aarch64::*;
+            let ap = a.as_ptr();
+            let b0 = r0.as_ptr();
+            let b1 = r1.as_ptr();
+            unsafe {
+                let mut lo0 = [vdupq_n_f32(0.0); 4];
+                let mut hi0 = [vdupq_n_f32(0.0); 4];
+                let mut lo1 = [vdupq_n_f32(0.0); 4];
+                let mut hi1 = [vdupq_n_f32(0.0); 4];
+                let mut p = 0;
+                while p + 32 <= k {
+                    for c in 0..4 {
+                        let a0 = vld1q_f32(ap.add(p + c * 8));
+                        let a1 = vld1q_f32(ap.add(p + c * 8 + 4));
+                        let (w0, w1) = $widen8(b0.add(p + c * 8));
+                        let (v0, v1) = $widen8(b1.add(p + c * 8));
+                        lo0[c] = vfmaq_f32(lo0[c], w0, a0);
+                        hi0[c] = vfmaq_f32(hi0[c], w1, a1);
+                        lo1[c] = vfmaq_f32(lo1[c], v0, a0);
+                        hi1[c] = vfmaq_f32(hi1[c], v1, a1);
+                    }
+                    p += 32;
+                }
+                while p + 8 <= k {
+                    let a0 = vld1q_f32(ap.add(p));
+                    let a1 = vld1q_f32(ap.add(p + 4));
+                    let (w0, w1) = $widen8(b0.add(p));
+                    let (v0, v1) = $widen8(b1.add(p));
+                    lo0[0] = vfmaq_f32(lo0[0], w0, a0);
+                    hi0[0] = vfmaq_f32(hi0[0], w1, a1);
+                    lo1[0] = vfmaq_f32(lo1[0], v0, a0);
+                    hi1[0] = vfmaq_f32(hi1[0], v1, a1);
+                    p += 8;
+                }
+                let reduce = |lo: [float32x4_t; 4], hi: [float32x4_t; 4]| {
+                    let clo = vaddq_f32(vaddq_f32(lo[0], lo[1]), vaddq_f32(lo[2], lo[3]));
+                    let chi = vaddq_f32(vaddq_f32(hi[0], hi[1]), vaddq_f32(hi[2], hi[3]));
+                    let mut lanes = [0.0f32; 8];
+                    vst1q_f32(lanes.as_mut_ptr(), clo);
+                    vst1q_f32(lanes.as_mut_ptr().add(4), chi);
+                    let mut total = 0.0f32;
+                    for lane in lanes {
+                        total += lane;
+                    }
+                    total
+                };
+                let mut t0 = reduce(lo0, hi0);
+                let mut t1 = reduce(lo1, hi1);
+                while p < k {
+                    let av = *ap.add(p);
+                    t0 = widen_scalar($format, *b0.add(p)).mul_add(av, t0);
+                    t1 = widen_scalar($format, *b1.add(p)).mul_add(av, t1);
+                    p += 1;
+                }
+                (t0, t1)
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+dot_row_neon_fn!(
+    dot_row_simd_f16,
+    "neon,fp16",
+    HalfFormat::F16,
+    widen8_f16_neon
+);
+#[cfg(target_arch = "aarch64")]
+dot_row_neon_fn!(
+    dot_row_simd_bf16,
+    "neon",
+    HalfFormat::Bf16,
+    widen8_bf16_neon
+);
+#[cfg(target_arch = "aarch64")]
+dot_2rows_neon_fn!(
+    dot_2rows_simd_f16,
+    "neon,fp16",
+    HalfFormat::F16,
+    widen8_f16_neon
+);
+#[cfg(target_arch = "aarch64")]
+dot_2rows_neon_fn!(
+    dot_2rows_simd_bf16,
+    "neon",
+    HalfFormat::Bf16,
+    widen8_bf16_neon
+);
 
 #[cfg(test)]
 mod tests {

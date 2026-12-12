@@ -64,11 +64,6 @@ use onnx_runtime_memory_governor::{
     ScopedMemoryBinding, ScopedVirtualBacking,
 };
 
-use onnx_runtime_cuda_memory::deferred_release::{
-    CudaDeferredReleaseQueue, DEFAULT_DEFERRED_RELEASE_CAPACITY,
-    DeferredActionOutcome, DeferredReleaseAction, DeferredReleaseStats, ReleaseObserver,
-    StreamOrderedKeepAlive,
-};
 use crate::kernels::build_cuda_registry_for_contract;
 use crate::kernels::conv_transpose::Contract as ConvTransposeContract;
 use crate::kernels::csa_checkpoint::CsaMetrics;
@@ -81,6 +76,10 @@ use crate::runtime::{CudaRuntime, cuptr};
 use crate::weight_paging::{
     CudaWeightResidency, DeviceOffloadPolicy, PrefillRoute, RouteReservationRetirementCleanup,
     RouteReservationRetirementStart, RouteReservationRetirementStats,
+};
+use onnx_runtime_cuda_memory::deferred_release::{
+    CudaDeferredReleaseQueue, DEFAULT_DEFERRED_RELEASE_CAPACITY, DeferredActionOutcome,
+    DeferredReleaseAction, DeferredReleaseStats, ReleaseObserver, StreamOrderedKeepAlive,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2083,7 +2082,17 @@ impl CudaExecutionProvider {
             return Err(error);
         }
         validate_offload_policy(&offload_policy)?;
-        let runtime = Arc::new(CudaRuntime::new(ordinal)?);
+        // Only the stateless governed factory combines the plugin contract
+        // with an authority. It must not allocate the raw bootstrap latch.
+        let runtime = Arc::new(
+            if matches!(conv_transpose_contract, ConvTransposeContract::OrtPlugin)
+                && governor.is_some()
+            {
+                CudaRuntime::new_without_capture_latch(ordinal)?
+            } else {
+                CudaRuntime::new(ordinal)?
+            },
+        );
         // CSA telemetry has no allocation authority; its scratch uses the same
         // caller workspace owner/admission/settlement as other kernels.
         let csa_metrics = Arc::new(CsaMetrics::default());
@@ -2770,6 +2779,33 @@ impl CudaExecutionProvider {
             ConvTransposeContract::OrtPlugin,
             false,
         )
+    }
+
+    /// Construct a stateless Native plugin with only authority-managed VMM.
+    /// Environment-selected weight offload is not part of this profile.
+    pub fn new_for_governed_plugin(
+        ordinal: u32,
+        governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    ) -> Result<Self> {
+        let provider = Self::from_config_with_contract(
+            ordinal,
+            CudaProviderConfig {
+                offload_policy: DeviceOffloadPolicy::default(),
+                governor: Some(governor),
+                manager: None,
+                route_residency_config: ExecutorRouteResidencyConfig::Disabled,
+                memory: None,
+            },
+            ConvTransposeContract::OrtPlugin,
+            false,
+        )?;
+        let domain = &provider.allocation_domain;
+        if domain.managed_vmm().is_none() || domain.governor.is_none() {
+            return Err(EpError::KernelFailed(format!(
+                "CUDA device {ordinal} cannot expose governed plugin allocation without authority-managed VMM; use a device and driver that support CUDA VMM"
+            )));
+        }
+        Ok(provider)
     }
 
     fn validate_execution_surface(&self, node: &Node) -> Result<()> {
@@ -3846,6 +3882,26 @@ impl CudaExecutionProvider {
     }
 
     pub(crate) fn upload_sealed(&self, bytes: &[u8], align: usize) -> Result<CudaSealedAllocation> {
+        self.upload_sealed_parts(bytes.len(), align, &[(0, bytes)])
+    }
+
+    fn upload_sealed_parts(
+        &self,
+        size: usize,
+        align: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<CudaSealedAllocation> {
+        let mut previous_end = 0;
+        for &(offset, bytes) in parts {
+            let end = offset.checked_add(bytes.len()).filter(|&end| end <= size);
+            if offset < previous_end || end.is_none() {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA sealed upload range at {offset} with {} bytes overlaps a prior range or exceeds the {size}-byte allocation; provide ordered, disjoint ranges",
+                    bytes.len()
+                )));
+            }
+            previous_end = end.expect("validated range");
+        }
         if matches!(self.allocation_domain.memory, CudaMemory::Injected(_)) {
             return Err(EpError::KernelFailed(
                 "cuda_ep: sealed planar admission requires the provider-owned CUDA allocator; \
@@ -3856,7 +3912,7 @@ impl CudaExecutionProvider {
         }
         let mut buffer = self.allocation_domain.allocate_governed(
             &self.runtime,
-            bytes.len(),
+            size,
             align,
             MemoryRole::Weights,
         )?;
@@ -3868,8 +3924,12 @@ impl CudaExecutionProvider {
                 )
             })?
             .identity();
-        if let Err(upload_error) =
-            <Self as ExecutionProvider>::copy_from_host(self, bytes, &mut buffer).and_then(|()| {
+        if let Err(upload_error) = parts
+            .iter()
+            .try_for_each(|&(offset, bytes)| {
+                <Self as ExecutionProvider>::copy_from_host_at(self, bytes, &mut buffer, offset)
+            })
+            .and_then(|()| {
                 self.runtime
                     .staged_warm_cache_mutation("sealed CUDA weight upload")
             })
@@ -4068,6 +4128,21 @@ impl CudaExecutionProvider {
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn validate_external_device_range(
+        &self,
+        stream: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if stream == 0 || stream != self.runtime().stream_ptr() as usize {
+            return Err(EpError::KernelFailed(
+                "foreign CUDA buffer validation requires the selected provider's native invocation stream".into(),
+            ));
+        }
+        self.runtime()
+            .validate_foreign_device_range(address as _, bytes)
+    }
+
     fn name(&self) -> &str {
         "cuda_ep"
     }
@@ -4101,6 +4176,15 @@ impl ExecutionProvider for CudaExecutionProvider {
         alignment: usize,
     ) -> Result<Arc<dyn SealedDeviceAllocation>> {
         Ok(Arc::new(self.upload_sealed(bytes, alignment)?))
+    }
+
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn SealedDeviceAllocation>> {
+        Ok(Arc::new(self.upload_sealed_parts(size, alignment, parts)?))
     }
 
     fn memory_vendor_id(&self) -> u32 {
@@ -6754,8 +6838,10 @@ extern "C" __global__ void spin_delay(long long spin) {
     impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for SequencedFenceSource {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
-        {
+        ) -> std::result::Result<
+            Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>,
+            String,
+        > {
             let index = self
                 .recorded
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6819,8 +6905,10 @@ extern "C" __global__ void spin_delay(long long spin) {
     impl onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource for NativeReleaseFences {
         fn record(
             &self,
-        ) -> std::result::Result<Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>, String>
-        {
+        ) -> std::result::Result<
+            Vec<Box<dyn onnx_runtime_cuda_memory::deferred_release::ReleaseFence>>,
+            String,
+        > {
             if self.refuse_recording {
                 return Err("test completion event unavailable".into());
             }
@@ -7791,6 +7879,33 @@ extern "C" __global__ void write_after_delay(unsigned int* out, long long spin) 
             before.pool_hits,
             after.pool_hits
         );
+    }
+
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+    )]
+    #[test]
+    fn governed_plugin_allocator_charges_before_committing_device_backing() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+
+        let ledger = LeaseLedger::new(0, 0, 0);
+        let provider = CudaExecutionProvider::new_for_governed_plugin(
+            0,
+            Arc::new(LedgerGovernor::new(ledger.clone())),
+        )
+        .expect("governed CUDA plugin provider");
+        assert_eq!(provider.runtime().allocation_counts().allocations, 0);
+        assert!(provider.runtime().check_capture_error().is_err());
+        assert!(provider.allocate(512 * 1024, 256).is_err());
+        assert_eq!(ledger.used(Tier::Device), 0);
+        ledger.set_limit(Tier::Device, 64 << 20);
+        let buffer = provider
+            .allocate(512 * 1024, 256)
+            .expect("funded device allocation through the plugin adapter entry point");
+        assert!(ledger.used(Tier::Device) >= 512 * 1024);
+        provider.deallocate(buffer).unwrap();
     }
 
     #[cfg_attr(

@@ -275,6 +275,8 @@ impl OrtEngineWorkerFactory {
             #[cfg(feature = "native-backend")]
             native_session: None,
             #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
+            #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]
             weight_placement: None,
@@ -1099,7 +1101,6 @@ impl Engine {
             {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
-                native_device.require_retained_state_support()?;
                 // An imported GGUF retains original keyed mappings under its
                 // admitted Host authority, including with unscoped plugins.
                 let domain = if prepared.is_imported() {
@@ -1424,6 +1425,8 @@ impl Engine {
             session: Some(session),
             #[cfg(feature = "native-backend")]
             native_session: None,
+            #[cfg(feature = "native-backend")]
+            resident_decoder_state: Default::default(),
             #[cfg(feature = "native-backend")]
             native_adapters: None,
             #[cfg(feature = "native-backend")]
@@ -2058,14 +2061,14 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
-        #[cfg(target_os = "macos")]
-        native_session.configure_retained_host_kv_allocator(|| {
-            governor.managed_cpu_memory_resources(cache_retention.clone())
-        })?;
         native_session.declare_target_verification(metadata.model.as_ref().map_or(
             onnx_genai_metadata::TargetVerification::Sequential,
             |model| model.target_verification,
         ))?;
+        #[cfg(target_os = "macos")]
+        native_session.configure_retained_host_kv_allocator(|| {
+            governor.managed_cpu_memory_resources(cache_retention.clone())
+        })?;
         if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
             anyhow::ensure!(
                 config.native_state_files != crate::NativeStateFilePolicy::Required
@@ -2517,6 +2520,7 @@ impl Engine {
             workflow_session_ids: SharedSessionIds::new(),
             session: None,
             native_session: Some(native_session),
+            resident_decoder_state: Default::default(),
             native_adapters,
             weight_placement,
             memory_strategy_plan,

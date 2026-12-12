@@ -206,6 +206,14 @@ each NVIDIA component under `nvidia/<component>/lib` on Linux and
 `nvidia/<component>/bin` on Windows before ambient loader paths. This supports
 `nxrt[cuda]` without requiring CUDA toolkit paths.
 
+The CUDA wheel workflow also bundles the CUDA EP plugin in `nxrt_plugins`,
+next to the `nxrt` package.
+Select it explicitly with `nxrt.InferenceSession(model, trusted_cuda_plugin=(None, 0))`
+on Linux or Windows. The plugin is resolved only beside the installed `nxrt`
+package; the working directory and other Python package roots are not searched
+for the plugin. Default provider selection still uses the existing CUDA
+implementation.
+
 ### GPU tracing (CUPTI) in the CUDA wheel
 
 GPU kernel tracing is enabled by default when the wheel is built with
@@ -338,3 +346,17 @@ Run installed-wheel Native acceptance with no ORT/MLX installed:
 python tests/python_wheel_smoke.py ../../tests/fixtures/tiny-llm
 python -m pytest tests/test_genai.py
 ```
+
+## Trusted CUDA plugin DLPack inference
+
+For a stateless model compiled as one trusted Device partition with one
+static input and output, use
+`nxrt.InferenceSession(model, trusted_cuda_plugin=(plugin_path, device_ordinal))`
+or set `plugin_path` to `None` to select the installed wheel plugin, then call
+`session.run_trusted_cuda_dlpack("input_name", producer)`. Pass only trusted
+native plugin code and trusted DLPack v1.0 producers. The producer must
+provide aligned, contiguous CUDA storage and order its writes on the supplied
+stream. If it raises after enqueueing work, it must keep that work's backing
+alive through retirement. The result is a synchronously read-back NumPy
+array. This opt-in does not change the default provider or the eager DLPack
+path.

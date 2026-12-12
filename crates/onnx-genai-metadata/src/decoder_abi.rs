@@ -456,7 +456,8 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                         })
                         .or_else(|| computed_empty_seed(workflow, &computed_sources, state, group));
                     let maximum_extent = match &state.recurrence {
-                        crate::schema::ShapeRecurrence::Bounded { max, .. } => workflow
+                        crate::schema::ShapeRecurrence::Bounded { max, .. }
+                        | crate::schema::ShapeRecurrence::Growing { max, .. } => workflow
                             .inputs
                             .get(max)
                             .filter(|input| {
@@ -633,6 +634,49 @@ mod computed_empty_initializer_tests {
             .unwrap()
             .initializer
     }
+
+    #[test]
+    fn decoder_abi_resolves_only_immutable_literal_growth_maxima() {
+        use crate::schema::{
+            ScalarValue, SemanticInputRole, ShapeRecurrence, WorkflowInput, WorkflowInputSource,
+        };
+
+        let mut workflow = workflow();
+        let state = workflow.state.get_mut("decoder_kv.0000").unwrap();
+        let contract = state.contract.clone();
+        state.recurrence = ShapeRecurrence::Growing {
+            axis: 2,
+            increment: "package.accepted_len".into(),
+            max: "cache_limit".into(),
+        };
+        let mut limit = WorkflowInput {
+            contract,
+            role: SemanticInputRole::Opaque,
+            source: WorkflowInputSource::Literal,
+            required: true,
+            default: Some(LiteralValue::Scalar(ScalarValue::Integer(16))),
+            present_as: None,
+            externally_suppliable: false,
+        };
+        limit.contract.dtype = "int64".into();
+        limit.contract.shape.clear();
+        let resolved_maximum = |workflow: &WorkflowSpec| {
+            decoder_abi(workflow, "decoder")
+                .unwrap()
+                .state_groups
+                .into_iter()
+                .flat_map(|group| group.ports)
+                .find(|port| port.input == "past_key_values.0.key")
+                .unwrap()
+                .maximum_extent
+        };
+        workflow.inputs.insert("cache_limit".into(), limit.clone());
+        assert_eq!(resolved_maximum(&workflow), Some(16));
+        limit.externally_suppliable = true;
+        workflow.inputs.insert("cache_limit".into(), limit);
+        assert_eq!(resolved_maximum(&workflow), None);
+    }
+
     #[test]
     fn computed_empty_seed_retains_unique_initial_producer_and_refuses_literal_reauthoring() {
         let workflow = workflow();
