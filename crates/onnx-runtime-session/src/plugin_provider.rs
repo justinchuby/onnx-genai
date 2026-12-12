@@ -173,7 +173,8 @@ pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
 }
 
 #[cfg(feature = "staged-kv-tail-test-probe")]
-pub(crate) fn plugin_staged_caller_sized_kv_tail_rows_for_test(
+#[doc(hidden)]
+pub fn plugin_staged_caller_sized_kv_tail_rows_for_test(
     node: &Node,
     input: &str,
     output: &str,
