@@ -174,7 +174,6 @@ impl Kernel for ReduceKernel {
         {
             return self.execute_f64(inputs, &mut outputs[0]);
         }
-        let x = to_dense_f32_widen(self.op.name(), &inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
         let reduce = self.resolve_axes(inputs, rank)?;
@@ -184,6 +183,65 @@ impl Kernel for ReduceKernel {
             .map(|d| in_shape[d])
             .collect();
         let kept_count = numel(&kept_shape);
+
+        // Zero-allocation contiguous Float32 single-axis fast path for ReduceSum.
+        if matches!(self.op, ReduceOp::Sum)
+            && inputs[0].dtype == DataType::Float32
+            && outputs[0].dtype == DataType::Float32
+            && inputs[0].is_contiguous()
+            && outputs[0].is_contiguous()
+            && inputs[0].data_ptr::<f32>().is_aligned()
+            && outputs[0].data_ptr_mut::<f32>().is_aligned()
+            && reduce.iter().filter(|&&r| r).count() == 1
+            && numel(in_shape) > 0
+        {
+            let in_start = inputs[0].data_ptr::<u8>() as usize;
+            let in_end = in_start.saturating_add(inputs[0].byte_size());
+            let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
+            let out_end = out_start.saturating_add(outputs[0].byte_size());
+            if !(out_start < in_end && in_start < out_end) {
+                let axis = reduce.iter().position(|&r| r).unwrap();
+                let outer: usize = in_shape[..axis].iter().product();
+                let red = in_shape[axis];
+                let inner: usize = in_shape[axis + 1..].iter().product();
+                if outer * inner == outputs[0].numel() {
+                    crate::strided::validate_host_storage::<f32>("ReduceSum", "X", &inputs[0])?;
+                    crate::dtype::validate_host_output("ReduceSum", &outputs[0])?;
+                    // SAFETY: validated disjoint contiguous aligned Float32 buffers.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), numel(in_shape))
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), kept_count)
+                    };
+                    if inner == 1 {
+                        for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
+                            let mut sum = 0.0f32;
+                            for &v in chunk {
+                                sum += v;
+                            }
+                            *o = sum;
+                        }
+                    } else {
+                        let outer_stride = red * inner;
+                        for o in 0..outer {
+                            let out_row = &mut dst[o * inner..(o + 1) * inner];
+                            let base = o * outer_stride;
+                            out_row.copy_from_slice(&src[base..base + inner]);
+                            for r in 1..red {
+                                let row = &src[base + r * inner..base + (r + 1) * inner];
+                                for (acc, &v) in out_row.iter_mut().zip(row) {
+                                    *acc += v;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        let x = to_dense_f32_widen(self.op.name(), &inputs[0])?;
 
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_out_strides = compute_contiguous_strides(&kept_shape)?;

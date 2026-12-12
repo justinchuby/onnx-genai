@@ -66,8 +66,9 @@ unsafe fn decode_f16_pair_hw(b: *const u8) -> (f32, f32) {
 }
 
 /// Direct NEON+FP16 register-decoded Q4_K 8-row projection (two independent
-/// 4-row accumulators sharing each activation vector load), bit-identical to
-/// `Bank::dot` (non-FMA IEEE-754 `d_sc * q - dmin_m` and sequential `acc + w * x`).
+/// 4-row accumulators sharing each activation vector load, streaming 16-byte
+/// `qs` halves on demand), bit-identical to `Bank::dot` (non-FMA IEEE-754
+/// `d_sc * q - dmin_m` and sequential `acc + w * x`).
 #[target_feature(enable = "neon,fp16")]
 unsafe fn project_q4_k_fp16(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
     let blocks = bank.depth / 256;
@@ -106,322 +107,298 @@ unsafe fn project_q4_k_fp16(bank: &Bank<'_>, first: usize, input: &[f32], output
                 let (d6, dm6) = decode_f16_pair_hw(b6);
                 let (d7, dm7) = decode_f16_pair_hw(b7);
                 let xb = input.as_ptr().add(block * 256);
+
+                macro_rules! run_half_16_x8 {
+                    ($v0:expr, $v1:expr, $v2:expr, $v3:expr,
+                     $v4:expr, $v5:expr, $v6:expr, $v7:expr, $xptr:expr,
+                     $s0:expr, $s1:expr, $s2:expr, $s3:expr,
+                     $s4:expr, $s5:expr, $s6:expr, $s7:expr,
+                     $vn0:expr, $vn1:expr, $vn2:expr, $vn3:expr,
+                     $vn4:expr, $vn5:expr, $vn6:expr, $vn7:expr) => {{
+                        let a0 = vmovl_u8(vget_low_u8($v0));
+                        let a1 = vmovl_u8(vget_low_u8($v1));
+                        let a2 = vmovl_u8(vget_low_u8($v2));
+                        let a3 = vmovl_u8(vget_low_u8($v3));
+                        let a4 = vmovl_u8(vget_low_u8($v4));
+                        let a5 = vmovl_u8(vget_low_u8($v5));
+                        let a6 = vmovl_u8(vget_low_u8($v6));
+                        let a7 = vmovl_u8(vget_low_u8($v7));
+
+                        let xv0 = vld1q_f32($xptr);
+                        acc_a = accum_4x4(
+                            acc_a,
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a0))), $s0),
+                                $vn0,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a1))), $s1),
+                                $vn1,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a2))), $s2),
+                                $vn2,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a3))), $s3),
+                                $vn3,
+                            ),
+                            xv0,
+                        );
+                        acc_b = accum_4x4(
+                            acc_b,
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a4))), $s4),
+                                $vn4,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a5))), $s5),
+                                $vn5,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a6))), $s6),
+                                $vn6,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a7))), $s7),
+                                $vn7,
+                            ),
+                            xv0,
+                        );
+
+                        let xv1 = vld1q_f32($xptr.add(4));
+                        acc_a = accum_4x4(
+                            acc_a,
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a0)), $s0), $vn0),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a1)), $s1), $vn1),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a2)), $s2), $vn2),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a3)), $s3), $vn3),
+                            xv1,
+                        );
+                        acc_b = accum_4x4(
+                            acc_b,
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a4)), $s4), $vn4),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a5)), $s5), $vn5),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a6)), $s6), $vn6),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a7)), $s7), $vn7),
+                            xv1,
+                        );
+
+                        let h0 = vmovl_high_u8($v0);
+                        let h1 = vmovl_high_u8($v1);
+                        let h2 = vmovl_high_u8($v2);
+                        let h3 = vmovl_high_u8($v3);
+                        let h4 = vmovl_high_u8($v4);
+                        let h5 = vmovl_high_u8($v5);
+                        let h6 = vmovl_high_u8($v6);
+                        let h7 = vmovl_high_u8($v7);
+
+                        let xv2 = vld1q_f32($xptr.add(8));
+                        acc_a = accum_4x4(
+                            acc_a,
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h0))), $s0),
+                                $vn0,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h1))), $s1),
+                                $vn1,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h2))), $s2),
+                                $vn2,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h3))), $s3),
+                                $vn3,
+                            ),
+                            xv2,
+                        );
+                        acc_b = accum_4x4(
+                            acc_b,
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h4))), $s4),
+                                $vn4,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h5))), $s5),
+                                $vn5,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h6))), $s6),
+                                $vn6,
+                            ),
+                            vsubq_f32(
+                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h7))), $s7),
+                                $vn7,
+                            ),
+                            xv2,
+                        );
+
+                        let xv3 = vld1q_f32($xptr.add(12));
+                        acc_a = accum_4x4(
+                            acc_a,
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h0)), $s0), $vn0),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h1)), $s1), $vn1),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h2)), $s2), $vn2),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h3)), $s3), $vn3),
+                            xv3,
+                        );
+                        acc_b = accum_4x4(
+                            acc_b,
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h4)), $s4), $vn4),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h5)), $s5), $vn5),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h6)), $s6), $vn6),
+                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h7)), $s7), $vn7),
+                            xv3,
+                        );
+                    }};
+                }
+
                 for pair in 0..4 {
-                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2);
-                    let (d0_lo, m0_lo) = (d0 * sc, dm0 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2);
-                    let (d1_lo, m1_lo) = (d1 * sc, dm1 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2);
-                    let (d2_lo, m2_lo) = (d2 * sc, dm2 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2);
-                    let (d3_lo, m3_lo) = (d3 * sc, dm3 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2);
-                    let (d4_lo, m4_lo) = (d4 * sc, dm4 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2);
-                    let (d5_lo, m5_lo) = (d5 * sc, dm5 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2);
-                    let (d6_lo, m6_lo) = (d6 * sc, dm6 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2);
-                    let (d7_lo, m7_lo) = (d7 * sc, dm7 * mn);
-
-                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2 + 1);
-                    let (d0_hi, m0_hi) = (d0 * sc, dm0 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2 + 1);
-                    let (d1_hi, m1_hi) = (d1 * sc, dm1 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2 + 1);
-                    let (d2_hi, m2_hi) = (d2 * sc, dm2 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2 + 1);
-                    let (d3_hi, m3_hi) = (d3 * sc, dm3 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2 + 1);
-                    let (d4_hi, m4_hi) = (d4 * sc, dm4 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2 + 1);
-                    let (d5_hi, m5_hi) = (d5 * sc, dm5 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2 + 1);
-                    let (d6_hi, m6_hi) = (d6 * sc, dm6 * mn);
-                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2 + 1);
-                    let (d7_hi, m7_hi) = (d7 * sc, dm7 * mn);
-
                     let qs_off = 16 + pair * 32;
-                    let q0a = vld1q_u8(b0.add(qs_off));
-                    let q1a = vld1q_u8(b1.add(qs_off));
-                    let q2a = vld1q_u8(b2.add(qs_off));
-                    let q3a = vld1q_u8(b3.add(qs_off));
-                    let q4a = vld1q_u8(b4.add(qs_off));
-                    let q5a = vld1q_u8(b5.add(qs_off));
-                    let q6a = vld1q_u8(b6.add(qs_off));
-                    let q7a = vld1q_u8(b7.add(qs_off));
-                    let q0b = vld1q_u8(b0.add(qs_off + 16));
-                    let q1b = vld1q_u8(b1.add(qs_off + 16));
-                    let q2b = vld1q_u8(b2.add(qs_off + 16));
-                    let q3b = vld1q_u8(b3.add(qs_off + 16));
-                    let q4b = vld1q_u8(b4.add(qs_off + 16));
-                    let q5b = vld1q_u8(b5.add(qs_off + 16));
-                    let q6b = vld1q_u8(b6.add(qs_off + 16));
-                    let q7b = vld1q_u8(b7.add(qs_off + 16));
-
-                    macro_rules! run_nibble_16_x8 {
-                        ($v0:expr, $v1:expr, $v2:expr, $v3:expr,
-                         $v4:expr, $v5:expr, $v6:expr, $v7:expr, $xptr:expr,
-                         $s0:expr, $n0:expr, $s1:expr, $n1:expr, $s2:expr, $n2:expr, $s3:expr, $n3:expr,
-                         $s4:expr, $n4:expr, $s5:expr, $n5:expr, $s6:expr, $n6:expr, $s7:expr, $n7:expr) => {{
-                            let vn0 = vdupq_n_f32($n0);
-                            let vn1 = vdupq_n_f32($n1);
-                            let vn2 = vdupq_n_f32($n2);
-                            let vn3 = vdupq_n_f32($n3);
-                            let vn4 = vdupq_n_f32($n4);
-                            let vn5 = vdupq_n_f32($n5);
-                            let vn6 = vdupq_n_f32($n6);
-                            let vn7 = vdupq_n_f32($n7);
-
-                            let a0 = vmovl_u8(vget_low_u8($v0));
-                            let a1 = vmovl_u8(vget_low_u8($v1));
-                            let a2 = vmovl_u8(vget_low_u8($v2));
-                            let a3 = vmovl_u8(vget_low_u8($v3));
-                            let a4 = vmovl_u8(vget_low_u8($v4));
-                            let a5 = vmovl_u8(vget_low_u8($v5));
-                            let a6 = vmovl_u8(vget_low_u8($v6));
-                            let a7 = vmovl_u8(vget_low_u8($v7));
-
-                            let xv0 = vld1q_f32($xptr);
-                            acc_a = accum_4x4(
-                                acc_a,
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a0))), $s0),
-                                    vn0,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a1))), $s1),
-                                    vn1,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a2))), $s2),
-                                    vn2,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a3))), $s3),
-                                    vn3,
-                                ),
-                                xv0,
-                            );
-                            acc_b = accum_4x4(
-                                acc_b,
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a4))), $s4),
-                                    vn4,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a5))), $s5),
-                                    vn5,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a6))), $s6),
-                                    vn6,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a7))), $s7),
-                                    vn7,
-                                ),
-                                xv0,
-                            );
-
-                            let xv1 = vld1q_f32($xptr.add(4));
-                            acc_a = accum_4x4(
-                                acc_a,
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a0)), $s0), vn0),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a1)), $s1), vn1),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a2)), $s2), vn2),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a3)), $s3), vn3),
-                                xv1,
-                            );
-                            acc_b = accum_4x4(
-                                acc_b,
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a4)), $s4), vn4),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a5)), $s5), vn5),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a6)), $s6), vn6),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a7)), $s7), vn7),
-                                xv1,
-                            );
-
-                            let h0 = vmovl_high_u8($v0);
-                            let h1 = vmovl_high_u8($v1);
-                            let h2 = vmovl_high_u8($v2);
-                            let h3 = vmovl_high_u8($v3);
-                            let h4 = vmovl_high_u8($v4);
-                            let h5 = vmovl_high_u8($v5);
-                            let h6 = vmovl_high_u8($v6);
-                            let h7 = vmovl_high_u8($v7);
-
-                            let xv2 = vld1q_f32($xptr.add(8));
-                            acc_a = accum_4x4(
-                                acc_a,
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h0))), $s0),
-                                    vn0,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h1))), $s1),
-                                    vn1,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h2))), $s2),
-                                    vn2,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h3))), $s3),
-                                    vn3,
-                                ),
-                                xv2,
-                            );
-                            acc_b = accum_4x4(
-                                acc_b,
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h4))), $s4),
-                                    vn4,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h5))), $s5),
-                                    vn5,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h6))), $s6),
-                                    vn6,
-                                ),
-                                vsubq_f32(
-                                    vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h7))), $s7),
-                                    vn7,
-                                ),
-                                xv2,
-                            );
-
-                            let xv3 = vld1q_f32($xptr.add(12));
-                            acc_a = accum_4x4(
-                                acc_a,
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h0)), $s0), vn0),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h1)), $s1), vn1),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h2)), $s2), vn2),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h3)), $s3), vn3),
-                                xv3,
-                            );
-                            acc_b = accum_4x4(
-                                acc_b,
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h4)), $s4), vn4),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h5)), $s5), vn5),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h6)), $s6), vn6),
-                                vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h7)), $s7), vn7),
-                                xv3,
-                            );
-                        }};
-                    }
-
                     let xp_lo = xb.add(pair * 64);
-                    run_nibble_16_x8!(
-                        vandq_u8(q0a, mask_lo),
-                        vandq_u8(q1a, mask_lo),
-                        vandq_u8(q2a, mask_lo),
-                        vandq_u8(q3a, mask_lo),
-                        vandq_u8(q4a, mask_lo),
-                        vandq_u8(q5a, mask_lo),
-                        vandq_u8(q6a, mask_lo),
-                        vandq_u8(q7a, mask_lo),
+                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2);
+                    let (d0_lo, vn0) = (d0 * sc, vdupq_n_f32(dm0 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2);
+                    let (d1_lo, vn1) = (d1 * sc, vdupq_n_f32(dm1 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2);
+                    let (d2_lo, vn2) = (d2 * sc, vdupq_n_f32(dm2 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2);
+                    let (d3_lo, vn3) = (d3 * sc, vdupq_n_f32(dm3 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2);
+                    let (d4_lo, vn4) = (d4 * sc, vdupq_n_f32(dm4 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2);
+                    let (d5_lo, vn5) = (d5 * sc, vdupq_n_f32(dm5 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2);
+                    let (d6_lo, vn6) = (d6 * sc, vdupq_n_f32(dm6 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2);
+                    let (d7_lo, vn7) = (d7 * sc, vdupq_n_f32(dm7 * mn));
+                    run_half_16_x8!(
+                        vandq_u8(vld1q_u8(b0.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b1.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b2.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b3.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b4.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b5.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b6.add(qs_off)), mask_lo),
+                        vandq_u8(vld1q_u8(b7.add(qs_off)), mask_lo),
                         xp_lo,
                         d0_lo,
-                        m0_lo,
                         d1_lo,
-                        m1_lo,
                         d2_lo,
-                        m2_lo,
                         d3_lo,
-                        m3_lo,
                         d4_lo,
-                        m4_lo,
                         d5_lo,
-                        m5_lo,
                         d6_lo,
-                        m6_lo,
                         d7_lo,
-                        m7_lo
+                        vn0,
+                        vn1,
+                        vn2,
+                        vn3,
+                        vn4,
+                        vn5,
+                        vn6,
+                        vn7
                     );
-                    run_nibble_16_x8!(
-                        vandq_u8(q0b, mask_lo),
-                        vandq_u8(q1b, mask_lo),
-                        vandq_u8(q2b, mask_lo),
-                        vandq_u8(q3b, mask_lo),
-                        vandq_u8(q4b, mask_lo),
-                        vandq_u8(q5b, mask_lo),
-                        vandq_u8(q6b, mask_lo),
-                        vandq_u8(q7b, mask_lo),
+                    run_half_16_x8!(
+                        vandq_u8(vld1q_u8(b0.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b1.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b2.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b3.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b4.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b5.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b6.add(qs_off + 16)), mask_lo),
+                        vandq_u8(vld1q_u8(b7.add(qs_off + 16)), mask_lo),
                         xp_lo.add(16),
                         d0_lo,
-                        m0_lo,
                         d1_lo,
-                        m1_lo,
                         d2_lo,
-                        m2_lo,
                         d3_lo,
-                        m3_lo,
                         d4_lo,
-                        m4_lo,
                         d5_lo,
-                        m5_lo,
                         d6_lo,
-                        m6_lo,
                         d7_lo,
-                        m7_lo
+                        vn0,
+                        vn1,
+                        vn2,
+                        vn3,
+                        vn4,
+                        vn5,
+                        vn6,
+                        vn7
                     );
+
                     let xp_hi = xp_lo.add(32);
-                    run_nibble_16_x8!(
-                        vshrq_n_u8::<4>(q0a),
-                        vshrq_n_u8::<4>(q1a),
-                        vshrq_n_u8::<4>(q2a),
-                        vshrq_n_u8::<4>(q3a),
-                        vshrq_n_u8::<4>(q4a),
-                        vshrq_n_u8::<4>(q5a),
-                        vshrq_n_u8::<4>(q6a),
-                        vshrq_n_u8::<4>(q7a),
+                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2 + 1);
+                    let (d0_hi, vn0) = (d0 * sc, vdupq_n_f32(dm0 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2 + 1);
+                    let (d1_hi, vn1) = (d1 * sc, vdupq_n_f32(dm1 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2 + 1);
+                    let (d2_hi, vn2) = (d2 * sc, vdupq_n_f32(dm2 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2 + 1);
+                    let (d3_hi, vn3) = (d3 * sc, vdupq_n_f32(dm3 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2 + 1);
+                    let (d4_hi, vn4) = (d4 * sc, vdupq_n_f32(dm4 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2 + 1);
+                    let (d5_hi, vn5) = (d5 * sc, vdupq_n_f32(dm5 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2 + 1);
+                    let (d6_hi, vn6) = (d6 * sc, vdupq_n_f32(dm6 * mn));
+                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2 + 1);
+                    let (d7_hi, vn7) = (d7 * sc, vdupq_n_f32(dm7 * mn));
+                    run_half_16_x8!(
+                        vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off))),
+                        vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off))),
                         xp_hi,
                         d0_hi,
-                        m0_hi,
                         d1_hi,
-                        m1_hi,
                         d2_hi,
-                        m2_hi,
                         d3_hi,
-                        m3_hi,
                         d4_hi,
-                        m4_hi,
                         d5_hi,
-                        m5_hi,
                         d6_hi,
-                        m6_hi,
                         d7_hi,
-                        m7_hi
+                        vn0,
+                        vn1,
+                        vn2,
+                        vn3,
+                        vn4,
+                        vn5,
+                        vn6,
+                        vn7
                     );
-                    run_nibble_16_x8!(
-                        vshrq_n_u8::<4>(q0b),
-                        vshrq_n_u8::<4>(q1b),
-                        vshrq_n_u8::<4>(q2b),
-                        vshrq_n_u8::<4>(q3b),
-                        vshrq_n_u8::<4>(q4b),
-                        vshrq_n_u8::<4>(q5b),
-                        vshrq_n_u8::<4>(q6b),
-                        vshrq_n_u8::<4>(q7b),
+                    run_half_16_x8!(
+                        vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off + 16))),
+                        vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off + 16))),
                         xp_hi.add(16),
                         d0_hi,
-                        m0_hi,
                         d1_hi,
-                        m1_hi,
                         d2_hi,
-                        m2_hi,
                         d3_hi,
-                        m3_hi,
                         d4_hi,
-                        m4_hi,
                         d5_hi,
-                        m5_hi,
                         d6_hi,
-                        m6_hi,
                         d7_hi,
-                        m7_hi
+                        vn0,
+                        vn1,
+                        vn2,
+                        vn3,
+                        vn4,
+                        vn5,
+                        vn6,
+                        vn7
                     );
                 }
             }

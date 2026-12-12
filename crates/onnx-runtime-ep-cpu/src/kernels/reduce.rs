@@ -55,7 +55,6 @@ impl Kernel for ReduceMeanKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // Opset ≥ 18 adds the optional `axes` input; opset ≤ 17 has data only.
         check_arity("ReduceMean", inputs, outputs, 1, 2, 1)?;
-        let x = to_dense_f32_widen("ReduceMean", &inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
 
@@ -100,6 +99,70 @@ impl Kernel for ReduceMeanKernel {
             .map(|d| in_shape[d])
             .product();
         let kept_count = numel(&kept_shape);
+
+        // Zero-allocation contiguous Float32 single-axis fast path:
+        // covers `[..., R, C]` reducing axis `-2` (stream mean) or `-1` (head/channel mean)
+        // without copying input or stepping `next_index` per element.
+        if inputs[0].dtype == onnx_runtime_ir::DataType::Float32
+            && outputs[0].dtype == onnx_runtime_ir::DataType::Float32
+            && inputs[0].is_contiguous()
+            && outputs[0].is_contiguous()
+            && inputs[0].data_ptr::<f32>().is_aligned()
+            && outputs[0].data_ptr_mut::<f32>().is_aligned()
+            && reduce.iter().filter(|&&r| r).count() == 1
+            && numel(in_shape) > 0
+        {
+            let in_start = inputs[0].data_ptr::<u8>() as usize;
+            let in_end = in_start.saturating_add(inputs[0].byte_size());
+            let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
+            let out_end = out_start.saturating_add(outputs[0].byte_size());
+            if !(out_start < in_end && in_start < out_end) {
+                let axis = reduce.iter().position(|&r| r).unwrap();
+                let outer: usize = in_shape[..axis].iter().product();
+                let red = in_shape[axis];
+                let inner: usize = in_shape[axis + 1..].iter().product();
+                if outer * inner == outputs[0].numel() {
+                    crate::strided::validate_host_storage::<f32>("ReduceMean", "X", &inputs[0])?;
+                    crate::dtype::validate_host_output("ReduceMean", &outputs[0])?;
+                    // SAFETY: validated disjoint contiguous aligned Float32 buffers.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), numel(in_shape))
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), kept_count)
+                    };
+                    let inv = 1.0 / red as f32;
+                    if inner == 1 {
+                        for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
+                            let mut sum = 0.0f32;
+                            for &v in chunk {
+                                sum += v;
+                            }
+                            *o = sum * inv;
+                        }
+                    } else {
+                        let outer_stride = red * inner;
+                        for o in 0..outer {
+                            let out_row = &mut dst[o * inner..(o + 1) * inner];
+                            let base = o * outer_stride;
+                            out_row.copy_from_slice(&src[base..base + inner]);
+                            for r in 1..red {
+                                let row = &src[base + r * inner..base + (r + 1) * inner];
+                                for (acc, &v) in out_row.iter_mut().zip(row) {
+                                    *acc += v;
+                                }
+                            }
+                            for acc in out_row.iter_mut() {
+                                *acc *= inv;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        let x = to_dense_f32_widen("ReduceMean", &inputs[0])?;
 
         let in_strides = compute_contiguous_strides(in_shape)?;
         // Row-major stride of each *kept* axis into the flat output buffer.
@@ -197,6 +260,25 @@ mod tests {
         let mut out = Owned::zeros_f32(&[2, 1]);
         run(Some(vec![-1]), true, &x, &mut out);
         assert_eq!(out.to_f32(), vec![2.0, 5.0]);
+    }
+
+    #[test]
+    fn mean_4d_stream_and_channel_single_axis_fast_path() {
+        let data: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) * 0.25).collect();
+        let x = Owned::f32(&[1, 1, 4, 16], &data);
+        let mut out_stream = Owned::zeros_f32(&[1, 1, 1, 16]);
+        run(Some(vec![-2]), true, &x, &mut out_stream);
+        let expected_stream: Vec<f32> = (0..16)
+            .map(|c| (0..4).map(|s| data[s * 16 + c]).sum::<f32>() / 4.0)
+            .collect();
+        assert_eq!(out_stream.to_f32(), expected_stream);
+
+        let mut out_chan = Owned::zeros_f32(&[1, 1, 4, 1]);
+        run(Some(vec![-1]), true, &x, &mut out_chan);
+        let expected_chan: Vec<f32> = (0..4)
+            .map(|s| data[s * 16..(s + 1) * 16].iter().sum::<f32>() / 16.0)
+            .collect();
+        assert_eq!(out_chan.to_f32(), expected_chan);
     }
 
     #[test]

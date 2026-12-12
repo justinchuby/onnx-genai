@@ -4766,6 +4766,157 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let groups = 2usize;
+    let channels = 2usize;
+    let heads = groups * channels;
+    let width = 8usize;
+    let total = heads * width;
+    let prefix = 16usize;
+    let full = prefix + total;
+    let eps = 1e-5_f32;
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 29);
+    let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let scale = graph.create_value(DataType::Float32, static_shape([width]));
+    let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
+    for id in [x, scale, packed] {
+        graph.add_input(id);
+    }
+    let c_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+    let s_start = c_i64(&mut graph, &[prefix as i64]);
+    let s_end = c_i64(&mut graph, &[full as i64]);
+    let s_axis = c_i64(&mut graph, &[-1]);
+    let sh_5d = c_i64(
+        &mut graph,
+        &[1, 1, groups as i64, channels as i64, width as i64],
+    );
+    let sh_flat = c_i64(&mut graph, &[1, 1, total as i64]);
+    let sh_4d = c_i64(&mut graph, &[1, 1, heads as i64, width as i64]);
+
+    let sliced = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
+    let v5d = graph.create_value(
+        DataType::Float32,
+        static_shape([1, 1, groups, channels, width]),
+    );
+    let tr = graph.create_value(
+        DataType::Float32,
+        static_shape([1, 1, channels, groups, width]),
+    );
+    let flat = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
+    let v4d = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let sig = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let rms = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let out = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    graph.add_output(out);
+
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
+        vec![sliced],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(sliced), Some(sh_5d)],
+        vec![v5d],
+    ));
+    let mut tnode = Node::new(NodeId(2), "Transpose", vec![Some(v5d)], vec![tr]);
+    tnode
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+    graph.insert_node(tnode);
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Reshape",
+        vec![Some(tr), Some(sh_flat)],
+        vec![flat],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(4),
+        "Reshape",
+        vec![Some(flat), Some(sh_4d)],
+        vec![v4d],
+    ));
+    graph.insert_node(Node::new(NodeId(5), "Sigmoid", vec![Some(v4d)], vec![sig]));
+    let mut rnode = Node::new(
+        NodeId(6),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![rms],
+    );
+    rnode.attributes.insert("axis".into(), Attribute::Int(-1));
+    rnode
+        .attributes
+        .insert("epsilon".into(), Attribute::Float(eps));
+    graph.insert_node(rnode);
+    graph.insert_node(Node::new(
+        NodeId(7),
+        "Mul",
+        vec![Some(rms), Some(sig)],
+        vec![out],
+    ));
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let x_vals: Vec<f32> = (0..total)
+        .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let sc_vals: Vec<f32> = (0..width).map(|i| 0.5 + i as f32 * 0.1).collect();
+    let packed_vals: Vec<f32> = (0..full)
+        .map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.15)
+        .collect();
+    let x_buf = shared(&device, &x_vals)?;
+    let sc_buf = shared(&device, &sc_vals)?;
+    let pk_buf = shared(&device, &packed_vals)?;
+    let mut out_buf = device.allocate(total * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            x_buf.span(0..total * 4)?,
+            sc_buf.span(0..width * 4)?,
+            pk_buf.span(0..full * 4)?,
+        ],
+        outputs: &[out_buf.span(0..total * 4)?],
+    }])?;
+
+    let mut expected = vec![0.0f32; total];
+    for h in 0..heads {
+        let row = &x_vals[h * width..(h + 1) * width];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / width as f32;
+        let denom = (mean_sq + eps).sqrt();
+        let src_h = (h % groups) * channels + (h / groups);
+        for c in 0..width {
+            let g = packed_vals[prefix + src_h * width + c];
+            let s = 1.0 / (1.0 + (-g).exp());
+            expected[h * width + c] = (row[c] / denom) * sc_vals[c] * s;
+        }
+    }
+    assert!(
+        max_abs_difference(out_buf.host_bytes()?, &expected) < 1e-5,
+        "sliced permuted GatedRms mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
     use crate::drift::builder::Unary;
 

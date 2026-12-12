@@ -233,6 +233,22 @@ impl Spec {
             } else {
                 "float4 result = (value / ucl::Init<float4>(rms)) * scale;".to_owned()
             };
+            // Avoid materializing a pending flat->grouped reshape on `x`
+            // (e.g. QSA K `[1,1,1,512]` -> `[1,1,2,256]`): read flat storage
+            // directly when `batch == 1 && height == 1`.
+            let stored_x = x.storage_view()?;
+            let flat_x = batch == 1
+                && height == 1
+                && width > 1
+                && width
+                    .checked_mul(channels)
+                    .is_some_and(|total| stored_x.shape() == [1, 1, 1, total]);
+            let x_port = if flat_x { &stored_x } else { x };
+            let read_x = if flat_x {
+                format!("args.input.Read(0, 0, x * {} + slice)", channels / 4)
+            } else {
+                "args.input.Read(x, y, slice, batch)".to_owned()
+            };
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -243,13 +259,13 @@ MAIN_FUNCTION($0) {{
   int batch = plane / {height};
   float4 sum = ucl::Init<float4>(0.0f);
   for (int slice = lane; slice < {channels} / 4; slice += 32) {{
-    float4 value = args.input.Read(x, y, slice, batch);
+    float4 value = {read_x};
     sum += value * value;
   }}
   float total = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
   float rms = sqrt(total / float({channels}) + ucl::Reinterpret<uint, float>({epsilon}u));
   for (int slice = lane; slice < {channels} / 4; slice += 32) {{
-    float4 value = args.input.Read(x, y, slice, batch);
+    float4 value = {read_x};
     float4 scale = args.scale.Read(0, 0, slice);
     {epilogue}
     args.output.Write(result, x, y, slice, batch);
@@ -258,7 +274,7 @@ MAIN_FUNCTION($0) {{
 "#,
                 epsilon = self.epsilon.to_bits()
             );
-            let mut inputs = vec![(c"input", x), (c"scale", scale)];
+            let mut inputs = vec![(c"input", x_port), (c"scale", scale)];
             if let Some((gate, read)) = gate {
                 if read.is_none() && gate.shape() != x.shape() {
                     return Err(
@@ -321,19 +337,54 @@ MAIN_FUNCTION($0) {{
         use crate::drift::builder::{Scalar, Tensor};
         let slices = width / 4;
         if subgroup && width % 4 == 0 && builder.supports_x_workgroup(128)? {
+            // Consume underlying storage directly when `x` or `scale` carries a
+            // pending `[1, 1, streams, width] <-> [1, 1, 1, streams * width]`
+            // reshape, avoiding 80 GPU reshape dispatches across 40 layers.
+            let stored_x = x.storage_view()?;
+            let grouped_x = stored_x.shape() == [1, 1, streams, width];
+            let x_port = if grouped_x { &stored_x } else { x };
+            let read_x = |idx: &str| {
+                if grouped_x {
+                    format!("args.input.Read(stream, 0, {idx})")
+                } else {
+                    format!("args.input.Read(0, 0, base + {idx})")
+                }
+            };
+            let stored_scale = scale.storage_view()?;
+            let flat_scale = streams
+                .checked_mul(width)
+                .is_some_and(|total| stored_scale.shape() == [1, 1, 1, total]);
+            let scale_port = if flat_scale { &stored_scale } else { scale };
+            let read_scale = |idx: &str| {
+                if flat_scale {
+                    format!("args.scale.Read(0, 0, base + {idx})")
+                } else {
+                    format!("args.scale.Read(stream, 0, {idx})")
+                }
+            };
             // 128 threads (4 simdgroups) per stream: for width <= 2048 (<=512
             // float4 slices), keep all <=4 input vectors in registers so input
             // is loaded once from global memory instead of twice.
             let reg_cached = slices <= 512;
+            let rx0 = read_x("local");
+            let rx1 = read_x("local + 128");
+            let rx2 = read_x("local + 256");
+            let rx3 = read_x("local + 384");
+            let rs0 = read_scale("local");
+            let rs1 = read_scale("local + 128");
+            let rs2 = read_scale("local + 256");
+            let rs3 = read_scale("local + 384");
+            let rx_s = read_x("s");
+            let rs_s = read_scale("s");
             let body = if reg_cached {
                 format!(
                     r#"
   float4 v0 = float4(0.0f), v1 = float4(0.0f), v2 = float4(0.0f), v3 = float4(0.0f);
   float4 sum = float4(0.0f);
-  if (local < {slices}) {{ v0 = args.input.Read(0, 0, base + local); sum += v0 * v0; }}
-  if (local + 128 < {slices}) {{ v1 = args.input.Read(0, 0, base + local + 128); sum += v1 * v1; }}
-  if (local + 256 < {slices}) {{ v2 = args.input.Read(0, 0, base + local + 256); sum += v2 * v2; }}
-  if (local + 384 < {slices}) {{ v3 = args.input.Read(0, 0, base + local + 384); sum += v3 * v3; }}
+  if (local < {slices}) {{ v0 = {rx0}; sum += v0 * v0; }}
+  if (local + 128 < {slices}) {{ v1 = {rx1}; sum += v1 * v1; }}
+  if (local + 256 < {slices}) {{ v2 = {rx2}; sum += v2 * v2; }}
+  if (local + 384 < {slices}) {{ v3 = {rx3}; sum += v3 * v3; }}
   float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
   if (lane == 0) partials[sg] = sg_sum;
   ucl::SyncThreads<WorkGroup, Local>();
@@ -341,7 +392,7 @@ MAIN_FUNCTION($0) {{
   float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({epsilon}u));
   float4 inv = ucl::Init<float4>(rms);
   if (local < {slices}) {{
-    float4 sc = args.scale.Read(stream, 0, local);
+    float4 sc = {rs0};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -351,7 +402,7 @@ MAIN_FUNCTION($0) {{
     args.output.Write(result, 0, 0, base + local);
   }}
   if (local + 128 < {slices}) {{
-    float4 sc = args.scale.Read(stream, 0, local + 128);
+    float4 sc = {rs1};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -361,7 +412,7 @@ MAIN_FUNCTION($0) {{
     args.output.Write(result, 0, 0, base + local + 128);
   }}
   if (local + 256 < {slices}) {{
-    float4 sc = args.scale.Read(stream, 0, local + 256);
+    float4 sc = {rs2};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -371,7 +422,7 @@ MAIN_FUNCTION($0) {{
     args.output.Write(result, 0, 0, base + local + 256);
   }}
   if (local + 384 < {slices}) {{
-    float4 sc = args.scale.Read(stream, 0, local + 384);
+    float4 sc = {rs3};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -388,7 +439,7 @@ MAIN_FUNCTION($0) {{
                     r#"
   float4 sum = float4(0.0f);
   for (int s = local; s < {slices}; s += 128) {{
-    float4 value = args.input.Read(0, 0, base + s);
+    float4 value = {rx_s};
     sum += value * value;
   }}
   float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
@@ -398,8 +449,8 @@ MAIN_FUNCTION($0) {{
   float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({epsilon}u));
   float4 inv = ucl::Init<float4>(rms);
   for (int s = local; s < {slices}; s += 128) {{
-    float4 value = args.input.Read(0, 0, base + s);
-    float4 sc = args.scale.Read(stream, 0, s);
+    float4 value = {rx_s};
+    float4 sc = {rs_s};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -427,12 +478,11 @@ MAIN_FUNCTION($0) {{
 "#
             );
             // SAFETY: each 128-thread workgroup owns one disjoint stream of
-            // `slices` float4 vectors, matching x=[1,1,1,streams*width] and
-            // scale=[1,1,streams,width].
+            // `slices` float4 vectors, reading either flat or grouped storage.
             return Ok(unsafe {
                 builder.shader(
                     &source,
-                    &[(c"input", x), (c"scale", scale)],
+                    &[(c"input", x_port), (c"scale", scale_port)],
                     &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
                     Some([128, streams as u32, 1]),
                     Some([128, 1, 1]),

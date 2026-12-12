@@ -1397,6 +1397,19 @@ fn compile_graph(
                     permuted_gates.remove(&node.id);
                     fusion.gate = source;
                     fusion.permuted = Some([groups, channels, width]);
+                    // If `source` comes from a private channel Slice (with optional
+                    // private Reshape) of a flat `[1, 1, full]` tensor (e.g. GDN
+                    // `Z = ssm_in[8192..12288]`), read it directly at a float4 offset.
+                    if let Some((to_skip, parent, offset_slices)) = unwrap_private_channel_slice(
+                        graph,
+                        source,
+                        (heads as usize) * (width as usize),
+                        &skipped_views,
+                    ) {
+                        skipped_views.extend(to_skip);
+                        fusion.gate = parent;
+                        fusion.gate_slice_offset = offset_slices;
+                    }
                 } else if skipped_views.contains(&fusion.sigmoid) {
                     continue;
                 }
@@ -1816,19 +1829,39 @@ MAIN_FUNCTION($0) {{
                     ));
                 }
                 let gate = gate.storage_view()?;
+                let slice_off = fusion.gate_slice_offset;
                 let (gate, read) = match gate.shape() {
-                    [1, 1, 1, words] if heads.checked_mul(width) == Some(words) => (
+                    [1, 1, 1, words]
+                        if heads
+                            .checked_mul(width)
+                            .and_then(|n| slice_off.checked_mul(4)?.checked_add(n))
+                            .is_some_and(|end| end <= words) =>
+                    {
+                        let expr = if slice_off == 0 {
+                            "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)"
+                                .to_owned()
+                        } else {
+                            format!(
+                                "args.gate.Read(0, 0, {slice_off} + source_head * args.output.Slices() + slice)"
+                            )
+                        };
+                        (gate, expr)
+                    }
+                    [1, h, w, c] if slice_off == 0 && [h, w, c] == [groups, channels, width] => (
                         gate,
-                        "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)",
+                        "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)"
+                            .to_owned(),
                     ),
-                    [1, h, w, c] if [h, w, c] == [groups, channels, width] => (
-                        gate,
-                        "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)",
-                    ),
-                    _ => (
+                    _ if slice_off == 0 => (
                         builder.reshape(&gate, layout)?,
-                        "args.gate.Read(source_head, 0, slice)",
+                        "args.gate.Read(source_head, 0, slice)".to_owned(),
                     ),
+                    _ => {
+                        return Err(unsupported(
+                            node,
+                            "sliced gated RMS requires flat channel storage",
+                        ));
+                    }
                 };
                 let read = read.replace("CHANNELS", &channels.to_string());
                 (
@@ -4039,6 +4072,80 @@ struct GatedRms {
     gate: ValueId,
     output: ValueId,
     permuted: Option<[i32; 3]>,
+    gate_slice_offset: i32,
+}
+
+/// If `val` is produced by a private contiguous channel `Slice` (optionally
+/// followed by private `Reshape` views) over the last axis of a `[1, 1, full]`
+/// FP32 tensor with a 4-aligned start offset, return `(nodes_to_skip,
+/// source_value_id, start_slices)` so the consumer shader can read directly at
+/// `start_slices` without emitting a GPU `strided_slice`.
+fn unwrap_private_channel_slice(
+    graph: &Graph,
+    mut val: ValueId,
+    expected_len: usize,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<(Vec<NodeId>, ValueId, i32)> {
+    let mut to_skip = Vec::new();
+    for _ in 0..4 {
+        if graph.outputs.contains(&val) || graph.value(val).is_graph_input {
+            return None;
+        }
+        if graph.uses(val).len() != 1 {
+            return None;
+        }
+        let node = graph.try_node(graph.value(val).producer?)?;
+        if skipped.contains(&node.id)
+            || !node.is_default_domain()
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+        {
+            return None;
+        }
+        if node.op_type == "Reshape" && node.attributes.is_empty() {
+            let [Some(inner), Some(shape_val)] = node.inputs.as_slice() else {
+                return None;
+            };
+            if !graph.is_constant_initializer(*shape_val) {
+                return None;
+            }
+            to_skip.push(node.id);
+            val = *inner;
+            continue;
+        }
+        if node.op_type != "Slice" {
+            return None;
+        }
+        let src = node.inputs.first().copied().flatten()?;
+        let starts = constant_i64(graph, node, 1).ok()?;
+        let ends = constant_i64(graph, node, 2).ok()?;
+        let axes = constant_i64(graph, node, 3).ok()?;
+        if node.inputs.get(4).is_some_and(Option::is_some)
+            && constant_i64(graph, node, 4).ok().as_deref() != Some(&[1])
+        {
+            return None;
+        }
+        let ([start], [end], [axis]) = (starts.as_slice(), ends.as_slice(), axes.as_slice()) else {
+            return None;
+        };
+        let src_shape = logical_shape(graph, src).ok()?;
+        let rank = src_shape.len();
+        if rank < 2
+            || src_shape[..rank - 1].iter().any(|&d| d != 1)
+            || graph.value(src).dtype != DataType::Float32
+            || (*axis != -1 && *axis != (rank - 1) as i64)
+            || *start < 0
+            || *start % 4 != 0
+            || *end <= *start
+            || (*end - *start) as usize != expected_len
+            || (*end as usize) > src_shape[rank - 1]
+        {
+            return None;
+        }
+        to_skip.push(node.id);
+        return Some((to_skip, src, i32::try_from(*start / 4).ok()?));
+    }
+    None
 }
 
 fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
@@ -4122,6 +4229,7 @@ fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
         gate: *gate,
         output: *output,
         permuted: None,
+        gate_slice_offset: 0,
     })
 }
 
